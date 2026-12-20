@@ -16,6 +16,7 @@ pub struct Draft {
     pub selected: usize,
     pub rename_text: String,
     pub dragging: Option<usize>,
+    pub focus_selected: bool,
 }
 
 pub fn open(app: &mut EffectcraftApp) {
@@ -23,7 +24,7 @@ pub fn open(app: &mut EffectcraftApp) {
     let bar_count = app.workspace_bar_count();
     let selected = order.iter().position(|w| *w == app.ui.workspace).unwrap_or(0);
     let rename_text = order.get(selected).cloned().unwrap_or_default();
-    app.dialog_state.edit_workspaces = Draft { order, bar_count, selected, rename_text, dragging: None };
+    app.dialog_state.edit_workspaces = Draft { order, bar_count, selected, rename_text, dragging: None, focus_selected: true };
     app.dialog = Some(Dialog::EditWorkspaces);
 }
 
@@ -115,7 +116,9 @@ fn draw_workspace_list(app: &mut EffectcraftApp, ui: &mut egui::Ui, draft: &mut 
             let selected = idx == draft.selected;
             let is_dragged = draft.dragging == Some(idx);
 
-            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click_and_drag());
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::empty());
+            let row_id = ui.make_persistent_id(("edit-ws-row", name));
+            let r = ui.interact(rect, row_id, Sense::click_and_drag());
             let fill = if selected {
                 t.accent
             } else if r.hovered() {
@@ -139,12 +142,22 @@ fn draw_workspace_list(app: &mut EffectcraftApp, ui: &mut egui::Ui, draft: &mut 
 
             a11y::list_item(&r, label, selected, idx + 1, total);
             app.auto.add(&format!("dialog.editWorkspaces.item.{name}"), r.rect, label);
+            if draft.focus_selected && idx == draft.selected {
+                r.request_focus();
+                r.scroll_to_me(None);
+                draft.focus_selected = false;
+            } else if r.gained_focus() && draft.selected != idx {
+                draft.selected = idx;
+                draft.rename_text = name.clone();
+                r.scroll_to_me(None);
+            }
             if r.hovered() && draft.dragging.is_none() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
             if r.clicked() {
                 draft.selected = idx;
                 draft.rename_text = name.clone();
+                r.request_focus();
             }
             if r.drag_started() {
                 draft.dragging = Some(idx);
@@ -199,18 +212,22 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut rename_req: Option<(String, String)> = None;
     let mut delete_req: Option<String> = None;
 
-    if !ctx.egui_wants_keyboard_input() {
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && draft.selected > 0 {
+    let rename_id = egui::Id::unique("edit-workspaces-rename-input");
+    let rename_focused = ctx.memory(|m| m.has_focus(rename_id));
+    if !rename_focused {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) && draft.selected > 0 {
             draft.selected -= 1;
             draft.rename_text = draft.order[draft.selected].clone();
+            draft.focus_selected = true;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && draft.selected + 1 < total {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) && draft.selected + 1 < total {
             draft.selected += 1;
             draft.rename_text = draft.order[draft.selected].clone();
+            draft.focus_selected = true;
         }
-        if super::dialogs::ui_enter(ctx) {
-            apply_order = true;
-        }
+    }
+    if !ctx.egui_wants_keyboard_input() && super::dialogs::ui_enter(ctx) {
+        apply_order = true;
     }
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         cancel = true;
@@ -275,7 +292,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let is_builtin = crate::dock::WORKSPACES.contains(&sel_name.as_str());
         ui.horizontal(|ui| {
             ui.label(tr("Name:"));
-            let r = ui.add_enabled(!is_builtin, egui::TextEdit::singleline(&mut draft.rename_text).desired_width(210.0));
+            let r = ui.add_enabled(!is_builtin, egui::TextEdit::singleline(&mut draft.rename_text).id(rename_id).desired_width(210.0));
             a11y::text_input(&r, tr("Name"), &draft.rename_text);
             app.auto.add("dialog.editWorkspaces.renameInput", r.rect, "Name");
 
@@ -318,31 +335,33 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     });
 
     if let Some((old, new)) = rename_req {
-        match crate::menus::invoke(app, ctx, "window.editWorkspaces", json!({"name": old, "rename": new})) {
-            Ok(_) => {
-                if let Some(slot) = draft.order.get_mut(draft.selected) {
-                    *slot = new.clone();
-                }
-                draft.rename_text = new;
+        if let Err(e) = crate::menus::invoke(app, ctx, "window.editWorkspaces", json!({"name": old, "rename": new})) {
+            app.ui.status = e;
+        }
+        // Reconcile the draft even if persistence failed after mutating session state.
+        if !app.ui.saved_workspaces.contains_key(&old) && app.ui.saved_workspaces.contains_key(&new) {
+            if let Some(slot) = draft.order.get_mut(draft.selected) {
+                *slot = new.clone();
             }
-            Err(e) => app.ui.status = e,
+            draft.rename_text = new;
         }
     }
     if let Some(target) = delete_req {
-        match crate::menus::invoke(app, ctx, "window.editWorkspaces", json!({"name": target, "delete": true})) {
-            Ok(_) => {
-                let removed_idx = draft.selected;
-                draft.order.remove(removed_idx);
-                if removed_idx < draft.bar_count {
-                    draft.bar_count = draft.bar_count.saturating_sub(1).max(1);
-                }
-                if draft.order.is_empty() {
-                    draft.order = app.workspace_names();
-                }
-                draft.selected = draft.selected.min(draft.order.len().saturating_sub(1));
-                draft.rename_text = draft.order.get(draft.selected).cloned().unwrap_or_default();
+        if let Err(e) = crate::menus::invoke(app, ctx, "window.editWorkspaces", json!({"name": target, "delete": true})) {
+            app.ui.status = e;
+        }
+        // Reconcile the draft even if persistence failed after mutating session state.
+        if !app.ui.saved_workspaces.contains_key(&target) && !crate::dock::WORKSPACES.contains(&target.as_str()) {
+            let removed_idx = draft.selected;
+            draft.order.remove(removed_idx);
+            if removed_idx < draft.bar_count {
+                draft.bar_count = draft.bar_count.saturating_sub(1).max(1);
             }
-            Err(e) => app.ui.status = e,
+            if draft.order.is_empty() {
+                draft.order = app.workspace_names();
+            }
+            draft.selected = draft.selected.min(draft.order.len().saturating_sub(1));
+            draft.rename_text = draft.order.get(draft.selected).cloned().unwrap_or_default();
         }
     }
 
