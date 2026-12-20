@@ -177,7 +177,11 @@ fn get<'a>(a: &'a Value, k: &str) -> Option<&'a Value> {
 /// fraction, a negative or a non-number is refused, naming the key.
 fn uint_arg(a: &Value, k: &str) -> Result<Option<u64>> {
     get(a, k)
-        .map(|v| effectcraft_engine::cmd::whole_u64(v).ok_or_else(|| Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}"))))
+        .map(|v| {
+            effectcraft_engine::cmd::whole_u64(v).ok_or_else(|| {
+                Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}{}", effectcraft_engine::cmd::inexact_decimal_hint(v)))
+            })
+        })
         .transpose()
 }
 

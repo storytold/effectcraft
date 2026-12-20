@@ -240,7 +240,9 @@ Command params are checked against each command's `params` doc. An unknown key, 
 instead of being ignored.
 
 A key a command reads as a whole number (a count, an index, a frame or a uid such as `prop`) takes `2` and `2.0`
-alike, so a client that writes every number as a double works. A value the key cannot read, such as
+alike, so a client that writes every number as a double works. A number written with a decimal point is accepted
+up to 9007199254740991 (2^53 - 1); a larger id, such as a uid, must be written as an integer (without `.0`), because a
+double can no longer tell it from its neighbours. A value the key cannot read, such as
 `2.5` for a count, `-1` for a count that cannot be negative, `"2"` or `true`, is refused with an
 error that names the command and the key, and nothing changes. Layer, comp and other references keep their own rules. `merge` takes text; a number is
 refused the same way.

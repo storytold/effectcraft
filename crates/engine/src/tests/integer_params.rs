@@ -52,9 +52,35 @@ fn readers_take_whole_numbers_and_refuse_the_rest() {
         assert!(int_p(&p, k).is_err(), "{k}");
     }
     assert_eq!(int_p(&p, "h").unwrap(), None);
-    // Integers past 2^53 keep their exact value.
-    assert_eq!(whole_u64(&json!(9_007_199_254_740_993_u64)), Some(9_007_199_254_740_993));
-    assert_eq!(whole_i64(&json!(-9_007_199_254_740_993_i64)), Some(-9_007_199_254_740_993));
+}
+
+/// A decimal id past 2^53 - 1 may have rounded to a neighbouring id while it was parsed (2^53 + 1
+/// reads as 2^53), so only integer tokens carry such values; small counts keep taking `2.0`.
+#[test]
+fn decimal_numbers_are_exact_only_up_to_two_to_the_53_minus_1() {
+    let safe = 9_007_199_254_740_991_u64; // 2^53 - 1
+    assert_eq!(whole_u64(&json!(safe as f64)), Some(safe));
+    assert_eq!(whole_i64(&json!(safe as f64)), Some(safe as i64));
+    assert_eq!(whole_i64(&json!(-(safe as f64))), Some(-(safe as i64)));
+    for refused in [json!(9_007_199_254_740_992.0_f64), serde_json::from_str::<Value>("9007199254740993.0").unwrap(), json!(1e19)] {
+        assert_eq!(whole_u64(&refused), None, "{refused}");
+        assert_eq!(whole_i64(&refused), None, "{refused}");
+        assert_eq!(whole_i64(&json!(-refused.as_f64().unwrap())), None, "-{refused}");
+    }
+    // The same values written as integer tokens keep their exact value.
+    for n in [safe + 1, safe + 2, u64::MAX] {
+        assert_eq!(whole_u64(&json!(n)), Some(n));
+    }
+    for n in [i64::MAX, i64::MIN, -9_007_199_254_740_993_i64] {
+        assert_eq!(whole_i64(&json!(n)), Some(n));
+    }
+    // The message says why a whole-looking decimal is refused; a plain fraction gets no hint.
+    let p = json!({"id": 9_007_199_254_740_992.0_f64, "frac": 2.5});
+    assert!(uint_p(&p, "id").unwrap_err().to_string().contains("exact only up to 9007199254740991"));
+    assert!(!uint_p(&p, "frac").unwrap_err().to_string().contains("exact only"));
+    // An integer token that is refused (negative for a count) is not told to drop a decimal point.
+    let p = json!({"neg": -9_007_199_254_740_993_i64});
+    assert!(!uint_p(&p, "neg").unwrap_err().to_string().contains("exact only"));
 }
 
 #[test]
@@ -100,7 +126,7 @@ fn a_large_positive_frame_step_cannot_send_the_playhead_backwards() {
     s.execute_checked("comp.settings", json!({"duration": 120})).unwrap();
     s.execute_checked("time.set", json!({"frame": 1800})).unwrap();
     let before = s.time();
-    s.execute_checked("time.step", json!({"frames": 9_223_372_036_854_774_784.0_f64})).unwrap();
+    s.execute_checked("time.step", json!({"frames": 9_223_372_036_854_774_784_i64})).unwrap();
     assert!(s.time() > before);
 }
 

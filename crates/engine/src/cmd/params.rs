@@ -86,16 +86,38 @@ pub(crate) fn merge_p(p: &Value) -> Option<&str> {
     str_p(p, "merge")
 }
 
-/// A JSON number as a `u64`: an integer, or a double with no fraction (`2.0`; JSON has one number
-/// type, and many encoders write every number as a double). `None` for a fraction, a negative, or
-/// anything that is not a number.
-pub fn whole_u64(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(x)).map(|x| x as u64))
+/// The largest whole number a double holds exactly together with its neighbours (2^53 - 1, as
+/// `Number.MAX_SAFE_INTEGER`). 2^53 itself is a double too, but so is 2^53 + 1 once it is parsed
+/// from a decimal, so a decimal at or above 2^53 may already be a different id than the one written.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// A decimal-point number that is whole and at most [`MAX_SAFE_INTEGER`] in size.
+fn safe_whole(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|x| x.fract() == 0.0 && x.abs() <= MAX_SAFE_INTEGER)
 }
 
-/// [`whole_u64`] for a signed key.
+/// A JSON number as a `u64`: an integer (any size, exact), or a double with no fraction (`2.0`;
+/// JSON has one number type, and many encoders write every number as a double) up to 2^53 - 1,
+/// beyond which a double may already have rounded to a neighbouring number. `None` for a fraction,
+/// a negative, a larger double, or anything that is not a number.
+pub fn whole_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| safe_whole(v).filter(|x| *x >= 0.0).map(|x| x as u64))
+}
+
+/// [`whole_u64`] for a signed key (doubles from -(2^53 - 1) to 2^53 - 1).
 pub fn whole_i64(v: &Value) -> Option<i64> {
-    v.as_i64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(x)).map(|x| x as i64))
+    v.as_i64().or_else(|| safe_whole(v).map(|x| x as i64))
+}
+
+/// What to add to the message for a value [`whole_u64`] / [`whole_i64`] refused: a whole double
+/// past 2^53 - 1 reads as a whole number, so the message says why it is refused.
+pub fn inexact_decimal_hint(v: &Value) -> &'static str {
+    match v.as_f64() {
+        Some(x) if v.is_f64() && x.fract() == 0.0 && x.abs() > MAX_SAFE_INTEGER => {
+            " (a number with a decimal point is exact only up to 9007199254740991; write a larger one without it)"
+        }
+        _ => "",
+    }
 }
 
 /// Key `k` of `p` as a count, index or id: `Ok(None)` when it is left out (or `null`), the number
@@ -109,7 +131,7 @@ pub(crate) fn uint_p(p: &Value, k: &str) -> Result<Option<u64>> {
 pub(crate) fn uint_of(v: Option<&Value>, k: &str) -> Result<Option<u64>> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => whole_u64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number of 0 or more, not {v}"))),
+        Some(v) => whole_u64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number of 0 or more, not {v}{}", inexact_decimal_hint(v)))),
     }
 }
 
@@ -117,7 +139,7 @@ pub(crate) fn uint_of(v: Option<&Value>, k: &str) -> Result<Option<u64>> {
 pub(crate) fn int_p(p: &Value, k: &str) -> Result<Option<i64>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => whole_i64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number, not {v}"))),
+        Some(v) => whole_i64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number, not {v}{}", inexact_decimal_hint(v)))),
     }
 }
 
