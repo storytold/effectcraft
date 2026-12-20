@@ -162,11 +162,19 @@ the `release` branch can use and which holds the signing secrets. The jobs that 
 without it and get no secrets. Every secret is optional: a missing one produces an unsigned artifact
 and a warning in the job summary, never a failed build.
 
-After packaging each macOS architecture, the release job runs `packaging/macos/verify.sh --arch <arch>`.
-It checks the DMG, the `EffectCraft.app` inside it (mounted read-only, never launched) and the CLI zip:
-checksum, signature integrity, version, bundle ID and architectures. With the signing secrets it also
-requires Developer ID signatures from `APPLE_TEAM_ID` with the hardened runtime, stapled tickets on the
-DMG and the app, and Gatekeeper's notarized verdict. To check a local build: `packaging/macos/verify.sh --arch aarch64`.
+After packaging, run `packaging/macos/verify.sh` to check the default universal build. If you passed
+`--arch` to `package.sh`, pass the same value to the verifier, as the release job does.
+
+The verifier checks the DMG checksum and signature, mounts it read-only and checks the app and
+Applications link. It checks the app's bundle ID and version, then checks signatures and architectures
+for the app and both copies of the CLI (in the app and the standalone ZIP). It reads the CLI version
+banner in each architecture without running the binaries.
+
+Set `MACOS_SIGN_IDENTITY` to the signing identity used by the build. With a value other than empty or
+`-`, the verifier requires Developer ID signatures, secure timestamps, the hardened runtime on executables
+and a match for `APPLE_TEAM_ID` when supplied. With `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` also
+set, it requires stapled tickets on the DMG and app and Gatekeeper acceptance as notarized for the
+DMG, app and standalone CLI.
 
 | Platform | Secrets |
 |---|---|

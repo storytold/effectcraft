@@ -7,18 +7,16 @@
 #                                                     the version, bundle ID and architectures of
 #                                                     EffectCraft and the bundled effectcraft-cli
 #   $DIST/effectcraft-cli-<version>-macos-<arch>.zip   holds effectcraft-cli for the same
-#                                                     architectures, signature intact
+#                                                     architectures, version and signature intact
 #
 # Usage: packaging/macos/verify.sh [--arch universal|aarch64|x86_64]
 #
-# With a real signing identity and notarization credentials in the environment (the same
-# MACOS_SIGN_IDENTITY / APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID that package.sh uses), the release
-# checks are strict too: the DMG, the app, its bundled CLI and the CLI zip's binary are Developer ID
-# signed by team APPLE_TEAM_ID with the hardened runtime and a secure timestamp; the DMG and the app
-# carry stapled tickets, and Gatekeeper accepts the DMG, the app and the CLI as notarized (for a bare
-# Mach-O, `spctl --assess --type install` looks the ticket up online). Without them (local ad-hoc
-# builds) those checks only warn, matching package.sh. Nothing here reads or prints a secret's value;
-# it only tests whether one is set. No binary is executed (package.sh runs `--version`).
+# MACOS_SIGN_IDENTITY (other than "-") requires Developer ID signatures with a secure timestamp,
+# the hardened runtime on executables and the expected APPLE_TEAM_ID when supplied. If APPLE_ID,
+# APPLE_PASSWORD and APPLE_TEAM_ID are all set too, require stapled tickets on the DMG and app
+# and Gatekeeper's notarized verdict on the DMG, app and standalone CLI. For a bare Mach-O,
+# spctl --assess --type install looks the ticket up online.
+# Local ad-hoc builds still require intact signatures. Neither the app nor either CLI is executed.
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -29,7 +27,7 @@ while [[ $# -gt 0 ]]; do
     --arch)
       [[ $# -ge 2 ]] || { echo "missing --arch value" >&2; exit 2; }
       ARCH="$2"; shift 2 ;;
-    -h | --help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -43,19 +41,23 @@ esac
 DMG="$DIST/effectcraft-$VERSION-macos-$ARCH.dmg"
 CLI_ZIP="$DIST/effectcraft-cli-$VERSION-macos-$ARCH.zip"
 APP_NAME=EffectCraft.app
-STRICT=0
-if [[ "${MACOS_SIGN_IDENTITY:--}" != "-" ]] && [[ -n "${APPLE_ID:-}" ]] && [[ -n "${APPLE_PASSWORD:-}" ]] && [[ -n "${APPLE_TEAM_ID:-}" ]]; then
-  STRICT=1
+SIGNED=0
+NOTARIZED=0
+if [[ "${MACOS_SIGN_IDENTITY:--}" != "-" ]]; then
+  SIGNED=1
+  if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    NOTARIZED=1
+  fi
 fi
 
 FAILED=0
 die() { echo "error: $*" >&2; exit 1; }
 fail() {
-  if [[ "$STRICT" = 1 ]]; then
+  if [[ "$SIGNED" = 1 ]]; then
     echo "error: $*" >&2
     FAILED=1
   else
-    warn "$* (expected without signing secrets)"
+    warn "$* (ad-hoc build)"
   fi
 }
 
@@ -79,17 +81,33 @@ check_archs() {
   [[ "$have" == "$WANT_ARCHS" ]] || die "$1 architectures mismatch (want: $WANT_ARCHS, has: $have)"
 }
 
+# The release CLI embeds the "effectcraft-cli <version>" banner printed by --version.
+# Inspect each signed slice separately, including those this host cannot execute.
+check_cli_version() {
+  local what="$1" path="$2" slice binary banner
+  for slice in $WANT_ARCHS; do
+    binary="$path"
+    if [[ "$ARCH" = universal ]]; then
+      binary="$WORK/cli-slice"
+      lipo "$path" -thin "$slice" -output "$binary"
+    fi
+    banner="$(LC_ALL=C grep -aoE 'effectcraft-cli [0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' "$binary" | sort -u)" \
+      || die "$what ($slice) has no readable version banner"
+    [[ "$banner" == "effectcraft-cli $VERSION" ]] || die "$what ($slice) reports '$banner', expected effectcraft-cli $VERSION"
+  done
+}
+
 # Developer ID, team, hardened runtime and timestamp of one signature (strict checks only warn ad hoc).
 check_release_signature() {
   local what="$1" path="$2" identifier="${3:-}" details
   details="$(codesign -d --verbose=2 "$path" 2>&1)" || die "cannot read the signature of $what"
   grep -E '^(Identifier|CodeDirectory|Authority|Timestamp|TeamIdentifier)[= ]' <<<"$details" || true
-  if [[ -n "$identifier" ]] && ! grep -qx "Identifier=$identifier" <<<"$details"; then
+  if [[ -n "$identifier" ]] && ! grep -Fqx "Identifier=$identifier" <<<"$details"; then
     die "$what has the wrong signing identifier (want $identifier)"
   fi
   grep -q '^Authority=Developer ID Application:' <<<"$details" \
     || fail "$what is not signed with a Developer ID Application identity"
-  [[ -z "${APPLE_TEAM_ID:-}" ]] || grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details" \
+  [[ -z "${APPLE_TEAM_ID:-}" ]] || grep -Fqx "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details" \
     || fail "$what is not signed by team $APPLE_TEAM_ID"
   grep -q '^Timestamp=' <<<"$details" || fail "$what signature has no secure timestamp"
   # The DMG's signature has no code directory flags; executables must have the hardened runtime.
@@ -120,6 +138,12 @@ MOUNT="$WORK/dmg"
 DEVICE=''
 detach() {
   [[ -n "$DEVICE" ]] || return 0
+  # An interrupted or failed attach might not have mounted anything.
+  if [[ "$DEVICE" == "$MOUNT" ]]; then
+    local parent volume
+    parent="$(stat -f %d "$WORK")" && volume="$(stat -f %d "$MOUNT")" || return 1
+    [[ "$parent" != "$volume" ]] || return 0
+  fi
   hdiutil detach "$DEVICE" >/dev/null 2>&1 || hdiutil detach -force "$DEVICE" >/dev/null 2>&1 || return 1
   DEVICE=''
 }
@@ -144,23 +168,28 @@ CLI="$WORK/cli/effectcraft-cli-$VERSION-macos-$ARCH/effectcraft-cli"
 check_archs effectcraft-cli "$CLI"
 codesign --verify --strict --verbose=2 "$CLI"
 check_release_signature "effectcraft-cli (zip)" "$CLI"
-[[ "$STRICT" = 0 ]] || check_notarized "effectcraft-cli (zip)" --type install "$CLI"
+check_cli_version "effectcraft-cli (zip)" "$CLI"
+[[ "$NOTARIZED" = 0 ]] || check_notarized "effectcraft-cli (zip)" --type install "$CLI"
 
 # ---- DMG ---------------------------------------------------------------------------------------
 echo "==> $(basename "$DMG")"
 hdiutil verify -quiet "$DMG" || die "$(basename "$DMG") fails its checksum"
 codesign --verify --strict --verbose=2 "$DMG"
 check_release_signature "the DMG" "$DMG"
-if [[ "$STRICT" = 1 ]]; then
+if [[ "$NOTARIZED" = 1 ]]; then
   retry xcrun stapler validate "$DMG" || fail "no notarization ticket stapled to the DMG"
   check_notarized "the DMG" --type open --context context:primary-signature "$DMG"
 fi
 
 mkdir "$MOUNT"
+# hdiutil accepts the mount point too. Keep it as a fallback across signals and plist errors.
+DEVICE="$MOUNT"
 attached="$(hdiutil attach -readonly -nobrowse -noautoopen -noverify -plist -mountpoint "$MOUNT" "$DMG")" \
   || die "cannot attach $(basename "$DMG")"
-DEVICE="$(plutil -extract system-entities.0.dev-entry raw -o - - <<<"$attached")" \
+device_node="$(plutil -extract system-entities.0.dev-entry raw -o - - <<<"$attached")" \
   || die "cannot find the attached device of $(basename "$DMG")"
+[[ -n "$device_node" ]] || die "empty device name for $(basename "$DMG")"
+DEVICE="$device_node"
 
 # Exactly the app and the drag target; anything else (a second app, a stray file) is a packaging bug.
 entries="$(cd "$MOUNT" && find . -mindepth 1 -maxdepth 1 ! -name '.*' | sed 's|^\./||' | LC_ALL=C sort | paste -sd ' ' -)"
@@ -186,7 +215,8 @@ done
 codesign --verify --strict --deep --verbose=2 "$APP"
 check_release_signature "$APP_NAME" "$APP" ai.storyteller.effectcraft
 check_release_signature "$APP_NAME's effectcraft-cli" "$APP/Contents/MacOS/effectcraft-cli" ai.storyteller.effectcraft-cli
-if [[ "$STRICT" = 1 ]]; then
+check_cli_version "$APP_NAME's effectcraft-cli" "$APP/Contents/MacOS/effectcraft-cli"
+if [[ "$NOTARIZED" = 1 ]]; then
   retry xcrun stapler validate "$APP" || fail "no notarization ticket stapled to $APP_NAME"
   check_notarized "$APP_NAME" --type execute "$APP"
 fi
@@ -195,10 +225,12 @@ detach || die "cannot detach $(basename "$DMG")"
 if [[ "$FAILED" != 0 ]]; then
   die "macOS $ARCH artifacts failed verification"
 fi
-if [[ "$STRICT" = 1 ]]; then
+if [[ "$NOTARIZED" = 1 ]]; then
   result="Developer ID signed by team $APPLE_TEAM_ID (hardened runtime, timestamp), notarized; DMG and app stapled"
+elif [[ "$SIGNED" = 1 ]]; then
+  result="Developer ID signed (hardened runtime, timestamp), notarization not checked"
 else
-  result="signature intact; Developer ID and notarization not required (no signing secrets)"
+  result="signature intact; Developer ID and notarization not required (ad-hoc build)"
 fi
 echo "==> verified $ARCH ($WANT_ARCHS), EffectCraft $VERSION: $result"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
