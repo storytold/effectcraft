@@ -15,10 +15,20 @@ pub fn prepare(flavor: BuildFlavor, args: impl IntoIterator<Item = OsString>) ->
     craft_nightly::prepare_launch(flavor, &crate::profile_root::spec(), args, &StartupOptions::default())
 }
 
-/// Keep the launcher's literal-file boundary for the desktop option parser.
-/// A direct launch already has its original argument list.
+/// Keep the launcher's literal-file boundary for the desktop option parser. ArtCraft Launcher
+/// passes only files after its `--`, with its own per-install root. This repository's Linux
+/// wrappers put the user's own arguments there, with the canonical root or the packaged
+/// `effectcraft-nightly` root, so `--control`, `--demo` and `--home` stay options, as FilmCraft
+/// does. A direct launch already has its original argument list.
 pub fn desktop_args(launch: Launch) -> Vec<OsString> {
-    if launch.has_launcher_separator() { launch.passthrough_args_with_launcher_separator() } else { launch.passthrough_args }
+    let wrapper = cfg!(target_os = "linux") && launch.profile.root().is_some_and(is_wrapper_profile_root);
+    if launch.has_launcher_separator() && !wrapper { launch.passthrough_args_with_launcher_separator() } else { launch.passthrough_args }
+}
+
+/// The profile root a Linux wrapper of this repository starts with: the shared Nightly
+/// template's canonical root, or the packaged launchers' `<data>/effectcraft-nightly`.
+fn is_wrapper_profile_root(root: &Path) -> bool {
+    root.ends_with("effectcraft-nightly") || craft_nightly::canonical_profile_root(crate::profile_root::APP_ID).is_ok_and(|canonical| canonical == root)
 }
 
 #[cfg(test)]
@@ -54,6 +64,19 @@ mod tests {
             let launch = parse(BuildFlavor::Stable, argv.clone()).unwrap();
             assert_eq!(launch.profile, Profile::Stable);
             assert_eq!(launch.passthrough_args, argv);
+        }
+    }
+
+    #[test]
+    fn linux_wrapper_arguments_stay_desktop_options() {
+        let packaged = PathBuf::from(if cfg!(windows) { r"C:\data\effectcraft-nightly" } else { "/data/effectcraft-nightly" });
+        for root in [packaged, canonical_profile_root(APP_ID).unwrap()] {
+            let mut argv = args(&["--launch-profile", "nightly-v1", "--profile-root"]);
+            argv.push(root.clone().into_os_string());
+            argv.extend(args(&["--", "--control", "9877"]));
+            let launch = parse(BuildFlavor::NightlyV1, argv).unwrap();
+            let expected = if cfg!(target_os = "linux") { args(&["--control", "9877"]) } else { args(&["--", "--control", "9877"]) };
+            assert_eq!(super::desktop_args(launch), expected, "{root:?}");
         }
     }
 
