@@ -123,21 +123,37 @@ pub(super) fn validate(project: &mut Project, comps: &[ItemId], root: &ProjectRo
                 }
             }
         }
+        // The linked render keeps the current Proxy Use, so an enabled proxy with pictures is
+        // drawn instead of the footage (`Renderer::proxy_for`). An original that is offline or
+        // outside the project then goes offline here, as in the desktop viewer, instead of
+        // refusing the render. Reads that still need it (audio, effects) find it missing.
+        let proxy_picture = matches!(item.kind, ItemKind::Footage(_)) && item.proxy.as_deref().is_some_and(|px| px.enabled && px.footage.has_video);
         let source = match &mut item.kind {
-            ItemKind::Footage(f) => Some(f),
+            ItemKind::Footage(f) => Some((f, proxy_picture)),
             _ => None,
         };
-        let proxy = item.proxy.as_deref_mut().filter(|px| px.enabled).map(|px| &mut px.footage);
-        for f in source.into_iter().chain(proxy) {
+        let proxy = item.proxy.as_deref_mut().filter(|px| px.enabled).map(|px| (&mut px.footage, false));
+        for (f, optional) in source.into_iter().chain(proxy) {
             if matches!(f.kind, FootageKind::Data | FootageKind::Audio) {
                 continue;
             }
-            if f.missing || f.kind == FootageKind::Model || (f.kind == FootageKind::Sequence && f.sequence.is_empty()) {
+            if f.kind == FootageKind::Model {
                 return Err("missing or unsupported linked footage".into());
             }
-            has_media = true;
-            for file in std::iter::once(&mut f.path).chain(&mut f.sequence) {
-                *file = local_file(&root.paths, file)?;
+            let files = if f.missing || (f.kind == FootageKind::Sequence && f.sequence.is_empty()) {
+                Err("missing or unsupported linked footage".into())
+            } else {
+                std::iter::once(&f.path).chain(&f.sequence).map(|file| local_file(&root.paths, file)).collect::<Result<Vec<_>>>()
+            };
+            match files {
+                Ok(files) => {
+                    has_media = true;
+                    for (file, local) in std::iter::once(&mut f.path).chain(&mut f.sequence).zip(files) {
+                        *file = local;
+                    }
+                }
+                Err(_) if optional => f.missing = true,
+                Err(error) => return Err(error),
             }
         }
     }
@@ -360,6 +376,40 @@ mod tests {
         let later = Checked::new(&source);
         assert!(read(&later, 2).is_some());
         later.check()
+    }
+
+    #[test]
+    fn an_enabled_proxy_stands_in_for_an_offline_original() -> Result<()> {
+        use effectcraft_color::Label;
+        use effectcraft_project::{Comp, LayerSource, Proxy, build};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("linked.ecproj");
+        std::fs::write(dir.path().join("proxy.png"), b"proxy")?;
+        let still = |path: &str| Footage { kind: FootageKind::Still, path: path.into(), has_video: true, width: 32, height: 24, ..Default::default() };
+        let project = |proxy: &str, enabled: bool| {
+            let mut p = Project::default();
+            let mut comp = Comp::new(32, 24, FrameRate::FPS_30, Tick::from_seconds_f64(1.));
+            let plate = p.add_item("Plate", Label::None, None, ItemKind::Footage(still("offline.png")));
+            if let Some(item) = p.item_mut(plate) {
+                item.proxy = Some(Box::new(Proxy { footage: still(proxy), enabled }));
+            }
+            let layer = build::layer(&mut p, &comp, "Plate", LayerSource::Footage { item: plate }, (32, 24), None);
+            comp.layers.push(layer);
+            let comp = p.add_item("Shot", Label::None, None, ItemKind::Comp(comp.into()));
+            (p, comp, plate)
+        };
+        let original = |p: &Project, plate| match p.item(plate).map(|item| &item.kind) {
+            Some(ItemKind::Footage(f)) => f.missing,
+            _ => false,
+        };
+        let (mut p, comp, plate) = project("proxy.png", true);
+        assert!(validate(&mut p, &[comp], &ProjectRoot::new(&path)?)?);
+        assert!(original(&p, plate), "the unused original goes offline");
+        for (proxy, enabled) in [("proxy.png", false), ("missing-proxy.png", true)] {
+            let (mut p, comp, _) = project(proxy, enabled);
+            assert!(validate(&mut p, &[comp], &ProjectRoot::new(&path)?).is_err(), "{proxy} enabled={enabled}");
+        }
+        Ok(())
     }
 
     #[test]
