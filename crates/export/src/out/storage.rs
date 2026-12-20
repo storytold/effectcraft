@@ -878,25 +878,38 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
-    if keep_mode.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        // Match ordinary file creation, capped to exclude world write. On Linux
-        // a directory's default ACL can grant group access despite the umask.
-        builder.permissions(fs::Permissions::from_mode(0o664));
-    }
-    let mut temp = builder.tempfile_in(dir)?;
+    let (mut temp, stage) = stage_log(dir, keep_mode.is_some())?;
+    #[cfg(not(unix))]
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(data)?;
     if let Some(mode) = keep_mode {
         temp.as_file().set_permissions(mode)?;
     }
+    #[cfg(unix)]
+    stage.verify()?;
     if replace_link {
         temp.persist(target)?;
     } else {
         temp.persist_noclobber(target)?;
     }
     Ok(())
+}
+
+// Create with the final directory policy, but keep the file inside an
+// owner-only directory until its complete contents are ready to publish.
+#[cfg(unix)]
+fn stage_log(dir: &Path, preserve_mode: bool) -> io::Result<(tempfile::NamedTempFile, CleanupDir)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stage = CleanupDir::create(dir)?;
+    let mut builder = tempfile::Builder::new();
+    if !preserve_mode {
+        // Linux default ACLs can grant group access despite the umask.
+        builder.permissions(fs::Permissions::from_mode(0o664));
+    }
+    let temp = builder.tempfile_in(&stage.path)?;
+    Ok((temp, stage))
 }
 
 /// Update an existing render log in place, retaining a private recovery copy
@@ -1251,6 +1264,22 @@ mod tests {
         }
         assert!(!fs::symlink_metadata(link).unwrap().file_type().is_symlink());
         assert_eq!(fs::read(reference).unwrap(), b"symlink target stays intact");
+    }
+
+    #[test]
+    fn new_log_stays_private_while_staged_then_publishes_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("RenderLog.txt");
+        let (temp, stage) = stage_log(dir.path(), false).unwrap();
+        assert_eq!(stage.handle.metadata().unwrap().mode() & 0o077, 0);
+        assert_eq!(temp.path().parent(), Some(stage.path.as_path()));
+        drop(temp);
+        drop(stage);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        diagnostic(target.to_str().unwrap(), b"rendered log").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"rendered log");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "only the published log remains");
     }
 
     #[test]

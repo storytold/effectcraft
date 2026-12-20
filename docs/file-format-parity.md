@@ -156,11 +156,23 @@ creation rules determine the actual permissions. Without a default access contro
 On Linux a default ACL takes precedence over the umask. Check the folder’s default
 ACL for group and named account access before rendering sensitive material.
 
-To refresh an existing log, the next renderer needs both read and write access.
-Updating the log preserves its existing permissions. If an update fails, EffectCraft
-tries to restore the previous contents in place. If recovery also fails, check the
-warning for the backup location. If the folder moved, look for the reported backup
-filename in the moved folder and verify its contents before restoring it.
+EffectCraft prepares new Unix logs in an owner-only staging directory until
+publication. A renderer updating an ordinary log in place needs read and write
+access to the file and permission to create a backup in its folder. That update
+preserves the file’s owner, group, mode and ACL.
+
+If the log already has another hard link, EffectCraft replaces the requested
+directory entry. The other names still refer to the old log. On Unix, only the
+mode bits are copied. Check the replacement’s owner, group and ACL before relying
+on its access settings. If a new link is detected at the last check before an
+in-place write, the update is skipped.
+
+A media render can succeed even when the log update fails. If a hard link appears
+during a failed write, EffectCraft refuses to restore through the shared file.
+Both names may show partial contents. The renderer account or an administrator
+should check the warning for the private backup. If the folder moved, look for
+the reported filename in the moved folder. Verify the backup, then restore it
+as a separate file to avoid overwriting other links.
 
 ## Estimate
 
