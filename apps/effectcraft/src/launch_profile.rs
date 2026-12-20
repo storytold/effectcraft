@@ -15,6 +15,12 @@ pub fn prepare(flavor: BuildFlavor, args: impl IntoIterator<Item = OsString>) ->
     craft_nightly::prepare_launch(flavor, &crate::profile_root::spec(), args, &StartupOptions::default())
 }
 
+/// Keep the launcher's literal-file boundary for the desktop option parser.
+/// A direct launch already has its original argument list.
+pub fn desktop_args(launch: Launch) -> Vec<OsString> {
+    if launch.has_launcher_separator() { launch.passthrough_args_with_launcher_separator() } else { launch.passthrough_args }
+}
+
 #[cfg(test)]
 pub fn parse(flavor: BuildFlavor, args: impl IntoIterator<Item = OsString>) -> Result<Launch, ProfileError> {
     craft_nightly::parse_startup(flavor, &crate::profile_root::spec(), args, &StartupOptions::default())
@@ -103,7 +109,8 @@ mod tests {
 
             let launcher_delimited =
                 parse(BuildFlavor::NightlyV1, args(&["--launch-profile", "nightly-v1", "--profile-root", absolute(), "--", flag])).unwrap();
-            assert!(launcher_delimited.is_version_query(), "launcher -- {flag}");
+            assert!(!launcher_delimited.is_version_query(), "launcher -- {flag} is a file");
+            assert_eq!(super::desktop_args(launcher_delimited), args(&["--", flag]));
         }
 
         let not_version = parse(BuildFlavor::NightlyV1, args(&["--launch-profile", "nightly-v1", "--profile-root", absolute(), "--help"])).unwrap();
