@@ -11,6 +11,8 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let add = b_p(p, "add").unwrap_or(false);
     let toggle = b_p(p, "toggle").unwrap_or(false);
+    // The script `selected` setter changes one layer only and leaves the selected property rows alone.
+    let keep_properties = b_p(p, "keepProperties").unwrap_or(false);
     if (toggle || add) && ids.is_empty() {
         // Nothing named to add or toggle (a box released over keyframes only): the selection,
         // property rows included, stays as it is.
@@ -25,7 +27,14 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
                 None => next.push(id),
             }
         }
-        select_layers(&mut s.state, next);
+        if keep_properties {
+            // Rows (and mask points) of a layer the toggle deselects still go with it.
+            s.state.selected_props.retain(|(l, _)| next.contains(l));
+            s.state.selected_vertices.retain(|v| next.contains(&v.layer));
+            s.state.selected_layers = next;
+        } else {
+            select_layers(&mut s.state, next);
+        }
     } else {
         select_only(&mut s.state, ids);
     }

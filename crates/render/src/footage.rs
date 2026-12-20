@@ -85,6 +85,11 @@ pub trait FootageSource: Send + Sync {
     fn audio(&self, _item: ItemId, _footage: &Footage, _t: Tick, _frames: usize, _rate: u32) -> Option<Vec<f32>> {
         None
     }
+    /// [`FootageSource::audio`], failing where the source can't be read instead of answering
+    /// silence. Sources that can't fail keep the default.
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        Ok(self.audio(item, footage, t, frames, rate))
+    }
     /// Auxiliary 3D channels of `item` at source time `t` (multi-layer OpenEXR: depth, IDs,
     /// Cryptomatte, any named channel), with `scale` relative to the file's pixels. `None` when
     /// the footage has none.
@@ -180,6 +185,11 @@ pub trait FootageSource: Send + Sync {
         reads.mark_incomplete();
         f()
     }
+    /// Check the stored movie clock before strict export, including when only sound
+    /// is needed. Unlike the passive status query this may open a source.
+    fn clock_problem(&self, _footage: &Footage) -> Option<String> {
+        None
+    }
     /// Why `footage` shows no picture although its file is there: a read of it failed because
     /// no decoder handles its codec, profile, chroma format or bit depth, or the stream is damaged
     /// (e.g. "H.264 (High 4:2:2) isn't supported by the built-in decoder: ..."). `None` while it
@@ -269,6 +279,9 @@ impl FootageSource for CancellableFootage<'_> {
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
         self.inner.audio(item, footage, t, frames, rate)
     }
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        self.inner.try_audio(item, footage, t, frames, rate)
+    }
     // (decoding channels is a read like a frame's: called off with the render, between batches)
     fn aux(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<effectcraft_raster::AuxChannels>> {
         self.read(|| self.inner.aux(item, footage, t))
@@ -330,6 +343,9 @@ impl FootageSource for CancellableFootage<'_> {
     /// Runs `f` with the inner source, collecting the files it reads into `reads`.
     fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
         self.inner.recording(reads, f)
+    }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        self.inner.clock_problem(footage)
     }
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)

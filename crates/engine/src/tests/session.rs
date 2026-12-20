@@ -685,7 +685,7 @@ fn params_docs_parse() {
 fn execute_checked_rejects_unknown_params() {
     let mut s = demo();
     let e = s.execute_checked("layer.select", json!({"index": 2})).unwrap_err().to_string();
-    assert!(e.contains("`index`") && e.contains("layers, add, toggle"), "{e}");
+    assert!(e.contains("`index`") && e.contains("layers, add, toggle, keepProperties"), "{e}");
     s.execute_checked("layer.select", json!({"layers": ["#2"]})).unwrap();
     assert_eq!(s.state.selected_layers.len(), 1);
     // Aliases and always-accepted keys.

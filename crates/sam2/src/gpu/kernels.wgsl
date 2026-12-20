@@ -40,14 +40,13 @@ const MM_LD: u32 = 17u;
 var<workgroup> ta: array<vec4<f32>, 272>;
 var<workgroup> tb: array<vec4<f32>, 272>;
 
-// The split of k workgroup z covers: (first k, end k, batch index).
+// The split of k workgroup z covers: (first k, end k, batch index). One return: the loop around the barriers runs over
+// this range, and FXC (DirectX 12) rejects the kernel when the range comes from a function with an early return (X3663).
 fn mm_range(z: u32) -> vec3<u32> {
     let k = u(2u);
     let splits = max(u(17u), 1u);
-    if (splits == 1u) { return vec3<u32>(0u, k, z); }
-    let s = z % splits;
-    let k0 = s * u(18u);
-    return vec3<u32>(k0, min(k, k0 + u(18u)), z / splits);
+    let k0 = (z % splits) * u(18u);
+    return vec3<u32>(k0, select(min(k, k0 + u(18u)), k, splits == 1u), z / splits);
 }
 
 // Thread tid's share of the tiles: (k, group of 4 rows or columns), ordered so that threads next to each other

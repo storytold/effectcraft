@@ -709,7 +709,12 @@ fn agent_scope(root: &std::path::Path) -> Arc<control::AgentScope> {
     let gate_inside = inside.clone();
     let gate: effectcraft_engine::CommandGate =
         Arc::new(move |_: &mut Session, _: &str, params: &serde_json::Value| params.get("path").and_then(|p| p.as_str()).map_or(Ok(()), &gate_inside));
-    Arc::new(control::AgentScope { gate, check_write: Box::new(inside), folders: json!({"write_folder": root}), footage: Arc::new(|f| f) })
+    Arc::new(control::AgentScope {
+        gate,
+        check_write: Box::new(inside),
+        folders: json!({"write_folder": root}),
+        footage: effectcraft_engine::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|s| s) },
+    })
 }
 
 /// Queues an agent's request with `scope`; its reply.
@@ -739,7 +744,8 @@ fn a_project_an_agent_opens_reads_footage_through_its_folders_and_the_persons_ne
     let confined: Arc<dyn effectcraft_engine::render::FootageSource> = Arc::new(effectcraft_engine::render::NoFootage);
     let wrapped = confined.clone();
     let mut scope = Arc::into_inner(agent_scope(agent_dir.path())).unwrap();
-    scope.footage = Arc::new(move |_| wrapped.clone());
+    scope.footage.source = Arc::new(move |_| wrapped.clone());
+    let recovery = scope.footage.recovery.clone();
     let scope = Arc::new(scope);
     let open = json!({"command": "file.open", "params": {"path": project.to_string_lossy()}});
     let reply = send_agent(&mut app, &scope, "engine.execute", open.clone());
@@ -747,14 +753,17 @@ fn a_project_an_agent_opens_reads_footage_through_its_folders_and_the_persons_ne
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
     assert!(Arc::ptr_eq(&app.session.footage, &confined), "the agent's project reads footage outside its folders");
     assert!(app.session.agent_footage.is_none(), "the agent's footage wrapper outlived its request");
+    assert!(Arc::ptr_eq(app.session.project_recovery.as_ref().unwrap(), &recovery));
     // Reverting it, as the reload after the file changed on disk does, keeps the agent's limits.
     app.session.execute("file.revert", json!({})).unwrap();
     assert!(Arc::ptr_eq(&app.session.footage, &confined), "reloading the agent's project dropped its footage limits");
+    assert!(Arc::ptr_eq(app.session.project_recovery.as_ref().unwrap(), &recovery));
     // The person opens a project: its footage is read as before.
     let reply = send(&mut app, "engine.execute", open);
     hidden_tick(&mut app, &ctx, &frame);
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
     assert!(Arc::ptr_eq(&app.session.footage, &own), "the person's project reads footage through the agent's folders");
+    assert!(app.session.project_recovery.is_none());
 }
 
 #[test]

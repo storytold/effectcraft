@@ -1246,6 +1246,28 @@ fn property_selected_false_preserves_other_property_and_key_selections() {
 }
 
 #[test]
+fn layer_selected_keeps_properties_selected_on_other_layers() {
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Rows", 64, 64, 1, 1, 10);
+        c.openInViewer();
+        var a = c.layers.addSolid([1, 0, 0], "A", 8, 8, 1);
+        var b = c.layers.addSolid([0, 1, 0], "B", 8, 8, 1);
+        app.run("edit.deselectAll", {});
+        a.transform.opacity.selected = true;
+        b.selected = true;
+        var states = [[c.selectedProperties.length, a.selected, b.selected]];
+        b.selected = false;
+        states.push([c.selectedProperties.length, a.selected, b.selected]);
+        states;
+        "#,
+    );
+    assert_eq!(out.result, json!([[1, true, true], [1, true, false]]));
+}
+
+#[test]
 fn group_selected_false_deselects_masks_and_effects() {
     let mut s = session();
     let out = ok(

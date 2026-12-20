@@ -10,7 +10,7 @@ by the pinned egui dependency, are reproduced in [`NOTICE`](NOTICE), which every
 
 ## Windows file operations
 
-[`winx` 0.36.4](https://crates.io/crates/winx/0.36.4) by Jakub Konka and Dan Gohman
+[`winx` 0.36.5](https://crates.io/crates/winx/0.36.5) by Jakub Konka and Dan Gohman
 is used under Apache-2.0 WITH LLVM-exception for directory cleanup by handle.
 See [`NOTICE`](NOTICE) and [`LICENSE-APACHE`](LICENSE-APACHE).
 
@@ -185,6 +185,18 @@ under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt). Forks and 
 |---|---|---|---|
 | `crates/media/tests/fixtures/pce61-ffmpeg.aac-fixture` | Dylan M. Taylor | Original sine waves; reproducible recipe in `crates/media/tests/fixtures/README.md` | MIT OR Apache-2.0 |
 | `crates/media/tests/fixtures/monochrome-av1.mkv` | Terra854 | Original grayscale ramps from `crates/media/tests/fixtures/generate-monochrome-av1.sh` | MIT OR Apache-2.0 |
+
+## Native footage recovery
+
+The native recovery reader uses [libc](https://github.com/rust-lang/libc) on Unix.
+On Windows it checks file identity with [winapi-util](https://github.com/BurntSushi/winapi-util) (MIT).
+Confined automation opens files through [cap-std and cap-primitives](https://github.com/bytecodealliance/cap-std).
+Their dependencies include [ambient-authority](https://github.com/sunfishcode/ambient-authority),
+[fs-set-times](https://github.com/bytecodealliance/fs-set-times), [io-extras](https://github.com/sunfishcode/io-extras),
+[io-lifetimes](https://github.com/sunfishcode/io-lifetimes), [ipnet](https://github.com/krisprice/ipnet),
+[maybe-owned](https://github.com/rustonaut/maybe-owned) and [rustix-linux-procfs](https://github.com/sunfishcode/rustix-linux-procfs).
+These crates are used under Apache-2.0. On Windows, [winx](https://github.com/sunfishcode/winx) uses
+Apache-2.0 WITH LLVM-exception. See [NOTICE](NOTICE) and [LICENSE-APACHE](LICENSE-APACHE).
 
 ## Audio output
 

@@ -15,16 +15,27 @@ use super::fnv;
 pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String> {
     let pipe = Pipe::of(&p.settings);
     let tone_mapped = |item: ItemId| matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if pipe.hlg_to_sdr(f).is_some());
+    let picture_clock = |item: ItemId| matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock);
     let src = match &layer.source {
         LayerSource::Footage { item } | LayerSource::Solid { item } | LayerSource::Comp { item } => match p.item(*item).map(|i| &i.kind) {
-            // Earlier releases never marked a profile as read from the file (only an ACES
-            // OpenEXR gets one), so no key of theirs is for frames decoded with one.
-            Some(ItemKind::Footage(f)) if f.color_profile_detected => return vec![],
+            // Old keys used the original MPEG index and never applied a colour profile read
+            // from the file (earlier releases never marked one as read; only an ACES OpenEXR
+            // gets one). Neither change can reuse those frames.
+            Some(ItemKind::Footage(f)) if f.mpeg_picture_clock || f.color_profile_detected => return Vec::new(),
             // Those releases had no Tone Map HDR to SDR. While it converts HLG footage for SDR,
             // as the layer's source or in its precomp at any depth, the frames are other than
-            // theirs, so none of their keys is kept.
+            // theirs, so none of their keys is kept. A precomp holding picture-clock footage is
+            // likewise other pictures than the indexed ones those keys were made from, however
+            // alike its size, rate and duration stay. A precomp with Essential media overrides
+            // is likewise undescribed here: the text below is its size, rate and duration only,
+            // and the picture-clock guard walks ordinary layer sources, so a retained key would
+            // still match after an override swapped in other footage, picture-clock or indexed.
             Some(ItemKind::Footage(_)) if tone_mapped(*item) => return Vec::new(),
-            Some(ItemKind::Comp(_)) if p.comp_any_source(*item, |s| s.item().is_some_and(tone_mapped)) => return Vec::new(),
+            Some(ItemKind::Comp(_))
+                if super::has_media_overrides(p, layer) || p.comp_any_source(*item, |s| s.item().is_some_and(|i| tone_mapped(i) || picture_clock(i))) =>
+            {
+                return Vec::new();
+            }
             Some(ItemKind::Footage(f)) => {
                 let mut out = Vec::with_capacity(4);
                 for missing in [false, true] {
@@ -415,6 +426,7 @@ impl std::fmt::Debug for FootageText<'_> {
             dolby_vision: _,
             markers,
             placed_page,
+            mpeg_picture_clock: _,
         } = self.f;
         let mut d = out.debug_struct("Footage");
         d.field("path", path)
@@ -471,6 +483,86 @@ fn signature_with_source(p: &Project, comp: ItemId, layer: &Layer, src: &str) ->
 mod tests {
     use super::*;
     use effectcraft_project::build::Ids;
+
+    /// A precomp whose footage (nested a precomp deep) uses the MPEG picture clock shows other
+    /// pictures than the indexed ones a legacy key was made from: no legacy signature is kept
+    /// for the precomp layer, though its size, rate and duration are unchanged. The same
+    /// precomp on indexed timing keeps its legacy signature.
+    #[test]
+    fn a_precomp_on_the_picture_clock_keeps_no_legacy_signature() {
+        use std::sync::Arc;
+
+        use effectcraft_project::{Comp, build};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let mut p = Project::default();
+        let footage =
+            p.add_item("clip.mpg", effectcraft_color::Label::None, None, ItemKind::Footage(Footage { path: "clip.mpg".into(), ..Default::default() }));
+        let comp = |p: &mut Project, name: &str| {
+            p.add_item(
+                name,
+                effectcraft_color::Label::None,
+                None,
+                ItemKind::Comp(Arc::new(Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(2.0)))),
+            )
+        };
+        let inner = comp(&mut p, "Inner");
+        let outer = comp(&mut p, "Outer");
+        let main = comp(&mut p, "Main");
+        let add_layer = |p: &mut Project, comp: ItemId, source: LayerSource| {
+            let c = p.comp(comp).cloned().unwrap();
+            let layer = build::layer(p, &c, "layer", source, (320, 180), None);
+            let mut c = c;
+            c.layers.insert(0, layer);
+            p.item_mut(comp).unwrap().kind = ItemKind::Comp(Arc::new(c));
+        };
+        add_layer(&mut p, inner, LayerSource::Footage { item: footage });
+        add_layer(&mut p, outer, LayerSource::Comp { item: inner });
+        add_layer(&mut p, main, LayerSource::Comp { item: outer });
+        let layer = p.comp(main).unwrap().layers.first().unwrap().clone();
+        assert!(!signatures(&p, main, &layer).is_empty(), "indexed footage in a precomp keeps its legacy signature");
+        let ItemKind::Footage(f) = &mut p.item_mut(footage).unwrap().kind else { panic!("footage") };
+        f.mpeg_picture_clock = true;
+        assert!(signatures(&p, main, &layer).is_empty(), "picture-clock footage in a precomp kept a legacy signature");
+    }
+
+    /// A precomp whose Essential media override swaps the nested clip: a legacy signature
+    /// is the precomp's size, rate and duration only, so it cannot describe the swap,
+    /// indexed or picture-clock. No legacy candidate is kept once an override is set;
+    /// the same precomp without one keeps its legacy signature.
+    #[test]
+    fn a_precomp_with_an_essential_media_override_keeps_no_legacy_signature() {
+        use serde_json::json;
+
+        use crate::Session;
+
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16})).unwrap();
+        let inner = s.active_comp_id().unwrap();
+        let (original, replacement) = s
+            .edit("import media", None, |p, _| {
+                let mut add = |path: &str| {
+                    let f = Footage { path: path.into(), width: 16, height: 16, has_video: true, ..Default::default() };
+                    p.add_item(path, effectcraft_color::Label::None, None, ItemKind::Footage(f))
+                };
+                Ok((add("original.png"), add("replacement.png")))
+            })
+            .unwrap();
+        let child = s.execute("layer.addItem", json!({"item": original.0})).unwrap()["layer"].as_u64().unwrap();
+        let control = s.execute("essential.addMedia", json!({"layer": child})).unwrap()["control"].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Outer", "width": 16, "height": 16})).unwrap();
+        let outer = s.active_comp_id().unwrap();
+        let instance = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+        let layer = |s: &Session| s.project.comp(outer).unwrap().layer(effectcraft_project::LayerId(instance)).unwrap().clone();
+        assert!(!signatures(&s.project, outer, &layer(&s)).is_empty(), "a precomp without an override keeps its legacy signature");
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        assert!(signatures(&s.project, outer, &layer(&s)).is_empty(), "an indexed Essential media override kept a legacy signature");
+        // The swapped-in footage on the picture clock is rejected for the same reason:
+        // the legacy guard walks ordinary layer sources only and never sees it.
+        let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
+        f.mpeg_picture_clock = true;
+        assert!(signatures(&s.project, outer, &layer(&s)).is_empty(), "a picture-clock Essential media override kept a legacy signature");
+    }
 
     fn instance(effect: &str, size: [f64; 2]) -> PropGroup {
         let spec = effectcraft_effects::find(effect).unwrap();
