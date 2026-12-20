@@ -260,11 +260,19 @@ fn start_helpers_when(s: &mut Session, opted_in: bool) -> Vec<String> {
     if !opted_in || s.helpers.is_none() {
         return Vec::new();
     }
-    scan_helpers(s)
+    scan_results(s)
 }
 
 /// Scan only the installed helper locations after an explicit user request.
 pub fn scan_helpers(s: &mut Session) -> Vec<String> {
+    let errors = scan_results(s);
+    for error in &errors {
+        log::warn!("EffectCraft helper: {error}");
+    }
+    errors
+}
+
+fn scan_results(s: &mut Session) -> Vec<String> {
     match s.execute("effect.helpers.scan", serde_json::json!({})) {
         Ok(r) => r["errors"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap_or("error").to_string()).collect(),
         Err(e) => vec![e.to_string()],

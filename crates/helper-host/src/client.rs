@@ -662,16 +662,20 @@ impl EffectPlugin for HelperEffect {
     }
 
     fn padding(&self, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], instance_key: u64) -> u32 {
-        if !self.padding || blocklist::is_blocked(&self.manifest.id) {
-            return 0;
-        }
-        match self.helper.padding(&self.manifest.id, params, time, scale, layer_size, instance_key) {
+        match self.try_padding(params, time, scale, layer_size, instance_key) {
             Ok(p) => p,
             Err(e) => {
                 log::warn!("helper effect `{}`: padding: {e}", self.manifest.id);
                 0
             }
         }
+    }
+
+    fn try_padding(&self, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], instance_key: u64) -> Result<u32, String> {
+        if !self.padding || blocklist::is_blocked(&self.manifest.id) {
+            return Ok(0);
+        }
+        self.helper.padding(&self.manifest.id, params, time, scale, layer_size, instance_key)
     }
 
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<(), String> {

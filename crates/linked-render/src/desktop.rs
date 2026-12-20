@@ -37,10 +37,11 @@ fn initialize(s: &mut Session, requested: bool) -> Result<(), String> {
     }
     registry.plugins.get_or_insert_with(|| plugins(s));
     if requested || std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1") {
-        let errors = registry.helpers.get_or_insert_with(|| effectcraft_host::scan_helpers(s));
-        if requested && !errors.is_empty() {
-            return Err(errors.join("\n"));
-        }
+        registry.helpers.get_or_insert_with(|| {
+            // A scan can load some helpers and fail on others. An unrelated
+            // helper must not prevent a composition using available effects.
+            effectcraft_host::scan_helpers(s)
+        });
     }
     Ok(())
 }
@@ -125,7 +126,10 @@ mod tests {
             &self.0
         }
         fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
-            Err("test helper unavailable".into())
+            if self.0.id.ends_with("padding") { Ok(()) } else { Err("test helper unavailable".into()) }
+        }
+        fn try_padding(&self, _: &PluginParams, _: f64, _: f64, _: [f64; 2], _: u64) -> Result<u32, String> {
+            if self.0.id.ends_with("padding") { Err("failed padding".into()) } else { Ok(0) }
         }
     }
 
@@ -178,19 +182,21 @@ mod tests {
         assert!(Footage::open_trusted(&path, id, &approved).is_err());
         assert!(validate_trusted_selection(&path, &[id], &approved).is_err());
 
-        let manifest = serde_json::from_value(json!({"id":"org.test.broken","api":1,"name":"Broken","category":"Test"}))?;
-        let spec = register_plugin(Arc::new(Broken(manifest)))?;
-        let (p, id) = project(spec.id)?;
-        let saved = p.to_json();
-        std::fs::write(&path, &saved)?;
-        assert!(Footage::open(&path, id).is_err());
-        let mut trusted = Footage::open_trusted(&path, id, saved.as_bytes())?;
-        let error = trusted.render_cpu(Tick::ZERO).expect_err("failed plug-in returned an unchanged frame");
-        assert!(error.contains("test helper unavailable"), "{error}");
-        let missing = saved.replace(spec.id, "org.test.missing");
-        std::fs::write(&path, &missing)?;
-        let error = validate_trusted_selection(&path, &[id], missing.as_bytes()).expect_err("effect missing");
-        assert!(error.contains("org.test.missing"), "{error}");
+        for (name, expected_error) in [("org.test.broken", "test helper unavailable"), ("org.test.padding", "failed padding")] {
+            let manifest = serde_json::from_value(json!({"id":name,"api":1,"name":"Broken","category":"Test"}))?;
+            let spec = register_plugin(Arc::new(Broken(manifest)))?;
+            let (p, id) = project(spec.id)?;
+            let saved = p.to_json();
+            std::fs::write(&path, &saved)?;
+            assert!(Footage::open(&path, id).is_err());
+            let mut trusted = Footage::open_trusted(&path, id, saved.as_bytes())?;
+            let error = trusted.render_cpu(Tick::ZERO).expect_err("failed plug-in returned an unchanged frame");
+            assert!(error.contains(expected_error), "{error}");
+            let missing = saved.replace(spec.id, "org.test.missing");
+            std::fs::write(&path, &missing)?;
+            let error = validate_trusted_selection(&path, &[id], missing.as_bytes()).expect_err("effect missing");
+            assert!(error.contains("org.test.missing"), "{error}");
+        }
         Ok(())
     }
 }
