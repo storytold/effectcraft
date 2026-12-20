@@ -318,10 +318,16 @@ pub fn search(s: &Session, query: &str, limit: usize) -> Vec<Hit> {
 /// [`search`] against an explicit layer profile (for commands given `layers`, `layer` or
 /// `comp` instead of using the current selection).
 pub fn search_for(s: &Session, profile: SelectedProfile, query: &str, limit: usize) -> Vec<Hit> {
+    let mut hits = search_ranked_for(s, profile, query);
+    hits.truncate(limit.clamp(1, 200));
+    hits
+}
+
+/// Every ranked candidate, untruncated, so visibility filtering can run before a result limit.
+fn search_ranked_for(s: &Session, profile: SelectedProfile, query: &str) -> Vec<Hit> {
     if !profile.any {
         return Vec::new();
     }
-    let limit = limit.clamp(1, 200);
     let q = query.trim();
     let settings: &Settings = &s.launcher;
     let mut hits: Vec<Hit> = Vec::new();
@@ -351,7 +357,6 @@ pub fn search_for(s: &Session, profile: SelectedProfile, query: &str, limit: usi
         }
     }
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.target.cmp(&b.target)));
-    hits.truncate(limit);
     hits
 }
 
@@ -359,7 +364,7 @@ pub fn search_for(s: &Session, profile: SelectedProfile, query: &str, limit: usi
 /// agent sees only presets inside its read roots). Filtering happens before the limit, so hidden
 /// presets do not crowd out visible results.
 pub fn search_visible_for(s: &mut Session, profile: SelectedProfile, query: &str, limit: usize) -> Vec<Hit> {
-    let mut hits = search_for(s, profile, query, 200);
+    let mut hits = search_ranked_for(s, profile, query);
     hits.retain(|h| match &h.target {
         Target::UserPreset(path) => s.check_gate("anim.applyPreset", &json!({"path": path})).is_ok(),
         _ => true,

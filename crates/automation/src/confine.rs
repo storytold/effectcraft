@@ -879,7 +879,7 @@ fn keys_of(table: &[(&str, &'static [&'static str])], id: &str) -> Option<&'stat
     table.iter().find(|(c, _)| *c == id).map(|(_, k)| *k)
 }
 
-fn has_reference(v: &Value) -> bool {
+pub(crate) fn has_reference(v: &Value) -> bool {
     match v {
         Value::String(s) => s.starts_with('$'),
         Value::Array(a) => a.iter().any(has_reference),

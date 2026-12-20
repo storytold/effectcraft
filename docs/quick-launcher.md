@@ -101,7 +101,8 @@ folders. `quickLauncher.apply` checks a user preset path, whether given directly
 `target`, resolved from a query or replayed from a favorite, against the read roots. Search and
 settings hide user presets and favorites outside those roots, and a favorite or its shortcut cannot
 be bound to a user preset outside them; `app.quickLauncher` with `favorite` resolves the favorite
-before applying so the same check applies.
+before applying so the same check applies. Nested `engine.batch` steps get the same authorization
+and response filtering.
 
 The code lives in `crates/engine/src/launcher/`, `crates/engine/src/cmd/launcher.rs` and
 `crates/ui-egui/src/panels/launcher.rs`.

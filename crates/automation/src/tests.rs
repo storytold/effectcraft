@@ -2392,6 +2392,49 @@ fn confined_quick_launcher_target_resolution_checks_the_clients_read_roots() {
         b.exec("quickLauncher.favorite", json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}})).is_err(),
         "an explicit relative favorite target is refused too"
     );
+    // A favorite wins over a competing query: only the checked favorite target is applied.
+    assert_eq!(b.exec("quickLauncher.apply", json!({"favorite": 1, "query": "outside"})).unwrap()["name"], "Gaussian Blur");
+    // Client visibility filtering runs before the requested result limit.
+    let limited = b.exec("quickLauncher.search", json!({"query": "", "limit": 1})).unwrap();
+    assert_eq!(limited["hits"].as_array().map(Vec::len), Some(1), "{limited}");
+    assert_eq!(limited["hits"][0]["target"]["type"], "effect", "{limited}");
+    // setSettings returns the same filtered settings shape as settings.
+    let set = b.exec("quickLauncher.setSettings", json!({})).unwrap();
+    assert!(set["settings"]["favorites"].as_array().is_none_or(|f| f.iter().all(|f| f["target"]["type"] != "userPreset")), "{set}");
+    // Nested batch steps get the same authorization and response filtering.
+    assert!(
+        b.exec("engine.batch", json!({"steps": [{"command": "quickLauncher.setFavoriteShortcut", "params": {"index": 0, "keys": "Alt+Shift+8"}}]})).is_err(),
+        "a batch can't bind a shortcut to a preset outside the roots"
+    );
+    assert!(
+        b.exec("engine.batch", json!({"steps": [{"command": "quickLauncher.favorite", "params": {"query": "outside", "value": true}}]})).is_err(),
+        "a batch can't favorite a preset outside the roots"
+    );
+    assert!(
+        b.exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.settings"},
+                {"command": "quickLauncher.apply", "params": {"favorite": "$1.favorites.0.index"}}
+            ]})
+        )
+        .is_err(),
+        "a batch can't resolve a favorite from a $N reference while confined"
+    );
+    let batch = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.apply", "params": {"favorite": 1, "query": "outside"}},
+                {"command": "quickLauncher.search", "params": {"query": "", "limit": 1}},
+                {"command": "quickLauncher.settings"}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(batch["results"][0]["name"], "Gaussian Blur", "{batch}");
+    assert_eq!(batch["results"][1]["hits"].as_array().map(Vec::len), Some(1), "{batch}");
+    assert_eq!(batch["results"][1]["hits"][0]["target"]["type"], "effect", "{batch}");
+    assert_eq!(batch["results"][2]["favorites"].as_array().map(Vec::len), Some(1), "{batch}");
     // Ordinary favorites and queries still resolve and apply inside the roots.
     assert_eq!(b.exec("quickLauncher.apply", json!({"favorite": 1})).unwrap()["name"], "Gaussian Blur");
     assert_eq!(b.exec("quickLauncher.apply", json!({"query": "gaussian blur"})).unwrap()["name"], "Gaussian Blur");
