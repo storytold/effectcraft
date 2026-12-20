@@ -102,7 +102,7 @@ pub(crate) fn signal_curve(transfer: craft_color::Transfer) -> Option<craft_colo
 /// ([`signal_curve`]), which a [`FloatCurve::Signal`] read uses; else, and for other reads, the
 /// footage's float encoding applies.
 pub(crate) enum PixelsRef<'a> {
-    Nv12(&'a VideoFrame),
+    Resident(&'a VideoFrame),
     Rgba8(&'a [u8]),
     RgbaF32 { pixels: &'a [f32], curve: Option<craft_color::Transfer> },
     Yuv8 { planes: [&'a [u8]; 3], chroma: Chroma, alpha: Option<&'a [u8]> },
@@ -120,7 +120,6 @@ pub(crate) struct FrameView<'a> {
 impl<'a> From<&'a VideoFrame> for FrameView<'a> {
     fn from(f: &'a VideoFrame) -> Self {
         let data = match &f.data {
-            PixelData::Nv12(_) => PixelsRef::Nv12(f),
             PixelData::Rgba8(d) => PixelsRef::Rgba8(d),
             PixelData::RgbaF32(d) => PixelsRef::RgbaF32 { pixels: d, curve: None },
             PixelData::Yuv8 { planes, chroma, alpha } => {
@@ -129,6 +128,8 @@ impl<'a> From<&'a VideoFrame> for FrameView<'a> {
             PixelData::Yuv16 { planes, chroma, bits, alpha } => {
                 PixelsRef::Yuv16 { planes: [&planes[0], &planes[1], &planes[2]], chroma: *chroma, bits: *bits, alpha: alpha.as_deref().map(|a| &a[..]) }
             }
+            // FilmCraft resolves its device-backed formats through cpu_pixels.
+            _ => PixelsRef::Resident(f),
         };
         FrameView { width: f.width, height: f.height, data, matrix: f.color.matrix, range: f.color.range }
     }
@@ -184,7 +185,7 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
     }
     match f.data {
         // Only a CPU image request needs pixels from a device-resident frame.
-        PixelsRef::Nv12(frame) => {
+        PixelsRef::Resident(frame) => {
             let cpu = frame.cpu_pixels().map_err(crate::MediaError::Decode)?;
             return frame_to_image_in(&cpu, op, img.data);
         }
@@ -231,7 +232,7 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
             PixelsRef::Yuv8 { planes, chroma, alpha } => {
                 convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op, quantize_px_u8)
             }
-            PixelsRef::Nv12(_) | PixelsRef::RgbaF32 { .. } | PixelsRef::Yuv16 { .. } => return None,
+            PixelsRef::Resident(_) | PixelsRef::RgbaF32 { .. } | PixelsRef::Yuv16 { .. } => return None,
         }
     }
     Some(Frame8 { width: f.width, height: f.height, rgba: px.into_flattened() })

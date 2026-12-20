@@ -17,10 +17,13 @@ effectcraft-color = { workspace = true }
 effectcraft-effects = { workspace = true }
 effectcraft-engine = { workspace = true }
 effectcraft-gpu = { workspace = true }
+effectcraft-host = { workspace = true }
 effectcraft-media = { workspace = true }
+effectcraft-model = { workspace = true }
 effectcraft-project = { workspace = true }
 effectcraft-render = { workspace = true }
 effectcraft-time = { workspace = true }
+serde_json = { workspace = true }
 wgpu = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

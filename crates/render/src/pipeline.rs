@@ -196,6 +196,7 @@ impl<'a> Renderer<'a> {
             project,
             footage,
             expr: None,
+            plugin_error: None,
             opts,
             cache: None,
             reads: None,

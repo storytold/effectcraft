@@ -2,11 +2,13 @@
 //! chooses a project and composition. No transport or presentation code lives here.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod desktop;
 mod footage;
 mod media;
 pub mod template;
 
-pub use footage::{CompositionEntry, Footage, catalog, validate_selection};
+pub use desktop::{scan_desktop_helpers, stop_desktop_helpers};
+pub use footage::{CompositionEntry, Footage, catalog, catalog_snapshot, validate_selection, validate_trusted_selection};
 
 use effectcraft_engine::Session;
 use effectcraft_gpu::Gpu;
@@ -72,9 +74,6 @@ fn check_graph(project: &Project, id: ItemId, depth: usize, limits: &wgpu::Limit
     {
         return Err("linked composition exceeds the shared device limits".into());
     }
-    if comp.pixel_aspect != 1.0 {
-        return Err("linked compositions require square pixels".into());
-    }
     seen.insert(id, None);
     let mut height = 0;
     for layer in comp.layers.iter() {
@@ -92,15 +91,30 @@ struct Snapshot {
     project: Project,
 }
 
+/// Maximum size of one desktop project, including its embedded assets.
+pub const DESKTOP_PROJECT_BYTES: usize = 128 << 20;
+
 impl Snapshot {
     fn read(path: &Path, expected: Option<&[u8]>) -> Result<Self, String> {
+        Self::read_bounded(path, expected, false)
+    }
+
+    fn read_bounded(path: &Path, expected: Option<&[u8]>, desktop: bool) -> Result<Self, String> {
+        let max_mib = if desktop { (DESKTOP_PROJECT_BYTES >> 20) as u64 } else { 16 };
         let root = media::ProjectRoot::new(path).map_err(|e| e.to_string())?;
-        let text = root.read_project(path, 16).map_err(|e| e.to_string())?;
+        let text = root.read_project(path, max_mib).map_err(|e| e.to_string())?;
         // Compare the buffer that goes to the parser, not a second read of the path.
         if expected.is_some_and(|bytes| bytes != text.as_bytes()) {
             return Err("linked project changed before export".into());
         }
-        let (project, repairs) = Project::from_json_repaired(&text).map_err(|e| e.to_string())?;
+        let json;
+        let parsed = if desktop && effectcraft_engine::xml_project::is_xml(&text) {
+            json = effectcraft_engine::xml_project::from_xml(&text)?;
+            &json
+        } else {
+            &text
+        };
+        let (project, repairs) = Project::from_json_repaired(parsed).map_err(|e| e.to_string())?;
         if !repairs.is_empty() {
             return Err("linked project needs repair".into());
         }
@@ -112,28 +126,38 @@ struct Scene {
     id: ItemId,
     extent: [u32; 2],
     session: Session,
+    desktop: bool,
 }
 
 impl Scene {
     fn load(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits) -> Result<Self, String> {
-        Self::load_checked(path, selected, limits, None)
+        Self::load_checked(path, selected, limits, Input::Restricted(None))
     }
 
-    fn load_checked(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits, expected: Option<&[u8]>) -> Result<Self, String> {
-        let Snapshot { root, project, .. } = Snapshot::read(path, expected)?;
-        Self::from_project(root, project, selected, limits)
+    fn load_checked(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits, input: Input<'_>) -> Result<Self, String> {
+        let Snapshot { root, project, .. } = input.read(path)?;
+        Self::from_project(root, project, selected, limits, input.desktop_path(path))
     }
 
-    fn from_project(root: media::ProjectRoot, project: Project, selected: Option<ItemId>, limits: &wgpu::Limits) -> Result<Self, String> {
+    fn from_project(
+        root: media::ProjectRoot,
+        project: Project,
+        selected: Option<ItemId>,
+        limits: &wgpu::Limits,
+        desktop: Option<&Path>,
+    ) -> Result<Self, String> {
         let id = select(&project, selected)?;
-        Self::validate(&project, &[id], limits)?;
+        Self::validate(&project, &[id], limits, desktop.is_some())?;
         let comp = project.comp(id).ok_or("missing selected composition")?;
         let extent = [comp.width, comp.height];
-        let session = media::load(project, id, root).map_err(|e| e.to_string())?;
-        Ok(Self { id, extent, session })
+        let session = match desktop {
+            Some(path) => desktop::load(project, &[id], path)?,
+            None => media::load(project, id, root).map_err(|e| e.to_string())?,
+        };
+        Ok(Self { id, extent, session, desktop: desktop.is_some() })
     }
 
-    fn validate(project: &Project, ids: &[ItemId], limits: &wgpu::Limits) -> Result<(), String> {
+    fn validate(project: &Project, ids: &[ItemId], limits: &wgpu::Limits, desktop: bool) -> Result<(), String> {
         let mut reachable = HashMap::new();
         for &id in ids {
             let comp = project.comp(id).ok_or("missing selected composition")?;
@@ -146,11 +170,40 @@ impl Scene {
         // template elsewhere in the bin must not prevent rendering this composition.
         for item in reachable.keys() {
             let comp = project.comp(*item).ok_or("missing nested composition")?;
+            if !comp.pixel_aspect.is_finite() || comp.pixel_aspect <= 0. || (!desktop && comp.pixel_aspect != 1.) {
+                return Err("invalid or unsupported linked pixel aspect".into());
+            }
             if template::contains_input(project, *item, comp) {
                 return Err("the FilmCraft input template is not a finished composition".into());
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Restricted(Option<&'a [u8]>),
+    Desktop(&'a [u8]),
+}
+
+impl<'a> Input<'a> {
+    fn read(self, path: &Path) -> Result<Snapshot, String> {
+        match self {
+            Self::Restricted(expected) => Snapshot::read(path, expected),
+            Self::Desktop(bytes) => Snapshot::read_bounded(path, Some(bytes), true),
+        }
+    }
+
+    fn bytes(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Restricted(bytes) => bytes,
+            Self::Desktop(bytes) => Some(bytes),
+        }
+    }
+
+    fn desktop_path(self, path: &Path) -> Option<&Path> {
+        matches!(self, Self::Desktop(_)).then_some(path)
     }
 }
 
@@ -233,7 +286,21 @@ impl DeviceCache {
         queue: &wgpu::Queue,
         expected: &[u8],
     ) -> Result<Composition, String> {
-        Composition::load(path, selected, adapter, device, queue, Some(self), Some(expected))
+        Composition::load(path, selected, adapter, device, queue, Some(self), Input::Restricted(Some(expected)))
+    }
+
+    /// Bind an explicitly trusted desktop snapshot to this device. This allows
+    /// installed effects and external files. Never grant trust from project data.
+    pub fn open_trusted_verified(
+        self: &Arc<Self>,
+        path: &Path,
+        selected: Option<ItemId>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        expected: &[u8],
+    ) -> Result<Composition, String> {
+        Composition::load(path, selected, adapter, device, queue, Some(self), Input::Desktop(expected))
     }
 
     /// Reopen the project from disk, reusing compiled pipelines only on the
@@ -246,7 +313,7 @@ impl DeviceCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Composition, String> {
-        Composition::load(path, selected, adapter, device, queue, Some(self), None)
+        Composition::load(path, selected, adapter, device, queue, Some(self), Input::Restricted(None))
     }
 }
 
@@ -281,7 +348,7 @@ impl Composition {
     /// Select the sole root when no item ID is supplied. The initial revision is one.
     /// The caller must pass the adapter that created the device and its matching queue.
     pub fn open(path: &Path, selected: Option<ItemId>, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
-        Self::load(path, selected, adapter, device, queue, None, None)
+        Self::load(path, selected, adapter, device, queue, None, Input::Restricted(None))
     }
 
     fn load(
@@ -291,9 +358,9 @@ impl Composition {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cache: Option<&Arc<DeviceCache>>,
-        expected: Option<&[u8]>,
+        input: Input<'_>,
     ) -> Result<Self, String> {
-        let scene = Scene::load_checked(path, selected, &device.limits(), expected)?;
+        let scene = Scene::load_checked(path, selected, &device.limits(), input)?;
         let idle = cache.and_then(|c| {
             let mut contexts = c.idle.lock().ok()?;
             // A device replacement invalidates every cached pipeline, even
@@ -315,7 +382,7 @@ impl Composition {
             path: path.to_owned(),
             selected,
             revision: 1,
-            pinned: expected.is_some(),
+            pinned: input.bytes().is_some(),
             restore_upload_budget: None,
             scene,
             gpu,
@@ -380,7 +447,7 @@ impl Composition {
             self.scene = next;
             self.revision = revision;
         }
-        let Scene { session, id, extent } = &self.scene;
+        let Scene { session, id, extent, .. } = &self.scene;
         if !session.project.comp(*id).is_some_and(|c| c.covers(t)) {
             return Err("outside linked composition duration".into());
         }
@@ -388,6 +455,8 @@ impl Composition {
         let footage = media::Checked::new(session.footage.as_ref());
         let mut renderer = session.renderer(RenderOpts { backend: Backend::Gpu, ..Default::default() });
         renderer.footage = &footage;
+        renderer.plugin_error = Some(&footage.error);
+        renderer.vector_failure = Some(&footage.error);
         renderer.accel = Some(&self.gpu);
         let before = self.gpu.context().transfer_stats();
         let size = self.gpu.render_finished_into(&renderer, *id, t, out);
@@ -437,10 +506,10 @@ mod tests {
         let limits = wgpu::Limits::default();
         let original = project.to_json();
         std::fs::write(&path, &original)?;
-        Scene::load_checked(&path, None, &limits, Some(original.as_bytes()))?;
+        Scene::load_checked(&path, None, &limits, Input::Restricted(Some(original.as_bytes())))?;
         std::fs::write(&path, original.replace("Title", "Other"))?;
         Scene::load(&path, None, &limits)?;
-        assert!(Scene::load_checked(&path, None, &limits, Some(original.as_bytes())).is_err());
+        assert!(Scene::load_checked(&path, None, &limits, Input::Restricted(Some(original.as_bytes()))).is_err());
         Ok(())
     }
 

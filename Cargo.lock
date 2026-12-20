@@ -3231,10 +3231,13 @@ dependencies = [
  "effectcraft-effects",
  "effectcraft-engine",
  "effectcraft-gpu",
+ "effectcraft-host",
  "effectcraft-media",
+ "effectcraft-model",
  "effectcraft-project",
  "effectcraft-render",
  "rustix 1.1.6",
+ "serde_json",
  "tempfile",
  "wgpu",
 ]

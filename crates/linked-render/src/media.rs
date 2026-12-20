@@ -74,23 +74,23 @@ impl effectcraft_media::SourceOpener for ProjectRoot {
     }
 }
 
-pub(super) fn validate(project: &mut Project, comps: &[ItemId], root: &ProjectRoot) -> Result<bool> {
+pub(super) fn reachable(project: &Project, comps: &[ItemId]) -> Option<std::collections::BTreeSet<ItemId>> {
     let heard = project.heard_layers();
     let mut items = std::collections::BTreeSet::new();
-    let mut all = false;
     for &comp in comps {
         if items.contains(&comp) {
             continue;
         }
-        let Some(reached) = project.pixel_reach(comp, &heard).items else {
-            all = true;
-            break;
-        };
-        items.extend(reached);
+        items.extend(project.pixel_reach(comp, &heard).items?);
     }
+    Some(items)
+}
+
+pub(super) fn validate(project: &mut Project, comps: &[ItemId], root: &ProjectRoot) -> Result<bool> {
+    let items = reachable(project, comps);
     let mut has_media = false;
     for (id, item) in &mut project.items {
-        if !all && !items.contains(id) {
+        if items.as_ref().is_some_and(|set| !set.contains(id)) {
             continue;
         }
         if let ItemKind::Comp(c) = &item.kind {
@@ -107,6 +107,8 @@ pub(super) fn validate(project: &mut Project, comps: &[ItemId], root: &ProjectRo
                         let GroupKind::Effect { effect } = &node.kind else {
                             return Err("invalid linked effect".into());
                         };
+                        // Built-ins only, even after a trusted desktop session registered
+                        // installed plug-ins in the same process. Never use find() here.
                         let spec = effectcraft_effects::registry()
                             .iter()
                             .find(|spec| spec.id == effect)
@@ -188,15 +190,19 @@ fn local_file(roots: &Confinement, name: &str) -> Result<String> {
 pub(super) struct Checked<'a> {
     inner: &'a dyn FootageSource,
     failed: AtomicBool,
+    pub(super) error: std::sync::OnceLock<String>,
 }
 
 impl<'a> Checked<'a> {
     // One latch per rendered frame, shared by its parallel layer reads.
     pub(super) fn new(inner: &'a dyn FootageSource) -> Self {
-        Self { inner, failed: AtomicBool::new(false) }
+        Self { inner, failed: AtomicBool::new(false), error: std::sync::OnceLock::new() }
     }
 
     pub(super) fn check(&self) -> Result<()> {
+        if let Some(error) = self.error.get() {
+            return Err(error.clone().into());
+        }
         if self.called_off() {
             return Err("could not decode linked footage".into());
         }
@@ -224,8 +230,27 @@ impl FootageSource for Checked<'_> {
     fn aux(&self, item: ItemId, f: &Footage, t: Tick) -> Option<Arc<AuxChannels>> {
         self.inner.aux(item, f, t)
     }
+    fn aux_for(&self, item: ItemId, f: &Footage, t: Tick, need: &effectcraft_engine::raster::channels3d::AuxNeed) -> Option<Arc<AuxChannels>> {
+        self.inner.aux_for(item, f, t, need)
+    }
+    fn audio(&self, item: ItemId, f: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
+        match self.inner.try_audio(item, f, t, frames, rate) {
+            Ok(samples) => samples,
+            Err(error) => {
+                self.error.get_or_init(|| format!("Could not decode linked audio: {error}"));
+                None
+            }
+        }
+    }
+    fn model(&self, item: ItemId, f: &Footage) -> Option<Arc<effectcraft_model::Model>> {
+        let model = self.inner.model(item, f);
+        if model.is_none() {
+            self.error.get_or_init(|| format!("Could not load linked model: {}", f.path));
+        }
+        model
+    }
     fn called_off(&self) -> bool {
-        self.failed.load(Ordering::Relaxed)
+        self.failed.load(Ordering::Relaxed) || self.error.get().is_some()
     }
 }
 

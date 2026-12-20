@@ -737,6 +737,9 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     let host = RenderHost { ctx, manifest: m, width, height, offset, scale };
     let mut frame = PluginFrame { width, height, pixels: &mut buf.img.data, scale, origin: offset, layer_size: ctx.layer_size };
     if let Err(e) = plugin.render_v2(&mut frame, &params, ctx.time, &host) {
+        if let Some(host) = ctx.env.host {
+            host.plugin_failed(&m.id, &e);
+        }
         log::warn!("plug-in `{}`: {e}", m.id);
         set_plugin_error(&m.id, Some(e));
         return before;

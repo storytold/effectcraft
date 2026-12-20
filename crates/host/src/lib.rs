@@ -174,12 +174,20 @@ fn free_memory() -> Option<u64> {
 
 /// A new session with media, import, expressions, scripting and export enabled.
 pub fn session() -> Session {
+    let mut s = render_session();
+    s.exporter = Some(Arc::new(FileExporter::default()));
+    s.importer = Some(Arc::new(MediaImporter));
+    effectcraft_script::install(&mut s);
+    s
+}
+
+/// Desktop render services without scripting, import, export or editor startup.
+/// Only trusted hosts should install effects or load external project resources.
+pub fn render_session() -> Session {
     let mut s = Session {
         // The desktop app, the CLI and the MCP server share installed Roto Brush models.
         models_dir: config_dir().map(|d| d.join("models")),
-        exporter: Some(Arc::new(FileExporter::default())),
         footage: Arc::new(effectcraft_media::MediaPool::new()),
-        importer: Some(Arc::new(MediaImporter)),
         expr: Some(Arc::new(effectcraft_expr::Expressions)),
         expr_check: Some(effectcraft_expr::check_syntax),
         plugin_loader: effectcraft_plugin::wasm_available().then_some(effectcraft_plugin::loader as effectcraft_engine::PluginLoader),
@@ -188,7 +196,6 @@ pub fn session() -> Session {
         plugins_dir: config_dir().map(|d| d.join("Plug-ins")),
         ..Default::default()
     };
-    effectcraft_script::install(&mut s);
     // The caches' common budget from the start (#3298): the CLI and the MCP server never load
     // the settings, and the caches have no limits of their own below it. Without a memory
     // reading yet, the budget for unknown RAM ([`headless_session`] takes one).
@@ -253,6 +260,11 @@ fn start_helpers_when(s: &mut Session, opted_in: bool) -> Vec<String> {
     if !opted_in || s.helpers.is_none() {
         return Vec::new();
     }
+    scan_helpers(s)
+}
+
+/// Scan only the installed helper locations after an explicit user request.
+pub fn scan_helpers(s: &mut Session) -> Vec<String> {
     match s.execute("effect.helpers.scan", serde_json::json!({})) {
         Ok(r) => r["errors"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap_or("error").to_string()).collect(),
         Err(e) => vec![e.to_string()],

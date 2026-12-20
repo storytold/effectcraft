@@ -1,12 +1,12 @@
 //! Saved compositions as independent, read-only video sources.
-use super::{ItemId, Project, Scene, Snapshot, Tick, nested_comps};
+use super::{Input, ItemId, Project, Scene, Snapshot, Tick, nested_comps};
 use effectcraft_color::{ColorSpace, Conversion};
-use effectcraft_render::{RenderOpts, color};
+use effectcraft_render::{RenderOpts, audio, color};
 use std::path::Path;
 
 /// Composition identity and timing within one saved project. The display name
 /// and folder can be ambiguous. Always select by item ID.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CompositionEntry {
     pub id: ItemId,
     pub name: String,
@@ -14,6 +14,8 @@ pub struct CompositionEntry {
     pub folder: String,
     pub width: u32,
     pub height: u32,
+    pub pixel_aspect: f64,
+    pub has_audio: bool,
     pub duration: Tick,
     pub rate_num: u32,
     pub rate_den: u32,
@@ -47,6 +49,8 @@ fn entry(project: &Project, id: ItemId, root: bool, remaining: &mut usize) -> Re
         folder: parts.join("/"),
         width: comp.width,
         height: comp.height,
+        pixel_aspect: comp.pixel_aspect,
+        has_audio: audio::comp_has_audio(project, id),
         duration: comp.duration,
         rate_num: rate(comp.frame_rate.num)?,
         rate_den: rate(comp.frame_rate.den)?,
@@ -57,10 +61,20 @@ fn entry(project: &Project, id: ItemId, root: bool, remaining: &mut usize) -> Re
 /// List even nested compositions without opening media, starting a decoder
 /// or requiring a GPU. Opening a selection validates the reachable sources.
 pub fn catalog(path: &Path) -> Result<Vec<CompositionEntry>, String> {
-    let project = Snapshot::read(path, None)?.project;
+    Ok(entries(Snapshot::read(path, None)?)?.0)
+}
+
+/// Return the exact project bytes inspected alongside the selection. A trusted
+/// desktop host should bind the user's approval to both this path and these bytes.
+pub fn catalog_snapshot(path: &Path) -> Result<(Vec<CompositionEntry>, Vec<u8>), String> {
+    entries(Snapshot::read_bounded(path, None, true)?)
+}
+
+fn entries(Snapshot { project, text, .. }: Snapshot) -> Result<(Vec<CompositionEntry>, Vec<u8>), String> {
     let nested = nested_comps(&project);
     let mut remaining = LABEL_BYTES;
-    project.comps().map(|(&id, _)| entry(&project, id, !nested.contains(&id), &mut remaining)).collect()
+    let entries = project.comps().map(|(&id, _)| entry(&project, id, !nested.contains(&id), &mut remaining)).collect::<Result<_, _>>()?;
+    Ok((entries, text.into_bytes()))
 }
 
 fn source_limits() -> wgpu::Limits {
@@ -74,13 +88,33 @@ pub fn validate_selection(path: &Path, ids: &[ItemId]) -> Result<(), String> {
         return Err("empty composition selection".into());
     }
     let Snapshot { root, mut project, .. } = Snapshot::read(path, None)?;
-    Scene::validate(&project, ids, &source_limits())?;
+    Scene::validate(&project, ids, &source_limits(), false)?;
+    if ids.iter().any(|&id| audio::comp_has_audio(&project, id)) {
+        return Err("linked composition audio requires a trusted desktop host".into());
+    }
     super::media::validate(&mut project, ids, &root).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// A selected, pinned project with its own scoped media resolver and CPU
-/// caches. Referenced media remains on demand under the original directory.
+// Bound one full-float CPU canvas to 512 MiB (8K UHD). The real device
+// limits are checked separately when attaching the GPU renderer.
+fn desktop_limits() -> wgpu::Limits {
+    wgpu::Limits { max_buffer_size: 512 << 20, max_storage_buffer_binding_size: 512 << 20, max_texture_dimension_2d: 16384, ..Default::default() }
+}
+
+/// Validate a user-approved desktop selection, including its installed effects.
+/// This may load local plug-ins and start helpers opted into by the user.
+pub fn validate_trusted_selection(path: &Path, ids: &[ItemId], expected: &[u8]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Err("empty composition selection".into());
+    }
+    let Snapshot { project, .. } = Input::Desktop(expected).read(path)?;
+    Scene::validate(&project, ids, &desktop_limits(), true)?;
+    super::desktop::load(project, ids, path)?;
+    Ok(())
+}
+
+/// A selected, pinned project with its own media resolver and CPU caches.
 pub struct Footage {
     entry: CompositionEntry,
     text: String,
@@ -92,10 +126,25 @@ impl Footage {
     /// individual float canvases, including precompositions, to 256 MiB
     /// (enough for DCI 4K). The GPU later applies its own device limits.
     pub fn open(path: &Path, selected: ItemId) -> Result<Self, String> {
-        let Snapshot { root, text, project } = Snapshot::read(path, None)?;
+        Self::open_input(path, selected, Input::Restricted(None))
+    }
+
+    /// Open an explicitly trusted desktop snapshot. Unlike [Self::open], this
+    /// may evaluate expressions, run installed effects and read external files.
+    pub fn open_trusted(path: &Path, selected: ItemId, expected: &[u8]) -> Result<Self, String> {
+        Self::open_input(path, selected, Input::Desktop(expected))
+    }
+
+    fn open_input(path: &Path, selected: ItemId, input: Input<'_>) -> Result<Self, String> {
+        let Snapshot { root, text, project } = input.read(path)?;
         let mut remaining = LABEL_BYTES;
         let entry = entry(&project, selected, !nested_comps(&project).contains(&selected), &mut remaining)?;
-        let scene = Scene::from_project(root, project, Some(selected), &source_limits())?;
+        let desktop = input.desktop_path(path);
+        if desktop.is_none() && entry.has_audio {
+            return Err("linked composition audio requires a trusted desktop host".into());
+        }
+        let limits = if desktop.is_some() { desktop_limits() } else { source_limits() };
+        let scene = Scene::from_project(root, project, Some(selected), &limits, desktop)?;
         Ok(Self { entry, text, scene })
     }
 
@@ -109,16 +158,34 @@ impl Footage {
         self.text.as_bytes()
     }
 
+    pub fn has_audio(&self) -> bool {
+        self.scene.desktop && self.entry.has_audio
+    }
+
+    /// Mix one bounded block of interleaved stereo samples at composition time.
+    pub fn audio(&self, start: Tick, frames: usize, rate: u32) -> Result<Vec<f32>, String> {
+        if !self.scene.desktop || !(1..=384_000).contains(&rate) || frames > 1 << 20 {
+            return Err("invalid or restricted linked audio request".into());
+        }
+        let s = &self.scene.session;
+        let footage = super::media::Checked::new(s.footage.as_ref());
+        let samples = audio::mix_comp(&s.project, &footage, s.expr.as_deref(), self.scene.id, start, frames, rate);
+        footage.check().map_err(|e| e.to_string())?;
+        Ok(samples)
+    }
+
     /// Render at composition-local time. Returns full-size tightly packed,
     /// premultiplied linear sRGB RGBA, matching the shared GPU buffer.
     pub fn render_cpu(&mut self, time: Tick) -> Result<Vec<f32>, String> {
-        let Scene { session, id, extent } = &self.scene;
+        let Scene { session, id, extent, .. } = &self.scene;
         if !session.project.comp(*id).is_some_and(|c| c.covers(time)) {
             return Err("outside linked composition duration".into());
         }
         let footage = super::media::Checked::new(session.footage.as_ref());
         let mut renderer = session.renderer(RenderOpts::default());
         renderer.footage = &footage;
+        renderer.plugin_error = Some(&footage.error);
+        renderer.vector_failure = Some(&footage.error);
         let mut frame = renderer.comp_frame_cpu(*id, time);
         if let Err(error) = footage.check() {
             session.layer_cache.clear();
