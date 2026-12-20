@@ -179,7 +179,7 @@ fn uint_arg(a: &Value, k: &str) -> Result<Option<u64>> {
     get(a, k)
         .map(|v| {
             effectcraft_engine::cmd::whole_u64(v).ok_or_else(|| {
-                Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}{}", effectcraft_engine::cmd::inexact_decimal_hint(v)))
+                Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}{}", effectcraft_engine::cmd::inexact_decimal_hint(v, false)))
             })
         })
         .transpose()

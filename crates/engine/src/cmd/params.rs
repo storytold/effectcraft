@@ -87,8 +87,8 @@ pub(crate) fn merge_p(p: &Value) -> Option<&str> {
 }
 
 /// The largest whole number a double holds exactly together with its neighbours (2^53 - 1, as
-/// `Number.MAX_SAFE_INTEGER`). 2^53 itself is a double too, but so is 2^53 + 1 once it is parsed
-/// from a decimal, so a decimal at or above 2^53 may already be a different id than the one written.
+/// `Number.MAX_SAFE_INTEGER`). 2^53 is also a double, but a decimal 2^53 + 1 parses to that same
+/// double, so a decimal at or above 2^53 may be a different id than the one written.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 /// A decimal-point number that is whole and at most [`MAX_SAFE_INTEGER`] in size.
@@ -109,11 +109,14 @@ pub fn whole_i64(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| safe_whole(v).map(|x| x as i64))
 }
 
-/// What to add to the message for a value [`whole_u64`] / [`whole_i64`] refused: a whole double
-/// past 2^53 - 1 reads as a whole number, so the message says why it is refused.
-pub fn inexact_decimal_hint(v: &Value) -> &'static str {
+/// What to add to the message for a value [`whole_u64`] / [`whole_i64`] (`signed`) refused: a
+/// whole double past 2^53 - 1 reads as a whole number, so the message says why it is refused. Only
+/// for a value the same number written without a decimal point would fit.
+pub fn inexact_decimal_hint(v: &Value, signed: bool) -> &'static str {
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    let fits = |x: f64| if signed { (-TWO_63..TWO_63).contains(&x) } else { (0.0..2.0 * TWO_63).contains(&x) };
     match v.as_f64() {
-        Some(x) if v.is_f64() && x.fract() == 0.0 && x.abs() > MAX_SAFE_INTEGER => {
+        Some(x) if v.is_f64() && x.fract() == 0.0 && x.abs() > MAX_SAFE_INTEGER && fits(x) => {
             " (a number with a decimal point is exact only up to 9007199254740991; write a larger one without it)"
         }
         _ => "",
@@ -131,7 +134,7 @@ pub(crate) fn uint_p(p: &Value, k: &str) -> Result<Option<u64>> {
 pub(crate) fn uint_of(v: Option<&Value>, k: &str) -> Result<Option<u64>> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => whole_u64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number of 0 or more, not {v}{}", inexact_decimal_hint(v)))),
+        Some(v) => whole_u64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number of 0 or more, not {v}{}", inexact_decimal_hint(v, false)))),
     }
 }
 
@@ -139,7 +142,7 @@ pub(crate) fn uint_of(v: Option<&Value>, k: &str) -> Result<Option<u64>> {
 pub(crate) fn int_p(p: &Value, k: &str) -> Result<Option<i64>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => whole_i64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number, not {v}{}", inexact_decimal_hint(v)))),
+        Some(v) => whole_i64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number, not {v}{}", inexact_decimal_hint(v, true)))),
     }
 }
 

@@ -81,6 +81,10 @@ fn decimal_numbers_are_exact_only_up_to_two_to_the_53_minus_1() {
     // An integer token that is refused (negative for a count) is not told to drop a decimal point.
     let p = json!({"neg": -9_007_199_254_740_993_i64});
     assert!(!uint_p(&p, "neg").unwrap_err().to_string().contains("exact only"));
+    // Nor is a decimal that would not fit as an integer token either.
+    let p = json!({"huge": 1e30_f64, "below": -1e16_f64});
+    assert!(!uint_p(&p, "huge").unwrap_err().to_string().contains("exact only"));
+    assert!(!uint_p(&p, "below").unwrap_err().to_string().contains("exact only"));
 }
 
 #[test]
