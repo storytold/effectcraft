@@ -880,14 +880,45 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     #[cfg(unix)]
-    let (mut temp, stage) = stage_log(dir, keep_mode.is_some())?;
+    let result = {
+        let (stage, temp) = stage_log(dir, keep_mode.is_some())?;
+        publish_staged(stage, temp, target, data, keep_mode, replace_link, |temp, data| temp.write_all(data))
+    };
     #[cfg(not(unix))]
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(data)?;
+    let result = {
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(data)?;
+        if let Some(mode) = keep_mode {
+            temp.as_file().set_permissions(mode)?;
+        }
+        if replace_link {
+            temp.persist(target)?;
+        } else {
+            temp.persist_noclobber(target)?;
+        }
+        Ok(())
+    };
+    result
+}
+
+// Publish a staged log once its contents are complete. Parameters drop in
+// reverse declaration order, so on an early return the staged file is
+// deleted before the staging directory retires; retiring first would see
+// the file, leave the directory in place, and strand it empty.
+#[cfg(unix)]
+fn publish_staged(
+    stage: CleanupDir,
+    mut temp: tempfile::NamedTempFile,
+    target: &Path,
+    data: &[u8],
+    keep_mode: Option<fs::Permissions>,
+    replace_link: bool,
+    write: impl FnOnce(&mut tempfile::NamedTempFile, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    write(&mut temp, data)?;
     if let Some(mode) = keep_mode {
         temp.as_file().set_permissions(mode)?;
     }
-    #[cfg(unix)]
     stage.verify()?;
     if replace_link {
         temp.persist(target)?;
@@ -900,7 +931,7 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
 // Create with the final directory policy, but keep the file inside an
 // owner-only directory until its complete contents are ready to publish.
 #[cfg(unix)]
-fn stage_log(dir: &Path, preserve_mode: bool) -> io::Result<(tempfile::NamedTempFile, CleanupDir)> {
+fn stage_log(dir: &Path, preserve_mode: bool) -> io::Result<(CleanupDir, tempfile::NamedTempFile)> {
     use std::os::unix::fs::PermissionsExt;
 
     let stage = CleanupDir::create(dir)?;
@@ -910,7 +941,7 @@ fn stage_log(dir: &Path, preserve_mode: bool) -> io::Result<(tempfile::NamedTemp
         builder.permissions(fs::Permissions::from_mode(0o664));
     }
     let temp = builder.tempfile_in(&stage.path)?;
-    Ok((temp, stage))
+    Ok((stage, temp))
 }
 
 /// Update an existing render log in place, retaining a private recovery copy
@@ -1271,7 +1302,7 @@ mod tests {
     fn new_log_stays_private_while_staged_then_publishes_and_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("RenderLog.txt");
-        let (temp, stage) = stage_log(dir.path(), false).unwrap();
+        let (stage, temp) = stage_log(dir.path(), false).unwrap();
         assert_eq!(stage.handle.metadata().unwrap().mode() & 0o077, 0);
         assert_eq!(temp.path().parent(), Some(stage.path.as_path()));
         drop(temp);
@@ -1281,6 +1312,21 @@ mod tests {
         diagnostic(target.to_str().unwrap(), b"rendered log").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"rendered log");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "only the published log remains");
+    }
+
+    #[test]
+    fn failed_staged_log_write_leaves_no_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("RenderLog.txt");
+        let (stage, temp) = stage_log(dir.path(), false).unwrap();
+        let error = publish_staged(stage, temp, &target, b"rendered log", None, false, |temp, _| {
+            temp.write_all(b"partial")?;
+            Err(io::Error::other("injected staged log write failure"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected staged log write failure"), "{error}");
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "neither the log nor its staging directory remains");
     }
 
     #[test]
