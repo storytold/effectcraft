@@ -98,6 +98,10 @@ pub enum Icon {
     Loop,
     Snapshot,
     ShowSnapshot,
+    /// Snapshot gallery: a strip of landscape thumbnails.
+    Gallery,
+    /// Save or export to a file: an arrow pointing down into a tray.
+    Download,
     Grid,
     MaskVis,
     Checker,
@@ -605,6 +609,21 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Snapshot => {
             pen.closed(&[(2.0, 5.0), (5.0, 5.0), (6.0, 3.5), (10.0, 3.5), (11.0, 5.0), (14.0, 5.0), (14.0, 12.5), (2.0, 12.5)]);
             pen.circle(8.0, 8.7, 2.3);
+        }
+        Gallery => {
+            // A filmstrip: sprocket holes top and bottom, two mountain frames inside.
+            pen.rrect(1.5, 3.0, 14.5, 13.0, 1.5);
+            for x in [3.5, 6.5, 9.5, 12.5] {
+                pen.rect_fill(x - 0.5, 4.2, x + 0.5, 5.2);
+                pen.rect_fill(x - 0.5, 10.8, x + 0.5, 11.8);
+            }
+            pen.line(&[(3.0, 9.8), (5.5, 6.4), (8.0, 9.8)]);
+            pen.line(&[(8.0, 9.8), (10.5, 7.2), (13.0, 9.8)]);
+        }
+        Download => {
+            pen.line(&[(8.0, 2.0), (8.0, 9.8)]);
+            pen.fill(&[(8.0, 11.8), (5.0, 8.0), (11.0, 8.0)]);
+            pen.line(&[(2.5, 11.0), (2.5, 13.5), (13.5, 13.5), (13.5, 11.0)]);
         }
         ShowSnapshot => {
             pen.line(&[(1.5, 8.0), (4.0, 5.0), (8.0, 3.8), (12.0, 5.0), (14.5, 8.0), (12.0, 11.0), (8.0, 12.2), (4.0, 11.0), (1.5, 8.0)]);

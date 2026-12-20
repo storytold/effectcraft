@@ -35,6 +35,7 @@ mod journal;
 mod key_labels;
 mod key_transform;
 mod keys_more;
+mod launcher;
 mod layer;
 mod layer_menu;
 mod layer_time;
@@ -236,6 +237,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(path_nulls::specs());
         v.extend(vr_editor::specs());
         v.extend(frontend::specs());
+        v.extend(launcher::specs());
         v.extend(track::specs());
         v.extend(mask_interp::specs());
         v.extend(warp_cmds::specs());

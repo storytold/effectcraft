@@ -1,0 +1,161 @@
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::config::DirConfig;
+use crate::launcher;
+use crate::time::Tick;
+use crate::{Event, Session};
+
+fn session(dir: Option<&std::path::Path>) -> Session {
+    let mut s = Session::default();
+    if let Some(dir) = dir {
+        s.config = Some(Arc::new(DirConfig::new(dir)));
+        s.load_settings();
+    }
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36, "duration": 2, "frameRate": 30})).unwrap();
+    s
+}
+
+fn hits(s: &mut Session, query: &str) -> Vec<Value> {
+    let r = s.execute("quickLauncher.search", json!({"query": query})).unwrap();
+    r["hits"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn search_ranks_favorites_first_and_filters_by_selected_layer() {
+    let mut s = session(None);
+    let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let all = hits(&mut s, "gaussian blur");
+    assert_eq!(all.first().and_then(|h| h["name"].as_str()), Some("Gaussian Blur"));
+    assert_eq!(all[0]["target"]["type"], "effect");
+
+    s.execute("quickLauncher.favorite", json!({"query": "gaussian blur"})).unwrap();
+    let fav = hits(&mut s, "gauss");
+    assert_eq!(fav.first().map(|h| h["favorite"].as_bool()), Some(Some(true)), "a favorite ranks above every other match");
+    assert_eq!(fav.first().and_then(|h| h["name"].as_str()), Some("Gaussian Blur"));
+    let empty = hits(&mut s, "");
+    assert_eq!(empty.len(), 1, "an empty query lists the favorites");
+    assert_eq!(empty[0]["favorite"], true);
+
+    // Text animation presets are only offered when every selected layer is text.
+    assert!(hits(&mut s, "typewriter").iter().all(|h| h["target"]["type"] != "textPreset"));
+    let text = s.execute("layer.newText", json!({"text": "Hello"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [text]})).unwrap();
+    let on_text = hits(&mut s, "typewriter");
+    assert!(on_text.iter().any(|h| h["target"]["type"] == "textPreset" && h["name"] == "Typewriter"), "{on_text:?}");
+
+    // Cameras have no effects stack, so neither effects nor animation presets are offered.
+    let cam = s.execute("layer.newCamera", json!({"type": "oneNode"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [cam]})).unwrap();
+    assert!(hits(&mut s, "gaussian blur").is_empty(), "a camera has no effects to apply");
+    assert!(hits(&mut s, "fade in").is_empty(), "animation presets need an effects stack too");
+
+    s.state.selected_layers.clear();
+    assert!(hits(&mut s, "gaussian blur").is_empty(), "no selected layer: no effects to offer");
+    assert!(hits(&mut s, "").is_empty());
+}
+
+#[test]
+fn apply_query_adds_the_effect_in_one_undo_step() {
+    let mut s = session(None);
+    let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let r = s.execute("quickLauncher.apply", json!({"query": "gaussian blur"})).unwrap();
+    assert_eq!(r["target"]["id"], "ec.blur.gaussian");
+    let before = s.project.clone();
+    let comp = s.active_comp().unwrap();
+    assert!(comp.layers.iter().any(|l| l.effects().is_some_and(|fx| fx.groups().any(|g| g.match_id == "ec.blur.gaussian"))));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!s.project.same_content(&before), "the effect was an undoable edit");
+    assert!(s.active_comp().unwrap().layers.iter().all(|l| l.effects().is_none_or(|fx| fx.groups().next().is_none())));
+}
+
+#[test]
+fn favorite_shortcuts_are_normalized_unique_and_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("quickLauncher.favorite", json!({"query": "gaussian blur"})).unwrap();
+    s.execute("quickLauncher.favorite", json!({"query": "fast blur"})).unwrap();
+    let r = s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "shift+ctrl+9"})).unwrap();
+    assert_eq!(r["keys"], "Ctrl+Shift+9");
+    assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 1, "keys": "Ctrl+Shift+9"})).is_err(), "two favorites can't share a shortcut");
+    assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 1, "keys": "B"})).is_err(), "a shortcut needs at least two keys");
+    assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 1, "keys": "Ctrl+Alt+Shift+9"})).is_err(), "a shortcut takes at most three keys");
+    assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 1, "keys": "Win+0"})).is_ok(), "two keys (Win plus a digit) are accepted");
+
+    let r = s.execute("quickLauncher.setActivation", json!({"keys": "alt+shift+0"})).unwrap();
+    assert_eq!(r["activation"], "Alt+Shift+0");
+    assert!(s.execute("quickLauncher.setActivation", json!({"keys": "Ctrl+Shift+9"})).is_err(), "activation can't reuse a favorite's shortcut");
+    assert_eq!(s.execute("quickLauncher.setSettings", json!({"maxResults": 8})).unwrap()["maxResults"], 8);
+    assert!(s.execute("quickLauncher.setSettings", json!({"maxResults": 4})).is_err(), "fewer than 5 results is not allowed");
+    assert!(s.execute("quickLauncher.setSettings", json!({"maxResults": 5})).is_ok());
+
+    let mut again = Session { config: Some(Arc::new(DirConfig::new(dir.path()))), ..Session::default() };
+    again.load_settings();
+    assert_eq!(again.launcher.favorites.len(), 2);
+    assert_eq!(again.launcher.favorites[0].shortcut, "Ctrl+Shift+9");
+    assert_eq!(again.launcher.favorites[1].shortcut, "Win+0");
+    assert_eq!(again.launcher.activation, "Alt+Shift+0");
+    assert_eq!(again.launcher.max_results, 5);
+    assert_eq!(again.launcher.favorites[0].target, launcher::Target::Effect("ec.blur.gaussian".into()));
+    assert_eq!(again.launcher.shortcuts().count(), 2);
+}
+
+#[test]
+fn search_returns_at_least_five_color_effects_and_honors_the_result_setting() {
+    let mut s = session(None);
+    let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let color = hits(&mut s, "color");
+    assert!(color.len() >= 5, "a broad query lists at least five effects: {}", color.len());
+    assert!(color.len() <= launcher::DEFAULT_RESULTS, "the default result count caps the list: {}", color.len());
+    s.execute("quickLauncher.setSettings", json!({"maxResults": 5})).unwrap();
+    assert_eq!(hits(&mut s, "color").len(), 5, "the settings result count caps the list");
+}
+
+#[test]
+fn capture_gallery_export_copy_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    s.set_time(Tick::from_seconds_f64(0.5));
+    let cap = s.execute("quickLauncher.capture", json!({})).unwrap();
+    let capture = &cap["capture"];
+    assert_eq!((capture["width"].as_u64(), capture["height"].as_u64()), (Some(64), Some(36)), "captures use the composition's full size");
+    let file = capture["file"].as_str().unwrap().to_string();
+    let folder = launcher::gallery::folder(&s);
+    let png = std::fs::read(folder.join(&file)).unwrap();
+    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().to_rgba8();
+    assert_eq!(img.dimensions(), (64, 36));
+    assert_eq!(img.get_pixel(32, 18).0, [255, 0, 0, 255]);
+
+    let list = s.execute("quickLauncher.gallery", json!({})).unwrap();
+    assert_eq!(list["captures"].as_array().map(Vec::len), Some(1));
+    let exported = dir.path().join("exported.png");
+    s.execute("quickLauncher.exportCapture", json!({"name": file, "path": exported.to_string_lossy()})).unwrap();
+    assert_eq!(std::fs::read(&exported).unwrap(), png, "export copies the snapshot PNG unchanged");
+
+    s.drain_events();
+    let copied = s.execute("quickLauncher.copyCapture", json!({"name": file})).unwrap();
+    assert_eq!(copied["width"], 64);
+    assert!(s.drain_events().iter().any(|e| matches!(e, Event::CopyImage { width: 64, height: 36, rgba } if rgba.len() == 64 * 36 * 4)));
+
+    s.execute("quickLauncher.deleteCaptures", json!({"name": file})).unwrap();
+    assert!(!folder.join(&file).exists());
+    assert_eq!(s.execute("quickLauncher.gallery", json!({})).unwrap()["captures"].as_array().map(Vec::len), Some(0));
+    assert!(s.execute("quickLauncher.copyCapture", json!({"name": file})).is_err(), "a deleted snapshot is gone");
+}
+
+#[test]
+fn snapshot_names_cannot_escape_the_gallery_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    s.execute("quickLauncher.capture", json!({})).unwrap();
+    assert!(s.execute("quickLauncher.copyCapture", json!({"name": "../launcher.json"})).is_err());
+    assert!(s.execute("quickLauncher.deleteCaptures", json!({"name": "/etc/passwd.png"})).is_err());
+}

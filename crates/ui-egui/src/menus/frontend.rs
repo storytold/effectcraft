@@ -85,6 +85,14 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
                     }
                 }
             }
+            // Put the image on the clipboard in this pass, while the input batch that asked
+            // for it still owns a Wayland clipboard origin (a later tick has none, and
+            // egui-winit refuses image copies without a captured origin).
+            effectcraft_engine::Event::CopyImage { width, height, rgba } => {
+                if let Err(e) = crate::app::copy_image(ctx, width, height, &rgba) {
+                    app.ui.status = e;
+                }
+            }
             other => app.session.events.push(other),
         }
     }
@@ -207,6 +215,25 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             app.dialog_state.palette_pointer =
                 app.session.prefs.appearance.quick_apply_at_pointer.then(|| ctx.pointer_hover_pos().unwrap_or_else(|| ctx.content_rect().center()));
             app.dialog = Some(crate::Dialog::CommandPalette);
+            Value::Null
+        }
+        "app.quickLauncher" => {
+            if let Some(index) = p.get("favorite").and_then(Value::as_u64) {
+                let applied = run_engine(app, ctx, "quickLauncher.apply", json!({"favorite": index}))?;
+                crate::panels::effect_controls::choose_files_after_apply(app, &applied["result"]);
+            } else if app.dialog == Some(crate::Dialog::QuickLauncher) && p.get("query").is_none() {
+                crate::panels::launcher::close(app, ctx);
+            } else {
+                crate::panels::launcher::open(app, ctx, p.get("query").and_then(Value::as_str).unwrap_or_default());
+            }
+            Value::Null
+        }
+        "quickLauncher.openGallery" => {
+            crate::panels::launcher::open_gallery(app, ctx);
+            Value::Null
+        }
+        "quickLauncher.openSettings" => {
+            crate::panels::launcher::open_settings(app, ctx);
             Value::Null
         }
         "app.keyboardShortcuts" => {
@@ -660,6 +687,10 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         "file.saveAs" => ("path", Ask::Save(project_as("", "ecproj"))),
         "file.saveCopy" => ("path", Ask::Save(project_as(" copy", "ecproj"))),
         "comp.saveFrameAs" => ("path", Ask::Save("Frame.png".into())),
+        "quickLauncher.exportCapture" => {
+            let default = params.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or("Snapshot.png").to_string();
+            ("path", Ask::Save(default.into()))
+        }
         "comp.saveFrameAsPsd" => ("path", Ask::Save("Frame.psd".into())),
         "comp.saveFrameAsExr" => ("path", Ask::Save("Frame.exr".into())),
         "file.watchFolder" if params.get("stop").is_none() => ("folder", Ask::Save("Watch Folder".into())),

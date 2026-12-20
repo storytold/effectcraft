@@ -151,6 +151,11 @@ stylize (Glow, Glass Relief…), **time** (Echo, Posterize Time, Timewarp, Time 
 controls. All nine **Layer Styles** (Drop Shadow, Inner/Outer Glow, Bevel and Emboss, Satin,
 overlays, Stroke) with Global Light. Preview plays audio in sync, with meters and waveforms.
 
+**Quick Launcher** (Ctrl+Space, or Cmd+Space on macOS; Edit ▸ Quick Launcher…) searches the
+effects, plug-ins and animation presets compatible with the selected layers, favorites and
+shortcuts first, and captures the current frame at full composition resolution into a snapshot
+gallery (export, copy or delete). See [docs/quick-launcher.md](docs/quick-launcher.md).
+
 ## 3D
 
 Classic 3D compositing: 3D layers with orientation and material options,

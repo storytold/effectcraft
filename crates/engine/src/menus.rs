@@ -677,6 +677,7 @@ Edit
     @dynamic:history
   ---
   Quick Apply... | app.commandPalette
+  Quick Launcher... | app.quickLauncher
   ---
   Cut | edit.cut
   Copy | edit.copy

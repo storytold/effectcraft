@@ -38,6 +38,8 @@ pub struct DialogState {
     pub palette_pointer: Option<egui::Pos2>,
     pub palette_return_focus: Option<egui::Id>,
     pub palette_focus_on_open: bool,
+    /// Quick Launcher, its gallery and its settings screen.
+    pub launcher: super::launcher::LauncherState,
     /// Settings dialog page id (`general`, `appearance`…).
     pub settings_page: String,
     /// Settings ▸ Plug-in Library: the search field.
@@ -392,6 +394,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::NewComp | Dialog::CompSettings => comp_settings(app, ctx, &t, d == Dialog::CompSettings),
         Dialog::SolidSettings => solid(app, ctx, &t),
         Dialog::CommandPalette => palette(app, ctx, &t),
+        Dialog::QuickLauncher => super::launcher::show_launcher(app, ctx, &t),
+        Dialog::QuickGallery => super::launcher::show_gallery(app, ctx, &t),
+        Dialog::QuickLauncherSettings => super::launcher::show_settings(app, ctx, &t),
         Dialog::Settings => super::settings::show(app, ctx, &t),
         Dialog::Shortcuts => super::shortcut_editor::show(app, ctx, &t),
         Dialog::Recovery => super::settings::recovery(app, ctx, &t),

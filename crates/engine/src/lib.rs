@@ -17,6 +17,7 @@ mod footage;
 pub mod history;
 mod home;
 mod interchange;
+pub mod launcher;
 pub mod menus;
 mod output_guard;
 pub mod preview;
@@ -221,6 +222,8 @@ pub struct Session {
     pub config: Option<Arc<dyn config::ConfigStore>>,
     /// Keyboard shortcut presets.
     pub keymaps: shortcuts::Keymaps,
+    /// Quick Launcher favorites and their shortcuts (kept in `launcher.json`).
+    pub launcher: launcher::Settings,
     /// Scripts' `app.settings`, kept in the settings store (see
     /// [`commands::scripts::SCRIPT_SETTINGS_FILE`]).
     pub script_settings: commands::scripts::ScriptSettings,
@@ -500,6 +503,7 @@ impl Default for Session {
             prefs_revision: 0,
             config: None,
             keymaps: shortcuts::Keymaps::default(),
+            launcher: launcher::Settings::default(),
             script_settings: Default::default(),
             ui_commands: vec![],
             shortcut_table: std::sync::OnceLock::new(),

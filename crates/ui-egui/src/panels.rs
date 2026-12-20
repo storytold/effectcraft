@@ -28,6 +28,7 @@ pub mod home;
 pub mod import_dialog;
 pub mod info;
 pub mod key_dialogs;
+pub mod launcher;
 pub mod layer_panel;
 pub mod layer_styles_dialog;
 pub mod learn;
