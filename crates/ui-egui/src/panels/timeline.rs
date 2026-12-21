@@ -1144,8 +1144,15 @@ fn display_name(app: &EffectcraftApp, l: &Layer) -> String {
         if let Some(item) = l.source.item().and_then(|i| app.session.project.item(i)) {
             return item.name.clone();
         }
-        if let Some(text) = l.text_source_name(app.session.time()) {
-            return text;
+        // The Source Text as the viewer shows it: its expression, when one is on, runs.
+        if let Some(cid) = app.session.active_comp_id()
+            && let Some(comp) = app.session.active_comp()
+            && let Some(source_text) = l.props.prop("text/sourceText")
+        {
+            let ctx = EvalCtx { expr: app.session.expr.as_deref(), ..EvalCtx::new(&app.session.project, cid, comp, app.session.time()) };
+            if let Some(text) = l.text_source_name(&ctx.value(l, source_text)) {
+                return text;
+            }
         }
     }
     l.name.clone()

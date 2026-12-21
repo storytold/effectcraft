@@ -1261,7 +1261,7 @@ fn source_name_shows_a_duplicated_text_layers_own_text() {
     app.session.execute("layer.select", json!({"layers": [id]})).unwrap();
     app.session.execute("edit.duplicate", json!({})).unwrap();
     let comp = app.session.active_comp().unwrap();
-    let copy = comp.layers.iter().find(|l| l.id.0 != id && l.text_source_name(app.session.time()).is_some()).unwrap().id.0;
+    let copy = comp.layers.iter().find(|l| l.id.0 != id && l.text_source_name(&Value::Str(String::new())).is_some()).unwrap().id.0;
     app.session.execute("layer.setText", json!({"layer": copy, "text": "Installation"})).unwrap();
     let names = |app: &EffectcraftApp| {
         let comp = app.session.active_comp().unwrap();
@@ -1275,4 +1275,28 @@ fn source_name_shows_a_duplicated_text_layers_own_text() {
     assert_eq!(names(&app).1, "Installation");
     app.ui.timeline.source_name = false;
     assert_eq!(names(&app).1, "Chapter 2");
+}
+
+/// A Source Text expression decides what the viewer draws, so it decides the Source Name too.
+#[test]
+fn source_name_follows_the_source_text_expression() {
+    struct Replace;
+    impl effectcraft_engine::render::ExprHost for Replace {
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, _: &Value) -> Result<Value, String> {
+            Ok(Value::Str("From expression\nsecond line".into()))
+        }
+    }
+    let mut app = app();
+    let id = app.session.execute("layer.newText", json!({"text": "Stored"})).unwrap()["layer"].as_u64().unwrap();
+    app.ui.timeline.source_name = true;
+    let name = |app: &EffectcraftApp| display_name(app, app.session.active_comp().unwrap().layer(LayerId(id)).unwrap());
+    app.session.expr = Some(Arc::new(Replace));
+    assert_eq!(name(&app), "Stored", "a host changes nothing while the property has no expression");
+    let cid = app.session.active_comp_id().unwrap();
+    let layer = Arc::make_mut(&mut app.session.project).comp_mut(cid).unwrap().layer_mut(LayerId(id)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_engine::project::Expression { text: "x".into(), enabled: true });
+    assert_eq!(name(&app), "From expression");
+    // A failing expression leaves the stored text, as the viewer does.
+    app.session.expr = None;
+    assert_eq!(name(&app), "Stored");
 }
