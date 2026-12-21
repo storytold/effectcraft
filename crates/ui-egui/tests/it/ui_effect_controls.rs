@@ -335,6 +335,169 @@ fn effect_header_down_and_up_leave_the_nudge_and_other_keyboard_owners_alone() {
     assert_eq!(h.state().session.state.selected_props, vec![(lid, second)], "Cmd/Ctrl+Down keeps the effect selection");
 }
 
+#[test]
+fn command_arrows_in_effect_controls_still_select_a_neighboring_layer() {
+    let (mut h, lid, [(effect, _), _, _]) = header_arrow_harness();
+    let other = h.state_mut().session.execute("layer.newSolid", json!({"name": "Above Controls", "color": "#8040b0"})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.state.selected_layers = vec![lid];
+    h.state_mut().session.state.selected_props = vec![(lid, effect)];
+    h.state_mut().ui.focused = PanelKind::EffectControls;
+
+    let project = serde_json::to_value(&h.state().session.project).unwrap();
+
+    header_arrow_key(&mut h, egui::Key::ArrowUp, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.state.selected_layers, vec![LayerId(other)]);
+    assert!(h.state().session.state.selected_props.is_empty(), "the layer navigation ran: the effect row goes with the layer it left");
+    header_arrow_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.state.selected_layers, vec![lid]);
+    assert_eq!(serde_json::to_value(&h.state().session.project).unwrap(), project, "navigation changes only the selection");
+}
+
+/// Whether the effect `fx` is still on `lid`.
+fn has_effect(h: &Harness<'_, EffectcraftApp>, lid: LayerId, fx: u64) -> bool {
+    layer(&h.state().session, lid.0).props.find_group(fx).is_some()
+}
+
+/// With no other selectable layer (the only layer, or a locked neighbour) Select Previous/Next
+/// Layer has nowhere to go: the effect stays selected, and Delete and Cut then remove that effect
+/// only, never the layer or the other effects.
+#[test]
+fn command_arrows_with_nowhere_to_go_keep_the_effect_for_delete_and_cut() {
+    let (mut h, lid, [(first, _), (second, _), (third, _)]) = header_arrow_harness();
+    let select_first = |h: &mut Harness<'_, EffectcraftApp>| {
+        h.state_mut().session.state.selected_layers = vec![lid];
+        h.state_mut().session.state.selected_props = vec![(lid, first)];
+        h.state_mut().ui.focused = PanelKind::EffectControls;
+    };
+    select_first(&mut h);
+    let project = serde_json::to_value(&h.state().session.project).unwrap();
+    for key in [egui::Key::ArrowUp, egui::Key::ArrowDown] {
+        header_arrow_key(&mut h, key, egui::Modifiers::COMMAND);
+        assert_eq!(h.state().session.state.selected_layers, vec![lid], "{key:?}: one layer");
+        assert_eq!(h.state().session.state.selected_props, vec![(lid, first)], "{key:?}: the effect stays selected");
+        assert_eq!(serde_json::to_value(&h.state().session.project).unwrap(), project, "{key:?}");
+    }
+
+    let locked = h.state_mut().session.execute("layer.newSolid", json!({"name": "Locked", "color": "#8040b0"})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layers": [locked], "switch": "locked", "value": true})).unwrap();
+    select_first(&mut h);
+    header_arrow_key(&mut h, egui::Key::ArrowUp, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.state.selected_layers, vec![lid], "the locked layer above can't be selected");
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, first)], "no unlocked neighbour: the effect stays selected");
+
+    let undo = h.state().session.history.undo.len();
+    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!has_effect(&h, lid, first), "Delete removes the selected effect");
+    assert!(has_effect(&h, lid, second) && has_effect(&h, lid, third), "the other effects stay");
+    assert!(h.state().session.active_comp().unwrap().layer(lid).is_some(), "the layer stays");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step");
+
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert!(has_effect(&h, lid, first));
+    select_first(&mut h);
+    header_arrow_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, first)], "nothing below: the effect stays selected");
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert!(!has_effect(&h, lid, first), "Cut removes the selected effect");
+    assert!(has_effect(&h, lid, second) && has_effect(&h, lid, third), "the other effects stay");
+    assert!(h.state().session.active_comp().unwrap().layer(lid).is_some(), "the layer stays");
+}
+
+/// #3828: a plain click on an effect header drops the mask point and keyframes picked before it,
+/// as selecting a property does, so Delete removes the effect instead of acting on them.
+#[test]
+fn a_plain_click_on_an_effect_header_makes_delete_remove_that_effect() {
+    let (mut h, lid, [(first, _), (second, point), _]) = header_arrow_harness();
+    let mask = h.state_mut().session.execute("mask.new", json!({"layer": lid.0, "vertices": [[2, 2], [20, 2], [20, 12]], "closed": true})).unwrap()["mask"]
+        .as_u64()
+        .unwrap();
+    let points = |h: &Harness<'_, EffectcraftApp>| match layer(&h.state().session, lid.0).props.find_group(mask).and_then(|g| g.get("path")).map(|p| &p.value) {
+        Some(KV::Path(p)) => p.vertices.len(),
+        other => panic!("no mask path: {other:?}"),
+    };
+    h.state_mut().session.execute("prop.addKey", json!({"layer": lid.0, "prop": point, "time": 0.5, "value": [4.0, 4.0]})).unwrap();
+    let header = |h: &Harness<'_, EffectcraftApp>, fx: u64| rect_of(h, &format!("effectControls.effect.{fx}.name")).center();
+    h.run_steps(3);
+
+    // A loose mask point picked in the viewer (mask.new picks the last one), then a header.
+    assert!(!h.state().session.state.selected_vertices.is_empty(), "a mask point is picked");
+    let doc = |h: &Harness<'_, EffectcraftApp>| {
+        let s = &h.state().session;
+        (s.revision, s.history.undo.len(), s.history.redo.len(), s.time())
+    };
+    let before = doc(&h);
+    let at = header(&h, first);
+    click(&mut h, at);
+    assert_eq!(doc(&h), before, "the click changes no document, history or time");
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, first)]);
+    assert!(h.state().session.state.selected_vertices.is_empty(), "the click drops the mask point");
+    h.state_mut().ui.focused = PanelKind::EffectControls;
+    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!has_effect(&h, lid, first), "Delete removes the clicked effect");
+    assert_eq!(points(&h), 3, "and leaves the mask's points alone");
+
+    // A keyframe picked, then a header. The next header now sits where the first one was: wait
+    // out the double-click time, or the click opens its rename field.
+    h.state_mut().session.execute("keys.select", json!({"keys": [{"layer": lid.0, "prop": point, "time": 0.5}]})).unwrap();
+    h.run_steps(30);
+    assert_eq!(h.state().session.state.selected_keys.len(), 1, "a keyframe is picked");
+    let at = header(&h, second);
+    click(&mut h, at);
+    assert!(h.state().session.state.selected_keys.is_empty(), "the click drops the keyframe");
+    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!has_effect(&h, lid, second), "Delete removes the clicked effect, keyframe and all");
+    assert!(layer(&h.state().session, lid.0).props.find(point).is_none());
+}
+
+/// The effect-selection guard follows the command a chord resolves to, not Cmd/Ctrl+Up/Down:
+/// rebound, Select Previous Layer still moves to an unlocked layer above, and its old chord no
+/// longer does anything.
+#[test]
+fn a_rebound_layer_step_chord_in_effect_controls_still_selects_a_neighboring_layer() {
+    let (mut h, lid, [(effect, _), _, _]) = header_arrow_harness();
+    let other = h.state_mut().session.execute("layer.newSolid", json!({"name": "Above Controls", "color": "#8040b0"})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "layer.selectPrevious", "keys": "Alt+Shift+F8"})).unwrap();
+    let select_effect = |h: &mut Harness<'_, EffectcraftApp>| {
+        h.state_mut().session.state.selected_layers = vec![lid];
+        h.state_mut().session.state.selected_props = vec![(lid, effect)];
+        h.state_mut().ui.focused = PanelKind::EffectControls;
+    };
+    select_effect(&mut h);
+    let rebound = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+
+    header_arrow_key(&mut h, egui::Key::ArrowUp, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.state.selected_layers, vec![lid], "the old chord no longer selects a layer");
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, effect)]);
+
+    header_arrow_key(&mut h, egui::Key::F8, rebound);
+    assert_eq!(h.state().session.state.selected_layers, vec![LayerId(other)], "the rebound chord selects the layer above");
+    assert!(h.state().session.state.selected_props.is_empty());
+
+    h.state_mut().session.execute("layer.setSwitch", json!({"layers": [other], "switch": "locked", "value": true})).unwrap();
+    select_effect(&mut h);
+    // Observe input immediately after dispatch; a later frame discards it regardless.
+    let ctx = egui::Context::default();
+    effectcraft_ui_egui::framework::install_headless(&ctx);
+    let input = egui::RawInput {
+        events: vec![
+            egui::Event::ModifiersChanged(rebound),
+            egui::Event::Key { key: egui::Key::F8, physical_key: None, pressed: true, repeat: false, modifiers: rebound },
+        ],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        let ctx = ui.ctx();
+        assert!(ctx.input(|i| i.key_pressed(egui::Key::F8)), "the rebound event entered the pass");
+        effectcraft_ui_egui::menus::handle_shortcuts(h.state_mut(), ctx);
+        assert!(!ctx.input(|i| i.key_pressed(egui::Key::F8)), "the no-target chord must not reach a second handler");
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(h.state().session.state.selected_layers, vec![lid], "the layer above is locked");
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, effect)], "with nowhere to go the rebound chord keeps the effect selected");
+}
+
 /// #3585: locked to a layer that isn't selected, Effect Controls' arrows act on the effects it
 /// shows: Down / Up select among them and Left / Right close and open them.
 #[test]

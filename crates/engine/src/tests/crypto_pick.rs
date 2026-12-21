@@ -771,7 +771,7 @@ fn undoing_picks_keeps_the_probe_and_the_step_says_pick() {
     let mut s = session();
     let q = json!({"effect": 1, "x": 0.5, "y": 1.5, "probeOnly": true});
     s.crypto_probe_job(&q).unwrap().unwrap()();
-    let before = crate::history::state_id(&s.project);
+    let before = s.current_state_id();
     pick(&mut s, 0.5, "replace");
     assert_eq!(s.history.undo.last().unwrap().0, "Pick Cryptomatte");
     pick(&mut s, 4.5, "add");

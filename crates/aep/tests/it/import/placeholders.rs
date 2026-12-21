@@ -3,11 +3,11 @@
 //! them keep working; it renders nothing and is still reported. Each effect is built into
 //! `synthetic.aep` (`fx_inject`) in place of its Glow, on the 8 x 8 sequence layer.
 
-use crate::import::fx_inject::{Default, Fx, bytes_with, import_bytes, losses, other, popup, run, slider, v};
-use effectcraft_aep::import::LossCategory;
+use crate::import::fx_inject::{Default, Fx, bytes_with, bytes_with_effect, import_bytes, losses, other, popup, run, slider, sspc_named, v};
+use effectcraft_aep::import::{ImportOptions, LossCategory, import};
 use effectcraft_aep::{Body, Chunk, ParamKind as K, parse, write};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ParamUi, PropGroup};
+use effectcraft_project::{GroupKind, ParamUi, Project, PropGroup};
 
 /// A third-party effect with one parameter of each kept kind, inside a twirl-down group.
 fn third_party(values: Vec<(usize, f64)>, keys: Vec<(usize, Vec<(i32, f64)>)>) -> Fx {
@@ -99,7 +99,12 @@ fn a_pseudo_effect_is_kept_with_its_parameter_names() {
     let (g, r) = placeholder_of(&fx);
     assert_eq!(g.prop("param1").map(|p| (p.name.as_str(), p.value.clone())), Some(("Speed", Value::Scalar(4.0))));
     assert_eq!(g.prop("param2").map(|p| (p.name.as_str(), p.value.clone())), Some(("Mode", Value::Enum(1))));
-    assert_eq!(losses(&r, LossCategory::Effects, "Pseudo/0.25").len(), 1);
+    // Its match names (`Pseudo/0.25-0001`) are no path segment, so match-name references can
+    // fail: a control-reference fidelity loss (not a missing plug-in), so a normal import asks.
+    let found = losses(&r, LossCategory::Effects, "Pseudo/0.25");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("kept flat"), "{found:?}");
+    assert_eq!(r.report.imported.placeholder_effects, 1, "still kept and counted");
     // The effect id stays the match name (Find Missing Effects, expressions); the group's match id
     // is one path segment, so a match path (keyframe paste, pick whip) finds its parameters again.
     assert_eq!(g.kind, GroupKind::Effect { effect: "Pseudo/0.25".into() });
@@ -107,6 +112,76 @@ fn a_pseudo_effect_is_kept_with_its_parameter_names() {
     let layer = PropGroup::new(0, "layer", "Layer").with(PropGroup::new(0, "effects", "Effects").with(g));
     let path = speed.and_then(|u| layer.match_path_of(u));
     assert_eq!(path.as_deref().and_then(|p| layer.prop(p)).map(|p| p.name.as_str()), Some("Speed"), "{path:?}");
+}
+
+/// A pseudo effect whose controls all stay addressable is no loss, so a normal import keeps it.
+#[test]
+fn a_fully_addressable_pseudo_effect_is_not_a_loss() {
+    let fx = Fx {
+        match_name: "Pseudo/0.25",
+        name: "Settings",
+        defs: vec![slider(K::FloatSlider, "Speed", 1.0, (0.0, 100.0))],
+        values: vec![(1, 4.0)],
+        data: vec![],
+        keys: vec![],
+    };
+    let bytes = bytes_with_effect(fx.match_name, |template| sspc_named(&fx, template, |index| format!("Control-{index:04}")));
+    // The shared seed also has an unrelated Levels expression. Remove only that expression
+    // from this synthetic fixture so ordinary import tests the pseudo effect on its own.
+    let mut file = parse(&bytes).unwrap();
+    let mut removed = false;
+    edit(&mut file.chunks, false, &mut |chunk, _| {
+        let Body::List { children, .. } = &mut chunk.body else { return };
+        let Some(at) = children.iter().position(|child| child.is(b"tdmn") && child.bytes().is_some_and(|name| name.starts_with(b"ADBE Easy Levels2-0008\0")))
+        else {
+            return;
+        };
+        let Some(Body::List { children: record, .. }) = children.get_mut(at + 1).map(|child| &mut child.body) else { return };
+        let count = record.len();
+        record.retain(|child| !child.is(b"Utf8"));
+        if record.len() != count {
+            for child in record.iter_mut().filter(|child| child.is(b"tdb4")) {
+                if let Body::Data(data) = &mut child.body
+                    && let Some(enabled) = data.to_mut().get_mut(120)
+                {
+                    *enabled = 0;
+                }
+            }
+            removed = true;
+        }
+    });
+    assert!(removed, "the seed had an unrelated Levels expression");
+    let bytes = write(&file).unwrap();
+    let mut project = Project::default();
+    let r = import(&mut project, &bytes, &ImportOptions::new(&|_| false)).expect("ordinary import accepts the flat pseudo effect");
+    assert!(r.report.losses.is_empty(), "{:?}", r.report.losses);
+    let value = project
+        .comps()
+        .flat_map(|(_, comp)| comp.layers.iter())
+        .filter_map(|layer| layer.props.sub("effects"))
+        .flat_map(|effects| effects.children.iter().filter_map(|child| child.as_group()))
+        .find(|group| matches!(&group.kind, GroupKind::Effect { effect } if effect == fx.match_name))
+        .and_then(|group| group.prop("Control-0001"))
+        .map(|control| control.value.clone());
+    assert_eq!(value, Some(Value::Scalar(4.0)));
+}
+
+/// A pseudo effect with a twirl-down group is a control-reference loss: the flat placeholder
+/// drops the group boundary, so After Effects' numeric indices can read another control.
+#[test]
+fn a_pseudo_effect_with_a_group_is_a_control_reference_loss() {
+    let fx = Fx {
+        match_name: "Pseudo/0.25",
+        name: "Settings",
+        defs: vec![other(K::GroupStart, "Group", Default::None), slider(K::FloatSlider, "Speed", 1.0, (0.0, 100.0)), other(K::GroupEnd, "", Default::None)],
+        values: vec![],
+        data: vec![],
+        keys: vec![],
+    };
+    let (_, r) = placeholder_of(&fx);
+    let found = losses(&r, LossCategory::Effects, "Pseudo/0.25");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("kept flat"), "{found:?}");
 }
 
 /// A float slider keeps its valid range and slider range, so Effect Controls drags and clamps it

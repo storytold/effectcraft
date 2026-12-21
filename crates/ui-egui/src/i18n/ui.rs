@@ -86,17 +86,28 @@ fn catalog(language: &str) -> Option<&'static Index> {
         "sv" => (&SV, SWEDISH),
         _ => return None,
     };
-    Some(index.get_or_init(|| rows.iter().copied().collect()))
+    Some(index.get_or_init(|| {
+        let mut translations: Index = rows.iter().copied().collect();
+        if matches!(language, "zh-hans" | "zh-hant") {
+            // The text animator menu already names these same transform properties.
+            for &(command, source, translated) in super::menu_catalog(language).unwrap_or_default() {
+                if command == "layer.addTextAnimator" && matches!(source, "Position" | "Scale" | "Rotation" | "Opacity") {
+                    translations.entry(source).or_insert(translated);
+                }
+            }
+        }
+        translations
+    }))
 }
 
 /// The panel strings `language` has no row for, for the missing-strings report: every English
 /// source any catalog lists, in catalog order, then the literals the converted panels pass to `tr`
-/// or `tr_args` that no catalog lists yet.
+/// or `tr_args` and the library text they translate, that no catalog lists yet.
 #[cfg(test)]
 pub(super) fn missing(language: &str) -> Vec<String> {
     let table = catalog(language);
     let rows = ROWS.iter().flat_map(|(_, rows)| rows.iter().map(|(en, _)| en.to_string()));
-    let literals = tests::CONVERTED.iter().flat_map(|(_, src)| tr_literals(src));
+    let literals = tests::CONVERTED.iter().flat_map(|(_, src)| tr_literals(src)).chain(tests::library_sources().into_iter().map(String::from));
     let mut seen = std::collections::HashSet::new();
     rows.chain(literals).filter(|en| !table.is_some_and(|c| c.contains_key(en.as_str())) && seen.insert(en.clone())).collect()
 }
@@ -155,14 +166,14 @@ pub(crate) fn catalog_characters(language: &str) -> Vec<char> {
 }
 
 /// Translate one interface string: the current language's row for `text`, or `text` itself.
-pub(crate) fn tr(text: &str) -> &str {
+pub fn tr(text: &str) -> &str {
     catalog(current()).and_then(|c| c.get(text)).copied().unwrap_or(text)
 }
 
 /// Translate an interface string that carries values: each `{}` takes the next argument. A missing
 /// argument leaves its placeholder out and extra ones are ignored, so this cannot panic; the tests
 /// keep the placeholder count equal to the English source's.
-pub(crate) fn tr_args(text: &str, args: &[&dyn Display]) -> String {
+pub fn tr_args(text: &str, args: &[&dyn Display]) -> String {
     let template = tr(text);
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
@@ -1073,7 +1084,7 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Shape Layer", "シェイプレイヤー"),
     ("Adjustment Layer", "調整レイヤー"),
     ("Layer Settings…", "レイヤー設定…"),
-    ("Create Shapes from Vector Layer", "ベクターレイヤーからシェイプを作成"),
+    ("Create Shapes from Vector Layer", "ベクトルレイヤーからシェイプを作成"),
     ("Create Shapes from Text", "テキストからシェイプを作成"),
     ("Create Masks from Text", "テキストからマスクを作成"),
     ("New Mask", "新規マスク"),
@@ -1081,8 +1092,8 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Fit to Comp", "コンポジションに合わせる"),
     ("Flip Horizontal", "水平方向に反転"),
     ("Flip Vertical", "垂直方向に反転"),
-    ("Enable Time Remapping", "時間リマップを有効化"),
-    ("Time-Reverse Layer", "レイヤーを時間反転"),
+    ("Enable Time Remapping", "タイムリマップを有効にする"),
+    ("Time-Reverse Layer", "時間反転レイヤー"),
     ("Freeze Frame", "フレームを固定"),
     ("Freeze On Last Frame", "最後のフレームで固定"),
     ("Add Marker", "マーカーを追加"),
@@ -1188,9 +1199,9 @@ const JAPANESE: &[(&str, &str)] = &[
     ("X and Y", "XとY"),
     ("X only", "Xのみ"),
     ("Y only", "Yのみ"),
-    ("Track Camera", "カメラをトラッキング"),
+    ("Track Camera", "カメラをトラック"),
     ("Warp Stabilizer", "ワープスタビライザー"),
-    ("Track Motion", "モーションをトラッキング"),
+    ("Track Motion", "モーションをトラック"),
     ("Stabilize Motion", "モーションを安定化"),
     ("Motion Source:", "モーションソース:"),
     ("Current Track:", "現在のトラック:"),
@@ -3762,11 +3773,181 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Object {} ({})", "Objekt {} ({})"),
     ("Source", "Källa"),
     ("Active Camera ({})", "Aktiv kamera ({})"),
+    ("Add property or selector", "Lägg till egenskap eller väljare"),
+    ("After", "Efter"),
+    ("Animate text", "Animera text"),
+    ("Animate:", "Animera:"),
+    ("At its default settings this effect leaves the sample frame unchanged.", "Med standardinställningarna lämnar effekten exempelbildrutan oförändrad."),
+    ("Before", "Före"),
+    ("By {}", "Av {}"),
+    ("Catalog fetched {} (UTC)", "Katalogen hämtades {} (UTC)"),
+    (
+        "Click IDs in the Composition panel: Shift adds, {} removes, Esc ends",
+        "Klicka på id:n i panelen Komposition: Shift lägger till, {} tar bort, Esc avslutar",
+    ),
+    ("Fetch Catalog", "Hämta katalog"),
+    ("Hide Preview", "Dölj förhandsgranskning"),
+    ("Install", "Installera"),
+    ("Installed {}", "Installerad {}"),
+    ("Installed {}: update available", "Installerad {}: uppdatering tillgänglig"),
+    ("Needs a newer EffectCraft", "Kräver en nyare version av EffectCraft"),
+    ("No plug-ins match the search.", "Inga plugins matchar sökningen."),
+    ("Nothing is downloaded until you fetch the catalog.", "Ingenting laddas ned förrän du hämtar katalogen."),
+    ("Open on GitHub", "Öppna på GitHub"),
+    ("Parameters: {}", "Parametrar: {}"),
+    ("Partial solve: {} of {} frames solved", "Delvis löst: {} av {} bildrutor"),
+    ("Plug-ins folder: {}", "Mapp för plugins: {}"),
+    ("Property: {}", "Egenskap: {}"),
+    ("Refresh", "Hämta igen"),
+    ("Rendering a preview in the sandbox…", "Renderar en förhandsgranskning i sandlådan…"),
+    ("Restart EffectCraft to finish", "Starta om EffectCraft för att slutföra"),
+    ("Search plug-ins and effects", "Sök plugins och effekter"),
+    ("Selector: Expression", "Väljare: Uttryck"),
+    ("Selector: Range", "Väljare: Omfång"),
+    ("Selector: Wiggly", "Väljare: Vickande"),
+    ("Test catalog: {} (Refresh returns to the community catalog)", "Testkatalog: {} (Hämta igen återgår till gemenskapens katalog)"),
+    ("The catalog lists no plug-ins yet.", "Katalogen innehåller inga plugins än."),
+    ("The Plug-in Library is available in the desktop app.", "Pluginbiblioteket finns i skrivbordsappen."),
+    ("Update", "Uppdatera"),
+    ("Update All ({})", "Uppdatera alla ({})"),
+    ("Variable Font Axes: {}", "Axlar för variabla typsnitt: {}"),
+    ("Watch video", "Titta på video"),
+    ("{} ({}) at default settings, on a sample frame", "{} ({}) med standardinställningar, på en exempelbildruta"),
+    ("All", "Alla"),
+    ("Alpha: {}", "Alfa: {}"),
+    ("Available", "Tillgänglig"),
+    ("Blue: {}", "Blå: {}"),
+    ("Color under the pointer: {}", "Färg under pekaren: {}"),
+    ("Effect", "Effekt"),
+    ("Export Anyway", "Exportera ändå"),
+    ("Filter by footage status", "Filtrera efter materialstatus"),
+    ("Green: {}", "Grön: {}"),
+    ("Missing", "Saknas"),
+    ("Red: {}", "Röd: {}"),
+    ("Resize the Name column", "Ändra storlek på kolumnen Namn"),
+    ("Script Console output", "Utdata från skriptkonsolen"),
+    ("Selected layers: {}", "Markerade lager: {}"),
+    ("Solid", "Enfärgad"),
+    (
+        "Some parts of this project cannot be exported exactly (left out or changed):",
+        "Vissa delar av projektet kan inte exporteras exakt (utelämnas eller ändras):",
+    ),
+    ("Unpack Anyway", "Packa upp ändå"),
+    (
+        "Unpacking this pre-comp layer changes the picture or drops something:",
+        "Om du packar upp förkompositionslagret ändras bilden eller så försvinner något:",
+    ),
+    (
+        "What the pre-comp layer itself carries is dropped. You can undo this.",
+        "Det som förkompositionslagret självt innehåller försvinner. Du kan ångra detta.",
+    ),
+    ("X: {}", "X: {}"),
+    ("Y: {}", "Y: {}"),
+    ("{}, {}", "{}, {}"),
+    ("{}, {}, uses {}", "{}, {}, använder {}"),
+    ("Disk cache limit in effect: {} MB", "Gällande gräns för diskcache: {} MB"),
+    ("Effect Controls is locked to {}", "Effektkontroller är låsta till {}"),
+    (
+        "Limited by free disk space: EffectCraft keeps 5% of the disk free (at least {} GB, at most {} GB).",
+        "Begränsas av ledigt diskutrymme: EffectCraft lämnar 5 % av disken ledigt (minst {} GB, högst {} GB).",
+    ),
+    (
+        "Limited by free disk space: EffectCraft keeps {} GB of this disk free.",
+        "Begränsas av ledigt diskutrymme: EffectCraft lämnar {} GB ledigt på den här disken.",
+    ),
+    (
+        "No room left: nothing is written to the disk cache until disk space is freed.",
+        "Inget utrymme kvar: ingenting skrivs till diskcachen förrän diskutrymme har frigjorts.",
+    ),
+    ("Select a layer to lock Effect Controls", "Markera ett lager för att låsa Effektkontroller"),
     ("Vertical scroll bar", "Lodrät rullningslist"),
     ("Horizontal scroll bar", "Vågrät rullningslist"),
     ("Outline scroll bar", "Rullningslist för översikt"),
     ("Time scroll bar", "Rullningslist för tid"),
     ("Layers scroll bar", "Rullningslist för lager"),
+    ("Add Item", "Lägg till objekt"),
+    ("Browse… isn't available on this page yet: type the folder's path.", "Bläddra… är inte tillgängligt på den här sidan än: skriv mappens sökväg."),
+    ("Collapse", "Komprimera"),
+    ("Composition: {}", "Komposition: {}"),
+    ("Edit…", "Redigera…"),
+    ("Effect not installed", "Effekten är inte installerad"),
+    ("Effect: {}", "Effekt: {}"),
+    ("Expand", "Expandera"),
+    ("Item name", "Objektnamn"),
+    ("Item {}", "Objekt {}"),
+    ("Reset {}", "Återställ {}"),
+    ("Resize dialog", "Ändra storlek på dialogrutan"),
+    (
+        "Restore the layer or composition timing, or clear the strokes outside the layer range",
+        "Återställ lagrets eller kompositionens tidsinställning, eller rensa penseldragen utanför lagrets omfång",
+    ),
+    (
+        "Set the segmentation span to the layer’s visible frames in this composition",
+        "Sätt segmenteringsintervallet till lagrets synliga bildrutor i den här kompositionen",
+    ),
+    ("These settings are saved as you change them; Cancel doesn't undo them.", "Inställningarna sparas när du ändrar dem; Avbryt ångrar dem inte."),
+    ("Timeline outline width", "Bredd på tidslinjens lageröversikt"),
+    ("Use Full Layer Range", "Använd lagrets hela omfång"),
+    ("{} (effect not installed)", "{} (effekten är inte installerad)"),
+    ("{} {}, item {}", "{} {}, objekt {}"),
+    ("Collapse sequences", "Slå ihop sekvenser"),
+    ("Date modified", "Ändringsdatum"),
+    (
+        "Delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du radera diskcachen ({})? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du radera diskcachen? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the 3D cache? The viewers' cached frames render again when they are needed.",
+        "Vill du tömma 3D-cachen? Visningsfönstrens cachade bildrutor renderas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna och radera diskcachen ({})? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna och radera diskcachen? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and discard the snapshot? Frames render again when they are needed.",
+        "Vill du tömma minnescacharna och slänga ögonblicksbilden? Bildrutorna renderas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches, delete the disk cache ({}) and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna, radera diskcachen ({}) och slänga ögonblicksbilden? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches, delete the disk cache and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna, radera diskcachen och slänga ögonblicksbilden? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    ("Empty the memory caches? Frames render again when they are needed.", "Vill du tömma minnescacharna? Bildrutorna renderas igen när de behövs."),
+    ("File name:", "Filnamn:"),
+    ("Folder:", "Mapp:"),
+    ("Import Folder", "Importera mapp"),
+    ("Left/Right arrow keys move the column", "Vänster- och högerpiltangenterna flyttar kolumnen"),
+    ("Left/Right arrow keys resize, Enter resets the width", "Vänster- och högerpiltangenterna ändrar storlek, Enter återställer bredden"),
+    ("No importable files in this folder", "Inga importerbara filer i den här mappen"),
+    ("No preview", "Ingen förhandsgranskning"),
+    ("no such file", "filen finns inte"),
+    ("Purge", "Rensa"),
+    ("Resize the {} column", "Ändra storlek på kolumnen {}"),
+    ("Reveal Source Text In Timeline", "Visa källtext i tidslinjen"),
+    ("Sequence", "Sekvens"),
+    ("Sequence Options", "Sekvensalternativ"),
+    ("System Dialog…", "Systemets dialogruta…"),
+    ("The disk cache is off, so there is nothing to delete.", "Diskcachen är avstängd, så det finns inget att radera."),
+    (
+        "The original mask is no longer available. The dialog was closed without changes.",
+        "Den ursprungliga masken är inte längre tillgänglig. Dialogrutan stängdes utan ändringar.",
+    ),
+    ("Tools", "Verktyg"),
+    ("Workspaces", "Arbetslayouter"),
+    ("{}: the base layer is shown; the Dolby Vision metadata is not applied.", "{}: baslagret visas; Dolby Vision-metadata tillämpas inte."),
+    ("↑ Up", "↑ Upp"),
 ];
 
 const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
@@ -10501,6 +10682,7 @@ mod tests {
         ("panels/comp_settings.rs", include_str!("../panels/comp_settings.rs")),
         ("panels/content_fill_panel.rs", include_str!("../panels/content_fill_panel.rs")),
         ("panels/delete_items.rs", include_str!("../panels/delete_items.rs")),
+        ("panels/purge_confirm.rs", include_str!("../panels/purge_confirm.rs")),
         ("panels/unprecompose.rs", include_str!("../panels/unprecompose.rs")),
         ("panels/gradient_editor.rs", include_str!("../panels/gradient_editor.rs")),
         ("panels/dialogs.rs", include_str!("../panels/dialogs.rs")),
@@ -10519,6 +10701,7 @@ mod tests {
         ("panels/fx_editors.rs", include_str!("../panels/fx_editors.rs")),
         ("panels/graph.rs", include_str!("../panels/graph.rs")),
         ("panels/home.rs", include_str!("../panels/home.rs")),
+        ("panels/import_dialog.rs", include_str!("../panels/import_dialog.rs")),
         ("panels/info.rs", include_str!("../panels/info.rs")),
         ("panels/key_dialogs.rs", include_str!("../panels/key_dialogs.rs")),
         ("panels/layer_panel.rs", include_str!("../panels/layer_panel.rs")),
@@ -10564,6 +10747,14 @@ mod tests {
         // The text animator menu's labels come from the engine as data, like the settings pages.
         ("engine text animator kinds", include_str!("../../../project/src/build.rs")),
     ];
+
+    /// Interface text the panels translate whose English no source here spells, because a library
+    /// names it: craft-media's name of each kind of Dolby Vision base layer
+    /// ([`BaseLayer::NAMES`](effectcraft_engine::project::dolby_vision::BaseLayer::NAMES)), which a
+    /// configuration's label shows in the Project panel's details and in Interpret Footage.
+    pub(super) fn library_sources() -> Vec<&'static str> {
+        effectcraft_engine::project::dolby_vision::BaseLayer::NAMES.to_vec()
+    }
 
     fn catalogs() -> Vec<(&'static str, &'static str)> {
         ROWS.iter().flat_map(|(_, rows)| rows.iter().copied()).collect()
@@ -10931,13 +11122,17 @@ mod tests {
 
     #[test]
     fn every_row_is_used_by_a_converted_panel() {
+        let library = library_sources();
         let mut seen = std::collections::BTreeSet::new();
         for (en, _) in catalogs() {
             if !seen.insert(en) {
                 continue;
             }
             let bare = format!("{en:?}");
-            assert!(CONVERTED.iter().any(|(_, src)| src.contains(&bare)), "{en:?} is in the catalog but no converted panel asks for it");
+            assert!(
+                CONVERTED.iter().any(|(_, src)| src.contains(&bare)) || library.contains(&en),
+                "{en:?} is in the catalog but no converted panel asks for it"
+            );
         }
     }
 }
