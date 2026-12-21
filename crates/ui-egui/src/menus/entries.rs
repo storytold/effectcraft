@@ -124,6 +124,12 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
             _ => {}
         }
     }
+    // Edit ▸ Paste with nothing copied in EffectCraft pastes keyframe text from the system
+    // clipboard onto the selected layers (`invoke`), so the project clipboard alone must not gray
+    // it out. The clipboard is read only when Paste runs.
+    if e.command == "edit.paste" && super::invoke::no_params(&e.params) && super::invoke::keyframe_text_paste_possible(app) {
+        return true;
+    }
     if e.command == "edit.clear" && app.ui.focused == PanelKind::Project {
         // An open text edit stands down: Clear must not delete the comp being typed into (#2227).
         return app.session.state.text_edit.is_none() && app.session.is_enabled("project.delete");
