@@ -39,17 +39,12 @@ pub trait Services: Send + Sync {
     /// detection on import. A link to a file counts, listed by its own path, so a folder of links
     /// to frames is a sequence (#3569). Empty when it can't be read.
     fn list_dir(&self, dir: &str) -> Vec<String> {
-        let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) else { return vec![] };
-        // `DirEntry::file_type` doesn't follow links: only a link's target is looked up.
-        let is_file = |e: &std::fs::DirEntry| match e.file_type() {
-            Ok(t) if t.is_symlink() => std::fs::metadata(e.path()).is_ok_and(|m| m.is_file()),
-            Ok(t) => t.is_file(),
-            Err(_) => false,
-        };
-        rd.filter_map(|e| e.ok())
-            .filter(|e| is_file(e) && !e.file_name().to_string_lossy().starts_with('.'))
-            .map(|e| e.path().to_string_lossy().to_string())
-            .collect()
+        native_files(dir, &|link| std::fs::metadata(link).is_ok_and(|m| m.is_file()))
+    }
+    /// [`Services::list_dir`] for a caller that says itself which links count, so a link's target
+    /// is looked up only if `counts` does it. Only [`FsServices`] asks; others list as usual.
+    fn list_dir_with_links(&self, dir: &str, _counts: &dyn Fn(&str) -> bool) -> Vec<String> {
+        self.list_dir(dir)
     }
     /// Whether `path` is a folder (dropped or picked folders import their files).
     fn is_dir(&self, path: &str) -> bool {
@@ -64,10 +59,28 @@ pub trait Services: Send + Sync {
     }
 }
 
+/// The files in the native folder `dir`, with the links `counts` accepts (see
+/// [`Services::list_dir`]).
+fn native_files(dir: &str, counts: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) else { return vec![] };
+    rd.filter_map(|e| e.ok())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| {
+            // `DirEntry::file_type` doesn't follow links: only `counts` looks a link's target up.
+            let kind = e.file_type().ok()?;
+            let path = e.path().to_string_lossy().to_string();
+            (if kind.is_symlink() { counts(&path) } else { kind.is_file() }).then_some(path)
+        })
+        .collect()
+}
+
 /// Native filesystem.
 pub struct FsServices;
 
 impl Services for FsServices {
+    fn list_dir_with_links(&self, dir: &str, counts: &dyn Fn(&str) -> bool) -> Vec<String> {
+        native_files(dir, counts)
+    }
     /// Refuses what isn't a regular file: a project can name `/dev/zero` or a FIFO, and reading
     /// those never ends (#2134).
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {

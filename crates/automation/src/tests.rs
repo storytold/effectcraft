@@ -1878,12 +1878,17 @@ fn bridged_automation_roots_refuse_an_import_that_would_take_a_link_leading_outs
         }
         std::fs::write(read.join("a.png"), b"inside").unwrap();
         std::fs::write(outside.join("secret.png"), b"outside").unwrap();
-        for (dir, name, target) in
-            [(&mixed, "x_0001.png", read.join("a.png")), (&mixed, "x_0002.png", outside.join("secret.png")), (&own, "x_0001.png", read.join("a.png"))]
-        {
+        // `logo.png` shares the folder of `x_…` but not its run.
+        for (dir, name, target) in [
+            (&mixed, "x_0001.png", read.join("a.png")),
+            (&mixed, "x_0002.png", outside.join("secret.png")),
+            (&own, "x_0001.png", read.join("a.png")),
+            (&own, "x_0002.png", read.join("a.png")),
+            (&own, "logo.png", outside.join("secret.png")),
+        ] {
             std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
         }
-        // An app that notes what reaches it.
+        // An app that notes the commands reaching it.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let (sent, reached) = std::sync::mpsc::channel();
@@ -1892,7 +1897,7 @@ fn bridged_automation_roots_refuse_an_import_that_would_take_a_link_leading_outs
             let mut out = stream.try_clone().unwrap();
             for line in BufReader::new(stream).lines() {
                 let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                sent.send(()).unwrap();
+                sent.send(msg["params"]["command"].as_str().unwrap().to_string()).unwrap();
                 writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {}})).unwrap();
             }
         });
@@ -1915,13 +1920,143 @@ fn bridged_automation_roots_refuse_an_import_that_would_take_a_link_leading_outs
         ] {
             let e = b.exec(id, params.clone()).unwrap_err().to_string();
             assert!(e.contains("outside the automation roots"), "{id} {params}: {e}");
-            assert!(reached.try_recv().is_err(), "{id} {params} reached the app");
+            // It may ask the app about its item, but the command itself never arrives.
+            assert!(!reached.try_iter().any(|c| c == id), "{id} {params} reached the app");
         }
-        // The one picked file, and a folder whose links stay inside, go through.
-        for params in [json!({"paths": [picked]}), json!({"paths": [own]}), json!({"paths": [own.join("x_0001.png")], "sequence": true})] {
-            b.exec("file.import", params.clone()).unwrap();
-            assert!(reached.try_recv().is_ok(), "{params}");
+        // What the command wouldn't take doesn't count: the one picked file, or a link outside the
+        // picked file's run.
+        let run = own.join("x_0001.png");
+        for (id, params) in [
+            ("file.import", json!({"paths": [picked]})),
+            ("file.import", json!({"paths": [run], "sequence": true})),
+            ("mediaBrowser.import", json!({"paths": [run]})),
+            ("mediaBrowser.fileInfo", json!({"path": run})),
+            ("file.setProxy", json!({"path": run})),
+        ] {
+            b.exec(id, params.clone()).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+            assert!(reached.try_iter().any(|c| c == id), "{id} {params}");
         }
+        // With the whole folder, or in alphabetical order, it takes `logo.png` too.
+        for params in [json!({"paths": [own]}), json!({"paths": [run], "alphabetical": true})] {
+            let e = b.exec("file.import", params.clone()).unwrap_err().to_string();
+            assert!(e.contains("logo.png") && e.contains("outside the automation roots"), "{params}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Over the bridge, a command that reads the project's footage again finds a sequence's run anew:
+/// a link leading outside the roots that turned up beside it must not join it.
+#[test]
+fn bridged_automation_roots_refuse_a_reload_that_would_take_a_link_leading_outside() {
+    #[cfg(unix)]
+    {
+        use crate::confine::Confinement;
+        let base = std::env::temp_dir().join(format!("ec-mcp-bridge-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, outside) = (base.join("in"), base.join("elsewhere"));
+        for d in [&read, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let red = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+        for f in [read.join("x_0001.png"), read.join("x_0002.png"), read.join("still_0001.png"), outside.join("secret.png")] {
+            red.save(f).unwrap();
+        }
+        // A desktop app.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut session = effectcraft_host::session();
+            for line in BufReader::new(stream).lines() {
+                let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let p = &msg["params"];
+                let mut reply = match session.execute(p["command"].as_str().unwrap(), p["params"].clone()) {
+                    Ok(v) => json!({"ok": true, "result": v}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                };
+                reply["id"] = msg["id"].clone();
+                writeln!(out, "{reply}").unwrap();
+            }
+        });
+        let mut b = Backend::bridge(&addr).unwrap();
+        b.confine(Confinement::new(std::slice::from_ref(&read), &[]).unwrap());
+        let import = |b: &mut Backend, name: &str, sequence: bool| {
+            b.exec("file.import", json!({"paths": [read.join(name)], "sequence": sequence})).unwrap()["items"][0].as_u64().unwrap()
+        };
+        let sequence = import(&mut b, "x_0001.png", true);
+        let still = import(&mut b, "still_0001.png", false);
+        let frames = |b: &mut Backend| b.exec("item.metadata", json!({"item": sequence})).unwrap()["item"]["sequenceFiles"].as_u64().unwrap();
+        b.exec("file.reloadFootage", json!({"items": [sequence]})).unwrap();
+        b.exec("footage.reloadChanged", json!({})).unwrap();
+        // Added after the import, along with a link in the still's run.
+        for name in ["x_0003.png", "still_0002.png"] {
+            std::os::unix::fs::symlink(outside.join("secret.png"), read.join(name)).unwrap();
+        }
+        b.exec("prefs.set", json!({"key": "import.autoReloadFootage", "value": "all"})).unwrap();
+        for (id, params) in [
+            ("file.reloadFootage", json!({"items": [sequence]})),
+            ("file.reloadFootage", json!({"item": sequence})),
+            ("file.reloadFootage", json!({})),
+            ("footage.reloadChanged", json!({})),
+            // Without `sequence` it brings the new file's run, as the item is a sequence.
+            ("file.replaceFootage", json!({"item": sequence, "path": read.join("x_0001.png")})),
+        ] {
+            let e = b.exec(id, params.clone()).unwrap_err().to_string();
+            assert!(e.contains("x_0003.png") && e.contains("outside the automation roots"), "{id} {params}: {e}");
+            assert_eq!(frames(&mut b), 2, "{id} {params}");
+        }
+        for id in ["file.reloadFootage", "footage.reloadChanged", "footage.check"] {
+            let e = b.exec("engine.batch", json!({"steps": [{"command": id}]})).unwrap_err().to_string();
+            assert!(e.contains("on its own"), "{id}: {e}");
+        }
+        // A still takes only its own file, and every sequence already has its size.
+        b.exec("file.reloadFootage", json!({"items": [still]})).unwrap();
+        b.exec("file.replaceFootage", json!({"item": still, "path": read.join("still_0001.png")})).unwrap();
+        b.exec("footage.check", json!({"wait": true})).unwrap();
+        // Sequences are not reloaded on a change unless All Footage is on.
+        b.exec("prefs.set", json!({"key": "import.autoReloadFootage", "value": "nonSequence"})).unwrap();
+        b.exec("footage.reloadChanged", json!({})).unwrap();
+        assert_eq!(frames(&mut b), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// A confined listing follows a link only while its way stays inside a root or on the way to
+/// one: nothing elsewhere is looked up, not even to find that it leads back inside.
+#[test]
+fn automation_roots_do_not_follow_a_link_that_leads_away_from_them() {
+    #[cfg(unix)]
+    {
+        use crate::confine::{ConfinedServices, Confinement};
+        use effectcraft_engine::{FsServices, Services};
+        let base = std::env::temp_dir().join(format!("ec-mcp-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, alias, outside) = (base.join("in"), base.join("alias"), base.join("elsewhere"));
+        let shots = read.join("shots");
+        for d in [&shots, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(read.join("own.png"), b"inside").unwrap();
+        let link = |target: std::path::PathBuf, at: std::path::PathBuf| std::os::unix::fs::symlink(target, at).unwrap();
+        link(read.clone(), alias.clone());
+        link(read.join("own.png"), outside.join("back.png"));
+        link("../own.png".into(), shots.join("relative.png"));
+        link(shots.join("relative.png"), shots.join("chain.png"));
+        // Spelled through the root as it was given.
+        link(alias.join("own.png"), shots.join("aliased.png"));
+        link(outside.join("back.png"), shots.join("away.png"));
+        link("../../elsewhere/back.png".into(), shots.join("away-relative.png"));
+        link("loop.png".into(), shots.join("loop.png"));
+        let confined = ConfinedServices::new(std::sync::Arc::new(FsServices), Confinement::new(&[alias], &[]).unwrap());
+        let mut names: Vec<String> = confined
+            .list_dir(&shots.to_string_lossy())
+            .iter()
+            .filter_map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["aliased.png", "chain.png", "relative.png"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

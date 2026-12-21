@@ -10,15 +10,17 @@
 //! its output needs a saved project, because the default output of an unsaved one is the home
 //! folder. In a headless session the footage and other files a project or an imported file names
 //! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). The desktop app
-//! lists folders itself, so over the bridge an import that could take a link leading outside the
-//! read roots from a folder is refused ([`Confinement::check_discovered`]). Commands that run
+//! lists folders itself, so over the bridge a command that would take a file outside the read
+//! roots from a folder (an import, Replace Footage, a proxy, Reload Footage) is refused
+//! ([`Confinement::check_discovered`]). A link in a listed folder is followed only while it stays
+//! inside a root or on the way to one. Commands that run
 //! code or open other applications (scripts, ScriptUI panels and the events that reach them,
 //! Execute File, effect helpers, Reveal in Finder…) are refused while confined, as is granting scripts the file
 //! and network access the user withheld.
 
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
@@ -26,7 +28,7 @@ use effectcraft_engine::render::{FloatCurve, FootageSource};
 use effectcraft_engine::sequence::{self, SequenceOptions, Source};
 use effectcraft_engine::time::Tick;
 use effectcraft_engine::{FsServices, Services};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{Error, Result};
 
@@ -41,7 +43,28 @@ pub enum Access {
 pub struct Confinement {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// The roots as they were given: a link may spell its target through them.
+    given: Vec<PathBuf>,
 }
+
+/// Where a link in a listed folder leads ([`Confinement::follow`]).
+enum Link {
+    /// To a file, by a way that is all right to look at.
+    File,
+    /// Away from the roots: not looked up there.
+    Outward,
+    /// To no file (a folder, nothing, a loop or what can't be read).
+    NoFile,
+}
+
+/// Links followed in one path before it counts as a loop.
+const MAX_LINKS: usize = 40;
+
+/// Commands that list the folders of footage the project already holds.
+const REREADS: &[&str] = &["file.reloadFootage", "footage.reloadChanged", "footage.check"];
+
+/// Asks the desktop app (a query and its parameters).
+type Ask<'a> = dyn FnMut(&str, Value) -> Result<Value> + 'a;
 
 /// Commands that run code, act outside the project or open other applications, besides the
 /// commands that run scripts ([`effectcraft_engine::commands::scripts::RUNS_SCRIPTS`]).
@@ -179,9 +202,60 @@ impl Confinement {
     /// written; write roots may also be read.
     pub fn new(read: &[PathBuf], write: &[PathBuf]) -> Result<Self> {
         let real = |p: &PathBuf| p.canonicalize().map_err(|e| Error::BadArgs(format!("automation root {}: {e}", p.display())));
+        let given = read.iter().chain(write).filter_map(|p| std::path::absolute(p).ok()).collect();
         let read = read.iter().map(real).collect::<Result<Vec<_>>>()?;
         let write = write.iter().map(real).collect::<Result<Vec<_>>>()?;
-        Ok(Self { read, write })
+        Ok(Self { read, write, given })
+    }
+
+    /// Follow `link`, an entry of a listed folder, one step at a time and only while the way
+    /// stays inside a root or on the way to one, so that a link to a stalled mount elsewhere is
+    /// never looked up. [`Self::check`] still decides what may be read.
+    fn follow(&self, link: &str) -> Link {
+        let link = Path::new(link);
+        // The walk starts from the folder as it resolves, however it was spelled.
+        let (Some(folder), Some(name)) = (link.parent().and_then(resolve), link.file_name()) else { return Link::NoFile };
+        let mut path = folder.join(name);
+        'link: for _ in 0..MAX_LINKS {
+            let mut at = PathBuf::new();
+            let mut rest = path.components();
+            while let Some(part) = rest.next() {
+                match part {
+                    Component::Prefix(_) | Component::RootDir => {
+                        at.push(part);
+                        continue;
+                    }
+                    Component::CurDir => continue,
+                    // `at` holds no link, so its parent is the folder above.
+                    Component::ParentDir => {
+                        at.pop();
+                        continue;
+                    }
+                    Component::Normal(_) => at.push(part),
+                }
+                if !self.on_the_way(&at) {
+                    return Link::Outward;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&at) else { return Link::NoFile };
+                if meta.is_symlink() {
+                    let Ok(target) = std::fs::read_link(&at) else { return Link::NoFile };
+                    at.pop();
+                    path = at.join(target).join(rest.as_path());
+                    continue 'link;
+                }
+            }
+            return if std::fs::metadata(&at).is_ok_and(|m| m.is_file()) { Link::File } else { Link::NoFile };
+        }
+        Link::NoFile
+    }
+
+    /// Whether `at` is inside a root, or a folder on the way to one.
+    fn on_the_way(&self, at: &Path) -> bool {
+        let at = folded(at);
+        self.read.iter().chain(&self.write).chain(&self.given).any(|root| {
+            let root = folded(root);
+            at.starts_with(&root) || root.starts_with(&at)
+        })
     }
 
     fn roots(&self, access: Access) -> impl Iterator<Item = &PathBuf> {
@@ -392,43 +466,152 @@ impl Confinement {
     }
 
     /// For a command bridged to the desktop app, after [`Self::check_command`]: the app lists
-    /// folders itself and doesn't know the roots, so every file it could take from one (a picked
-    /// folder's files, a picked still's sequence) is checked here, and a link leading outside the
-    /// read roots refuses the command. Headless, [`ConfinedServices`] leaves such links out.
-    pub fn check_discovered(&self, id: &str, params: &Value) -> Result<()> {
+    /// folders itself and doesn't know the roots, so every file it would take from one (a picked
+    /// folder's files, a sequence's run) is checked here, grouped as the command groups it, and
+    /// one outside the read roots refuses the command. What the project holds is asked of the app
+    /// (`ask`). Headless, [`ConfinedServices`] leaves such files out.
+    pub fn check_discovered(&self, id: &str, params: &Value, ask: &mut Ask) -> Result<()> {
         if id == "engine.batch" {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
-                    self.check_discovered(inner, step.get("params").unwrap_or(&Value::Null))?;
+                let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else { continue };
+                // An earlier step can change which files these would read.
+                if REREADS.contains(&inner) {
+                    return Err(Error::BadArgs(format!("`{inner}` in a batch: run it on its own while file access is confined")));
                 }
+                self.check_picked(inner, step.get("params").unwrap_or(&Value::Null), true, ask)?;
             }
             return Ok(());
         }
-        let Some(runs) = takes_from_folders(id, params) else { return Ok(()) };
-        // Alphabetical runs hold every numbered one, and each path is expanded on its own (picked
-        // frames are found again with the rest of their folder on reload).
-        let opts = SequenceOptions { sequence: runs, folders: true, alphabetical: true };
-        let listing = Listing::default();
-        // A frame an earlier path's run or folder held needs no second expansion.
-        let mut checked = std::collections::HashSet::new();
-        let given = ["path", "paths"].into_iter().filter_map(|k| params.get(k));
-        for path in given.flat_map(|v| v.as_array().map_or_else(|| std::slice::from_ref(v), Vec::as_slice)).filter_map(Value::as_str) {
-            if checked.contains(path) {
+        if REREADS.contains(&id) { self.check_reread(id, params, ask) } else { self.check_picked(id, params, false, ask) }
+    }
+
+    /// [`Self::check_discovered`] for a command that names the files it takes.
+    fn check_picked(&self, id: &str, params: &Value, in_batch: bool, ask: &mut Ask) -> Result<()> {
+        let one = params.get("path");
+        let many = params.get("paths").or(one);
+        // Only a boolean says how it groups: a batch's `$N` reference becomes one later.
+        let flag = |k: &str| match params.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(Error::BadArgs(format!("`{id}`: give `{k}` as true or false while file access is confined"))),
+        };
+        // Each command's options, as the engine makes them.
+        let (given, options) = match id {
+            "file.import" | "file.importMultiple" => {
+                flag("sequence")?;
+                flag("alphabetical")?;
+                (many, vec![SequenceOptions::for_import(params)])
+            }
+            "mediaBrowser.import" => (many, vec![SequenceOptions::for_import(&json!({"sequence": flag("sequence")?.unwrap_or(true)}))]),
+            "file.importRecent" | "layer.newModel" => (one, vec![SequenceOptions::for_import(&Value::Null)]),
+            "file.setProxy" | "mediaBrowser.fileInfo" => (one, vec![SequenceOptions::default()]),
+            "file.replaceFootage" => {
+                let alphabetical = flag("alphabetical")?;
+                let options = match flag("sequence")? {
+                    Some(_) => vec![SequenceOptions::from_params(params)],
+                    // Without `sequence` it follows the item: a sequence brings the new file's
+                    // run, in the item's order; anything else only the file.
+                    None => {
+                        let item = if in_batch { None } else { replaced_item(params, ask)? };
+                        let sequence = item.as_ref().is_none_or(|i| i["type"] == "Image Sequence");
+                        let orders = match (alphabetical, &item) {
+                            (Some(a), _) => vec![a],
+                            (None, Some(i)) => vec![i["alphabetical"] == true],
+                            (None, None) => vec![false, true],
+                        };
+                        orders.into_iter().map(|alphabetical| SequenceOptions { sequence, folders: sequence, alphabetical }).collect()
+                    }
+                };
+                (one, options)
+            }
+            _ => return Ok(()),
+        };
+        let Some(given) = given else { return Ok(()) };
+        let paths: Vec<String> =
+            given.as_array().map_or_else(|| std::slice::from_ref(given), Vec::as_slice).iter().filter_map(Value::as_str).map(str::to_string).collect();
+        for opts in options {
+            self.check_taken(id, &paths, opts, true)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_discovered`] for a command that reads the project's footage again: a
+    /// sequence's run is found anew in its folder, with the default options.
+    fn check_reread(&self, id: &str, params: &Value, ask: &mut Ask) -> Result<()> {
+        // The items it names; `None` for all of them (it may act on the selection).
+        let given = match id {
+            "file.reloadFootage" => params.get("items").or_else(|| params.get("item")),
+            "footage.check" => params.get("items"),
+            _ => None,
+        };
+        let named: Option<Vec<u64>> = match given {
+            Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_u64).collect()),
+            Some(Value::Number(n)) if id == "file.reloadFootage" => Some(n.as_u64().into_iter().collect()),
+            _ => None,
+        };
+        // Sequences are reloaded on a change only with All Footage, or with a file another item
+        // reads.
+        let watched = id != "footage.reloadChanged" || ask("prefs.get", json!({"key": "import.autoReloadFootage"}))? == "all";
+        let summary = ask("project.summary", json!({}))?;
+        let (mut sequences, mut others) = (vec![], std::collections::HashSet::new());
+        for item in summary["items"].as_array().into_iter().flatten() {
+            let Some(n) = item["id"].as_u64().filter(|n| named.as_ref().is_none_or(|v| v.contains(n))) else { continue };
+            let kind = item["type"].as_str().unwrap_or_default();
+            if matches!(kind, "Folder" | "Composition" | "Solid") {
                 continue;
             }
-            let found = sequence::group(&listing, &[path.to_string()], opts);
-            if let Some(why) = listing.0.get() {
-                return Err(Error::BadArgs(format!("`{id}`: the files it would take can't be checked: {why}")));
+            // The footage check probes what was saved without a size; a reload reads sequences
+            // (and, on a change, what shares their file).
+            let wanted = match id {
+                "footage.check" => kind != "Audio" && item.get("size").is_none_or(|s| *s == json!([0, 0])),
+                _ => kind == "Image Sequence" || !watched,
+            };
+            if !wanted {
+                continue;
             }
-            for source in found {
-                let files = match source {
-                    Source::File(f) => vec![f],
-                    Source::Sequence { files, .. } => files,
-                };
-                for f in files {
-                    self.check(&f, Access::Read).map_err(|e| Error::BadArgs(format!("`{id}` would take this file from its folder: {e}")))?;
-                    checked.insert(f);
+            let found = ask("item.metadata", json!({"item": n}))?;
+            let found = &found["item"];
+            let Some(path) = found["path"].as_str().filter(|p| !p.is_empty()) else { continue };
+            let frames = kind == "Image Sequence" && found["sequenceFiles"].as_u64().is_some_and(|n| n > 0);
+            match id {
+                "footage.check" if frames || found["width"] != 0 || found["height"] != 0 => {}
+                "footage.check" => sequences.push(path.to_string()),
+                _ if kind == "Image Sequence" => sequences.push(path.to_string()),
+                _ => {
+                    others.insert(path.to_string());
                 }
+            }
+        }
+        if !watched {
+            sequences.retain(|p| others.contains(p));
+        }
+        // Each on its own, as the app reads them; only what a run brings is new.
+        for path in sequences {
+            self.check_taken(id, &[path], SequenceOptions::default(), false)?;
+        }
+        Ok(())
+    }
+
+    /// The files the app would take for `paths` with `opts` are inside the read roots: all of
+    /// them (`single` too), or only those of the sequences it makes.
+    fn check_taken(&self, id: &str, paths: &[String], opts: SequenceOptions, single: bool) -> Result<()> {
+        let listing = Listing { confinement: self, outward: Default::default(), unread: Default::default() };
+        let found = sequence::group(&listing, paths, opts);
+        if let Some(why) = listing.unread.get() {
+            return Err(Error::BadArgs(format!("`{id}`: the files it would take can't be checked: {why}")));
+        }
+        let outward = listing.outward.lock().unwrap_or_else(PoisonError::into_inner);
+        for source in found {
+            let files = match source {
+                Source::File(f) if single => vec![f],
+                Source::File(_) => vec![],
+                Source::Sequence { files, .. } => files,
+            };
+            for f in files {
+                if outward.contains(&f) {
+                    return Err(Error::BadArgs(format!("`{id}` would take `{f}` from its folder, a link that leads outside the automation roots")));
+                }
+                self.check(&f, Access::Read).map_err(|e| Error::BadArgs(format!("`{id}` would take this file from its folder: {e}")))?;
             }
         }
         Ok(())
@@ -633,7 +816,8 @@ impl Services for ConfinedServices {
         if !self.inside(dir) {
             return vec![];
         }
-        self.inner.list_dir(dir).into_iter().filter(|p| self.inside(p)).collect()
+        let counts = |link: &str| matches!(self.confinement.follow(link), Link::File);
+        self.inner.list_dir_with_links(dir, &counts).into_iter().filter(|p| self.inside(p)).collect()
     }
     fn is_dir(&self, path: &str) -> bool {
         self.inside(path) && self.inner.is_dir(path)
@@ -643,27 +827,30 @@ impl Services for ConfinedServices {
     }
 }
 
-/// Whether command `id` can take files from a folder by itself, and if so whether a picked still
-/// brings the rest of its sequence. A flag that isn't a boolean (a batch's `$N` reference) counts
-/// as on.
-fn takes_from_folders(id: &str, params: &Value) -> Option<bool> {
-    let flag = |k: &str| params.get(k).filter(|v| !v.is_null()).map(|v| v.as_bool() != Some(false));
-    match id {
-        "file.import" | "file.importMultiple" => Some(flag("sequence").or_else(|| flag("alphabetical")).unwrap_or(false)),
-        // Replace Footage without `sequence` follows the item, which may be a sequence.
-        "file.replaceFootage" | "mediaBrowser.import" => Some(flag("sequence").unwrap_or(true)),
-        "file.setProxy" | "mediaBrowser.fileInfo" => Some(true),
-        // These import their one path without the Sequence option; a folder brings its files.
-        "file.importRecent" | "layer.newModel" => Some(false),
-        _ => None,
-    }
+/// The item `file.replaceFootage` replaces, as `project.summary` lists it: the one named, else
+/// the first selected. `None` when that can't be told from here.
+fn replaced_item(params: &Value, ask: &mut Ask) -> Result<Option<Value>> {
+    let id = match params.get("items").or_else(|| params.get("item")) {
+        Some(Value::Array(a)) => a.iter().find_map(Value::as_u64),
+        Some(Value::Number(n)) => n.as_u64(),
+        _ => ask("item.metadata", json!({}))?["item"]["id"].as_u64(),
+    };
+    let Some(id) = id else { return Ok(None) };
+    let summary = ask("project.summary", json!({}))?;
+    let item = summary["items"].as_array().into_iter().flatten().find(|i| i["id"].as_u64() == Some(id));
+    // Replace Footage acts on a selected footage item, which a folder or composition isn't.
+    Ok(item.filter(|i| !matches!(i["type"].as_str(), None | Some("Folder" | "Composition" | "Solid"))).cloned())
 }
 
-/// The native folder listing, noting a folder that is there but can't be read.
-#[derive(Default)]
-struct Listing(std::sync::OnceLock<String>);
+/// The folder listing the desktop app makes, with the links that lead away from the roots listed
+/// but not looked up, and a folder that is there but can't be read noted.
+struct Listing<'a> {
+    confinement: &'a Confinement,
+    outward: Mutex<std::collections::HashSet<String>>,
+    unread: std::sync::OnceLock<String>,
+}
 
-impl Services for Listing {
+impl Services for Listing<'_> {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
         FsServices.read_file(path)
     }
@@ -674,10 +861,34 @@ impl Services for Listing {
         if let Err(e) = std::fs::read_dir(dir)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            let _ = self.0.set(format!("cannot read the folder `{dir}`: {e}"));
+            let _ = self.unread.set(format!("cannot read the folder `{dir}`: {e}"));
         }
-        FsServices.list_dir(dir)
+        FsServices.list_dir_with_links(dir, &|link| match self.confinement.follow(link) {
+            Link::File => true,
+            Link::Outward => {
+                self.outward.lock().unwrap_or_else(PoisonError::into_inner).insert(link.to_string());
+                true
+            }
+            Link::NoFile => false,
+        })
     }
+}
+
+/// `p` as comparable parts, for [`Confinement::on_the_way`]: without case, and with Windows'
+/// `\\?\` form of a drive or share as the plain one.
+fn folded(p: &Path) -> Vec<String> {
+    p.components()
+        .filter_map(|part| match part {
+            Component::RootDir => None,
+            Component::Prefix(prefix) => Some(match prefix.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", char::from(d)),
+                Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => format!("//{}/{}", host.to_string_lossy(), share.to_string_lossy()),
+                _ => prefix.as_os_str().to_string_lossy().into_owned(),
+            }),
+            part => Some(part.as_os_str().to_string_lossy().into_owned()),
+        })
+        .map(|part| part.to_lowercase())
+        .collect()
 }
 
 /// Whether a `prefs.set` key reaches the Scripting page. `Prefs::set` turns the key into a JSON

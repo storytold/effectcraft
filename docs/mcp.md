@@ -16,9 +16,13 @@ Queue are checked against the files they write (the open project's, the queued o
 project, since an unsaved one's default output would go to the home folder (#2479). In a headless
 session the footage a project names, and what an imported file pulls in, is read only inside the
 roots too: footage outside them shows as missing (#2131). Importing a folder, or a still's
-sequence, takes only the files that are inside the roots with symbolic links resolved: a headless
-session leaves the others out, and over the bridge, where the desktop app lists the folder, the
-command is refused. Scripts
+sequence, takes only the files that are inside the roots with symbolic links resolved. A headless
+session leaves the others out, and doesn't follow a link once it leads away from the roots. Over
+the bridge, where the desktop app lists the folder, a command that would take such a file is
+refused: an import, Replace Footage, setting a proxy, File Info, and the commands that read
+footage again (`file.reloadFootage`, `footage.reloadChanged`, `footage.check`), which also run on
+their own, not in a batch. The app's automatic reload and its check after opening a project are
+its own and are not checked. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.

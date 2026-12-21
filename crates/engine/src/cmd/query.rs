@@ -46,6 +46,10 @@ fn summary(s: &mut Session, _: &Value) -> Result<Value> {
                 o["layers"] = json!(c.layers.len());
                 o["frameRate"] = json!(c.frame_rate.as_f64());
             }
+            // A sequence in Force Alphabetical Order: Replace Footage keeps that order.
+            if matches!(&i.kind, ItemKind::Footage(f) if f.alphabetical) {
+                o["alphabetical"] = json!(true);
+            }
             // Include offline originals and unused proxies in the inventory reported to agents.
             o["missing"] = json!(i.has_missing_footage());
             if let Some(why) = s.footage.item_problem(i).or_else(|| crate::render::missing_item_problem(i)) {
