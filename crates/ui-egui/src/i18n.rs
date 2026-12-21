@@ -786,7 +786,7 @@ const SIMPLIFIED_CHINESE: &[(&str, &str, &str)] = &[
     ("layer.setBlendMode", "Next Blending Mode", "下一混合模式"),
     ("layer.setBlendMode", "Previous Blending Mode", "上一混合模式"),
     ("", "Track Matte", "跟踪遮罩"),
-    ("layer.trackMatte", "No Track Matte", "没有轨道遮罩"),
+    ("layer.trackMatte", "No Track Matte", "没有跟踪遮罩"),
     ("layer.trackMatte", "Alpha Matte", "Alpha 遮罩"),
     ("layer.trackMatte", "Alpha Inverted Matte", "Alpha 反转遮罩"),
     ("layer.trackMatte", "Luma Matte", "亮度遮罩"),
