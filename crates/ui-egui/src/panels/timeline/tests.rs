@@ -1265,7 +1265,8 @@ fn source_name_shows_a_duplicated_text_layers_own_text() {
     app.session.execute("layer.setText", json!({"layer": copy, "text": "Installation"})).unwrap();
     let names = |app: &EffectcraftApp| {
         let comp = app.session.active_comp().unwrap();
-        let name = |l: u64| display_name(app, comp.layer(LayerId(l)).unwrap());
+        let ectx = session_eval_ctx(app, comp);
+        let name = |l: u64| display_name(app, comp.layer(LayerId(l)).unwrap(), ectx.as_ref());
         (name(id), name(copy))
     };
     app.ui.timeline.source_name = true;
@@ -1289,7 +1290,10 @@ fn source_name_follows_the_source_text_expression() {
     let mut app = app();
     let id = app.session.execute("layer.newText", json!({"text": "Stored"})).unwrap()["layer"].as_u64().unwrap();
     app.ui.timeline.source_name = true;
-    let name = |app: &EffectcraftApp| display_name(app, app.session.active_comp().unwrap().layer(LayerId(id)).unwrap());
+    let name = |app: &EffectcraftApp| {
+        let comp = app.session.active_comp().unwrap();
+        display_name(app, comp.layer(LayerId(id)).unwrap(), session_eval_ctx(app, comp).as_ref())
+    };
     app.session.expr = Some(Arc::new(Replace));
     assert_eq!(name(&app), "Stored", "a host changes nothing while the property has no expression");
     let cid = app.session.active_comp_id().unwrap();
@@ -1299,4 +1303,41 @@ fn source_name_follows_the_source_text_expression() {
     // A failing expression leaves the stored text, as the viewer does.
     app.session.expr = None;
     assert_eq!(name(&app), "Stored");
+}
+
+/// With the freeze-values-during-playback preference on, the Source Name reads the Source Text
+/// through the Timeline's display context: the expression runs once and its result is held.
+#[test]
+fn source_name_uses_the_frozen_display_context_during_playback() {
+    struct Counted(std::sync::atomic::AtomicUsize);
+    impl effectcraft_engine::render::ExprHost for Counted {
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, _: &Value) -> Result<Value, String> {
+            let call = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            Ok(Value::Str(format!("Evaluation {call}")))
+        }
+    }
+    let mut app = app();
+    let id = app.session.execute("layer.newText", json!({"text": "Stored"})).unwrap()["layer"].as_u64().unwrap();
+    let cid = app.session.active_comp_id().unwrap();
+    let layer = Arc::make_mut(&mut app.session.project).comp_mut(cid).unwrap().layer_mut(LayerId(id)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_engine::project::Expression { text: "x".into(), enabled: true });
+    let host = Arc::new(Counted(Default::default()));
+    app.session.expr = Some(host.clone());
+    app.ui.timeline.source_name = true;
+    app.session.prefs.previews.freeze_property_values_during_playback = true;
+    app.playback.playing = true;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut names = Vec::new();
+    ctx.run_ui(Default::default(), |ui| {
+        let display = crate::property_display::PropertyDisplay::new(&app, ui, ui.max_rect(), app.session.time());
+        let comp = app.session.active_comp().unwrap();
+        let ectx = EvalCtx { time: display.time, expr: display.expr(), ..EvalCtx::new(&app.session.project, cid, comp, display.time) };
+        let layer = comp.layer(LayerId(id)).unwrap();
+        names = (0..3).map(|_| display_name(&app, layer, Some(&ectx))).collect();
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(names, ["Evaluation 1"; 3]);
+    assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
