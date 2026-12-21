@@ -1169,8 +1169,8 @@ fn seed_random_timeless() {
 }
 
 /// A 3D layer's rotation, Orientation and Material Options by their After Effects attribute names, with
-/// or without `thisLayer.`. The shadow options and Accepts Lights are numbers (the shadows 0 Off, 1 On,
-/// 2 Only); the others are properties.
+/// or without `thisLayer.`. All are properties; Accepts Lights is 1 or 0 and the shadow options are
+/// 0 Off, 1 On, 2 Only.
 #[test]
 fn layer_3d_attributes() {
     let mut f = fx();
@@ -1195,8 +1195,7 @@ fn layer_3d_attributes() {
     assert_eq!(on_b("thisLayer.acceptsLights"), 1.0);
     assert_eq!(on_b("thisLayer.materialOption.ambient.value"), 100.0);
     assert_eq!(on_b("rotationX"), 30.0);
-    // Rotations, Orientation and numeric Material Options are properties: a keyed one can be sampled at
-    // another time.
+    // They are properties: a keyed one can be sampled at another time.
     f.layer_mut(f.b).props.prop_mut("materialOptions/ambient").unwrap().keys =
         vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(80.0))];
     f.layer_mut(f.b).props.prop_mut("transform/rotationX").unwrap().keys =
@@ -1208,6 +1207,40 @@ fn layer_3d_attributes() {
     assert_eq!(at("thisLayer.rotationX + 1", 0.5), 51.0);
     assert_eq!(at("thisLayer.orientation.valueAtTime(0)[1]", 0.0), 2.0);
     assert_eq!(at("thisLayer.ambient.valueAtTime(time - 0.25)", 0.75), 40.0);
+}
+
+/// Accepts Lights and the two shadow options are properties too: their values, current, sampled and
+/// keyed, are 1 or 0 for the checkbox and 0 Off, 1 On, 2 Only for the popups.
+#[test]
+fn layer_3d_option_attributes() {
+    let mut f = fx();
+    // Off then On for Accepts Lights, and Off then Only for the shadow popups, keyed at 0 s and 1 s. for Accepts Lights, and Off then Only for the shadow popups, keyed at 0 s and 1 s.
+    for (name, first, last, want) in [
+        ("acceptsLights", Value::Bool(false), Value::Bool(true), 1.0),
+        ("acceptsShadows", Value::Enum(0), Value::Enum(2), 2.0),
+        ("castsShadows", Value::Enum(0), Value::Enum(2), 2.0),
+    ] {
+        f.layer_mut(f.b).props.prop_mut(&format!("materialOptions/{name}")).unwrap().keys =
+            vec![Keyframe::new(secs(0.0), first), Keyframe::new(secs(1.0), last)];
+        let at = |code: String, t: f64| match f.ev(f.b, ROT, &code, t) {
+            Ok(v) => v.as_f64(),
+            Err(e) => panic!("{code}: {e}"),
+        };
+        assert_eq!(at(format!("thisLayer.{name}"), 1.0), want, "{name}");
+        assert_eq!(at(format!("{name}.value"), 1.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.valueAtTime(time - 1)"), 1.0), 0.0, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.valueAtTime(1)"), 0.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.numKeys"), 0.0), 2.0, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.key(2).value"), 0.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.nearestKey(0).value"), 1.0), 0.0, "{name}");
+    }
+    // On the shadow popup's own expression the attribute is still 0-based: Only reads as 2, and the
+    // popup takes a 1-based result, so `+ 1` keeps it at Only.
+    for name in ["acceptsShadows", "castsShadows"] {
+        for code in [format!("thisLayer.{name} + 1"), format!("thisLayer.{name}.valueAtTime(time) + 1")] {
+            assert_eq!(f.ev(f.b, &format!("materialOptions/{name}"), &code, 1.0).unwrap(), Value::Enum(2), "{code}");
+        }
+    }
 }
 
 #[test]

@@ -727,18 +727,20 @@ Layer.prototype = {
   get cameraOption() { return this.__group('cameraOptions'); },
   get lightOption() { return this.__group('lightOptions'); },
   get materialOption() { return this.__group('materialOptions'); },
-  // 3D layer attributes. Orientation, the rotations and the numeric Material Options are
-  // properties, so valueAtTime and the keys read as on Rotation. The two shadow options and
-  // Accepts Lights are numbers: the shadows 0 Off, 1 On, 2 Only (a popup's expression value is
-  // 1-based), Accepts Lights 1 or 0.
+  // 3D layer attributes. All are properties, so valueAtTime and the keys read as on Rotation.
+  // Accepts Lights is 1 or 0; the two shadow options are 0 Off, 1 On, 2 Only (`__ZeroBasedProp`).
+  __zeroBased: function (k) {
+    var p = this.materialOption[k];
+    return p && __mkProp(p.__c, p.__l, p.__p, true);
+  },
   get orientation() { return this.transform.orientation; },
   get rotationX() { return this.transform.xRotation; },
   get rotationY() { return this.transform.yRotation; },
   get rotationZ() { return this.transform.zRotation; },
-  get acceptsLights() { return __v(this.materialOption.acceptsLights) ? 1 : 0; },
-  get acceptsShadows() { return __v(this.materialOption.acceptsShadows) - 1; },
+  get acceptsLights() { return this.materialOption.acceptsLights; },
+  get acceptsShadows() { return this.__zeroBased('acceptsShadows'); },
   get ambient() { return this.materialOption.ambient; },
-  get castsShadows() { return __v(this.materialOption.castsShadows) - 1; },
+  get castsShadows() { return this.__zeroBased('castsShadows'); },
   get diffuse() { return this.materialOption.diffuse; },
   get lightTransmission() { return this.materialOption.lightTransmission; },
   get metal() { return this.materialOption.metal; },
@@ -977,6 +979,22 @@ Prop.prototype = {
   toString: function () { return String(this.value); },
 };
 
+// A popup read 0-based (the shadow options as `thisLayer` attributes): its value at any time and
+// on its keys is one less than the popup's own, which is 1-based; everything else is the popup's.
+function __ZeroBasedProp(c, l, path) { Prop.call(this, c, l, path); }
+__ZeroBasedProp.prototype = Object.create(Prop.prototype, {
+  __wrap: { value: function (v) { return v - 1; } },
+  // The evaluated property's own value arrives in `value`, not through `valueAtTime`'s request.
+  value: { get: function () { return this.__self ? this.__wrap(value) : this.valueAtTime(time); } },
+  valueAtTime: {
+    value: function (t) {
+      t = __v(t);
+      if (this.__self && t === time) return this.__wrap(value);
+      return Prop.prototype.valueAtTime.call(this, t);
+    },
+  },
+});
+
 var __propHandler = {
   get: function (t, k) {
     if (typeof k !== 'string') return t[k];
@@ -997,8 +1015,8 @@ var __propHandler = {
 };
 
 var __mkProp = (function (P) {
-  return function (c, l, path) {
-    return new P(new Prop(c, l, path), __propHandler);
+  return function (c, l, path, zeroBased) {
+    return new P(zeroBased ? new __ZeroBasedProp(c, l, path) : new Prop(c, l, path), __propHandler);
   };
 })(Proxy);
 
@@ -1338,7 +1356,7 @@ function nearestKey(t) { return thisProperty.nearestKey(t); }
 // `__` globals, the constructors and `thisProject` can't be reassigned. The `__` state below is
 // set again by `__begin` in each evaluation.
 
-[Comp, Footage, Layer, Prop, Markers, __Path, __TextStyle].forEach(function (f) {
+[Comp, Footage, Layer, Prop, __ZeroBasedProp, Markers, __Path, __TextStyle].forEach(function (f) {
   Object.freeze(f.prototype);
   Object.freeze(f);
 });
