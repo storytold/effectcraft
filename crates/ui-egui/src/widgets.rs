@@ -1237,13 +1237,38 @@ pub fn layer_picker(
 /// returns a choice, on Escape, or on a press outside it and outside `anchor` (a control that
 /// toggles the list itself). Returns the choice.
 pub fn popup_list<R>(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
+    popup_list_anchored(ui, id, pos, anchor, rows, seps, egui::Align2::LEFT_TOP, body)
+}
+
+/// Like [`popup_list`], but places the popup's bottom edge above `anchor` using its actual
+/// rendered height instead of an estimate, so it never overlaps the bar below it.
+pub fn popup_list_above<R>(ui: &mut Ui, id: egui::Id, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
+    popup_list_anchored(ui, id, egui::pos2(anchor.left(), anchor.top() - 4.0), anchor, rows, seps, egui::Align2::LEFT_BOTTOM, body)
+}
+
+fn popup_list_anchored<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    pos: egui::Pos2,
+    anchor: Rect,
+    rows: usize,
+    seps: usize,
+    pivot: egui::Align2,
+    body: impl FnOnce(&mut Ui) -> Option<R>,
+) -> Option<R> {
     let screen = ui.ctx().content_rect();
-    let max_h = (screen.height() - 24.0).max(120.0);
+    let max_h = match pivot {
+        egui::Align2::LEFT_BOTTOM => (pos.y - screen.top() - 8.0).max(120.0),
+        _ => (screen.height() - 24.0).max(120.0),
+    };
     let sp = ui.spacing();
     let est = (rows as f32 * (sp.interact_size.y + sp.item_spacing.y + 4.0) + seps as f32 * (2.0 * sp.item_spacing.y + 2.0) + 16.0).min(max_h + 12.0);
-    let pos = egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top()));
+    let pos = match pivot {
+        egui::Align2::LEFT_BOTTOM => egui::pos2(pos.x, pos.y.min(screen.bottom()).max(screen.top())),
+        _ => egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top())),
+    };
     let mut chosen = None;
-    let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+    let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             // (An area's content is laid out in last frame's size: ask for the estimate.)
             // Justified: each row spans the list, so a press anywhere along it takes the entry, not

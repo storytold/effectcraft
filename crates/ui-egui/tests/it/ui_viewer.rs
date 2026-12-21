@@ -538,6 +538,20 @@ fn bottom_bar_in_after_effects_order() {
 }
 
 #[test]
+fn bottom_bar_popups_open_above_their_buttons() {
+    for (button_id, item_prefix) in [("viewer.channel", "viewer.channelItem."), ("viewer.grid", "viewer.gridItem.")] {
+        let mut h = harness();
+        let button = rect(&h, button_id);
+        click(&mut h, button.center());
+        h.run_steps(3);
+        let items: Vec<_> = h.state().auto.elements.iter().filter(|e| e.id.starts_with(item_prefix)).map(|e| (e.id.clone(), e.rect)).collect();
+        assert!(!items.is_empty(), "{button_id} popup should be open");
+        let lowest = items.iter().map(|(_, r)| r[1] + r[3]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(lowest <= button.min.y, "{button_id} popup bottom ({lowest}) overlaps its button top ({})", button.min.y);
+    }
+}
+
+#[test]
 fn region_of_interest_is_drawn_in_the_viewer() {
     let mut h = harness();
     let at = rect(&h, "viewer.roi").center();
