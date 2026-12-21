@@ -667,12 +667,14 @@ pub fn timewarp_flow(a: &Image, b: &Image, pm: &PixelMotion) -> Flow {
     timewarp_flow_search(a, b, pm, timewarp_search(a.width, a.height))
 }
 
-/// Timewarp's coarse search radius, in proportion to the frame. The pyramid reaches
-/// `radius · 2ⁿ` for its `n` levels, so on a 640-px frame or wider this searches about 128 px
-/// between adjacent source frames, where it used to search 32 (a flat radius of 4). Fast
-/// footage moves further than 32 px in a frame, and past the reach the vectors are not merely
-/// short but wrong — they collapse to a fraction of the true displacement, and the in-between
-/// frame comes out worse than a plain frame mix (#3453).
+/// Timewarp's coarse search radius, in proportion to the frame's short side. The radius is
+/// applied at the pyramid's top level only, so a pyramid of `n` levels reaches
+/// `radius · 2^(n − 1)`. With the default Block Size and Vector Detail the pyramid has its four
+/// levels once the short side is about 288 px or more, so on a frame 640×360 or larger this
+/// searches about 128 px between adjacent source frames, where it used to search 32 (a flat
+/// radius of 4). Fast footage moves further than 32 px in a frame, and past the reach the
+/// vectors are not merely short but wrong — they collapse to a fraction of the true
+/// displacement, and the in-between frame comes out worse than a plain frame mix (#3453).
 ///
 /// Measured on a 160-px textured square crossing a textured background at 640×360: the vector
 /// read at the square's centre was 15 px whatever the true displacement was above the reach,
@@ -681,8 +683,12 @@ pub fn timewarp_flow(a: &Image, b: &Image, pm: &PixelMotion) -> Flow {
 ///
 /// It is proportional rather than flat because the reach has to stay small against the frame:
 /// at a flat 16 a 96×64 frame would search two thirds of its own width and match the wrong
-/// region, which is what the old flat 4 was protecting. Small frames therefore keep the reach
-/// they had.
+/// region, which is what the old flat 4 was protecting. The short side sets it because the
+/// pyramid's depth follows the short side too: a thin strip (1920×64, 96×800) gets no deeper
+/// pyramid from its long side, so a radius taken from the long side would search most of the
+/// strip's width. Frames small on their short side keep the old radius of 4; the reach of a
+/// mid-size frame grows with it (320×240 has radius 10 and three levels, about 40 px, where it
+/// had 16).
 ///
 /// Two costs, both real. One field takes 2.5× as long at 1080p (9.5 ms → 23.6 ms) and 1.2× at
 /// 640×360, since [`effectcraft_raster::flow`] only trims the radius once the frame is far
@@ -691,7 +697,7 @@ pub fn timewarp_flow(a: &Image, b: &Image, pm: &PixelMotion) -> Flow {
 /// ground truth rose from 0.0062 to 0.0119 at 3 px and 0.0104 to 0.0147 at 6 px. That is the
 /// price of a vector that is right rather than wrong once the motion is fast.
 fn timewarp_search(w: u32, h: u32) -> i32 {
-    (w.max(h) / 40).clamp(4, 16) as i32
+    (w.min(h) / 22).clamp(4, 16) as i32
 }
 
 /// [`timewarp_flow`] with an explicit coarse search radius: Pixel Motion Blur must find fast
@@ -1613,11 +1619,14 @@ mod tests {
 
     /// The reach has to stay small against the frame: a radius wide enough for HD would search
     /// two thirds of a 96-px frame and match the wrong region, which is what the old flat 4 was
-    /// protecting, so small frames keep the reach they had (#3453).
+    /// protecting. The pyramid's depth follows the short side, so the radius does too: thin
+    /// strips get the small radius whatever their long side (#3453).
     #[test]
     fn the_timewarp_search_radius_scales_with_the_frame() {
         assert_eq!(timewarp_search(96, 64), 4);
-        assert_eq!(timewarp_search(320, 240), 8);
+        assert_eq!(timewarp_search(96, 800), 4);
+        assert_eq!(timewarp_search(1920, 64), 4);
+        assert_eq!(timewarp_search(320, 240), 10);
         assert_eq!(timewarp_search(640, 360), 16);
         assert_eq!(timewarp_search(1920, 1080), 16);
         assert_eq!(timewarp_search(7680, 4320), 16);
