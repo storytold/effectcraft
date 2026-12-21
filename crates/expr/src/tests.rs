@@ -2068,6 +2068,58 @@ fn time_to_frames_preserves_coercion_and_small_durations() {
     }
 }
 
+#[test]
+fn timecode_strings_round_like_time_to_frames() {
+    let f = fx();
+    // Same rule as timeToFrames: absolute times round toward negative infinity, durations away from zero.
+    for (expression, expected) in [
+        ("timeToTimecode(0.01, 24)", "0:00:00:00"),
+        ("timeToTimecode(0.01, 24, true)", "0:00:00:01"),
+        ("timeToTimecode(61.01, 30, true)", "0:01:01:01"),
+        ("timeToTimecode(-0.01, 24)", "-0:00:00:01"),
+        ("timeToTimecode(-0.01, 24, true)", "-0:00:00:01"),
+        ("timeToTimecode(-1e-10, 24)", "0:00:00:00"),
+        ("timeToCurrentFormat(0.01, 30, true)", "0:00:00:01"),
+        ("timeToCurrentFormat(1, 29.97, true)", "0:00:01:00"),
+        ("timeToTimecode(2, 29.97)", "0:00:01:29"),
+        ("timeToFeetAndFrames(0.01, 24, 16)", "0+00"),
+        ("timeToFeetAndFrames(0.01, 24, 16, true)", "0+01"),
+        ("timeToFeetAndFrames(-0.01, 24, 16)", "-0+01"),
+    ] {
+        assert_eq!(f.text(expression, 0.0), expected, "{expression}");
+    }
+}
+
+#[test]
+fn timecode_formatters_ignore_a_user_defined_time_to_frames() {
+    let f = fx();
+    // The runtime is reused, so each case puts the original back, even when the formatter throws.
+    for (call, expected) in [
+        ("timeToTimecode(0.01, 24, true)", "0:00:00:01"),
+        ("timeToTimecode(-0.01, 24)", "-0:00:00:01"),
+        ("timeToCurrentFormat(0.01, 30, true)", "0:00:00:01"),
+        ("timeToFeetAndFrames(0.01, 24, 16, true)", "0+01"),
+        ("timeToFeetAndFrames(-0.01, 24, 16)", "-0+01"),
+    ] {
+        let expression = format!(
+            "var saved = timeToFrames; timeToFrames = function () {{ return 7; }}; \
+             var out; try {{ out = {call}; }} finally {{ timeToFrames = saved; }} out"
+        );
+        assert_eq!(f.text(&expression, 0.0), expected, "{call}");
+    }
+    // The stand-in is gone again: timeToFrames is the built-in one.
+    assert_eq!(f.num("timeToFrames(0.05, 24, true)", 0.0), 2.0);
+}
+
+#[test]
+fn current_format_default_rate_is_the_exact_comp_rate() {
+    let mut f = fx();
+    f.p.comp_mut(f.cid).unwrap().frame_rate = FrameRate::FPS_29_97;
+    // One frame duration is one frame, not two (it would be with the rate rounded to 30).
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration, undefined, true)", 0.0), "0:00:00:01");
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration * 30, undefined, true)", 0.0), "0:00:01:00");
+}
+
 /// A layer is a property group too, as in After Effects: `thisLayer("transform")`, another
 /// layer's `("effects")("Slider Control")` or `(1)`, as the pick whip writes them with Compact
 /// English off (they failed: "not a callable function"). It is still a layer.
