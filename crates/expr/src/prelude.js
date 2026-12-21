@@ -360,7 +360,7 @@ function timeToFeetAndFrames(t, fps, framesPerFoot, isDuration) {
 }
 
 function timeToCurrentFormat(t, fps, isDuration) {
-  if (fps === undefined) fps = Math.round(1 / __S.fd);
+  if (fps === undefined) fps = 1 / __S.fd;
   return timeToTimecode(t, fps, isDuration);
 }
 

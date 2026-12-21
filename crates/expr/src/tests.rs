@@ -1600,6 +1600,15 @@ fn timecode_strings_round_like_time_to_frames() {
     }
 }
 
+#[test]
+fn current_format_default_rate_is_the_exact_comp_rate() {
+    let mut f = fx();
+    f.p.comp_mut(f.cid).unwrap().frame_rate = FrameRate::FPS_29_97;
+    // One frame duration is one frame, not two (it would be with the rate rounded to 30).
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration, undefined, true)", 0.0), "0:00:00:01");
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration * 30, undefined, true)", 0.0), "0:00:01:00");
+}
+
 /// A layer is a property group too, as in After Effects: `thisLayer("transform")`, another
 /// layer's `("effects")("Slider Control")` or `(1)`, as the pick whip writes them with Compact
 /// English off (they failed: "not a callable function"). It is still a layer.
