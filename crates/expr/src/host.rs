@@ -292,7 +292,8 @@ fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize) -> Resp {
 /// `("ADBE Vector Shape - Rect")`, `("ADBE Gaussian Blur 2")`), as scripting names them
 /// (`effectcraft_project::matchnames`). Rigs write match names so they work in any UI language.
 /// A legacy name (`("ADBE Noise")`, `("ADBE Noise-0001")`) is tried after the current ones, as in
-/// scripting.
+/// scripting, and a name that differs from a current one only in case (`("ADBE Ellipse")`) after
+/// that.
 fn by_ae_match_name<'l>(l: &'l Layer, g: &'l PropGroup, key: &Key) -> Option<&'l Node> {
     let Key::Name(name) = key else { return None };
     // The chain down to `g` is the same for every child, so find it once (empty at the layer's root).
@@ -303,7 +304,12 @@ fn by_ae_match_name<'l>(l: &'l Layer, g: &'l PropGroup, key: &Key) -> Option<&'l
         chain.pop();
         m
     };
-    g.children.iter().find(|n| ae_name(n) == *name).or_else(|| matchnames::current_name(name).and_then(|m| g.children.iter().find(|n| ae_name(n) == m)))
+    g.children
+        .iter()
+        .find(|n| ae_name(n) == *name)
+        .or_else(|| matchnames::current_name(name).and_then(|m| g.children.iter().find(|n| ae_name(n) == m)))
+        // Match names that changed only in case (`ADBE Ellipse` is now `ADBE ELLIPSE`), last, as in scripting.
+        .or_else(|| g.children.iter().find(|n| ae_name(n).eq_ignore_ascii_case(name)))
 }
 
 fn find_child<'g>(g: &'g PropGroup, key: &Key) -> Option<&'g Node> {

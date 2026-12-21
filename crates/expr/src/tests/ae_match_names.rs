@@ -48,3 +48,19 @@ fn legacy_effects_and_parameters_by_match_name() {
     assert_close!(on_b("effect('ADBE Noise')('ADBE Noise2-0001')"), 25.0);
     assert_close!(on_b("thisLayer('ADBE Effect Parade')('ADBE Noise2')('ADBE Noise-0001')"), 25.0);
 }
+
+/// Names that changed only in case resolve as in scripting (#3113): earlier versions wrote
+/// `ADBE Grow Bounds`, the table now has `ADBE GROW BOUNDS`, for the effect and its parameters.
+#[test]
+fn case_only_legacy_effects_and_parameters_by_match_name() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.utility.growbounds").unwrap();
+    let mut grow = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "Grow Bounds", [20.0, 20.0]));
+    grow.prop_mut("pixels").unwrap().value = Value::Scalar(7.0);
+    let b = f.b;
+    f.layer_mut(b).props.sub_mut("effects").unwrap().children.push(grow.into());
+    let on_b = |e: &str| f.ev(f.b, ROT, e, 0.0).map(|v| v.as_f64()).unwrap_or_else(|e| panic!("{e}"));
+    assert_close!(on_b("effect('ADBE GROW BOUNDS')('ADBE GROW BOUNDS-0001')"), 7.0);
+    assert_close!(on_b("effect('ADBE Grow Bounds')('ADBE Grow Bounds-0001')"), 7.0);
+    assert_close!(on_b("thisLayer('ADBE Effect Parade')('ADBE Grow Bounds')('ADBE Grow Bounds-0001')"), 7.0);
+}
