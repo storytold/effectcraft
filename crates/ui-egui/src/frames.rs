@@ -159,6 +159,12 @@ struct GpuRenderSlots {
     freed: Condvar,
 }
 
+// Counted per thread, so parallel tests only see the budgets they publish.
+#[cfg(test)]
+thread_local! {
+    static BUDGETS_PUBLISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One GPU render slot, given back on drop.
 struct GpuRenderSlot<'a>(&'a GpuRenderSlots, RenderRequest);
 
@@ -193,6 +199,8 @@ impl GpuRenderSlots {
         let _busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         let result = update();
         self.budget_epoch.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        BUDGETS_PUBLISHED.set(BUDGETS_PUBLISHED.get() + 1);
         result
     }
 
@@ -2110,7 +2118,8 @@ impl Frames {
             && (q.playhead.is_some() || playhead.is_some())
             && q.playhead.zip(playhead).is_none_or(|(a, b)| !a.series.same_series(&b.series))
         {
-            q.set_gpu_capacity(MAX_GPU_RENDERS);
+            // Only this cut publishes: the window calls this every frame.
+            GPU_RENDER_SLOTS.publish_budget(|| q.set_gpu_capacity(MAX_GPU_RENDERS));
         }
         if playhead.is_some() {
             q.idle_series = None;
@@ -2282,7 +2291,8 @@ impl Frames {
             q.gpu_sampled = None;
             q.device_canvas_budget = None;
             if suspended {
-                q.set_gpu_capacity(1);
+                // A lane that sampled the preview limits before the handover must resample.
+                GPU_RENDER_SLOTS.reduce_budget(&mut q, None);
                 if let Ok(mut c) = self.cache.lock() {
                     c.gpu_sample = None;
                     c.idle_ram_budget = 0;

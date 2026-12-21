@@ -700,6 +700,29 @@ fn export_reclaims_the_preview_extension_without_losing_ram_or_allocation_backof
     assert!(c.gpu_budget < backed_off, "further pressure must still take effect");
 }
 
+/// A render waiting for a GPU slot resamples only when a cut is published
+/// under the slot lock. Both handovers lower the limit outside the worker.
+#[test]
+fn export_handover_and_playback_start_publish_the_lower_limit() {
+    let published = || BUDGETS_PUBLISHED.get();
+    let frames = Frames::default();
+    frames.queue.lock().unwrap().gpu_capacity = Some(MAX_GPU_RENDERS + 1);
+    let before = published();
+    frames.suspend_background(true);
+    assert_eq!(frames.queue.lock().unwrap().render_slots(), 1);
+    assert!(published() > before, "the export handover must publish its one-slot limit");
+    frames.suspend_background(false);
+
+    frames.queue.lock().unwrap().gpu_capacity = Some(MAX_GPU_RENDERS + 1);
+    let before = published();
+    frames.set_playhead(Some(playhead(10, false)));
+    assert_eq!(frames.queue.lock().unwrap().gpu_capacity, Some(MAX_GPU_RENDERS));
+    assert!(published() > before, "playback start must publish its lower limit");
+    let before = published();
+    frames.set_playhead(Some(playhead(11, false)));
+    assert_eq!(published(), before, "later frames of the same preview cut nothing");
+}
+
 /// One OOM burst halves once; separate episodes back off to a floor and healthy GPU work recovers.
 #[test]
 fn running_out_of_video_memory_halves_the_gpu_frame_budget() {
