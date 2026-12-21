@@ -337,6 +337,11 @@ fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
     }
 }
 
+// Preserve intensity gradients in premultiplied maps. Hue and saturation use straight colour.
+fn dst_displace_pick(s: u32, rgb: vec3<f32>, c: vec3<f32>, a: f32) -> f32 {
+    return dst_pick(s, select(rgb, c, s == 5u || s == 7u), a);
+}
+
 // u[0] = (horizontal source, vertical source, map mode: 0 self, 1 fitted layer (transparent
 // outside), 2 tiled layer (edges repeat), flags: 1 wrap, 2 Center Map bounds);
 // u[1] = (buffer width, buffer height); f[0] = (max horizontal, max vertical).
@@ -371,13 +376,14 @@ fn dst_displace(@builtin(global_invocation_id) gid: vec3<u32>) {
         c = unpremul_rgb(m.xyz, a);
     }
     let al = max(a, 0.0);
+    let rgb = select(vec3<f32>(0.0), m.xyz, al > 0.0);
     var dx = 0.0;
     var dy = 0.0;
     if (P.u[0].x != 10u) {
-        dx = (dst_pick(P.u[0].x, c, al) - 0.5) * 2.0 * P.f[0].x;
+        dx = (dst_displace_pick(P.u[0].x, rgb, c, al) - 0.5) * 2.0 * P.f[0].x;
     }
     if (P.u[0].y != 10u) {
-        dy = (dst_pick(P.u[0].y, c, al) - 0.5) * 2.0 * P.f[0].y;
+        dy = (dst_displace_pick(P.u[0].y, rgb, c, al) - 0.5) * 2.0 * P.f[0].y;
     }
     if (dx == 0.0 && dy == 0.0) {
         textureStore(out, p, px);
