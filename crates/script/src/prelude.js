@@ -618,10 +618,16 @@ TextDocument.prototype = {
     return AutoKernType.NO_AUTO_KERN;
   },
   set autoKernType(v) {
-    var map = { 11412: 0, 11413: "metrics", 11414: "optical" };
+    // "none" is decided per character by the document being written (`textdoc` in model.rs):
+    // manual amounts stay, metrics and optical become 0. A new layer reads it as 0.
+    var map = { 11412: "none", 11413: "metrics", 11414: "optical" };
     if (typeof v !== "number" || !Object.prototype.hasOwnProperty.call(map, v)) throw __err("Bad AutoKernType value " + v);
-    // A manual amount already means no automatic kerning: keep it; only metrics/optical switch to 0.
-    if (v === AutoKernType.NO_AUTO_KERN && typeof this.__style("kerning", "metrics") === "number") return;
+    var pending = this.__changed.kerning;
+    if (v === AutoKernType.NO_AUTO_KERN && pending !== undefined) {
+      // A pending mode already covers every character, so leaving it means 0 everywhere.
+      if (pending === "metrics" || pending === "optical") this.__set("kerning", 0);
+      return;
+    }
     this.__set("kerning", map[v]);
   },
   get tsume() { return this.__style("tsume", 0); },
