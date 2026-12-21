@@ -15,6 +15,10 @@
 <h1 align="center">EffectCraft</h1>
 
 <p align="center">
+  English · <a href="README.ja.md">日本語</a>
+</p>
+
+<p align="center">
   <b>Motion graphics and visual effects; an open-source, professional motion graphics and visual effects studio, built in pure Rust.</b>
 </p>
 
