@@ -804,6 +804,31 @@ fn fit_grid(across: u32, down: u32) -> (u32, u32) {
     (a, d)
 }
 
+/// Effect Controls' warning for Particle Playground: its grid is drawn coarser than the Particles
+/// Across / Down set when those counts are over [`MAX_GRID_AXIS`] per side or their product is
+/// over [`MAX_PG_PARTICLES`]. `None` when the grid is off or drawn as set.
+pub(crate) fn grid_warning(pr: &crate::Params) -> Option<String> {
+    if !pr.b("gridEnabled") {
+        return None;
+    }
+    let (set_a, set_d) = (pr.f("grid/particlesAcross"), pr.f("grid/particlesDown"));
+    let (a, d) = (grid_axis(set_a), grid_axis(set_d));
+    let (fa, fd) = fit_grid(a, d);
+    // No grid at all (a count of 0, negative or NaN): nothing is drawn, nothing is reduced.
+    if fa == 0 || fd == 0 {
+        return None;
+    }
+    // Drawn as set unless the clamp or the fit changed a count.
+    if (fa, fd) == (a, d) && f64::from(a) == set_a.round() && f64::from(d) == set_d.round() {
+        return None;
+    }
+    Some(format!(
+        "The grid is limited to {MAX_GRID_AXIS:.0} points per side and {MAX_PG_PARTICLES} particles: it is drawn as {fa} × {fd} points instead of {:.0} × {:.0}, with the same extent and wider spacing.",
+        set_a.round(),
+        set_d.round()
+    ))
+}
+
 /// Particle Playground's [`PgPlan`] for buffer geometry `b` (its pixels are not read).
 pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let pr = ctx.params;

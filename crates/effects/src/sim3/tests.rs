@@ -511,6 +511,65 @@ fn oversized_grid_keeps_its_extent_with_coarser_spacing() {
     assert!(bottom_rows_lit, "the grid's lower edge is rendered");
 }
 
+/// The grid's particle count straight from the plan: one sprite per grid point (no grid text).
+fn grid_sprites(across: f64, down: f64) -> usize {
+    let mut p = pg_params(0.0);
+    for (id, value) in
+        [("gridEnabled", Value::Bool(true)), ("cannonEnabled", Value::Bool(false)), ("grid/particlesAcross", num(across)), ("grid/particlesDown", num(down))]
+    {
+        p.values.insert(id.into(), value);
+    }
+    let ctx = EffectCtx { params: &p, time: 0.0, layer_size: [80.0, 60.0], seed: 1, adjustment: false, env: EffectEnv::default() };
+    let b = Buf { img: Image::new(80, 60), offset: [0.0; 2], scale: 1.0 };
+    playground_plan(&ctx, &b).sprites.sprites.len()
+}
+
+/// The particle limit holds in the plan itself: a grid at it keeps every point, one over it
+/// (or past the per-axis limit) is coarsened to a count within it, never emptied.
+#[test]
+fn grid_plan_stays_within_the_particle_limit() {
+    assert_eq!(grid_sprites(300.0, 200.0), MAX_PG_PARTICLES, "exactly at the limit");
+    assert_eq!(grid_sprites(10.0, 7.0), 70);
+    for (a, d) in [(300.0, 301.0), (300.0, 300.0), (1000.0, 1000.0), (1e30, 1e30)] {
+        let n = grid_sprites(a, d);
+        let (fa, fd) = fit_grid(grid_axis(a), grid_axis(d));
+        assert_eq!(n, fa as usize * fd as usize, "{a} x {d}");
+        assert!(n > 0 && n <= MAX_PG_PARTICLES, "{a} x {d}: {n}");
+    }
+}
+
+/// Effect Controls says when the grid is drawn coarser than Particles Across / Down.
+#[test]
+fn grid_warning_reports_a_reduced_grid() {
+    let params = |on: bool, a: f64, d: f64| {
+        let mut p = pg_params(0.0);
+        for (id, value) in [("gridEnabled", Value::Bool(on)), ("grid/particlesAcross", num(a)), ("grid/particlesDown", num(d))] {
+            p.values.insert(id.into(), value);
+        }
+        p
+    };
+    // As set: the slider's range, exactly at the particle limit, and no grid at all.
+    for (on, a, d) in
+        [(true, 100.0, 100.0), (true, 300.0, 200.0), (true, 1000.0, 60.0), (true, 0.0, 1000.0), (true, f64::NAN, 5.0), (true, -3.0, 5.0), (false, 1e30, 1e30)]
+    {
+        assert_eq!(grid_warning(&params(on, a, d)), None, "{on} {a} x {d}");
+    }
+    // One point over the limit, past the per-axis limit, or both.
+    let w = grid_warning(&params(true, 300.0, 300.0)).expect("300 x 300 is reduced");
+    assert!(w.contains("244 × 244") && w.contains("300 × 300"), "{w}");
+    assert!(grid_warning(&params(true, 1000.0, 61.0)).is_some());
+    assert!(grid_warning(&params(true, 1500.0, 10.0)).expect("past the per-axis limit").contains("1000 × 10"));
+    assert!(grid_warning(&params(true, 1e30, 1e30)).is_some());
+    // Through the effect's own entry point, as Effect Controls asks.
+    let spec = crate::find("ec.sim.particleplayground").unwrap();
+    let mut next = 1;
+    let mut g = crate::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), spec.name, [80.0, 60.0]);
+    assert_eq!(crate::warning(&g, &mut |pr| pr.value.clone()), None);
+    g.sub_mut("grid").unwrap().prop_mut("particlesAcross").unwrap().value = num(300.0);
+    g.sub_mut("grid").unwrap().prop_mut("particlesDown").unwrap().value = num(300.0);
+    assert!(crate::warning(&g, &mut |pr| pr.value.clone()).is_some());
+}
+
 /// A saved grid size far outside the slider range must not allocate without bound.
 #[test]
 fn huge_grid_counts_are_clamped() {
