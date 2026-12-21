@@ -2117,6 +2117,9 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("In", "入点"),
     ("Out", "出点"),
     ("Duration", "持续时间"),
+    ("A/V Features", "A/V 功能"),
+    ("Switches", "开关"),
+    ("Modes", "模式"),
     ("per second", "每秒"),
     ("Waveform", "波形"),
     ("steps", "步"),
@@ -4439,6 +4442,9 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("In", "入點"),
     ("Out", "出點"),
     ("Duration", "持續時間"),
+    ("A/V Features", "A/V 功能"),
+    ("Switches", "開關"),
+    ("Modes", "模式"),
     ("per second", "每秒"),
     ("Waveform", "波形"),
     ("steps", "步驟"),
@@ -10380,6 +10386,9 @@ mod tests {
             ("In", "入点"),
             ("Out", "出点"),
             ("Duration", "持续时间"),
+            ("A/V Features", "A/V 功能"),
+            ("Switches", "开关"),
+            ("Modes", "模式"),
         ] {
             assert_eq!(tr(en), zh);
         }
@@ -10394,6 +10403,9 @@ mod tests {
             ("In", "入點"),
             ("Out", "出點"),
             ("Duration", "持續時間"),
+            ("A/V Features", "A/V 功能"),
+            ("Switches", "開關"),
+            ("Modes", "模式"),
         ] {
             assert_eq!(tr(en), zh);
         }
