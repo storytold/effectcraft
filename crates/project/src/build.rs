@@ -236,8 +236,8 @@ pub fn text_selector(ids: &mut Ids, kind: &str, name: &str) -> Option<PropGroup>
     })
 }
 
-/// Animation ▸ Animate Text entries: (`layer.addTextAnimator` property kind, menu label);
-/// `"-"` is a separator.
+/// Text animator property kinds in menu order: (`layer.addTextAnimator` property kind, name);
+/// `"-"` is a separator. A name `"Group: Label"` is entry Label of submenu Group.
 pub const TEXT_ANIMATOR_KINDS: &[(&str, &str)] = &[
     ("anchor", "Anchor Point"),
     ("position", "Position"),
@@ -245,13 +245,8 @@ pub const TEXT_ANIMATOR_KINDS: &[(&str, &str)] = &[
     ("skew", "Skew"),
     ("rotation", "Rotation"),
     ("opacity", "Opacity"),
-    ("transformAll", "All Transform Properties"),
     ("-", "-"),
-    ("lineAnchor", "Line Anchor"),
-    ("lineSpacing", "Line Spacing"),
-    ("characterOffset", "Character Offset"),
-    ("characterValue", "Character Value"),
-    ("blur", "Blur"),
+    ("transformAll", "All Transform Properties"),
     ("-", "-"),
     ("fillColor", "Fill Color: RGB"),
     ("fillHue", "Fill Color: Hue"),
@@ -264,12 +259,19 @@ pub const TEXT_ANIMATOR_KINDS: &[(&str, &str)] = &[
     ("strokeBrightness", "Stroke Color: Brightness"),
     ("strokeOpacity", "Stroke Color: Opacity"),
     ("strokeWidth", "Stroke Width"),
-    ("tracking", "Tracking"),
-    ("-", "-"),
     ("frontColor", "Front: Color"),
     ("bevelColor", "Bevel: Color"),
     ("sideColor", "Side: Color"),
     ("backColor", "Back: Color"),
+    ("-", "-"),
+    ("tracking", "Tracking"),
+    ("lineAnchor", "Line Anchor"),
+    ("lineSpacing", "Line Spacing"),
+    ("-", "-"),
+    ("characterOffset", "Character Offset"),
+    ("characterValue", "Character Value"),
+    ("-", "-"),
+    ("blur", "Blur"),
 ];
 
 fn vec3_prop(ids: &mut Ids, m: &str, name: &str, v: [f64; 3], ui: ParamUi, three_d: bool) -> Property {

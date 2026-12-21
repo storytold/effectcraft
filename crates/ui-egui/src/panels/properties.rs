@@ -25,16 +25,6 @@ type Actions = Vec<(String, serde_json::Value)>;
 const ROW_H: f32 = 22.0;
 const PAD: f32 = 12.0;
 
-/// Text Animation › Add Animator entries: (menu label, `layer.addTextAnimator` property; `""`
-/// for separators). The engine's list (`build::TEXT_ANIMATOR_KINDS`) after Enable Per-character 3D.
-fn animator_entries(per_char: bool) -> Vec<(String, &'static str)> {
-    let mut v = vec![((if per_char { "Disable Per-character 3D" } else { "Enable Per-character 3D" }).to_string(), "perChar3d"), ("-".to_string(), "")];
-    for (k, l) in effectcraft_engine::project::build::TEXT_ANIMATOR_KINDS {
-        v.push((l.to_string(), if *k == "-" { "" } else { k }));
-    }
-    v
-}
-
 /// AE's seven Paragraph alignment buttons: (justify, `layer.setText` key).
 const ALIGNS: [(Justify, &str); 7] = [
     (Justify::Left, "left"),
@@ -143,25 +133,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let text_w = |s: &str| p.layout_no_wrap(s.to_string(), Tokens::ui(12.0), t.text).size().x;
         let br = Rect::from_min_size(pos2(x0, y), vec2(116f32.max(text_w(crate::i18n::tr("Add Animator")) + 36.0), 24.0));
         let resp = ui.interact(br, egui::Id::unique("props-add-animator"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::i18n::tr("Add Animator")));
         p.rect_stroke(br, 4.0, Stroke::new(1.0, if resp.hovered() { t.text_dim } else { t.field_border }), egui::StrokeKind::Inside);
         icons::paint(&p, Rect::from_center_size(pos2(br.min.x + 14.0, br.center().y), vec2(10.0, 10.0)), Icon::Plus, t.text);
         p.text(pos2(br.min.x + 26.0, br.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Add Animator"), Tokens::ui(12.0), t.text);
         app.auto.add("properties.addAnimator", br, "Add Animator");
-        let pop = egui::Id::unique("props-add-animator-pop");
-        if resp.clicked() {
-            widgets::open_popup(ui, pop);
-        }
-        let per_char = layer.props.prop("text/perChar3d").is_some_and(|q| q.value.as_bool());
-        let entries = animator_entries(per_char);
-        // The entries are the English source strings; the menu draws them translated.
-        let labels: Vec<String> = entries.iter().map(|(l, _)| tr(l).to_string()).collect();
-        if let Some(i) = widgets::popup_menu(ui, pop, br.left_bottom(), &labels, None) {
-            match entries[i].1 {
-                "" => {}
-                "perChar3d" => actions.push(("layer.enablePerChar3D".into(), json!({"layer": layer.id.0, "enabled": !per_char}))),
-                k => actions.push(("layer.addTextAnimator".into(), json!({"layer": layer.id.0, "property": k}))),
-            }
-        }
+        let nodes = effectcraft_engine::menus::text_animator_nodes(effectcraft_engine::menus::AnimatorTarget::New { layer: Some(layer.id.0) });
+        actions.extend(crate::menus::button_menu(app, &resp, &nodes));
         // Our own presets (original work, see presets/text_animators.json).
         let pr = Rect::from_min_size(pos2(br.max.x + 8.0, y), vec2(84f32.max(text_w(crate::i18n::tr("Presets")) + 16.0), 24.0));
         let presp = ui.interact(pr, egui::Id::unique("props-text-presets"), Sense::click());

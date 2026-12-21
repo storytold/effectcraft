@@ -20,7 +20,7 @@ mod invoke;
 mod shortcuts;
 
 pub use bar::menu_bar;
-pub(crate) use bar::{dyn_ctx, entry_for, menu_contents, submenu_at};
+pub(crate) use bar::{button_menu, dyn_ctx, entry_for, menu_contents, submenu_at};
 pub use commands::UI_COMMANDS;
 pub use entries::{MenuItem, menu_items, menus};
 pub(crate) use entries::{entry_checked, entry_enabled, entry_label, entry_shortcut, menu_choice, panel_shown};
