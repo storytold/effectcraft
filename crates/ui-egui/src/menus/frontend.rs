@@ -625,6 +625,8 @@ pub(super) fn file_dialog_with_presets(
         Import(&'static [&'static str]),
         OpenProject,
         Save(std::borrow::Cow<'static, str>),
+        /// Save Animation Preset: its default is in the presets folder, which making it creates.
+        SavePreset,
         Open(&'static [&'static str]),
         /// A movie, or a file with one of these extensions.
         OpenFootage(&'static [&'static str]),
@@ -651,8 +653,8 @@ pub(super) fn file_dialog_with_presets(
         "comp.saveFrameAsPsd" => ("path", Ask::Save("Frame.psd".into())),
         "comp.saveFrameAsExr" => ("path", Ask::Save("Frame.exr".into())),
         "file.watchFolder" if params.get("stop").is_none() => ("folder", Ask::Save("Watch Folder".into())),
-        // Making the default creates the presets folder, so only when a dialog is needed.
-        "anim.savePreset" if !given("path") => ("path", Ask::Save(preset_save_default(presets_dir().as_deref()))),
+        // Making the default creates the presets folder, so it waits until a dialog is shown.
+        "anim.savePreset" if !given("path") => ("path", Ask::SavePreset),
         "anim.applyPreset" => ("path", Ask::Open(&["ecpreset", "json"])),
         "view.exportGuides" => ("path", Ask::Save("Guides.json".into())),
         "view.importGuides" => ("path", Ask::Open(&["json"])),
@@ -707,6 +709,7 @@ pub(super) fn file_dialog_with_presets(
             Ask::Open(exts) => crate::FileDialog::Open { exts: exts.iter().map(|e| e.to_string()).collect(), many: false },
             Ask::OpenFootage(more) => crate::FileDialog::Open { exts: footage(more).iter().map(|e| e.to_string()).collect(), many: false },
             Ask::Save(default) => crate::FileDialog::save(&default),
+            Ask::SavePreset => crate::FileDialog::save(&preset_save_default(presets_dir().as_deref())),
         };
         let tx = app.dialog_answers.0.clone();
         let answer = crate::DialogAnswer { command: id.to_string(), key, params: params.clone(), paths: Vec::new() };
@@ -741,6 +744,15 @@ pub(super) fn file_dialog_with_presets(
             f(&footage(more)).first().map(|s| json!(s))
         }
         Ask::Save(default) => {
+            let Some(picked) = app.hooks.save_dialog(&default) else { return Some(Err("no file dialog available (pass `path`)".into())) };
+            picked.map(|s| json!(s))
+        }
+        Ask::SavePreset => {
+            // The presets folder is made only for a host that can show the dialog.
+            if app.hooks.pick_save_file.is_none() && app.hooks.pick_save.is_none() {
+                return Some(Err("no file dialog available (pass `path`)".into()));
+            }
+            let default = preset_save_default(presets_dir().as_deref());
             let Some(picked) = app.hooks.save_dialog(&default) else { return Some(Err("no file dialog available (pass `path`)".into())) };
             picked.map(|s| json!(s))
         }

@@ -773,6 +773,9 @@ fn save_preset_command_asks_in_the_presets_folder_unless_given_a_path() {
     let given = json!({"path": root.path().join("Elsewhere.ecpreset").to_string_lossy()});
     assert!(file_dialog_with_presets(&mut app, "anim.savePreset", &given, presets).is_none(), "a dialog for a given path");
     assert!(!dir.exists(), "the presets folder was created for a given path");
+    // A host without a save dialog fails, and no folder is made for a dialog that is never shown.
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Err("no file dialog available (pass `path`)".to_string())));
+    assert!(!dir.exists(), "the presets folder was created without a dialog to show");
     // The blocking dialog gets the folder's default path.
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = asked.clone();
