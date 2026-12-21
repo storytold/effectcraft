@@ -9,7 +9,9 @@
 //! Render Queue) are checked against where they would write. Queueing a render without naming
 //! its output needs a saved project, because the default output of an unsaved one is the home
 //! folder. In a headless session the footage and other files a project or an imported file names
-//! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). Commands that run
+//! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). The desktop app
+//! lists folders itself, so over the bridge an import that could take a link leading outside the
+//! read roots from a folder is refused ([`Confinement::check_discovered`]). Commands that run
 //! code or open other applications (scripts, ScriptUI panels and the events that reach them,
 //! Execute File, effect helpers, Reveal in Finder…) are refused while confined, as is granting scripts the file
 //! and network access the user withheld.
@@ -18,11 +20,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use effectcraft_engine::Services;
 use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
 use effectcraft_engine::render::{FloatCurve, FootageSource};
+use effectcraft_engine::sequence::{self, SequenceOptions, Source};
 use effectcraft_engine::time::Tick;
+use effectcraft_engine::{FsServices, Services};
 use serde_json::Value;
 
 use crate::{Error, Result};
@@ -388,6 +391,49 @@ impl Confinement {
         Ok(lookups)
     }
 
+    /// For a command bridged to the desktop app, after [`Self::check_command`]: the app lists
+    /// folders itself and doesn't know the roots, so every file it could take from one (a picked
+    /// folder's files, a picked still's sequence) is checked here, and a link leading outside the
+    /// read roots refuses the command. Headless, [`ConfinedServices`] leaves such links out.
+    pub fn check_discovered(&self, id: &str, params: &Value) -> Result<()> {
+        if id == "engine.batch" {
+            for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+                    self.check_discovered(inner, step.get("params").unwrap_or(&Value::Null))?;
+                }
+            }
+            return Ok(());
+        }
+        let Some(runs) = takes_from_folders(id, params) else { return Ok(()) };
+        // Alphabetical runs hold every numbered one, and each path is expanded on its own (picked
+        // frames are found again with the rest of their folder on reload).
+        let opts = SequenceOptions { sequence: runs, folders: true, alphabetical: true };
+        let listing = Listing::default();
+        // A frame an earlier path's run or folder held needs no second expansion.
+        let mut checked = std::collections::HashSet::new();
+        let given = ["path", "paths"].into_iter().filter_map(|k| params.get(k));
+        for path in given.flat_map(|v| v.as_array().map_or_else(|| std::slice::from_ref(v), Vec::as_slice)).filter_map(Value::as_str) {
+            if checked.contains(path) {
+                continue;
+            }
+            let found = sequence::group(&listing, &[path.to_string()], opts);
+            if let Some(why) = listing.0.get() {
+                return Err(Error::BadArgs(format!("`{id}`: the files it would take can't be checked: {why}")));
+            }
+            for source in found {
+                let files = match source {
+                    Source::File(f) => vec![f],
+                    Source::Sequence { files, .. } => files,
+                };
+                for f in files {
+                    self.check(&f, Access::Read).map_err(|e| Error::BadArgs(format!("`{id}` would take this file from its folder: {e}")))?;
+                    checked.insert(f);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check what a [`Lookup`] found: `project.summary` or `renderQueue.list`'s result.
     pub fn check_lookup(&self, lookup: &Lookup, found: &Value) -> Result<()> {
         match lookup {
@@ -594,6 +640,43 @@ impl Services for ConfinedServices {
     }
     fn full_path(&self, path: &str) -> Option<String> {
         self.inner.full_path(path)
+    }
+}
+
+/// Whether command `id` can take files from a folder by itself, and if so whether a picked still
+/// brings the rest of its sequence. A flag that isn't a boolean (a batch's `$N` reference) counts
+/// as on.
+fn takes_from_folders(id: &str, params: &Value) -> Option<bool> {
+    let flag = |k: &str| params.get(k).filter(|v| !v.is_null()).map(|v| v.as_bool() != Some(false));
+    match id {
+        "file.import" | "file.importMultiple" => Some(flag("sequence").or_else(|| flag("alphabetical")).unwrap_or(false)),
+        // Replace Footage without `sequence` follows the item, which may be a sequence.
+        "file.replaceFootage" | "mediaBrowser.import" => Some(flag("sequence").unwrap_or(true)),
+        "file.setProxy" | "mediaBrowser.fileInfo" => Some(true),
+        // These import their one path without the Sequence option; a folder brings its files.
+        "file.importRecent" | "layer.newModel" => Some(false),
+        _ => None,
+    }
+}
+
+/// The native folder listing, noting a folder that is there but can't be read.
+#[derive(Default)]
+struct Listing(std::sync::OnceLock<String>);
+
+impl Services for Listing {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        FsServices.read_file(path)
+    }
+    fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn list_dir(&self, dir: &str) -> Vec<String> {
+        if let Err(e) = std::fs::read_dir(dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = self.0.set(format!("cannot read the folder `{dir}`: {e}"));
+        }
+        FsServices.list_dir(dir)
     }
 }
 

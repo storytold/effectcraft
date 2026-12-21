@@ -1862,6 +1862,70 @@ fn automation_roots_leave_out_the_links_to_files_outside_when_importing_a_folder
     }
 }
 
+/// The desktop app lists folders itself and doesn't know the roots: over the bridge, a command
+/// that could take a link leading outside them from a folder is refused before the app sees it.
+#[test]
+fn bridged_automation_roots_refuse_an_import_that_would_take_a_link_leading_outside() {
+    #[cfg(unix)]
+    {
+        use crate::confine::Confinement;
+        let base = std::env::temp_dir().join(format!("ec-mcp-bridge-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, outside) = (base.join("in"), base.join("elsewhere"));
+        let (mixed, own) = (read.join("mixed"), read.join("own"));
+        for d in [&mixed, &own, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(read.join("a.png"), b"inside").unwrap();
+        std::fs::write(outside.join("secret.png"), b"outside").unwrap();
+        for (dir, name, target) in
+            [(&mixed, "x_0001.png", read.join("a.png")), (&mixed, "x_0002.png", outside.join("secret.png")), (&own, "x_0001.png", read.join("a.png"))]
+        {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        }
+        // An app that notes what reaches it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (sent, reached) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                sent.send(()).unwrap();
+                writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {}})).unwrap();
+            }
+        });
+        let mut b = Backend::bridge(&addr).unwrap();
+        b.confine(Confinement::new(std::slice::from_ref(&read), &[]).unwrap());
+        let picked = mixed.join("x_0001.png");
+        let import = json!({"paths": [picked], "sequence": true});
+        for (id, params) in [
+            ("file.import", json!({"paths": [mixed]})),
+            ("file.import", import.clone()),
+            ("file.import", json!({"paths": [picked], "alphabetical": true})),
+            ("file.importMultiple", json!({"paths": [mixed]})),
+            ("file.importRecent", json!({"path": mixed})),
+            ("mediaBrowser.import", json!({"paths": [picked]})),
+            ("mediaBrowser.fileInfo", json!({"path": picked})),
+            ("file.replaceFootage", json!({"path": picked})),
+            ("file.setProxy", json!({"path": picked})),
+            ("layer.newModel", json!({"path": mixed})),
+            ("engine.batch", json!({"steps": [{"command": "file.import", "params": import}]})),
+        ] {
+            let e = b.exec(id, params.clone()).unwrap_err().to_string();
+            assert!(e.contains("outside the automation roots"), "{id} {params}: {e}");
+            assert!(reached.try_recv().is_err(), "{id} {params} reached the app");
+        }
+        // The one picked file, and a folder whose links stay inside, go through.
+        for params in [json!({"paths": [picked]}), json!({"paths": [own]}), json!({"paths": [own.join("x_0001.png")], "sequence": true})] {
+            b.exec("file.import", params.clone()).unwrap();
+            assert!(reached.try_recv().is_ok(), "{params}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 /// A symbolic link inside the read root, read once while it pointed inside, is checked again
 /// on every read: pointed outside afterwards, its footage must not come back once the frame
 /// cache is emptied.
