@@ -33,10 +33,14 @@
          shortcut is the only way its users can say no. An install from before this option never
          had one, so it gets none. A value given on the command line always wins.
          AppSearch runs before the wizard's scope page sets ALLUSERS, so [DesktopFolder] names the
-         user's desktop then: search the Public desktop too, and check the one for the chosen scope
-         after LaunchConditions, once ALLUSERS and WIX_UPGRADE_DETECTED are final. "first": in full
-         UI it runs once, before the wizard, so unticking the box is not undone in the execute
-         sequence. -->
+         user's desktop then (or the common one, when ALLUSERS=1 is on the command line): search
+         the all-users desktop too, and check the one for the chosen scope after LaunchConditions,
+         once ALLUSERS and WIX_UPGRADE_DETECTED are final. The all-users desktop is the folder
+         Windows resolves ("Common Desktop"), which is where the shortcut is installed and which
+         can be moved away from %PUBLIC%\Desktop. Without the wizard (UILevel below 5) ALLUSERS is
+         already final at AppSearch and [DesktopFolder] is the folder the shortcut goes to, so the
+         user search holds for either scope. "first": in full UI it runs once, before the wizard,
+         so unticking the box is not undone in the execute sequence. -->
     <Property Id="DESKTOPSHORTCUT" Secure="yes" />
     <Property Id="EXISTINGDESKTOPSHORTCUT_USER">
       <DirectorySearch Id="DesktopSearchUser" Path="[DesktopFolder]" Depth="0">
@@ -44,11 +48,11 @@
       </DirectorySearch>
     </Property>
     <Property Id="EXISTINGDESKTOPSHORTCUT_MACHINE">
-      <DirectorySearch Id="DesktopSearchMachine" Path="[%PUBLIC]\Desktop" Depth="0">
+      <RegistrySearch Id="DesktopSearchMachine" Root="HKLM" Type="directory" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Common Desktop">
         <FileSearch Name="EffectCraft.lnk" />
-      </DirectorySearch>
+      </RegistrySearch>
     </Property>
-    <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="LaunchConditions" Sequence="first" Condition="NOT DESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR (ALLUSERS = 1 AND EXISTINGDESKTOPSHORTCUT_MACHINE) OR (ALLUSERS &lt;&gt; 1 AND EXISTINGDESKTOPSHORTCUT_USER))" />
+    <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="LaunchConditions" Sequence="first" Condition="NOT DESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR (UILevel &lt; 5 AND EXISTINGDESKTOPSHORTCUT_USER) OR (ALLUSERS = 1 AND EXISTINGDESKTOPSHORTCUT_MACHINE) OR (ALLUSERS &lt;&gt; 1 AND EXISTINGDESKTOPSHORTCUT_USER))" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="CraftSuiteFolder" Name="ArtCraft">

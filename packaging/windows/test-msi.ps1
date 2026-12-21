@@ -135,28 +135,57 @@ try {
     }
   }
   $condition = @(Read-MsiColumn $Database ('SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action` = ''' + $setDesktop[0] + ''''))[0]
+  # The all-users search must read the desktop Windows resolves (the folder the shortcut is
+  # installed to, which can be moved away from %PUBLIC%\Desktop), not a path built by hand. Follow
+  # the compiled tables from the property's AppSearch signature through the DrLocator parents.
+  $machineSignature = @(Read-MsiColumn $Database 'SELECT `Signature_` FROM `AppSearch` WHERE `Property` = ''EXISTINGDESKTOPSHORTCUT_MACHINE''')
+  if ($machineSignature.Count -ne 1) { throw "expected one search for EXISTINGDESKTOPSHORTCUT_MACHINE, found $($machineSignature.Count)" }
+  $reached = @($machineSignature[0])
+  for ($i = 0; $i -lt $reached.Count; $i++) {
+    foreach ($parent in @(Read-MsiColumn $Database ('SELECT `Parent` FROM `DrLocator` WHERE `Signature_` = ''' + $reached[$i] + ''''))) {
+      if ($parent -and $reached -notcontains $parent) { $reached += $parent }
+    }
+    foreach ($path in @(Read-MsiColumn $Database ('SELECT `Path` FROM `DrLocator` WHERE `Signature_` = ''' + $reached[$i] + ''''))) {
+      if ($path -match 'PUBLIC') { throw "the all-users desktop search builds its folder by hand: $path" }
+    }
+  }
+  $commonDesktop = $false
+  foreach ($signature in $reached) {
+    $keys = @(Read-MsiColumn $Database ('SELECT `Key` FROM `RegLocator` WHERE `Signature_` = ''' + $signature + ''' AND `Name` = ''Common Desktop'' AND `Root` = 2'))
+    if ($keys -contains 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders') { $commonDesktop = $true }
+  }
+  if (-not $commonDesktop) { throw 'the all-users desktop search does not read the Common Desktop value of the Shell Folders key' }
+  Write-Output 'ok the all-users desktop search reads the resolved common desktop'
   $Session = $Installer.OpenPackage($Msi['0.0.3'], 1)
   $upgrade = '{00000000-0000-0000-0000-000000000000}'
   $userLink = 'C:\Users\Someone\Desktop\EffectCraft.lnk'
-  $publicLink = 'C:\Users\Public\Desktop\EffectCraft.lnk'
-  # Name, ALLUSERS, DESKTOPSHORTCUT, WIX_UPGRADE_DETECTED, shortcut on the user's desktop, on the Public desktop, sets it.
+  $commonLink = 'D:\Moved\Common Desktop\EffectCraft.lnk'
+  # Name, ALLUSERS, DESKTOPSHORTCUT, WIX_UPGRADE_DETECTED, UILevel (5 = the wizard runs), shortcut found
+  # on the user's desktop, on the all-users desktop, sets it. With no wizard ALLUSERS is final at
+  # AppSearch, so [DesktopFolder] is the folder of the chosen scope and the user search holds for both.
   foreach ($case in @(
-      @('first install for me', '', '', '', '', '', 1),
-      @('first install for everyone', '1', '', '', '', '', 1),
-      @('first install, DESKTOPSHORTCUT=0', '1', '0', '', '', '', 0),
-      @('update for me, shortcut still there', '', '', $upgrade, $userLink, '', 1),
-      @('update for me, shortcut deleted', '', '', $upgrade, '', '', 0),
-      @('update for me, a shortcut only on the Public desktop', '', '', $upgrade, '', $publicLink, 0),
-      @('update for everyone, shortcut still there', '1', '', $upgrade, '', $publicLink, 1),
-      @('update for everyone, shortcut deleted', '1', '', $upgrade, '', '', 0),
-      @('update for everyone, a shortcut only on the user desktop', '1', '', $upgrade, $userLink, '', 0),
-      @('update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, '', $publicLink, 0))) {
-    foreach ($property in @(@('ALLUSERS', 1), @('DESKTOPSHORTCUT', 2), @('WIX_UPGRADE_DETECTED', 3), @('EXISTINGDESKTOPSHORTCUT_USER', 4), @('EXISTINGDESKTOPSHORTCUT_MACHINE', 5))) {
-      [void] $Session.GetType().InvokeMember('Property', 'SetProperty', $null, $Session, @($property[0], $case[$property[1]]))
+      @('first install for me', '', '', '', 5, '', '', 1),
+      @('first install for everyone', '1', '', '', 5, '', '', 1),
+      @('first install, DESKTOPSHORTCUT=0', '1', '0', '', 5, '', '', 0),
+      @('update for me, shortcut still there', '', '', $upgrade, 5, $userLink, '', 1),
+      @('update for me, shortcut deleted', '', '', $upgrade, 5, '', '', 0),
+      @('update for me, a shortcut only on the all-users desktop', '', '', $upgrade, 5, '', $commonLink, 0),
+      @('update for everyone, shortcut still there', '1', '', $upgrade, 5, '', $commonLink, 1),
+      @('update for everyone, shortcut deleted', '1', '', $upgrade, 5, '', '', 0),
+      @('update for everyone, a shortcut only on the user desktop', '1', '', $upgrade, 5, $userLink, '', 0),
+      @('update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, 5, '', $commonLink, 0),
+      @('silent update for me, shortcut still there', '', '', $upgrade, 2, $userLink, '', 1),
+      @('silent update for me, shortcut deleted', '', '', $upgrade, 2, '', $commonLink, 0),
+      @('silent update for everyone, shortcut still there (found as [DesktopFolder])', '1', '', $upgrade, 2, $commonLink, '', 1),
+      @('silent update for everyone, shortcut deleted', '1', '', $upgrade, 2, '', '', 0),
+      @('silent update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, 2, $commonLink, '', 0))) {
+    foreach ($property in @(@('ALLUSERS', 1), @('DESKTOPSHORTCUT', 2), @('WIX_UPGRADE_DETECTED', 3), @('UILevel', 4), @('EXISTINGDESKTOPSHORTCUT_USER', 5), @('EXISTINGDESKTOPSHORTCUT_MACHINE', 6))) {
+      $value = if ($property[0] -eq 'UILevel') { [string] $case[$property[1]] } else { $case[$property[1]] }
+      [void] $Session.GetType().InvokeMember('Property', 'SetProperty', $null, $Session, @($property[0], $value))
     }
-    if ($Session.EvaluateCondition($condition) -ne $case[6]) { throw "desktop shortcut default, $($case[0]): expected $($case[6])" }
+    if ($Session.EvaluateCondition($condition) -ne $case[7]) { throw "desktop shortcut default, $($case[0]): expected $($case[7])" }
   }
-  Write-Output 'ok desktop shortcut default: first install, upgrade with and without the shortcut for both scopes, command line'
+  Write-Output 'ok desktop shortcut default: first install, upgrade with and without the shortcut for both scopes, with and without the wizard, command line'
 } finally {
   if ($Session) { [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($Session) }
   [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($Database)
