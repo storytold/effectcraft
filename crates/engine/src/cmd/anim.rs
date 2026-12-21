@@ -7,7 +7,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
-use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, str_p, time_p, uint_fit, uint_p};
+use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, str_p, time_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
 fn has_key_clip(s: &Session) -> std::result::Result<(), String> {
@@ -258,9 +258,10 @@ pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, L
 /// Select every keyframe of the selected properties, or of the given / selected layers.
 fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, mut layers) = layers_p(s, p)?;
+    let visible = super::visible_p(p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let mut sel = vec![];
-    if let Some(visible) = super::visible_p(p) {
+    if let Some(visible) = visible {
         // Ctrl+Alt+A in the Timeline: every key it shows (its revealed properties).
         for (lid, uid) in visible {
             if let Some(pr) = comp.layer(lid).and_then(|l| l.props.find(uid)) {
@@ -466,13 +467,17 @@ fn interp_name(i: Interp) -> &'static str {
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let refs: Vec<KeyRef> = match p.get("keys") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|k| {
-                let l = super::resolve_layer(comp, k.get("layer")?)?;
-                Some(KeyRef { layer: l, prop: k.get("prop")?.as_u64()?, time: Tick::from_seconds_f64(k.get("time")?.as_f64()?) })
-            })
-            .collect(),
+        Some(Value::Array(a)) => {
+            let mut refs = Vec::with_capacity(a.len());
+            for k in a {
+                let layer = k.get("layer").ok_or_else(|| bad("keys.info", format!("{k}: missing `layer`")))?;
+                let layer = super::resolve_layer(comp, layer).ok_or_else(|| bad("keys.info", format!("{k}: no layer {layer}")))?;
+                let prop = uint_of(k.get("prop"), "prop")?.ok_or_else(|| bad("keys.info", format!("{k}: missing `prop` (a uid)")))?;
+                let time = k.get("time").and_then(Value::as_f64).ok_or_else(|| bad("keys.info", format!("{k}: `time` must be a number of seconds")))?;
+                refs.push(KeyRef { layer, prop, time: Tick::from_seconds_f64(time) });
+            }
+            refs
+        }
         _ => s.state.selected_keys.clone(),
     };
     let mut out = vec![];

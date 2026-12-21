@@ -502,6 +502,12 @@ fn paste_properties(s: &mut Session, p: &Value) -> Result<Value> {
     let values = s.state.value_clipboard.clone();
     let keys = s.state.clip_is_keys && !s.state.key_clipboard.is_empty();
     let t = s.time();
+    // The keys' integer parameters are read after the values are pasted: refuse an unreadable one
+    // first, so a refused paste changes nothing.
+    if keys {
+        int_p(p, "frame")?;
+        uint_p(p, "prop")?;
+    }
     // The values and the keys are one step: the keys' paste merges into the values' step.
     let merge = "edit.paste.properties";
     s.history.merge_key = None;

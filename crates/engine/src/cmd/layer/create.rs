@@ -1,6 +1,6 @@
 use super::{
     EngineError, Ids, ItemId, ItemKind, Justify, KV, Label, Layer, LayerId, LayerSource, Project, Result, Session, Solid, TextDoc, Tick, Value, b_p, bad,
-    build, comp_id, f_p, json, limits, str_p, uint_p, whole_u64,
+    build, comp_id, f_p, json, limits, str_p, uint_of, uint_p, whole_u64,
 };
 
 pub(crate) fn color_p(p: &Value, k: &str) -> Option<[f32; 3]> {
@@ -60,7 +60,7 @@ pub(crate) fn index_p(p: &Value, cmd: &str) -> Result<Option<usize>> {
         Some(v) => whole_u64(v)
             .filter(|i| *i >= 1)
             .map(|i| Some(usize::try_from(i - 1).unwrap_or(usize::MAX)))
-            .ok_or_else(|| bad(cmd, "index: 1-based stack position")),
+            .ok_or_else(|| bad(cmd, format!("index: 1-based stack position{}", crate::cmd::inexact_decimal_hint(v, false)))),
     }
 }
 
@@ -349,7 +349,7 @@ fn set_anchor(l: &mut Layer, pos: Option<[f64; 2]>) {
 pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let item = match p.get("item") {
-        Some(Value::Number(n)) => ItemId(n.as_u64().unwrap_or(0)),
+        Some(v @ Value::Number(_)) => ItemId(uint_of(Some(v), "item")?.unwrap_or(0)),
         Some(Value::String(name)) => s.project.find_by_name(name).map(|i| i.id).ok_or_else(|| bad("layer.addItem", format!("no item `{name}`")))?,
         _ => *s.state.project_selection.first().ok_or_else(|| bad("layer.addItem", "missing `item`"))?,
     };

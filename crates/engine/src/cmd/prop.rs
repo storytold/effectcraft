@@ -5,7 +5,9 @@ use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, MaskMode, Node, Pro
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p, uint_p};
+use super::{
+    CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p, uint_of, uint_p,
+};
 use crate::{EngineError, KeyRef, Result, Session, VertexRef, cmd, query};
 
 /// Resolve `{layer, path}` (or `{layer, prop: uid}`) to (comp, layer, prop uid).
@@ -1036,7 +1038,7 @@ fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBas
         let l = super::resolve_layer(comp, lv).ok_or_else(|| bad(cmd, format!("no layer {lv}")))?;
         let ly = comp.layer(l).ok_or(EngineError::NoComp)?;
         let pr = match (k.get("prop"), k.get("path").and_then(Value::as_str)) {
-            (Some(Value::Number(n)), _) => n.as_u64().and_then(|u| ly.props.find(u)),
+            (Some(v @ Value::Number(_)), _) => uint_of(Some(v), "prop")?.and_then(|u| ly.props.find(u)),
             (Some(Value::String(path)), _) => ly.props.prop(path),
             (None, Some(path)) => ly.props.prop(path),
             _ => return Err(bad(cmd, format!("{k}: give `prop` (uid) or `path`"))),
@@ -1049,7 +1051,9 @@ fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBas
                 if k.get("time").is_some() {
                     return Err(bad(cmd, format!("{k}: give `time` or `index`, not both")));
                 }
-                let i = index.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, format!("{k}: `index` must be a 0-based key number")))?;
+                let i = uint_of(Some(index), "index")?
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| bad(cmd, format!("{k}: `index` must be a 0-based key number")))?;
                 pr.keys.get(i).map(|key| key.time).ok_or_else(|| bad(cmd, format!("{k}: `{}` has no key {i}", pr.name)))?
             }
             None => {

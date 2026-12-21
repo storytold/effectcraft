@@ -303,3 +303,133 @@ fn a_number_too_large_for_the_stored_type_is_refused_not_wrapped() {
     }
     assert_eq!(s.execute_checked("paint.options", json!({})).unwrap(), before, "a refused call changes nothing");
 }
+
+/// The uid of the first mask of `layer`.
+fn first_mask(s: &Session, layer: u64) -> u64 {
+    let l = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap();
+    l.props.sub("masks").unwrap().children[0].uid()
+}
+
+fn opacity_uid(s: &Session, layer: u64) -> u64 {
+    s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props.prop("transform/opacity").unwrap().uid
+}
+
+/// `newComp` takes the import and never reads `index`, so one it cannot read is no reason to refuse.
+#[test]
+fn import_into_a_new_comp_does_not_read_the_index() {
+    let (mut s, _) = project();
+    let params = json!({"paths": ["missing.png"], "addToComp": true, "newComp": true, "index": 2.5});
+    if let Err(EngineError::BadParams { msg, .. }) = s.execute("file.import", params) {
+        assert!(!msg.contains("index"), "{msg}");
+    }
+}
+
+/// A page past `u32` is refused, not wrapped to another page (`4294967297` would read as page 1).
+#[test]
+fn import_page_beyond_u32_is_refused_not_wrapped() {
+    let (mut s, _) = project();
+    let items = s.project.items.len();
+    for page in [json!(4294967297u64), json!(4294967297.0), json!(1e30), json!(0), json!(2.5)] {
+        match s.execute("file.import", json!({"paths": ["missing.png"], "page": page})) {
+            Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == "file.import" && msg.contains("page"), "{page}: {msg}"),
+            other => panic!("{page} should be refused: {other:?}"),
+        }
+    }
+    assert_eq!(s.project.items.len(), items);
+}
+
+/// The item ids of the footage commands are read like every other id: `2.0` is 2, and a value that
+/// is not an id is refused instead of dropped or replaced by the selection.
+#[test]
+fn footage_item_ids_are_refused_not_dropped() {
+    let (mut s, _) = project();
+    let item = s.active_comp_id().unwrap().0;
+    for (key, value) in [("items", json!([2.5, item])), ("items", json!([item, null])), ("item", json!(2.5)), ("item", json!("2")), ("item", json!(true))] {
+        let mut params = json!({"color": "#336699"});
+        params[key] = value;
+        refused(&mut s, "file.replaceWithSolid", params, key);
+    }
+    // Written as a double, the id is the item: it is a comp, so not a file, not an unreadable id.
+    for params in [json!({"item": item as f64}), json!({"items": [item as f64]})] {
+        match s.execute_checked("file.revealInFinder", params) {
+            Err(EngineError::BadParams { msg, .. }) => assert!(!msg.contains("whole number"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// `keys.info` reads `prop` like every uid: `2.0` is 2, and an entry it cannot read is refused
+/// rather than left out of the answer.
+#[test]
+fn keys_info_reads_each_entry_or_refuses_it() {
+    let (mut s, layer) = project();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/opacity", "time": 0.5, "value": 20})).unwrap();
+    let uid = opacity_uid(&s, layer);
+    let whole = s.execute("keys.info", json!({"keys": [{"layer": layer, "prop": uid, "time": 0.5}]})).unwrap();
+    assert_eq!(whole.as_array().unwrap().len(), 1);
+    let decimal = s.execute("keys.info", json!({"keys": [{"layer": layer, "prop": uid as f64, "time": 0.5}]})).unwrap();
+    assert_eq!(decimal, whole);
+    refused(&mut s, "keys.info", json!({"keys": [{"layer": layer, "prop": 2.5, "time": 0.5}]}), "prop");
+    for entry in [
+        json!({"prop": uid, "time": 0.5}),
+        json!({"layer": layer, "time": 0.5}),
+        json!({"layer": layer, "prop": uid}),
+        json!({"layer": 9999, "prop": uid, "time": 0.5}),
+    ] {
+        assert!(s.execute("keys.info", json!({"keys": [entry]})).is_err(), "{entry}");
+    }
+}
+
+/// The visible properties of Select All Keyframes take `prop` as a uid: `2.0` is 2, and an entry
+/// that cannot be read is refused with the selection unchanged.
+#[test]
+fn select_all_keys_reads_visible_property_uids_as_whole_numbers() {
+    let (mut s, layer) = project();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/opacity", "time": 0.5, "value": 20})).unwrap();
+    let uid = opacity_uid(&s, layer);
+    s.execute("keys.selectAll", json!({"visible": [{"layer": layer, "prop": uid as f64}]})).unwrap();
+    assert_eq!(s.state.selected_keys.len(), 1);
+    for visible in [json!([{"layer": layer, "prop": 2.5}]), json!([{"layer": layer}]), json!("all")] {
+        assert!(s.execute("keys.selectAll", json!({"visible": visible})).is_err(), "{visible}");
+        assert_eq!(s.state.selected_keys.len(), 1, "{visible}");
+    }
+}
+
+/// An explicit `index` past the last vertex is refused, not answered as the new first vertex.
+#[test]
+fn set_first_vertex_refuses_an_index_that_names_no_vertex() {
+    let (mut s, layer) = project();
+    s.execute("mask.new", json!({"layer": layer, "vertices": [[0, 0], [20, 10], [40, 0]], "closed": true})).unwrap();
+    let mask = first_mask(&s, layer);
+    let call = |index: Value| json!({"layer": layer, "mask": mask, "index": index});
+    assert_eq!(s.execute("path.setFirstVertex", call(json!(2.0))).unwrap()["first"], 2);
+    for index in [json!(3.0), json!(3), json!(u64::MAX)] {
+        assert!(s.execute("path.setFirstVertex", call(index.clone())).is_err(), "{index}");
+    }
+}
+
+/// A `segment` that cannot name a segment is refused, also at the top of the number range, where
+/// `segment + 1` would overflow.
+#[test]
+fn insert_vertex_refuses_the_largest_segment_number() {
+    let (mut s, layer) = project();
+    s.execute("mask.new", json!({"layer": layer, "vertices": [[0, 0], [20, 10], [40, 0]]})).unwrap();
+    let mask = first_mask(&s, layer);
+    match s.execute("mask.insertVertex", json!({"layer": layer, "mask": mask, "segment": u64::MAX})) {
+        Err(EngineError::BadParams { msg, .. }) => assert!(msg.contains("no such segment"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Several properties added at an `index` at the top of the range are appended after each other,
+/// not wrapped round to the front.
+#[test]
+fn essential_properties_added_at_the_largest_index_are_appended() {
+    let (mut s, layer) = project();
+    let l = effectcraft_project::LayerId(layer);
+    let uids: Vec<u64> =
+        ["transform/opacity", "transform/rotation"].iter().map(|p| s.active_comp().unwrap().layer(l).unwrap().props.prop(p).unwrap().uid).collect();
+    s.state.selected_props = uids.iter().map(|u| (l, *u)).collect();
+    let r = s.execute("essential.addProperty", json!({"index": u64::MAX})).unwrap();
+    assert_eq!(r["controls"].as_array().unwrap().len(), 2, "{r}");
+}

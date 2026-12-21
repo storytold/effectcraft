@@ -149,7 +149,7 @@ fn add_property(s: &mut Session, p: &Value) -> Result<Value> {
             let id = proj.alloc();
             let eg = eg_of(proj, *cid)?;
             let ctl = EgControl { id, name: name.clone(), kind: kind.clone(), as_type: *as_type };
-            insert(eg, ctl, group, index.map(|i| i + k), C)?;
+            insert(eg, ctl, group, index.map(|i| i.saturating_add(k)), C)?;
             ids.push(id);
         }
         Ok(ids)

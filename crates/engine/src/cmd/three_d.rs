@@ -454,7 +454,7 @@ fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
 fn activate_pane(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.activatePane";
     let cid = comp_id(s, p)?;
-    let pos = p.get("position").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))? as usize;
+    let pos = uint_fit::<usize>(p, "position")?.filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))?;
     let n = s.state.view_layout.max(1);
     let vs = views(s, cid);
     if !vs.shown(n).contains(&pos) {

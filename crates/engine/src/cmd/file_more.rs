@@ -9,7 +9,7 @@ use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage,
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p, uint_fit, uint_p};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p, uint_fit, uint_of, uint_p};
 use crate::sequence::SequenceOptions;
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -51,11 +51,17 @@ fn selected_footage(s: &Session) -> Vec<ItemId> {
     v
 }
 
-fn items_p(s: &Session, p: &Value) -> Vec<ItemId> {
-    match p.get("items").or(p.get("item")) {
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).map(ItemId).collect(),
-        Some(Value::Number(n)) => n.as_u64().map(ItemId).into_iter().collect(),
-        _ => selected_footage(s),
+/// `items` (a list of item ids) or `item` (one id), else the footage selection. An id takes `2`
+/// and `2.0`; anything else that is not `null` (`2.5`, `"2"`, a `null` in the list) is refused
+/// rather than dropped or replaced by the selection.
+fn items_p(s: &Session, p: &Value) -> Result<Vec<ItemId>> {
+    let given = [p.get("items"), p.get("item")].into_iter().flatten().find(|v| !v.is_null());
+    match given {
+        Some(Value::Array(a)) => {
+            a.iter().map(|e| uint_of(Some(e), "items")?.map(ItemId).ok_or_else(|| bad("", "`items` is a list of item ids, not null"))).collect()
+        }
+        Some(v) => Ok(uint_of(Some(v), "item")?.map(ItemId).into_iter().collect()),
+        None => Ok(selected_footage(s)),
     }
 }
 
@@ -67,7 +73,7 @@ pub fn interpretation_targets(s: &Session, p: &Value, proxy: bool) -> Vec<ItemId
     if proxy {
         return super::proxy::proxied(s, p);
     }
-    items_p(s, p).into_iter().filter(|i| is_footage(s, *i)).collect()
+    items_p(s, p).unwrap_or_default().into_iter().filter(|i| is_footage(s, *i)).collect()
 }
 
 /// `project.newFolder {name?, parent?, items?}`. With `items` (ids or names), they move into the
@@ -516,7 +522,7 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_script(s: &mut Session, p: &Value) -> Result<Value> {
     // File ▸ Scripts ▸ Recent Script Files ▸ <script> (0 is the most recent).
     if let Some(i) = p.get("recent") {
-        let i = i.as_u64().ok_or_else(|| bad("file.runScript", format!("`recent` must be an index, not {i}")))?;
+        let i = uint_of(Some(i), "recent")?.ok_or_else(|| bad("file.runScript", "`recent` must be an index, not null"))?;
         let script = match s.prefs.recent_scripts.get(usize::try_from(i).unwrap_or(usize::MAX)) {
             Some(x) => x.clone(),
             None if s.prefs.recent_scripts.is_empty() => return Err(bad("file.runScript", "no recent script files")),
@@ -1034,7 +1040,7 @@ pub(crate) fn guess_alpha(s: &Session, item: ItemId, f: &Footage) -> Option<(Alp
 }
 
 fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
-    let items = items_p(s, p);
+    let items = items_p(s, p)?;
     if items.is_empty() {
         return Err(bad("file.interpretFootage", "select footage"));
     }
@@ -1088,7 +1094,7 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn remember_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.rememberInterpretation", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.rememberInterpretation", "select footage"))?;
     if let Some(ItemKind::Footage(f)) = s.project.item(item).map(|x| &x.kind) {
         s.state.interpretation = Some(f.clone());
     }
@@ -1097,7 +1103,7 @@ fn remember_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
     let src = s.state.interpretation.clone().ok_or_else(|| bad("file.applyInterpretation", "no interpretation remembered"))?;
-    let items = items_p(s, p);
+    let items = items_p(s, p)?;
     s.edit("Apply Interpretation", None, |proj, _| {
         for i in &items {
             if let Some(ItemKind::Footage(f)) = proj.item_mut(*i).map(|x| &mut x.kind) {
@@ -1132,7 +1138,7 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
     let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
     // Replacing a still keeps it a still; replacing a sequence keeps bringing the new file's run.
     // `sequence`/`alphabetical` override that (#2073).
@@ -1209,7 +1215,7 @@ fn retarget_layers(proj: &mut Project, item: ItemId, src: impl Fn(&LayerSource) 
 }
 
 fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceWithPlaceholder", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceWithPlaceholder", "select footage"))?;
     let base = match s.project.item(item).map(|x| &x.kind) {
         Some(ItemKind::Footage(f)) => json!({"width": f.width, "height": f.height, "frameRate": f.frame_rate.as_f64(), "duration": f.duration.seconds()}),
         _ => json!({}),
@@ -1231,7 +1237,7 @@ fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceWithSolid", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceWithSolid", "select footage"))?;
     let mut so = solid_from(p, s)?;
     if let Some((w, h)) = s.project.item(item).and_then(|x| x.dimensions())
         && p.get("width").is_none()
@@ -1249,13 +1255,13 @@ fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
-    let items = items_p(s, p);
+    let items = items_p(s, p)?;
     let n = crate::footage_reload::reload_items(s, &items)?;
     Ok(json!({"reloaded": n}))
 }
 
 fn reveal_in_finder(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.revealInFinder", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.revealInFinder", "select footage"))?;
     let path = match s.project.item(item).map(|x| &x.kind) {
         Some(ItemKind::Footage(f)) if !f.path.is_empty() => f.path.clone(),
         _ => return Err(bad("file.revealInFinder", "the item is not a file")),

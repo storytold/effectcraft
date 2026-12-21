@@ -156,7 +156,7 @@ fn go(s: &mut Session, p: &Value) -> Result<Value> {
     let t = s.time();
     let to = str_p(p, "to").unwrap_or("start");
     let sel_layer = s.state.selected_layers.first().and_then(|id| comp.layer(*id));
-    let visible = super::visible_p(p);
+    let visible = super::visible_p(p)?;
     let only = uint_p(p, "prop")?;
     let target = match to {
         "start" => Tick::ZERO,

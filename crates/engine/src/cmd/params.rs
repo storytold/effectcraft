@@ -99,7 +99,9 @@ fn safe_whole(v: &Value) -> Option<f64> {
 /// A JSON number as a `u64`: an integer (any size, exact), or a double with no fraction (`2.0`;
 /// JSON has one number type, and many encoders write every number as a double) up to 2^53 - 1,
 /// beyond which a double may already have rounded to a neighbouring number. `None` for a fraction,
-/// a negative, a larger double, or anything that is not a number.
+/// a negative, a larger double, or anything that is not a number. A decimal is read as the double
+/// nearest to what was written, so one that differs from a whole number only past a double's
+/// precision (`2.00000000000000001`) reads as that whole number.
 pub fn whole_u64(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| safe_whole(v).filter(|x| *x >= 0.0).map(|x| x as u64))
 }
@@ -320,10 +322,21 @@ pub(crate) fn unlocked(s: &Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -
 }
 
 /// `visible: [{layer, prop}]`: the properties the Timeline shows (J / K and Select All
-/// Keyframes use only those, as in After Effects). `None` when not given.
-pub(crate) fn visible_p(p: &Value) -> Option<Vec<(LayerId, effectcraft_project::Uid)>> {
-    let a = p.get("visible")?.as_array()?;
-    Some(a.iter().filter_map(|v| Some((LayerId(v.get("layer")?.as_u64()?), v.get("prop")?.as_u64()?))).collect())
+/// Keyframes use only those, as in After Effects). `None` when not given (or `null`). The layer and
+/// the prop uid take `2` and `2.0` alike; an entry that cannot be read is refused, not left out.
+pub(crate) fn visible_p(p: &Value) -> Result<Option<Vec<(LayerId, effectcraft_project::Uid)>>> {
+    let a = match p.get("visible") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(a)) => a,
+        Some(v) => return Err(bad("", format!("`visible` is a list of {{layer, prop}}, not {v}"))),
+    };
+    let mut out = Vec::with_capacity(a.len());
+    for v in a {
+        let layer = uint_of(v.get("layer"), "layer")?.ok_or_else(|| bad("", format!("`visible` entry {v}: missing `layer`")))?;
+        let prop = uint_of(v.get("prop"), "prop")?.ok_or_else(|| bad("", format!("`visible` entry {v}: missing `prop`")))?;
+        out.push((LayerId(layer), prop));
+    }
+    Ok(Some(out))
 }
 
 /// `time` (seconds) or `frame` param, else the CTI.

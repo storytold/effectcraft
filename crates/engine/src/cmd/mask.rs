@@ -512,9 +512,10 @@ fn convert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
 /// Split cubic segment `i` (vertex i → i+1) at parameter `t`; the path keeps its shape.
 pub(crate) fn split_segment(sp: &mut ShapePath, seg: usize, t: f64) -> Option<usize> {
     let n = sp.vertices.len();
-    let j = if seg + 1 < n {
-        seg + 1
-    } else if sp.closed && seg + 1 == n {
+    let next = seg.checked_add(1)?;
+    let j = if next < n {
+        next
+    } else if sp.closed && next == n {
         0
     } else {
         return None;
@@ -531,7 +532,7 @@ pub(crate) fn split_segment(sp: &mut ShapePath, seg: usize, t: f64) -> Option<us
     let m = lerp(d, e);
     sp.out_tangents[seg] = [a[0] - p0[0], a[1] - p0[1]];
     sp.in_tangents[j] = [c[0] - p3[0], c[1] - p3[1]];
-    let at = seg + 1;
+    let at = next;
     sp.vertices.insert(at, m);
     sp.in_tangents.insert(at, [d[0] - m[0], d[1] - m[1]]);
     sp.out_tangents.insert(at, [e[0] - m[0], e[1] - m[1]]);

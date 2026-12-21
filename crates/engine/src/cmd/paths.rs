@@ -496,10 +496,12 @@ fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.out_tangents.rotate_left(k.min(n));
             }
         });
-        if let Some(KV::Path(sp)) = g.get("path").map(|p| &p.value)
-            && !sp.closed
-        {
-            err = Some(bad("path.setFirstVertex", "open paths always start at their first vertex"));
+        if let Some(KV::Path(sp)) = g.get("path").map(|p| &p.value) {
+            if !sp.closed {
+                err = Some(bad("path.setFirstVertex", "open paths always start at their first vertex"));
+            } else if k >= sp.vertices.len() {
+                err = Some(bad("path.setFirstVertex", format!("no vertex {k} (the path has {})", sp.vertices.len())));
+            }
         }
         if let Some(e) = err {
             return Err(e);

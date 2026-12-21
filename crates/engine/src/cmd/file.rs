@@ -4,7 +4,7 @@ use effectcraft_color::Label;
 use effectcraft_project::{FootageKind, ItemId, ItemKind, LayerSource, Project};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, str_p, uint_p, whole_u64};
+use super::{CommandSpec, always, b_p, bad, inexact_decimal_hint, str_p, uint_p, whole_u64};
 use crate::sequence::{SequenceOptions, Source};
 use crate::{EngineError, Result, Session, cmd};
 
@@ -164,8 +164,9 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
 /// the file being read and how many are left (Window ▸ Progress, `jobs.list`), then adds them in
 /// one undo step, selects them and reports how many arrived ("Imported 3 items").
 fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
-    // A position that cannot be read is refused before anything is imported.
-    if b_p(p, "addToComp").unwrap_or(false) {
+    // A position that cannot be read is refused before anything is imported. `newComp` comes
+    // first and never reads it ([`finish_import`]).
+    if b_p(p, "addToComp").unwrap_or(false) && !b_p(p, "newComp").unwrap_or(false) {
         super::layer::index_p(p, "file.import")?;
     }
     let target = s.active_comp_id();
@@ -478,9 +479,9 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     // PDF / Illustrator: which page (1-based, as in the Import dialog).
     let page = match p.get("page") {
         None | Some(Value::Null) => 0,
-        Some(v) => match v.as_u64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && *x >= 1.0).map(|x| x as u64)) {
-            Some(n) if n >= 1 => (n - 1) as u32,
-            _ => return Err(bad("file.import", "page: a page number from 1")),
+        Some(v) => match whole_u64(v) {
+            Some(n) if n >= 1 => u32::try_from(n - 1).map_err(|_| bad("file.import", format!("page: too large: {n}")))?,
+            _ => return Err(bad("file.import", format!("page: a page number from 1{}", inexact_decimal_hint(v, false)))),
         },
     };
     let mut comps = vec![];

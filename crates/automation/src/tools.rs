@@ -497,11 +497,9 @@ fn contact_sheet(b: &mut Backend, a: &Value, times: &Value, f: FrameArgs) -> Res
     let times = sheet_times(a, times)?;
     let columns = match get(a, "columns") {
         None => None,
-        Some(c) => Some(
-            effectcraft_engine::cmd::whole_u64(c)
-                .filter(|c| *c >= 1)
-                .ok_or_else(|| Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}")))?,
-        ),
+        Some(c) => Some(effectcraft_engine::cmd::whole_u64(c).filter(|c| *c >= 1).ok_or_else(|| {
+            Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}{}", effectcraft_engine::cmd::inexact_decimal_hint(c, false)))
+        })?),
     };
     let labels = match get(a, "labels") {
         None => true,

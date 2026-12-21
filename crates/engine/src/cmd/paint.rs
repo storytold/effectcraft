@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_fit, whole_u64};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_fit, uint_of, whole_u64};
 use crate::{EngineError, Result, Session, cmd};
 
 /// Paint and Brushes panel state (serde: agents read and set it with `paint.options`).
@@ -114,9 +114,9 @@ fn norm(s: &str) -> String {
 fn pick(v: Option<&Value>, names: &[&str], cmd: &str, what: &str) -> Result<Option<u32>> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            let i = n.as_u64().unwrap_or(u64::MAX);
-            if (i as usize) < names.len() { Ok(Some(i as u32)) } else { Err(bad(cmd, format!("`{what}` index out of range"))) }
+        Some(v @ Value::Number(_)) => {
+            let i = uint_of(Some(v), what)?.and_then(|i| usize::try_from(i).ok()).filter(|i| *i < names.len());
+            i.map(|i| Some(i as u32)).ok_or_else(|| bad(cmd, format!("`{what}` index out of range")))
         }
         Some(Value::String(s)) => {
             let k = norm(s);
@@ -257,7 +257,10 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn preset(s: &mut Session, p: &Value) -> Result<Value> {
     let i = match p.get("preset").or_else(|| p.get("name")) {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(u64::MAX) as usize,
+        Some(v @ Value::Number(_)) => {
+            let key = if p.get("preset").is_some() { "preset" } else { "name" };
+            uint_of(Some(v), key)?.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))
+        }
         Some(Value::String(name)) => {
             BRUSH_PRESETS.iter().position(|t| norm(t.name) == norm(name)).ok_or_else(|| bad("paint.brushPreset", format!("no preset `{name}`")))?
         }
