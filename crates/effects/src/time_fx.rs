@@ -910,8 +910,16 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
         frames.push(img);
         frames.len() - 1
     };
-    // Motion fields: per source frame pair (keyed), or per masked pair (unkeyed).
-    let mut flows: Vec<(Option<i64>, Flow)> = vec![];
+    // Motion fields: one per source frame pair and kind (whole frame, matte foreground, matte
+    // background).
+    #[derive(Clone, Copy, PartialEq)]
+    enum FlowKind {
+        Whole,
+        Foreground,
+        Background,
+    }
+    type FlowKey = (i64, FlowKind);
+    let mut flows: Vec<(FlowKey, Flow)> = vec![];
     let mut steps = vec![];
     for &(s, wgt) in &instants {
         let (f0, frac) = tw_split(s, fps);
@@ -951,14 +959,24 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
             // Pixel Motion: vectors from the warp layer if any, else from the layer. The field of
             // the whole frame pair is built only where it is used: a Matte Layer without a Warp
             // Layer moves foreground and background on their own fields instead.
-            let key = f0 as i64;
-            let keyed = |flows: &mut Vec<(Option<i64>, Flow)>, frames: &[Image]| match flows.iter().position(|(k, _)| *k == Some(key)) {
-                Some(k) => k,
-                None => {
-                    let src = warps.as_deref().unwrap_or(frames);
-                    flows.push((Some(key), timewarp_flow(&src[i0], &src[i1], &pm)));
-                    flows.len() - 1
+            // Every field is cached per source frame pair and kind, so the instants of a shutter
+            // that fall between the same two frames share it.
+            let frame = f0 as i64;
+            let cached = |flows: &mut Vec<(FlowKey, Flow)>, kind: FlowKind, build: &dyn Fn() -> Flow| {
+                let key = (frame, kind);
+                match flows.iter().position(|(k, _)| *k == key) {
+                    Some(k) => k,
+                    None => {
+                        flows.push((key, build()));
+                        flows.len() - 1
+                    }
                 }
+            };
+            let keyed = |flows: &mut Vec<(FlowKey, Flow)>, frames: &[Image]| {
+                cached(flows, FlowKind::Whole, &|| {
+                    let src = warps.as_deref().unwrap_or(frames);
+                    timewarp_flow(&src[i0], &src[i1], &pm)
+                })
             };
             match (&ma, &mb) {
                 (Some(m0), Some(m1)) => {
@@ -969,11 +987,9 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
                         let flow = keyed(&mut flows, &frames);
                         (flow, flow)
                     } else {
-                        let mut own = |a: &Image, b: &Image| {
-                            flows.push((None, timewarp_flow(a, b, &pm)));
-                            flows.len() - 1
-                        };
-                        (own(&fa, &fb), own(&ga, &gb))
+                        let fg_flow = cached(&mut flows, FlowKind::Foreground, &|| timewarp_flow(&fa, &fb, &pm));
+                        let bg_flow = cached(&mut flows, FlowKind::Background, &|| timewarp_flow(&ga, &gb, &pm));
+                        (fg_flow, bg_flow)
                     };
                     let fg = [add(&mut frames, fa), add(&mut frames, fb), fg_flow];
                     let bg = [add(&mut frames, ga), add(&mut frames, gb), bg_flow];
@@ -1562,14 +1578,17 @@ mod tests {
         };
         let pm = ("method", Value::Enum(2));
         let blur = [("motionBlur/enableMotionBlur", Value::Bool(true)), ("motionBlur/shutterSamples", num(3.0))];
-        let cases: [Vec<(&str, Value)>; 4] = [
-            vec![pm.clone()],
-            vec![pm.clone(), ("matteLayer", Value::Layer(Some(8)))],
-            vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), blur[0].clone(), blur[1].clone()],
-            vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), ("warpLayer", Value::Layer(Some(7)))],
+        // With the fields each case builds: the instants of the blurred case all fall between the
+        // same two source frames, so they share one foreground and one background field.
+        let cases: [(Vec<(&str, Value)>, usize); 4] = [
+            (vec![pm.clone()], 1),
+            (vec![pm.clone(), ("matteLayer", Value::Layer(Some(8)))], 2),
+            (vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), blur[0].clone(), blur[1].clone()], 2),
+            (vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), ("warpLayer", Value::Layer(Some(7)))], 1),
         ];
-        for vals in cases {
+        for (vals, count) in cases {
             let p = plan(&vals);
+            assert_eq!(p.flows.len(), count, "{vals:?}: fields built");
             let mut used = vec![false; p.flows.len()];
             for (step, _) in &p.steps {
                 match step {
