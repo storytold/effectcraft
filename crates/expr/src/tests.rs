@@ -63,8 +63,6 @@ fn fx() -> Fx {
 
     let mut b = solid(&mut p, &comp, "B", [0.0, 0.0, 1.0], 40, 40);
     b.switches.three_d = true;
-    let material = group_push(&mut p, build::material_options);
-    b.props.children.push(material.into());
     b.props.prop_mut("transform/rotationX").unwrap().value = Value::Scalar(30.0);
     b.props.prop_mut("transform/orientation").unwrap().value = Value::Vec3([1.0, 2.0, 3.0]);
 
@@ -1170,8 +1168,9 @@ fn seed_random_timeless() {
     assert_ne!(a, f.num("seedRandom(6, true); random(100)", 0.1));
 }
 
-/// A 3D layer's rotation, Orientation and Material Options by their After Effects attribute names: plain
-/// numbers (the shadow options are 0 Off, 1 On, 2 Only).
+/// A 3D layer's rotation, Orientation and Material Options by their After Effects attribute names, with
+/// or without `thisLayer.`. The shadow options and Accepts Lights are numbers (the shadows 0 Off, 1 On,
+/// 2 Only); the others are properties.
 #[test]
 fn layer_3d_attributes() {
     let mut f = fx();
@@ -1187,13 +1186,19 @@ fn layer_3d_attributes() {
     assert_eq!(on_b("thisLayer.diffuse"), 50.0);
     assert_eq!(on_b("thisLayer.specular"), 50.0);
     assert_eq!(on_b("thisLayer.shininess"), 5.0);
+    assert_eq!(on_b("thisLayer.specularIntensity"), 50.0);
+    assert_eq!(on_b("thisLayer.specularShininess"), 5.0);
     assert_eq!(on_b("thisLayer.metal"), 100.0);
     assert_eq!(on_b("thisLayer.lightTransmission"), 0.0);
     assert_eq!(on_b("thisLayer.acceptsShadows"), 1.0);
     assert_eq!(on_b("thisLayer.castsShadows"), 0.0);
     assert_eq!(on_b("thisLayer.acceptsLights"), 1.0);
     assert_eq!(on_b("thisLayer.materialOption.ambient.value"), 100.0);
-    // Rotation X/Y/Z and Orientation stay properties: a keyed rotation can be sampled at another time.
+    assert_eq!(on_b("rotationX"), 30.0);
+    // Rotations, Orientation and numeric Material Options are properties: a keyed one can be sampled at
+    // another time.
+    f.layer_mut(f.b).props.prop_mut("materialOptions/ambient").unwrap().keys =
+        vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(80.0))];
     f.layer_mut(f.b).props.prop_mut("transform/rotationX").unwrap().keys =
         vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(100.0))];
     let at = |code: &str, t: f64| f.ev(f.b, ROT, code, t).unwrap().as_f64();
@@ -1202,6 +1207,7 @@ fn layer_3d_attributes() {
     assert_eq!(at("thisLayer.rotationX", 0.5), 50.0);
     assert_eq!(at("thisLayer.rotationX + 1", 0.5), 51.0);
     assert_eq!(at("thisLayer.orientation.valueAtTime(0)[1]", 0.0), 2.0);
+    assert_eq!(at("thisLayer.ambient.valueAtTime(time - 0.25)", 0.75), 40.0);
 }
 
 #[test]

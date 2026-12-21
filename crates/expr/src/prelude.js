@@ -727,21 +727,25 @@ Layer.prototype = {
   get cameraOption() { return this.__group('cameraOptions'); },
   get lightOption() { return this.__group('lightOptions'); },
   get materialOption() { return this.__group('materialOptions'); },
-  // 3D layer attributes: Transform's Orientation and rotations (properties, so valueAtTime and
-  // the keys read as on Rotation), and the Material Options as numbers in degrees or percent. The shadow options are 0 Off, 1 On, 2 Only (a popup's expression value is 1-based).
+  // 3D layer attributes. Orientation, the rotations and the numeric Material Options are
+  // properties, so valueAtTime and the keys read as on Rotation. The two shadow options and
+  // Accepts Lights are numbers: the shadows 0 Off, 1 On, 2 Only (a popup's expression value is
+  // 1-based), Accepts Lights 1 or 0.
   get orientation() { return this.transform.orientation; },
   get rotationX() { return this.transform.xRotation; },
   get rotationY() { return this.transform.yRotation; },
   get rotationZ() { return this.transform.zRotation; },
   get acceptsLights() { return __v(this.materialOption.acceptsLights) ? 1 : 0; },
   get acceptsShadows() { return __v(this.materialOption.acceptsShadows) - 1; },
-  get ambient() { return __v(this.materialOption.ambient); },
+  get ambient() { return this.materialOption.ambient; },
   get castsShadows() { return __v(this.materialOption.castsShadows) - 1; },
-  get diffuse() { return __v(this.materialOption.diffuse); },
-  get lightTransmission() { return __v(this.materialOption.lightTransmission); },
-  get metal() { return __v(this.materialOption.metal); },
-  get shininess() { return __v(this.materialOption.specularShininess); },
-  get specular() { return __v(this.materialOption.specularIntensity); },
+  get diffuse() { return this.materialOption.diffuse; },
+  get lightTransmission() { return this.materialOption.lightTransmission; },
+  get metal() { return this.materialOption.metal; },
+  get shininess() { return this.materialOption.specularShininess; },
+  get specular() { return this.materialOption.specularIntensity; },
+  get specularIntensity() { return this.materialOption.specularIntensity; },
+  get specularShininess() { return this.materialOption.specularShininess; },
   get marker() { return new Markers(this.__c, this.__l); },
   effect: function (k) {
     var g = __child(this.__c, this.__l, '', 'effects');
@@ -1195,7 +1199,9 @@ __global('thisComp', function () { return __S.comp || (__S.comp = new Comp(__S.c
 __global('thisLayer', function () { return __S.layer || (__S.layer = __layer(__S.c, __S.l)); });
 __global('thisProperty', function () { return __S.prop || (__S.prop = __mkProp(__S.c, __S.l, __S.path)); });
 ['name', 'index', 'inPoint', 'outPoint', 'startTime', 'width', 'height', 'hasParent', 'parent', 'hasVideo', 'enabled', 'active', 'source',
-  'transform', 'position', 'scale', 'rotation', 'opacity', 'anchorPoint', 'text', 'marker'].forEach(function (k) {
+  'transform', 'position', 'scale', 'rotation', 'opacity', 'anchorPoint', 'text', 'marker',
+  'orientation', 'rotationX', 'rotationY', 'rotationZ', 'materialOption', 'acceptsLights', 'acceptsShadows', 'ambient',
+  'castsShadows', 'diffuse', 'lightTransmission', 'metal', 'shininess', 'specular', 'specularIntensity', 'specularShininess'].forEach(function (k) {
   __global(k, function () { return thisLayer[k]; });
 });
 ['numKeys', 'velocity', 'speed'].forEach(function (k) {
