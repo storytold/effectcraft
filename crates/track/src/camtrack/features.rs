@@ -94,20 +94,32 @@ impl TrackAnalyzer {
         // Re-detect where there are no features.
         if (self.active.len() as f64) < want as f64 * 0.85 {
             let md = (pyr.width().max(pyr.height()) as f64 / (want as f64).sqrt() * 0.6).clamp(5.0, 40.0);
+            // A new corner must be `md` away from every live feature, the same spacing the corner
+            // detector keeps between new ones. The live features are bucketed in `md` cells, so
+            // only the 3 × 3 cells around a candidate can hold one that close. (Marking whole
+            // cells as taken would keep corners up to 2 `md` away, and the re-detection would
+            // fill only about half of the wanted features in a long take, #1261.)
             let cell = md;
             let (gw, gh) = ((pyr.width() as f64 / cell).ceil() as usize + 1, (pyr.height() as f64 / cell).ceil() as usize + 1);
-            let mut occ = vec![false; gw * gh];
+            let cell_of = |p: [f64; 2]| ((p[0].max(0.0) / cell) as usize, (p[1].max(0.0) / cell) as usize);
+            let mut grid: Vec<Vec<[f64; 2]>> = vec![vec![]; gw * gh];
             for (_, p) in &self.active {
-                let (cx, cy) = ((p[0] / cell) as usize, (p[1] / cell) as usize);
-                for yy in cy.saturating_sub(1)..=(cy + 1).min(gh - 1) {
-                    for xx in cx.saturating_sub(1)..=(cx + 1).min(gw - 1) {
-                        occ[yy * gw + xx] = true;
-                    }
+                let (cx, cy) = cell_of(*p);
+                if let Some(b) = grid.get_mut(cy.min(gh - 1) * gw + cx.min(gw - 1)) {
+                    b.push(*p);
                 }
             }
             let free = |p: [f64; 2]| {
-                let (cx, cy) = ((p[0] / cell) as usize, (p[1] / cell) as usize);
-                !occ.get(cy * gw + cx).copied().unwrap_or(true)
+                let (cx, cy) = cell_of(p);
+                let (cx, cy) = (cx.min(gw - 1), cy.min(gh - 1));
+                for yy in cy.saturating_sub(1)..=(cy + 1).min(gh - 1) {
+                    for xx in cx.saturating_sub(1)..=(cx + 1).min(gw - 1) {
+                        if grid.get(yy * gw + xx).is_some_and(|b| b.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) < md)) {
+                            return false;
+                        }
+                    }
+                }
+                true
             };
             let opts = CornerOpts { max_features: want - self.active.len().min(want), min_distance: md, quality: 0.001, window: 2, border: 8 };
             for p in good_features(pyr, &opts, Some(&free)) {
