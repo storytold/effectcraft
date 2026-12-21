@@ -262,7 +262,8 @@ fn an_uneven_grid_is_sampled_on_a_cube_of_its_own_node_count() {
     let nodes: usize = grid.iter().product();
     // Nonlinear along the long axis (blue squared), linear along the others.
     let node = |n: [usize; 3]| [n[0] as f64, n[1] as f64 * 0.5, (n[2] as f64 / 128.0).powi(2)];
-    let sdat = device_link_sdat_grid(grid, node, None, None);
+    // The affine stage after the CLUT also survives certification and baking.
+    let sdat = device_link_sdat_grid(grid, node, None, Some(2.0));
     let (cube, r) = imported_cube(&with_sdat(Some(sdat.clone())));
     let lut = parse_cube(&cube).expect("a cube file");
     assert!(lut.size < 129, "not the full 129³: {}", lut.size);
@@ -273,7 +274,7 @@ fn an_uneven_grid_is_sampled_on_a_cube_of_its_own_node_count() {
     let corner = |r: usize, g: usize, b: usize| lut.data[3 * (r + lut.size * (g + lut.size * b))..][..3].to_vec();
     let last = lut.size - 1;
     assert!(corner(0, 0, 0).iter().all(|v| v.abs() < 1e-3), "{:?}", corner(0, 0, 0));
-    assert!(corner(last, last, last).iter().zip([1.0, 0.5, 1.0]).all(|(v, w)| (v - w).abs() < 1e-3), "{:?}", corner(last, last, last));
+    assert!(corner(last, last, last).iter().zip([2.0, 1.0, 2.0]).all(|(v, w)| (v - w).abs() < 1e-3), "{:?}", corner(last, last, last));
     // Between its nodes, the effect's reading of the cube is within 1e-3 of the profile's own value
     // (the curvature of the blue ramp over a cube step).
     let error = largest_interior_error(&cube, &sdat);
@@ -292,6 +293,31 @@ fn a_cheap_uneven_grid_keeps_its_longest_side() {
     assert_eq!(parse_cube(&cube).expect("a cube file").size, 33);
     let error = largest_interior_error(&cube, &sdat);
     assert!(error < 1e-3, "interior error {error}");
+}
+
+#[test]
+fn a_lut_that_cannot_be_verified_after_reduction_stays_a_placeholder() {
+    // 42³ is just beyond the 41³ full-cube limit for these few source nodes. This
+    // transform couples two input axes, so the separable reduction cannot verify it.
+    let node = |n: [usize; 3]| [n[0] as f64 * n[1] as f64, n[1] as f64, n[2] as f64 / 41.0];
+    let bytes = with_sdat(Some(device_link_sdat_grid([2, 2, 42], node, None, None)));
+    let (g, r) = import_bytes(&bytes, MATCH_NAME);
+    assert!(g.is_some(), "kept under its After Effects name");
+    assert_eq!(r.report.imported.placeholder_effects, 1);
+    let losses = losses(&r, LossCategory::Effects, MATCH_NAME);
+    assert!(losses.iter().any(|l| l.contains("reduced accuracy cannot be verified")), "{losses:?}");
+    assert!(losses.iter().any(|l| l.ends_with("kept without rendering")), "{losses:?}");
+}
+
+#[test]
+fn a_modest_coupled_grid_keeps_rendering_as_before() {
+    let node = |n: [usize; 3]| [n[0] as f64 * n[1] as f64, n[1] as f64, n[2] as f64 / 33.0];
+    let sdat = device_link_sdat_grid([2, 2, 34], node, None, None);
+    let (cube, r) = imported_cube(&with_sdat(Some(sdat)));
+    assert_eq!(parse_cube(&cube).expect("a cube file").size, 34);
+    assert_eq!(r.report.imported.placeholder_effects, 0);
+    let out = effectcraft_effects::load_lut(&cube).expect("the effect reads the text").apply([0.5, 0.5, 0.5]);
+    assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-3), "{out:?}");
 }
 
 /// An even grid is still sampled at its own nodes, exactly.
