@@ -1023,6 +1023,27 @@ mod tests {
     }
 
     #[test]
+    fn displacement_map_preserves_opaque_channel_offsets() {
+        let img = test_img(32, 32);
+        let out = run(
+            "ec.distort.displacementmap",
+            &[
+                ("useForHorizontal", Value::Enum(0)),
+                ("useForVertical", Value::Enum(1)),
+                ("maxHorizontal", num(4.0)),
+                ("maxVertical", num(4.0)),
+                ("expandOutput", Value::Bool(false)),
+            ],
+            img.clone(),
+        );
+        // The opaque map's red and green ramps reach 0.25, 0.5 and 0.75 at 8, 16 and 24.
+        // With a four-pixel maximum these sample two pixels back, in place and two ahead.
+        assert_eq!(out.img.get(8, 24), img.get(6, 26));
+        assert_eq!(out.img.get(16, 16), img.get(16, 16));
+        assert_eq!(out.img.get(24, 8), img.get(26, 6));
+    }
+
+    #[test]
     fn displacement_map_half_is_identity() {
         let img = test_img(32, 24);
         let o = run(
