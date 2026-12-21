@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use effectcraft_project::dolby_vision::{BaseLayer, captioned};
 use effectcraft_project::{AlphaMode, Footage, FootageKind};
 use effectcraft_time::{FrameRate, Tick};
 use image::metadata::Orientation;
@@ -24,27 +25,134 @@ pub const DEFAULT_SEQUENCE_RATE: FrameRate = FrameRate::FPS_30;
 /// Probe one file. Image sequences are made by the engine, which groups numbered stills
 /// (`effectcraft_engine::sequence`) and probes their first frame here.
 pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
+    probe_with_origin(path, true)
+}
+
+/// Validate a moved picture-clock edit against just its candidate stream.
+/// Inferred locations must never invoke document import or load companion files.
+#[cfg(any(unix, windows))]
+pub fn probe_picture_clock(path: &str, file: std::fs::File) -> Result<Footage> {
+    picture_clock_kept(probe_picture_clock_outcome(path, file)?)
+}
+
+/// Like [`probe_picture_clock`], but a stream the decoder opened and proved
+/// unable to keep the saved clock comes back `Ok` with `mpeg_picture_clock`
+/// false, so a search can try another copy. A refused open or a failed decode
+/// stays an error: it proves nothing about the file's clock.
+#[cfg(any(unix, windows))]
+pub fn probe_picture_clock_outcome(path: &str, file: std::fs::File) -> Result<Footage> {
+    let mut timing = crate::craft_source::MpegClock::new(true);
+    let source = crate::stream::probe_open_file(Path::new(path), file, &mut timing)
+        .ok_or_else(|| MediaError::Unsupported("cannot verify saved MPEG picture timing".into()))??;
+    picture_outcome(path, &source, &timing)
+}
+
+/// Validate a browser-backed edit using the supplied bytes.
+pub fn probe_picture_clock_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    picture_clock_kept(probe_picture_clock_bytes_outcome(path, bytes)?)
+}
+
+/// A browser-backed clock check that distinguishes a readable but incompatible source
+/// from a failed read, so recovery can try the next location only for a proven mismatch.
+pub fn probe_picture_clock_bytes_outcome(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    let mut timing = crate::craft_source::MpegClock::new(true);
+    let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    let source = crate::stream::open_bytes_with_origin(name, bytes, &mut timing)?;
+    picture_outcome(path, &source, &timing)
+}
+
+/// Opening succeeded. `mpeg_picture_clock` says whether the source keeps the saved clock;
+/// one that only supports indexed playback cannot replace a picture-clock edit in place.
+/// A source [`footage_from_source`] refuses (Dolby Vision EffectCraft can't show) stays an
+/// error, like a refused open: it is not a proven clock mismatch.
+fn picture_outcome(path: &str, source: &crate::stream::MediaSource, timing: &crate::craft_source::MpegClock) -> Result<Footage> {
+    let mut footage = footage_from_source(path, source)?;
+    footage.mpeg_picture_clock = timing.check_playback().is_ok();
+    Ok(footage)
+}
+
+fn picture_clock_kept(footage: Footage) -> Result<Footage> {
+    if !footage.mpeg_picture_clock {
+        return Err(MediaError::Unsupported("this file does not support the saved MPEG picture timing. Use Replace Footage to change timing.".into()));
+    }
+    Ok(footage)
+}
+
+/// Match an ordinary recursive relink candidate without reopening its path.
+/// Keep movie reads indexed, including when checking a legacy MPEG edit.
+/// Scoped Replace Footage also uses this handle, including for WAV markers.
+#[cfg(any(unix, windows))]
+pub fn probe_relink_file(path: &str, mut file: std::fs::File) -> Result<Footage> {
+    use std::io::Seek;
+    let hint = Path::new(path);
+    let io = |e: std::io::Error| MediaError::Io(format!("{path}: {e}"));
+    let mut timing = crate::craft_source::MpegClock::new(false);
+    let ext = ext_of(hint);
+    if !crate::STILL_EXTENSIONS.contains(&ext.as_str())
+        && let Some(src) = crate::stream::probe_open_file(hint, file.try_clone().map_err(io)?, &mut timing)
+    {
+        let mut f = footage_from_source(path, &src?)?;
+        if ext == "wav" {
+            file.rewind().map_err(io)?;
+            let (bytes, _) = crate::read_open_regular_file(hint, file).map_err(io)?;
+            f.markers = crate::wav_markers::read(&bytes);
+        } else {
+            apply_movie_header(&mut f, crate::stream::movie_header_file(file).as_deref());
+        }
+        return Ok(f);
+    }
+    // On Windows the cloned reader can move the shared file cursor.
+    file.rewind().map_err(io)?;
+    let (bytes, _) = crate::read_open_regular_file(hint, file).map_err(io)?;
+    if crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
+        // The checked handle grants no access to sibling files. Some loaders
+        // succeed without a material or texture, so check even on success.
+        let external = std::cell::Cell::new(false);
+        let model = probe_model(path, &bytes, &|_| {
+            external.set(true);
+            None
+        });
+        if external.get() {
+            return Err(MediaError::Unsupported("scoped replacement cannot read model side files. Use a self-contained model.".into()));
+        }
+        return model;
+    }
+    probe_bytes_with_origin(path, bytes.into(), false)
+}
+
+/// A relink search must collect any omission from the same verified input.
+#[cfg(any(unix, windows))]
+pub fn probe_relink_file_noting(path: &str, file: std::fs::File, picture: bool) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| if picture { probe_picture_clock_outcome(path, file) } else { probe_relink_file(path, file) })
+}
+
+fn apply_movie_header(f: &mut Footage, header: Option<&[u8]>) {
+    turn_footage(f, header.map_or(Orientation::NoTransforms, video_turn));
+    correct_rate(f, header.and_then(video_rate));
+    trim_to_edits(f, header.and_then(video_shown));
+}
+
+/// Probe a file with the MPEG clock used to play the existing edit.
+pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<Footage> {
     let path = path.as_ref();
     // A movie is read in place (its index), not loaded whole.
-    if let Some(src) = crate::stream::probe_source(path) {
-        let mut f = footage_from_source(&path.to_string_lossy(), &src?);
+    let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
+    if let Some(src) = crate::stream::probe_source_with_origin(path, &mut timing) {
+        let mut f = footage_from_source(&path.to_string_lossy(), &src?)?;
+        f.mpeg_picture_clock = timing.applied;
         if ext_of(path) == "wav"
             && let Ok(bytes) = crate::read_regular_file(path)
         {
             f.markers = crate::wav_markers::read(&bytes);
         }
-        let header = crate::stream::movie_header(path);
-        let turn = header.as_deref().map_or(Orientation::NoTransforms, video_turn);
-        turn_footage(&mut f, turn);
-        correct_rate(&mut f, header.as_deref().and_then(video_rate));
-        trim_to_edits(&mut f, header.as_deref().and_then(video_shown));
+        apply_movie_header(&mut f, crate::stream::movie_header(path).as_deref());
         return Ok(f);
     }
     let bytes = crate::read_regular_file(path).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
     if crate::MODEL_EXTENSIONS.contains(&ext_of(path).as_str()) {
         return probe_model(&path.to_string_lossy(), &bytes, &side_file_reader(path));
     }
-    probe_bytes(&path.to_string_lossy(), bytes.into())
+    probe_bytes_with_origin(&path.to_string_lossy(), bytes.into(), mpeg_picture_clock)
 }
 
 /// Reads the files a model file names (buffers, textures, MTL files). Like the pool, it follows only
@@ -80,7 +188,12 @@ fn collect_left_out(probe: impl FnOnce() -> Result<Footage>) -> Result<(Footage,
 /// [`probe`], and what the import left out of the file (a 3D model's textures over the limits,
 /// a movie's streams nothing can play), for the user.
 pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)> {
-    collect_left_out(|| probe(path))
+    probe_noting_with_origin(path, true)
+}
+
+/// Like [`probe_noting`] on the saved clock of an existing edit.
+pub fn probe_noting_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_with_origin(path, mpeg_picture_clock))
 }
 
 /// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX): a [`FootageKind::Model`] item whose duration is its
@@ -123,6 +236,10 @@ pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Ve
 
 /// Probe in-memory file contents; `path` names the footage (and is stored as `Footage::path`).
 pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    probe_bytes_with_origin(path, bytes, true)
+}
+
+fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<Footage> {
     // DPX / Cineon film scans (our own reader; `image` has none).
     if let Some(f) = crate::dpx::probe(path, &bytes)? {
         return Ok(f);
@@ -154,8 +271,10 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
     let shown = video_shown(&bytes);
     // A WAV's cue points and XMP markers become the footage's markers.
     let markers = crate::wav_markers::read(&bytes);
-    let src = crate::stream::open_bytes(&name, bytes)?;
-    let mut f = footage_from_source(path, &src);
+    let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
+    let src = crate::stream::open_bytes_with_origin(&name, bytes, &mut timing)?;
+    let mut f = footage_from_source(path, &src)?;
+    f.mpeg_picture_clock = timing.applied;
     f.markers = markers;
     turn_footage(&mut f, turn);
     correct_rate(&mut f, rate);
@@ -166,7 +285,12 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
 /// [`probe_bytes`], and what the import left out of the file (see [`probe_noting`]): for the
 /// importers that probe bytes, as the browser's does.
 pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Option<String>)> {
-    collect_left_out(|| probe_bytes(path, bytes))
+    probe_bytes_noting_with_origin(path, bytes, true)
+}
+
+/// Like [`probe_bytes_noting`] with the MPEG clock of an existing edit.
+pub fn probe_bytes_noting_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_bytes_with_origin(path, bytes, mpeg_picture_clock))
 }
 
 /// A movie lasts as long as its video edit list shows (#2592): the reader reports the media
@@ -216,10 +340,44 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
     }
 }
 
-pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Footage {
-    match src {
+/// Footage `path` as the source opened for it describes it, unless [`check_dolby_vision`] refuses
+/// the source.
+pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Result<Footage> {
+    check_dolby_vision(src)?;
+    Ok(match src {
         crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
+    })
+}
+
+/// Refuses a movie whose Dolby Vision EffectCraft can't show. A movie whose Dolby Vision base
+/// layer doesn't show without the Dolby Vision metadata (profile 5) is refused, with the profile
+/// named: EffectCraft shows only the base layer and doesn't apply the metadata, so its colours
+/// would be wrong. Which configuration that is, and whether its base layer shows, is the source's
+/// report of the track it decodes. A movie whose frames change configuration partway is refused
+/// too: one decoder and one colour profile, its first frame's, serve the whole clip, so the frames
+/// after an HLG part that are HDR10 or profile 5 would show in wrong colours with nothing to say
+/// so.
+///
+/// The probe refuses such a movie before it becomes footage, and the media pool refuses it when it
+/// opens the file to read it, because footage can reach a file without a probe.
+pub(crate) fn check_dolby_vision(src: &crate::stream::MediaSource) -> Result<()> {
+    let (dolby_vision, switches) = match src {
+        crate::stream::MediaSource::Craft(s) => (s.info().video.as_ref().and_then(|v| v.dolby_vision), false),
+        crate::stream::MediaSource::Film(s) => s.info().video.as_ref().map_or((None, false), |v| (v.dolby_vision, v.dolby_vision_switches)),
+    };
+    if switches {
+        return Err(MediaError::Unsupported("Dolby Vision configuration changes partway through the video, so EffectCraft can't show it".into()));
+    }
+    match dolby_vision {
+        Some(dv) if !dv.base_layer_compatible() => Err(MediaError::Unsupported(match dv.base_layer() {
+            // A reserved or unlisted ID isn't known not to show: Dolby hasn't published its meaning.
+            BaseLayer::Reserved(_) | BaseLayer::Unlisted(_) => {
+                format!("{}: Dolby hasn't published what that base layer shows as, so EffectCraft can't show it", captioned(&dv, String::from))
+            }
+            _ => format!("Dolby Vision profile {} has no HDR10, SDR, HLG or Ultra HD Blu-ray base layer, so EffectCraft can't show it", dv.profile),
+        })),
+        _ => Ok(()),
     }
 }
 
@@ -238,7 +396,7 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         (None, Some(a)) => a.codec.clone(),
         _ => String::new(),
     };
-    let color_profile = v.and_then(|v| profile_of_craft(&v.color));
+    let color_profile = v.and_then(|v| profile_of(&v.color));
     Footage {
         path: path.to_string(),
         kind,
@@ -259,6 +417,7 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         color_profile,
         tone_map_hdr: tone_map_hdr_on_import(color_profile),
         file_timecode: v.and(info.start_timecode),
+        dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
     }
 }
@@ -270,7 +429,10 @@ fn tone_map_hdr_on_import(profile: Option<effectcraft_project::ColorSpace>) -> b
     Footage::default().tone_map_hdr_with(profile)
 }
 
-pub(crate) fn profile_of_craft(c: &craft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
+/// The colour profile a video stream declares (H.273 primaries / transfer from the bitstream or
+/// container). `None` (interpreted as sRGB) for Rec. 709 primaries with an sRGB curve. BT.2020
+/// with a PQ or HLG curve is Rec. 2100 (HDR10, HLG), not Rec. 2020's 2.4 gamma (#2849).
+pub(crate) fn profile_of(c: &craft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
     use craft_color::{Primaries, Transfer};
     use effectcraft_project::ColorSpace;
     match (c.primaries, c.transfer) {
@@ -318,23 +480,8 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         tone_map_hdr: tone_map_hdr_on_import(color_profile),
         // counted in video frames, so only with a video stream
         file_timecode: v.and(info.start_timecode),
+        dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
-    }
-}
-
-/// The colour profile a video stream declares (H.273 primaries / transfer from the bitstream or
-/// container). `None` (interpreted as sRGB) for Rec. 709 primaries with an sRGB curve. BT.2020
-/// with a PQ or HLG curve is Rec. 2100 (HDR10, HLG), not Rec. 2020's 2.4 gamma (#2849).
-fn profile_of(c: &filmcraft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
-    use effectcraft_project::ColorSpace;
-    use filmcraft_color::{Primaries, Transfer};
-    match (c.primaries, c.transfer) {
-        (Primaries::Bt2020, Transfer::Pq) => Some(ColorSpace::Rec2100Pq),
-        (Primaries::Bt2020, Transfer::Hlg) => Some(ColorSpace::Rec2100Hlg),
-        (Primaries::Bt2020, _) => Some(ColorSpace::Rec2020),
-        (Primaries::P3D65, _) => Some(ColorSpace::DisplayP3),
-        (_, Transfer::Bt709) => Some(ColorSpace::Rec709),
-        _ => None,
     }
 }
 
@@ -399,7 +546,12 @@ fn probe_still_bytes(path: &str, bytes: &[u8], fmt: image::ImageFormat) -> Resul
             (w, h, alpha)
         }
     };
-    Ok(still_footage(path, w, h, fmt, has_alpha))
+    let mut f = still_footage(path, w, h, fmt, has_alpha);
+    if fmt == image::ImageFormat::OpenExr {
+        f.color_profile = crate::exr_channels::aces_profile(bytes);
+        f.color_profile_detected = f.color_profile.is_some();
+    }
+    Ok(f)
 }
 
 /// Whether an Exif orientation turns the picture a quarter turn (its width and height trade places).
@@ -524,8 +676,8 @@ mod tests {
     /// #2849: a stream's primaries and curve pick its profile; BT.2020 with PQ or HLG is Rec. 2100.
     #[test]
     fn stream_colour_picks_the_profile() {
+        use craft_color::{Primaries, Transfer};
         use effectcraft_project::ColorSpace;
-        use filmcraft_color::{Primaries, Transfer};
         let rows = [
             (Primaries::Bt2020, Transfer::Pq, Some(ColorSpace::Rec2100Pq)),
             (Primaries::Bt2020, Transfer::Hlg, Some(ColorSpace::Rec2100Hlg)),
@@ -535,7 +687,7 @@ mod tests {
             (Primaries::Bt709, Transfer::Srgb, None),
         ];
         for (primaries, transfer, want) in rows {
-            let c = filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 };
+            let c = craft_color::ColorInfo { primaries, transfer, ..craft_color::ColorInfo::REC709 };
             assert_eq!(profile_of(&c), want, "{primaries:?} + {transfer:?}");
         }
     }
@@ -561,7 +713,7 @@ mod tests {
             let info = craft_media_source::MediaInfo {
                 name: "clip.mov".into(),
                 kind: craft_media_source::MediaKind::Movie,
-                duration: craft_time::Tick::ZERO,
+                duration: effectcraft_time::Tick::ZERO,
                 video: Some(video),
                 audio_streams: Vec::new(),
                 container: "mov".into(),
@@ -578,7 +730,7 @@ mod tests {
                 par: (1, 1),
                 codec: "HEVC".into(),
                 pixel_format: String::new(),
-                color: filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 },
+                color: craft_color::ColorInfo { primaries, transfer, ..craft_color::ColorInfo::REC709 },
                 has_alpha: false,
                 bitrate: None,
                 hdr: None,
@@ -600,14 +752,8 @@ mod tests {
             footage_from_info("/m/clip.mov", &info)
         };
         use craft_color::{Primaries as P, Transfer as T};
-        use filmcraft_color::{Primaries as FP, Transfer as FT};
-        for (in_craft, in_film, hlg) in [
-            ((P::Bt2020, T::Hlg), (FP::Bt2020, FT::Hlg), true),
-            ((P::Bt2020, T::Pq), (FP::Bt2020, FT::Pq), false),
-            ((P::Bt2020, T::Bt709), (FP::Bt2020, FT::Bt709), false),
-            ((P::Bt709, T::Bt709), (FP::Bt709, FT::Bt709), false),
-        ] {
-            for (source, f) in [("craft-libs", craft(in_craft)), ("FilmCraft", film(in_film))] {
+        for (color, hlg) in [((P::Bt2020, T::Hlg), true), ((P::Bt2020, T::Pq), false), ((P::Bt2020, T::Bt709), false), ((P::Bt709, T::Bt709), false)] {
+            for (source, f) in [("craft-libs", craft(color)), ("FilmCraft", film(color))] {
                 assert_eq!((f.tone_map_hdr, f.tone_map_hdr_applies()), (hlg, hlg), "{source}: {:?}", f.color_profile);
             }
         }

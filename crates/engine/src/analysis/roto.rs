@@ -122,6 +122,8 @@ pub struct RotoProgress {
     pub finished: bool,
     pub cancelled: bool,
     pub error: Option<String>,
+    /// The work before the tracker follows the first frame; `None` after it. `done` stays 0 until then.
+    pub preparing: Option<fx::Preparing>,
     /// The job works on an Object Matte (else a Roto Brush & Refine Edge).
     pub object_matte: bool,
     /// What the model's tracker found, when one followed the object (SAM 2).
@@ -132,6 +134,10 @@ pub struct RotoProgress {
 
 impl RotoProgress {
     pub fn banner(&self) -> String {
+        if let Some(p) = self.preparing {
+            let pc = (100 * p.done).checked_div(p.total).unwrap_or(0);
+            return format!("Preparing Roto Brush ({} of 2): {pc}%", p.step);
+        }
         let pc = (100 * self.done).checked_div(self.total).unwrap_or(0);
         match (self.task, self.object_matte) {
             (Some(RotoTask::Freeze), false) => format!("Freezing Roto Brush & Refine Edge: {pc}%"),
@@ -236,11 +242,16 @@ pub(crate) struct Started {
     /// worked out again: the saved one can be an older release's, and an edit undone by the next
     /// replaces it although the frames are the same again.
     key: String,
+    /// The Input Key the frames give, kept only when none is saved yet: [`sync`] writes that key
+    /// on the first edit, which then matches it, not the empty one.
+    frames_key: String,
 }
 
 impl Started {
-    pub(crate) fn of(g: &PropGroup) -> Started {
-        Started { guard: guard_of(g), key: str_of(g, INPUT_KEY) }
+    pub(crate) fn of(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, g: &PropGroup) -> Started {
+        let key = str_of(g, INPUT_KEY);
+        let frames_key = if key.is_empty() { input_key(p, comp, layer, uid) } else { String::new() };
+        Started { guard: guard_of(g), key, frames_key }
     }
 }
 
@@ -254,7 +265,9 @@ fn changed_during_job(layer: &Layer, uid: Uid, started: &Started) -> Option<&'st
     if guard_of(g) != started.guard {
         return Some(if is_object_matte(g) { "prompt" } else { "strokes" });
     }
-    (str_of(g, INPUT_KEY) != started.key).then_some("input")
+    let now = str_of(g, INPUT_KEY);
+    let same = now == started.key || (started.key.is_empty() && now == started.frames_key);
+    (!same).then_some("input")
 }
 
 /// [`changed_during_job`] for a finished job's result. `None` too when the layer or the effect is
@@ -275,20 +288,29 @@ pub(crate) fn freeze_refused(object_matte: bool, what: &str) -> Event {
     Event::Toast { message: format!("{}: the {what} changed while freezing", job_name(object_matte)), error: false }
 }
 
-fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
+/// Whether the saved Input Key is for `layer`'s frames in `p`. With `before`, the project
+/// before the edit that produced `p`, an edit that changed the Essential media overrides
+/// in force does not keep a key from a representation that names none of them
+/// ([`frames_key::key_matches_after_edit`]); without it (an imported project, judged as it
+/// stands) such a key is kept while its frames match.
+fn saved_input_matches(before: Option<&Project>, p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
     // Legacy keys place point defaults on the layer (only worked out when one is tried).
     let size = std::cell::OnceCell::new();
     let size = || *size.get_or_init(|| p.comp(comp).map(|c| layer_size(p, c, layer)).unwrap_or_default());
-    frames_key::key_matches(p, comp, layer, saved, |signature, era| match era {
+    let key = |signature, era| match era {
         Era::Current => frames_key::input_key_of(signature, layer, uid),
         Era::Legacy => frames_key::legacy::input_key_of(signature, layer, uid, size()),
-    })
+    };
+    match before {
+        Some(before) => frames_key::key_matches_after_edit(before, p, comp, layer, saved, key),
+        None => frames_key::key_matches(p, comp, layer, saved, key),
+    }
 }
 
 /// Whether the imported freeze still matches the final effect stack after input sync.
 pub(crate) fn imported_freeze_matches(p: &Project, comp: ItemId, layer: LayerId, uid: Uid) -> bool {
     let Some(layer) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
-    layer.props.find_group(uid).is_some_and(|g| has_frozen_matte(g) && saved_input_matches(p, comp, layer, uid, &str_of(g, INPUT_KEY)))
+    layer.props.find_group(uid).is_some_and(|g| has_frozen_matte(g) && saved_input_matches(None, p, comp, layer, uid, &str_of(g, INPUT_KEY)))
 }
 
 fn has_frozen_matte(g: &PropGroup) -> bool {
@@ -302,7 +324,7 @@ pub(crate) fn imported_object_matte_freezes(p: &Project) -> HashSet<EffectId> {
         for l in &comp.layers {
             let Some(effects) = l.effects() else { continue };
             for g in effects.groups().filter(|g| is_object_matte(g) && has_frozen_matte(g)) {
-                if saved_input_matches(p, cid, l, g.uid, &str_of(g, INPUT_KEY)) {
+                if saved_input_matches(None, p, cid, l, g.uid, &str_of(g, INPUT_KEY)) {
                     freezes.insert((cid, l.id, g.uid));
                 }
             }
@@ -360,7 +382,7 @@ pub(crate) fn rekey_imported_object_mattes(
                 om::rekey_frozen_input(&params, layer_size(p, c, l), c.frame_rate.as_f64(), &next, &media)
             });
             let inputs = inputs.map(|inputs| inputs.effects);
-            let matches = next == saved || saved_input_matches(p, cid, l, uid, &saved);
+            let matches = next == saved || saved_input_matches(None, p, cid, l, uid, &saved);
             let clear = frozen.is_none() && ((is_object_matte(g) && has_frozen_matte(g)) || (!matches && !saved.is_empty()));
             // The renderer skips disabled effects, including when another layer reads this one.
             if clear && l.switches.effects && g.enabled && (has_frozen_matte(g) || !str_of(g, TRACKED).is_empty()) {
@@ -414,7 +436,7 @@ pub(crate) fn sync(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerI
                 let old = before.comp(*cid).and_then(|bc| bc.layer(l.id)).and_then(|ol| ol.props.find_group(g.uid));
                 let saved_key = str_of(g, INPUT_KEY);
                 // Keep a matching old key: the frozen cache itself also hashes that key.
-                if !saved_input_matches(after, *cid, l, g.uid, &saved_key) {
+                if !saved_input_matches(Some(before), after, *cid, l, g.uid, &saved_key) {
                     set.push((*cid, l.id, g.uid, key));
                     todo.push((*cid, l.id, g.uid));
                 } else if old.is_none_or(|o| segmentation_changed(o, g)) {
@@ -657,9 +679,12 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
     // classic engine runs frame by frame.
     if w.task == RotoTask::Propagate && !w.object_matte && chain.has_tracker() {
         let mut get = |g: i64| src.get(g);
-        let mut report = |n: usize| {
+        let mut report = |p: fx::TrackProgress| {
             let mut s = lock(&shared.state);
-            s.done = n as u64;
+            (s.preparing, s.done) = match p {
+                fx::TrackProgress::Preparing(p) => (Some(p), 0),
+                fx::TrackProgress::Tracked(n) => (None, n as u64),
+            };
             s.elapsed = t0.elapsed().as_secs_f64();
             s.fps = if s.elapsed > 0.0 { s.done as f64 / s.elapsed } else { 0.0 };
             crate::offload::report(s.done, s.total);
@@ -680,6 +705,7 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
             chain.forget_tracking();
         }
         let mut s = lock(&shared.state);
+        s.preparing = None;
         match result {
             Ok(summary) => s.tracked = summary,
             Err(e) => s.tracker_note = Some(format!("tracker unavailable, classic engine used: {e}")),
@@ -940,7 +966,7 @@ impl Session {
             task,
             object_matte,
         };
-        let started = Started::of(g);
+        let started = Started::of(&self.project, comp, l, effect, g);
         if !wait && self.offloads() {
             drop(work);
             self.offload_analysis(match task {
@@ -967,13 +993,16 @@ impl Session {
     /// while it tracked; then nothing is saved and it returns what changed. No undo step: the
     /// frames are a cache of the strokes and the span (a stale copy is ignored).
     fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, started: &Started, json: String) -> Option<&'static str> {
-        let p = Arc::make_mut(&mut self.project);
-        if let Some(what) = p.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| changed_during_job(l, uid, started)) {
+        let layer = self.project.comp(cid)?.layer(lid)?;
+        layer.props.find_group(uid)?;
+        if let Some(what) = changed_during_job(layer, uid, started) {
             return Some(what);
         }
-        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
-            set_str(g, TRACKED, json);
-        }
+        self.edit_without_undo(|p| {
+            if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
+                set_str(g, TRACKED, json);
+            }
+        });
         None
     }
 

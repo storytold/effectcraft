@@ -50,8 +50,8 @@ mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
 pub use footage::{
-    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, continuously_rasterised, is_vector_footage, missing_item_problem,
-    vector_fit,
+    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
+    missing_item_problem, vector_fit,
 };
 pub use footage_view::FootageView;
 pub use frames::{
@@ -63,7 +63,7 @@ use fx_host::FxHost;
 use fx_host::MAX_FX_DEPTH;
 pub(crate) use fx_host::comp_scene;
 pub use fx_host::essential_overrides;
-pub use layers::{Placement, StyledLayer};
+pub use layers::{Placement, StyledLayer, StyledPlacement};
 pub(crate) use opts::Collapse3d;
 pub use opts::{LayerTiming, RenderOpts};
 use opts::{MAX_THROUGH, Through};
@@ -74,6 +74,10 @@ pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
 pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
+    /// First failed vector draw with no usable fallback, or required movie (footage, movie
+    /// proxy or composition proxy) that gave no frame, shared by the frames and nested
+    /// renderers of a strict export. Preview leaves this unset.
+    pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,

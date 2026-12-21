@@ -879,6 +879,28 @@ fn opening_a_project_leaves_the_home_screen_whatever_its_composition_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn vector_conversion_reports_a_missing_source_before_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    app.session.execute("comp.new", json!({"name": "V", "width": 120, "height": 80})).unwrap();
+    let layers = ["ok.svg", "missing.svg"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, include_bytes!("../../../svg/tests/fixtures/basic-shapes.svg")).unwrap();
+        let item = app.session.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+        app.session.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
+    });
+    std::fs::remove_file(dir.path().join("missing.svg")).unwrap();
+    let err = invoke(&mut app, &ctx, "layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap_err();
+    assert!(err.contains("missing.svg"), "{err}");
+    assert_eq!(app.ui.status, err);
+    let comp = app.session.active_comp().unwrap();
+    assert_eq!(comp.layers.len(), 2);
+    assert!(comp.layers.iter().all(|layer| layer.switches.video));
+}
+
 /// A successful command that reports per-item problems (`errors`) shows a compact, readable
 /// report in the status line: `file: error; …`, first three and a count, never raw JSON.
 #[test]
@@ -954,6 +976,71 @@ fn effect_plugin_install_dialog_router() {
     let r = invoke(&mut app, &ctx, "effect.plugins.install", json!({"folder": "some/where"}));
     assert!(r.is_err(), "{r:?}");
     assert!(pending.lock().unwrap().is_empty(), "no dialog for an inline folder");
+}
+
+/// #3347: Save Animation Preset's dialog starts in the presets folder, which is created when it
+/// is missing; without a usable folder it gets only the file name, as before.
+#[test]
+fn save_preset_dialog_starts_in_the_presets_folder_and_creates_it() {
+    use super::frontend::preset_save_default;
+    let root = tempfile::tempdir().unwrap();
+    // Two levels missing, as on a first run without Documents/EffectCraft.
+    let dir = root.path().join("EffectCraft").join("Presets");
+    let default = preset_save_default(Some(&dir));
+    assert!(dir.is_dir(), "the presets folder was not created");
+    assert_eq!(std::path::Path::new(default.as_ref()), dir.join("Preset.ecpreset"));
+    // An existing folder is used as it is, and the presets in it are left alone.
+    std::fs::write(dir.join("Mine.ecpreset"), "{\"mine\": 1}").unwrap();
+    assert_eq!(std::path::Path::new(preset_save_default(Some(&dir)).as_ref()), dir.join("Preset.ecpreset"));
+    assert_eq!(std::fs::read_to_string(dir.join("Mine.ecpreset")).unwrap(), "{\"mine\": 1}", "an existing preset was touched");
+    // A relative `EC_PRESETS_DIR` is the folder under the current one: the dialog gets it whole.
+    // (`.` exists already, so the test creates nothing in the working directory.)
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(std::path::Path::new(preset_save_default(Some(std::path::Path::new("."))).as_ref()), here.join("Preset.ecpreset"));
+    // A file in the way, no folder configured, or an empty one: just the name.
+    let blocked = root.path().join("file");
+    std::fs::write(&blocked, "x").unwrap();
+    assert_eq!(preset_save_default(Some(&blocked.join("Presets"))), "Preset.ecpreset");
+    assert_eq!(preset_save_default(None), "Preset.ecpreset");
+    assert_eq!(preset_save_default(Some(std::path::Path::new(""))), "Preset.ecpreset");
+}
+
+/// #3347: the command's dialog, blocking or not, starts in the presets folder and creates it; a
+/// command that already names its file (a script, the CLI, MCP) asks nothing and creates nothing.
+#[test]
+fn save_preset_command_asks_in_the_presets_folder_unless_given_a_path() {
+    use super::frontend::file_dialog_with_presets;
+    use std::sync::{Arc, Mutex};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("EffectCraft").join("Presets");
+    let presets = || Some(dir.clone());
+    let default = dir.join("Preset.ecpreset").to_string_lossy().into_owned();
+    // A path given: no dialog, and no folder made for it.
+    let given = json!({"path": root.path().join("Elsewhere.ecpreset").to_string_lossy()});
+    assert!(file_dialog_with_presets(&mut app, "anim.savePreset", &given, presets).is_none(), "a dialog for a given path");
+    assert!(!dir.exists(), "the presets folder was created for a given path");
+    // A host without a save dialog fails, and no folder is made for a dialog that is never shown.
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Err("no file dialog available (pass `path`)".to_string())));
+    assert!(!dir.exists(), "the presets folder was created without a dialog to show");
+    // The blocking dialog gets the folder's default path.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    app.hooks.pick_save_file = Some(Box::new(move |name: &str, ext: &str| {
+        log.lock().unwrap().push(format!("{name} [{ext}]"));
+        None
+    }));
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Ok(Value::Null)));
+    assert_eq!(*asked.lock().unwrap(), [format!("{default} [ecpreset]")]);
+    assert!(dir.is_dir(), "the presets folder was not created");
+    // So does the non-blocking one.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let queue = pending.clone();
+    app.hooks.file_dialog_async = Some(Box::new(move |dialog, _done| queue.lock().unwrap().push(dialog)));
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Ok(json!({"dialog": "anim.savePreset"}))));
+    assert_eq!(*pending.lock().unwrap(), [crate::FileDialog::Save { default, ext: "ecpreset".into(), project: false }]);
+    assert!(dir.is_dir(), "the presets folder was not created");
 }
 
 /// File ▸ Import ▸ File… in the non-blocking dialog (macOS, Linux) offers After Effects projects
@@ -1121,4 +1208,28 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert_eq!(app.dialog_state.aep_losses.queue, [intro]);
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5006: Window ▸ `<panel>` is checked while the panel is loaded, also as a tab behind another
+/// in its group; choosing it then brings it to the front instead of closing it.
+#[test]
+fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.show_panel(PanelKind::Project);
+    app.show_panel(PanelKind::EffectControls);
+    assert!(app.ui.dock.is_open(PanelKind::Project) && !app.ui.dock.is_visible(PanelKind::Project), "Project is a background tab");
+    let checked = |app: &EffectcraftApp, command: &str, key: &str, value: &str| {
+        menu_items(app).into_iter().find(|i| i.id == command && i.params[key] == value).and_then(|i| i.checked)
+    };
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(true), "a loaded background tab is checked");
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.panel", "a background tab is brought forward, not closed");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert!(app.ui.dock.is_visible(PanelKind::Project), "it is the front tab now");
+    // On screen, choosing it closes it, as before (#1630).
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.closePanel");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
 }
