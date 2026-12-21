@@ -517,8 +517,9 @@ function __ancestor(c, l, path, countUp) {
 
 // `st` is a source-time holder (`__holder`) on a Comp reached through a precomp layer's `source`: it
 // gives the time that layer maps the expression's time to, and its layers' `sourceTime()` default to
-// it. `thisComp` and `comp("…")` have none. `Comp.layer`, `Layer.parent` and `Layer.containingComp`
-// pass it on; the layers `propertyGroup()` and a Layer Control's value reach don't carry it.
+// it. `thisComp`, `comp("…")` and a `source` that leads back to the expression's own comp have none.
+// `Comp.layer`, `Layer.parent` and `Layer.containingComp` pass it on; the layers `propertyGroup()`
+// and a Layer Control's value reach don't carry it.
 function Comp(c, st) { this.__c = c; this.__i = null; this.__st = st; }
 Comp.prototype = {
   __isComp: true,
@@ -653,34 +654,47 @@ function Layer(c, l, st) {
 // `max` are kept, the layers after them aren't, and the next evaluation starts over
 // (`__layersTrim`, so a layer stays the same object for a whole evaluation).
 //
-// A layer that carries a precomp's time (`Comp.__st`) isn't shared with the same layer reached
-// another way, which has none. It is kept by its holder instead, and holders by the precomp layer
-// they come from (`__holder`), for one evaluation (`__holdersReset`): the same route gives the same
-// layer, and the time is asked of the host only when a `sourceTime()` needs it.
+// A layer that carries a precomp's time (`Comp.__st`) isn't the same object as that layer reached
+// another way, which has none: their `sourceTime()` defaults differ. It is kept by its holder
+// instead, and holders by the precomp layer they come from (`__holder`), for one evaluation
+// (`__holdersReset`), up to `max` of both: the same route gives the same layer until
+// `posterizeTime` changes the time it starts from, and the host is asked for the time only when a
+// `sourceTime()` needs it. The expression's own comp carries none (`Layer.source`), so its layers
+// are `thisLayer` and `thisComp`'s whichever way they are reached.
 var __layer, __layersTrim, __holder, __holdersReset;
 (function () {
-  var layers = Object.create(null), kept = 0, max = 4096, roots = Object.create(null);
+  var layers = Object.create(null), kept = 0, max = 4096;
+  // This evaluation's holders, and how many holders and layers of theirs are kept.
+  var roots = Object.create(null), routed = 0;
   function two(t, a, b) { return (t[a] || (t[a] = Object.create(null)))[b]; }
-  function put(t, a, b, v) { t[a][b] = v; return v; }
+  // Keep `v` at `t[a][b]` (after `two` found nothing there) while there is room.
+  function put(t, a, b, v) {
+    if (routed < max) { t[a][b] = v; routed++; }
+    return v;
+  }
   // The holder of precomp layer `l` of comp `c`, reached through `up` (the holder of the layer
-  // itself, if it was reached through another precomp's `source`).
+  // itself, if it was reached through another precomp's `source`). Without `up` it starts from
+  // `time`, which `posterizeTime` can change, so that is part of its key.
   __holder = function (c, l, up) {
-    var t = up === undefined ? roots : up.__kids, h = two(t, c, l);
+    var t = up === undefined ? roots : up.__kids, k = up === undefined ? l + '@' + time : l, h = two(t, c, k);
     if (h) return h;
-    var at = time, v, kids = Object.create(null), ls = Object.create(null);
+    var at = time, made = __S, v, read = null, kids = Object.create(null), ls = Object.create(null);
     h = Object.freeze({
       __kids: kids,
-      // The source time of the precomp layer at the time asked for here (once, `time` is the
-      // expression's in the whole evaluation).
+      // The source time of the precomp layer, asked once per evaluation: an expression can keep a
+      // holder for a later one, which then starts from its own `time`.
       time: function () {
-        if (v === undefined) v = __h(__SRCTIME, c, l, up === undefined ? at : up.time());
+        if (read !== __S) {
+          v = __h(__SRCTIME, c, l, up !== undefined ? up.time() : made === __S ? at : time);
+          read = __S;
+        }
         return v;
       },
       layer: function (c2, l2) { return two(ls, c2, l2) || put(ls, c2, l2, new Layer(c2, l2, h)); },
     });
-    return put(t, c, l, h);
+    return put(t, c, k, h);
   };
-  __holdersReset = function () { roots = Object.create(null); };
+  __holdersReset = function () { roots = Object.create(null); routed = 0; };
   __layer = function (c, l, st) {
     if (st !== undefined) return st.layer(c, l);
     // By comp, then layer: a `c + ':' + l` key costs more to build than the lookup saves.
@@ -738,11 +752,13 @@ Layer.prototype = {
   get active() { return this.__info[11] && time >= this.inPoint && time < this.outPoint; },
   get containingComp() { return new Comp(this.__c, this.__st); },
   // The source item (AE's Layer.source): a Comp for a precomp layer, a Footage for footage, solid
-  // and model layers, null for text, shape, null, camera and light layers (#809).
+  // and model layers, null for text, shape, null, camera and light layers (#809). A precomp's Comp
+  // carries the time the layer maps to, unless it is the expression's own comp (reached back
+  // through `comp("…")`), whose time is `time` already.
   get source() {
     var s = __h(__SOURCE, this.__c, this.__l);
     if (s === null) return null;
-    if (s[0] === 'comp') return new Comp(s[1], __holder(this.__c, this.__l, this.__st));
+    if (s[0] === 'comp') return new Comp(s[1], s[1] === __S.c ? undefined : __holder(this.__c, this.__l, this.__st));
     return new Footage([s[2], s[3], s[4], s[5], s[6], s[7], s[0], null, null]);
   },
   __group: function (k) {

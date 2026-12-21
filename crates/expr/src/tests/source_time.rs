@@ -124,7 +124,7 @@ fn source_time_through_containing_comp_keeps_the_precomps_time() {
 }
 
 /// A layer reached through a precomp's `source` is the same object for the whole evaluation,
-/// whichever way it is reached.
+/// whichever of `layer()`, `parent` and `containingComp` reaches it.
 #[test]
 fn layers_through_a_precomp_source_are_the_same_object() {
     let mut f = fx();
@@ -134,6 +134,57 @@ fn layers_through_a_precomp_source_are_the_same_object() {
     same("thisComp.layer('Precomp').source.layer('Boss') === thisComp.layer('Precomp').source.layer('Boss') ? 1 : 0");
     same("var s = thisComp.layer('Precomp').source; s.layer('Child').parent === s.layer('Boss') ? 1 : 0");
     same("var s = thisComp.layer('Precomp').source; s.layer('Child').containingComp.layer('Boss') === s.layer('Boss') ? 1 : 0");
+}
+
+/// A `source` that leads back to the expression's own comp gives that comp's own layers: there is no
+/// precomp time to carry, since `time` is already this comp's.
+#[test]
+fn a_source_leading_back_to_the_own_comp_gives_its_own_layers() {
+    let mut f = fx();
+    let pre = precomp_with_boss_and_child(&mut f);
+    let LayerSource::Comp { item: inner } = f.layer_mut(pre).source else { panic!("not a precomp") };
+    let child = f.p.comp(inner).unwrap().layers.iter().find(|l| l.name == "Child").unwrap().id;
+    let num = |text: &str| eval_standalone(&f.p, inner, child, ROT, text, 4.0).unwrap().as_f64();
+    assert_close!(num("comp('Main').layer('Precomp').source.layer('Child') === thisLayer ? 1 : 0"), 1.0);
+    assert_close!(num("comp('Main').layer('Precomp').source.layer('Boss') === thisComp.layer('Boss') ? 1 : 0"), 1.0);
+    // Boss starts at 0.5 s: comp 4 s is its 3.5 s.
+    assert_close!(num("comp('Main').layer('Precomp').source.layer('Boss').sourceTime()"), 3.5);
+}
+
+/// `posterizeTime` changes `time` within an evaluation, and a `source` read after it starts from the
+/// new time, whether or not one was read before.
+#[test]
+fn a_source_read_after_posterize_time_starts_from_the_new_time() {
+    let mut f = fx();
+    precomp_with_boss_and_child(&mut f);
+    // Comp 4.75 s is posterized to 4 s: inner 2 s, then Boss's start: 2 - 0.5.
+    let text = "var s = thisComp.layer('Precomp').source; var old = s.layer('Boss'); posterizeTime(1); \
+                thisComp.layer('Precomp').source.layer('Boss').sourceTime()";
+    assert_close!(f.num(text, 4.75), 1.5);
+    // The one read before keeps its time: inner 2.375 s - 0.5.
+    let text = "var old = thisComp.layer('Precomp').source.layer('Boss'); posterizeTime(1); old.sourceTime()";
+    assert_close!(f.num(text, 4.75), 1.875);
+}
+
+/// A layer an expression keeps for a later evaluation takes that evaluation's time.
+#[test]
+fn a_kept_source_layer_takes_the_later_evaluations_time() {
+    let mut f = fx();
+    precomp_with_boss_and_child(&mut f);
+    assert_close!(f.num("keptBoss = thisComp.layer('Precomp').source.layer('Boss'); keptBoss.sourceTime()", 4.0), 1.5);
+    assert_close!(f.num("keptBoss.sourceTime()", 6.0), 2.5);
+}
+
+/// The layers kept for a `source` route are bounded like the shared ones: past the bound they are
+/// made again, and those kept before it stay.
+#[test]
+fn layers_kept_through_a_source_are_bounded() {
+    let mut f = fx();
+    precomp_with_boss_and_child(&mut f);
+    let text = "var s = thisComp.layer('Precomp').source; var boss = s.layer('Boss');\n\
+                for (var i = 0; i < 5000; i++) __layer(s.__c, 100000 + i, s.__st);\n\
+                (boss === s.layer('Boss') ? 10 : 0) + (__layer(s.__c, 1e6, s.__st) === __layer(s.__c, 1e6, s.__st) ? 0 : 1)";
+    assert_close!(f.num(text, 4.0), 11.0);
 }
 
 /// Reading `source` doesn't ask for the precomp's source time (nor run its Time Remap expression);
@@ -155,6 +206,8 @@ fn reading_a_precomp_source_does_not_run_its_time_remap() {
     assert_eq!(runs(&f, "thisComp.layer('Precomp').source.width"), plain);
     // The time itself is still asked for, and runs the Time Remap expression.
     assert!(runs(&f, "thisComp.layer('Precomp').source.layer('Boss').sourceTime()") > plain);
+    // Its "time" maps comp 4 s to inner 4 s (not the 2 s of the stretch), then Boss starts at 0.5 s.
+    assert_close!(f.num("thisComp.layer('Precomp').source.layer('Boss').sourceTime()", 4.0), 3.5);
 }
 
 /// The unprefixed `sourceTime()` is the layer's own, like `sourceRectAtTime()`.
