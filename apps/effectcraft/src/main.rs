@@ -670,6 +670,13 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // File ▸ Import opens the import file browser, with the sequence options under the
             // file list (unless Settings ▸ Import ▸ Use System File Dialog for Import).
             app.hooks.import_browser = true;
+            app.hooks.clipboard_svg = Some(Box::new(|| {
+                use craft_platform::clipboard::{Clipboard, ClipboardLimits, SVG, SystemClipboard};
+                let mut limits = ClipboardLimits::DEFAULT;
+                limits.text_bytes = 64 << 20;
+                let flavor = Clipboard::new(SystemClipboard::new()).limits(limits).read(&[SVG]).ok()??;
+                String::from_utf8(flavor.data).ok()
+            }));
             #[cfg(target_os = "macos")]
             {
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));

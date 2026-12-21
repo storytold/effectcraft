@@ -309,8 +309,11 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // Effects 26.3). Copying in the app replaces the system clipboard with a note naming what
     // was copied, so SVG there was copied after anything copied in the app.
     if id == "edit.paste" && no_params(&params) && app.session.state.text_edit.is_none() {
-        let text = ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id())).or_else(|| app.hooks.clipboard_text.as_ref().and_then(|f| f()));
-        if let Some(svg) = text.filter(|t| effectcraft_engine::vector::is_svg_text(t)) {
+        let offered_text = ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id()));
+        let svg = app.hooks.clipboard_svg.as_ref().and_then(|read| read()).filter(|text| effectcraft_engine::vector::is_svg_text(text)).or_else(|| {
+            offered_text.or_else(|| app.hooks.clipboard_text.as_ref().and_then(|read| read())).filter(|text| effectcraft_engine::vector::is_svg_text(text))
+        });
+        if let Some(svg) = svg {
             return run_engine(app, ctx, "edit.pasteSvg", json!({"svg": svg}));
         }
     }

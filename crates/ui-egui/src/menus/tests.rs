@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn paste_turns_the_native_svg_offer_into_a_shape_layer() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    app.hooks.clipboard_svg =
+        Some(Box::new(|| Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#.into())));
+    let pasted = invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    assert!(pasted["layer"].as_u64().is_some());
+}
+
 /// #882: at 125 % / 150 % display scaling Zoom In reaches 100 % (one comp pixel per screen
 /// pixel), not 100 % in points (125 % / 150 % on screen).
 #[test]
