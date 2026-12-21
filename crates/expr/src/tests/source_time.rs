@@ -91,3 +91,78 @@ fn source_time_of_a_parent_through_a_precomp_source_is_the_precomps_time() {
     assert_close!(f.num("thisComp.layer('Precomp').source.layer('Boss').sourceTime()", 4.0), 1.5);
     assert_close!(f.num("comp('Inner').layer('Child').parent.sourceTime()", 4.0), 3.5);
 }
+
+/// Comp "Inner" (10 s) holds solid "Boss" (start 0.5 s) and solid "Child" (start 1 s) parented to
+/// Boss; "Main" holds "Inner" as "Precomp" (start 0 s, 200 %), evaluated at 4 s. Returns the
+/// precomp layer's id.
+fn precomp_with_boss_and_child(f: &mut Fx) -> LayerId {
+    let inner_comp = Comp::new(64, 32, FrameRate::FPS_24, secs(10.0));
+    let inner = f.p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner_comp.clone().into()));
+    let mut boss = solid(&mut f.p, &inner_comp, "Boss", [1.0, 0.0, 0.0], 64, 32);
+    boss.start_time = secs(0.5);
+    let mut child = solid(&mut f.p, &inner_comp, "Child", [0.0, 1.0, 0.0], 64, 32);
+    child.start_time = secs(1.0);
+    child.parent = Some(boss.id);
+    f.p.comp_mut(inner).unwrap().layers.push(boss);
+    f.p.comp_mut(inner).unwrap().layers.push(child);
+    let main = f.p.comp(f.cid).unwrap().clone();
+    let mut pre = build::layer(&mut f.p, &main, "Precomp", LayerSource::Comp { item: inner }, (64, 32), None);
+    pre.stretch = 200.0;
+    let id = pre.id;
+    f.p.comp_mut(f.cid).unwrap().layers.push(pre);
+    id
+}
+
+/// `containingComp` keeps the precomp's time like `layer()` and `parent` do.
+#[test]
+fn source_time_through_containing_comp_keeps_the_precomps_time() {
+    let mut f = fx();
+    precomp_with_boss_and_child(&mut f);
+    assert_close!(f.num("thisComp.layer('Precomp').source.layer('Child').containingComp.layer('Boss').sourceTime()", 4.0), 1.5);
+    // Not through `source`: nothing to carry.
+    assert_close!(f.num("comp('Inner').layer('Child').containingComp.layer('Boss').sourceTime()", 4.0), 3.5);
+}
+
+/// A layer reached through a precomp's `source` is the same object for the whole evaluation,
+/// whichever way it is reached.
+#[test]
+fn layers_through_a_precomp_source_are_the_same_object() {
+    let mut f = fx();
+    precomp_with_boss_and_child(&mut f);
+    let same = |text: &str| assert_close!(f.num(text, 4.0), 1.0);
+    same("var s = thisComp.layer('Precomp').source; s.layer(1) === s.layer(1) ? 1 : 0");
+    same("thisComp.layer('Precomp').source.layer('Boss') === thisComp.layer('Precomp').source.layer('Boss') ? 1 : 0");
+    same("var s = thisComp.layer('Precomp').source; s.layer('Child').parent === s.layer('Boss') ? 1 : 0");
+    same("var s = thisComp.layer('Precomp').source; s.layer('Child').containingComp.layer('Boss') === s.layer('Boss') ? 1 : 0");
+}
+
+/// Reading `source` doesn't ask for the precomp's source time (nor run its Time Remap expression);
+/// only `sourceTime()` does.
+#[test]
+fn reading_a_precomp_source_does_not_run_its_time_remap() {
+    let runs = |f: &Fx, text: &str| {
+        f.num(text, 4.0);
+        crate::runtime::RUNS.with(|r| r.get())
+    };
+    let mut f = fx();
+    let pre = precomp_with_boss_and_child(&mut f);
+    let plain = runs(&f, "thisComp.layer('Precomp').source.width");
+    let uid = f.p.next_id;
+    f.p.next_id += 1;
+    let mut tr = Property::new(uid, "timeRemap", "Time Remap", Value::Scalar(0.0));
+    tr.expr = Some(Expression { text: "time".into(), enabled: true });
+    f.layer_mut(pre).props.children.insert(0, tr.into());
+    assert_eq!(runs(&f, "thisComp.layer('Precomp').source.width"), plain);
+    // The time itself is still asked for, and runs the Time Remap expression.
+    assert!(runs(&f, "thisComp.layer('Precomp').source.layer('Boss').sourceTime()") > plain);
+}
+
+/// The unprefixed `sourceTime()` is the layer's own, like `sourceRectAtTime()`.
+#[test]
+fn source_time_has_an_unprefixed_shorthand() {
+    let mut f = fx();
+    let a = f.a;
+    f.layer_mut(a).start_time = secs(2.0);
+    assert_close!(f.num("sourceTime()", 5.0), 3.0);
+    assert_close!(f.num("sourceTime(7)", 5.0), 5.0);
+}
