@@ -582,7 +582,12 @@ impl Services for ConfinedServices {
         self.inner.store_file(path, data)
     }
     fn list_dir(&self, dir: &str) -> Vec<String> {
-        if self.inside(dir) { self.inner.list_dir(dir) } else { vec![] }
+        // A link in the folder can point at a file outside the roots, and the entries are opened
+        // (probed) without another check: keep what resolves inside the read roots.
+        if !self.inside(dir) {
+            return vec![];
+        }
+        self.inner.list_dir(dir).into_iter().filter(|p| self.inside(p)).collect()
     }
     fn is_dir(&self, path: &str) -> bool {
         self.inside(path) && self.inner.is_dir(path)

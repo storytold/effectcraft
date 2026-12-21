@@ -1819,6 +1819,49 @@ fn automation_roots_confine_the_footage_a_project_names() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A folder inside the read root listing links to files outside it: an imported sequence takes
+/// only the links that resolve inside the roots, so the file a link points to outside is never
+/// probed (its size and codec would end up in the imported item).
+#[test]
+fn automation_roots_leave_out_the_links_to_files_outside_when_importing_a_folder() {
+    #[cfg(unix)]
+    {
+        use crate::confine::Confinement;
+        let base = std::env::temp_dir().join(format!("ec-mcp-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, write, outside) = (base.join("in"), base.join("out"), base.join("elsewhere"));
+        let shots = read.join("shots");
+        for d in [&shots, &write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let red = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+        red.save(read.join("own-a.png")).unwrap();
+        red.save(read.join("own-b.png")).unwrap();
+        red.save(outside.join("secret.png")).unwrap();
+        for (link, target) in [("x_0001.png", read.join("own-a.png")), ("x_0002.png", read.join("own-b.png")), ("x_0003.png", outside.join("secret.png"))] {
+            std::os::unix::fs::symlink(target, shots.join(link)).unwrap();
+        }
+        let names = |s: &mut McpServer| -> Vec<String> {
+            let project = call_json(s, "get_project", json!({}));
+            project["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_string()).collect()
+        };
+        let picks = [shots.to_string_lossy().into_owned(), shots.join("x_0001.png").to_string_lossy().into_owned()];
+        for pick in &picks {
+            let params = json!({"command": "file.import", "params": {"paths": [pick], "sequence": true}});
+            // Unconfined, the run takes the link to the outside file too.
+            let mut s = McpServer::new(Backend::headless(effectcraft_host::session()));
+            call_json(&mut s, "execute_command", params.clone());
+            assert_eq!(names(&mut s), ["x_[0001-0003].png"], "{pick}: unconfined");
+            // Confined, only the links that resolve inside the read root.
+            let mut s = McpServer::new(Backend::headless(effectcraft_host::session()));
+            s.backend().confine(Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
+            call_json(&mut s, "execute_command", params);
+            assert_eq!(names(&mut s), ["x_[0001-0002].png"], "{pick}: confined");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 /// A symbolic link inside the read root, read once while it pointed inside, is checked again
 /// on every read: pointed outside afterwards, its footage must not come back once the frame
 /// cache is emptied.
