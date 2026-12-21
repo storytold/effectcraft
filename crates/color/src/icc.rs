@@ -562,6 +562,10 @@ pub enum Profile {
     Lut(LutProfile),
 }
 
+// Build-time layout check, on every target including wasm32: a `Profile` must stay smaller than
+// the matrix payload, which an inline `RgbProfile` would make it.
+const _: () = assert!(std::mem::size_of::<Profile>() < std::mem::size_of::<RgbProfile>());
+
 fn tag_table(b: &[u8]) -> Result<std::collections::HashMap<String, &[u8]>, String> {
     let n = be32(b, 128).ok_or("truncated tag table")? as usize;
     let mut tags = std::collections::HashMap::new();
@@ -1071,7 +1075,8 @@ mod tests {
     }
 
     // Clippy's variant-size lint catches an inline matrix payload only with 4-byte pointers, and
-    // CI runs clippy for the host target, so this test is what holds the layout.
+    // CI runs clippy for the host target. The const assertion beside `Profile` holds the layout
+    // at build time; this test reports the same comparison in the test run.
     #[test]
     fn a_profile_is_smaller_than_its_matrix_payload() {
         assert!(std::mem::size_of::<Profile>() < std::mem::size_of::<RgbProfile>());
