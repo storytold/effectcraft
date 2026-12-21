@@ -329,12 +329,15 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   Untitled projects go to the custom folder, or to `EffectCraft Auto-Save` in the config directory.
 - Every project and auto-save write is atomic: a temporary file is written and flushed, then
   renamed over the target, so a crash mid-write leaves the previous file intact.
-- On Linux and macOS a save keeps the file's mode. The temporary file is readable by its owner
-  only until it has the saved file's mode, so a private project is never written into a more open
-  file.
+- On Linux and macOS a save keeps the file's mode. When a save replaces an existing file, the
+  temporary file is readable by its owner only until it has that file's mode, so a private project
+  is never written into a more open file; if the file system refuses the mode, the save goes on
+  with the owner-only file. A new file gets the usual default mode.
 - A project save through a symbolic link replaces the file the link points to, with the temporary
   file next to that file, and the link stays. A link to a file that doesn't exist is an error, and
-  nothing is written. Settings, auto-saves and caches don't follow links.
+  nothing is written. A chain is followed up to the operating system's own limit (40 links on
+  Linux, 32 on macOS); a longer chain is an error. Settings, auto-saves and caches don't follow
+  links.
 - The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
   A save by another process reloads the project into the running session once it has no unsaved
   changes or active render; otherwise the status line asks for File ▸ Revert. Auto-save keeps

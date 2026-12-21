@@ -862,6 +862,17 @@ fn a_project_save_through_a_symlink_replaces_the_file_it_points_to() {
     assert_eq!(std::fs::read_link(&relative).unwrap(), std::path::Path::new("../real.ecproj"));
     assert_eq!(names(&d), ["links", "real.ecproj"], "no temporary file is left");
     assert_eq!(names(&d.join("links")), ["chained.ecproj", "relative.ecproj"], "no temporary file is left");
+    // the format follows the file the link points to, not the link's extension
+    let (xml, json_file) = (d.join("real.ecprojx"), d.join("real-json.ecproj"));
+    s.execute("file.saveAs", json!({"path": xml.to_str().unwrap()})).unwrap();
+    s.execute("file.saveAs", json!({"path": json_file.to_str().unwrap()})).unwrap();
+    let (to_xml, to_json) = (d.join("to-xml.ecproj"), d.join("to-json.ecprojx"));
+    symlink(&xml, &to_xml).unwrap();
+    symlink(&json_file, &to_json).unwrap();
+    s.execute("file.saveAs", json!({"path": to_xml.to_str().unwrap()})).unwrap();
+    s.execute("file.saveAs", json!({"path": to_json.to_str().unwrap()})).unwrap();
+    assert!(std::fs::read_to_string(&xml).unwrap().trim_start().starts_with('<'), "the XML project stays XML");
+    assert!(std::fs::read_to_string(&json_file).unwrap().trim_start().starts_with('{'), "the JSON project stays JSON");
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -893,17 +904,27 @@ fn a_project_save_follows_a_chain_of_forty_symlinks_and_not_forty_one() {
     s.execute("file.saveAs", json!({"path": real.to_str().unwrap()})).unwrap();
     // link-1 points to the file, and each next one to the one before
     let mut previous = real.clone();
-    for n in 1..=41 {
+    // the operating system's limit: 40 on Linux, 32 on macOS
+    let max = crate::config::MAX_LINKS;
+    assert_eq!(max, if cfg!(target_os = "macos") { 32 } else { 40 });
+    for n in 1..=max + 1 {
         let link = d.join(format!("link-{n}"));
         std::os::unix::fs::symlink(&previous, &link).unwrap();
         previous = link;
     }
     s.execute("comp.new", json!({"name": "Forty"})).unwrap();
-    s.execute("file.saveAs", json!({"path": d.join("link-40").to_str().unwrap()})).unwrap();
+    s.execute("file.saveAs", json!({"path": d.join(format!("link-{max}")).to_str().unwrap()})).unwrap();
     assert!(std::fs::read_to_string(&real).unwrap().contains("Forty"));
     s.execute("comp.new", json!({"name": "Forty-one"})).unwrap();
-    assert!(s.execute("file.saveAs", json!({"path": d.join("link-41").to_str().unwrap()})).is_err());
+    assert!(s.execute("file.saveAs", json!({"path": d.join(format!("link-{}", max + 1)).to_str().unwrap()})).is_err());
     assert!(!std::fs::read_to_string(&real).unwrap().contains("Forty-one"));
+    // a link to the folder adds one more link to the way to a chain of the full length
+    std::os::unix::fs::symlink(&d, d.join("folder")).unwrap();
+    let before = std::fs::read(&real).unwrap();
+    s.execute("comp.new", json!({"name": "Folder link"})).unwrap();
+    let through = d.join(format!("folder/link-{max}"));
+    assert!(s.execute("file.saveAs", json!({"path": through.to_str().unwrap()})).is_err());
+    assert_eq!(std::fs::read(&real).unwrap(), before, "nothing is written");
     assert!(names(&d).iter().all(|n| !n.ends_with(".tmp")), "no temporary file is left");
     let _ = std::fs::remove_dir_all(d);
 }

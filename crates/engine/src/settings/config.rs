@@ -225,7 +225,9 @@ fn create_temp(path: &Path, private: bool) -> std::io::Result<(std::fs::File, Pa
 ///
 /// On Unix the file keeps its mode: an existing file's mode is set on the temporary file, which
 /// starts private (0600), before anything is written into it, so a private file's data is never in
-/// a more open one and the rename doesn't reset the mode. A new file gets the usual default. A symlink at `path` is replaced, not followed; project saves follow links first
+/// a more open one and the rename doesn't reset the mode. Copying the mode is best effort: when a
+/// file system refuses it, the write goes on with the private temporary file. A new file gets the
+/// usual default. A symlink at `path` is replaced, not followed; project saves follow links first
 /// ([`follow_links`]).
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     atomic_write_with(path, data, |f, data| {
@@ -243,7 +245,15 @@ pub fn atomic_write_with(path: &Path, data: &[u8], write: impl FnOnce(&mut std::
     let existing = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
     let (mut f, tmp) = create_temp(path, existing.is_some())?;
     #[cfg(unix)]
-    let written = existing.map_or(Ok(()), |mode| f.set_permissions(mode)).and_then(|()| write(&mut f, data));
+    let written = {
+        // Best effort: some file systems refuse even a same-mode chmod. The temporary file already
+        // starts private for an existing file, so a refused copy leaves it more private, never
+        // more open, and the save goes on.
+        if let Some(mode) = existing {
+            let _ = f.set_permissions(mode);
+        }
+        write(&mut f, data)
+    };
     // Windows has only a read-only flag, and a read-only temporary file couldn't be removed if the
     // rename failed.
     #[cfg(not(unix))]
@@ -257,15 +267,20 @@ pub fn atomic_write_with(path: &Path, data: &[u8], write: impl FnOnce(&mut std::
     Ok(())
 }
 
-/// Most symlinks followed from one path, the limit Linux uses.
-const MAX_LINKS: usize = 40;
+/// Most symlinks followed from one path, the limit the operating system uses when it opens the
+/// path again: 40 on Linux, 32 on macOS.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const MAX_LINKS: usize = 40;
+#[cfg(target_os = "macos")]
+pub(crate) const MAX_LINKS: usize = 32;
 
 /// The file a project save to `path` replaces: `path` itself, or the file at the end of the chain
 /// of symlinks that starts there (#2873). Renaming over a link would replace the link and leave the
 /// file it points to as it was. A link to nothing is an error: the save would land wherever it
-/// points, in the empty mount point of a drive that isn't plugged in, for one.
-pub(crate) fn follow_links(path: &Path) -> std::io::Result<PathBuf> {
-    let mut path = path.to_path_buf();
+/// points, in the empty mount point of a drive that isn't plugged in, for one. So is a path that
+/// the operating system can't resolve (too many links in all, folders included).
+pub(crate) fn follow_links(start: &Path) -> std::io::Result<PathBuf> {
+    let mut path = start.to_path_buf();
     let mut followed = 0;
     loop {
         match std::fs::symlink_metadata(&path) {
@@ -285,7 +300,16 @@ pub(crate) fn follow_links(path: &Path) -> std::io::Result<PathBuf> {
                 path = next;
             }
             // not a link (or nothing there yet: a new file); the write itself reports any other problem
-            _ => return Ok(path),
+            _ => {
+                // The count above sees only the links a chain ends in. Links in the folders on the
+                // way count toward the operating system's limit too, and the save is checked by
+                // opening `start` again: refuse a path the system itself can't resolve, before
+                // anything is written.
+                if followed > 0 {
+                    std::fs::metadata(start)?;
+                }
+                return Ok(path);
+            }
         }
     }
 }
