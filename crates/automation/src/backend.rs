@@ -274,50 +274,27 @@ impl Backend {
         Ok(())
     }
 
-    /// A confined bridge/live search: page through ranked candidates from the desktop, keep only
-    /// hits whose user-preset path is inside this client's read roots, then apply the caller's
-    /// offset to those visible hits and return the effective limit (and requested candidates).
+    /// A confined bridge/live search: fetch all ranked candidates in one call (so desktop rank
+    /// changes cannot shift pages), keep only hits whose user-preset path is inside this
+    /// client's read roots, then apply the caller's offset and return the effective limit
+    /// (with the requested candidate page when `candidateLimit` or `offset` was supplied).
     fn bridge_confined_search(&mut self, c: &Confinement, params: &Value) -> Result<Value> {
-        const PAGE: usize = 200;
         let requested_offset = params.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
-        let wants_candidates = params.get("candidateLimit").and_then(Value::as_u64).is_some();
-        let requested_candidates = params.get("candidateLimit").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).map(|n| n.clamp(1, PAGE));
-        let mut desktop_offset = 0usize;
-        let mut visible: Vec<Value> = Vec::new();
-        let mut first: Option<Value> = None;
-        let mut effective_limit: Option<usize> = None;
-        let mut wanted: Option<usize> = None;
-        loop {
-            let mut page_params = params.clone();
-            if let Some(o) = page_params.as_object_mut() {
-                // Internal desktop paging always starts at zero; the caller's offset is applied
-                // later, after client-invisible presets have been removed.
-                o.insert("candidateLimit".into(), json!(PAGE));
-                o.insert("offset".into(), json!(desktop_offset));
-            }
-            let mut result = self.run("quickLauncher.search", page_params)?;
-            let limit = result.get("limit").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(PAGE).clamp(1, PAGE);
-            let limit = *effective_limit.get_or_insert(limit);
-            let need = *wanted.get_or_insert_with(|| requested_offset.saturating_add(requested_candidates.unwrap_or(limit).max(limit)));
-            // Take the page out of the response before keeping it as the template, so the
-            // final reply does not carry the wider candidate list alongside the filtered hits.
-            let candidates = result.get_mut("candidates").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
-            let page_len = candidates.len();
-            visible.extend(candidates.into_iter().filter(|hit| hit.get("target").is_none_or(|target| target_allowed(c, target))));
-            if first.is_none() {
-                first = Some(result);
-            }
-            if visible.len() >= need || page_len < PAGE {
-                break;
-            }
-            desktop_offset = desktop_offset.saturating_add(PAGE);
+        let requested_candidates = params.get("candidateLimit").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).map(|n| n.max(1));
+        let wants_candidates = requested_candidates.is_some() || requested_offset > 0;
+        let mut search_params = params.clone();
+        if let Some(o) = search_params.as_object_mut() {
+            o.insert("candidateLimit".into(), json!(u64::MAX));
+            o.insert("offset".into(), json!(0));
         }
-        let limit = effective_limit.unwrap_or(PAGE);
+        let mut result = self.run("quickLauncher.search", search_params)?;
+        let limit = result.get("limit").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(200).clamp(1, 200);
+        let candidates = result.get_mut("candidates").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+        let visible: Vec<Value> = candidates.into_iter().filter(|hit| hit.get("target").is_none_or(|target| target_allowed(c, target))).collect();
         let candidate_count = requested_candidates.unwrap_or(limit).max(limit);
         let page: Vec<Value> = visible.into_iter().skip(requested_offset).take(candidate_count).collect();
         let hits: Vec<Value> = page.iter().take(limit).cloned().collect();
-        let mut out = first.unwrap_or_else(|| json!({"query": "", "hits": [], "hasSelection": false, "favoritesOnly": true, "limit": limit}));
-        if let Some(o) = out.as_object_mut() {
+        if let Some(o) = result.as_object_mut() {
             o.insert("hits".into(), Value::Array(hits));
             if wants_candidates {
                 o.insert("candidates".into(), Value::Array(page));
@@ -325,7 +302,7 @@ impl Backend {
                 o.remove("candidates");
             }
         }
-        Ok(out)
+        Ok(result)
     }
 
     /// A confined launcher apply by favorite index or query would let the session that resolves
@@ -389,9 +366,6 @@ impl Backend {
     /// person could later trigger under the desktop's authority. The checked target rides along
     /// as `expectedTarget` so a concurrent favorite change rejects the write at execution.
     fn check_favorite_shortcut(&mut self, c: &Confinement, params: &mut Value) -> Result<()> {
-        if params.get("keys").and_then(Value::as_str).is_none_or(str::is_empty) {
-            return Ok(());
-        }
         let Some(index) = params.get("index").or_else(|| params.get("favorite")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else {
             return Ok(());
         };

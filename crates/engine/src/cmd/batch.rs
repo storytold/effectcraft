@@ -70,7 +70,8 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
-    let launcher_settings = s.launcher.clone();
+    let launcher_settings = crate::launcher::latest(s);
+    let mut launcher_touched = (false, false, false);
     let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
     // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
     // step that replaces the project without an undo step (a plug-in load upgrading the project's
@@ -95,8 +96,12 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             let params = substitute(step.get("params").unwrap_or(&json!({})), results)?;
             s.execute_checked(id, params)
         };
+        let launcher_before_step = s.launcher.clone();
         match run(s, &results) {
             Ok(r) => {
+                launcher_touched.0 |= s.launcher.activation != launcher_before_step.activation;
+                launcher_touched.1 |= s.launcher.favorites != launcher_before_step.favorites;
+                launcher_touched.2 |= s.launcher.max_results != launcher_before_step.max_results;
                 results.push(r);
                 if undo_top(s) == top_before {
                     snap = s.project.clone();
@@ -123,11 +128,25 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.history = history;
                     s.state = state;
                     // Launcher settings are persisted by their commands, not by the project
-                    // undo stack: restore the live settings and their file too, when changed.
+                    // undo stack: restore only the fields this batch changed, merged over the
+                    // latest file so another session's different fields survive.
                     let mut restore_failure = None;
-                    if s.launcher != launcher_settings {
-                        s.launcher = launcher_settings;
-                        if let Err(e) = crate::launcher::store(s) {
+                    if launcher_touched.0 || launcher_touched.1 || launcher_touched.2 {
+                        let latest = crate::launcher::latest(s);
+                        let mut merged = latest.clone();
+                        if launcher_touched.0 {
+                            merged.activation = launcher_settings.activation.clone();
+                        }
+                        if launcher_touched.1 {
+                            merged.favorites = launcher_settings.favorites.clone();
+                        }
+                        if launcher_touched.2 {
+                            merged.max_results = launcher_settings.max_results;
+                        }
+                        s.launcher = merged.clone();
+                        if merged != latest
+                            && let Err(e) = crate::launcher::store(s)
+                        {
                             restore_failure = Some(e.to_string());
                         }
                     }

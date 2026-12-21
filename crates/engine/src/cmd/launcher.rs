@@ -29,7 +29,7 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let limit = usize_p(p, "limit").unwrap_or(s.launcher.max_results).clamp(1, MAX_LIMIT);
     // A confined caller may ask for extra candidates and pages so it can filter presets outside
     // its own roots before truncating; `hits` still stays within the effective `limit`.
-    let candidate_limit = usize_p(p, "candidateLimit").unwrap_or(limit).clamp(limit, MAX_LIMIT);
+    let candidate_limit = usize_p(p, "candidateLimit").unwrap_or(limit).max(limit);
     let offset = usize_p(p, "offset").unwrap_or(0);
     let profile = launcher::profile_for(s, p)?;
     let candidates = launcher::search_visible_page(s, profile, &q, offset, candidate_limit);
@@ -85,11 +85,11 @@ fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
         s.check_gate("anim.applyPreset", &json!({"path": path}))
             .map_err(|_| crate::EngineError::Other("the favorite is a preset outside the allowed read folders".into()))?;
     }
+    let mut next = launcher::latest(s);
     let on = match p.get("value").and_then(Value::as_bool) {
         Some(v) => v,
-        None => s.launcher.favorite_index(&target).is_none(),
+        None => next.favorite_index(&target).is_none(),
     };
-    let mut next = s.launcher.clone();
     let index = next.set_favorite(&target, on).map_err(|e| bad(C, e))?;
     launcher::store_settings(s, &next)?;
     s.launcher = next;
@@ -105,20 +105,18 @@ fn set_favorite_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(k)) => k.as_str(),
         Some(_) => return Err(bad(C, "`keys` is a shortcut string (empty clears it)")),
     };
+    let mut next = launcher::latest(s);
     if let Some(v) = p.get("expectedTarget").filter(|v| !v.is_null()) {
         let expected: Target = serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("`expectedTarget` is not a launcher target: {e}")))?;
-        let Some(current) = s.launcher.favorites.get(index) else { return Err(bad(C, format!("no favorite #{index}"))) };
+        let Some(current) = next.favorites.get(index) else { return Err(bad(C, format!("no favorite #{index}"))) };
         if current.target != expected {
             return Err(bad(C, "the favorite at `index` changed; retry"));
         }
     }
-    if !keys.trim().is_empty()
-        && let Some(Target::UserPreset(path)) = s.launcher.favorites.get(index).map(|f| f.target.clone())
-    {
+    if let Some(Target::UserPreset(path)) = next.favorites.get(index).map(|f| f.target.clone()) {
         s.check_gate("anim.applyPreset", &json!({"path": path}))
             .map_err(|_| crate::EngineError::Other("the favorite is a preset outside the allowed read folders".into()))?;
     }
-    let mut next = s.launcher.clone();
     let normalized = next.set_favorite_shortcut(index, keys).map_err(|e| bad(C, e))?;
     launcher::store_settings(s, &next)?;
     s.launcher = next;
@@ -128,7 +126,7 @@ fn set_favorite_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_activation(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "quickLauncher.setActivation";
     let keys = str_p(p, "keys").ok_or_else(|| bad(C, "missing `keys` (for example Ctrl+Space)"))?;
-    let mut next = s.launcher.clone();
+    let mut next = launcher::latest(s);
     let normalized = next.set_activation(keys).map_err(|e| bad(C, e))?;
     launcher::store_settings(s, &next)?;
     s.launcher = next;
@@ -137,7 +135,7 @@ fn set_activation(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "quickLauncher.setSettings";
-    let mut next = s.launcher.clone();
+    let mut next = launcher::latest(s);
     if let Some(v) = p.get("maxResults").filter(|v| !v.is_null()) {
         let n = v.as_u64().ok_or_else(|| bad(C, "`maxResults` is a whole number"))?;
         let n = usize::try_from(n).unwrap_or(usize::MAX);
@@ -185,6 +183,7 @@ fn visible_settings(s: &mut Session) -> (launcher::Settings, Vec<Value>) {
 }
 
 fn settings(s: &mut Session, _: &Value) -> Result<Value> {
+    s.launcher = launcher::latest(s);
     let (visible, favorites) = visible_settings(s);
     Ok(json!({
         "settings": visible,

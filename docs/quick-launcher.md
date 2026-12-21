@@ -71,7 +71,9 @@ shortcut that includes **Win** uses the Windows/Super key and does not collide w
 shortcut. Favorites can also be cleared from the builder.
 
 Favorites are kept in `launcher.json` in the settings store and rank above other matches in
-every search; with an empty search the launcher lists the favorites grouped by kind.
+every search; with an empty search the launcher lists the favorites grouped by kind. Each change
+merges against the current file, so sessions sharing a settings folder preserve each other's
+different fields, and a failed atomic batch restores only the launcher fields it changed.
 
 ## Commands
 
@@ -103,9 +105,10 @@ commands (`quickLauncher.capture`, `.gallery`, `.exportCapture`, `.copyCapture`,
 `.deleteCaptures`) are refused because the snapshot folder lives outside the agent's granted
 folders. `quickLauncher.apply` checks a user preset path, whether given directly, serialized in
 `target`, resolved from a query or replayed from a favorite, against the read roots. Search and
-settings hide user presets and favorites outside those roots, and a favorite or its shortcut cannot
-be bound to a user preset outside them; `app.quickLauncher` with `favorite` resolves the favorite
-before applying so the same check applies. A confined headless session carries the same roots as a
+settings hide user presets and favorites outside those roots, and a shortcut for such a favorite
+cannot be set or cleared; `app.quickLauncher` with `favorite` resolves the favorite before
+applying so the same check applies. Confined bridge searches fetch all ranked candidates in one
+call, filter by the caller's roots, then apply the caller's offset and limit. A confined headless session carries the same roots as a
 command gate, so nested `engine.batch` steps resolve and authorize launcher selectors at each
 step's execution boundary (and a failed atomic batch restores launcher settings). On a bridge/live
 session, launcher commands are refused inside a confined batch — run them as direct commands —

@@ -158,6 +158,25 @@ fn favorite_shortcuts_are_normalized_unique_and_persisted() {
 }
 
 #[test]
+fn sessions_merge_launcher_fields_instead_of_overwriting_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = session(Some(dir.path()));
+    let mut b = Session { config: Some(Arc::new(DirConfig::new(dir.path()))), ..Session::default() };
+    b.load_settings();
+    a.execute("quickLauncher.favorite", json!({"effect": "ec.blur.gaussian"})).unwrap();
+    b.execute("quickLauncher.setActivation", json!({"keys": "Alt+Shift+0"})).unwrap();
+    assert_eq!(b.launcher.favorites.len(), 1, "the activation write merged around the new favorite: {:?}", b.launcher);
+    a.execute("quickLauncher.setSettings", json!({"maxResults": 7})).unwrap();
+    assert_eq!(a.launcher.activation, "Alt+Shift+0", "the settings write kept the other session's activation");
+    assert_eq!(a.launcher.favorites.len(), 1, "and the shared favorite");
+    let mut c = Session { config: Some(Arc::new(DirConfig::new(dir.path()))), ..Session::default() };
+    c.load_settings();
+    assert_eq!(c.launcher.activation, "Alt+Shift+0");
+    assert_eq!(c.launcher.favorites.len(), 1);
+    assert_eq!(c.launcher.max_results, 7);
+}
+
+#[test]
 fn search_returns_at_least_five_color_effects_and_honors_the_result_setting() {
     let mut s = session(None);
     let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
@@ -260,6 +279,7 @@ fn user_preset_targets_are_checked_by_the_command_gate() {
     assert!(s.launcher.favorites.is_empty());
     s.launcher.favorites.push(launcher::Favorite { target: launcher::Target::UserPreset("../outside.ecpreset".into()), shortcut: String::new() });
     assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+8"})).is_err());
+    assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": ""})).is_err(), "clearing an outside favorite's shortcut is refused too");
     let settings = s.execute("quickLauncher.settings", json!({})).unwrap();
     assert_eq!(settings["favorites"].as_array().map(Vec::len), Some(0), "the outside favorite is hidden while confined");
     let set = s.execute("quickLauncher.setSettings", json!({})).unwrap();

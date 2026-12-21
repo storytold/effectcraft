@@ -2382,6 +2382,7 @@ fn confined_quick_launcher_target_resolution_checks_the_clients_read_roots() {
         ("quickLauncher.apply", json!({"query": "outside"})),
         ("quickLauncher.favorite", json!({"query": "outside", "value": true})),
         ("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+8"})),
+        ("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": ""})),
     ] {
         let err = b.exec(id, params).unwrap_err().to_string();
         assert!(!err.contains("../outside.ecpreset"), "{id} must not disclose the preset path: {err}");
@@ -2590,6 +2591,8 @@ fn confined_bridge_search_filters_before_offset_and_preserves_candidates() {
     assert_eq!(first["hits"][0]["target"]["id"], "ec.blur.gaussian", "{first}");
     let second = b.exec("quickLauncher.search", json!({"query": "", "limit": 1, "offset": 1})).unwrap();
     assert_eq!(second["hits"][0]["target"]["id"], "ec.blur.fastbox", "offset applies to visible hits: {second}");
+    assert_eq!(second["candidates"].as_array().map(Vec::len), Some(1), "offset-only requests preserve filtered candidates: {second}");
+    assert!(second["candidates"][0]["target"]["id"] != "../outside.ecpreset", "{second}");
     let wide = b.exec("quickLauncher.search", json!({"query": "", "limit": 1, "candidateLimit": 3})).unwrap();
     assert_eq!(wide["hits"].as_array().map(Vec::len), Some(1), "{wide}");
     let candidates = wide["candidates"].as_array().cloned().unwrap_or_default();

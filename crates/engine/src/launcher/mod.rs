@@ -292,6 +292,12 @@ pub fn load(s: &mut Session) {
     s.launcher = loaded;
 }
 
+/// The latest settings on disk (or the session's own when there is no store or file yet), so a
+/// command merges its change instead of overwriting another session's different fields.
+pub(crate) fn latest(s: &Session) -> Settings {
+    s.config.as_ref().and_then(|c| c.read(SETTINGS_FILE)).map(|text| Settings::from_json(&text)).unwrap_or_else(|| s.launcher.clone())
+}
+
 /// Save `settings` into the settings store (no store: nothing to save). Command handlers write
 /// a candidate first and publish it only on success, so a failed write leaves the live session
 /// unchanged.

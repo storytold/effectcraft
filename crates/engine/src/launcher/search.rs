@@ -376,7 +376,7 @@ pub fn search_visible_page(s: &mut Session, profile: SelectedProfile, query: &st
         Target::UserPreset(path) => s.check_gate("anim.applyPreset", &json!({"path": path})).is_ok(),
         _ => true,
     });
-    hits.into_iter().skip(offset).take(limit.clamp(1, 200)).collect()
+    hits.into_iter().skip(offset).take(limit.max(1)).collect()
 }
 
 /// [`search_visible_for`] against the current layer selection.
