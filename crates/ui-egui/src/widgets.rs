@@ -1237,38 +1237,48 @@ pub fn layer_picker(
 /// returns a choice, on Escape, or on a press outside it and outside `anchor` (a control that
 /// toggles the list itself). Returns the choice.
 pub fn popup_list<R>(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
-    popup_list_anchored(ui, id, pos, anchor, rows, seps, egui::Align2::LEFT_TOP, body)
+    popup_list_anchored(ui, id, (pos, egui::Align2::LEFT_TOP), anchor, rows, seps, body)
 }
 
 /// Like [`popup_list`], but places the popup's bottom edge above `anchor` using its actual
-/// rendered height instead of an estimate, so it never overlaps the bar below it.
+/// rendered height instead of an estimate, so it stays off the bar below it. The list is as tall
+/// as the room above `anchor` allows (down to one row), scrolling beyond that, so it neither
+/// covers `anchor` nor runs off the top of the window, however short the window is.
 pub fn popup_list_above<R>(ui: &mut Ui, id: egui::Id, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
-    popup_list_anchored(ui, id, egui::pos2(anchor.left(), anchor.top() - 4.0), anchor, rows, seps, egui::Align2::LEFT_BOTTOM, body)
+    popup_list_anchored(ui, id, (egui::pos2(anchor.left(), anchor.top() - 4.0), egui::Align2::LEFT_BOTTOM), anchor, rows, seps, body)
 }
 
 fn popup_list_anchored<R>(
     ui: &mut Ui,
     id: egui::Id,
-    pos: egui::Pos2,
+    (pos, pivot): (egui::Pos2, egui::Align2),
     anchor: Rect,
     rows: usize,
     seps: usize,
-    pivot: egui::Align2,
     body: impl FnOnce(&mut Ui) -> Option<R>,
 ) -> Option<R> {
     let screen = ui.ctx().content_rect();
-    let max_h = match pivot {
-        egui::Align2::LEFT_BOTTOM => (pos.y - screen.top() - 8.0).max(120.0),
-        _ => (screen.height() - 24.0).max(120.0),
+    let above = pivot == egui::Align2::LEFT_BOTTOM;
+    let max_h = if above {
+        // Only the room above the pivot: a floor taller than that would push the list's top off
+        // the window, and egui would move it down over `anchor`. One row is the least worth showing.
+        (pos.y - screen.top() - 8.0).max(ui.spacing().interact_size.y)
+    } else {
+        (screen.height() - 24.0).max(120.0)
     };
     let sp = ui.spacing();
     let est = (rows as f32 * (sp.interact_size.y + sp.item_spacing.y + 4.0) + seps as f32 * (2.0 * sp.item_spacing.y + 2.0) + 16.0).min(max_h + 12.0);
-    let pos = match pivot {
-        egui::Align2::LEFT_BOTTOM => egui::pos2(pos.x, pos.y.min(screen.bottom()).max(screen.top())),
-        _ => egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top())),
+    let pos = if above {
+        egui::pos2(pos.x, pos.y.min(screen.bottom()).max(screen.top()))
+    } else {
+        egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top()))
     };
+    let area_id = id.with("area");
+    let first_layout = ui.ctx().memory(|m| m.area_rect(area_id)).is_none();
     let mut chosen = None;
-    let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).show(ui.ctx(), |ui| {
+    // A bottom pivot moves the top edge with the height, so a list that grew since last frame
+    // is laid out again at its new height rather than drawn one frame off its rect.
+    let area = egui::Area::new(area_id).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).max_height_from_constrain(above).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             // (An area's content is laid out in last frame's size: ask for the estimate.)
             // Justified: each row spans the list, so a press anywhere along it takes the entry, not
@@ -1278,6 +1288,11 @@ fn popup_list_anchored<R>(
             });
         });
     });
+    if above && first_layout {
+        // The first pass only measures the list, drawn off the spot it ends up at: lay it out
+        // again in this frame, so the rows (and what is registered for them) are where they stay.
+        ui.ctx().request_discard("popup list measured");
+    }
     note_open_popup_list(ui.ctx());
     let outside = pressed_outside(ui.ctx(), &area.response) && !ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| anchor.contains(p));
     if chosen.is_some() || outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
