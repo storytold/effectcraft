@@ -51,6 +51,8 @@ thread_local! {
     pub static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
     /// Script runs since the outermost evaluation on this thread began (nested ones included).
     pub static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Evaluations begun on this thread, to number them (`Begin::evaluation`).
+    pub static EVALUATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Stack address where the current script run began (0: none; see [`native_stack`]).
     static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -81,6 +83,9 @@ pub struct Begin<'a> {
     /// Text Expression Selector `[textIndex, textTotal]` and `selectorValue` (percent).
     pub text_sel: [f64; 2],
     pub selector: [f64; 3],
+    /// Numbers the evaluation: the runs again of one evaluation share it, another evaluation (a
+    /// nested one included) has its own.
+    pub evaluation: f64,
 }
 
 /// Outcome of one script run.
@@ -333,6 +338,7 @@ impl Runtime {
             JsValue::from(b.text_sel[0]),
             JsValue::from(b.text_sel[1]),
             to_js(&crate::host::Resp::List(b.selector.iter().map(|x| crate::host::Resp::Num(*x)).collect()), ctx),
+            JsValue::from(b.evaluation),
         ];
         if let Err(e) = self.begin.call(&JsValue::undefined(), &args, ctx) {
             return Run::Done(Err(format_error(&e.to_string(), line_count(text))));

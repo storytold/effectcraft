@@ -20,13 +20,15 @@ var selectorValue = [100, 100, 100];
 var __COMP = 0, __COMPNAME = 1, __LAYER = 2, __LINFO = 3, __CHILD = 4, __PINFO = 5, __VALUE = 6, __XFORM = 7, __RECT = 8, __MARKERS = 9, __DOC = 10;
 var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16, __SRCTIME = 18;
 
-function __begin(t, v, c, l, path, uid, idx, fd, ti, tt, sv) {
+// `ev` numbers the evaluation: a run again after the host answered some requests (a retry) has the
+// same one, where a later evaluation has another.
+function __begin(t, v, c, l, path, uid, idx, fd, ti, tt, sv, ev) {
   time = t;
   value = v;
   textIndex = ti;
   textTotal = tt;
   selectorValue = sv;
-  __S = { c: c, l: l, path: path, uid: uid, idx: idx, fd: fd, comp: null, layer: null, prop: null, vars: {} };
+  __S = { c: c, l: l, path: path, uid: uid, idx: idx, fd: fd, ev: ev, comp: null, layer: null, prop: null, vars: {} };
   __rc = 0;
   __seed = 0;
   __timeless = false;
@@ -678,15 +680,16 @@ var __layer, __layersTrim, __holder, __holdersReset;
   __holder = function (c, l, up) {
     var t = up === undefined ? roots : up.__kids, k = up === undefined ? l + '@' + time : l, h = two(t, c, k);
     if (h) return h;
-    var at = time, made = __S, v, read = null, kids = Object.create(null), ls = Object.create(null);
+    var at = time, made = __S.ev, v, read = null, kids = Object.create(null), ls = Object.create(null);
     h = Object.freeze({
       __kids: kids,
       // The source time of the precomp layer, asked once per evaluation: an expression can keep a
-      // holder for a later one, which then starts from its own `time`.
+      // holder for a later one, which then starts from its own `time`. A retry of the same
+      // evaluation (`__S.ev`) is not a later one: it starts from the time the holder was made at.
       time: function () {
-        if (read !== __S) {
-          v = __h(__SRCTIME, c, l, up !== undefined ? up.time() : made === __S ? at : time);
-          read = __S;
+        if (read !== __S.ev) {
+          v = __h(__SRCTIME, c, l, up !== undefined ? up.time() : made === __S.ev ? at : time);
+          read = __S.ev;
         }
         return v;
       },
@@ -1240,7 +1243,10 @@ function fromCompVec(p, t) { return thisLayer.fromCompVec(p, t); }
 function toWorldVec(p, t) { return thisLayer.toWorldVec(p, t); }
 function fromWorldVec(p, t) { return thisLayer.fromWorldVec(p, t); }
 function sourceRectAtTime(t, e) { return thisLayer.sourceRectAtTime(t, e); }
-function sourceTime(t) { return thisLayer.sourceTime(t); }
+// Through `__global`, not a function declaration: an expression may use `sourceTime` as its own
+// variable (`var sourceTime = …`), which a locked global function would drop.
+function __sourceTime(t) { return thisLayer.sourceTime(t); }
+__global('sourceTime', function () { return __sourceTime; });
 
 function wiggle(f, a, o, m, t) { return thisProperty.wiggle(f, a, o, m, t); }
 function temporalWiggle(f, a, o, m, t) { return thisProperty.temporalWiggle(f, a, o, m, t); }

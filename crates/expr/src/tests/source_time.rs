@@ -219,3 +219,32 @@ fn source_time_has_an_unprefixed_shorthand() {
     assert_close!(f.num("sourceTime()", 5.0), 3.0);
     assert_close!(f.num("sourceTime(7)", 5.0), 5.0);
 }
+
+/// An expression may use `sourceTime` as its own variable, as it may `width` or `source`: that
+/// shadows the shorthand for its own evaluation only.
+#[test]
+fn an_expressions_own_source_time_variable_shadows_the_shorthand_for_one_evaluation() {
+    let mut f = fx();
+    let a = f.a;
+    f.layer_mut(a).start_time = secs(2.0);
+    assert_close!(f.num("var sourceTime = 3; sourceTime * 2", 5.0), 6.0);
+    assert_close!(f.num("sourceTime()", 5.0), 3.0);
+    // Without `var`, and from a function.
+    assert_close!(f.num("sourceTime = time - startTime; sourceTime * 2", 5.0), 6.0);
+    assert_close!(f.num("sourceTime(7)", 5.0), 5.0);
+}
+
+/// A run again of the same evaluation (after a host answer was missing) is not a later evaluation:
+/// a source layer kept by the expression starts from the time it was made at, as in the first run.
+#[test]
+fn a_retry_keeps_the_time_a_kept_source_layer_was_made_at() {
+    let mut f = fx();
+    precomp_with_boss_and_child(&mut f);
+    // Made at comp 4.75 s (inner 2.375 s), then the time is posterized to 4 s; `valueAtTime` in
+    // `posterizeTime` is a host request, so the script runs again, with `keptRetry` still set.
+    let text = "if (typeof keptRetry === 'undefined') keptRetry = thisComp.layer('Precomp').source.layer('Boss'); \
+                posterizeTime(1); keptRetry.sourceTime()";
+    crate::runtime::RUNS.with(|r| r.set(0));
+    assert_close!(f.num(text, 4.75), 1.875);
+    assert!(crate::runtime::RUNS.with(|r| r.get()) > 1, "the script did not run again");
+}
