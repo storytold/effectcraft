@@ -784,6 +784,26 @@ fn grid_axis(v: f64) -> u32 {
     if v.is_nan() { 0 } else { v.round().clamp(0.0, MAX_GRID_AXIS) as u32 }
 }
 
+/// The grid counts `(across, down)` reduced together, keeping their ratio, until
+/// `across * down <= MAX_PG_PARTICLES`: the grid keeps its full extent with a coarser spacing.
+fn fit_grid(across: u32, down: u32) -> (u32, u32) {
+    let budget = MAX_PG_PARTICLES as u64;
+    if u64::from(across) * u64::from(down) <= budget {
+        return (across, down);
+    }
+    let f = (budget as f64 / (f64::from(across) * f64::from(down))).sqrt();
+    let mut a = ((f64::from(across) * f).floor() as u32).max(1);
+    let mut d = ((f64::from(down) * f).floor() as u32).max(1);
+    while u64::from(a) * u64::from(d) > budget {
+        if a >= d {
+            a -= 1;
+        } else {
+            d -= 1;
+        }
+    }
+    (a, d)
+}
+
 /// Particle Playground's [`PgPlan`] for buffer geometry `b` (its pixels are not read).
 pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let pr = ctx.params;
@@ -791,8 +811,7 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let pg = pg_of(ctx);
     // Initial particles: Grid and Layer Exploder.
     let grid_on = pr.b("gridEnabled");
-    let across = grid_axis(pr.f("grid/particlesAcross"));
-    let down = grid_axis(pr.f("grid/particlesDown"));
+    let (across, down) = fit_grid(grid_axis(pr.f("grid/particlesAcross")), grid_axis(pr.f("grid/particlesDown")));
     let gpos = pr.v2("grid/gridPosition");
     let (gw, gh) = (pr.f("grid/gridWidth"), pr.f("grid/gridHeight"));
     let gcol = pr.color("grid/gridColor");
@@ -832,7 +851,7 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
         let mut st = PgState::default();
         if grid_on && across > 0 && down > 0 {
             let mut k = 0usize;
-            'grid: for j in 0..down {
+            for j in 0..down {
                 for i in 0..across {
                     // Edit Grid Text: one character per grid point in reading order; spaces
                     // leave the point empty.
@@ -854,9 +873,6 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
                     let mut q = PgParticle::new(p, [0.0; 2], gcol, grad, id, SRC_GRID);
                     q.ch = ch;
                     st.parts.push(q);
-                    if st.parts.len() >= MAX_PG_PARTICLES {
-                        break 'grid;
-                    }
                 }
             }
         }

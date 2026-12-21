@@ -480,6 +480,37 @@ fn image_key_sees_every_pixel() {
     }
 }
 
+/// A grid over the particle budget is coarsened as a whole, never cut off at the bottom.
+#[test]
+fn oversized_grid_keeps_its_extent_with_coarser_spacing() {
+    // Within the budget (including exactly at it) nothing changes.
+    assert_eq!(fit_grid(100, 100), (100, 100));
+    assert_eq!(fit_grid(1000, 60), (1000, 60));
+    assert_eq!(fit_grid(0, 1000), (0, 1000));
+    // Over the budget: both axes shrink, the product stays within it, and the ratio holds.
+    for (a, d) in [(300u32, 300u32), (1000, 1000), (1000, 100), (100, 1000), (1000, 61)] {
+        let (fa, fd) = fit_grid(a, d);
+        assert!(u64::from(fa) * u64::from(fd) <= MAX_PG_PARTICLES as u64, "{a}x{d} -> {fa}x{fd}");
+        assert!(fa >= 1 && fd >= 1 && fa <= a && fd <= d);
+        let (r0, r1) = (f64::from(a) / f64::from(d), f64::from(fa) / f64::from(fd));
+        assert!((r0 / r1 - 1.0).abs() < 0.05, "{a}x{d} -> {fa}x{fd} changes the aspect");
+    }
+    // Rendering a 300 x 300 grid must still reach the bottom row of the grid extent.
+    let img = run(
+        &[
+            ("cannonEnabled", Value::Bool(false)),
+            ("grid/particlesAcross", num(300.0)),
+            ("grid/particlesDown", num(300.0)),
+            ("grid/gridWidth", num(60.0)),
+            ("grid/gridHeight", num(40.0)),
+            ("grid/gridPosition", Value::Vec2([40.0, 30.0])),
+        ],
+        0.0,
+    );
+    let bottom_rows_lit = (46..50).any(|y| (0..img.width).any(|x| img.data[(y * img.width + x) as usize][3] > 0.0));
+    assert!(bottom_rows_lit, "the grid's lower edge is rendered");
+}
+
 /// A saved grid size far outside the slider range must not allocate without bound.
 #[test]
 fn huge_grid_counts_are_clamped() {
