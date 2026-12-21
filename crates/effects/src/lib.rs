@@ -439,6 +439,48 @@ pub fn grow_sides(lo: [f64; 2], hi: [f64; 2], width: u32, height: u32) -> Option
     sides.iter().any(|&v| v != 0).then_some(sides)
 }
 
+/// Edge Tile Repeat's expansions `[left, right, up, down]` (pixels, not negative) for a `w` × `h`
+/// layer, cut by one factor so the grown image stays within [`MAX_GROWN_SIDE`] a side and the
+/// [`pixel_budget`] in all while keeping the requested proportions (#5020). Unchanged when they
+/// already fit. Shared with the GPU path so both render the same size.
+///
+/// `w`, `h` and the expansions are in buffer pixels at render `scale`. Up to scale 1 the factor
+/// is worked out in layer units (all divided by `scale`), so a reduced-resolution preview is cut
+/// exactly as much as the full render. Above scale 1 (an output render at up to 400 %) the
+/// limits apply to the buffer pixels themselves, so the allocated image never passes
+/// [`MAX_GROWN_SIDE`] a side or the budget. The result is in buffer pixels. The factor is solved
+/// in two steps, the side limit first and then the budget on the side-capped growth, so it stays finite
+/// however large the request is. A request that is not finite gives no growth.
+pub fn repetile_growth(w: f64, h: f64, scale: f64, [l, r, u, d]: [f64; 4]) -> [f64; 4] {
+    if ![l, r, u, d].iter().all(|v| v.is_finite()) {
+        return [0.0; 4];
+    }
+    // Layer units below scale 1; buffer pixels above it, where an output render's buffer is
+    // bigger than the layer and is what gets allocated.
+    let s = if scale.is_finite() && scale > 0.0 { scale.min(1.0) } else { 1.0 };
+    let (w, h) = (w / s, h / s);
+    // Half the per-axis sums, so a huge pair of values doesn't overflow while adding.
+    let (hx, hy) = ((l * 0.5 + r * 0.5) / s, (u * 0.5 + d * 0.5) / s);
+    let mut f = 1.0_f64;
+    if hx > 0.0 {
+        f = f.min(0.5 * (MAX_GROWN_SIDE - w).max(0.0) / hx);
+    }
+    if hy > 0.0 {
+        f = f.min(0.5 * (MAX_GROWN_SIDE - h).max(0.0) / hy);
+    }
+    // The growth that is left after the side limit: at most MAX_GROWN_SIDE per axis.
+    let (gx, gy) = (hx * f * 2.0, hy * f * 2.0);
+    let budget = pixel_budget(w, h);
+    if (w + gx) * (h + gy) > budget {
+        // (w + gx·g)(h + gy·g) = budget, solved for g with the root that doesn't cancel:
+        // a·g² + bq·g + c = 0 with c < 0, so g = -2c / (bq + √(bq² - 4ac)).
+        let (a, bq, c) = (gx * gy, w * gy + h * gx, w * h - budget);
+        let g = -2.0 * c / (bq + (bq * bq - 4.0 * a * c).max(0.0).sqrt());
+        f *= g.clamp(0.0, 1.0);
+    }
+    [l, r, u, d].map(|v| if f.is_finite() && f > 0.0 { v * f } else { 0.0 })
+}
+
 /// The pixel box (min, max) enclosing the four points of a quad.
 pub fn quad_bounds(q: &[[f64; 2]; 4]) -> ([f64; 2], [f64; 2]) {
     let f = |i: usize, init: f64, g: fn(f64, f64) -> f64| q.iter().fold(init, |a, p| g(a, p[i]));
