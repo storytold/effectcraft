@@ -92,15 +92,19 @@ pub fn captures(s: &Session) -> Result<Vec<Capture>> {
     Ok(v)
 }
 
-/// Resolve capture file name `name` to its path and entry, refusing anything but a plain
-/// `.png` file name that is in the gallery.
-pub fn resolve(s: &Session, name: &str) -> std::result::Result<(PathBuf, Capture), String> {
-    let plain = !name.is_empty()
+/// A plain `.png` file name inside the gallery folder (no separators, drive letters or `..`).
+fn plain_snapshot_name(name: &str) -> bool {
+    !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && !name.contains(['/', '\\', ':', '\0'])
         && Path::new(name).file_name().is_some_and(|n| n == name)
-        && Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    if !plain {
+        && Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+/// Resolve capture file name `name` to its path and entry, refusing anything but a plain
+/// `.png` file name that is in the gallery.
+pub fn resolve(s: &Session, name: &str) -> std::result::Result<(PathBuf, Capture), String> {
+    if !plain_snapshot_name(name) {
         return Err(format!("`{name}` is not a snapshot file name (see quickLauncher.gallery)"));
     }
     let dir = folder(s);
@@ -241,28 +245,68 @@ fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
 }
 
 /// Delete one or more captures (`names` or `name`) from the gallery and the index.
+///
+/// Every name is validated before any file is removed. Deletion is idempotent for a name that is
+/// already gone (so retrying a partly failed list continues past it), and a failure removes the
+/// other names it can, saves their index entries, and reports which deletions took effect.
 pub fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let names = names_param(p, "quickLauncher.deleteCaptures")?;
     let dir = folder(s);
     let mut index = load_index(&dir)?;
-    // Resolve every name before deleting any file, so one bad name does not leave a partly
+    let indexed: HashSet<&str> = index.captures.iter().map(|c| c.file.as_str()).collect();
+    // Validate every name before deleting any file, so one bad name does not leave a partly
     // applied batch.
-    let mut targets = Vec::with_capacity(names.len());
     for name in &names {
-        let (path, _) = resolve(s, name).map_err(EngineError::Other)?;
-        targets.push((name.clone(), path));
+        if !plain_snapshot_name(name) {
+            return Err(EngineError::Other(format!("`{name}` is not a snapshot file name (see quickLauncher.gallery)")));
+        }
+        if !indexed.contains(name.as_str()) && dir.join(name).is_file() {
+            return Err(EngineError::Other(format!("no snapshot `{name}` in the gallery")));
+        }
     }
     let mut deleted = Vec::new();
-    for (name, path) in targets {
+    let mut already_gone = Vec::new();
+    let mut failures = Vec::new();
+    for name in names {
+        let path = dir.join(&name);
         if path.is_file() {
-            std::fs::remove_file(&path).map_err(|e| EngineError::Other(format!("cannot delete snapshot `{name}`: {e}")))?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    index.captures.retain(|c| c.file != name);
+                    deleted.push(name);
+                }
+                Err(e) => failures.push(format!("`{name}`: {e}")),
+            }
+        } else {
+            // A previous attempt removed it, or it was removed outside the app: continue so a
+            // retry of the whole list can finish the remaining names.
+            index.captures.retain(|c| c.file != name);
+            already_gone.push(name);
         }
-        index.captures.retain(|c| c.file != name);
-        deleted.push(name);
     }
-    save_index(&dir, &index)?;
-    s.toast(if deleted.len() == 1 { "Snapshot deleted".into() } else { format!("{} snapshots deleted", deleted.len()) });
-    Ok(json!({"deleted": deleted, "count": index.captures.len()}))
+    let changed = !deleted.is_empty() || !already_gone.is_empty();
+    let save_error = if changed { save_index(&dir, &index).err() } else { None };
+    if !failures.is_empty() {
+        let mut msg = format!("could not delete snapshot(s): {}", failures.join("; "));
+        if !deleted.is_empty() {
+            msg.push_str(&format!("; already deleted: {}", deleted.join(", ")));
+        }
+        if let Some(e) = save_error {
+            msg.push_str(&format!("; the snapshot index could not be saved: {e}"));
+        }
+        return Err(EngineError::Other(msg));
+    }
+    if let Some(e) = save_error {
+        let gone: Vec<&str> = deleted.iter().chain(&already_gone).map(String::as_str).collect();
+        let what = if deleted.is_empty() { "snapshots already gone" } else { "snapshots deleted" };
+        return Err(EngineError::Other(format!("{what} ({}), but the snapshot index could not be saved: {e}", gone.join(", "))));
+    }
+    if deleted.len() == 1 {
+        s.toast("Snapshot deleted");
+    } else if !deleted.is_empty() {
+        s.toast(format!("{} snapshots deleted", deleted.len()));
+    }
+    Ok(json!({"deleted": deleted, "alreadyGone": already_gone, "count": index.captures.len()}))
 }
 
 /// Export capture `name` to `path`, copying the PNG bytes unchanged.

@@ -79,10 +79,10 @@ All of it is available without the GUI:
 
 | Command | |
 |---|---|
-| `quickLauncher.search {query?, limit?, candidateLimit?}` | Ranked compatible results (`hits`), favorites first; an empty query lists favorites. `candidateLimit` widens the ranked candidates before filtering; `limit` stays the result count. |
+| `quickLauncher.search {query?, limit?, candidateLimit?, offset?}` | Ranked compatible results (`hits`), favorites first; an empty query lists favorites. `candidateLimit`/`offset` page ranked candidates (`candidates`); `hits` stays within `limit`. |
 | `quickLauncher.apply {target? \| effect? \| textPreset? \| builtinPreset? \| userPreset? \| query? \| favorite?, layers?}` | Apply a result or favorite to the selected (or named) layers. |
 | `quickLauncher.favorite {target? \| query?, value?}` | Add or remove a favorite. |
-| `quickLauncher.setFavoriteShortcut {index, keys}` | Set or clear a favorite's direct shortcut (`Ctrl+Shift+9`, `Win+0`; empty clears). |
+| `quickLauncher.setFavoriteShortcut {index, keys, expectedTarget?}` | Set or clear a favorite's direct shortcut (`Ctrl+Shift+9`, `Win+0`; empty clears); `expectedTarget` rejects a changed favorite at `index`. |
 | `quickLauncher.setActivation {keys}` | Set the launcher's activation shortcut (`Ctrl+Space`, `Alt+Shift+0`, …). |
 | `quickLauncher.setSettings {maxResults?, reset?}` | Set how many results searches show (5–50). |
 | `quickLauncher.settings` | Favorites, activation shortcut, result count, gallery and presets folders. |
@@ -90,7 +90,7 @@ All of it is available without the GUI:
 | `quickLauncher.gallery` | List captures, newest first. |
 | `quickLauncher.exportCapture {name, path}` | Export a snapshot PNG. |
 | `quickLauncher.copyCapture {name}` | Put a snapshot on the clipboard. |
-| `quickLauncher.deleteCaptures {name \| names}` | Delete snapshots. |
+| `quickLauncher.deleteCaptures {name \| names}` | Delete snapshots; idempotent for already-gone names and reports `deleted` / `alreadyGone`. |
 | `app.quickLauncher {query?, favorite?}` | Open/toggle the frontend launcher or apply a favorite. |
 | `quickLauncher.openGallery`, `quickLauncher.openSettings` | Open the frontend gallery/settings windows. |
 
@@ -104,11 +104,14 @@ be bound to a user preset outside them; `app.quickLauncher` with `favorite` reso
 before applying so the same check applies. A confined headless session carries the same roots as a
 command gate, so nested `engine.batch` steps resolve and authorize launcher selectors at each
 step's execution boundary (and a failed atomic batch restores launcher settings). On a bridge/live
-session, launcher commands that resolve a preset path are refused inside a confined batch — run
-them as direct commands — because the desktop gate cannot check this client's narrower roots at
-each step. Nested batch search/settings results are still filtered. Gallery commands that write or
+session, launcher commands are refused inside a confined batch — run them as direct commands —
+because the desktop gate cannot filter their intermediate results or check this client's narrower
+roots at each step. Nested headless batch search/settings results are filtered by the session gate.
+Gallery commands that write or
 delete snapshot files (`capture`, `exportCapture`, `deleteCaptures`) cannot run inside a batch: an
-atomic rollback cannot undo those disk effects.
+atomic rollback cannot undo those disk effects. Outside a batch, deletion validates all names first,
+continues past names already gone (so a retry can finish the rest), and reports which deletions took
+effect if another name fails.
 
 The code lives in `crates/engine/src/launcher/`, `crates/engine/src/cmd/launcher.rs` and
 `crates/ui-egui/src/panels/launcher.rs`.

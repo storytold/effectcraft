@@ -214,7 +214,7 @@ impl Backend {
                 match id {
                     "quickLauncher.apply" => self.resolve_launcher_apply(c, &mut params)?,
                     "quickLauncher.favorite" => self.resolve_launcher_favorite(c, &mut params)?,
-                    "quickLauncher.setFavoriteShortcut" => self.check_favorite_shortcut(c, &params)?,
+                    "quickLauncher.setFavoriteShortcut" => self.check_favorite_shortcut(c, &mut params)?,
                     _ => {}
                 }
             }
@@ -226,14 +226,15 @@ impl Backend {
                 c.check_lookup(&lookup, &found)?;
             }
             if id == "quickLauncher.search" {
-                // Ask for extra candidates, filter client-invisible presets, then truncate to the
-                // effective limit the engine reports (current settings / resolved at execution).
-                let mut search_params = params.clone();
-                widen_search_candidates(&mut search_params);
-                let mut result = self.run(id, search_params)?;
-                filter_launcher_hits(&mut result, c);
-                truncate_to_reported_limit(&mut result);
-                return Ok(result);
+                if headless {
+                    // The session gate hides inaccessible presets before the engine's cap.
+                    let mut result = self.run(id, params)?;
+                    filter_launcher_hits(&mut result, c);
+                    return Ok(result);
+                }
+                // The desktop gate is wider than this client's roots: page through ranked
+                // candidates, filter client-invisible presets, then keep the effective limit.
+                return self.bridge_confined_search(c, &params);
             }
         }
         refuse_missing_footage(id, &mut params)?;
@@ -249,36 +250,70 @@ impl Backend {
     }
 
     /// Prepare nested batch steps for confinement. A headless session carries the client's gate,
-    /// so launcher selectors resolve and are authorized at each step's execution boundary. A
+    /// so launcher commands resolve, authorize and filter at each step's execution boundary. A
     /// bridge/live session runs the desktop's gate, not this client's narrower roots, so launcher
-    /// commands that resolve a preset path are refused inside a batch (run them directly).
+    /// commands are refused inside a batch (run them directly): their results cannot be filtered
+    /// before downstream `$N` references consume them.
     fn prepare_launcher_batch(&mut self, _c: &Confinement, params: &mut Value, commands: &mut Vec<String>, headless: bool) -> Result<()> {
         let Some(steps) = params.get_mut("steps").and_then(Value::as_array_mut) else { return Ok(()) };
         for step in steps.iter_mut() {
             let inner = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?").to_string();
             commands.push(inner.clone());
-            let mut inner_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
-            if inner == "quickLauncher.search" {
-                widen_search_candidates(&mut inner_params);
-                if let Some(o) = step.as_object_mut() {
-                    o.insert("params".into(), inner_params.clone());
-                }
+            let inner_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            if !headless && (inner.starts_with("quickLauncher.") || inner == "app.quickLauncher") {
+                return Err(Error::BadArgs(format!(
+                    "`{inner}` can't run in a batch while file access is confined on a bridge/live session: run it as a direct command so its results and preset paths are checked against this client's roots"
+                )));
             }
-            match inner.as_str() {
-                "quickLauncher.apply" | "quickLauncher.favorite" | "quickLauncher.setFavoriteShortcut" if !headless => {
-                    return Err(Error::BadArgs(format!(
-                        "`{inner}` can't run in a batch while file access is confined on a bridge/live session: run it as a direct command so its preset path is checked against this client's roots"
-                    )));
-                }
-                "app.quickLauncher" if inner_params.get("favorite").is_some_and(|f| !f.is_null()) => {
-                    return Err(Error::BadArgs(
-                        "`app.quickLauncher` with `favorite` can't run in a batch while file access is confined; use `quickLauncher.apply`".into(),
-                    ));
-                }
-                _ => {}
+            if inner == "app.quickLauncher" && inner_params.get("favorite").is_some_and(|f| !f.is_null()) {
+                return Err(Error::BadArgs(
+                    "`app.quickLauncher` with `favorite` can't run in a batch while file access is confined; use `quickLauncher.apply`".into(),
+                ));
             }
         }
         Ok(())
+    }
+
+    /// A confined bridge/live search: page through ranked candidates from the desktop, keep only
+    /// hits whose user-preset path is inside this client's read roots, and return at most the
+    /// effective limit the engine reports for the first page.
+    fn bridge_confined_search(&mut self, c: &Confinement, params: &Value) -> Result<Value> {
+        const PAGE: usize = 200;
+        let mut offset = params.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let mut visible: Vec<Value> = Vec::new();
+        let mut first: Option<Value> = None;
+        let mut effective_limit = None;
+        loop {
+            let mut page_params = params.clone();
+            if let Some(o) = page_params.as_object_mut() {
+                o.insert("candidateLimit".into(), json!(PAGE));
+                o.insert("offset".into(), json!(offset));
+            }
+            let mut result = self.run("quickLauncher.search", page_params)?;
+            let limit = result.get("limit").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(PAGE).clamp(1, PAGE);
+            effective_limit.get_or_insert(limit);
+            // Take the page out of the response before keeping it as the template, so the
+            // final reply does not carry the wider candidate list alongside the filtered hits.
+            let candidates = result.get_mut("candidates").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+            let page_len = candidates.len();
+            visible.extend(candidates.into_iter().filter(|hit| hit.get("target").is_none_or(|target| target_allowed(c, target))));
+            if first.is_none() {
+                first = Some(result);
+            }
+            let need = effective_limit.unwrap_or(limit);
+            if visible.len() >= need || page_len < PAGE {
+                break;
+            }
+            offset = offset.saturating_add(PAGE);
+        }
+        let limit = effective_limit.unwrap_or(PAGE);
+        visible.truncate(limit);
+        let mut out = first.unwrap_or_else(|| json!({"query": "", "hits": [], "hasSelection": false, "favoritesOnly": true, "limit": limit}));
+        if let Some(o) = out.as_object_mut() {
+            o.insert("hits".into(), Value::Array(visible));
+            o.remove("candidates");
+        }
+        Ok(out)
     }
 
     /// A confined launcher apply by favorite index or query would let the session that resolves
@@ -339,8 +374,9 @@ impl Backend {
     }
 
     /// A favorite whose target is a user preset outside the roots must not be given a shortcut a
-    /// person could later trigger under the desktop's authority.
-    fn check_favorite_shortcut(&mut self, c: &Confinement, params: &Value) -> Result<()> {
+    /// person could later trigger under the desktop's authority. The checked target rides along
+    /// as `expectedTarget` so a concurrent favorite change rejects the write at execution.
+    fn check_favorite_shortcut(&mut self, c: &Confinement, params: &mut Value) -> Result<()> {
         if params.get("keys").and_then(Value::as_str).is_none_or(str::is_empty) {
             return Ok(());
         }
@@ -352,6 +388,9 @@ impl Backend {
             let path = target.get("id").and_then(Value::as_str).ok_or_else(|| Error::BadArgs("the favorite preset has no path".into()))?;
             c.check(path, Access::Read).map_err(|_| Error::BadArgs("the favorite is a preset outside the automation read roots".into()))?;
         }
+        if let Some(o) = params.as_object_mut() {
+            o.insert("expectedTarget".into(), target);
+        }
         Ok(())
     }
 
@@ -360,16 +399,20 @@ impl Backend {
     fn search_target(&mut self, c: &Confinement, obj: &serde_json::Map<String, Value>, q: &str) -> Result<Value> {
         let mut search = serde_json::Map::new();
         search.insert("query".into(), json!(q));
-        search.insert("limit".into(), json!(200));
+        search.insert("limit".into(), json!(1));
         for k in ["layers", "layer", "comp"] {
             if let Some(v) = obj.get(k).filter(|v| !v.is_null()) {
                 search.insert(k.into(), v.clone());
             }
         }
-        let found = self.run("quickLauncher.search", Value::Object(search))?;
-        let target =
-            found.get("hits").and_then(Value::as_array).into_iter().flatten().filter_map(|h| h.get("target")).find(|target| target_allowed(c, target)).cloned();
-        target.ok_or_else(|| Error::BadArgs(format!("nothing compatible with the selected layers matches `{q}`")))
+        let found = self.bridge_confined_search(c, &Value::Object(search))?;
+        found
+            .get("hits")
+            .and_then(Value::as_array)
+            .and_then(|h| h.first())
+            .and_then(|h| h.get("target"))
+            .cloned()
+            .ok_or_else(|| Error::BadArgs(format!("nothing compatible with the selected layers matches `{q}`")))
     }
 
     fn run(&mut self, id: &str, params: Value) -> Result<Value> {
@@ -603,32 +646,13 @@ fn filter_launcher_hits(result: &mut Value, c: &Confinement) {
     hits.retain(|hit| hit.get("target").is_none_or(|target| target_allowed(c, target)));
 }
 
-/// Ask the engine for up to 200 ranked candidates while keeping the caller's effective `limit`,
-/// so client-invisible presets can be filtered out before truncation.
-fn widen_search_candidates(params: &mut Value) {
-    if let Some(o) = params.as_object_mut() {
-        o.insert("candidateLimit".into(), json!(200));
-    }
-}
-
-/// Truncate a search result to the effective `limit` the engine reported for this call.
-fn truncate_to_reported_limit(result: &mut Value) {
-    let limit = result.get("limit").and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(200)).unwrap_or(200);
-    if let Some(hits) = result.get_mut("hits").and_then(Value::as_array_mut) {
-        hits.truncate(limit.clamp(1, 200));
-    }
-}
-
 /// Apply the launcher response filters to each nested batch step result. Search steps keep the
 /// limit the engine applied at their execution boundary (current settings / resolved `$N`).
 fn filter_batch_results(result: &mut Value, c: &Confinement, commands: &[String]) {
     let Some(results) = result.get_mut("results").and_then(Value::as_array_mut) else { return };
     for (i, r) in results.iter_mut().enumerate() {
         match commands.get(i).map(String::as_str) {
-            Some("quickLauncher.search") => {
-                filter_launcher_hits(r, c);
-                truncate_to_reported_limit(r);
-            }
+            Some("quickLauncher.search") => filter_launcher_hits(r, c),
             Some("quickLauncher.settings") | Some("quickLauncher.setSettings") => filter_launcher_settings(r, c),
             _ => {}
         }

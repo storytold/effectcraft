@@ -2526,4 +2526,16 @@ fn confined_headless_batch_resolves_launcher_selectors_at_execution() {
         .unwrap_err()
         .to_string();
     assert!(!err.contains("outside.ecpreset"), "the reference error discloses no preset path: {err}");
+    // setSettings also filters favorites at the engine gate before batch substitution can read them.
+    let err = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.setSettings", "params": {}},
+                {"command": "quickLauncher.setActivation", "params": {"keys": "$1.settings.favorites.0.target.id"}}
+            ]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("outside.ecpreset"), "intermediate setSettings output discloses no preset path: {err}");
 }

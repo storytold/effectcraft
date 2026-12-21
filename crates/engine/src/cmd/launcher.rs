@@ -27,18 +27,24 @@ fn target(p: &Value, cmd: &str) -> Result<Target> {
 fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let q = str_p(p, "query").unwrap_or("").to_string();
     let limit = usize_p(p, "limit").unwrap_or(s.launcher.max_results).clamp(1, MAX_LIMIT);
-    // A confined caller may ask for more candidates than the result limit so it can filter out
-    // presets outside its own roots before truncating; `limit` stays the effective result count.
+    // A confined caller may ask for extra candidates and pages so it can filter presets outside
+    // its own roots before truncating; `hits` still stays within the effective `limit`.
     let candidate_limit = usize_p(p, "candidateLimit").unwrap_or(limit).clamp(limit, MAX_LIMIT);
+    let offset = usize_p(p, "offset").unwrap_or(0);
     let profile = launcher::profile_for(s, p)?;
-    let hits = launcher::search_visible_for(s, profile, &q, candidate_limit);
-    Ok(json!({
+    let candidates = launcher::search_visible_page(s, profile, &q, offset, candidate_limit);
+    let hits: Vec<_> = candidates.iter().take(limit).cloned().collect();
+    let mut out = json!({
         "query": q,
         "hits": hits,
         "hasSelection": profile.any,
         "favoritesOnly": q.trim().is_empty(),
         "limit": limit,
-    }))
+    });
+    if p.get("candidateLimit").is_some() || offset > 0 {
+        out["candidates"] = json!(candidates);
+    }
+    Ok(out)
 }
 
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
@@ -99,6 +105,13 @@ fn set_favorite_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(k)) => k.as_str(),
         Some(_) => return Err(bad(C, "`keys` is a shortcut string (empty clears it)")),
     };
+    if let Some(v) = p.get("expectedTarget").filter(|v| !v.is_null()) {
+        let expected: Target = serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("`expectedTarget` is not a launcher target: {e}")))?;
+        let Some(current) = s.launcher.favorites.get(index) else { return Err(bad(C, format!("no favorite #{index}"))) };
+        if current.target != expected {
+            return Err(bad(C, "the favorite at `index` changed; retry"));
+        }
+    }
     if !keys.trim().is_empty()
         && let Some(Target::UserPreset(path)) = s.launcher.favorites.get(index).map(|f| f.target.clone())
     {
@@ -138,7 +151,8 @@ fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     launcher::store_settings(s, &next)?;
     s.launcher = next;
-    Ok(json!({"settings": s.launcher, "maxResults": s.launcher.max_results, "activation": s.launcher.activation}))
+    let (visible, _) = visible_settings(s);
+    Ok(json!({"settings": visible, "maxResults": visible.max_results, "activation": visible.activation}))
 }
 
 fn favorite_target_allowed(s: &mut Session, target: &Target) -> bool {
@@ -163,16 +177,21 @@ fn describe_favorites(s: &mut Session) -> (Vec<Value>, Vec<launcher::Favorite>) 
     (described, visible)
 }
 
-fn settings(s: &mut Session, _: &Value) -> Result<Value> {
-    let (favorites, visible_favorites) = describe_favorites(s);
+fn visible_settings(s: &mut Session) -> (launcher::Settings, Vec<Value>) {
+    let (described, visible_favorites) = describe_favorites(s);
     let mut visible = s.launcher.clone();
     visible.favorites = visible_favorites;
+    (visible, described)
+}
+
+fn settings(s: &mut Session, _: &Value) -> Result<Value> {
+    let (visible, favorites) = visible_settings(s);
     Ok(json!({
         "settings": visible,
         "favorites": favorites,
-        "activation": s.launcher.activation,
-        "activationShortcut": [s.launcher.activation.clone()],
-        "maxResults": s.launcher.max_results,
+        "activation": visible.activation,
+        "activationShortcut": [visible.activation.clone()],
+        "maxResults": visible.max_results,
         "minResults": launcher::MIN_RESULTS,
         "maxAllowedResults": launcher::MAX_RESULTS,
         "galleryFolder": gallery::folder(s).to_string_lossy(),
@@ -212,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
         query!(
             "quickLauncher.search",
             "Quick Launcher Search",
-            "{query?, limit?, candidateLimit?, layers?/layer?/comp?} — effects, plug-ins and presets compatible with the selected (or named) layers, favorites first; candidateLimit widens the ranked candidates before filtering (limit stays the result count)",
+            "{query?, limit?, candidateLimit?, offset?, layers?/layer?/comp?} — effects, plug-ins and presets compatible with the selected (or named) layers, favorites first; candidateLimit/offset page ranked candidates (`candidates`) while hits stays within limit",
             search
         ),
         cmd!(
@@ -246,7 +265,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |_| Ok(()),
             favorite
         ),
-        cmd!("quickLauncher.setFavoriteShortcut", "Set Favorite Shortcut", [], None, "{index, keys}", |_| Ok(()), set_favorite_shortcut),
+        cmd!(
+            "quickLauncher.setFavoriteShortcut",
+            "Set Favorite Shortcut",
+            [],
+            None,
+            "{index, keys, expectedTarget?} — expectedTarget rejects the write if the favorite at index changed",
+            |_| Ok(()),
+            set_favorite_shortcut
+        ),
         cmd!(
             "quickLauncher.setActivation",
             "Set Quick Launcher Activation Shortcut",

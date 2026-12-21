@@ -72,6 +72,39 @@ fn search_ranks_favorites_first_and_filters_by_selected_layer() {
 }
 
 #[test]
+fn search_candidates_page_while_hits_respect_the_limit() {
+    let mut s = session(None);
+    let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    for query in ["gaussian blur", "fast blur", "color"] {
+        s.execute("quickLauncher.favorite", json!({"query": query, "value": true})).unwrap();
+    }
+    let all = s.execute("quickLauncher.search", json!({"query": ""})).unwrap();
+    let total = all["hits"].as_array().map(Vec::len).unwrap_or_default();
+    assert_eq!(total, 3, "three favorites are listed: {all}");
+    let r = s.execute("quickLauncher.search", json!({"query": "", "limit": 1, "candidateLimit": 3})).unwrap();
+    assert_eq!(r["hits"].as_array().map(Vec::len), Some(1), "hits stay within limit: {r}");
+    assert_eq!(r["candidates"].as_array().map(Vec::len), Some(3), "candidates carry the wider page: {r}");
+    let page2 = s.execute("quickLauncher.search", json!({"query": "", "limit": 1, "candidateLimit": 3, "offset": 1})).unwrap();
+    assert_eq!(page2["candidates"][0], r["candidates"][1], "offset pages ranked candidates");
+}
+
+#[test]
+fn favorite_shortcut_checks_the_expected_target() {
+    let mut s = session(None);
+    s.execute("quickLauncher.favorite", json!({"effect": "ec.blur.gaussian"})).unwrap();
+    let target = serde_json::to_value(&s.launcher.favorites[0].target).unwrap();
+    let wrong = json!({"type": "textPreset", "id": "typewriter"});
+    assert!(
+        s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+9", "expectedTarget": wrong})).is_err(),
+        "a changed favorite identity is refused"
+    );
+    assert!(s.launcher.favorites[0].shortcut.is_empty());
+    let r = s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+9", "expectedTarget": target})).unwrap();
+    assert_eq!(r["keys"], "Alt+Shift+9");
+}
+
+#[test]
 fn apply_query_adds_the_effect_in_one_undo_step() {
     let mut s = session(None);
     let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
@@ -229,6 +262,8 @@ fn user_preset_targets_are_checked_by_the_command_gate() {
     assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+8"})).is_err());
     let settings = s.execute("quickLauncher.settings", json!({})).unwrap();
     assert_eq!(settings["favorites"].as_array().map(Vec::len), Some(0), "the outside favorite is hidden while confined");
+    let set = s.execute("quickLauncher.setSettings", json!({})).unwrap();
+    assert_eq!(set["settings"]["favorites"].as_array().map(Vec::len), Some(0), "setSettings also hides the outside favorite");
     assert!(s.launcher.favorites[0].shortcut.is_empty(), "no shortcut is saved for the refused favorite");
     let log = checked.lock().unwrap();
     assert!(log.iter().any(|(id, p)| id == "anim.applyPreset" && p["path"] == "../outside.ecpreset"), "{log:?}");
@@ -306,6 +341,20 @@ fn deleting_duplicate_names_in_one_batch_deletes_each_capture_once() {
     let b = s.execute("quickLauncher.capture", json!({})).unwrap()["capture"]["file"].as_str().unwrap().to_string();
     let r = s.execute("quickLauncher.deleteCaptures", json!({"names": [a, a, b]})).unwrap();
     assert_eq!(r["deleted"], json!([a, b]));
+    assert!(launcher::gallery::captures(&s).unwrap().is_empty());
+}
+
+#[test]
+fn deleting_an_already_deleted_snapshot_continues_the_remaining_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    let a = s.execute("quickLauncher.capture", json!({})).unwrap()["capture"]["file"].as_str().unwrap().to_string();
+    let b = s.execute("quickLauncher.capture", json!({})).unwrap()["capture"]["file"].as_str().unwrap().to_string();
+    s.execute("quickLauncher.deleteCaptures", json!({"name": a})).unwrap();
+    let retry = s.execute("quickLauncher.deleteCaptures", json!({"names": [a, b]})).unwrap();
+    assert_eq!(retry["deleted"], json!([b]));
+    assert_eq!(retry["alreadyGone"], json!([a]), "the retry reports which name was already gone");
     assert!(launcher::gallery::captures(&s).unwrap().is_empty());
 }
 

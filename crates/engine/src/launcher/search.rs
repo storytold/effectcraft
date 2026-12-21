@@ -364,13 +364,19 @@ fn search_ranked_for(s: &Session, profile: SelectedProfile, query: &str) -> Vec<
 /// agent sees only presets inside its read roots). Filtering happens before the limit, so hidden
 /// presets do not crowd out visible results.
 pub fn search_visible_for(s: &mut Session, profile: SelectedProfile, query: &str, limit: usize) -> Vec<Hit> {
+    search_visible_page(s, profile, query, 0, limit)
+}
+
+/// A page of ranked results after the session gate hides inaccessible user presets: skip
+/// `offset` visible hits, then take at most `limit`. Pagination over this list lets a confined
+/// bridge client keep looking past desktop-visible presets outside its own roots.
+pub fn search_visible_page(s: &mut Session, profile: SelectedProfile, query: &str, offset: usize, limit: usize) -> Vec<Hit> {
     let mut hits = search_ranked_for(s, profile, query);
     hits.retain(|h| match &h.target {
         Target::UserPreset(path) => s.check_gate("anim.applyPreset", &json!({"path": path})).is_ok(),
         _ => true,
     });
-    hits.truncate(limit.clamp(1, 200));
-    hits
+    hits.into_iter().skip(offset).take(limit.clamp(1, 200)).collect()
 }
 
 /// [`search_visible_for`] against the current layer selection.

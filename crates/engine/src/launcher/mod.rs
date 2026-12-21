@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session};
 
-pub use search::{Hit, SelectedProfile, describe_target, profile_for, search, search_for, search_visible, search_visible_for, selected_profile, target_name};
+pub use search::{
+    Hit, SelectedProfile, describe_target, profile_for, search, search_for, search_visible, search_visible_for, search_visible_page, selected_profile,
+    target_name,
+};
 
 /// The launcher's settings in the settings store.
 pub const SETTINGS_FILE: &str = "launcher.json";
