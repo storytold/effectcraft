@@ -284,14 +284,18 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
 
 /// The warning shown with effect instance `g` (Effect Controls, `effect.warning`), its
 /// parameters evaluated by `eval`: settings it can't render as asked, such as an OCIO config it
-/// can't read or transforms it passes through. `None` when it renders as asked.
+/// can't read or transforms it passes through, or a Particle Playground grid drawn coarser than
+/// its Particles Across / Down. `None` when it renders as asked.
 pub fn warning(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -> Option<String> {
     let GroupKind::Effect { effect } = &g.kind else { return None };
     // Only the effects that can warn evaluate their parameters.
-    if !ocio::CUSTOM_CONFIG_FX.contains(&effect.as_str()) {
-        return None;
+    if ocio::CUSTOM_CONFIG_FX.contains(&effect.as_str()) {
+        ocio::warning(effect, &flatten_params(g, eval))
+    } else if effect == "ec.sim.particleplayground" {
+        sim3::grid_warning(&flatten_params(g, eval))
+    } else {
+        None
     }
-    ocio::warning(effect, &flatten_params(g, eval))
 }
 
 /// A layer image in flight: point `p` sits at pixel `p * scale + offset`. Points are in layer
