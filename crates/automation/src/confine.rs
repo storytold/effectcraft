@@ -657,6 +657,18 @@ impl Services for ConfinedServices {
         self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.inner.file_fingerprint(path)
     }
+    /// The command was checked before it ran, and the save has followed links since: check the file
+    /// it is about to replace. The write replaces the entry `path` names without following it, so
+    /// the real folder is what decides where it lands, and writing by that path leaves no link in
+    /// it to follow again.
+    fn write_project(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        let p = Path::new(path);
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Err(std::io::ErrorKind::InvalidInput.into()) };
+        let real = dir.canonicalize()?.join(name);
+        let real = real.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.confinement.check(real, Access::Write).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        self.inner.write_project(real, data)
+    }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.write_file(path, data)
     }

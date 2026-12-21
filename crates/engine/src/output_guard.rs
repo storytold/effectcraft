@@ -157,6 +157,11 @@ impl Protected {
         }
         if let Some(path) = s.path.as_deref().filter(|p| !p.is_empty()) {
             found.add(PathBuf::from(path), Source::Project);
+            // Opened through a symbolic link, the project is the file the link points to.
+            let file = crate::doc_path::document_of(path);
+            if file != path {
+                found.add(PathBuf::from(file), Source::Project);
+            }
         }
         found
     }

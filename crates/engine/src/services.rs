@@ -40,6 +40,12 @@ pub trait Services: Send + Sync {
         Ok(bytes)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()>;
+    /// [`Services::write_file`] for a project save, which has followed the symbolic links at the
+    /// path it was given to `path`. A host that limits where files are written checks `path` here:
+    /// a link can change after the command itself was allowed.
+    fn write_project(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.write_file(path, data)
+    }
     /// Whether a file exists (the background footage check after open).
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()

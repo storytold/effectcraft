@@ -207,6 +207,30 @@ fn collect_files_does_not_write_over_the_project_file() {
     assert!(!f.path("(Footage)").exists(), "no folder was made, nothing was copied");
 }
 
+/// Opened through a symbolic link, the project is the file the link points to: that is what a save
+/// replaces (#2873), so an export may not, and neither may it replace the link.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_through_a_link_is_not_exported_over() {
+    let mut f = collecting("project-link", "a.mov");
+    std::fs::create_dir_all(f.path("links")).unwrap();
+    std::os::unix::fs::symlink("../Project.ecproj", f.path("links/Project.ecproj")).unwrap();
+    f.s.execute("file.save", json!({})).unwrap();
+    f.s.execute("file.open", json!({"path": f.text("links/Project.ecproj")})).unwrap();
+    let project = f.read("Project.ecproj");
+    let folder = f.dir.to_string_lossy().into_owned();
+    for (command, params) in [
+        ("file.saveCopy", json!({"path": f.text("Project.ecproj")})),
+        ("file.saveCopy", json!({"path": f.text("links/Project.ecproj")})),
+        ("file.collectFiles", json!({"folder": folder})),
+    ] {
+        let e = f.s.execute(command, params.clone()).expect_err(&format!("{command} {params} wrote over the project")).to_string();
+        assert!(e.contains("Project.ecproj") && e.contains("project"), "{e}");
+    }
+    assert_eq!(f.read("Project.ecproj"), project, "the project file is as it was");
+    assert!(std::fs::symlink_metadata(f.path("links/Project.ecproj")).unwrap().file_type().is_symlink());
+}
+
 #[test]
 fn collect_files_copies_into_a_free_folder() {
     let mut f = collecting("collect-free", "a.mov");

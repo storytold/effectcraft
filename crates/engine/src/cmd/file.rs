@@ -122,7 +122,7 @@ fn save_to(s: &mut Session, path: &str) -> Result<Value> {
     // The format follows the file written, not the link: a link named `.ecproj` to an XML project
     // keeps that file XML.
     let json = file_text(s, target)?;
-    s.services.write_file(target, json.as_bytes()).map_err(|e| cannot(&e))?;
+    s.services.write_project(target, json.as_bytes()).map_err(|e| cannot(&e))?;
     s.path = Some(path.to_string());
     // Only trust the stamp if the file still holds exactly what we wrote. If another process
     // wrote it between our write and this check, leave the stamp unset: the watcher must treat
