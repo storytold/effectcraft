@@ -295,3 +295,34 @@ fn abi2_plugin_layers_key_on_layer_time() {
     let (reader, c2) = plugin_scene(Arc::new(NeighbourReader { m: manifest("org.test.render.time-key.reader") }));
     assert_ne!(key(&reader, c2, 0.25), key(&reader, c2, 0.5), "an ABI 2 plug-in keys on the layer time");
 }
+
+fn stretched_layer(stretch: f64) -> effectcraft_project::Layer {
+    let mut p = Project::default();
+    let comp = Comp::new(8, 8, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0; 3], width: 8, height: 8, pixel_aspect: 1.0 }));
+    let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (8, 8), None);
+    l.stretch = stretch;
+    l
+}
+
+/// #3396: at 133.3 % comp ticks -1 and 0 are both layer tick 0. The comp tick for layer time 0
+/// stays 0 (expressions read the comp time of it, so `time < 0` is not true there).
+#[test]
+fn comp_tick_for_keeps_the_plain_comp_time_when_it_maps_back() {
+    let l = stretched_layer(133.3);
+    assert_eq!(l.layer_time(Tick(-1)), Tick(0));
+    assert_eq!(l.layer_time(Tick(0)), Tick(0));
+    assert_eq!(crate::fx_host::comp_tick_for(&l, Tick(0)), Tick(0));
+}
+
+/// The comp tick reads layer time `lt` where some comp tick does, and never earlier.
+#[test]
+fn comp_tick_for_never_reads_before_the_layer_time() {
+    for stretch in [133.3, 100.0, 66.7] {
+        let l = stretched_layer(stretch);
+        for n in 1..500 {
+            let lt = Tick(n * 1_234_567);
+            assert!(l.layer_time(crate::fx_host::comp_tick_for(&l, lt)) >= lt, "stretch {stretch}, lt {lt:?}");
+        }
+    }
+}

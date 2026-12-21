@@ -185,10 +185,15 @@ impl EffectHost for FxHost<'_, '_, '_> {
 /// through the comp's time (its source, masks and keys). Under a fractional stretch
 /// [`Layer::comp_time`] and [`Layer::layer_time`] both truncate, so the plain round trip can come
 /// back a tick early and read the frame or Hold key before `lt` (#3396). Of the comp ticks next to
-/// it, this takes the one that comes back as `lt`, or else (a stretch under 100 %, where comp ticks
-/// are more than a layer tick apart) the first that comes back after it, never before.
-fn comp_tick_for(layer: &Layer, lt: Tick) -> Tick {
+/// it, this takes the plain `comp_time(lt)` when that comes back as `lt` (when several comp ticks
+/// do, as at 133.3 % around layer tick 0, expressions read the comp time of that one), else the one
+/// that does, or else (a stretch under 100 %, where comp ticks are more than a layer tick apart)
+/// the first that comes back after it, never before.
+pub(crate) fn comp_tick_for(layer: &Layer, lt: Tick) -> Tick {
     let c = layer.comp_time(lt);
+    if layer.layer_time(c) == lt {
+        return c;
+    }
     (-1..=2)
         .map(|d| Tick(c.0.saturating_add(d)))
         .filter_map(|t| layer.layer_time(t).0.checked_sub(lt.0).filter(|e| *e >= 0).map(|e| (e, t)))
