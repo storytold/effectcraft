@@ -1144,3 +1144,27 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #5006: Window ▸ `<panel>` is checked while the panel is loaded, also as a tab behind another
+/// in its group; choosing it then brings it to the front instead of closing it.
+#[test]
+fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.show_panel(PanelKind::Project);
+    app.show_panel(PanelKind::EffectControls);
+    assert!(app.ui.dock.is_open(PanelKind::Project) && !app.ui.dock.is_visible(PanelKind::Project), "Project is a background tab");
+    let checked = |app: &EffectcraftApp, command: &str, key: &str, value: &str| {
+        menu_items(app).into_iter().find(|i| i.id == command && i.params[key] == value).and_then(|i| i.checked)
+    };
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(true), "a loaded background tab is checked");
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.panel", "a background tab is brought forward, not closed");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert!(app.ui.dock.is_visible(PanelKind::Project), "it is the front tab now");
+    // On screen, choosing it closes it, as before (#1630).
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.closePanel");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
+}
