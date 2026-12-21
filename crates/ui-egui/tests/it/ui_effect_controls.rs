@@ -422,8 +422,14 @@ fn a_plain_click_on_an_effect_header_makes_delete_remove_that_effect() {
 
     // A loose mask point picked in the viewer (mask.new picks the last one), then a header.
     assert!(!h.state().session.state.selected_vertices.is_empty(), "a mask point is picked");
+    let doc = |h: &Harness<'_, EffectcraftApp>| {
+        let s = &h.state().session;
+        (s.revision, s.history.undo.len(), s.history.redo.len(), s.time())
+    };
+    let before = doc(&h);
     let at = header(&h, first);
     click(&mut h, at);
+    assert_eq!(doc(&h), before, "the click changes no document, history or time");
     assert_eq!(h.state().session.state.selected_props, vec![(lid, first)]);
     assert!(h.state().session.state.selected_vertices.is_empty(), "the click drops the mask point");
     h.state_mut().ui.focused = PanelKind::EffectControls;
