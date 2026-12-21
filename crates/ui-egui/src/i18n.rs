@@ -1093,7 +1093,7 @@ const SIMPLIFIED_CHINESE: &[(&str, &str, &str)] = &[
     ("effect.plugins.install", "Install Effect Plug-in Bundle (Folder)...", "安装效果插件包(文件夹)..."),
     ("effect.plugins.install", "Install Effect Plug-in...", "安装效果插件..."),
     ("prefs.open", "Plug-in Library...", "插件库..."),
-    ("layer.resetCameraPose", "Reset Camera Pose at Current Time", "将摄像机姿态重置到当前时间"),
+    ("layer.resetCameraPose", "Reset Camera Pose at Current Time", "在当前时间重置摄像机姿态"),
     ("file.importTimeline", "Timeline Interchange File...", "时间线交换文件..."),
 ];
 
@@ -2387,10 +2387,10 @@ const TRADITIONAL_CHINESE: &[(&str, &str, &str)] = &[
     ("layer.quickSetAnchor", "Bottom", "底部"),
     ("layer.quickSetAnchor", "Bottom Right", "右下"),
     ("layer.unprecompose", "Un-precompose", "取消預合成"),
-    ("effect.plugins.install", "Install Effect Plug-in Bundle (Folder)...", "安裝效果外掛套件(資料夾)..."),
-    ("effect.plugins.install", "Install Effect Plug-in...", "安裝效果外掛..."),
-    ("prefs.open", "Plug-in Library...", "外掛庫..."),
-    ("layer.resetCameraPose", "Reset Camera Pose at Current Time", "將攝影機姿態重設到目前時間"),
+    ("effect.plugins.install", "Install Effect Plug-in Bundle (Folder)...", "安裝效果外掛程式套件(資料夾)..."),
+    ("effect.plugins.install", "Install Effect Plug-in...", "安裝效果外掛程式..."),
+    ("prefs.open", "Plug-in Library...", "外掛程式庫..."),
+    ("layer.resetCameraPose", "Reset Camera Pose at Current Time", "在目前時間重設攝影機姿態"),
     ("file.importTimeline", "Timeline Interchange File...", "時間軸交換檔案..."),
 ];
 
