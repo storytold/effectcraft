@@ -32,11 +32,11 @@ impl FxHost<'_, '_, '_> {
             } else {
                 ctx.layer_to_comp(other).0 * Mat3::translate(vec2(origin[0], origin[1]))
             };
-            let (size, effect_to_comp) = if self.layer.switches.adjustment {
-                ([f64::from(ctx.comp.width), f64::from(ctx.comp.height)], Mat3::IDENTITY)
-            } else {
-                (ctx.effect_bounds(self.layer).0, ctx.effect_to_comp(self.layer))
-            };
+            // An adjustment layer's stack buffer is the comp below at origin 0: comp coordinates,
+            // with no offset. It still reports its own effect size, so `fit_layer` (which
+            // compares it with the layer size) adds no shift or scale.
+            let size = ctx.effect_bounds(self.layer).0;
+            let effect_to_comp = if self.layer.switches.adjustment { Mat3::IDENTITY } else { ctx.effect_to_comp(self.layer) };
             if effect_to_comp == source_to_comp {
                 return LayerPixels { buf, size };
             }

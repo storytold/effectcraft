@@ -1409,6 +1409,115 @@ fn set_channels_samples_a_transformed_shape_in_composition_space() {
     }
 }
 
+/// Set Channels followed by Echo places the shape through the receiver's parent chain at the
+/// echoed time, so a parent keyframe edited away from the rendered time must reach the key.
+#[test]
+fn set_channels_cache_key_follows_the_receiver_parent_at_echoed_times() {
+    let (mut p, cid, comp) = setup();
+    let later = Tick::from_seconds_f64(1.0);
+    let mut parent = build::layer(&mut p, &comp, "Parent", LayerSource::Null, (100, 100), None);
+    parent.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    parent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(later, Value::Vec3([0.0; 3]))];
+    let parent_id = parent.id;
+    let mut shape = build::layer(&mut p, &comp, "Source", LayerSource::Shape, (200, 100), None);
+    let mut next = p.next_id;
+    let mut ids = Ids(&mut next);
+    let rect = build::shape_rect(&mut ids, [40.0, 30.0], [0.0, 0.0], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0, 1.0, 1.0, 1.0]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    p.next_id = next;
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    shape.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    shape.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([110.0, 40.0, 0.0])), Keyframe::new(later, Value::Vec3([150.0, 40.0, 0.0]))];
+    shape.switches.video = false;
+    let shape_id = shape.id.0;
+
+    // Covers the shape at both times until the parent moves it away at time 0.
+    let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 100, 50);
+    receiver.parent = Some(parent_id);
+    receiver.props.prop_mut("transform/position").unwrap().value = Value::Vec3([125.0, 50.0, 0.0]);
+    add_effect(
+        &mut p,
+        &mut receiver,
+        "ec.channel.setchannels",
+        [100.0, 50.0],
+        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(0))],
+    );
+    add_effect(
+        &mut p,
+        &mut receiver,
+        "ec.time.echo",
+        [100.0, 50.0],
+        &[("echoTime", Value::Scalar(-1.0)), ("numberOfEchoes", Value::Scalar(1.0)), ("decay", Value::Scalar(1.0))],
+    );
+    p.comp_mut(cid).unwrap().layers = vec![receiver, shape, parent].into();
+
+    let cache = crate::LayerCache::default();
+    let before = render_cached(&p, cid, later, Some(&cache));
+    assert_same(&before, &render_cached(&p, cid, later, None), "echo of the placed source, cached versus uncached");
+    assert!(before.get(110, 40)[3] > 0.5, "the echoed frame shows the source at its earlier position");
+
+    let moved = p.comp_mut(cid).unwrap().layers.iter_mut().find(|l| l.id == parent_id).unwrap();
+    moved.props.prop_mut("transform/position").unwrap().keys[0].value = Value::Vec3([-200.0, 0.0, 0.0]);
+    let uncached = render_cached(&p, cid, later, None);
+    assert!(uncached.get(110, 40)[3] < 0.01, "the receiver no longer covers the source at the echoed time");
+    assert_same(&render_cached(&p, cid, later, Some(&cache)), &uncached, "a parent key edited away from the rendered time");
+}
+
+/// An adjustment layer smaller than the comp reports its own effect size with the source placed
+/// at comp coordinates: `fit_layer` then adds no shift or scale on top of the placement.
+#[test]
+fn set_channels_on_a_small_adjustment_layer_keeps_comp_coordinates() {
+    use effectcraft_effects::EffectHost;
+
+    for source in [0, 1, 2] {
+        let (mut p, cid, comp) = setup();
+        let mut shape = build::layer(&mut p, &comp, "Source", LayerSource::Shape, (200, 100), None);
+        let mut next = p.next_id;
+        let mut ids = Ids(&mut next);
+        let rect = build::shape_rect(&mut ids, [40.0, 30.0], [0.0, 0.0], 0.0);
+        let fill = build::shape_fill(&mut ids, [1.0, 1.0, 1.0, 1.0]);
+        let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+        p.next_id = next;
+        shape.props.sub_mut("contents").unwrap().children.push(group.into());
+        shape.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+        shape.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 40.0, 0.0]);
+        shape.switches.video = false;
+        let shape_id = shape.id.0;
+
+        let mut adjustment = solid(&mut p, &comp, [0.0, 0.0, 1.0], 100, 50);
+        adjustment.switches.adjustment = true;
+        add_effect(
+            &mut p,
+            &mut adjustment,
+            "ec.channel.setchannels",
+            [100.0, 50.0],
+            &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(source))],
+        );
+        p.comp_mut(cid).unwrap().layers = vec![adjustment, shape].into();
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+        let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+        let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None };
+        let pixels = match source {
+            0 => host.layer(shape_id, false),
+            1 => host.layer_masks(shape_id),
+            _ => host.layer(shape_id, true),
+        }
+        .unwrap();
+        assert_eq!(pixels.size, [100.0, 50.0], "mode {source}: the adjustment layer's own effect size");
+        // The 40×30 rectangle is centred on (150, 40) in the buffer's comp-aligned pixels.
+        let at = |x: f64, y: f64| {
+            let (px, py) = (x * pixels.buf.scale + pixels.buf.offset[0], y * pixels.buf.scale + pixels.buf.offset[1]);
+            pixels.buf.img.get(px.floor() as i64, py.floor() as i64)[3]
+        };
+        assert!(at(150.0, 40.0) > 0.99, "mode {source}: the source stays at its comp position");
+        assert!(at(100.0, 40.0) < 0.01, "mode {source}: nothing is shifted by the size difference");
+    }
+}
+
 #[test]
 fn set_matte_self_source_and_masks_precede_effects() {
     for source in [0, 1] {

@@ -64,6 +64,12 @@ impl Dependencies<'_> {
                                     // with the camera, independently of its world transform.
                                     hash_debug(self.h, &ctx.layer_to_comp(other).0);
                                     hash_debug(self.h, &ctx.effect_to_comp(layer));
+                                    // An owner that reads other times places the source through
+                                    // the parents and camera as they were then.
+                                    if self.other_times {
+                                        self.scene_animation(ctx, other)?;
+                                        self.scene_animation(ctx, layer)?;
+                                    }
                                 }
                                 self.layer(ctx, other)?;
                             }
