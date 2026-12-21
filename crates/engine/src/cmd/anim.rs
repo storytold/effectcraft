@@ -94,7 +94,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let explicit = p.get("prop").and_then(Value::as_u64).or_else(|| {
         let path = str_p(p, "path")?;
-        comp.layer(*targets.first()?)?.props.prop(path).map(|pr| pr.uid)
+        let l = comp.layer(*targets.first()?)?;
+        l.props.prop(&resolve_effect_path(l, path)).map(|pr| pr.uid)
     });
     // Keys copied from several layers, pasted onto as many layers: the first copied layer's keys
     // go to the first target and so on (else every target gets every copied property).
@@ -178,7 +179,7 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
         let l = comp.layer(*lid)?;
         let pr = match p.get("prop").and_then(Value::as_u64) {
             Some(u) => l.props.find(u),
-            None => l.props.prop(str_p(p, "path")?),
+            None => l.props.prop(&resolve_effect_path(l, str_p(p, "path")?)),
         }?;
         Some((*lid, pr))
     });

@@ -188,6 +188,28 @@ fn keys_of_one_puppet_pin_paste_back() {
     assert_eq!(p.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
 }
 
+/// The `path` a key listing returns for a pin's Position (`effects/ec.distort.puppet/...`) names that
+/// pin when pasting: the keys do not land back on the pin they were copied from.
+#[test]
+fn keys_paste_onto_the_pin_a_path_names() {
+    let (mut s, id) = setup();
+    let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let b = s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let pos = |s: &Session, pin: u64| layer(s, id).props.find_group(pin).unwrap().get("position").unwrap().clone();
+    let path_b = layer(&s, id).props.match_path_of(pos(&s, b).uid).unwrap();
+    assert!(path_b.starts_with("effects/ec.distort.puppet"), "{path_b}");
+    s.execute("keys.select", json!({"keys": [{"layer": id, "prop": pos(&s, a).uid, "time": 0}]})).unwrap();
+    let orig = pos(&s, a).keys[0].clone();
+    s.execute("keys.copy", json!({})).unwrap();
+    let one_second = Tick::from_seconds_f64(1.0);
+    s.set_time(one_second);
+    s.execute("keys.paste", json!({"layers": [id], "path": path_b})).unwrap();
+    assert_eq!(pos(&s, a).keys.len(), 1, "the source pin is left alone");
+    let pb = pos(&s, b);
+    assert_eq!(pb.keys.len(), 2);
+    assert_eq!(pb.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
+}
+
 #[test]
 fn puppet_pins_deform_and_undo() {
     let (mut s, id) = setup();
