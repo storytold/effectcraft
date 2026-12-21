@@ -72,8 +72,10 @@ shortcut. Favorites can also be cleared from the builder.
 
 Favorites are kept in `launcher.json` in the settings store and rank above other matches in
 every search; with an empty search the launcher lists the favorites grouped by kind. Each change
-merges against the current file, so sessions sharing a settings folder preserve each other's
-different fields, and a failed atomic batch restores only the launcher fields it changed.
+merges against the current file, so sequential non-overlapping writes from sessions sharing a
+settings folder preserve each other's different fields. Simultaneous writers that both read before
+either writes are not serialized and can overwrite one another. A failed atomic batch restores
+only the launcher fields it actually persisted.
 
 ## Commands
 

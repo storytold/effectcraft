@@ -284,6 +284,8 @@ fn user_preset_targets_are_checked_by_the_command_gate() {
     assert_eq!(settings["favorites"].as_array().map(Vec::len), Some(0), "the outside favorite is hidden while confined");
     let set = s.execute("quickLauncher.setSettings", json!({})).unwrap();
     assert_eq!(set["settings"]["favorites"].as_array().map(Vec::len), Some(0), "setSettings also hides the outside favorite");
+    assert!(s.execute("quickLauncher.setSettings", json!({"reset": true})).is_err(), "a confined reset can't remove hidden favorites");
+    assert_eq!(s.launcher.favorites.len(), 1, "the outside favorite survives the refused reset");
     assert!(s.launcher.favorites[0].shortcut.is_empty(), "no shortcut is saved for the refused favorite");
     let log = checked.lock().unwrap();
     assert!(log.iter().any(|(id, p)| id == "anim.applyPreset" && p["path"] == "../outside.ecpreset"), "{log:?}");

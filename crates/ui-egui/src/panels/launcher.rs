@@ -878,7 +878,7 @@ struct FavoriteView {
 #[derive(Clone, Debug)]
 enum SettingsAction {
     SetActivation(String),
-    SetFavoriteShortcut { index: usize, title: String, keys: String },
+    SetFavoriteShortcut { index: usize, title: String, keys: String, expected_target: Option<Value> },
     RemoveFavorite { target: Value, index: usize },
     SetMaxResults(usize),
     Close,
@@ -1075,7 +1075,8 @@ fn shortcut_editor_ui(
                             ShortcutTarget::Activation => *action = Some(SettingsAction::SetActivation(chord)),
                             ShortcutTarget::Favorite(index) => {
                                 let title = favorites.iter().find(|f| f.index == index).map(|f| f.name.clone()).unwrap_or_default();
-                                *action = Some(SettingsAction::SetFavoriteShortcut { index, title, keys: chord });
+                                *action =
+                                    Some(SettingsAction::SetFavoriteShortcut { index, title, keys: chord, expected_target: draft.favorite_target.clone() });
                             }
                         }
                         close = true;
@@ -1096,7 +1097,8 @@ fn shortcut_editor_ui(
                     app.auto.add_response("launcher.settings.editor.clear", &r, "Clear shortcut");
                     if r.clicked() {
                         let title = favorites.iter().find(|f| f.index == index).map(|f| f.name.clone()).unwrap_or_default();
-                        *action = Some(SettingsAction::SetFavoriteShortcut { index, title, keys: String::new() });
+                        *action =
+                            Some(SettingsAction::SetFavoriteShortcut { index, title, keys: String::new(), expected_target: draft.favorite_target.clone() });
                         close = true;
                     }
                 });
@@ -1262,8 +1264,12 @@ pub fn show_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
                 Err(e) => e.to_string(),
             });
         }
-        Some(SettingsAction::SetFavoriteShortcut { index, title, keys }) => {
-            match app.session.execute("quickLauncher.setFavoriteShortcut", json!({"index": index, "keys": keys})) {
+        Some(SettingsAction::SetFavoriteShortcut { index, title, keys, expected_target }) => {
+            let mut params = json!({"index": index, "keys": keys});
+            if let Some(target) = expected_target {
+                params["expectedTarget"] = target;
+            }
+            match app.session.execute("quickLauncher.setFavoriteShortcut", params) {
                 Ok(_) => {
                     next_message = Some(if keys.is_empty() { tr("Shortcut cleared.").to_string() } else { tr("Shortcut saved.").to_string() });
                     app.ui.status = format!("{title} {}", tr("shortcut saved"));

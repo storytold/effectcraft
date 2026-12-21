@@ -96,12 +96,16 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             let params = substitute(step.get("params").unwrap_or(&json!({})), results)?;
             s.execute_checked(id, params)
         };
-        let launcher_before_step = s.launcher.clone();
+        let persisted_before = crate::launcher::latest(s);
         match run(s, &results) {
             Ok(r) => {
-                launcher_touched.0 |= s.launcher.activation != launcher_before_step.activation;
-                launcher_touched.1 |= s.launcher.favorites != launcher_before_step.favorites;
-                launcher_touched.2 |= s.launcher.max_results != launcher_before_step.max_results;
+                // Only a persisted change counts: a read-only settings refresh updates the
+                // session copy but leaves disk untouched and must not be rolled back over
+                // another session's later edit.
+                let persisted_after = crate::launcher::latest(s);
+                launcher_touched.0 |= persisted_after.activation != persisted_before.activation;
+                launcher_touched.1 |= persisted_after.favorites != persisted_before.favorites;
+                launcher_touched.2 |= persisted_after.max_results != persisted_before.max_results;
                 results.push(r);
                 if undo_top(s) == top_before {
                     snap = s.project.clone();

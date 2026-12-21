@@ -215,6 +215,11 @@ impl Backend {
                     "quickLauncher.apply" => self.resolve_launcher_apply(c, &mut params)?,
                     "quickLauncher.favorite" => self.resolve_launcher_favorite(c, &mut params)?,
                     "quickLauncher.setFavoriteShortcut" => self.check_favorite_shortcut(c, &mut params)?,
+                    "quickLauncher.setSettings" if params.get("reset").and_then(Value::as_bool) == Some(true) => {
+                        return Err(Error::BadArgs(
+                            "`quickLauncher.setSettings`: `reset` is not available while file access is confined: it would remove favorites outside the allowed folders".into(),
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -350,6 +355,9 @@ impl Backend {
         let Some(obj) = params.as_object() else { return Ok(()) };
         let explicit = ["target", "effect", "textPreset", "builtinPreset", "userPreset"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
         if explicit {
+            if let Some(Ok(effectcraft_engine::launcher::Target::UserPreset(path))) = effectcraft_engine::launcher::Target::from_params(params) {
+                c.check(&path, Access::Read)?;
+            }
             return Ok(());
         }
         let Some(q) = obj.get("query").and_then(Value::as_str) else { return Ok(()) };
@@ -366,7 +374,12 @@ impl Backend {
     /// person could later trigger under the desktop's authority. The checked target rides along
     /// as `expectedTarget` so a concurrent favorite change rejects the write at execution.
     fn check_favorite_shortcut(&mut self, c: &Confinement, params: &mut Value) -> Result<()> {
-        let Some(index) = params.get("index").or_else(|| params.get("favorite")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else {
+        let Some(index) = params
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .or_else(|| params.get("favorite").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()))
+        else {
             return Ok(());
         };
         let target = self.favorite_target(index)?;

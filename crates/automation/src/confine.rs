@@ -158,6 +158,7 @@ const READS: &[(&str, &[&str])] = &[
     // Applies a user animation preset from this path (a serialized `target` with a user-preset
     // id is an absolute string and is checked by the general absolute-path rule).
     ("quickLauncher.apply", &["userPreset"]),
+    ("quickLauncher.favorite", &["userPreset"]),
 ];
 
 /// Commands that read some parameters (listed in [`READS`]) and write others.

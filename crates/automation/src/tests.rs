@@ -2391,6 +2391,11 @@ fn confined_quick_launcher_target_resolution_checks_the_clients_read_roots() {
         b.exec("quickLauncher.favorite", json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}})).is_err(),
         "an explicit relative favorite target is refused too"
     );
+    assert!(
+        b.exec("quickLauncher.favorite", json!({"userPreset": "../outside.ecpreset", "value": true})).is_err(),
+        "the named relative userPreset favorite selector is refused too"
+    );
+    assert!(b.exec("quickLauncher.setSettings", json!({"reset": true})).is_err(), "a confined reset can't remove hidden favorites");
     // A favorite wins over a competing query: only the checked favorite target is applied.
     assert_eq!(b.exec("quickLauncher.apply", json!({"favorite": 1, "query": "outside"})).unwrap()["name"], "Gaussian Blur");
     // Client visibility filtering runs before the requested result limit.
@@ -2598,4 +2603,12 @@ fn confined_bridge_search_filters_before_offset_and_preserves_candidates() {
     let candidates = wide["candidates"].as_array().cloned().unwrap_or_default();
     assert_eq!(candidates.len(), 2, "only the two visible favorites remain: {wide}");
     assert!(candidates.iter().all(|c| c["target"]["id"] != "../outside.ecpreset"), "{wide}");
+    // A malformed primary selector must not let the engine fall back to the favorite alias
+    // without this client's check, and a confined reset can't wipe hidden favorites.
+    assert!(
+        b.exec("quickLauncher.setFavoriteShortcut", json!({"index": "bad", "favorite": 0, "keys": ""})).is_err(),
+        "the alias selector clear is still authorized against the client's roots"
+    );
+    assert!(b.exec("quickLauncher.setSettings", json!({"reset": true})).is_err(), "bridge reset is refused while confined");
+    assert!(b.exec("quickLauncher.favorite", json!({"userPreset": "../outside.ecpreset", "value": true})).is_err());
 }

@@ -145,6 +145,9 @@ fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
         next.max_results = n;
     }
     if p.get("reset").and_then(Value::as_bool) == Some(true) {
+        if s.active_gate.is_some() {
+            return Err(bad(C, "`reset` is not available while file access is confined: it would remove favorites outside the allowed folders"));
+        }
         next = crate::launcher::Settings::default();
     }
     launcher::store_settings(s, &next)?;
