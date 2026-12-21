@@ -654,6 +654,23 @@ fn is_default_text_name(name: &str) -> bool {
 }
 
 impl Layer {
+    /// A text layer's Source Name, as the Timeline's Source Name column shows it (#5009): the name
+    /// the layer's Source Text `source_text` gives ([`text_layer_name`]), "Text" when that is
+    /// empty, whatever the layer is called. The caller passes the value as it shows at the current
+    /// time, expression included: a layer has no expression host to evaluate it with. `None` for a
+    /// layer that isn't a text layer.
+    pub fn text_source_name(&self, source_text: &Value) -> Option<String> {
+        if !matches!(self.source, LayerSource::Text) {
+            return None;
+        }
+        let name = match source_text {
+            Value::Text(d) => text_layer_name(&d.text),
+            Value::Str(txt) => text_layer_name(txt),
+            _ => String::new(),
+        };
+        Some(if name.is_empty() { "Text".to_string() } else { name })
+    }
+
     /// Whether this text layer's name follows its Source Text, whose first line gives the name
     /// `current` (see [`text_layer_name`]). Without a recorded state (an older project), a name
     /// that is empty, the text's own, or the default "Text"/"Text 2"… follows; any other name was

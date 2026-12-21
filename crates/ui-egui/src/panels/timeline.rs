@@ -1138,14 +1138,32 @@ fn reveal_matches(p: &Property, path_matches: &[&str], kind: &str) -> bool {
     }
 }
 
-/// The name shown for a layer: its name, or its source's name (Source Name column).
-fn display_name(app: &EffectcraftApp, l: &Layer) -> String {
-    if app.ui.timeline.source_name
-        && let Some(item) = l.source.item().and_then(|i| app.session.project.item(i))
-    {
-        return item.name.clone();
+/// The name shown for a layer: its name, or its source's name (Source Name column). A text
+/// layer's source is its text, as in After Effects: the column shows what the text says, whatever
+/// the layer is called (#5009). The Source Text is read through `ectx`: the Timeline's display
+/// context, so the freeze-values-during-playback preference holds the clock and caches the
+/// expression as it does for the property values.
+fn display_name(app: &EffectcraftApp, l: &Layer, ectx: Option<&EvalCtx<'_>>) -> String {
+    if app.ui.timeline.source_name {
+        if let Some(item) = l.source.item().and_then(|i| app.session.project.item(i)) {
+            return item.name.clone();
+        }
+        // The Source Text as the viewer shows it: its expression, when one is on, runs.
+        if let Some(ectx) = ectx
+            && let Some(source_text) = l.props.prop("text/sourceText")
+            && let Some(text) = l.text_source_name(&ectx.value(l, source_text))
+        {
+            return text;
+        }
     }
     l.name.clone()
+}
+
+/// The session's own evaluation context for `comp` at the current time, for the callers that have
+/// no Timeline display context (no panel is being drawn). `None` without an active comp.
+fn session_eval_ctx<'a>(app: &'a EffectcraftApp, comp: &'a Comp) -> Option<EvalCtx<'a>> {
+    let cid = app.session.active_comp_id()?;
+    Some(EvalCtx { expr: app.session.expr.as_deref(), ..EvalCtx::new(&app.session.project, cid, comp, app.session.time()) })
 }
 
 /// The timeline search (After Effects' search field): rows for the properties and groups of a
@@ -1258,7 +1276,7 @@ struct RowProjection {
     rows: Arc<Vec<Row>>,
 }
 
-fn timeline_rows(app: &EffectcraftApp, comp: &Arc<Comp>, ctx: &egui::Context) -> Arc<Vec<Row>> {
+fn timeline_rows(app: &EffectcraftApp, comp: &Arc<Comp>, ctx: &egui::Context, ectx: Option<&EvalCtx<'_>>) -> Arc<Vec<Row>> {
     let tl = &app.ui.timeline;
     let id = egui::Id::unique("timeline-row-projection");
     let project = Arc::downgrade(&app.session.project);
@@ -1276,7 +1294,7 @@ fn timeline_rows(app: &EffectcraftApp, comp: &Arc<Comp>, ctx: &egui::Context) ->
     {
         return prev.rows.clone();
     }
-    let rows = Arc::new(with_expr_rows(build_rows(app, comp), comp, tl, ctx));
+    let rows = Arc::new(with_expr_rows(build_rows_in(app, comp, ectx), comp, tl, ctx));
     // Text buffers can resize editors before a project edit. Selection-based reveals and
     // plug-in availability also change independently of the project.
     if eligible && !rows.iter().any(|r| matches!(r.kind, RowKind::Expr { .. })) && tl.layer_reveal.values().flatten().all(|kind| reveal_targets(kind).is_some())
@@ -1306,24 +1324,29 @@ fn timeline_rows_reuse_and_invalidation() {
     let comp = app.session.active_comp_arc().unwrap();
     let lid = comp.layers[0].id.0;
     app.ui.timeline.open_layers.clear();
-    let collapsed = timeline_rows(&app, &comp, &ctx);
+    let collapsed = timeline_rows(&app, &comp, &ctx, None);
     app.ui.timeline.scroll_y = 32.0;
-    assert!(Arc::ptr_eq(&collapsed, &timeline_rows(&app, &comp, &ctx)));
+    assert!(Arc::ptr_eq(&collapsed, &timeline_rows(&app, &comp, &ctx, None)));
     app.ui.timeline.open_layers.insert(lid);
     app.ui.timeline.layer_reveal.insert(lid, vec!["opacity".into()]);
-    let revealed = timeline_rows(&app, &comp, &ctx);
+    let revealed = timeline_rows(&app, &comp, &ctx, None);
     assert_eq!(revealed.len(), 2);
-    assert!(Arc::ptr_eq(&revealed, &timeline_rows(&app, &comp, &ctx)));
+    assert!(Arc::ptr_eq(&revealed, &timeline_rows(&app, &comp, &ctx, None)));
     app.ui.timeline.search = "no-such-property".into();
-    assert!(timeline_rows(&app, &comp, &ctx).is_empty());
+    assert!(timeline_rows(&app, &comp, &ctx, None).is_empty());
     app.ui.timeline.search.clear();
     app.session.execute("layer.newSolid", json!({"name":"Second","color":"#e04020","width":80,"height":80})).unwrap();
     let changed = app.session.active_comp_arc().unwrap();
-    assert_eq!(timeline_rows(&app, &changed, &ctx).len(), 3);
+    assert_eq!(timeline_rows(&app, &changed, &ctx, None).len(), 3);
 }
 
 /// Project the property tree into Timeline rows; explicit search takes precedence over collapse and shortcut reveals.
 fn build_rows(app: &EffectcraftApp, comp: &Comp) -> Vec<Row> {
+    build_rows_in(app, comp, session_eval_ctx(app, comp).as_ref())
+}
+
+/// [`build_rows`] with the context the search reads a text layer's Source Name through.
+fn build_rows_in(app: &EffectcraftApp, comp: &Comp, ectx: Option<&EvalCtx<'_>>) -> Vec<Row> {
     let tl = &app.ui.timeline;
     let search = tl.search.trim().to_lowercase();
     let mut rows = Vec::new();
@@ -1334,7 +1357,7 @@ fn build_rows(app: &EffectcraftApp, comp: &Comp) -> Vec<Row> {
         if !search.is_empty() {
             // Layers whose name or properties match; matching properties are revealed.
             let matches = search_rows(l, &search);
-            if matches.is_empty() && !display_name(app, l).to_lowercase().contains(&search) {
+            if matches.is_empty() && !display_name(app, l, ectx).to_lowercase().contains(&search) {
                 continue;
             }
             rows.push(Row { layer: l.id, depth: 0, kind: RowKind::Layer });
@@ -2422,7 +2445,22 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ruler_scrub(app, ui, g);
     column_header_icons(app, g);
     column_header_interact(app, ui, g);
-    let rows = timeline_rows(app, &comp, &g.ctx);
+    // One display context for the rows' values and the Source Name column: with the
+    // freeze-values-during-playback preference on, both read the held clock and cached results.
+    let snap_project = app.session.project.clone();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, g.rows_rect, g.time);
+    let ectx = EvalCtx {
+        project: &snap_project,
+        comp_id: cid,
+        comp: &comp,
+        time: display.time,
+        expr: display.expr(),
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    let rows = timeline_rows(app, &comp, &g.ctx, Some(&ectx));
     // Only property, group and expression rows need room for values; the next frame's outline
     // keeps it while there are any.
     let has_values = rows.iter().any(|r| !matches!(r.kind, RowKind::Layer));
@@ -2437,19 +2475,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     g.max_scroll = (total_h - g.rows_rect.height() + g.rh).max(0.0);
     g.rows = rows;
     reveal_scroll(app, g);
-    let snap_project = app.session.project.clone();
-    let display = crate::property_display::PropertyDisplay::new(app, ui, g.rows_rect, g.time);
-    let ectx = EvalCtx {
-        project: &snap_project,
-        comp_id: cid,
-        comp: &comp,
-        time: display.time,
-        expr: display.expr(),
-        footage: None,
-        property_overrides: &[],
-        media_overrides: &[],
-        reads: None,
-    };
     let mut rw = begin_rows(app, ui, tl);
     let g = &mut rw;
     marquee::prepare(app, ui, g);
@@ -2611,7 +2636,7 @@ fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &Eva
             indent: cw_name + 6.0 + 14.0 * row.depth as f32,
         };
         match &row.kind {
-            RowKind::Layer => layer_row(app, ui, g, &rc),
+            RowKind::Layer => layer_row(app, ui, g, &rc, ectx),
             RowKind::Group { .. } => group_row(app, ui, g, &rc),
             RowKind::Waveform { .. } => waveform_row(app, g, &rc),
             RowKind::Expr { .. } => expr_row(app, ui, g, &rc),
@@ -2621,13 +2646,13 @@ fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &Eva
 }
 
 /// A layer row: switches, label, name, cells and the layer bar.
-fn layer_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
+fn layer_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>) {
     layer_row_background(g, rc);
     layer_av_switches(app, ui, g, rc);
     layer_label_swatch(app, ui, g, rc);
     layer_number_and_cells(app, ui, g, rc);
     let (row_resp, name_x) = layer_twirl_and_icon(app, ui, g, rc);
-    layer_name(app, ui, g, rc, name_x);
+    layer_name(app, ui, g, rc, name_x, ectx);
     layer_row_actions(app, ui, g, rc, &row_resp);
     layer_switches(app, ui, g, rc);
     if app.ui.timeline.show_modes && rc.layer.source.is_av() {
@@ -3852,7 +3877,7 @@ fn layer_twirl_and_icon(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw,
 /// The layer name: the rename field or the (selected) name cell.
 /// Reserve space for source warnings so selection backgrounds and inline renaming cannot
 /// obscure the marker or its recovery tooltip.
-fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, name_x: f32) {
+fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, name_x: f32, ectx: &EvalCtx<'_>) {
     let t = g.tl.t;
     let ctx = g.tl.ctx.clone();
     let cw = &g.tl.cw;
@@ -3899,8 +3924,10 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     } else {
         // The selected layer's name sits in a light cell with dark text.
         let name_col = if is_sel { Color32::from_gray(0x16) } else { t.text };
+        // Evaluated once: a Source Text expression runs per call.
+        let name = display_name(app, layer, Some(ectx));
         if is_sel {
-            let g = lp.layout_no_wrap(display_name(app, layer), Tokens::ui(12.0), name_col);
+            let g = lp.layout_no_wrap(name.clone(), Tokens::ui(12.0), name_col);
             let cell = Rect::from_min_max(
                 pos2(name_rect.min.x - 3.0, r.min.y + 1.0),
                 pos2((name_rect.min.x + g.size().x + 4.0).max(name_rect.max.x).min(name_rect.max.x + 2.0), r.max.y - 1.0),
@@ -3908,7 +3935,7 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
             lp.rect_filled(cell, 0.0, SELECTED_NAME_BG);
         }
         let lpn = lp.with_clip_rect(name_rect.intersect(lp.clip_rect()));
-        lpn.text(pos2(name_rect.min.x, cy), Align2::LEFT_CENTER, display_name(app, layer), Tokens::ui(12.0), name_col);
+        lpn.text(pos2(name_rect.min.x, cy), Align2::LEFT_CENTER, name, Tokens::ui(12.0), name_col);
     }
 }
 
