@@ -231,7 +231,8 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
             if s == Src::Off {
                 return 0.0;
             }
-            // Keep the intensity gradient of a blurred transparent stroke (#5225).
+            // Keep the intensity gradient of a blurred transparent stroke (#5225). `pick` gets
+            // premultiplied colour here on purpose; only Hue and Saturation need straight colour.
             let color = if matches!(s, Src::Hue | Src::Saturation) { c } else { rgb };
             (pick(s, color, a) as f64 - 0.5) * 2.0 * m
         };

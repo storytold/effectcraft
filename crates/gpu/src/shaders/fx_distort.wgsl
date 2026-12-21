@@ -320,7 +320,8 @@ fn dst_turbulent(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- Displacement Map (distort2)
 
-// util::pick for a straight colour (source index in util::SRC_ORDER).
+// util::pick for a colour that is straight or premultiplied, depending on the caller (source
+// index in util::SRC_ORDER).
 fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
     switch s {
         case 0u: { return c.x; }
