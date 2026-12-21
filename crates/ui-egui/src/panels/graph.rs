@@ -518,11 +518,12 @@ fn auto_range(cs: &[Curve], speed: bool) -> (f64, f64) {
         lo = lo.min(0.0);
     }
     // A flat curve (all points equal, or a single point) still needs a drawable span, so it gets a
-    // full unit. Every other curve keeps its own span and gets only the precision floor: at very
-    // large values the span must stay wider than one f64 step, or the grid step and `hi - lo` lose
-    // all precision and the value grid stops advancing.
-    let floor = 1e-6_f64.max(lo.abs().max(hi.abs()) * 1e-9);
-    let min_span = if (hi - lo).abs() < 1e-9 { 1.0 } else { floor };
+    // full unit, or the precision floor when that is wider. Every other curve keeps its own span
+    // and gets only the precision floor: at very large values the span must stay wider than one
+    // f64 step, or the grid step and `hi - lo` lose all precision and the value grid stops
+    // advancing. The result always satisfies `valid_range`'s lower bound.
+    let floor = range_floor(lo, hi);
+    let min_span = if (hi - lo).abs() < 1e-9 { 1.0_f64.max(floor) } else { floor };
     if (hi - lo).abs() < min_span {
         hi = lo + min_span;
     }
@@ -566,15 +567,30 @@ pub(crate) fn plot_rect(area: Rect) -> Rect {
 /// most this many lines instead of looping forever.
 const MAX_GRID_LINES: usize = 512;
 
-/// A value range the graph can draw: finite endpoints, `hi > lo`, and a span between
-/// `max(1e-6, |v| * 1e-9)` and `1e12`. The lower bound follows f64's precision at the value, so
-/// repeated zooming at large values cannot make `hi - lo` smaller than one representable step
-/// (which used to stall the value grid).
+/// The narrowest drawable span for a range whose endpoints are near `lo` and `hi`:
+/// `max(1e-6, |v| * 1e-9)`. It follows f64's precision at the value, so repeated zooming at large
+/// values cannot make `hi - lo` smaller than one representable step (which used to stall the
+/// value grid).
+fn range_floor(lo: f64, hi: f64) -> f64 {
+    1e-6_f64.max(lo.abs().max(hi.abs()) * 1e-9)
+}
+
+/// The widest span the wheel and hand gestures can zoom out to.
+const MAX_NAV_SPAN: f64 = 1e12;
+
+/// A value range the graph can draw: finite endpoints, `hi > lo` and a span of at least
+/// [`range_floor`]. There is no upper bound here: a curve that is itself wider than
+/// [`MAX_NAV_SPAN`] is still drawn whole by Auto-zoom.
 pub(crate) fn valid_range(lo: f64, hi: f64) -> Option<(f64, f64)> {
     let span = hi - lo;
-    let mag = lo.abs().max(hi.abs());
-    let min_span = 1e-6_f64.max(mag * 1e-9);
-    (lo.is_finite() && hi.is_finite() && span.is_finite() && span >= min_span && span <= 1e12).then_some((lo, hi))
+    (lo.is_finite() && hi.is_finite() && span.is_finite() && span >= range_floor(lo, hi)).then_some((lo, hi))
+}
+
+/// A range a wheel or hand gesture may move to from `from`: drawable, and no wider than
+/// [`MAX_NAV_SPAN`] unless it is no wider than the range it starts from (a pan, or a zoom in on a
+/// curve that Auto-zoom framed wider than the cap).
+pub(crate) fn nav_range(from: (f64, f64), lo: f64, hi: f64) -> Option<(f64, f64)> {
+    valid_range(lo, hi).filter(|(l, h)| h - l <= MAX_NAV_SPAN.max(from.1 - from.0))
 }
 
 /// Wheel or pinch over the graph: Ctrl/Cmd+wheel (or a trackpad pinch) zooms the value axis
@@ -589,13 +605,13 @@ pub(crate) fn wheel_nav(app: &mut EffectcraftApp, ui: &egui::Ui, plot: Rect) {
         let y = ui.input(|i| i.pointer.hover_pos()).map_or(plot.center().y, |p| p.y);
         let v = lo + (plot.max.y - y) as f64 / plot.height().max(1.0) as f64 * span;
         let z = zoom.max(1e-4) as f64;
-        if let Some(range) = valid_range(v - (v - lo) / z, v + (hi - v) / z) {
+        if let Some(range) = nav_range((lo, hi), v - (v - lo) / z, v + (hi - v) / z) {
             app.ui.timeline.graph_auto_zoom = false;
             app.ui.timeline.graph_range = Some(range);
         }
     } else if scroll.y.abs() > 0.0 {
         let dv = scroll.y as f64 / plot.height().max(1.0) as f64 * span;
-        if let Some(range) = valid_range(lo + dv, hi + dv) {
+        if let Some(range) = nav_range((lo, hi), lo + dv, hi + dv) {
             app.ui.timeline.graph_auto_zoom = false;
             app.ui.timeline.graph_range = Some(range);
         }
@@ -603,7 +619,7 @@ pub(crate) fn wheel_nav(app: &mut EffectcraftApp, ui: &egui::Ui, plot: Rect) {
 }
 
 /// Draw the value grid lines and their labels, bounded even if a bad range reaches here.
-fn value_grid(pc: &egui::Painter, plot: Rect, (lo, hi): (f64, f64), pal: &GraphPalette, t: &Tokens) {
+fn value_grid(pc: &egui::Painter, plot: Rect, (lo, hi): (f64, f64), pal: &GraphPalette) {
     let span = hi - lo;
     let ymap = |v: f64| plot.max.y - ((v - lo) / span) as f32 * plot.height();
     let step = nice_step(span / 6.0);
@@ -614,7 +630,7 @@ fn value_grid(pc: &egui::Painter, plot: Rect, (lo, hi): (f64, f64), pal: &GraphP
         }
         let y = ymap(gv);
         pc.line_segment([pos2(plot.min.x, y), pos2(plot.max.x, y)], Stroke::new(1.0, pal.grid));
-        pc.text(pos2(plot.min.x + 4.0, y - 1.0), Align2::LEFT_BOTTOM, fmt(gv, step), Tokens::ui(10.0), t.text_faint);
+        pc.text(pos2(plot.min.x + 4.0, y - 1.0), Align2::LEFT_BOTTOM, fmt(gv, step), Tokens::ui(10.0), pal.label);
         gv += step;
     }
 }
@@ -661,7 +677,11 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     // A stored range can come from a project/UI state or the control channel; never draw a
     // non-finite or collapsed span, even if Auto-zoom is off.
     let (lo, hi) = valid_range(lo, hi).unwrap_or_else(|| valid_range(auto.0, auto.1).unwrap_or((0.0, 1.0)));
-    if app.ui.timeline.graph_auto_zoom && !dragging {
+    // The stored range is what wheel and hand navigation start from, so it must always be the
+    // range drawn: refresh it while Auto-zoom follows the curves, and whenever it is missing or
+    // was rejected above.
+    let stored_ok = app.ui.timeline.graph_range.is_some_and(|(l, h)| valid_range(l, h).is_some());
+    if (app.ui.timeline.graph_auto_zoom && !dragging) || !stored_ok {
         app.ui.timeline.graph_range = Some((lo, hi));
     }
     let span = hi - lo;
@@ -670,7 +690,7 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
 
     // Grid + value labels.
     let pc = p.with_clip_rect(plot);
-    value_grid(&pc, plot, (lo, hi), &pal, &t);
+    value_grid(&pc, plot, (lo, hi), &pal);
     if cs.is_empty() {
         p.text(
             plot.center(),
@@ -1028,7 +1048,8 @@ fn fit_selection(app: &mut EffectcraftApp, cs: &[Curve], tm: TMap, plot: Rect, s
         let fit = super::timeline::fit_pps(plot.width(), &comp);
         super::timeline::set_zoom(&mut app.ui.timeline, &comp, pps, fit, (t0 - span * 0.1).max(0.0), 0.0);
     }
-    let pad = ((v1 - v0) * 0.15).max(1.0);
+    // At least the precision floor, so the stored range stays drawable at large values.
+    let pad = ((v1 - v0) * 0.15).max(1.0).max(range_floor(v0, v1));
     app.ui.timeline.graph_auto_zoom = false;
     app.ui.timeline.graph_range = Some((v0 - pad, v1 + pad));
     let _ = tm;

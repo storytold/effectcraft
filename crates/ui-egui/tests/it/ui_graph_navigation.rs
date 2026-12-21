@@ -13,13 +13,18 @@ use serde_json::json;
 /// A 20 s comp with 41 rows (so the layer outline can scroll) and a keyframed Plate in the
 /// middle, with the Graph Editor open. Auto-zoom is left on so the tests can see it switch off.
 fn harness() -> Harness<'static, EffectcraftApp> {
+    harness_with([300.0, 720.0])
+}
+
+/// The same fixture with the Plate's two Rotation keys at `values`.
+fn harness_with(values: [f64; 2]) -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Nav", "width": 320, "height": 180, "frameRate": 30, "duration": 20})).unwrap();
     for i in 0..20 {
         s.execute("layer.newSolid", json!({"name": format!("Under {i}"), "color": "#406080"})).unwrap();
     }
     let layer = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#e04020", "width": 80, "height": 80})).unwrap()["layer"].as_u64().unwrap();
-    for (t, v) in [(2.0, 300.0), (6.0, 720.0)] {
+    for (t, v) in [(2.0, values[0]), (6.0, values[1])] {
         s.execute("prop.addKey", json!({"layer": layer, "path": "transform/rotation", "time": t, "value": v})).unwrap();
     }
     for i in 0..20 {
@@ -196,6 +201,65 @@ fn repeated_zoom_at_large_values_keeps_a_finite_span() {
     assert!(lo.is_finite() && hi.is_finite(), "the value range stays finite: {lo}..{hi}");
     assert!(hi > lo, "the value range stays ordered: {lo}..{hi}");
     assert!(hi - lo >= 0.019, "the span is bounded at this magnitude: {lo}..{hi}");
+}
+
+/// A flat curve far from zero is framed around its value: the one-unit span of a flat curve is
+/// narrower than f64 precision at 2e9, which `show` used to reject, drawing 0..1 instead.
+#[test]
+fn auto_zoom_frames_a_flat_curve_at_a_large_value() {
+    let h = harness_with([2e9, 2e9]);
+    let (lo, hi) = range(&h);
+    assert!(lo < 2e9 && 2e9 < hi, "the flat curve at 2e9 is inside the Auto-zoom range: {lo}..{hi}");
+    assert!(hi - lo >= 2.0, "the span is at least the precision floor at 2e9: {lo}..{hi}");
+}
+
+/// With Auto-zoom off, a missing or collapsed stored range is replaced by the range that is
+/// drawn, so a wheel gesture starts from what is on screen instead of doing nothing (collapsed)
+/// or jumping to 0..100 (missing).
+#[test]
+fn navigation_starts_from_the_drawn_range_when_the_stored_one_is_unusable() {
+    for stored in [None, Some((5.0, 5.0)), Some((f64::NAN, 10.0))] {
+        let mut h = harness();
+        h.state_mut().ui.timeline.graph_auto_zoom = false;
+        h.state_mut().ui.timeline.graph_range = stored;
+        h.run_steps(2);
+        let before = range(&h);
+        assert!(before.0 < 300.0 && 720.0 < before.1, "the curve is on screen for {stored:?}: {before:?}");
+        let at = plot(&h).center();
+        wheel(&mut h, at, vec2(0.0, 120.0), Modifiers::NONE);
+        let after = range(&h);
+        assert!((after.0 - before.0).abs() > 1.0, "a plain wheel pans from the drawn range for {stored:?}: {before:?} -> {after:?}");
+        assert!(
+            ((after.1 - after.0) - (before.1 - before.0)).abs() < 1e-6,
+            "the pan keeps the drawn span instead of starting from 0..100: {before:?} -> {after:?}"
+        );
+    }
+}
+
+/// A trackpad Alt+scroll keeps zooming time after Alt is released mid-gesture, as egui itself
+/// keeps the gesture's start modifiers; it must not turn into a value pan.
+#[test]
+fn trackpad_gesture_keeps_its_start_modifiers() {
+    let mut h = harness();
+    h.state_mut().ui.timeline.pps = Some(300.0);
+    h.state_mut().ui.timeline.start = 1.0;
+    h.state_mut().ui.timeline.graph_auto_zoom = false;
+    h.state_mut().ui.timeline.graph_range = Some((0.0, 800.0));
+    h.run_steps(2);
+    let at = plot(&h).center();
+    let before = (h.state().ui.timeline.pps.expect("pps"), range(&h));
+    let ev = |phase, delta, modifiers| Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers, phase, source: egui::MouseWheelSource::Trackpad };
+    h.event(Event::PointerMoved(at));
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.event(ev(egui::TouchPhase::Start, Vec2::ZERO, Modifiers::ALT));
+    h.step();
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.event(ev(egui::TouchPhase::Move, vec2(0.0, 200.0), Modifiers::NONE));
+    h.step();
+    h.step();
+    let pps = h.state().ui.timeline.pps.expect("time still zooms");
+    assert!(pps > before.0, "the gesture keeps zooming time after Alt is released: {} -> {pps}", before.0);
+    assert_eq!(range(&h), before.1, "the value range is untouched");
 }
 
 /// Auto-zoom keeps fitting a curve that changes by less than one unit: the flat-curve floor of a

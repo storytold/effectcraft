@@ -2859,26 +2859,51 @@ fn reveal_scroll(app: &mut EffectcraftApp, g: &Tl) {
     }
 }
 
+/// The modifiers a wheel gesture holds after `events` (its `MouseWheel` phases and modifiers, in
+/// order), given the `(modifiers, in_touch)` it held before. This mirrors egui's own latching: a
+/// trackpad gesture (`Start`, then `Move`s) keeps its start modifiers and only adds newly pressed
+/// ones, so letting go of Alt mid-gesture does not change it; a `Move` with no touch in progress (a
+/// discrete wheel) takes the event's modifiers; `End` and `Cancel` clear them.
+fn latch_wheel_modifiers(
+    mut state: Option<(egui::Modifiers, bool)>,
+    events: impl IntoIterator<Item = (egui::TouchPhase, egui::Modifiers)>,
+) -> Option<(egui::Modifiers, bool)> {
+    for (phase, m) in events {
+        state = match (phase, state) {
+            (egui::TouchPhase::Start, _) => Some((m, true)),
+            (egui::TouchPhase::Move, Some((held, true))) => Some((held | m, true)),
+            (egui::TouchPhase::Move, _) => Some((m, false)),
+            (egui::TouchPhase::End | egui::TouchPhase::Cancel, _) => None,
+        };
+    }
+    state
+}
+
 /// The modifiers of the wheel gesture in progress. egui keeps the modifiers each (smoothed)
 /// wheel gesture started with; using the live keys instead would turn the tail of an Alt+wheel
 /// into a graph pan as soon as Alt is released while the wheel is still settling.
 fn wheel_modifiers(ui: &egui::Ui) -> Option<egui::Modifiers> {
     let id = egui::Id::unique("timeline-wheel-modifiers");
-    let latest = ui.input(|i| {
-        i.events.iter().rev().find_map(|e| match e {
-            egui::Event::MouseWheel { modifiers, .. } => Some(*modifiers),
-            _ => None,
-        })
+    let held = if ui.input(|i| i.is_scrolling()) { ui.ctx().data(|d| d.get_temp::<(egui::Modifiers, bool)>(id)) } else { None };
+    let events = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { modifiers, phase, .. } => Some((*phase, *modifiers)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     });
-    if let Some(m) = latest {
-        ui.ctx().data_mut(|d| d.insert_temp(id, m));
-        Some(m)
-    } else if ui.input(|i| i.is_scrolling()) {
-        ui.ctx().data(|d| d.get_temp::<egui::Modifiers>(id))
-    } else {
-        ui.ctx().data_mut(|d| d.remove::<egui::Modifiers>(id));
-        None
-    }
+    let state = latch_wheel_modifiers(held, events);
+    ui.ctx().data_mut(|d| match state {
+        Some(s) => {
+            d.insert_temp(id, s);
+        }
+        None => {
+            d.remove::<(egui::Modifiers, bool)>(id);
+        }
+    });
+    state.map(|(m, _)| m)
 }
 
 /// Mouse wheel and pinch over the rows: zoom time or scroll.
@@ -2909,8 +2934,10 @@ fn wheel_zoom_scroll(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
                 return;
             }
         }
-        // Ctrl/Cmd+wheel and a trackpad pinch reach egui as a zoom factor rather than a scroll
-        // (#428); like Alt+wheel they zoom time.
+        // Outside the Graph Editor's plot (the layer outline, or any row when the Graph Editor
+        // is closed), Ctrl/Cmd+wheel and a trackpad pinch reach egui as a zoom factor rather
+        // than a scroll (#428); like Alt+wheel they zoom time. Over the plot a pinch zooms the
+        // value axis instead (handled above); only Alt+wheel zooms time there.
         let pinch = ui.input(|i| i.zoom_delta()) as f64;
         let at_x = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x).unwrap_or(graph_x0);
         if (pinch - 1.0).abs() > 1e-4 {
@@ -5161,7 +5188,7 @@ fn hand_tool_pan(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) {
             let (lo, hi) = app.ui.timeline.graph_range.unwrap_or((0.0, 100.0));
             let span = (hi - lo).max(1e-9);
             let dv = delta.y as f64 / plot.height().max(1.0) as f64 * span;
-            if let Some(range) = super::graph::valid_range(lo + dv, hi + dv) {
+            if let Some(range) = super::graph::nav_range((lo, hi), lo + dv, hi + dv) {
                 app.ui.timeline.graph_auto_zoom = false;
                 app.ui.timeline.graph_range = Some(range);
             }
