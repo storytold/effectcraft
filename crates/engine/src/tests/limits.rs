@@ -96,6 +96,27 @@ fn a_project_whose_id_counter_is_exhausted_is_refused_and_the_session_carries_on
 }
 
 #[test]
+fn a_project_whose_counter_passed_the_limit_is_not_written_to_a_file() {
+    // Loading accepts a counter up to the limit, so the save must refuse one past it: the file
+    // would not open again.
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    let path = tmp("counter-saved.ecproj");
+    let _ = std::fs::remove_file(&path);
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID;
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s.project.next_id, limits::MAX_NEXT_ID);
+    std::fs::remove_file(&path).unwrap();
+
+    s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 8, "height": 8})).unwrap();
+    assert!(s.project.next_id > limits::MAX_NEXT_ID);
+    let e = s.execute("file.saveAs", json!({"path": path})).unwrap_err();
+    assert!(e.to_string().contains("can't be saved"), "{e}");
+    assert!(!std::path::Path::new(&path).exists(), "no file is written");
+}
+
+#[test]
 fn a_project_within_the_limits_opens_unchanged() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 24, "duration": 2})).unwrap();

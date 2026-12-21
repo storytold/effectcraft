@@ -32,7 +32,7 @@ pub const ADAPTIVE_SAMPLE_LIMIT: (u32, u32) = (16, 256);
 /// 2³² below `u64::MAX`, so even after loading a project at the limit there is room for four
 /// billion more ids, far beyond what any edit session allocates. A file whose ids or counter go
 /// past it is refused rather than letting the counter overflow or wrap to ids already in use
-/// (#1251).
+/// (#1251). Saving refuses a counter past it too, so a saved file always opens again.
 pub const MAX_NEXT_ID: u64 = u64::MAX - (1 << 32);
 
 /// A width or height from 1 to [`MAX_SIZE`].
@@ -286,6 +286,22 @@ mod tests {
         // The last id that leaves the counter at the limit still opens.
         let p = crate::Project::from_json(&text(MAX_NEXT_ID - 1)).unwrap();
         assert_eq!(p.next_id, MAX_NEXT_ID);
+    }
+
+    #[test]
+    fn a_project_whose_counter_passed_the_limit_is_not_saved() {
+        // Loaded at the limit, the next new id takes the counter past it: that project must not
+        // be written to a file loading would refuse.
+        let text = saved(|_, l| l.id = crate::LayerId(MAX_NEXT_ID - 1));
+        let mut p = crate::Project::from_json(&text).unwrap();
+        assert_eq!(p.next_id, MAX_NEXT_ID);
+        // Exactly at the limit: saved, and the file opens again.
+        let file = p.to_file_json().unwrap();
+        assert_eq!(crate::Project::from_json(&file).unwrap().next_id, MAX_NEXT_ID);
+        p.alloc();
+        for e in [p.to_file_json().unwrap_err(), p.to_file_json_with_view(&crate::SavedView::default(), true).unwrap_err()] {
+            assert!(e.to_string().contains("can't be saved") && e.to_string().contains("ids"), "{e}");
+        }
     }
 
     #[test]

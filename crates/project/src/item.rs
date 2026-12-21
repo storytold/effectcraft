@@ -271,8 +271,9 @@ impl Project {
     }
     /// The project file's text: the project with the version that wrote it (`savedBy`), checked
     /// to read back, so a save never writes a file that can't be opened. Values JSON can't hold
-    /// (NaN or infinity, written as `null`, and nesting too deep to parse) are refused on every
-    /// save; debug builds also read the text back.
+    /// (NaN or infinity, written as `null`, and nesting too deep to parse) and an id counter past
+    /// [`limits::MAX_NEXT_ID`] (which loading refuses) are refused on every save; debug builds
+    /// also read the text back.
     pub fn to_file_json(&self) -> Result<String, ProjectError> {
         self.to_file_json_with_view(&SavedView::default(), false)
     }
@@ -283,6 +284,15 @@ impl Project {
             return Err(ProjectError::Invalid(format!(
                 "the project can't be saved: it holds a value a project file can't store (project schema {} is newer than this version supports ({SCHEMA_VERSION}))",
                 self.schema
+            )));
+        }
+        // Loading refuses a counter past the limit, so a file written with one could not be opened
+        // again (a project loaded at the limit passes it with its next new id).
+        if self.next_id > limits::MAX_NEXT_ID {
+            return Err(ProjectError::Invalid(format!(
+                "the project can't be saved: its ids reach {}, past the largest a project file can hold ({})",
+                self.next_id,
+                limits::MAX_NEXT_ID
             )));
         }
         #[derive(Serialize)]
