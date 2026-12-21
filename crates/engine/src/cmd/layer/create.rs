@@ -1,6 +1,6 @@
 use super::{
     EngineError, Ids, ItemId, ItemKind, Justify, KV, Label, Layer, LayerId, LayerSource, Project, Result, Session, Solid, TextDoc, Tick, Value, b_p, bad,
-    build, comp_id, f_p, json, limits, str_p, uint_of, uint_p, whole_u64,
+    build, comp_id, f_p, item_p, json, limits, str_p, uint_p, whole_u64,
 };
 
 pub(crate) fn color_p(p: &Value, k: &str) -> Option<[f32; 3]> {
@@ -348,11 +348,7 @@ fn set_anchor(l: &mut Layer, pos: Option<[f64; 2]>) {
 
 pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let item = match p.get("item") {
-        Some(v @ Value::Number(_)) => ItemId(uint_of(Some(v), "item")?.unwrap_or(0)),
-        Some(Value::String(name)) => s.project.find_by_name(name).map(|i| i.id).ok_or_else(|| bad("layer.addItem", format!("no item `{name}`")))?,
-        _ => *s.state.project_selection.first().ok_or_else(|| bad("layer.addItem", "missing `item`"))?,
-    };
+    let item = item_p(s, p, "item")?.or_else(|| s.state.project_selection.first().copied()).ok_or_else(|| bad("layer.addItem", "missing `item`"))?;
     if s.project.comp_contains(item, cid) {
         return Err(bad("layer.addItem", "a composition can't contain itself"));
     }

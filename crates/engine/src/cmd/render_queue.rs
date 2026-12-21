@@ -64,7 +64,7 @@ fn item_indices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<usize>> {
     let q = &s.project.render_queue;
     let mut out: Vec<usize> = Vec::with_capacity(ids.len().min(q.len()));
     for id in ids {
-        let id = id.as_u64().ok_or_else(|| bad(cmd, "items: [id, …]"))?;
+        let id = uint_of(Some(id), "items")?.ok_or_else(|| bad(cmd, "items: [id, …]"))?;
         let i = q.iter().position(|it| it.id == id).ok_or_else(|| bad(cmd, format!("no render queue item {id}")))?;
         if !out.contains(&i) {
             out.push(i);

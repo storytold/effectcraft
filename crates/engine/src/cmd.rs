@@ -168,8 +168,9 @@ pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection};
 pub use file_more::interpretation_targets;
 pub use layer_menu::{mask_bounds, mask_shape_check, mask_shape_preview, mask_shape_target};
 pub(crate) use params::{
-    b_p, bad, check_merge, comp_id, f_p, fit, frontend, id_ref, int_p, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path,
-    resolve_layer, resolve_layers_skipping, selectable, selected_leaf_props, str_p, time_p, uint_fit, uint_of, uint_p, unlocked, visible_p,
+    b_p, bad, check_merge, comp_id, f_p, fit, frontend, given_items, id_ref, int_p, item_ids, item_p, layer_mut, layer_p, layers_or, layers_p, merge_p,
+    popup_options, resolve_effect_path, resolve_layer, resolve_layers_skipping, selectable, selected_leaf_props, str_p, time_p, uint_fit, uint_of, uint_p,
+    unlocked, visible_p,
 };
 pub use params::{inexact_decimal_hint, match_path_of, whole_i64, whole_u64};
 pub use prop::key_comp_time;

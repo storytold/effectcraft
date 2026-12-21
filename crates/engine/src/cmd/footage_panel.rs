@@ -9,7 +9,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, comp_id, f_p, int_p};
+use super::{CommandSpec, always, bad, comp_id, f_p, int_p, item_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// What the Footage panel shows (source time).
@@ -25,12 +25,10 @@ pub struct FootageView {
 }
 
 fn footage_item(s: &Session, p: &Value, cmd: &str) -> Result<ItemId> {
-    let id = match p.get("item") {
-        Some(Value::Number(n)) => n.as_u64().map(ItemId),
-        Some(Value::String(name)) => s.project.find_by_name(name).map(|i| i.id),
-        _ => s.state.footage_panel.as_ref().map(|f| f.item).or_else(|| s.state.project_selection.first().copied()),
-    }
-    .ok_or_else(|| bad(cmd, "no footage: pass `item` or open one in the Footage panel"))?;
+    let id = item_p(s, p, "item")?
+        .or_else(|| s.state.footage_panel.as_ref().map(|f| f.item))
+        .or_else(|| s.state.project_selection.first().copied())
+        .ok_or_else(|| bad(cmd, "no footage: pass `item` or open one in the Footage panel"))?;
     match s.project.item(id).map(|i| &i.kind) {
         Some(ItemKind::Footage(f)) if f.kind != effectcraft_project::FootageKind::Data => Ok(id),
         Some(ItemKind::Solid(_)) => Ok(id),

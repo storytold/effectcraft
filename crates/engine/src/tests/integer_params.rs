@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 
+use super::stubs::MockImporter;
 use crate::cmd::{int_p, uint_p, whole_i64, whole_u64};
 use effectcraft_project::{ItemId, ItemKind};
 
@@ -314,14 +315,19 @@ fn opacity_uid(s: &Session, layer: u64) -> u64 {
     s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props.prop("transform/opacity").unwrap().uid
 }
 
-/// `newComp` takes the import and never reads `index`, so one it cannot read is no reason to refuse.
+/// `newComp` takes the import and never reads `index`, so one it cannot read is no reason to
+/// refuse; inserting into the open comp reads it, and refuses before anything is imported.
 #[test]
 fn import_into_a_new_comp_does_not_read_the_index() {
     let (mut s, _) = project();
-    let params = json!({"paths": ["missing.png"], "addToComp": true, "newComp": true, "index": 2.5});
-    if let Err(EngineError::BadParams { msg, .. }) = s.execute("file.import", params) {
-        assert!(!msg.contains("index"), "{msg}");
-    }
+    s.importer = Some(std::sync::Arc::new(MockImporter));
+    let call = |new_comp: bool| json!({"paths": ["mock.mov"], "addToComp": true, "newComp": new_comp, "index": 2.5});
+    let comp = s.active_comp_id();
+    s.execute("file.import", call(true)).unwrap();
+    assert_ne!(s.active_comp_id(), comp, "the footage went into a comp of its own");
+    let items = s.project.items.len();
+    refused(&mut s, "file.import", call(false), "index");
+    assert_eq!(s.project.items.len(), items, "nothing was imported");
 }
 
 /// A page past `u32` is refused, not wrapped to another page (`4294967297` would read as page 1).
@@ -432,4 +438,92 @@ fn essential_properties_added_at_the_largest_index_are_appended() {
     s.state.selected_props = uids.iter().map(|u| (l, *u)).collect();
     let r = s.execute("essential.addProperty", json!({"index": u64::MAX})).unwrap();
     assert_eq!(r["controls"].as_array().unwrap().len(), 2, "{r}");
+}
+
+/// The proxy commands read item ids like the footage commands: `2.0` is 2, and a value that is not
+/// an id is refused, not dropped or replaced by the selection.
+#[test]
+fn proxy_item_ids_are_refused_not_dropped() {
+    let (mut s, _) = project();
+    s.importer = Some(std::sync::Arc::new(MockImporter));
+    let ids: Vec<u64> = ["a.mov", "b.mov"].iter().map(|f| s.execute("file.import", json!({"paths": [f]})).unwrap()["items"][0].as_u64().unwrap()).collect();
+    let (a, b) = (ids[0], ids[1]);
+    s.execute("file.setProxy", json!({"items": [a as f64, b], "path": "p.mov"})).unwrap();
+    let has_proxy = |s: &Session, id: u64| s.project.item(ItemId(id)).unwrap().proxy.is_some();
+    assert!(has_proxy(&s, a) && has_proxy(&s, b));
+    s.state.project_selection = vec![ItemId(a), ItemId(b)];
+    let before = s.project.clone();
+    for id in ["file.setProxyNone", "file.useProxy", "file.interpretProxy"] {
+        for (key, value) in [("items", json!([2.5, b])), ("items", json!([b, null])), ("item", json!(2.5)), ("item", json!(true))] {
+            let mut params = json!({});
+            params[key] = value;
+            refused(&mut s, id, params, key);
+        }
+    }
+    assert_eq!(s.project, before);
+    let r = s.execute("file.interpretProxy", json!({"items": [a as f64, b], "invertAlpha": true})).unwrap();
+    assert_eq!(r["items"], json!([a, b]));
+}
+
+/// Every other command that takes a project item id reads `2.0` as 2, and refuses a value it
+/// cannot read instead of acting on the selected item.
+#[test]
+fn project_item_ids_never_fall_back_to_the_selection() {
+    let (mut s, _) = project();
+    s.importer = Some(std::sync::Arc::new(MockImporter));
+    let clip = s.execute("file.import", json!({"paths": ["a.mov"]})).unwrap()["items"][0].as_u64().unwrap();
+    let other = s.execute("file.import", json!({"paths": ["b.mov"]})).unwrap()["items"][0].as_u64().unwrap();
+    s.state.project_selection = vec![ItemId(other)];
+    let before = s.project.clone();
+    for (id, params) in [
+        ("project.rename", json!({"item": 2.5, "name": "x"})),
+        ("project.rename", json!({"item": true, "name": "x"})),
+        ("project.delete", json!({"items": other})),
+        ("project.setComment", json!({"items": 2.5, "comment": "x"})),
+        ("project.select", json!({"items": clip})),
+        ("footage.open", json!({"item": true})),
+        ("item.metadata", json!({"item": 2.5})),
+        ("layer.addItem", json!({"item": true})),
+        ("layer.replaceSource", json!({"item": true})),
+        ("layer.newModel", json!({"item": true})),
+    ] {
+        assert!(s.execute(id, params.clone()).is_err(), "{id} {params}");
+        assert_eq!(s.project, before, "{id} {params}");
+        assert_eq!(s.state.project_selection, [ItemId(other)], "{id} {params}");
+    }
+    let double = clip as f64;
+    s.execute("project.rename", json!({"item": double, "name": "Hero"})).unwrap();
+    assert_eq!(s.project.item(ItemId(clip)).unwrap().name, "Hero");
+    assert_eq!(s.execute("item.metadata", json!({"item": double})).unwrap(), s.execute("item.metadata", json!({"item": clip})).unwrap());
+    s.execute("footage.open", json!({"item": double})).unwrap();
+    assert_eq!(s.state.footage_panel.as_ref().unwrap().item, ItemId(clip));
+    let layer = s.execute("layer.addItem", json!({"item": double})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.replaceSource", json!({"layers": [layer], "item": other as f64})).unwrap();
+}
+
+/// Set First Vertex counts the vertices of the path shown now, not the static value an animated
+/// path leaves behind.
+#[test]
+fn set_first_vertex_counts_the_vertices_of_an_animated_path() {
+    let (mut s, layer) = project();
+    s.execute("mask.new", json!({"layer": layer, "vertices": [[0, 0], [20, 0], [20, 20], [0, 20]], "closed": true})).unwrap();
+    let mask = first_mask(&s, layer);
+    s.execute("prop.addKey", json!({"layer": layer, "path": "masks/#1/path", "time": 0.0})).unwrap();
+    let call = |index: u64| json!({"layer": layer, "mask": mask, "index": index});
+    // Fewer vertices than the static value: an index past the shown path is refused.
+    s.execute("mask.deleteVertices", json!({"vertices": [{"layer": layer, "mask": mask, "index": 3}]})).unwrap();
+    assert!(s.execute("path.setFirstVertex", call(3)).is_err());
+    // More vertices than the static value: an added one can be the first.
+    s.execute("mask.insertVertex", json!({"layer": layer, "mask": mask, "segment": 0})).unwrap();
+    s.execute("mask.insertVertex", json!({"layer": layer, "mask": mask, "segment": 0})).unwrap();
+    let vertices = |s: &Session| {
+        let l = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap();
+        match l.props.sub("masks").unwrap().groups().next().unwrap().get("path").unwrap().value_at(l.layer_time(s.time())) {
+            effectcraft_keyframe::Value::Path(p) => p.vertices,
+            other => panic!("{other:?}"),
+        }
+    };
+    let before = vertices(&s);
+    s.execute("path.setFirstVertex", call(4)).unwrap();
+    assert_eq!(vertices(&s).first(), before.get(4));
 }

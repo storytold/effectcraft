@@ -168,6 +168,27 @@ pub(crate) fn check_merge(cmd: &str, p: &Value) -> Result<()> {
     }
 }
 
+/// `items`, else `item`: the first of the two that is not left out (or `null`), with its key.
+pub(crate) fn given_items(p: &Value) -> Option<(&'static str, &Value)> {
+    ["items", "item"].into_iter().find_map(|k| p.get(k).filter(|v| !v.is_null()).map(|v| (k, v)))
+}
+
+/// The entries of an `items` list of project item ids: each takes `2` and `2.0`; anything else
+/// (`null` too) is refused rather than left out.
+pub(crate) fn item_ids(a: &[Value]) -> Result<Vec<ItemId>> {
+    a.iter().map(|e| uint_of(Some(e), "items")?.map(ItemId).ok_or_else(|| bad("", "`items` is a list of item ids, not null"))).collect()
+}
+
+/// Key `k` of `p` as one project item: an id (`2` or `2.0`) or a name. `Ok(None)` when it is left
+/// out (or `null`), so the command's default applies; anything else is refused, as is a name no
+/// item has. Whether an id names an item is for the caller to check.
+pub(crate) fn item_p(s: &Session, p: &Value, k: &str) -> Result<Option<ItemId>> {
+    match p.get(k) {
+        Some(Value::String(name)) => s.project.find_by_name(name).map(|i| Some(i.id)).ok_or_else(|| bad("", format!("no item `{name}`"))),
+        v => Ok(uint_of(v, k)?.map(ItemId)),
+    }
+}
+
 /// `comp`: item id or name (an all-digit string that names no comp is taken as an id, as MCP
 /// clients often send numbers as strings); default the active comp.
 pub(crate) fn comp_id(s: &Session, p: &Value) -> Result<ItemId> {

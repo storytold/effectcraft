@@ -7,7 +7,7 @@ use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, str_p};
+use super::{CommandSpec, always, b_p, bad, f_p, item_p, str_p};
 use crate::{EngineError, Result, Session, cmd, media_browser as mb, query};
 
 // Progress
@@ -139,17 +139,9 @@ fn file_info(s: &mut Session, p: &Value) -> Result<Value> {
 
 // Metadata
 
-fn item_ref(s: &Session, p: &Value) -> Option<ItemId> {
-    match p.get("item") {
-        Some(Value::Number(n)) => n.as_u64().map(ItemId),
-        Some(Value::String(name)) => s.project.items.values().find(|i| &i.name == name).map(|i| i.id),
-        _ => s.state.project_selection.first().copied(),
-    }
-}
-
 fn metadata(s: &mut Session, p: &Value) -> Result<Value> {
     let project = mb::project_metadata(&s.project, s.path.as_deref());
-    let item = match item_ref(s, p) {
+    let item = match item_p(s, p, "item")?.or_else(|| s.state.project_selection.first().copied()) {
         Some(id) => Some(mb::item_metadata(&s.project, s.project.item(id).ok_or_else(|| bad("item.metadata", format!("no item {}", id.0)))?)),
         None => None,
     };

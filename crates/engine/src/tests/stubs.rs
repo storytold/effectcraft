@@ -236,7 +236,7 @@ impl Exporter for MockExporter {
     }
 }
 
-struct MockImporter;
+pub(super) struct MockImporter;
 
 impl Importer for MockImporter {
     fn probe(&self, path: &str) -> Result<Footage, String> {

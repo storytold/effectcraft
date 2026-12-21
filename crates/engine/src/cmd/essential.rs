@@ -18,7 +18,7 @@ use effectcraft_project::{GroupKind, ItemId, ItemKind, LayerId, LayerSource, Par
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, has_comp, layer_p, selected_leaf_props, str_p, uint_fit, uint_p};
+use super::{CommandSpec, b_p, bad, comp_id, has_comp, item_p, layer_p, selected_leaf_props, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// Format id written into template manifests.
@@ -644,12 +644,7 @@ fn set_override(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, src) = instance(s, p, C)?;
     let control = control_p(s, src, p, C)?;
     let uid = master_uid(s, cid, lid, control).ok_or_else(|| bad(C, format!("no control {control} on this instance")))?;
-    if let Some(item) = p.get("item") {
-        let item = match item {
-            Value::Number(n) => ItemId(n.as_u64().unwrap_or(0)),
-            Value::String(name) => s.project.find_by_name(name).map(|i| i.id).ok_or_else(|| bad(C, format!("no item `{name}`")))?,
-            _ => return Err(bad(C, "`item` is an item id or name")),
-        };
+    if let Some(item) = item_p(s, p, "item")? {
         if !matches!(s.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_video) {
             return Err(bad(C, "replacement media must be footage with video"));
         }

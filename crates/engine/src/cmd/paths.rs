@@ -482,11 +482,22 @@ fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("path.setFirstVertex", "select one mask vertex"))?,
     };
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
+    let t = s.time();
     s.edit("Set First Vertex", None, |proj, st| {
         let l = layer_mut(proj, cid, v.layer)?;
+        let lt = l.layer_time(t);
         let g = l.props.sub_mut("masks").and_then(|m| m.find_group_mut(v.mask)).ok_or_else(|| bad("path.setFirstVertex", "no such mask"))?;
         let k = v.index;
-        let mut err = None;
+        // The index names a vertex of the path shown now. On an animated path that is a key's
+        // path; the static value is not kept up to date.
+        if let Some(KV::Path(sp)) = g.get("path").map(|p| p.value_at(lt)) {
+            if !sp.closed {
+                return Err(bad("path.setFirstVertex", "open paths always start at their first vertex"));
+            }
+            if k >= sp.vertices.len() {
+                return Err(bad("path.setFirstVertex", format!("no vertex {k} (the path has {})", sp.vertices.len())));
+            }
+        }
         map_path(g, &|sp| {
             if k < sp.vertices.len() && sp.closed {
                 sp.vertices.rotate_left(k);
@@ -496,16 +507,6 @@ fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.out_tangents.rotate_left(k.min(n));
             }
         });
-        if let Some(KV::Path(sp)) = g.get("path").map(|p| &p.value) {
-            if !sp.closed {
-                err = Some(bad("path.setFirstVertex", "open paths always start at their first vertex"));
-            } else if k >= sp.vertices.len() {
-                err = Some(bad("path.setFirstVertex", format!("no vertex {k} (the path has {})", sp.vertices.len())));
-            }
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
         st.selected_vertices = vec![VertexRef { index: 0, ..v }];
         Ok(())
     })?;

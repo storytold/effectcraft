@@ -9,7 +9,7 @@ use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage,
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p, uint_fit, uint_of, uint_p};
+use super::{CommandSpec, always, b_p, bad, f_p, given_items, has_comp, has_project_selection, item_ids, str_p, uint_fit, uint_of, uint_p};
 use crate::sequence::SequenceOptions;
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -55,12 +55,9 @@ fn selected_footage(s: &Session) -> Vec<ItemId> {
 /// and `2.0`; anything else that is not `null` (`2.5`, `"2"`, a `null` in the list) is refused
 /// rather than dropped or replaced by the selection.
 fn items_p(s: &Session, p: &Value) -> Result<Vec<ItemId>> {
-    let given = [p.get("items"), p.get("item")].into_iter().flatten().find(|v| !v.is_null());
-    match given {
-        Some(Value::Array(a)) => {
-            a.iter().map(|e| uint_of(Some(e), "items")?.map(ItemId).ok_or_else(|| bad("", "`items` is a list of item ids, not null"))).collect()
-        }
-        Some(v) => Ok(uint_of(Some(v), "item")?.map(ItemId).into_iter().collect()),
+    match given_items(p) {
+        Some((_, Value::Array(a))) => item_ids(a),
+        Some((k, v)) => Ok(uint_of(Some(v), k)?.map(ItemId).into_iter().collect()),
         None => Ok(selected_footage(s)),
     }
 }
@@ -68,10 +65,11 @@ fn items_p(s: &Session, p: &Value) -> Result<Vec<ItemId>> {
 /// The items `file.interpretFootage` changes for parameters `p` (with `proxy`, the items whose
 /// proxy `file.interpretProxy` changes): `items`/`item`, else the selection, keeping only
 /// footage (items with a proxy), as the commands skip the rest. The Interpret Footage dialog
-/// shows the first one, so OK writes its settings back to the footage they came from.
+/// shows the first one, so OK writes its settings back to the footage they came from. Parameters
+/// the commands refuse give no targets.
 pub fn interpretation_targets(s: &Session, p: &Value, proxy: bool) -> Vec<ItemId> {
     if proxy {
-        return super::proxy::proxied(s, p);
+        return super::proxy::proxied(s, p).unwrap_or_default();
     }
     items_p(s, p).unwrap_or_default().into_iter().filter(|i| is_footage(s, *i)).collect()
 }
