@@ -1000,6 +1000,41 @@ fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A view camera whose numbers are all finite and whose lengths are numbers can still overflow
+/// when the view is built: the view matrix's translation is a sum of products (eye and point of
+/// interest at 1.7e308 with a down hint of [1, 1, 0]), and a huge orthographic scale overflows the
+/// determinant of the plane homography. Opening drops both, so those views open at their default
+/// cameras, and keeps the orbited Custom View 1.
+#[test]
+fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
+    use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
+    let (mut s, cid, dir, path) = comp_with_3d_layer("overflow");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let orbited = s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let broken = [
+        (View3D::Custom2, ViewCam { eye: [1.7e308, 1.7e308, 0.0], poi: [1.7e308, 1.7e308, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false }),
+        (View3D::Custom3, ViewCam { zoom: 1e200, ortho: true, ..orbited }),
+    ];
+    let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for (view, cam) in &broken {
+        let view = serde_json::to_value(view).unwrap();
+        file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = serde_json::to_value(cam).unwrap();
+    }
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    let views = &s2.state.views3d[&cid];
+    assert_eq!(views.cam(View3D::Custom1, 640.0, 360.0), orbited, "a view camera that can be drawn is kept");
+    for (view, _) in broken {
+        assert_eq!(views.cam(view, 640.0, 360.0), default_view_cam(view, 640.0, 360.0), "{view:?} opens at its default camera");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A view camera with no direction of its own (the eye on the point of interest, or a screen-down
 /// hint of zero length) can be drawn: the camera built from it looks along a default direction
 /// with a default up, and `view.set3DViewCamera` can write one. So opening keeps one read from a

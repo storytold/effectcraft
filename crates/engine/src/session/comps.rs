@@ -9,16 +9,26 @@ fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
 }
 
 /// A view camera read from a project file can be drawn: every number is finite, the zoom is
-/// above 0 (the view commands keep it there), and the eye-to-point-of-interest distance and the
-/// screen-down hint have a length that is a number, so the view has a direction and an up.
+/// above 0 (the view commands keep it there), the eye-to-point-of-interest distance and the
+/// screen-down hint have a length that is a number, so the view has a direction and an up, and
+/// the view matrix built from them, the projection of a unit comp and the determinant of the
+/// plane homography it gives are all finite (a sum of products of huge coordinates, or a huge
+/// orthographic scale, can overflow even when each number is finite).
 fn drawable_view_cam(cam: &effectcraft_render::three_d::ViewCam) -> bool {
     let length2 = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>();
     let to_poi = [0, 1, 2].map(|i| cam.poi[i] - cam.eye[i]);
-    [cam.eye, cam.poi, cam.down].iter().flatten().all(|x| x.is_finite())
+    let inputs_ok = [cam.eye, cam.poi, cam.down].iter().flatten().all(|x| x.is_finite())
         && cam.zoom.is_finite()
         && cam.zoom > 0.0
         && length2(to_poi).is_finite()
-        && length2(cam.down).is_finite()
+        && length2(cam.down).is_finite();
+    if !inputs_ok {
+        return false;
+    }
+    let state = cam.state();
+    let projection = state.projection(1.0, 1.0);
+    let rows_finite = |m: &effectcraft_geom::Mat4| m.0.iter().flatten().all(|x| x.is_finite());
+    rows_finite(&state.view) && rows_finite(&projection) && projection.plane_to_mat3().determinant().is_finite()
 }
 
 impl Session {
@@ -306,8 +316,8 @@ impl Session {
     /// Reopen the compositions a project file was saved with (#748), each at its saved current
     /// time (#1714) and with its saved 3D views and view layout. Ids that no longer name a comp
     /// are skipped, and so are 3D views that don't read; a view camera that can't be drawn (a
-    /// number that isn't finite, a zoom of 0 or less, coordinates so large that a length
-    /// overflows) is dropped, so that view opens at its default camera, as values past the
+    /// number that isn't finite, a zoom of 0 or less, coordinates or a scale so large that a
+    /// length, the view matrix or the projection overflows) is dropped, so that view opens at its default camera, as values past the
     /// limits are corrected on opening (#788). With no comp left the project stays on the
     /// comp [`Session::replace_project`] opened (its first), as files from before the view was
     /// saved do.
