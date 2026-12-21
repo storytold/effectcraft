@@ -266,6 +266,7 @@ fn an_uneven_grid_is_sampled_on_a_cube_of_its_own_node_count() {
     let (cube, r) = imported_cube(&with_sdat(Some(sdat.clone())));
     let lut = parse_cube(&cube).expect("a cube file");
     assert!(lut.size < 129, "not the full 129³: {}", lut.size);
+    assert_eq!(lut.size, 33, "the 2 × 2 × 129 grid is sampled on a 33³ cube");
     assert!(lut.size.pow(3) <= 33usize.pow(3).max(8 * nodes), "within the budget: {}", lut.size);
     assert!(cube.len() < 2 * 1024 * 1024, "the text stays small: {} bytes", cube.len());
     // The cube's nodes fall on every fourth node of the blue axis: its corners are the grid's corners.
