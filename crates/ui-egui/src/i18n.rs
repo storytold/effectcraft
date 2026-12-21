@@ -37,18 +37,14 @@ pub(crate) fn has_arabic_catalog() -> bool {
     ARABIC_CATALOG.get().is_some()
 }
 
-/// An optional Hindi menu catalog loaded dynamically on native or registered by a consumer.
+/// An optional Hindi menu catalog. Nothing registers one yet: the loader that does adds the
+/// setter (like `set_arabic_catalog`) together with its caller, so until then Hindi falls back
+/// to English everywhere.
 static HINDI_CATALOG: std::sync::OnceLock<&'static [(&'static str, &'static str, &'static str)]> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 std::thread_local! {
     static TEST_HINDI_CATALOG: std::cell::Cell<Option<&'static [(&'static str, &'static str, &'static str)]>> = const { std::cell::Cell::new(None) };
-}
-
-/// Registers a Hindi menu catalog. Returns whether registration succeeded.
-#[allow(dead_code)]
-pub(crate) fn set_hindi_catalog(catalog: &'static [(&'static str, &'static str, &'static str)]) -> bool {
-    HINDI_CATALOG.set(catalog).is_ok()
 }
 
 /// Whether a Hindi catalog has been loaded into the runtime.
@@ -67,7 +63,9 @@ const CATALOG_CODES: [&str; 15] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", 
 /// (English is the source of every label and needs no lookup).
 pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
     match app.session.prefs.general.language.as_str() {
-        "system" => system_language(),
+        // The catalog and web gates apply on every read: `system_language` caches its answer on
+        // native, and the web build's `?lang=` is not checked for a catalog.
+        "system" => code(system_language()),
         stored => code(stored),
     }
 }
@@ -212,8 +210,10 @@ fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl F
 }
 
 /// Whether the web build can draw `language`'s interface. It installs no system fonts and its
-/// bundled faces have no CJK or Georgian glyphs, so Match System skips those browser languages
-/// rather than draw boxes; `?lang=` and a language chosen in Settings still select them.
+/// bundled faces have no CJK, Georgian, Arabic or Devanagari glyphs, so Match System skips those
+/// browser languages rather than draw boxes. `?lang=` and a language chosen in Settings still
+/// select the CJK and Georgian ones; `ar` and `hi` are never shown on web (Settings hides them and
+/// [`resolve_language`] falls back to English).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn web_draws(language: &str) -> bool {
     !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar" | "hi")
@@ -221,7 +221,8 @@ fn web_draws(language: &str) -> bool {
 
 /// The language EffectCraft shows for a BCP 47 locale (`ja-JP` → `ja`, `zh-Hans-CN` → `zh-hans`,
 /// `zh-TW` → `zh-hant`, `uk-UA` → `uk`, `es-ES` → `es`, `pt-BR` → `pt-br`, `cs-CZ` → `cs`,
-/// `ka-GE` → `ka`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`).
+/// `ka-GE` → `ka`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`,
+/// `hi-IN` → `hi`, which [`code`] then shows only where a Hindi catalog is loaded).
 fn supported(locale: Option<&str>) -> &'static str {
     let Some(locale) = locale else { return "en" };
     let mut parts = locale.split(['-', '_']);
@@ -238,7 +239,9 @@ fn supported(locale: Option<&str>) -> &'static str {
         "de" => "de",
         "fr" => "fr",
         "sv" => "sv",
-        "hi" if has_hindi_catalog() => "hi",
+        // Whether a Hindi catalog exists is decided when the language is read ([`code`]), not here:
+        // the native lookup is cached and the web `?lang=` path never reaches a catalog check.
+        "hi" => "hi",
         // The only Portuguese catalog: Brazil's, also for Portugal rather than English.
         "pt" => "pt-br",
         "zh" => {
@@ -9120,6 +9123,9 @@ mod tests {
             (Some("sv-SE"), "sv"),
             (Some("sv-FI"), "sv"),
             (Some("sv_SE.UTF-8"), "sv"),
+            (Some("hi"), "hi"),
+            (Some("hi-IN"), "hi"),
+            (Some("hi_IN.UTF-8"), "hi"),
             (Some("en-US"), "en"),
             (Some("jv-ID"), "en"),
             (Some("nl-NL"), "en"),
@@ -9342,6 +9348,28 @@ mod tests {
         app.session.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
         // On web, stored "hi" preference must fall back to "en".
         assert_eq!(resolve_language(&app.session.prefs.general.language, true), "en");
+    }
+
+    /// Match System on a Hindi locale: `supported` names `hi` whatever is loaded, and the catalog
+    /// and web gates apply when the language is read, so a cached or `?lang=` answer cannot skip
+    /// them.
+    #[test]
+    fn match_system_hindi_is_gated_when_read() {
+        assert_eq!(supported(Some("hi-IN")), "hi");
+        assert_eq!(code(supported(Some("hi-IN"))), "en", "no Hindi catalog");
+        assert_eq!(resolve_language(supported(Some("hi-IN")), true), "en", "web");
+
+        static HI_TEST_CATALOG: &[(&str, &str, &str)] = &[("file.new", "New", "नया")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HINDI_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_HINDI_CATALOG.with(|c| c.replace(Some(HI_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert_eq!(resolve_language(supported(Some("hi-IN")), false), "hi", "native with a catalog");
+        assert_eq!(resolve_language(supported(Some("hi-IN")), true), "en", "web with a catalog");
     }
 
     #[test]
