@@ -57,16 +57,15 @@ impl Session {
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
         f(&mut p, &mut st)?;
-        // A comp this edit made is a new comp, also when undo rewound the ids and it got the id of
-        // a comp that is gone: it starts at the default 3D views, and its file keeps none of the
-        // old comp's. A gone comp's views stay until then: undo or redo can bring that comp back.
-        st.views3d.retain(|id, _| before.comp(*id).is_some() || p.comp(*id).is_none());
         // Layer styles: one Global Light per comp, whichever layer edited it.
         effectcraft_project::styles::sync_global_light(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
         effectcraft_project::essential::sync_project(&before, &mut p);
         // Every template instance has an identity, so a caller can tell when its instance is gone.
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        // A comp this edit made is a new comp, also when undo rewound the ids and it got the id of
+        // a comp that is gone.
+        effectcraft_project::assign_comp_ids(Some(&before), &mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {
@@ -99,6 +98,9 @@ impl Session {
             self.history.abandon_redo(&before);
         }
         self.history.merge_key = merge.map(str::to_string);
+        // A new comp starts at the default 3D views; the views of the comp that had its id are
+        // set aside for when the history brings that comp back.
+        st.bind_views3d(&p);
         self.project = Arc::new(p);
         self.state = st;
         self.bump();
@@ -256,6 +258,7 @@ impl Session {
         // none outlives the replacement.
         p.instance_ids = Default::default();
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        effectcraft_project::assign_comp_ids(None, &mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
@@ -301,6 +304,7 @@ impl Session {
             effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
             ..Default::default()
         };
+        self.state.bind_views3d(&self.project);
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.

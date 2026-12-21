@@ -8,27 +8,18 @@ fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
     comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
 }
 
-/// A view camera read from a project file can be drawn: every number is finite, the zoom is
-/// above 0 (the view commands keep it there), the eye-to-point-of-interest distance and the
-/// screen-down hint have a length that is a number, so the view has a direction and an up, and
-/// the view matrix built from them, the projection of a unit comp and the determinant of the
-/// plane homography it gives are all finite (a sum of products of huge coordinates, or a huge
-/// orthographic scale, can overflow even when each number is finite).
+/// The largest coordinate, screen-down component and zoom (or orthographic scale) of a view
+/// camera read from a project file: far past any real view, and small enough that the products
+/// the renderer takes of them with a layer's geometry, and their squares, stay finite.
+const MAX_VIEW_CAM: f64 = 1e30;
+
+/// A view camera read from a project file can be drawn: every number is within [`MAX_VIEW_CAM`]
+/// (so none is infinite or NaN) and the zoom is above 0 (the view commands keep it there). Larger
+/// ones overflow in the view matrix, the projection or a layer plane's homography, and the layers
+/// they should show are not drawn.
 fn drawable_view_cam(cam: &effectcraft_render::three_d::ViewCam) -> bool {
-    let length2 = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>();
-    let to_poi = [0, 1, 2].map(|i| cam.poi[i] - cam.eye[i]);
-    let inputs_ok = [cam.eye, cam.poi, cam.down].iter().flatten().all(|x| x.is_finite())
-        && cam.zoom.is_finite()
-        && cam.zoom > 0.0
-        && length2(to_poi).is_finite()
-        && length2(cam.down).is_finite();
-    if !inputs_ok {
-        return false;
-    }
-    let state = cam.state();
-    let projection = state.projection(1.0, 1.0);
-    let rows_finite = |m: &effectcraft_geom::Mat4| m.0.iter().flatten().all(|x| x.is_finite());
-    rows_finite(&state.view) && rows_finite(&projection) && projection.plane_to_mat3().determinant().is_finite()
+    let numbers = [cam.eye, cam.poi, cam.down];
+    numbers.iter().flatten().chain([&cam.zoom]).all(|x| x.abs() <= MAX_VIEW_CAM) && cam.zoom > 0.0
 }
 
 impl Session {
@@ -73,10 +64,11 @@ impl Session {
     /// Validate property UIDs too: undo can remove a control and rewind the allocator, so keeping
     /// its selection could silently select a different property when the UID is reused. Group
     /// selections remain valid even though groups are not leaf properties. The 3D views of a comp
-    /// that is gone stay, for the undo or redo that brings it back; [`Session::edit`] drops them
-    /// when a new comp gets its id.
+    /// that is gone stay, for the undo, redo or history jump that brings it back, also while
+    /// another comp has its id (`EditorState::bind_views3d`).
     pub fn sanitize_state(&mut self) {
         let p = self.project.clone();
+        self.state.bind_views3d(&p);
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
         self.state.comp_selections.retain(|cid, sel| {
             let Some(c) = p.comp(*cid) else { return false };
@@ -316,11 +308,11 @@ impl Session {
     /// Reopen the compositions a project file was saved with (#748), each at its saved current
     /// time (#1714) and with its saved 3D views and view layout. Ids that no longer name a comp
     /// are skipped, and so are 3D views that don't read; a view camera that can't be drawn (a
-    /// number that isn't finite, a zoom of 0 or less, coordinates or a scale so large that a
-    /// length, the view matrix or the projection overflows) is dropped, so that view opens at its default camera, as values past the
-    /// limits are corrected on opening (#788). With no comp left the project stays on the
-    /// comp [`Session::replace_project`] opened (its first), as files from before the view was
-    /// saved do.
+    /// zoom of 0 or less, a number that isn't finite or a coordinate or scale past 1e30) is
+    /// dropped, so that view opens at its default camera, as values past the limits are corrected
+    /// on opening (#788). With no comp left the project stays on the comp
+    /// [`Session::replace_project`] opened (its first), as files from before the view was saved
+    /// do.
     pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) {
         for (id, value) in &view.views3d {
             if self.project.comp(*id).is_some()

@@ -131,6 +131,12 @@ pub struct EditorState {
     /// Viewer 3D view per comp (Active Camera / Front / … / Custom View 3 and edited view cameras).
     #[serde(default)]
     pub views3d: std::collections::BTreeMap<ItemId, effectcraft_render::three_d::Views3D>,
+    /// The comp ([`effectcraft_project::CompIds`]) that each id of [`Self::views3d`] stands for.
+    #[serde(skip)]
+    pub(crate) views3d_owners: std::collections::BTreeMap<ItemId, u64>,
+    /// The 3D views of comps whose id another comp has now, by the comp's identity.
+    #[serde(skip)]
+    pub(crate) views3d_parked: std::collections::BTreeMap<u64, effectcraft_render::three_d::Views3D>,
     /// Tracker panel ▸ Current Track: (tracked layer, tracker group uid) in the active comp.
     #[serde(default)]
     pub current_track: Option<(LayerId, Uid)>,
@@ -199,6 +205,23 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// Make [`Self::views3d`] hold the views of the comps `project` has. A comp id is given out
+    /// again after an undo, so the views kept under an id can be another comp's: they are set
+    /// aside for that comp, and the comp that has the id now gets the views it was set aside with,
+    /// or starts at the defaults. Call it whenever the project's comps may have changed.
+    pub(crate) fn bind_views3d(&mut self, project: &effectcraft_project::Project) {
+        for (id, _) in project.comps() {
+            let Some(comp) = project.comp_ids.get(*id) else { continue };
+            let Some(owner) = self.views3d_owners.insert(*id, comp).filter(|owner| *owner != comp) else { continue };
+            if let Some(views) = self.views3d.remove(id) {
+                self.views3d_parked.insert(owner, views);
+            }
+            if let Some(views) = self.views3d_parked.remove(&comp) {
+                self.views3d.insert(*id, views);
+            }
+        }
+    }
+
     pub(crate) fn clear_effect_clipboard_layer_references(&mut self, mut should_clear: impl FnMut(u64) -> bool) {
         let mut cleared = 0;
         for group in &mut self.effect_clipboard {

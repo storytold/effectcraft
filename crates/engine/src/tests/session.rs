@@ -964,9 +964,8 @@ fn view_changes_leave_a_project_saved_and_default_views_are_not_written() {
 }
 
 /// A file's views are input like the rest of it. Opening skips the views of an id that names no
-/// comp, and drops a view camera that can't be drawn (a zoom of 0 or below, coordinates so large
-/// that the distance to the point of interest overflows): that view opens at its default camera,
-/// while the comp's other views are kept.
+/// comp, and drops a view camera that can't be drawn (a zoom of 0 or below, a coordinate past
+/// 1e30): that view opens at its default camera, while the comp's other views are kept.
 #[test]
 fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
     use effectcraft_project::ItemId;
@@ -1000,11 +999,12 @@ fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A view camera whose numbers are all finite and whose lengths are numbers can still overflow
-/// when the view is built: the view matrix's translation is a sum of products (eye and point of
-/// interest at 1.7e308 with a down hint of [1, 1, 0]), and a huge orthographic scale overflows the
-/// determinant of the plane homography. Opening drops both, so those views open at their default
-/// cameras, and keeps the orbited Custom View 1.
+/// A view camera whose numbers are all finite can still overflow when it is drawn: the view
+/// matrix's translation is a sum of products (eye and point of interest at 1.7e308 with a down
+/// hint of [1, 1, 0]), and the renderer squares the orthographic scale for a layer that faces the
+/// view, also a view that sees the z = 0 plane edge-on (Left). Opening drops a camera with a
+/// coordinate or scale past 1e30, so those views open at their default cameras, and keeps one at
+/// 1e30 exactly and the orbited Custom View 1.
 #[test]
 fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
@@ -1014,12 +1014,16 @@ fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     let orbited = s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
     s.execute("file.saveAs", json!({"path": path})).unwrap();
 
+    let left = default_view_cam(View3D::Left, 640.0, 360.0);
     let broken = [
         (View3D::Custom2, ViewCam { eye: [1.7e308, 1.7e308, 0.0], poi: [1.7e308, 1.7e308, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false }),
         (View3D::Custom3, ViewCam { zoom: 1e200, ortho: true, ..orbited }),
+        (View3D::Left, ViewCam { zoom: 1e200, ..left }),
+        (View3D::Right, ViewCam { zoom: 1e31, ..default_view_cam(View3D::Right, 640.0, 360.0) }),
     ];
+    let at_the_limit = ViewCam { zoom: 1e30, ..default_view_cam(View3D::Top, 640.0, 360.0) };
     let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    for (view, cam) in &broken {
+    for (view, cam) in broken.iter().chain([&(View3D::Top, at_the_limit)]) {
         let view = serde_json::to_value(view).unwrap();
         file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = serde_json::to_value(cam).unwrap();
     }
@@ -1029,6 +1033,7 @@ fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     s2.execute("file.open", json!({"path": path})).unwrap();
     let views = &s2.state.views3d[&cid];
     assert_eq!(views.cam(View3D::Custom1, 640.0, 360.0), orbited, "a view camera that can be drawn is kept");
+    assert_eq!(views.cam(View3D::Top, 640.0, 360.0), at_the_limit, "a scale at the limit is kept");
     for (view, _) in broken {
         assert_eq!(views.cam(view, 640.0, 360.0), default_view_cam(view, 640.0, 360.0), "{view:?} opens at its default camera");
     }
@@ -1092,6 +1097,46 @@ fn a_comp_made_after_undoing_another_starts_at_the_default_views() {
     let mut s2 = Session::default();
     s2.execute("file.open", json!({"path": path})).unwrap();
     assert_eq!(s2.state.views3d.get(&b).cloned().unwrap_or_default(), Views3D::default(), "B reopens at the default views");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A comp whose id a newer comp took is still in the history, on a branch. A jump back to it
+/// shows the 3D views it had, and saves them, not the newer comp's; the newer comp gets its own
+/// back on the jump to it.
+#[test]
+fn a_history_jump_between_comps_with_one_id_gives_each_its_3d_views() {
+    use effectcraft_render::three_d::Views3D;
+    let (mut s, _, dir, path) = comp_with_3d_layer("branch");
+    let orbit = |s: &mut Session, yaw: f64| {
+        s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": yaw})).unwrap();
+        s.state.views3d[&s.active_comp_id().unwrap()].clone()
+    };
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    let a_views = orbit(&mut s, 40.0);
+    let a_state = crate::history::state_id(&s.project);
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    let b_state = crate::history::state_id(&s.project);
+
+    // Back to A with B's views never touched, then B still at the defaults.
+    assert!(s.goto_history(&a_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&a_views), "A is back with its views");
+    assert!(s.goto_history(&b_state));
+    assert_eq!(s.state.views3d.get(&a).cloned().unwrap_or_default(), Views3D::default(), "B is still at the default views");
+
+    let b_views = orbit(&mut s, -25.0);
+    assert_ne!(a_views, b_views);
+    assert!(s.goto_history(&a_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&a_views), "A has its own views, not B's");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.views3d.get(&a), Some(&a_views), "and the file records A's");
+    assert!(s.goto_history(&b_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&b_views), "B has its own views again");
     let _ = std::fs::remove_dir_all(dir);
 }
 
