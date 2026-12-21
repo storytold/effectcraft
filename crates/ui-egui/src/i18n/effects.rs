@@ -1768,7 +1768,7 @@ const FRENCH: &[Row] = &[
     ("ec.stylize.ccglass", "Glass Relief", "Relief de verre"),
     ("ec.stylize.cchextile", "Hexagonal Tiles", "Tuiles hexagonales"),
     ("ec.stylize.cckaleida", "Kaleidoscope", "Kaléidoscope"),
-    ("ec.stylize.ccmrsmoothie", "Palette Map", "Palettmappning"),
+    ("ec.stylize.ccmrsmoothie", "Palette Map", "Mappage de palette"),
     ("ec.stylize.ccplastic", "Plastic Shading", "Ombrage plastique"),
     ("ec.stylize.ccrepetile", "Edge Tile Repeat", "Répétition des tuiles aux bords"),
     ("ec.stylize.ccthreshold", "Channel Threshold", "Seuil de canal"),
@@ -2133,7 +2133,7 @@ const SWEDISH: &[Row] = &[
     ("ec.stylize.ccglass", "Glass Relief", "Glasrelief"),
     ("ec.stylize.cchextile", "Hexagonal Tiles", "Sexkantiga plattor"),
     ("ec.stylize.cckaleida", "Kaleidoscope", "Kalejdoskop"),
-    ("ec.stylize.ccmrsmoothie", "Palette Map", "Mappage de palette"),
+    ("ec.stylize.ccmrsmoothie", "Palette Map", "Palettmappning"),
     ("ec.stylize.ccplastic", "Plastic Shading", "Plastskuggning"),
     ("ec.stylize.ccrepetile", "Edge Tile Repeat", "Kantupprepning"),
     ("ec.stylize.ccthreshold", "Channel Threshold", "Kanaltröskel"),
@@ -2386,6 +2386,17 @@ mod tests {
         for language in ["en", "uk", "cs"] {
             set_current(language);
             assert_eq!(category("Blur & Sharpen"), "Blur & Sharpen", "{language}");
+        }
+        set_current("en");
+    }
+
+    /// The French and Swedish rows for Palette Map once held each other's name, which the
+    /// structural checks above accept.
+    #[test]
+    fn palette_map_draws_its_french_and_swedish_names() {
+        for (language, expected) in [("fr", "Mappage de palette"), ("sv", "Palettmappning")] {
+            set_current(language);
+            assert_eq!(name("ec.stylize.ccmrsmoothie", "Palette Map"), expected, "{language}");
         }
         set_current("en");
     }
