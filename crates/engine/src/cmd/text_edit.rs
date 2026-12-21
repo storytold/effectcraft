@@ -573,7 +573,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         None => (if word { effectcraft_keyframe::text_doc::word_left(&doc.text, e.caret) } else { e.caret.saturating_sub(1) })..e.caret,
     };
     if r.is_empty() {
-        return Ok(reply(s, cid, lid, e.caret));
+        return Ok(reply(s, cid, lid, r.start));
     }
     let merge = str_p(p, "merge").map(str::to_string);
     edit_doc_in(s, "Edit Text", merge.as_deref(), cid, lid, |doc, st| {
@@ -800,6 +800,10 @@ fn paste_formatting(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
     }
+    // A composition that is not active has no editor to answer with (as in `paste_match`).
+    if named.is_some_and(|(cid, _)| active != Some(cid)) {
+        return Ok(Value::Null);
+    }
     Ok(state_json(s))
 }
 
@@ -1001,7 +1005,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "OpenType Features",
             [],
             None,
-            "{comp?, layer?, font?, style?} → {family, style, features: [tags], options: {smallCaps, superscript, stylisticSets: [n], fractions, …}} (what the font sets with its own glyphs)",
+            "{comp?, layer?, font?, style?} → {family, style, features: [tags], options: {smallCaps, superscript, stylisticSets: [n], fractions, …}} (what the font sets with its own glyphs; without font, with a comp that is not active, give layer)",
             always,
             font_features
         ),
@@ -1037,7 +1041,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Type Text",
             [],
             None,
-            "{comp?, layer?, text, range?: [start, end], merge?} (replaces the selection; with a comp that is not active, give layer: range, else the end of its text, is replaced and no editor is started)",
+            "{comp?, layer?, text, range?: [start, end], merge?} (replaces the selection; with a comp that is not active, give layer: range is replaced, else the text is added at the end of its text, and no editor is started)",
             editing_or_text_layer,
             insert
         ),
@@ -1064,7 +1068,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Text and Match Formatting",
             ["Edit"],
             None,
-            "{comp?, layer?, text?} (the clipboard's text in the style at the caret; all of the layer's text when not editing, or with a comp that is not active)",
+            "{comp?, layer?, text?} (the clipboard's text in the style at the caret; all of the layer's text when not editing, or with a comp that is not active, where layer is required)",
             editing_or_text_layer,
             paste_match
         ),
@@ -1073,7 +1077,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Text Formatting Only",
             ["Edit"],
             None,
-            "{comp?, layer?} (the copied text's formatting on the selected text or text layers; on all of the text of a layer that is named, unless it is the one being edited)",
+            "{comp?, layer?} (the copied text's formatting on the selected text or text layers; on all of the text of a layer that is named, unless it is the one being edited; with a comp that is not active, give layer)",
             has_text_clip,
             paste_formatting
         ),

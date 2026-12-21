@@ -1583,13 +1583,21 @@ fn text_commands_edit_the_layer_of_the_composition_they_name() {
     s.execute_checked("text.delete", json!({"comp": a, "layer": t})).unwrap();
     s.execute_checked("text.delete", json!({"comp": a, "layer": t, "range": [0, 1]})).unwrap();
     assert_eq!(text_in(&s, a, t), "!abc");
+    let r = s.execute_checked("text.delete", json!({"comp": a, "layer": t, "range": [1, 1]})).unwrap();
+    assert_eq!(text_in(&s, a, t), "!abc", "an empty range deletes nothing");
+    assert_eq!(
+        (r["caret"].as_u64(), r["start"].as_u64(), r["end"].as_u64()),
+        (Some(1), Some(1), Some(1)),
+        "and the answer is the position of the range, not the end of the text"
+    );
 
     assert_eq!(text_in(&s, b, other), "xyz", "the active composition's text is untouched");
     assert_eq!(s.state.text_edit, editor, "and so are its editor and selection");
     assert_eq!(s.state.active_comp.map(|c| c.0), Some(b));
 
     // The paste commands take the named layer whole, not the active composition's selection.
-    s.execute_checked("edit.pasteTextFormattingOnly", json!({"comp": a, "layer": t})).unwrap();
+    let r = s.execute_checked("edit.pasteTextFormattingOnly", json!({"comp": a, "layer": t})).unwrap();
+    assert!(r.is_null(), "the active composition's editor is not the answer: {r}");
     assert_eq!(size_in(&s, a, t), size_in(&s, b, other), "the named layer takes the copied formatting");
     assert_eq!(s.state.text_edit, editor, "the caret of the active composition takes no pending style");
     s.execute_checked("edit.pasteTextMatchFormatting", json!({"comp": a, "layer": t, "text": "abc"})).unwrap();
