@@ -1023,7 +1023,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Text Selection",
             [],
             None,
-            "{comp?, layer?, start, end?} | {anchor, caret} | {select: \"all\"} (character indices; comp must be the active composition: text is selected only there)",
+            "{comp?, layer?, start?, end?, anchor?, caret?, select?: \"all\"} (character indices: give start/end, anchor/caret or select: \"all\"; comp must be the active composition: text is selected only there)",
             editing_or_text_layer,
             set_selection
         ),

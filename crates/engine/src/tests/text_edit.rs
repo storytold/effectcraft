@@ -117,6 +117,20 @@ fn select_anchor(s: &mut Session, anchor: usize, caret: usize) {
     s.execute("text.setSelection", json!({"anchor": anchor, "caret": caret})).unwrap();
 }
 
+/// Agents and batches go through `execute_checked`, which takes every documented form of
+/// `text.setSelection`, not only `start`/`end`.
+#[test]
+fn set_selection_takes_every_documented_form_when_checked() {
+    let (mut s, t) = session("Hello World");
+    begin_edit(&mut s, t);
+    let selection = |s: &Session| s.state.text_edit.as_ref().map(|e| (e.anchor, e.caret));
+
+    s.execute_checked("text.setSelection", json!({"anchor": 5, "caret": 2})).unwrap();
+    assert_eq!(selection(&s), Some((5, 2)), "the direction of the selection is kept");
+    s.execute_checked("text.setSelection", json!({"select": "all"})).unwrap();
+    assert_eq!(selection(&s), Some((0, "Hello World".len())));
+}
+
 #[test]
 fn set_text_with_a_range_creates_runs_and_undoes() {
     let (mut s, t) = session("Hello World");
