@@ -205,8 +205,14 @@ function __interp(shape, args) {
     t = args[0]; tMin = args[1]; tMax = args[2]; v1 = args[3]; v2 = args[4];
   }
   t = __v(t); v1 = __v(v1); v2 = __v(v2);
+  // The times compare as numbers: property values unwrapped, and a string such as '10' read as
+  // its number, not ordered as text before the swap below.
+  tMin = Number(__v(tMin)); tMax = Number(__v(tMax));
+  // As in After Effects, the two times are a range in either order: the smaller is where value1
+  // is, and equal times give value1 throughout (#5088).
+  if (tMin > tMax) { var lo = tMax; tMax = tMin; tMin = lo; }
   var u;
-  if (tMax === tMin) u = t >= tMax ? 1 : 0;
+  if (tMax === tMin) u = 0;
   else u = (t - tMin) / (tMax - tMin);
   u = Math.max(0, Math.min(1, u));
   u = shape(u);
@@ -874,14 +880,18 @@ Prop.prototype = {
   propertyGroup: function (n) { return __ancestor(this.__c, this.__l, this.__p, n); },
   __wrap: function (v) {
     var kind = this.__info[2];
-    if (kind === 'layer') return v === null ? null : __layer(this.__c, v);
+    // A layer parameter set to None is the layer it sits on, as in After Effects.
+    if (kind === 'layer') return __layer(this.__c, v === null ? this.__l : v);
     if (kind === 'path' && v !== null) return new __Path(v[0], v[1], v[2], v[3]);
     return v;
   },
-  get value() { return this.__self ? value : this.valueAtTime(time); },
+  get value() { return this.__self ? this.__selfValue() : this.valueAtTime(time); },
+  // The evaluated property's own value: a layer parameter reads as its layer here too.
+  // (After posterizeTime, `value` may already be the layer.)
+  __selfValue: function () { return this.__info[2] === 'layer' && !value?.__isLayer ? this.__wrap(value) : value; },
   valueAtTime: function (t) {
     t = __v(t);
-    if (this.__self && t === time) return value;
+    if (this.__self && t === time) return this.__selfValue();
     return this.__wrap(__h(__VALUE, this.__c, this.__l, this.__p, t, this.__self));
   },
   velocityAtTime: function (t) {

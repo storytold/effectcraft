@@ -72,8 +72,6 @@ fn offset_paths_copy_offset_is_after_effects_minus_one() {
     let i = skip!(items("828-shape-offset-paths-20-copies3-copyoffset1.5-stroke.aep"));
     let o = find(&i, "offset");
     assert_eq!((v(o, "amount"), v(o, "copies"), v(o, "copyOffset")), (Value::Scalar(20.0), Value::Scalar(3.0), Value::Scalar(0.5)));
-    let rings: Vec<f64> = (0..3).map(|k| 20.0 * (f64::from(k) + 1.0 + 0.5)).collect();
-    assert_eq!(rings, [30.0, 50.0, 70.0]);
 }
 
 #[test]

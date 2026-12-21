@@ -61,6 +61,21 @@ pub(crate) fn name_value(r: &Response, label: &str, value: &str) {
     });
 }
 
+/// A slider set to `value` (shown as a whole number), with `description` saying how to move it.
+/// It takes the screen reader's own increase and decrease requests; the caller counts them
+/// (`InputState::num_accesskit_action_requests`).
+pub(crate) fn slider(r: &Response, label: &str, value: f32, description: &str) {
+    node(r, |n| {
+        n.set_role(Role::Slider);
+        n.add_action(egui::accesskit::Action::Increment);
+        n.add_action(egui::accesskit::Action::Decrement);
+        n.set_label(label);
+        n.set_numeric_value(f64::from(value));
+        n.set_value(format!("{value:.0}"));
+        n.set_description(description);
+    });
+}
+
 /// A push button; `enabled` false marks it disabled for assistive technology (it stays visible).
 pub(crate) fn button(r: &Response, label: &str, enabled: bool) {
     node(r, |n| {
@@ -100,6 +115,17 @@ pub(crate) fn check_box(r: &Response, label: &str, checked: bool, enabled: bool)
         if !enabled {
             n.set_disabled();
         }
+    });
+}
+
+/// A push button that is one of a set of choices (a view-layout button): `pressed` is whether it is
+/// the current one, exposed as the toggled state. `description` says what the set is.
+pub(crate) fn choice_button(r: &Response, label: &str, description: &str, pressed: bool) {
+    node(r, |n| {
+        n.set_role(Role::Button);
+        n.set_label(label);
+        n.set_description(description);
+        n.set_toggled(if pressed { Toggled::True } else { Toggled::False });
     });
 }
 
@@ -176,7 +202,6 @@ pub(crate) fn progress(r: &Response, label: &str, fraction: f32) {
     });
 }
 
-// ------------------------------------------------------------------------------------------
 // Things a panel paints that are not controls
 
 /// Make `rect` a node of the tree (egui paints text and shapes into the painter and leaves them
@@ -219,7 +244,6 @@ pub(crate) fn toggle_button(r: &Response, label: &str, on: bool) {
     });
 }
 
-// ------------------------------------------------------------------------------------------
 // List keyboard handling
 
 /// Ask for the keyboard focus on widget `id` once it is drawn (a list moves its focus to the row

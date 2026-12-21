@@ -53,15 +53,20 @@ const MAGIC: &[u8; 4] = b"ECDC";
 /// Pending layer and matte writes before new ones are dropped.
 #[cfg(not(target_arch = "wasm32"))]
 const QUEUE_LIMIT: usize = 64;
+/// What reading a megabyte of a disk cache entry back is assumed to take until reads are
+/// measured, in microseconds: 10 ms (100 MB/s, a slow disk or a network share), so a quick frame
+/// is not written on a guess ([`DiskCache::pays_off`]).
+pub const DEFAULT_READ_US_PER_MB: u64 = 10_000;
+
 /// Pending frame bytes before new frames are dropped. Frames have their own lane, written
 /// before layer buffers: a burst of large layer writes used to fill the shared queue and drop
 /// frames, so a fully cached comp came back with gaps in its blue bar.
 #[cfg(not(target_arch = "wasm32"))]
 const FRAME_QUEUE_BYTES: usize = 1 << 30;
-/// Pending layer and matte bytes before new ones are dropped: a layer job holds its float
-/// buffer until the writer compresses it (64 of them at 4K were ~8.5 GB).
+/// Pending layer and plane bytes (uncompressed: they are encoded on the writer thread, #3271)
+/// before new ones are dropped.
 #[cfg(not(target_arch = "wasm32"))]
-const LAYER_QUEUE_BYTES: usize = 1 << 30;
+const JOB_QUEUE_BYTES: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -69,6 +74,9 @@ pub enum Kind {
     Layer,
     /// A Roto Brush / Object Matte segmentation.
     Matte,
+    /// Decoded footage channels (an OpenEXR frame's planes, #3271): read instead of decoding
+    /// the file again, after RAM let them go or in the next session.
+    Plane,
 }
 
 impl Kind {
@@ -78,6 +86,7 @@ impl Kind {
             Kind::Frame => "frames",
             Kind::Layer => "layers",
             Kind::Matte => "mattes",
+            Kind::Plane => "planes",
         }
     }
     fn tag(self) -> u8 {
@@ -85,6 +94,7 @@ impl Kind {
             Kind::Frame => 1,
             Kind::Layer => 2,
             Kind::Matte => 3,
+            Kind::Plane => 4,
         }
     }
 }
@@ -116,6 +126,31 @@ const FORMAT_F16_FILES: u8 = 3;
 /// Layer entries: their source files ([`EntryFiles`]), then the buffer. The format before it
 /// (0, without files) reads as a miss and is deleted.
 const FORMAT_LAYER_FILES: u8 = 4;
+/// Plane entries: their source file ([`EntryFiles`]), then one named plane ([`encode_plane_after`]).
+/// (5, several `f32` planes per entry, reads as a miss and is deleted.)
+const FORMAT_PLANES_FILES: u8 = 6;
+
+/// The most plane bytes one queued write of decoded footage channels holds
+/// ([`DiskCache::put_planes`]).
+#[cfg(not(test))]
+const PLANE_JOB_BYTES: usize = 256 << 20;
+#[cfg(test)]
+const PLANE_JOB_BYTES: usize = 64 << 10;
+
+/// The most pixels a plane entry holds (a damaged entry can't ask for more).
+const MAX_ENTRY_PIXELS: usize = 1 << 28;
+
+/// The disk key of a decoded footage channel: the source file's path and identity as read, and
+/// the channel's name.
+pub fn plane_key(path: &str, stamp: &crate::reads::FileStamp, channel: &str) -> u128 {
+    let mut h = Hash128::default();
+    h.write(b"plane-v2");
+    h.write(path.as_bytes());
+    h.write(format!("{stamp:?}").as_bytes());
+    h.write_u64(channel.len() as u64);
+    h.write(channel.as_bytes());
+    h.finish()
+}
 
 /// Counters for tests, the Info panel and `cache.diskStats`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,38 +302,111 @@ impl LayerPrefetch {
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Job {
-    /// Kind, key, header format byte, payload.
+    /// Kind, key, header format byte, payload (encoded on the writer thread).
     Write(Kind, u128, u8, Payload),
     /// Delete the frame and layer entries made of these files ([`DiskCache::drop_files`]).
     Drop(Vec<Arc<str>>),
 }
 
-/// What a queued write holds. 8-bit frames and layer buffers are encoded (LZ4) on the writer
-/// thread, not on the render thread that queued them: encoding a 1080p frame took ~9 ms of every
-/// frame's render, and a full queue no longer throws away encoding work.
+/// What a queued write stores, encoded on the writer thread (#3271): rendering threads hand over
+/// the pixels they made (a layer buffer shared with the RAM cache, a frame moved in) and go on;
+/// converting and compressing them is the writer's work.
 enum Payload {
-    Encoded(Vec<u8>),
-    /// 8-bit premultiplied RGBA, `width * height * 4` bytes, and the files it was made of.
-    Frame(u32, u32, Vec<u8>, EntryFiles),
+    /// A layer buffer and its source files.
     Layer(Arc<Buf>, EntryFiles),
+    /// An 8-bit or half-float frame (width, height, pixels) and its source files.
+    Frame8(u32, u32, Vec<u8>, EntryFiles),
+    FrameF16(u32, u32, Vec<u16>, EntryFiles),
+    /// Decoded footage channels of width x height, each written as an entry of its own (key,
+    /// name, plane), and their source file. The job owns its planes: what it holds is what it
+    /// counts, and dropping it frees them.
+    Planes(u32, u32, Vec<(u128, String, Vec<f32>)>, EntryFiles),
+    /// Bytes to compress with LZ4 (a segmentation).
+    Lz4(Vec<u8>),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Payloads encoded on this thread (tests: none on a rendering thread).
+    static ENCODED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Payloads encoded on this thread so far (tests).
+#[cfg(test)]
+pub(crate) fn encoded_here() -> u64 {
+    ENCODED_HERE.with(std::cell::Cell::get)
 }
 
 impl Payload {
-    /// Bytes it holds (the frame queue's budget).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn len(&self) -> usize {
+    /// Encode it (its source files, then its pixels, compressed) and write it to `cache` as
+    /// `key` (planes: each under its own key); an entry written meanwhile by another render
+    /// isn't encoded again.
+    fn write(self, cache: &DiskCache, kind: Kind, key: u128, format: u8) {
+        #[cfg(test)]
+        if !matches!(self, Payload::Lz4(_)) {
+            ENCODED_HERE.with(|n| n.set(n.get() + 1));
+        }
+        let one = |key: u128, bytes: &dyn Fn() -> Vec<u8>| {
+            if !cache.contains(kind, key) {
+                cache.write_format(kind, key, format, &bytes());
+            }
+        };
         match self {
-            Payload::Encoded(p) | Payload::Frame(_, _, p, _) => p.len(),
-            Payload::Layer(b, _) => b.img.data.len().saturating_mul(std::mem::size_of::<effectcraft_raster::Px>()),
+            Payload::Layer(buf, files) => one(key, &|| with_files(&files, encode_layer(&buf))),
+            Payload::Frame8(w, h, rgba, files) => one(key, &|| with_files(&files, encode_frame(w, h, &rgba))),
+            Payload::FrameF16(w, h, rgba, files) => one(key, &|| with_files(&files, encode_frame_f16(w, h, &rgba))),
+            Payload::Planes(w, h, planes, files) => {
+                for (key, name, plane) in planes {
+                    if cache.contains(kind, key) {
+                        continue;
+                    }
+                    let mut entry = Vec::new();
+                    files.encode(&mut entry);
+                    // (no memory for the encoder just now: the entry isn't written, and the
+                    // plane is decoded from its file next time)
+                    if let Some(entry) = encode_plane_after(entry, w, h, &name, &plane) {
+                        cache.write_format(kind, key, format, &entry);
+                    }
+                }
+            }
+            Payload::Lz4(raw) => one(key, &|| lz4_flex::compress_prepend_size(&raw)),
         }
     }
 
-    /// The entry's payload: its source files, then its pixels.
-    fn encode(self) -> Vec<u8> {
+    /// The bytes it holds while queued.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn held(&self) -> usize {
         match self {
-            Payload::Encoded(p) => p,
-            Payload::Frame(w, h, rgba, files) => with_files(&files, encode_frame(w, h, &rgba)),
-            Payload::Layer(b, files) => with_files(&files, encode_layer(&b)),
+            Payload::Layer(buf, _) => buf.img.data.len().saturating_mul(16),
+            Payload::Frame8(_, _, p, _) => p.len(),
+            Payload::FrameF16(_, _, p, _) => p.len().saturating_mul(2),
+            Payload::Planes(_, _, planes, _) => planes.iter().map(|(_, _, p)| p.len().saturating_mul(4)).fold(0, usize::saturating_add),
+            Payload::Lz4(raw) => raw.len(),
+        }
+    }
+
+    /// The bytes only this payload holds: a layer buffer the RAM cache shares counts there.
+    fn unique(&self) -> usize {
+        match self {
+            Payload::Layer(buf, _) if Arc::strong_count(buf) > 1 => 0,
+            _ => self.held(),
+        }
+    }
+
+    /// At least the bytes its largest entry takes uncompressed (the pixels; files and header
+    /// are small): planes are entries of their own.
+    fn raw(&self) -> u64 {
+        match self {
+            Payload::Planes(_, _, planes, _) => planes.iter().map(|(_, _, p)| p.len().saturating_mul(4)).max().unwrap_or(0) as u64,
+            _ => self.held() as u64,
+        }
+    }
+
+    /// The entries it writes.
+    fn entries(&self) -> u64 {
+        match self {
+            Payload::Planes(_, _, planes, _) => planes.len() as u64,
+            _ => 1,
         }
     }
 }
@@ -308,16 +416,37 @@ struct Queue {
     frames: std::collections::VecDeque<Job>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     frame_bytes: usize,
-    /// Layer and matte writes, and their payload bytes.
+    /// Layer and matte writes, and the bytes they hold.
     jobs: std::collections::VecDeque<Job>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     job_bytes: usize,
     busy: bool,
+    /// Unfinished purges being deleted at open ([`DiskCache::open`]); [`DiskCache::flush`] waits
+    /// for them.
+    sweeps: usize,
+    /// [`DiskCache::clear`] calls under way: the writer takes no job, and an eviction or a
+    /// Reload Footage sweep in progress stops early (what it would delete goes with the purge).
+    purges: usize,
+    /// The paths of Reload Footage sweeps a purge stopped: [`DiskCache::clear`] ends their drops
+    /// once the index is empty.
+    interrupted_drops: Vec<Vec<Arc<str>>>,
     /// Keys of frames queued or being written.
     pending_frames: std::collections::HashSet<u128>,
     /// The drops so far (under the queue's lock: a write is queued either before a drop, which
     /// then sweeps it, or after it, when this refuses it if it was made from before).
     drops: Drops,
+}
+
+impl Queue {
+    /// No room for a `kind` write of `len` bytes. A layer bigger than the whole budget is still
+    /// taken when nothing else is queued.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn full(&self, kind: Kind, len: usize) -> bool {
+        match kind {
+            Kind::Frame => self.frame_bytes.saturating_add(len) > FRAME_QUEUE_BYTES,
+            _ => self.jobs.len() >= QUEUE_LIMIT || (self.job_bytes > 0 && self.job_bytes.saturating_add(len) > JOB_QUEUE_BYTES),
+        }
+    }
 }
 
 /// Files dropped from the cache files beyond this are not remembered one by one: everything made
@@ -362,28 +491,47 @@ impl Queue {
     fn pop(&mut self) -> Option<Job> {
         if let Some(j) = self.frames.pop_front() {
             if let Job::Write(_, _, _, p) = &j {
-                self.frame_bytes = self.frame_bytes.saturating_sub(p.len());
+                self.frame_bytes = self.frame_bytes.saturating_sub(p.held());
             }
             return Some(j);
         }
         let j = self.jobs.pop_front()?;
         if let Job::Write(_, _, _, p) = &j {
-            self.job_bytes = self.job_bytes.saturating_sub(p.len());
+            self.job_bytes = self.job_bytes.saturating_sub(p.held());
         }
         Some(j)
     }
-
-    /// No room for a `kind` write of `len` bytes. A layer bigger than the whole budget is still
-    /// taken when nothing else is queued.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn full(&self, kind: Kind, len: usize) -> bool {
-        match kind {
-            Kind::Frame => self.frame_bytes.saturating_add(len) > FRAME_QUEUE_BYTES,
-            _ => self.jobs.len() >= QUEUE_LIMIT || (self.job_bytes > 0 && self.job_bytes.saturating_add(len) > LAYER_QUEUE_BYTES),
-        }
-    }
     fn is_empty(&self) -> bool {
         self.frames.is_empty() && self.jobs.is_empty()
+    }
+
+    /// The newest queued layer or plane write holding bytes only the queue holds: its index and
+    /// those bytes. (Frame writes are never dropped: a fully cached comp would come back with
+    /// gaps.)
+    fn newest_unique(&self) -> Option<(usize, usize)> {
+        self.jobs.iter().enumerate().rev().find_map(|(i, j)| match j {
+            Job::Write(_, _, _, p) if p.unique() > 0 => Some((i, p.unique())),
+            _ => None,
+        })
+    }
+
+    /// Drop [`Queue::newest_unique`]; the bytes only it held.
+    fn drop_newest_unique(&mut self) -> Option<usize> {
+        let (i, unique) = self.newest_unique()?;
+        if let Some(Job::Write(_, _, _, p)) = self.jobs.remove(i) {
+            self.job_bytes = self.job_bytes.saturating_sub(p.held());
+        }
+        Some(unique)
+    }
+
+    /// The bytes only the queued layer and plane writes hold (no frames: see the memory holder).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn unique_job_bytes(&self) -> usize {
+        let job = |j: &Job| match j {
+            Job::Write(_, _, _, p) => p.unique(),
+            Job::Drop(_) => 0,
+        };
+        self.jobs.iter().map(job).fold(0, usize::saturating_add)
     }
 }
 
@@ -408,12 +556,416 @@ pub struct DiskCache {
     /// Frame and layer entries compressed for a queued write ([`DiskCache::encodes`]).
     encodes: AtomicU64,
     tmp_counter: AtomicU64,
+    /// [`DiskCache::link_frame`] may hard-link; not in a Nightly profile, whose launch check
+    /// refuses any file with more than one link (copies instead).
+    hard_links: AtomicBool,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     /// Layer buffers that took less than this to render are not written (ms).
     min_layer_ms: AtomicU64,
+    /// What reading a megabyte of an entry takes, in microseconds ([`DiskCache::pays_off`]):
+    /// [`DEFAULT_READ_US_PER_MB`] until reads are measured, then their running average.
+    read_us_per_mb: AtomicU64,
     /// Files whose entries are being deleted ([`DiskCache::drop_files`]), each with the number
     /// of drops of it pending: until then an entry made of one is a miss.
     dropping: Mutex<HashMap<Arc<str>, u32>>,
+    /// Bytes [`DiskCache::entry_files`] read (tests).
+    #[cfg(test)]
+    head_bytes: AtomicU64,
+    /// Called at the points [`At`] names (tests: what happens meanwhile).
+    #[cfg(test)]
+    hook: Mutex<Option<Arc<dyn Fn(At) + Send + Sync>>>,
+    /// Setting a folder aside fails, as on a file system that refuses the rename (tests).
+    #[cfg(test)]
+    refuse_renames: AtomicBool,
+    #[cfg(test)]
+    refuse_records: AtomicBool,
+    /// No thread can be started for an unfinished purge (tests).
+    #[cfg(test)]
+    refuse_threads: AtomicBool,
+}
+
+/// The points where a test's [`DiskCache::hook`] runs.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    /// The writer thread wrote an entry's temporary file and is about to publish it.
+    WriteBeforePublish,
+    /// [`DiskCache::clear`] waits for the write in progress.
+    PurgeWaitsForWrite,
+    /// A Reload Footage sweep is about to look at an entry.
+    SweepEntry,
+    /// A purge stopped a Reload Footage sweep, which handed its drop to the purge.
+    SweepStopped,
+    /// [`DiskCache::clear`] could not set an entry folder aside and is about to delete it where
+    /// it is, holding the queue.
+    PurgeDeletesInPlace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PurgeName {
+    pid: u32,
+    n: u64,
+    kind: Kind,
+}
+
+impl PurgeName {
+    const PREFIX: &'static str = "purged-";
+    const KINDS: [Kind; 4] = [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane];
+
+    const OWNER: &'static str = ".owner";
+
+    fn folder_name(self) -> String {
+        format!("{}{}-{}-{}", Self::PREFIX, self.pid, self.n, self.kind.dir())
+    }
+
+    fn owner_name(self) -> String {
+        format!("{}{}", self.folder_name(), Self::OWNER)
+    }
+
+    fn parse_owner(name: &str) -> Option<PurgeName> {
+        name.strip_suffix(Self::OWNER).and_then(Self::parse)
+    }
+
+    /// The set-aside folder `name` names, `None` for any other name (one this code would not
+    /// have written, character for character).
+    fn parse(name: &str) -> Option<PurgeName> {
+        let mut parts = name.strip_prefix(Self::PREFIX)?.splitn(3, '-');
+        let (pid, n, kind) = (parts.next()?, parts.next()?, parts.next()?);
+        let kind = Self::KINDS.into_iter().find(|k| k.dir() == kind)?;
+        let parsed = PurgeName { pid: pid.parse().ok()?, n: n.parse().ok()?, kind };
+        (parsed.folder_name() == name).then_some(parsed)
+    }
+}
+
+/// What [`DiskCache::clear`] set aside: the cache's entry folders, moved out of the cache, and the
+/// entries they held. [`Purged::delete`] deletes them, off the interface thread.
+#[must_use = "the entries set aside stay on disk until `delete` runs or the cache opens again"]
+pub struct Purged {
+    folders: Vec<PathBuf>,
+    entries: u64,
+    /// Files [`DiskCache::clear`] could not delete where they were (a folder it could not set
+    /// aside), plus 1 when it could not list the folders an earlier purge left.
+    left: u64,
+}
+
+impl Purged {
+    /// The entries the cache held.
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    /// Nothing set aside to delete.
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+    }
+
+    /// The folders [`Purged::delete`] deletes: the ones set aside now and any an earlier purge
+    /// left (the entries they hold are [`Purged::entries`]).
+    pub fn folder_count(&self) -> u64 {
+        self.folders.len() as u64
+    }
+
+    /// Delete the set-aside folders one by one, calling `progress(done, total)` (in folders)
+    /// before each and once at the end; it stops when `progress` returns `false` (the rest is
+    /// deleted by the next purge or when a cache opens on the folder). The number of files that
+    /// could not be deleted, `None` when stopped.
+    pub fn delete(self, progress: impl FnMut(u64, u64) -> bool) -> Option<u64> {
+        self.delete_counted(progress).ok()
+    }
+
+    /// [`Purged::delete`] with the files that could not be deleted when it is stopped too:
+    /// `Err(left)` when `progress` stopped it (`left` is `0` for a plain cancellation, otherwise
+    /// the files known to be left by then, also when no folder was left to stop at), `Ok(left)`
+    /// when every folder was processed.
+    pub fn delete_counted(self, mut progress: impl FnMut(u64, u64) -> bool) -> Result<u64, u64> {
+        let total = self.folders.len() as u64;
+        let mut left = self.left;
+        for (done, folder) in (0u64..).zip(&self.folders) {
+            if !progress(done, total) {
+                return Err(left);
+            }
+            left += remove_owned_folder(folder);
+        }
+        // A stop after the last folder is only reported when files are known to be left: the
+        // purge finished, and a record left from an earlier purge still counts.
+        if !progress(total, total) && left > 0 {
+            return Err(left);
+        }
+        Ok(left)
+    }
+}
+
+/// Delete `path` with [`std::fs::remove_dir_all`], which removes a link as a link and is safe
+/// against a folder being swapped for a link meanwhile. What is gone already is fine, also when
+/// another deletion of the same folder runs at the same time. The files left, at least 1 when
+/// anything is left.
+fn remove_folder(path: &Path) -> u64 {
+    for _ in 0..2 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(_) => {}
+        }
+    }
+    files_left(path)
+}
+
+fn remove_owned_folder(folder: &Path) -> u64 {
+    match remove_folder(folder) {
+        0 => match std::fs::remove_file(owner_record(folder)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => 1,
+            _ => 0,
+        },
+        left => left,
+    }
+}
+
+fn owner_record(folder: &Path) -> PathBuf {
+    let mut record = folder.as_os_str().to_owned();
+    record.push(PurgeName::OWNER);
+    PathBuf::from(record)
+}
+
+fn write_owner_record(dir: &Path, name: PurgeName) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    let path = dir.join(name.owner_name());
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let written = file
+        .try_lock()
+        .map_err(std::io::Error::from)
+        .and_then(|()| file.write_all(name.folder_name().as_bytes()))
+        // The record must be readable by the purge that recovers it (a umask can leave a
+        // write-only file): otherwise the folder is deleted in place instead of set aside.
+        .and_then(|()| std::fs::File::open(&path).map(drop));
+    if let Err(e) = written {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(file)
+}
+
+fn owns(path: &Path, name: PurgeName) -> std::io::Result<bool> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let expected = name.folder_name();
+    let record = std::fs::File::open(path)?;
+    if record.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    match record.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let mut held = Vec::with_capacity(expected.len() + 1);
+    use std::io::Read;
+    record.take(expected.len() as u64 + 1).read_to_end(&mut held)?;
+    Ok(held == expected.as_bytes())
+}
+
+/// The files under `path`, read without following links; at least 1 when `path` is still there
+/// or can't be read.
+fn files_left(path: &Path) -> u64 {
+    fn count(path: &Path) -> u64 {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Ok(meta) if meta.is_dir() => match std::fs::read_dir(path) {
+                // (an entry that can't be read counts as a file left)
+                Ok(entries) => entries.map(|e| e.map_or(1, |e| count(&e.path()))).sum(),
+                Err(_) => 1,
+            },
+            _ => 1,
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        _ => count(path).max(1),
+    }
+}
+
+struct Unfinished {
+    folders: Vec<PathBuf>,
+    unreadable: u64,
+}
+
+/// How old an ownership record that is still empty must be before it is taken for one a crash
+/// left behind: a writer fills its record at once, under its lock.
+const ABANDONED_RECORD_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn unfinished_purges(dir: &Path) -> std::io::Result<Unfinished> {
+    let mut found = Unfinished { folders: vec![], unreadable: 0 };
+    // (a cache folder removed from outside while the app runs has no earlier purge's folders)
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        // (an entry that can't be read is counted, the others are still listed)
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                found.unreadable += 1;
+                continue;
+            }
+        };
+        let Some(name) = entry.file_name().to_str().and_then(PurgeName::parse_owner) else { continue };
+        match owns(&entry.path(), name) {
+            Ok(true) => found.folders.push(dir.join(name.folder_name())),
+            Ok(false) => remove_abandoned_record(&entry.path()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => found.unreadable += 1,
+        }
+    }
+    Ok(found)
+}
+
+/// Remove an ownership record a crash left empty, between its creation and its write, once it is
+/// old enough to be no writer's (a record that is still being written stays).
+fn remove_abandoned_record(path: &Path) {
+    let abandoned =
+        std::fs::metadata(path).is_ok_and(|m| m.len() == 0 && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ABANDONED_RECORD_AGE));
+    if abandoned {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The name of a pending record: a file in the cache's version folder, present while `kind`'s live
+/// folder is being deleted where it is (its rename was refused) and until every file of it is
+/// gone. While it stands the kind takes no writes and its entries are not indexed, so an
+/// interrupted deletion never leaves an entry that is served; the next open finishes the deletion.
+fn pending_name(kind: Kind) -> String {
+    format!("pending-{}", kind.dir())
+}
+
+/// Whether `kind`'s live folder has a pending record. Any record counts, whatever it holds, and one
+/// that can't be inspected too: the entries of a folder that may be half deleted are never served.
+/// The browser build keeps no disk cache folder, so nothing is pending there.
+#[cfg(not(target_arch = "wasm32"))]
+fn pending(dir: &Path, kind: Kind) -> bool {
+    match std::fs::symlink_metadata(dir.join(pending_name(kind))) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pending(_: &Path, _: Kind) -> bool {
+    false
+}
+
+/// A pending record, held: its file stays locked while the deletion it records runs, which tells
+/// another instance on the folder that it is not over.
+struct Pending {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Pending {
+    /// The folder is gone: the record goes too. `1` when it can't be removed (it would keep the
+    /// folder pending), else `0`.
+    fn finish(self) -> u64 {
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Flush a directory's entries to disk, so that a file created in it survives a crash (best effort).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Write `kind`'s pending record, synced, and hold its lock, before any file of the folder is
+/// deleted.
+fn write_pending(dir: &Path, kind: Kind) -> std::io::Result<Pending> {
+    let path = dir.join(pending_name(kind));
+    // An existing record stands as it is: its content is never read, so it is not truncated.
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+    file.try_lock().map_err(std::io::Error::from)?;
+    file.sync_all()?;
+    sync_dir(dir);
+    Ok(Pending { path, _lock: file })
+}
+
+/// `kind`'s pending record, held by the caller: `None` when there is none, or when another instance
+/// holds it (it is finishing that deletion, which is left to it).
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_pending(dir: &Path, kind: Kind) -> std::io::Result<Option<Pending>> {
+    let path = dir.join(pending_name(kind));
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Pending { path, _lock: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Finish the deletion `kind`'s pending record stands for: delete what is left of its live folder,
+/// and remove the record once nothing is. The files left (`1` when the record can't be read, so the
+/// folder stays pending).
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_pending(dir: &Path, kind: Kind) -> u64 {
+    match lock_pending(dir, kind) {
+        Ok(Some(record)) => match remove_folder(&dir.join(kind.dir())) {
+            0 => record.finish(),
+            left => left,
+        },
+        // (none, or another instance is finishing it)
+        Ok(None) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `kind`'s live folder is gone or set aside: its pending record, if any, describes nothing.
+fn forget_pending(dir: &Path, kind: Kind) {
+    let _ = std::fs::remove_file(dir.join(pending_name(kind)));
+}
+
+/// One sweep of unfinished purges counted in [`Queue::sweeps`] (which [`DiskCache::flush`] waits
+/// for) until it is dropped, however the sweep ends: done, panicked, or never started.
+#[cfg(not(target_arch = "wasm32"))]
+struct Sweeping(Arc<(Mutex<Queue>, Condvar)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Sweeping {
+    fn start(queue: &Arc<(Mutex<Queue>, Condvar)>) -> Sweeping {
+        queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps += 1;
+        Sweeping(queue.clone())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Sweeping {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.0;
+        m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps -= 1;
+        cv.notify_all();
+    }
+}
+
+/// What became of an entry folder in [`DiskCache::set_aside`].
+enum SetAside {
+    Moved(PathBuf),
+    Absent,
+    Refused,
 }
 
 /// FNV-1a 128-bit (content keys).
@@ -467,8 +1019,27 @@ pub fn disk_reserve(total: u64) -> u64 {
     (total / 20).clamp(MIN_DISK_RESERVE, MAX_DISK_RESERVE)
 }
 
-/// The platform's default disk cache folder.
+/// A validated Nightly profile root, set once at startup by the desktop app: every cache folder
+/// then derives from it instead of the platform cache/state folders.
+static PROFILE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Select the private Nightly profile root for the cache folders (disk cache, media cache,
+/// conformed audio, local footage copies). A stable launch never sets it.
+pub fn set_profile_root(root: PathBuf) -> Result<(), &'static str> {
+    PROFILE_ROOT.set(root).map_err(|_| "the Nightly profile root was already selected")
+}
+
+/// The platform's default disk cache folder, or the Nightly profile's caches folder.
 pub fn default_folder() -> PathBuf {
+    default_folder_at(PROFILE_ROOT.get().map(PathBuf::as_path))
+}
+
+/// [`default_folder`] for an explicit Nightly profile root (`None`: the platform convention), so
+/// the choice is testable without process-global state.
+pub fn default_folder_at(profile: Option<&Path>) -> PathBuf {
+    if let Some(root) = profile {
+        return root.join("Caches").join("Disk Cache");
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos")
         && let Some(h) = &home
@@ -549,6 +1120,7 @@ impl DiskCache {
             file_checks: AtomicU64::new(0),
             encodes: AtomicU64::new(0),
             tmp_counter: AtomicU64::new(0),
+            hard_links: AtomicBool::new(PROFILE_ROOT.get().is_none()),
             queue: Arc::new((
                 Mutex::new(Queue {
                     frames: Default::default(),
@@ -556,13 +1128,27 @@ impl DiskCache {
                     jobs: Default::default(),
                     job_bytes: 0,
                     busy: cfg!(not(target_arch = "wasm32")),
+                    sweeps: 0,
+                    purges: 0,
+                    interrupted_drops: vec![],
                     pending_frames: Default::default(),
                     drops: Drops::default(),
                 }),
                 Condvar::new(),
             )),
             min_layer_ms: AtomicU64::new(30),
+            read_us_per_mb: AtomicU64::new(DEFAULT_READ_US_PER_MB),
             dropping: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            head_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            hook: Mutex::new(None),
+            #[cfg(test)]
+            refuse_renames: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_records: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_threads: AtomicBool::new(false),
         });
         dc.rescan();
         // Shrinking a large cache deletes many files: the writer thread does it.
@@ -573,6 +1159,7 @@ impl DiskCache {
             let weak = Arc::downgrade(&dc);
             let q = dc.queue.clone();
             std::thread::Builder::new().name("ec-disk-cache".into()).spawn(move || writer(weak, q))?;
+            dc.delete_unfinished_purges();
         }
         Ok(dc)
     }
@@ -581,10 +1168,14 @@ impl DiskCache {
         self.dir.parent().unwrap_or(&self.dir)
     }
 
-    /// Rebuild the index from the folder (oldest files first).
+    /// Rebuild the index from the folder (oldest files first). A kind whose folder has a pending
+    /// record is left out: its files are never served, and the open deletes them.
     pub fn rescan(&self) {
         let mut found: Vec<(std::time::SystemTime, Kind, u128, u64)> = vec![];
-        for kind in [Kind::Frame, Kind::Layer, Kind::Matte] {
+        for kind in [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane] {
+            if pending(&self.dir, kind) {
+                continue;
+            }
             let Ok(shards) = std::fs::read_dir(self.dir.join(kind.dir())) else { continue };
             for shard in shards.flatten() {
                 let Ok(files) = std::fs::read_dir(shard.path()) else { continue };
@@ -682,8 +1273,8 @@ impl DiskCache {
     }
 
     /// Count one entry compressed for a queued write.
-    fn count_encode(&self) {
-        self.encodes.fetch_add(1, Ordering::Relaxed);
+    fn count_encodes(&self, n: u64) {
+        self.encodes.fetch_add(n, Ordering::Relaxed);
     }
 
     /// Layer buffers faster to render than this are not worth a disk write.
@@ -693,6 +1284,38 @@ impl DiskCache {
 
     pub fn min_layer_ms(&self) -> u64 {
         self.min_layer_ms.load(Ordering::Relaxed)
+    }
+
+    /// What reading `bytes` of an entry back is expected to take, in microseconds (the measured
+    /// read rate, [`DiskCache::note_read`]).
+    pub fn read_us(&self, bytes: usize) -> u64 {
+        let rate = u128::from(self.read_us_per_mb.load(Ordering::Relaxed));
+        u64::try_from(u128::try_from(bytes).unwrap_or(u128::MAX).saturating_mul(rate) >> 20).unwrap_or(u64::MAX)
+    }
+
+    /// Set the read rate assumed until reads are measured (microseconds per MB; tests that need
+    /// every write give 0: everything pays off).
+    pub fn set_read_us_per_mb(&self, us: u64) {
+        self.read_us_per_mb.store(us, Ordering::Relaxed);
+    }
+
+    /// Whether a frame or plane set of `bytes` that took `make_us` microseconds to make is worth
+    /// a disk write: only when making it again costs more than reading it back (#3301). A RAM
+    /// eviction keeps the disk copy either way.
+    pub fn pays_off(&self, bytes: usize, make_us: u64) -> bool {
+        let read = self.read_us(bytes);
+        read == 0 || make_us > read
+    }
+
+    /// Note a read of `bytes` that took `took_us` (reads of under 64 KB are too short to time):
+    /// the read rate becomes a running average (7/8 the old rate, 1/8 this read's).
+    fn note_read(&self, bytes: usize, took_us: u64) {
+        if bytes < 64 << 10 {
+            return;
+        }
+        let rate = u64::try_from(u128::from(took_us).saturating_mul(1 << 20) / u128::try_from(bytes).unwrap_or(1).max(1)).unwrap_or(u64::MAX);
+        let old = self.read_us_per_mb.load(Ordering::Relaxed);
+        self.read_us_per_mb.store(old.saturating_mul(7).saturating_add(rate) / 8, Ordering::Relaxed);
     }
 
     pub fn contains(&self, kind: Kind, key: u128) -> bool {
@@ -725,15 +1348,197 @@ impl DiskCache {
         }
     }
 
-    /// Delete every entry (Edit ▸ Purge ▸ All Disk Cache / Empty Disk Cache).
-    pub fn clear(&self) {
-        self.flush();
-        if let Ok(mut g) = self.index.lock() {
+    /// Empty the cache at once (Edit ▸ Purge ▸ All Disk Cache / Empty Disk Cache): queued writes
+    /// are dropped, the write in progress is waited for (an eviction or a Reload Footage sweep
+    /// stops early), the index is emptied and the entry folders are set aside, to be deleted by
+    /// [`Purged::delete`]. A folder that can't be set aside is deleted here, before any other
+    /// write or purge can reach it: slow, but only where renames are refused. A pending record
+    /// of it is written first, so a deletion stopped half-way is finished by the next open and
+    /// never served from; nothing is written to the folder meanwhile. Pending
+    /// [`DiskCache::drop_files`] are done: nothing is left to sweep.
+    pub fn clear(&self) -> Purged {
+        let (m, cv) = &*self.queue;
+        let mut q = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.purges += 1;
+        let mut drained_drops = vec![];
+        loop {
+            q.frames.clear();
+            q.frame_bytes = 0;
+            q.job_bytes = 0;
+            for job in std::mem::take(&mut q.jobs) {
+                if let Job::Drop(paths) = job {
+                    drained_drops.push(paths);
+                }
+            }
+            if !q.busy {
+                break;
+            }
+            #[cfg(test)]
+            self.at(At::PurgeWaitsForWrite);
+            q = cv.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        q.pending_frames.clear();
+        let entries = self.index.lock().map(|mut g| {
+            let n = g.len() as u64;
             g.clear();
+            n
+        });
+        let entries = entries.unwrap_or_default();
+        drained_drops.append(&mut q.interrupted_drops);
+        for paths in drained_drops {
+            self.end_drop(&paths);
         }
-        for kind in [Kind::Frame, Kind::Layer, Kind::Matte] {
-            let _ = std::fs::remove_dir_all(self.dir.join(kind.dir()));
+        let (mut folders, mut left) = (vec![], 0);
+        for kind in PurgeName::KINDS {
+            match self.set_aside(kind) {
+                SetAside::Moved(aside) => {
+                    folders.push(aside);
+                    forget_pending(&self.dir, kind);
+                }
+                SetAside::Absent => forget_pending(&self.dir, kind),
+                SetAside::Refused => {
+                    // The record goes down before anything is deleted: a deletion stopped half-way
+                    // leaves entries that the next open leaves out of the index (see `pending`).
+                    let live = self.dir.join(kind.dir());
+                    match write_pending(&self.dir, kind) {
+                        Ok(record) => {
+                            #[cfg(test)]
+                            self.at(At::PurgeDeletesInPlace);
+                            // (files left: the record stands, and the next open finishes them)
+                            left += match remove_folder(&live) {
+                                0 => record.finish(),
+                                n => n,
+                            };
+                        }
+                        // Not deleted without a record: the folder stays, counted as left.
+                        Err(e) => {
+                            log::warn!("disk cache at {}: could not record that {} is being deleted: {e}", self.folder().display(), kind.dir());
+                            left += files_left(&live);
+                        }
+                    }
+                }
+            }
         }
+        match unfinished_purges(&self.dir) {
+            Ok(unfinished) => {
+                folders.extend(unfinished.folders);
+                left += unfinished.unreadable;
+            }
+            Err(e) => {
+                log::warn!("disk cache at {}: an earlier purge's folders could not be listed: {e}", self.folder().display());
+                left += 1;
+            }
+        }
+        folders.sort();
+        folders.dedup();
+        q.purges -= 1;
+        drop(q);
+        cv.notify_all();
+        Purged { folders, entries, left }
+    }
+
+    /// Whether a [`DiskCache::clear`] is under way.
+    fn purging(&self) -> bool {
+        self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).purges > 0
+    }
+
+    fn set_aside(&self, kind: Kind) -> SetAside {
+        static PURGES: AtomicU64 = AtomicU64::new(0);
+        let live = self.dir.join(kind.dir());
+        match std::fs::symlink_metadata(&live) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SetAside::Absent,
+            Err(_) => return SetAside::Refused,
+            Ok(_) => {}
+        }
+        for _ in 0..4 {
+            let name = PurgeName { pid: std::process::id(), n: PURGES.fetch_add(1, Ordering::Relaxed), kind };
+            let aside = self.dir.join(name.folder_name());
+            if std::fs::symlink_metadata(&aside).is_ok() {
+                continue;
+            }
+            let record = match self.write_owner_record(name) {
+                Ok(record) => record,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            };
+            let moved = self.rename(&live, &aside);
+            drop(record);
+            match moved {
+                Ok(()) => return SetAside::Moved(aside),
+                Err(e) => {
+                    let _ = std::fs::remove_file(owner_record(&aside));
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return SetAside::Absent;
+                    }
+                    break;
+                }
+            }
+        }
+        SetAside::Refused
+    }
+
+    fn write_owner_record(&self, name: PurgeName) -> std::io::Result<std::fs::File> {
+        #[cfg(test)]
+        if self.refuse_records.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("records refused (test)"));
+        }
+        write_owner_record(&self.dir, name)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.refuse_renames.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("renames refused (test)"));
+        }
+        std::fs::rename(from, to)
+    }
+
+    /// Delete, on a thread of their own, the folders a purge left unfinished (the app closed
+    /// while they were deleted), and finish the folders a pending record stands for (a purge
+    /// deleting in place was stopped: see [`pending_name`]). The live entries of other kinds stay.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn delete_unfinished_purges(&self) {
+        let folders = match unfinished_purges(&self.dir) {
+            Ok(unfinished) => {
+                if unfinished.unreadable > 0 {
+                    log::warn!("disk cache at {}: {} purge ownership records could not be read", self.folder().display(), unfinished.unreadable);
+                }
+                unfinished.folders
+            }
+            Err(e) => {
+                log::warn!("disk cache at {}: an unfinished purge could not be looked for: {e}", self.folder().display());
+                return;
+            }
+        };
+        let records: Vec<Kind> = PurgeName::KINDS.into_iter().filter(|kind| pending(&self.dir, *kind)).collect();
+        if folders.is_empty() && records.is_empty() {
+            return;
+        }
+        let sweeping = Sweeping::start(&self.queue);
+        let folder = self.folder().to_path_buf();
+        let dir = self.dir.clone();
+        let sweep = move || {
+            let mut left: u64 = folders.iter().map(|f| remove_owned_folder(f)).sum();
+            for kind in records {
+                left += finish_pending(&dir, kind);
+            }
+            if left > 0 {
+                log::warn!("disk cache at {}: {left} files of an unfinished purge could not be deleted", folder.display());
+            }
+            drop(sweeping);
+        };
+        if let Err(e) = self.spawn_sweep(sweep) {
+            log::warn!("disk cache at {}: an unfinished purge stays until the next start: {e}", self.folder().display());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_sweep(&self, sweep: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.refuse_threads.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("threads refused (test)"));
+        }
+        std::thread::Builder::new().name("ec-disk-cache-purge".into()).spawn(sweep).map(drop)
     }
 
     /// Wait until queued writes are on disk.
@@ -747,7 +1552,7 @@ impl DiskCache {
             q.frames.clear();
             q.pending_frames.clear();
         }
-        while !q.is_empty() || q.busy {
+        while !q.is_empty() || q.busy || q.sweeps > 0 {
             q = match cv.wait(q) {
                 Ok(q) => q,
                 Err(_) => return,
@@ -776,8 +1581,12 @@ impl DiskCache {
             return None;
         }
         let path = self.path(kind, key);
+        let t0 = web_time::Instant::now();
         let data = std::fs::read(&path).ok();
         let ok = data.as_deref().and_then(|d| Some((*d.get(5)?, verify(d, kind)?.to_vec())));
+        if let Some((_, payload)) = &ok {
+            self.note_read(payload.len(), u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        }
         if ok.is_none() {
             // Gone (another process evicted it) or damaged: forget it.
             if data.is_some() {
@@ -863,22 +1672,24 @@ impl DiskCache {
         }
     }
 
-    /// Queue a write; `false` when it was dropped (a full queue).
-    fn enqueue(&self, kind: Kind, key: u128, payload: Vec<u8>) -> bool {
-        self.enqueue_format(kind, key, FORMAT_RGBA8, Payload::Encoded(payload), None)
-    }
-
     /// [`DiskCache::enqueue`] with the entry's header format byte. `made`: the source files of a
     /// frame or layer entry and the drop generation its reads started at
     /// ([`DiskCache::drop_generation`]); refused (`false`) when one of them was dropped since.
     fn enqueue_format(&self, kind: Kind, key: u128, format: u8, payload: Payload, made: Option<(&EntryFiles, u64)>) -> bool {
         let stale = |q: &Queue| made.is_some_and(|(files, since)| q.drops.stale(files.files().iter().map(|f| &f.path), since));
+        // An entry larger uncompressed than the cache may hold isn't worth encoding (#3271).
+        if payload.raw() > self.limit_bytes() {
+            return false;
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if self.queue.0.lock().is_ok_and(|q| stale(&q)) {
                 return false;
             }
-            self.write_format(kind, key, format, &payload.encode());
+            if !matches!(payload, Payload::Lz4(_)) {
+                self.count_encodes(payload.entries());
+            }
+            payload.write(self, kind, key, format);
             true
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -888,16 +1699,20 @@ impl DiskCache {
             if stale(&q) {
                 return false;
             }
-            if q.full(kind, payload.len()) {
+            if q.full(kind, payload.held()) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
+            // (counted as it is accepted: the writer compresses it)
+            if !matches!(payload, Payload::Lz4(_)) {
+                self.count_encodes(payload.entries());
+            }
             if kind == Kind::Frame {
                 q.pending_frames.insert(key);
-                q.frame_bytes = q.frame_bytes.saturating_add(payload.len());
+                q.frame_bytes = q.frame_bytes.saturating_add(payload.held());
                 q.frames.push_back(Job::Write(kind, key, format, payload));
             } else {
-                q.job_bytes = q.job_bytes.saturating_add(payload.len());
+                q.job_bytes = q.job_bytes.saturating_add(payload.held());
                 q.jobs.push_back(Job::Write(kind, key, format, payload));
             }
             cv.notify_all();
@@ -907,7 +1722,8 @@ impl DiskCache {
 
     /// Write an entry now (atomic rename), then evict down to the limit.
     fn write_format(&self, kind: Kind, key: u128, format: u8, payload: &[u8]) {
-        if self.contains(kind, key) {
+        // (a folder being deleted takes nothing new: see `pending_name`)
+        if self.contains(kind, key) || pending(&self.dir, kind) {
             return;
         }
         let path = self.path(kind, key);
@@ -916,16 +1732,21 @@ impl DiskCache {
             self.write_failed(&e);
             return;
         }
-        let data = seal_format(kind, format, payload);
-        // An entry that cannot fit would be evicted straight away.
-        if data.len() as u64 > self.limit_bytes() {
+        // An entry that cannot fit would be evicted straight away (asked before it is sealed).
+        if payload.len().saturating_add(16) as u64 > self.limit_bytes() {
             return;
         }
+        // (no memory for the sealed entry just now: it isn't written; a plane is decoded from its
+        // file next time)
+        let Some(data) = try_seal_format(kind, format, payload) else { return };
         // Make room first, so the cache never exceeds its limit (or the free-space reserve).
         self.evict_to(self.limit_bytes().saturating_sub(data.len() as u64));
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!("{key:032x}.tmp.{}.{n}", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, &data).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let written = std::fs::write(&tmp, &data);
+        #[cfg(test)]
+        self.at(At::WriteBeforePublish);
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
             let _ = std::fs::remove_file(&tmp);
             self.write_failed(&e);
             return;
@@ -955,6 +1776,9 @@ impl DiskCache {
             Err(_) => return,
         };
         for (kind, key) in victims {
+            if self.purging() {
+                break;
+            }
             let _ = std::fs::remove_file(self.path(kind, key));
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }
@@ -1040,16 +1864,33 @@ impl DiskCache {
     }
 
     /// The writer's part of [`DiskCache::drop_files`]: delete the entries made of `paths`, then
-    /// end their drop.
+    /// end their drop. A purge under way stops it, and the purge ends the drop
+    /// ([`DiskCache::clear`]).
     fn sweep(&self, paths: &[Arc<str>]) {
         let set: std::collections::HashSet<&str> = paths.iter().map(|p| &**p).collect();
-        for kind in [Kind::Frame, Kind::Layer] {
+        for kind in [Kind::Frame, Kind::Layer, Kind::Plane] {
             for key in self.keys(kind) {
+                #[cfg(test)]
+                self.at(At::SweepEntry);
+                let mut q = self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if q.purges > 0 {
+                    q.interrupted_drops.push(paths.to_vec());
+                    drop(q);
+                    #[cfg(test)]
+                    self.at(At::SweepStopped);
+                    return;
+                }
+                drop(q);
                 if self.entry_files(kind, key).is_some_and(|f| f.files().iter().any(|f| set.contains(&*f.path))) {
                     self.discard(kind, key);
                 }
             }
         }
+        self.end_drop(paths);
+    }
+
+    /// One drop of each of `paths` is done.
+    fn end_drop(&self, paths: &[Arc<str>]) {
         let mut d = self.dropping.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for p in paths {
             if let Some(n) = d.get_mut(p) {
@@ -1061,24 +1902,36 @@ impl DiskCache {
         }
     }
 
+    #[cfg(test)]
+    fn at(&self, at: At) {
+        let hook = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(at);
+        }
+    }
+
     /// The source files a frame or layer entry lists, read from the start of its file (the
     /// whole file only when the list is longer than that). `None` when it has none to read (an
     /// earlier format, gone, damaged): such an entry is never used anyway.
     fn entry_files(&self, kind: Kind, key: u128) -> Option<EntryFiles> {
         use std::io::Read;
-        const HEAD: u64 = 64 << 10;
+        // (a plane entry lists its one source file: a short read holds it; there are many of
+        // them, one per channel and frame, and Reload Footage reads each one's head)
+        let head_len: u64 = if kind == Kind::Plane { 4 << 10 } else { 64 << 10 };
         let parse = |d: &[u8]| {
             let format = *d.get(5)?;
             let ours = d.get(..4)? == MAGIC && *d.get(4)? == kind.tag();
-            if !ours || !matches!(format, FORMAT_RGBA8_FILES | FORMAT_F16_FILES | FORMAT_LAYER_FILES) {
+            if !ours || !matches!(format, FORMAT_RGBA8_FILES | FORMAT_F16_FILES | FORMAT_LAYER_FILES | FORMAT_PLANES_FILES) {
                 return None;
             }
             EntryFiles::decode(d.get(8..)?).map(|(files, _)| files)
         };
         let path = self.path(kind, key);
         let mut head = Vec::new();
-        std::fs::File::open(&path).ok()?.take(HEAD).read_to_end(&mut head).ok()?;
-        parse(&head).or_else(|| if head.len() as u64 == HEAD { parse(&std::fs::read(&path).ok()?) } else { None })
+        std::fs::File::open(&path).ok()?.take(head_len).read_to_end(&mut head).ok()?;
+        #[cfg(test)]
+        self.head_bytes.fetch_add(head.len() as u64, Ordering::Relaxed);
+        parse(&head).or_else(|| if head.len() as u64 == head_len { parse(&std::fs::read(&path).ok()?) } else { None })
     }
 
     // ------------------------------------------------------------ typed entries
@@ -1118,13 +1971,12 @@ impl DiskCache {
         if self.contains(Kind::Frame, key) {
             return true;
         }
-        // (no room on the disk: refused before the pixels are compressed)
+        // (no room on the disk: refused before the pixels are copied)
         if !self.accepts_writes() {
             return false;
         }
-        self.count_encode();
-        let payload = with_files(&files, encode_frame_f16(width, height, rgba));
-        self.enqueue_format(Kind::Frame, key, FORMAT_F16_FILES, Payload::Encoded(payload), Some((&files, since)))
+        let payload = Payload::FrameF16(width, height, rgba.to_vec(), files.clone());
+        self.enqueue_format(Kind::Frame, key, FORMAT_F16_FILES, payload, Some((&files, since)))
     }
 
     /// Write a half-float frame synchronously (tests); a list that can't be stored is not.
@@ -1141,11 +1993,15 @@ impl DiskCache {
     /// render started at).
     #[allow(clippy::too_many_arguments)]
     pub fn put_frame(&self, key: u128, width: u32, height: u32, rgba: &[u8], files: &ReadFiles, virtual_id: Option<VirtualFileId<'_>>, since: u64) -> bool {
+        // (refused before the pixels are copied)
+        if rgba.len() as u64 != width as u64 * height as u64 * 4 || self.contains(Kind::Frame, key) || !self.accepts_writes() {
+            return self.contains(Kind::Frame, key);
+        }
         self.put_frame_owned(key, width, height, rgba.to_vec(), files, virtual_id, since)
     }
 
-    /// [`DiskCache::put_frame`] of a frame the caller hands over (no copy; compressed on the
-    /// writer thread).
+    /// [`DiskCache::put_frame`] taking the pixels: they move to the writer thread, which converts
+    /// and compresses them (#3271); the caller goes on at once.
     #[allow(clippy::too_many_arguments)]
     pub fn put_frame_owned(
         &self,
@@ -1168,9 +2024,8 @@ impl DiskCache {
         if !self.accepts_writes() {
             return false;
         }
-        self.count_encode();
-        let made = files.clone();
-        self.enqueue_format(Kind::Frame, key, FORMAT_RGBA8_FILES, Payload::Frame(width, height, rgba, files), Some((&made, since)))
+        let payload = Payload::Frame8(width, height, rgba, files.clone());
+        self.enqueue_format(Kind::Frame, key, FORMAT_RGBA8_FILES, payload, Some((&files, since)))
     }
 
     /// A layer buffer (key: [`layer_disk_key`]) whose source files are unchanged, with those
@@ -1192,7 +2047,6 @@ impl DiskCache {
         if !layer_fits(buf.img.data.len()) || self.contains(Kind::Layer, key) || !self.accepts_writes() {
             return;
         }
-        self.count_encode();
         let _ = self.enqueue_format(Kind::Layer, key, FORMAT_LAYER_FILES, Payload::Layer(buf.clone(), files.clone()), Some((files, since)));
     }
 
@@ -1204,6 +2058,56 @@ impl DiskCache {
         if let Some(files) = EntryFiles::of(files, None) {
             self.write_format(Kind::Layer, key, FORMAT_LAYER_FILES, &with_files(&files, encode_layer(buf)));
         }
+    }
+
+    /// A decoded footage channel ([`plane_key`]) whose source file is unchanged, as
+    /// [`DiskCache::get_checked`] (#3271): its name and its `width` x `height` plane. An entry
+    /// of another size is a miss (nothing larger is decompressed).
+    pub fn get_plane(&self, key: u128, width: u32, height: u32) -> Option<(String, Vec<f32>)> {
+        self.get_checked(Kind::Plane, key, FORMAT_PLANES_FILES, None, |p| decode_plane(p, (width, height))).map(|(plane, _)| plane)
+    }
+
+    /// The most plane bytes one queued write of decoded footage channels holds: a caller copying
+    /// planes for [`DiskCache::put_planes`] copies this much at a time.
+    pub fn plane_job_bytes(&self) -> usize {
+        PLANE_JOB_BYTES
+    }
+
+    /// Queue decoded footage channels of `width` x `height` (each [`plane_key`], name and plane)
+    /// for writing, with the source file they were read from; encoded on the writer thread.
+    /// Planes stored already, of another size or larger than the cache may hold are left out;
+    /// the rest go in jobs of at most [`PLANE_JOB_BYTES`] each, so a set the queue can't take
+    /// whole still gets as many as fit. `false` when some were refused (no room, a full queue,
+    /// or the source file dropped after `since`).
+    pub fn put_planes(&self, width: u32, height: u32, planes: Vec<(u128, String, Vec<f32>)>, files: &EntryFiles, since: u64) -> bool {
+        let n = (width as usize).checked_mul(height as usize);
+        let most = self.limit_bytes();
+        let planes: Vec<(u128, String, Vec<f32>)> = planes
+            .into_iter()
+            .filter(|(key, _, p)| Some(p.len()) == n && (p.len() as u64).saturating_mul(4) <= most && !self.contains(Kind::Plane, *key))
+            .collect();
+        if planes.is_empty() {
+            return true;
+        }
+        if !self.accepts_writes() {
+            return false;
+        }
+        let mut all = true;
+        let mut job: Vec<(u128, String, Vec<f32>)> = vec![];
+        let mut bytes = 0usize;
+        let mut rest = planes.into_iter().peekable();
+        while let Some(plane) = rest.next() {
+            bytes = bytes.saturating_add(plane.2.len().saturating_mul(4));
+            job.push(plane);
+            let next = rest.peek().map_or(0, |p| p.2.len().saturating_mul(4));
+            if rest.peek().is_none() || bytes.saturating_add(next) > PLANE_JOB_BYTES {
+                let first = job.first().map_or(0, |p| p.0);
+                let payload = Payload::Planes(width, height, std::mem::take(&mut job), files.clone());
+                all &= self.enqueue_format(Kind::Plane, first, FORMAT_PLANES_FILES, payload, Some((files, since)));
+                bytes = 0;
+            }
+        }
+        all
     }
 
     /// A segmentation (chain key, scale) written by [`DiskCache::put_seg`].
@@ -1223,40 +2127,60 @@ impl DiskCache {
         if self.contains(Kind::Matte, k) {
             return;
         }
-        let _ = self.enqueue(Kind::Matte, k, lz4_flex::compress_prepend_size(&seg.to_bytes()));
+        // (compressed on the writer thread)
+        let _ = self.enqueue_format(Kind::Matte, k, FORMAT_RGBA8, Payload::Lz4(seg.to_bytes()), None);
     }
 
     /// Make the frame at key `from` the frame at key `to` too (an edit that can't change it gave
     /// its comp a new content key): a hard link to the same file, or a copy where the file system
-    /// has no links. `false` when `from` isn't cached, `to` already is, or the file system
-    /// refused. (Entries don't contain their key, so the same file serves both.)
+    /// has no links or the cache is in a Nightly profile. `false` when `from` isn't cached, `to`
+    /// already is, the file system refused, or files were dropped ([`DiskCache::drop_files`])
+    /// while the link was made. (Entries don't contain their key, so the same file serves both.)
     pub fn link_frame(&self, from: u128, to: u128) -> bool {
+        // (taken before the pending drops are looked at, as `drops_now` does)
+        let since = self.drop_generation();
         // (while files are being dropped, `from` may be made of one: it renders again instead)
-        if !self.contains(Kind::Frame, from) || self.contains(Kind::Frame, to) || self.is_dropping() {
+        if !self.contains(Kind::Frame, from) || self.contains(Kind::Frame, to) || self.is_dropping() || pending(&self.dir, Kind::Frame) {
             return false;
         }
         let (src, dst) = (self.path(Kind::Frame, from), self.path(Kind::Frame, to));
         let Some(parent) = dst.parent() else { return false };
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!("{to:032x}.tmp.{}.{n}", std::process::id()));
-        let linked = std::fs::create_dir_all(parent)
-            .and_then(|()| std::fs::hard_link(&src, &tmp).or_else(|_| std::fs::copy(&src, &tmp).map(|_| ())))
-            .and_then(|()| std::fs::metadata(&tmp))
-            .and_then(|m| std::fs::rename(&tmp, &dst).map(|()| m.len()));
-        let bytes = match linked {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                // (gone meanwhile: another process evicted it)
-                let _ = std::fs::remove_file(&tmp);
-                return false;
-            }
+        let copy = || std::fs::copy(&src, &tmp).map(|_| ());
+        let hard_links = self.hard_links.load(Ordering::Relaxed);
+        let made = std::fs::create_dir_all(parent)
+            .and_then(|()| if hard_links { std::fs::hard_link(&src, &tmp).or_else(|_| copy()) } else { copy() })
+            .and_then(|()| std::fs::metadata(&tmp));
+        #[cfg(test)]
+        if made.is_ok()
+            && let Some(hook) = AFTER_LINK_MADE.with(std::cell::Cell::get)
+        {
+            hook(self, from);
+        }
+        let Ok(bytes) = made.map(|m| m.len()) else {
+            // (gone meanwhile: another process evicted it)
+            let _ = std::fs::remove_file(&tmp);
+            return false;
         };
         // (a link shares its file, but counts in full: the cache only ever errs small)
         self.evict_to(self.limit_bytes().saturating_sub(bytes));
-        if let Ok(mut g) = self.index.lock() {
+        // Published under the queue's lock, as a queued write is: a drop recorded since the start
+        // may have swept `from` without seeing `to` (the copy holds what was made before it), so
+        // the link is refused; one recorded after this queues its sweep behind it, and the sweep
+        // then finds `to` in the index.
+        let q = self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // (a purge that is deleting the folder in place holds this lock, and its record stands
+        // until the folder is gone: nothing is linked into it meanwhile)
+        let published = q.drops.generation == since && !pending(&self.dir, Kind::Frame) && std::fs::rename(&tmp, &dst).is_ok();
+        if published && let Ok(mut g) = self.index.lock() {
             g.insert(Kind::Frame, to, bytes);
         }
-        true
+        drop(q);
+        if !published {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        published
     }
 
     /// Write a frame synchronously (tests); a list that can't be stored is not.
@@ -1292,7 +2216,9 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
         let job = {
             let Ok(mut g) = m.lock() else { return };
             loop {
-                if let Some(j) = g.pop() {
+                if g.purges == 0
+                    && let Some(j) = g.pop()
+                {
                     g.busy = true;
                     break j;
                 }
@@ -1308,7 +2234,7 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
         let Some(cache) = dc.upgrade() else { return };
         let written = match job {
             Job::Write(kind, key, format, payload) => {
-                cache.write_format(kind, key, format, &payload.encode());
+                payload.write(&cache, kind, key, format);
                 (kind == Kind::Frame).then_some(key)
             }
             Job::Drop(paths) => {
@@ -1332,13 +2258,32 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
 /// [`FORMAT_LAYER_FILES`] for layer buffers), payload, checksum.
 fn seal_format(kind: Kind, format: u8, payload: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(payload.len() + 16);
+    seal_into(&mut data, kind, format, payload);
+    data
+}
+
+/// [`seal_format`] with its memory taken fallibly: `None` when the system can't give it (a
+/// poorly compressible 16K plane's entry is about 1 GiB), and the entry is then not written.
+fn try_seal_format(kind: Kind, format: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    let len = payload.len().checked_add(16)?;
+    #[cfg(test)]
+    if len > NO_SEAL_OVER.with(std::cell::Cell::get) {
+        return None;
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).ok()?;
+    seal_into(&mut data, kind, format, payload);
+    Some(data)
+}
+
+/// The header, `payload` and checksum of an entry appended to `data` (room for them reserved).
+fn seal_into(data: &mut Vec<u8>, kind: Kind, format: u8, payload: &[u8]) {
     data.extend_from_slice(MAGIC);
     data.push(kind.tag());
     data.extend_from_slice(&[format, 0, 0]);
     data.extend_from_slice(payload);
-    let sum = checksum(&data);
+    let sum = checksum(data.as_slice());
     data.extend_from_slice(&sum.to_le_bytes());
-    data
 }
 
 /// A sealed 8-bit frame entry with the source files it was made of: what the browser's frame
@@ -1352,18 +2297,37 @@ pub fn frame_entry(width: u32, height: u32, rgba: &[u8], files: &ReadFiles, virt
     Some(seal_format(Kind::Frame, FORMAT_RGBA8_FILES, &with_files(&files, encode_frame(width, height, rgba))))
 }
 
+/// [`frame_entry`] for a half-float frame (a 32 bpc frame rendered without the HDR step).
+pub fn frame_entry_f16(width: u32, height: u32, rgba: &[u16], files: &ReadFiles, virtual_id: Option<VirtualFileId<'_>>) -> Option<Vec<u8>> {
+    if rgba.len() as u64 != width as u64 * height as u64 * 4 || !frame_f16_fits(rgba.len() / 4) {
+        return None;
+    }
+    let files = EntryFiles::of(files, virtual_id)?;
+    Some(seal_format(Kind::Frame, FORMAT_F16_FILES, &with_files(&files, encode_frame_f16(width, height, rgba))))
+}
+
 /// The frame of a sealed entry's bytes, if its source files are unchanged. `None` when damaged,
 /// of another format, or made of files that changed since: a miss, to be rendered again.
 pub fn read_frame_entry(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<Frame8> {
-    let payload = verify(data, Kind::Frame)?;
-    if data.get(5) != Some(&FORMAT_RGBA8_FILES) {
+    read_entry_of(data, FORMAT_RGBA8_FILES, virtual_id, decode_frame)
+}
+
+/// [`read_frame_entry`] for an entry of [`frame_entry_f16`].
+pub fn read_frame_entry_f16(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<FrameF16> {
+    read_entry_of(data, FORMAT_F16_FILES, virtual_id, decode_frame_f16)
+}
+
+fn read_entry_of<T>(data: &[u8], format: u8, virtual_id: Option<VirtualFileId<'_>>, decode: fn(&[u8]) -> Option<T>) -> Option<T> {
+    // (the format first: an entry of the other format is not checksummed for nothing)
+    if data.get(5) != Some(&format) {
         return None;
     }
+    let payload = verify(data, Kind::Frame)?;
     let (files, pixels) = EntryFiles::decode(payload)?;
     if !files.unchanged(virtual_id) {
         return None;
     }
-    decode_frame(pixels)
+    decode(pixels)
 }
 
 /// A sealed layer-buffer entry with the source files it was made of: what the browser's frame
@@ -1402,12 +2366,42 @@ impl effectcraft_effects::roto::SegStore for DiskCache {
     }
 }
 
+/// The disk cache's write queue in the common memory budget (#3271, #3298): queued entries hold
+/// their pixels until the writer has written them. They are copies (a dropped write only costs
+/// a later render a disk miss), worth nothing to the accountant: the first freed.
+impl crate::memory::MemoryHolder for DiskCache {
+    fn name(&self) -> &'static str {
+        "disk write queue"
+    }
+    /// The bytes only the queue holds (a layer buffer the RAM cache still holds counts there).
+    fn bytes(&self) -> usize {
+        self.queue.0.lock().map(|q| q.unique_job_bytes()).unwrap_or(0)
+    }
+    /// The newest queued write holding bytes only the queue holds (newest first: the oldest is
+    /// the next to be written); a copy, so it costs nothing.
+    fn oldest(&self) -> Option<crate::memory::Candidate> {
+        let q = self.queue.0.lock().ok()?;
+        let (_, bytes) = q.newest_unique()?;
+        Some(crate::memory::Candidate { used: 0, bytes, cost_us: 0, protected: false })
+    }
+    fn drop_oldest(&self) -> usize {
+        let Ok(mut q) = self.queue.0.lock() else { return 0 };
+        match q.drop_newest_unique() {
+            Some(bytes) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                bytes
+            }
+            None => 0,
+        }
+    }
+}
+
 impl crate::cache::LayerStore for DiskCache {
     /// The layer for `key` from the disk cache, or `None` when it is missing or stale.
     fn get_layer(&self, key: u128, virtual_id: Option<VirtualFileId<'_>>) -> Option<(Arc<Buf>, ReadFiles)> {
         DiskCache::get_layer(self, key, virtual_id).map(|(b, f)| (Arc::new(b), f))
     }
-    /// Queues a layer write on the disk cache.
+    /// Queues a layer write on the disk cache (encoded on its writer thread).
     fn put_layer(&self, key: u128, buf: &Arc<Buf>, files: &EntryFiles, since: u64) {
         DiskCache::put_layer(self, key, buf, files, since);
     }
@@ -1466,7 +2460,23 @@ fn decompress_checked(p: &[u8], expected: Option<usize>) -> Option<Vec<u8>> {
         return None;
     }
     // A block that ends short of the size it states is damaged: callers index by that size.
-    lz4_flex::decompress(p.get(4..)?, size).ok().filter(|raw| raw.len() == size)
+    // (memory the system can't give is a miss, not an abort)
+    let mut raw = zeroed(size, 0u8)?;
+    let got = lz4_flex::block::decompress_into(p.get(4..)?, &mut raw).ok()?;
+    (got == size).then_some(raw)
+}
+
+/// `n` copies of `v`, or `None` when the system can't give the memory: a cache entry read back
+/// then counts as a miss.
+fn zeroed<T: Copy>(n: usize, v: T) -> Option<Vec<T>> {
+    #[cfg(test)]
+    if n.saturating_mul(std::mem::size_of::<T>()) > NO_MEMORY_OVER.with(std::cell::Cell::get) {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).ok()?;
+    out.resize(n, v);
+    Some(out)
 }
 
 fn decode_frame(p: &[u8]) -> Option<Frame8> {
@@ -1483,6 +2493,12 @@ fn decode_frame(p: &[u8]) -> Option<Frame8> {
 /// may hold: a larger one could never be read back, so it is not compressed or written.
 fn layer_fits(pixels: usize) -> bool {
     pixels.checked_mul(16).is_some_and(|b| b <= MAX_ENTRY_BYTES)
+}
+
+/// Whether a half-float frame of `pixels` pixels (8 bytes each, as planes) is within what a cache
+/// entry may hold: a larger one could never be read back, so it is not compressed or written.
+fn frame_f16_fits(pixels: usize) -> bool {
+    pixels.checked_mul(8).is_some_and(|b| b <= MAX_ENTRY_BYTES)
 }
 
 /// Half floats with their low and high bytes in planes (per channel), then LZ4: the high bytes
@@ -1513,13 +2529,128 @@ fn decode_frame_f16(p: &[u8]) -> Option<FrameF16> {
     let h = u32::from_le_bytes(p[4..8].try_into().ok()?);
     let n = (w as usize).checked_mul(h as usize)?;
     let planes = decompress_checked(&p[8..], Some(n.checked_mul(8)?))?;
-    let mut rgba = vec![0u16; n * 4];
+    let mut rgba = zeroed(n.checked_mul(4)?, 0u16)?;
     for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         for (c, v) in px.iter_mut().enumerate() {
             *v = u16::from_le_bytes([planes[c * n + i], planes[(4 + c) * n + i]]);
         }
     }
     Some(FrameF16 { width: w, height: h, rgba })
+}
+
+/// [`encode_plane_after`] alone (tests).
+#[cfg(test)]
+fn encode_plane(w: u32, h: u32, name: &str, plane: &[f32]) -> Vec<u8> {
+    encode_plane_after(Vec::new(), w, h, name, plane).unwrap_or_default()
+}
+
+/// A plane entry's pixels (`plane`, named `name`, of `w` x `h`) appended to `out` (the entry's
+/// source files): width, height, the name (length and UTF-8 bytes) and the sample type, then the
+/// samples' bytes shuffled into byte planes (the first bytes of all samples, then the
+/// second...), LZ4-compressed. Type 1: half floats, when every value is one exactly (a half
+/// channel: half the bytes); type 2: `f32` (bit-exact: Cryptomatte IDs are float bit patterns).
+/// The scratch memory and the result are taken fallibly: `None` when the system can't give them.
+fn encode_plane_after(mut out: Vec<u8>, w: u32, h: u32, name: &str, plane: &[f32]) -> Option<Vec<u8>> {
+    let name = name.as_bytes();
+    let len = name.len().min(u16::MAX as usize);
+    // (the size, the name and the sample type)
+    out.try_reserve(len.checked_add(64)?).ok()?;
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(name.get(..len).unwrap_or_default());
+    let n = plane.len();
+    let mut halves = zeroed(n, half::f16::ZERO)?;
+    half::slice::HalfFloatSliceExt::convert_from_f32_slice(halves.as_mut_slice(), plane);
+    // (NaNs stay `f32`: their payloads must come back as they were)
+    let exact = halves.iter().zip(plane).all(|(h, v)| !v.is_nan() && h.to_f32().to_bits() == v.to_bits());
+    // Shuffled straight from the samples' bits into byte planes.
+    let shuffled = if exact {
+        out.push(1);
+        let mut s = zeroed(n.checked_mul(2)?, 0u8)?;
+        let (lo, hi) = s.split_at_mut(n);
+        for ((l, hb), x) in lo.iter_mut().zip(hi.iter_mut()).zip(&halves) {
+            [*l, *hb] = x.to_bits().to_le_bytes();
+        }
+        s
+    } else {
+        drop(halves);
+        out.push(2);
+        let mut s = zeroed(n.checked_mul(4)?, 0u8)?;
+        let (b0, rest) = s.split_at_mut(n);
+        let (b1, rest) = rest.split_at_mut(n);
+        let (b2, b3) = rest.split_at_mut(n);
+        for ((((a, b), c), d), v) in b0.iter_mut().zip(b1.iter_mut()).zip(b2.iter_mut()).zip(b3.iter_mut()).zip(plane) {
+            [*a, *b, *c, *d] = v.to_bits().to_le_bytes();
+        }
+        s
+    };
+    // (as `lz4_flex::compress_prepend_size`: the size, then the block)
+    let most = lz4_flex::block::get_maximum_output_size(shuffled.len());
+    out.try_reserve_exact(most.checked_add(4)?).ok()?;
+    out.extend_from_slice(&u32::try_from(shuffled.len()).ok()?.to_le_bytes());
+    let at = out.len();
+    out.resize(at.checked_add(most)?, 0);
+    let len = lz4_flex::block::compress_into(&shuffled, out.get_mut(at..)?).ok()?;
+    out.truncate(at.saturating_add(len));
+    Some(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Allocations [`zeroed`] refuses on this thread: those over this many bytes (tests: memory
+    /// the system can't give).
+    static NO_MEMORY_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Sealed entries [`try_seal_format`] can't get memory for on this thread: those over this
+    /// many bytes (tests).
+    static NO_SEAL_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Called by [`DiskCache::link_frame`] on this thread with the cache and the key linked
+    /// from, once the temporary file is made and before it is published (tests: what happens
+    /// meanwhile).
+    static AFTER_LINK_MADE: std::cell::Cell<Option<fn(&DiskCache, u128)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The name and plane of a plane entry's pixels ([`encode_plane_after`]) of `expect` (width, height);
+/// `None` when damaged or of another size.
+fn decode_plane(p: &[u8], expect: (u32, u32)) -> Option<(String, Vec<f32>)> {
+    let u32_at = |at: usize| Some(u32::from_le_bytes(p.get(at..at + 4)?.try_into().ok()?));
+    let (w, h) = (u32_at(0)?, u32_at(4)?);
+    if (w, h) != expect {
+        return None;
+    }
+    let n = (w as usize).checked_mul(h as usize).filter(|n| *n <= MAX_ENTRY_PIXELS)?;
+    let len = u16::from_le_bytes(p.get(8..10)?.try_into().ok()?) as usize;
+    let name = std::str::from_utf8(p.get(10..10 + len)?).ok()?.to_string();
+    let width = match *p.get(10 + len)? {
+        1 => 2,
+        2 => 4,
+        _ => return None,
+    };
+    let body = p.get(11 + len..)?;
+    // (the size the compressed block says must be the plane's: nothing larger is allocated)
+    let want = n.checked_mul(width)?;
+    if u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize != want {
+        return None;
+    }
+    // (every buffer taken fallibly: a plane the system can't give memory for is a miss)
+    let s = decompress_checked(body, Some(want))?;
+    let mut plane = zeroed(n, 0.0f32)?;
+    if width == 2 {
+        let (lo, hi) = s.split_at_checked(n)?;
+        let mut halves = zeroed(n, half::f16::ZERO)?;
+        for ((x, l), h) in halves.iter_mut().zip(lo).zip(hi) {
+            *x = half::f16::from_bits(u16::from_le_bytes([*l, *h]));
+        }
+        half::slice::HalfFloatSliceExt::convert_to_f32_slice(halves.as_slice(), &mut plane);
+    } else {
+        let (b0, rest) = s.split_at_checked(n)?;
+        let (b1, rest) = rest.split_at_checked(n)?;
+        let (b2, b3) = rest.split_at_checked(n)?;
+        for (o, (((a, b), c), d)) in plane.iter_mut().zip(b0.iter().zip(b1).zip(b2).zip(b3)) {
+            *o = f32::from_bits(u32::from_le_bytes([*a, *b, *c, *d]));
+        }
+    }
+    Some((name, plane))
 }
 
 fn encode_layer(b: &Buf) -> Vec<u8> {
@@ -1688,6 +2819,24 @@ pub fn frame_key(content: u128, frame: i64, scale_milli: u32, view: u64) -> u128
 mod tests {
     use super::*;
 
+    /// A Nightly launch keeps its disk cache (and every folder derived from it: media cache,
+    /// conformed audio) inside the private profile instead of the platform cache folder.
+    #[test]
+    fn a_nightly_profile_root_holds_the_cache_folders() {
+        let root = std::path::Path::new("/nightly profiles/effectcraft");
+        assert_eq!(default_folder_at(Some(root)), root.join("Caches").join("Disk Cache"));
+        assert!(default_folder_at(Some(root)).starts_with(root));
+    }
+
+    /// #3301 review: buffers for entries read back are taken fallibly; memory the system can't
+    /// give is a miss, not an abort.
+    #[test]
+    fn memory_that_cannot_be_had_is_a_miss() {
+        assert!(zeroed(usize::MAX, 0u8).is_none());
+        assert!(zeroed(usize::MAX / 2, 0.0f32).is_none());
+        assert_eq!(zeroed(3, 7u16), Some(vec![7; 3]));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_cache_folder_in_the_temp_folder_is_made_private_and_never_a_link() {
@@ -1720,11 +2869,11 @@ mod tests {
         let link = std::env::current_dir().unwrap().join(format!("effectcraft-alias-link-{}", std::process::id()));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let dc = DiskCache::open(link.join("cache"), 1 << 20).unwrap();
+        let opened = DiskCache::open(link.join("cache"), 1 << 20).map(drop);
         let mode = std::fs::metadata(real.join("cache")).map(|m| m.permissions().mode() & 0o777);
-        drop(dc);
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&real);
+        opened.unwrap();
         assert_eq!(mode.unwrap(), 0o700);
     }
 
@@ -1734,6 +2883,26 @@ mod tests {
         assert!(!layer_fits(MAX_ENTRY_BYTES / 16 + 1));
         assert!(!layer_fits(10_000 * 10_000));
         assert!(!layer_fits(usize::MAX));
+    }
+
+    #[test]
+    fn half_float_frames_too_big_to_read_back_are_not_written() {
+        assert!(frame_f16_fits(MAX_ENTRY_BYTES / 8));
+        assert!(!frame_f16_fits(MAX_ENTRY_BYTES / 8 + 1));
+        assert!(!frame_f16_fits(usize::MAX));
+    }
+
+    #[test]
+    fn an_entry_of_the_other_frame_format_is_a_miss() {
+        let files = ReadFiles::default();
+        let px = [0x3c00u16; 4 * 4];
+        let f16 = frame_entry_f16(2, 2, &px, &files, None).unwrap();
+        assert!(read_frame_entry(&f16, None).is_none());
+        assert_eq!(read_frame_entry_f16(&f16, None).unwrap().rgba, px);
+        let rgba = [7u8; 16];
+        let b = frame_entry(2, 2, &rgba, &files, None).unwrap();
+        assert!(read_frame_entry_f16(&b, None).is_none());
+        assert_eq!(read_frame_entry(&b, None).unwrap().rgba, rgba);
     }
 
     #[test]
@@ -1788,6 +2957,88 @@ mod tests {
         let _ = std::fs::remove_file(dc.path(Kind::Frame, 1));
         dc.forget(Kind::Frame, 1);
         assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba), "the link outlives the original");
+    }
+
+    /// In a Nightly profile (no hard links) a linked frame is a copy: it serves the new key, and
+    /// neither file has a second link for the profile's launch check to refuse.
+    #[cfg(unix)]
+    #[test]
+    fn link_frame_without_hard_links_leaves_every_file_single_linked() {
+        use std::os::unix::fs::MetadataExt;
+        let dc = DiskCache::open(tmpdir("link-copy"), 1 << 30).unwrap();
+        dc.hard_links.store(false, Ordering::Relaxed);
+        let rgba: Vec<u8> = (0..16).collect();
+        dc.put_frame_now(1, 2, 2, &rgba, &ReadFiles::default());
+        assert!(dc.link_frame(1, 2));
+        assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba));
+        for key in [1, 2] {
+            assert_eq!(std::fs::metadata(dc.path(Kind::Frame, key)).unwrap().nlink(), 1, "key {key}");
+        }
+    }
+
+    /// Outside a Nightly profile a linked frame is a hard link: both keys share one file, so
+    /// bytes added through one key's path show through the other's.
+    #[test]
+    fn link_frame_with_hard_links_shares_the_file() {
+        use std::io::Write;
+        let dc = DiskCache::open(tmpdir("link-hard"), 1 << 30).unwrap();
+        dc.hard_links.store(true, Ordering::Relaxed);
+        let rgba: Vec<u8> = (0..16).collect();
+        dc.put_frame_now(1, 2, 2, &rgba, &ReadFiles::default());
+        assert!(dc.link_frame(1, 2));
+        assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba));
+        let read = |key| std::fs::read(dc.path(Kind::Frame, key)).unwrap();
+        let before = read(2);
+        std::fs::File::options().append(true).open(dc.path(Kind::Frame, 1)).unwrap().write_all(b"shared").unwrap();
+        assert!(read(2).len() > before.len(), "one file under both keys");
+        assert_eq!(read(1), read(2));
+    }
+
+    /// Reload Footage dropping the source files of a frame while it is linked to a new key (the
+    /// temporary file made, not yet published), the drop's sweep still queued or already done:
+    /// the link is refused, leaves no temporary file, and the new key is a miss, with hard
+    /// links and without.
+    #[test]
+    fn a_drop_while_a_frame_is_linked_publishes_nothing() {
+        use crate::reads::{FileStamp, ReadFile};
+        fn drop_sources(dc: &DiskCache, from: u128) {
+            let files = dc.entry_files(Kind::Frame, from).unwrap();
+            dc.drop_files(files.files().iter().map(|f| f.path.clone()));
+        }
+        fn drop_sources_and_sweep(dc: &DiskCache, from: u128) {
+            drop_sources(dc, from);
+            dc.flush();
+            assert!(!dc.is_dropping() && !dc.contains(Kind::Frame, from));
+        }
+        let dir = tmpdir("link-drop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.png");
+        std::fs::write(&a, b"aa").unwrap();
+        let a = a.to_string_lossy().to_string();
+        let files: ReadFiles = [ReadFile::new(a.as_str(), FileStamp::native(&a).unwrap())].into_iter().collect();
+        for hard_links in [true, false] {
+            for during in [drop_sources as fn(&DiskCache, u128), drop_sources_and_sweep] {
+                let cache = dir.join("cache");
+                let _ = std::fs::remove_dir_all(&cache);
+                let dc = DiskCache::open(&cache, 1 << 30).unwrap();
+                dc.hard_links.store(hard_links, Ordering::Relaxed);
+                dc.put_frame_now(1, 1, 1, &[1; 4], &files);
+                AFTER_LINK_MADE.with(|h| h.set(Some(during)));
+                let linked = dc.link_frame(1, 2);
+                AFTER_LINK_MADE.with(|h| h.set(None));
+                dc.flush();
+                assert!(!linked, "hard links {hard_links}: refused");
+                assert!(!dc.contains(Kind::Frame, 2) && dc.get_frame(2, None).is_none(), "hard links {hard_links}: a miss");
+                let parent = dc.path(Kind::Frame, 2).parent().unwrap().to_path_buf();
+                let left: Vec<_> = std::fs::read_dir(&parent).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+                assert!(left.is_empty(), "hard links {hard_links}: {left:?} left in {}", parent.display());
+                // Linked again once the drop is done: the frame (written again) is served.
+                dc.put_frame_now(1, 1, 1, &[3; 4], &files);
+                assert!(dc.link_frame(1, 2));
+                assert_eq!(dc.get_frame(2, None).map(|f| f.0.rgba), Some(vec![3; 4]));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn buf(seed: u32, w: u32, h: u32) -> Buf {
@@ -1911,6 +3162,227 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #3271: frame and layer entries are handed to the writer thread and converted and
+    /// compressed there, not on the thread that rendered them; one larger uncompressed than the
+    /// cache may hold is refused before anything is queued.
+    #[test]
+    fn entries_are_encoded_on_the_writer_thread() {
+        let dir = tmpdir("writer-encodes");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let before = encoded_here();
+        dc.put_layer(1, &Arc::new(buf(1, 32, 32)), &EntryFiles::default(), 0);
+        assert!(dc.put_frame_owned(2, 8, 8, vec![3; 8 * 8 * 4], &ReadFiles::default(), None, 0));
+        assert!(dc.put_frame_f16(3, 8, 8, &[0x3c00; 8 * 8 * 4], &ReadFiles::default(), None, 0));
+        assert_eq!(encoded_here(), before, "nothing encoded on the rendering thread");
+        dc.flush();
+        assert_eq!(dc.get_layer(1, None).map(|(b, _)| b.img), Some(buf(1, 32, 32).img));
+        assert_eq!(dc.get_frame(2, None).map(|(f, _)| f.rgba), Some(vec![3; 8 * 8 * 4]));
+        assert!(dc.get_frame_f16(3, None).is_some());
+        let encodes = dc.encodes();
+        dc.set_max_bytes(1000);
+        dc.put_layer(4, &Arc::new(buf(1, 64, 64)), &EntryFiles::default(), 0);
+        dc.flush();
+        assert_eq!(dc.encodes(), encodes, "too large uncompressed: not queued");
+        assert!(!dc.contains(Kind::Layer, 4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source file for plane entries (it must exist: hits check it is unchanged).
+    fn plane_source(dir: &Path) -> (EntryFiles, crate::reads::FileStamp) {
+        std::fs::create_dir_all(dir).unwrap();
+        let src = dir.join("plate.exr");
+        std::fs::write(&src, b"exr").unwrap();
+        let stamp = crate::reads::FileStamp::of_metadata(&std::fs::metadata(&src).unwrap());
+        let mut files = ReadFiles::default();
+        files.add(crate::reads::ReadFile::new(src.to_string_lossy().to_string(), stamp));
+        (EntryFiles::of(&files, None).unwrap(), stamp)
+    }
+
+    /// #3271: a plane entry gives back every value bit for bit. A plane of half values is stored
+    /// as half floats (half the bytes), any other (Cryptomatte IDs, NaN payloads, values a half
+    /// can't hold) as `f32`; -0.0 and denormals come back as they were. An entry of another size,
+    /// a damaged one and one of the earlier format read as misses.
+    #[test]
+    fn plane_entries_round_trip_bit_for_bit() {
+        let dir = tmpdir("planes");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let (files, _) = plane_source(&dir.join("src"));
+        let (w, h) = (16u32, 8u32);
+        let n = (w * h) as usize;
+        let halves: Vec<f32> = (0..n).map(|i| half::f16::from_bits((i * 517) as u16 & 0x7bff).to_f32()).collect();
+        let mut mixed: Vec<f32> = (0..n).map(|i| f32::from_bits(0x3f80_0001 + i as u32 * 7919)).collect();
+        mixed[0] = f32::from_bits(0x7fc0_1234);
+        mixed[1] = -0.0;
+        mixed[2] = f32::from_bits(1);
+        let mut nan_half = halves.clone();
+        nan_half[3] = f32::from_bits(0x7fc0_0000 | 0x2000);
+        let set = vec![(1, "A.R".to_string(), halves.clone()), (2, "A.id".to_string(), mixed.clone()), (3, "A.nan".to_string(), nan_half.clone())];
+        for ((_, name, plane), want) in set.iter().zip([1u8, 2, 2]) {
+            let p = encode_plane(w, h, name, plane);
+            let len = p[8] as usize;
+            assert_eq!(p[10 + len], want, "{name}: sample type");
+        }
+        assert!(dc.put_planes(w, h, set, &files, 0));
+        dc.flush();
+        for (key, name, want) in [(1, "A.R", &halves), (2, "A.id", &mixed), (3, "A.nan", &nan_half)] {
+            let (got_name, got) = dc.get_plane(key, w, h).unwrap();
+            assert_eq!(got_name, name);
+            assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{name}");
+        }
+        assert!(dc.get_plane(1, w, h + 1).is_none(), "another size: a miss");
+        let entry = encode_plane(w, h, "A.id", &mixed);
+        assert!(decode_plane(entry.get(..entry.len() - 9).unwrap(), (w, h)).is_none(), "short");
+        let mut damaged = entry.clone();
+        let len = damaged[8] as usize;
+        damaged[10 + len] = 3;
+        assert!(decode_plane(&damaged, (w, h)).is_none(), "unknown sample type");
+        // An entry of the earlier format (5) is a miss, and deleted.
+        dc.write_format(Kind::Plane, 9, 5, &with_files(&files, encode_plane(w, h, "A.R", &halves)));
+        assert!(dc.contains(Kind::Plane, 9));
+        assert!(dc.get_plane(9, w, h).is_none());
+        assert!(!dc.contains(Kind::Plane, 9), "deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3750 review: a plane write whose encoder can't get its scratch memory (the half or
+    /// shuffled buffer of a 16K plane) writes no entry and goes on, instead of aborting; with the
+    /// memory it is written.
+    #[test]
+    fn a_plane_write_without_memory_for_its_encoder_is_skipped() {
+        let dir = tmpdir("planes-no-memory");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let (files, _) = plane_source(&dir.join("src"));
+        let job = |key: u128| Payload::Planes(16, 8, vec![(key, "A.R".to_string(), vec![0.5f32; 128])], files.clone());
+        // (this thread's allocations through the encoder's scratch over 64 bytes are refused)
+        NO_MEMORY_OVER.with(|c| c.set(64));
+        job(1).write(&dc, Kind::Plane, 1, FORMAT_PLANES_FILES);
+        NO_MEMORY_OVER.with(|c| c.set(usize::MAX));
+        assert!(!dc.contains(Kind::Plane, 1), "no entry without the encoder's memory");
+        job(2).write(&dc, Kind::Plane, 2, FORMAT_PLANES_FILES);
+        assert!(dc.get_plane(2, 16, 8).is_some(), "written with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3750 review: a plane entry that can't get the memory to be sealed (a poorly compressible
+    /// 16K plane's is about 1 GiB) is not written, and the planes after it are; a sealed entry
+    /// is the same bytes either way.
+    #[test]
+    fn a_plane_entry_without_memory_to_seal_is_skipped_and_the_rest_written() {
+        let dir = tmpdir("planes-no-seal");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let (files, _) = plane_source(&dir.join("src"));
+        // (noise compresses poorly: its entry is over 2 KiB; the flat plane's is far under)
+        let noise: Vec<f32> = (0..1024u32).map(|i| f32::from_bits(0x3f00_0000 | i.wrapping_mul(2_654_435_761) >> 9)).collect();
+        let flat = vec![0.5f32; 1024];
+        let job = Payload::Planes(32, 32, vec![(1, "A.id".to_string(), noise.clone()), (2, "A.R".to_string(), flat)], files.clone());
+        NO_SEAL_OVER.with(|c| c.set(2048));
+        job.write(&dc, Kind::Plane, 0, FORMAT_PLANES_FILES);
+        NO_SEAL_OVER.with(|c| c.set(usize::MAX));
+        assert!(!dc.contains(Kind::Plane, 1), "no memory to seal it: not written");
+        assert!(dc.get_plane(2, 32, 32).is_some(), "the next plane is written");
+        let mut entry = Vec::new();
+        files.encode(&mut entry);
+        let entry = encode_plane_after(entry, 32, 32, "A.id", &noise).unwrap();
+        assert!(entry.len() > 2048);
+        assert_eq!(try_seal_format(Kind::Plane, FORMAT_PLANES_FILES, &entry), Some(seal_format(Kind::Plane, FORMAT_PLANES_FILES, &entry)), "the same bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3271: a queued plane write owns its planes, counts them for the memory accountant (all
+    /// of them, not a share of the store's set) and frees them when the accountant drops it;
+    /// frames stay. 69 channels are queued without loss, each written as an entry of its own
+    /// and counted as one encode.
+    #[test]
+    fn queued_planes_count_what_they_hold_and_are_written_each() {
+        let dir = tmpdir("planes-job");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let (files, _) = plane_source(&dir.join("src"));
+        let planes = || -> Vec<(u128, String, Vec<f32>)> { (0..69).map(|i| (100 + i as u128, format!("c{i:02}"), vec![i as f32; 8])).collect() };
+        {
+            let mut q = dc.queue.0.lock().unwrap();
+            let job = Payload::Planes(4, 2, planes(), files.clone());
+            assert_eq!((job.held(), job.unique(), job.raw(), job.entries()), (69 * 8 * 4, 69 * 8 * 4, 32, 69));
+            q.jobs.push_back(Job::Write(Kind::Plane, 1, FORMAT_PLANES_FILES, job));
+            q.frames.push_back(Job::Write(Kind::Frame, 2, FORMAT_RGBA8_FILES, Payload::Frame8(1, 1, vec![0; 4], files.clone())));
+            assert_eq!(q.unique_job_bytes(), 69 * 8 * 4, "what the memory holder reports");
+            assert_eq!(q.drop_newest_unique(), Some(69 * 8 * 4), "dropped as reported");
+            assert_eq!(q.drop_newest_unique(), None, "frame writes are never dropped");
+            assert!(q.jobs.is_empty() && q.frames.len() == 1);
+            q.frames.clear();
+        }
+        let encodes = dc.encodes();
+        assert!(dc.put_planes(4, 2, planes(), &files, 0));
+        dc.flush();
+        assert_eq!(dc.keys(Kind::Plane).len(), 69);
+        assert_eq!(dc.encodes() - encodes, 69, "one encode per entry");
+        assert_eq!(dc.stats().dropped, 0);
+        assert_eq!(crate::memory::MemoryHolder::bytes(&*dc), 0, "written: the queue holds nothing");
+        assert_eq!(dc.get_plane(168, 4, 2).map(|(n, p)| (n, p[0])), Some(("c68".to_string(), 68.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3271 review: Reload Footage looks at each plane entry's head for its source file; a plane
+    /// entry lists one, so only a short head is read (a sequence of many channels has a great
+    /// many plane entries), and the entry is still found and deleted.
+    #[test]
+    fn reload_reads_only_a_short_head_of_plane_entries() {
+        let dir = tmpdir("planes-sweep");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let (files, _) = plane_source(&dir.join("src"));
+        // A plane that doesn't compress: its entry is far larger than any head read.
+        let (w, h) = (256u32, 256u32);
+        let mut x = 0x1234_5678u32;
+        let plane: Vec<f32> = (0..w * h)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                f32::from_bits(0x3f00_0000 | (x >> 9))
+            })
+            .collect();
+        assert!(dc.put_planes(w, h, vec![(400, "noise".into(), plane)], &files, 0));
+        dc.flush();
+        assert_eq!(dc.keys(Kind::Plane), [400]);
+        assert!(std::fs::metadata(dc.path(Kind::Plane, 400)).unwrap().len() > 64 << 10);
+        let before = dc.head_bytes.load(Ordering::Relaxed);
+        dc.drop_files([dir.join("src").join("plate.exr").to_string_lossy().to_string()]);
+        dc.flush();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while dc.is_dropping() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(dc.keys(Kind::Plane).is_empty(), "the plane entry of the reloaded file is deleted");
+        let read = dc.head_bytes.load(Ordering::Relaxed) - before;
+        assert!(read > 0 && read <= 4 << 10, "{read} bytes read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3271 review: a set of planes larger together than the cache may hold, or than one queued
+    /// write takes ([`PLANE_JOB_BYTES`]), still reaches the disk plane by plane (a 4K file of 31
+    /// channels or more was refused whole); only a single plane larger than the cache is left out.
+    #[test]
+    fn a_large_plane_set_is_written_plane_by_plane() {
+        let dir = tmpdir("planes-large");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let (files, _) = plane_source(&dir.join("src"));
+        // 8 planes of 32 KiB: 256 KiB together, over the cache's 80 KiB and over a queued write.
+        let (w, h) = (128u32, 64u32);
+        let plane = (w * h) as usize;
+        dc.set_max_bytes(80 << 10);
+        let set: Vec<(u128, String, Vec<f32>)> = (0..8).map(|i| (200 + i as u128, format!("p{i}"), vec![0.5; plane])).collect();
+        assert!(set.len() * plane * 4 > PLANE_JOB_BYTES);
+        assert!(dc.put_planes(w, h, set, &files, 0));
+        dc.flush();
+        assert!(!dc.keys(Kind::Plane).is_empty(), "planes reached the disk");
+        assert!(dc.get_plane(207, w, h).is_some(), "the last one too");
+        // One plane larger than the whole cache: left out.
+        dc.set_max_bytes(16 << 10);
+        assert!(dc.put_planes(w, h, vec![(300, "big".into(), vec![0.5; plane])], &files, 0));
+        dc.flush();
+        assert!(!dc.contains(Kind::Plane, 300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn hit_miss_and_exact_round_trip() {
         let dir = tmpdir("hit");
@@ -1989,7 +3461,7 @@ mod tests {
     }
 
     /// Layer jobs hold float buffers until they are compressed: the queue holds at most
-    /// [`LAYER_QUEUE_BYTES`] of them (64 at 4K held ~8.5 GB), and a single bigger one only alone.
+    /// [`JOB_QUEUE_BYTES`] of them (64 at 4K held ~8.5 GB), and a single bigger one only alone.
     #[test]
     fn layer_writes_queue_within_a_byte_budget() {
         let mut q = Queue {
@@ -1998,22 +3470,25 @@ mod tests {
             jobs: Default::default(),
             job_bytes: 0,
             busy: true,
+            sweeps: 0,
+            purges: 0,
+            interrupted_drops: vec![],
             pending_frames: Default::default(),
             drops: Drops::default(),
         };
-        let layer = LAYER_QUEUE_BYTES / 4 + 1;
+        let layer = JOB_QUEUE_BYTES / 4 + 1;
         for _ in 0..3 {
             assert!(!q.full(Kind::Layer, layer));
-            q.jobs.push_back(Job::Write(Kind::Layer, 0, 0, Payload::Encoded(vec![])));
+            q.jobs.push_back(Job::Write(Kind::Layer, 0, 0, Payload::Lz4(vec![])));
             q.job_bytes += layer;
         }
         assert!(q.full(Kind::Layer, layer), "a fourth would pass the budget");
         assert!(!q.full(Kind::Frame, 1024), "frames have their own budget");
         let mut empty = Queue { jobs: Default::default(), job_bytes: 0, ..q };
-        assert!(!empty.full(Kind::Layer, 2 * LAYER_QUEUE_BYTES), "a single big layer, alone");
+        assert!(!empty.full(Kind::Layer, 2 * JOB_QUEUE_BYTES), "a single big layer, alone");
         // Taking a job gives its bytes back.
         empty.job_bytes = 3;
-        empty.jobs.push_back(Job::Write(Kind::Layer, 0, 0, Payload::Encoded(vec![0; 3])));
+        empty.jobs.push_back(Job::Write(Kind::Layer, 0, 0, Payload::Lz4(vec![0; 3])));
         assert!(empty.pop().is_some());
         assert_eq!(empty.job_bytes, 0);
     }
@@ -2033,6 +3508,26 @@ mod tests {
         }
         dc.flush();
         assert!((0..300).all(|k| dc.contains(Kind::Frame, k)), "every frame written");
+    }
+
+    // Renderer 7 could store a blend of the wrong pictures for a sparse MPEG
+    // program stream. The file stamp and the requested indices have not changed.
+    #[test]
+    fn old_mpeg_blends_are_not_reused_after_restart() {
+        let blend = 42;
+        let mut old = Hash128::default();
+        old.write(LAYER_ENTRY_VERSION);
+        old.write(b"effectcraft-render-7");
+        old.write_u64(blend);
+        let previous_key = old.finish();
+        let dir = tmpdir("previous-mpeg-blend");
+        {
+            let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+            cache.put_layer_now(previous_key, &buf(1, 8, 8), &ReadFiles::default());
+        }
+        let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+        assert!(cache.get_layer(previous_key, None).is_some());
+        assert!(cache.get_layer(layer_disk_key(blend), None).is_none());
     }
 
     #[test]
@@ -2069,7 +3564,7 @@ mod tests {
         assert_eq!(dc.stats().entries, 2);
         assert!(dc.contains(Kind::Layer, 1) && dc.contains(Kind::Frame, 2));
         assert_eq!(dc.get_frame(2, None).map(|f| f.0).unwrap().rgba, vec![9; 16]);
-        dc.clear();
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
         assert_eq!(dc.stats().entries, 0);
         assert!(dc.get_frame(2, None).map(|f| f.0).is_none());
         let again = DiskCache::open(&dir, 1 << 30).unwrap();
@@ -2642,5 +4137,746 @@ mod tests {
         assert!(dc.made_of_dropped(&files, &drops));
         assert!(!dc.made_of_dropped(&files, &dc.drops_now()), "read after the drop: used");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3301: a frame or plane set is written only when making it again costs more than
+    /// reading it back: a cheap one is not written, an expensive one is; the read rate follows
+    /// the reads measured.
+    #[test]
+    fn only_items_dearer_to_make_than_to_read_are_written() {
+        let dir = tmpdir("pays-off");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let eight_mb = 8 << 20;
+        // Until a read is measured: 10 ms per MB, 80 ms for 8 MB.
+        assert_eq!(dc.read_us(eight_mb), 8 * DEFAULT_READ_US_PER_MB);
+        assert!(!dc.pays_off(eight_mb, 1_000), "rendered in 1 ms: not written");
+        assert!(dc.pays_off(eight_mb, 200_000), "rendered in 200 ms: written");
+        // Reads measured at 1 ms per MB: a 20 ms frame of 8 MB is now worth writing.
+        assert!(!dc.pays_off(eight_mb, 20_000));
+        for _ in 0..40 {
+            dc.note_read(1 << 20, 1_000);
+        }
+        assert!(dc.pays_off(eight_mb, 20_000), "{}", dc.read_us(eight_mb));
+        // Tiny reads are not timed.
+        dc.note_read(100, 1_000_000);
+        assert!(dc.pays_off(eight_mb, 20_000));
+        drop(dc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files in the cache's version folder: the live entry folders' and the set-aside ones'.
+    fn files_in(dc: &DiskCache) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(meta) = std::fs::symlink_metadata(p) else { return };
+            if !meta.is_dir() {
+                out.push(p.to_path_buf());
+                return;
+            }
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                walk(&e.path(), out);
+            }
+        }
+        let (mut live, mut aside) = (vec![], vec![]);
+        for e in std::fs::read_dir(&dc.dir).unwrap().flatten() {
+            if e.file_name().to_str().and_then(PurgeName::parse_owner).is_some() || e.file_name().to_str().is_some_and(|n| n.starts_with("pending-")) {
+                continue;
+            }
+            let purged = e.file_name().to_str().and_then(PurgeName::parse).is_some();
+            walk(&e.path(), if purged { &mut aside } else { &mut live });
+        }
+        (live, aside)
+    }
+
+    fn records_in(dc: &DiskCache) -> Vec<String> {
+        let mut records: Vec<String> = std::fs::read_dir(&dc.dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().filter(|n| PurgeName::parse_owner(n).is_some()).map(str::to_owned))
+            .collect();
+        records.sort();
+        records
+    }
+
+    fn put_frames(dc: &DiskCache, keys: std::ops::Range<u128>) {
+        for key in keys {
+            dc.put_frame_now(key, 1, 1, &[key as u8; 4], &ReadFiles::default());
+            dc.put_layer_now(key, &buf(key as u32, 2, 2), &ReadFiles::default());
+        }
+    }
+
+    /// Purging sets the entries aside at once (an empty index, no entry left in the live
+    /// folders) and `delete` removes them folder by folder, reporting progress in folders (the
+    /// frames and layers folders, two here, for the ten entries the cache held), with nothing left
+    /// behind.
+    #[test]
+    fn clear_sets_the_entries_aside_and_delete_removes_them() {
+        let dc = DiskCache::open(tmpdir("purge"), 1 << 30).unwrap();
+        put_frames(&dc, 0..5);
+        let purged = dc.clear();
+        assert_eq!((dc.stats().entries, purged.entries()), (0, 10));
+        let (live, aside) = files_in(&dc);
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(aside.len(), 10);
+        let mut seen = vec![];
+        assert_eq!(
+            purged.delete(|done, total| {
+                seen.push((done, total));
+                true
+            }),
+            Some(0)
+        );
+        assert_eq!(seen.last(), Some(&(2, 2)), "the frames and layers folders");
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(std::fs::read_dir(&dc.dir).unwrap().next().is_none(), "the set-aside folders are gone too");
+        put_frames(&dc, 7..8);
+        assert_eq!(dc.get_frame(7, None).map(|f| f.0.rgba), Some(vec![7; 4]), "the cache keeps working");
+    }
+
+    /// A purge while the writer is publishing an entry and more writes and a Reload Footage drop
+    /// are queued: the queued writes are dropped, never written after it, the drop is done
+    /// (nothing is left to sweep), and the purge waits for the entry in progress, then sets it
+    /// aside with the rest: it neither survives the purge nor stays in the index without its file.
+    #[test]
+    fn a_purge_drops_queued_writes_and_waits_for_the_one_in_progress() {
+        let dc = DiskCache::open(tmpdir("purge-writing"), 1 << 30).unwrap();
+        put_frames(&dc, 10..12);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (reached, at) = std::sync::mpsc::channel();
+        *dc.hook.lock().unwrap() = Some(Arc::new(move |point| {
+            reached.send(point).unwrap();
+            if point == At::WriteBeforePublish {
+                wait.lock().unwrap().recv().unwrap();
+            }
+        }));
+        let since = dc.drop_generation();
+        assert!(dc.put_frame(1, 1, 1, &[1; 4], &ReadFiles::default(), None, since));
+        assert_eq!(at.recv().unwrap(), At::WriteBeforePublish);
+        for key in 2..6 {
+            assert!(dc.put_frame(key, 1, 1, &[1; 4], &ReadFiles::default(), None, since));
+        }
+        dc.drop_files(["/footage/a.png"]);
+        assert!(dc.is_dropping());
+        let purge = {
+            let dc = dc.clone();
+            std::thread::spawn(move || dc.clear())
+        };
+        assert_eq!(at.recv().unwrap(), At::PurgeWaitsForWrite, "the purge waits for the write");
+        assert!(dc.is_dropping(), "the drop stays pending until the index is emptied");
+        go.send(()).unwrap();
+        let purged = purge.join().unwrap();
+        *dc.hook.lock().unwrap() = None;
+        dc.flush();
+        assert!(!dc.is_dropping(), "the drop is done");
+        assert_eq!((dc.stats().entries, purged.entries()), (0, 5), "the write in progress went with the purge");
+        assert!(!dc.contains(Kind::Frame, 1) && dc.get_frame(1, None).is_none());
+        assert!((2..6).all(|key| !dc.frame_pending(key) && !dc.contains(Kind::Frame, key)));
+        assert!(files_in(&dc).0.is_empty(), "no queued write landed after the purge");
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// A file system that refuses the rename: the entries are deleted where they are before
+    /// `clear` returns, so nothing hands a live folder to a later deletion. A write queued while
+    /// the purge deletes lands after it and reads back, a second purge empties the cache again,
+    /// and a reopened cache finds only what was written since, its index matching its files.
+    #[test]
+    fn a_purge_whose_rename_fails_deletes_in_place_before_it_returns() {
+        let dir = tmpdir("purge-no-rename");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.refuse_renames.store(true, Ordering::Relaxed);
+        put_frames(&dc, 0..3);
+        let queued: Arc<Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
+        let since = dc.drop_generation();
+        *dc.hook.lock().unwrap() = Some(Arc::new({
+            let (dc, queued) = (Arc::downgrade(&dc), queued.clone());
+            move |point| {
+                if point == At::PurgeDeletesInPlace
+                    && let Some(dc) = dc.upgrade()
+                {
+                    queued
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(|| std::thread::spawn(move || dc.put_frame(7, 1, 1, &[7; 4], &ReadFiles::default(), None, since)));
+                }
+            }
+        }));
+        let purged = dc.clear();
+        assert!(purged.is_empty(), "nothing is left to delete later");
+        let (live, aside) = files_in(&dc);
+        // The write queued meanwhile may already be publishing when clear returns: its
+        // temporary file beside the final path is that write landing, not a purged entry
+        // left behind (#5161).
+        let queued_path = dc.path(Kind::Frame, 7);
+        let publishing =
+            |f: &PathBuf| f.parent() == queued_path.parent() && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{:032x}.tmp.", 7)));
+        assert!(
+            aside.is_empty() && live.iter().all(|f| *f == queued_path || publishing(f)),
+            "{live:?}: deleted before clear returned, but for the write queued meanwhile"
+        );
+        assert_eq!(purged.delete(|_, _| false), Some(0));
+        *dc.hook.lock().unwrap() = None;
+        assert!(queued.lock().unwrap().take().unwrap().join().unwrap());
+        dc.flush();
+        assert_eq!(dc.get_frame(7, None).map(|f| f.0.rgba), Some(vec![7; 4]), "the write queued meanwhile landed after the purge");
+        assert_eq!(files_in(&dc).0.len(), dc.stats().entries);
+        let second = dc.clear();
+        assert_eq!((second.entries(), second.is_empty()), (1, true));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        put_frames(&dc, 20..21);
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert_eq!((dc.stats().entries, files_in(&dc).0.len()), (2, 2), "only what was written since the purges");
+        assert_eq!(dc.get_frame(20, None).map(|f| f.0.rgba), Some(vec![20; 4]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A purge deleting in place (its rename refused) is stopped before it deletes anything, as
+    /// when the app quits: the frames stay on disk. The next open serves none of them, finishes
+    /// deleting them, and removes their record with them; what is written afterwards is kept
+    /// across a further reopen.
+    #[test]
+    fn a_purge_stopped_while_deleting_in_place_serves_nothing_after_a_reopen() {
+        let dir = tmpdir("purge-stopped-in-place");
+        {
+            let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+            dc.refuse_renames.store(true, Ordering::Relaxed);
+            put_frames(&dc, 0..3);
+            *dc.hook.lock().unwrap() = Some(Arc::new(|point| {
+                if point == At::PurgeDeletesInPlace {
+                    // (stopped here: unwinds without a panic message)
+                    std::panic::resume_unwind(Box::new("stopped"));
+                }
+            }));
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dc.clear()));
+            assert!(stopped.is_err());
+            assert!(!files_in(&dc).0.is_empty(), "the entries it was deleting stay on disk");
+            assert!(dc.dir.join(pending_name(Kind::Frame)).exists(), "its record is on disk");
+        }
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert!((0..3).all(|key| !dc.contains(Kind::Frame, key) && dc.get_frame(key, None).is_none()), "no stale frame is served");
+        assert!(!dc.dir.join(Kind::Frame.dir()).exists(), "the open finished the deletion");
+        assert!(!dc.dir.join(pending_name(Kind::Frame)).exists(), "the record went with the folder");
+        put_frames(&dc, 9..10);
+        assert_eq!(dc.get_frame(9, None).map(|f| f.0.rgba), Some(vec![9; 4]), "the cache takes writes again");
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert_eq!(dc.get_frame(9, None).map(|f| f.0.rgba), Some(vec![9; 4]), "a later open keeps what was written after");
+        assert!(!dc.dir.join(pending_name(Kind::Frame)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a kind's record stands, nothing is written to that kind and nothing it holds is
+    /// served; the other kinds work as usual. Once the open that finds the record deletes the
+    /// folder, writes to the kind come back.
+    #[test]
+    fn a_pending_kind_takes_no_writes_until_its_folder_is_gone() {
+        let dir = tmpdir("pending-no-writes");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let record = write_pending(&dc.dir, Kind::Frame).unwrap();
+        dc.put_frame_now(5, 1, 1, &[5; 4], &ReadFiles::default());
+        dc.put_layer_now(5, &buf(5, 2, 2), &ReadFiles::default());
+        assert!(!dc.contains(Kind::Frame, 5) && dc.get_frame(5, None).is_none(), "no frame is written while pending");
+        assert!(!dc.path(Kind::Frame, 5).exists());
+        assert!(dc.get_layer(5, None).is_some(), "the other kinds are unaffected");
+        drop(record);
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert!(!dc.dir.join(pending_name(Kind::Frame)).exists(), "the open found the folder gone and removed the record");
+        dc.put_frame_now(5, 1, 1, &[5; 4], &ReadFiles::default());
+        assert_eq!(dc.get_frame(5, None).map(|f| f.0.rgba), Some(vec![5; 4]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two purges at once: a second one while the first is deleting gets folders of its own, and
+    /// both finish whichever ends first.
+    #[test]
+    fn two_purges_at_once_each_delete_their_own_folders() {
+        let dc = DiskCache::open(tmpdir("purge-twice"), 1 << 30).unwrap();
+        put_frames(&dc, 0..3);
+        let first = dc.clear();
+        let mut second = None;
+        assert_eq!(
+            first.delete(|done, _| {
+                if done == 1 {
+                    put_frames(&dc, 3..6);
+                    let purged = dc.clear();
+                    assert_eq!(purged.entries(), 6);
+                    assert_eq!(purged.delete(|_, _| true), Some(0));
+                    second = Some(());
+                }
+                true
+            }),
+            Some(0)
+        );
+        assert!(second.is_some());
+        assert_eq!(dc.stats().entries, 0);
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// The app closing half-way through a purge: what is left is deleted when a cache next opens
+    /// on the folder, and only that: entries written since stay.
+    #[test]
+    fn a_purge_left_unfinished_is_deleted_at_the_next_open() {
+        let dir = tmpdir("purge-unfinished");
+        {
+            let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+            put_frames(&dc, 0..4);
+            let purged = dc.clear();
+            assert_eq!(purged.delete(|done, _| done < 1), None, "stopped half-way");
+            assert!(!files_in(&dc).1.is_empty());
+            put_frames(&dc, 9..10);
+        }
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert!(files_in(&dc).1.is_empty(), "the unfinished purge is gone");
+        assert_eq!(dc.stats().entries, 2, "the entries written since stay");
+        assert_eq!(dc.get_frame(9, None).map(|f| f.0.rgba), Some(vec![9; 4]));
+    }
+
+    /// Another instance on the same folder: one opening while this one deletes a purge deletes
+    /// what is left of it too (both finish), and keeps the live entries; one purging empties this
+    /// one's entries, which then miss.
+    #[test]
+    fn another_instance_on_the_folder_shares_the_purge() {
+        let dir = tmpdir("purge-shared");
+        let a = DiskCache::open(&dir, 1 << 30).unwrap();
+        put_frames(&a, 0..4);
+        let purged = a.clear();
+        put_frames(&a, 9..10);
+        let mut b = None;
+        assert_eq!(
+            purged.delete(|done, _| {
+                if done == 1 {
+                    let other = DiskCache::open(&dir, 1 << 30).unwrap();
+                    other.flush();
+                    b = Some(other);
+                }
+                true
+            }),
+            Some(0)
+        );
+        let b = b.unwrap();
+        assert!(files_in(&a).1.is_empty());
+        assert_eq!(b.stats().entries, 2, "the live entries stay");
+        assert_eq!(b.clear().delete(|_, _| true), Some(0));
+        assert!(a.get_frame(9, None).is_none() && !a.contains(Kind::Frame, 9), "a's entry misses once b purged it");
+        assert_eq!(files_in(&a), (vec![], vec![]));
+    }
+
+    /// A purge deletes only the cache's own files: a link inside an entry folder, an entry folder
+    /// that is a link, and a set-aside folder that is a link are removed, never followed, and
+    /// other files in the cache's folder stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_never_follows_a_link_out_of_the_cache() {
+        use std::os::unix::fs::symlink;
+        let root = tmpdir("purge-links");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        for f in ["keep.ecc", "sub/keep.ecc"] {
+            std::fs::write(outside.join(f), b"mine").unwrap();
+        }
+        let dc = DiskCache::open(root.join("cache"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        let shard = dc.path(Kind::Frame, 0).parent().unwrap().to_path_buf();
+        symlink(&outside, shard.join("linked-folder")).unwrap();
+        symlink(outside.join("keep.ecc"), shard.join(format!("{:032x}.ecc", 0xabcu128))).unwrap();
+        symlink(&outside, dc.dir.join(Kind::Matte.dir())).unwrap();
+        let planted = PurgeName { pid: 0, n: 0, kind: Kind::Frame };
+        symlink(&outside, dc.dir.join(planted.folder_name())).unwrap();
+        write_owner_record(&dc.dir, planted).unwrap();
+        std::fs::write(dc.dir.join("notes.txt"), b"mine").unwrap();
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        drop(dc);
+        let dc = DiskCache::open(root.join("cache"), 1 << 30).unwrap();
+        dc.flush();
+        for f in ["keep.ecc", "sub/keep.ecc"] {
+            assert_eq!(std::fs::read(outside.join(f)).unwrap(), b"mine", "{f}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&dc.dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["notes.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A purge while a Reload Footage sweep over many entries is under way: the sweep stops at
+    /// the next entry (what it would delete goes with the purge), the purge returns without
+    /// waiting for the rest, a write queued while it waits is never taken, and the drop ends.
+    #[test]
+    fn a_purge_stops_a_reload_footage_sweep_and_ends_its_drop() {
+        let dc = DiskCache::open(tmpdir("purge-sweeping"), 1 << 30).unwrap();
+        put_frames(&dc, 0..50);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (reached, at) = std::sync::mpsc::channel();
+        let first = AtomicBool::new(true);
+        let pending_when_stopped = Arc::new(AtomicBool::new(false));
+        *dc.hook.lock().unwrap() = Some(Arc::new({
+            let (dc, pending) = (Arc::downgrade(&dc), pending_when_stopped.clone());
+            move |point| {
+                let _ = reached.send(point);
+                if point == At::SweepEntry && first.swap(false, Ordering::Relaxed) {
+                    wait.lock().unwrap().recv().unwrap();
+                }
+                if point == At::SweepStopped
+                    && let Some(dc) = dc.upgrade()
+                {
+                    pending.store(dc.is_dropping(), Ordering::Relaxed);
+                }
+            }
+        }));
+        dc.drop_files(["/footage/a.png"]);
+        assert_eq!(at.recv().unwrap(), At::SweepEntry);
+        let purge = {
+            let dc = dc.clone();
+            std::thread::spawn(move || dc.clear())
+        };
+        assert_eq!(at.recv().unwrap(), At::PurgeWaitsForWrite);
+        let since = dc.drop_generation();
+        assert!(dc.put_frame(99, 1, 1, &[1; 4], &ReadFiles::default(), None, since));
+        go.send(()).unwrap();
+        let purged = purge.join().unwrap();
+        *dc.hook.lock().unwrap() = None;
+        assert_eq!(at.try_iter().filter(|p| *p == At::SweepEntry).count(), 0, "the sweep stopped at the next entry");
+        dc.flush();
+        assert!(pending_when_stopped.load(Ordering::Relaxed), "the stopped sweep's drop stays pending until the index is empty");
+        assert!(!dc.is_dropping(), "the drop is done");
+        assert_eq!((purged.entries(), dc.stats().entries), (100, 0));
+        assert!(!dc.contains(Kind::Frame, 99) && files_in(&dc).0.is_empty(), "the write queued during the purge was never taken");
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+    }
+
+    #[test]
+    fn only_folders_a_purge_owns_are_deleted_at_open_or_by_a_purge() {
+        let dir = tmpdir("purge-names");
+        let version = dir.join(VERSION);
+        let leftover = {
+            let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+            put_frames(&dc, 0..2);
+            assert_eq!(dc.clear().delete(|_, _| false), None);
+            records_in(&dc)
+        };
+        assert_eq!(leftover.len(), 2, "a cancelled purge leaves the frames and layers folders");
+        let ours = PurgeName { pid: 12, n: 3, kind: Kind::Frame };
+        let forged = PurgeName { pid: 13, n: 3, kind: Kind::Layer };
+        for name in PurgeName::KINDS.map(|kind| PurgeName { pid: u32::MAX, n: u64::MAX, kind }).into_iter().chain([ours]) {
+            assert_eq!(PurgeName::parse(&name.folder_name()), Some(name));
+        }
+        let near_misses = [
+            "purged-project-backup",
+            "purged-12-3-frames-old",
+            "purged-12-3-frames.bak",
+            "purged-012-3-frames",
+            "purged-+12-3-frames",
+            "purged-15-3-Frames",
+            "purged-12-3-segs",
+            "purged--3-frames",
+            "purged-12-3-",
+            "purged-12-frames",
+            "Purged-16-3-frames",
+            "purged-4294967296-3-frames",
+        ];
+        for name in near_misses {
+            assert!(PurgeName::parse(name).is_none(), "{name}");
+        }
+        let (ours, forged) = (ours.folder_name(), forged.folder_name());
+        let users: Vec<&str> = near_misses.into_iter().chain([ours.as_str(), forged.as_str()]).collect();
+        for name in &users {
+            std::fs::create_dir_all(version.join(name).join("inner")).unwrap();
+            std::fs::write(version.join(name).join("inner").join("keep.txt"), b"mine").unwrap();
+        }
+        std::fs::write(version.join(format!("{forged}.owner")), b"purged-13-3-frames").unwrap();
+        let keeps = |when: &str| {
+            for name in &users {
+                assert_eq!(std::fs::read(version.join(name).join("inner").join("keep.txt")).unwrap(), b"mine", "{name} {when}");
+            }
+        };
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        keeps("after the cache opened");
+        for record in &leftover {
+            let folder = record.strip_suffix(".owner").unwrap();
+            assert!(!version.join(folder).exists() && !version.join(record).exists(), "the cancelled purge's {folder} is deleted");
+        }
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        keeps("after a purge");
+        assert_eq!(records_in(&dc), [format!("{forged}.owner")], "only the forged record, which owns nothing, stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No thread can be started to delete an unfinished purge: it stays for the next start, and
+    /// `flush` still returns.
+    #[test]
+    fn flush_returns_when_no_thread_can_delete_an_unfinished_purge() {
+        let dc = DiskCache::open(tmpdir("purge-no-thread"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        let aside = dc.dir.join(name.folder_name());
+        std::fs::create_dir_all(&aside).unwrap();
+        write_owner_record(&dc.dir, name).unwrap();
+        assert_eq!(unfinished_purges(&dc.dir).unwrap().folders, std::slice::from_ref(&aside));
+        dc.refuse_threads.store(true, Ordering::Relaxed);
+        dc.delete_unfinished_purges();
+        let (done, flushed) = std::sync::mpsc::channel();
+        let flushing = dc.clone();
+        std::thread::spawn(move || {
+            flushing.flush();
+            let _ = done.send(());
+        });
+        flushed.recv_timeout(std::time::Duration::from_secs(30)).expect("flush returns");
+        assert!(aside.exists(), "left for the next start");
+    }
+
+    /// Files a purge can't delete are counted, not reported as deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_counts_the_files_it_could_not_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-locked"), 1 << 30).unwrap();
+        put_frames(&dc, 0..1);
+        let shard = dc.path(Kind::Frame, 0).parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(shard.join("probe"), b"").is_ok() {
+            return;
+        }
+        let purged = dc.clear();
+        let aside = files_in(&dc).1;
+        assert_eq!(purged.delete(|_, _| true), Some(1), "the frame in the read-only folder is left");
+        assert_eq!(files_in(&dc).1.len(), 1);
+        for f in aside {
+            if let Some(p) = f.parent() {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A purge cancelled before it deletes the folders it set aside still reports the files it
+    /// already could not delete (an ownership record it could not read, counted by `clear`).
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_purge_keeps_the_count_of_files_it_could_not_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-cancel-count"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        drop(write_owner_record(&dc.dir, name).unwrap());
+        let record = dc.dir.join(name.owner_name());
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&record).is_ok() {
+            return;
+        }
+        let purged = dc.clear();
+        assert_eq!(purged.delete_counted(|_, _| false), Err(1), "stopped before any folder: the record is still counted");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A cache folder removed from outside while the app runs: nothing is set aside, and a purge
+    /// has no file to report (it is not a failure).
+    #[test]
+    fn a_purge_of_a_cache_folder_removed_from_outside_leaves_nothing() {
+        let dc = DiskCache::open(tmpdir("purge-folder-gone"), 1 << 30).unwrap();
+        std::fs::remove_dir_all(&dc.dir).unwrap();
+        let purged = dc.clear();
+        assert!(purged.is_empty());
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+    }
+
+    /// A record a crash left empty is removed once it is old; one just created, which a writer
+    /// may still be filling, stays.
+    #[test]
+    fn an_empty_record_left_by_a_crash_is_removed_once_old() {
+        let dc = DiskCache::open(tmpdir("purge-empty-record"), 1 << 30).unwrap();
+        let old = dc.dir.join(PurgeName { pid: 1, n: 1, kind: Kind::Frame }.owner_name());
+        let fresh = dc.dir.join(PurgeName { pid: 1, n: 2, kind: Kind::Frame }.owner_name());
+        std::fs::File::create(&old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        std::fs::File::create(&fresh).unwrap();
+        let _ = unfinished_purges(&dc.dir).unwrap();
+        assert!(!old.exists(), "an old empty record is removed");
+        assert!(fresh.exists(), "a new empty record may still be written");
+    }
+
+    /// An entry folder that can't even be looked at (its parent can't be searched) is not
+    /// reported as purged: it counts as left.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_counts_an_entry_folder_it_cannot_reach() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-unreachable"), 1 << 30).unwrap();
+        put_frames(&dc, 0..1);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if std::fs::symlink_metadata(dc.dir.join(Kind::Frame.dir())).is_ok() {
+            std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let purged = dc.clear();
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(purged.delete(|_, _| true), Some(PurgeName::KINDS.len() as u64), "every entry folder is unreachable");
+        assert_eq!(files_in(&dc).0.len(), 2, "the frame and the layer are still there");
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A purge that was cancelled is finished by the next purge, which picks up its set-aside
+    /// folders.
+    #[test]
+    fn the_next_purge_finishes_a_cancelled_one() {
+        let dc = DiskCache::open(tmpdir("purge-retry"), 1 << 30).unwrap();
+        put_frames(&dc, 0..3);
+        assert_eq!(dc.clear().delete(|_, _| false), None, "cancelled before the first folder");
+        assert_eq!(files_in(&dc).1.len(), 6);
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// Two deletions of the same set-aside folders at the same time (two purges, or a purge and
+    /// the sweep at open) both finish, with nothing reported left.
+    #[test]
+    fn two_deletions_of_one_folder_meet_harmlessly() {
+        let dc = DiskCache::open(tmpdir("purge-meet"), 1 << 30).unwrap();
+        put_frames(&dc, 0..200);
+        let (first, second) = (dc.clear(), dc.clear());
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let run = |purged: Purged| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                purged.delete(|_, _| true)
+            })
+        };
+        let (a, b) = (run(first), run(second));
+        assert_eq!((a.join().unwrap(), b.join().unwrap()), (Some(0), Some(0)));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_purge_whose_ownership_record_fails_deletes_in_place_before_it_returns() {
+        let dc = DiskCache::open(tmpdir("purge-no-record"), 1 << 30).unwrap();
+        put_frames(&dc, 0..3);
+        dc.refuse_records.store(true, Ordering::Relaxed);
+        let purged = dc.clear();
+        assert!(purged.is_empty(), "nothing is set aside without its record");
+        assert_eq!(files_in(&dc), (vec![], vec![]), "the files are gone when clear returns");
+        assert!(records_in(&dc).is_empty());
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        dc.refuse_records.store(false, Ordering::Relaxed);
+        put_frames(&dc, 4..5);
+        assert_eq!(dc.get_frame(4, None).map(|f| f.0.rgba), Some(vec![4; 4]), "the cache keeps working");
+    }
+
+    #[test]
+    fn a_recovery_sweep_cannot_remove_an_ownership_record_before_rename() {
+        let dc = DiskCache::open(tmpdir("purge-publishing"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        let record = write_owner_record(&dc.dir, name).unwrap();
+        dc.delete_unfinished_purges();
+        dc.flush();
+        assert!(dc.dir.join(name.owner_name()).exists());
+        let live = dc.dir.join(Kind::Frame.dir());
+        std::fs::create_dir_all(&live).unwrap();
+        let aside = dc.dir.join(name.folder_name());
+        std::fs::rename(live, &aside).unwrap();
+        drop(record);
+        assert_eq!(unfinished_purges(&dc.dir).unwrap().folders, std::slice::from_ref(&aside));
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert!(!aside.exists());
+        assert!(records_in(&dc).is_empty());
+    }
+
+    #[test]
+    fn a_record_whose_folder_is_gone_is_removed_by_the_next_purge() {
+        let dc = DiskCache::open(tmpdir("purge-orphan-record"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        for record in records_in(&dc) {
+            std::fs::remove_dir_all(dc.dir.join(record.strip_suffix(".owner").unwrap())).unwrap();
+        }
+        assert_eq!(records_in(&dc).len(), 2, "the app closed after deleting the folders, before their records");
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert!(records_in(&dc).is_empty());
+        assert!(std::fs::read_dir(&dc.dir).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_keeps_and_counts_a_folder_whose_record_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("purge-unreadable-record");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        let records = records_in(&dc);
+        let (locked, open) = (dc.dir.join(&records[0]), dc.dir.join(&records[1]));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            return;
+        }
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        let kept = dc.dir.join(records[0].strip_suffix(".owner").unwrap());
+        assert!(kept.exists(), "a folder whose record can't be read stays");
+        assert!(!open.exists() && !dc.dir.join(records[1].strip_suffix(".owner").unwrap()).exists(), "the other is deleted");
+        assert_eq!(dc.clear().delete(|_, _| true), Some(1), "the purge says it could not check one");
+        assert!(kept.exists());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(records_in(&dc).is_empty());
+    }
+
+    #[test]
+    fn a_purge_lists_each_folder_once() {
+        let dc = DiskCache::open(tmpdir("purge-once"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        put_frames(&dc, 2..3);
+        let purged = dc.clear();
+        let mut folders = purged.folders.clone();
+        folders.sort();
+        folders.dedup();
+        assert_eq!((purged.folders.len(), folders.len()), (4, 4), "two left unfinished, two moved now");
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(records_in(&dc).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_in_a_folder_it_cannot_list_deletes_what_it_moved_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-unlisted"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        let earlier = files_in(&dc).1;
+        assert_eq!(earlier.len(), 4);
+        put_frames(&dc, 2..5);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&dc.dir).is_ok() {
+            std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let purged = dc.clear();
+        let left = purged.delete(|_, _| true);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (live, mut aside) = files_in(&dc);
+        aside.sort();
+        assert_eq!(left, Some(1), "the folder that could not be listed counts as left");
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(
+            aside,
+            {
+                let mut e = earlier;
+                e.sort();
+                e
+            },
+            "only the earlier purge's files are left"
+        );
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0), "the next purge in a listable folder finishes it");
+        assert_eq!(files_in(&dc), (vec![], vec![]));
     }
 }

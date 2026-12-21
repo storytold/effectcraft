@@ -1,0 +1,8 @@
+asset: grain-0.24.json
+title: Add Grain, Match Grain and Remove Grain instances as EffectCraft wrote them before #4368
+author: barchukmov
+source: original work
+license: MIT OR Apache-2.0
+license-file: ../../../../../LICENSE-MIT
+added: 2026-12-03 by barchukmov
+notes: Written by effectcraft_effects::instantiate at commit a11548f9 (the grain effects' parameters are unchanged there since 0.24.1) for a 160x120 layer, uids from 1000, as compact JSON effect nodes. Used to check that Roto Brush keys saved with grain above the brush survive the controls #4368 adds.

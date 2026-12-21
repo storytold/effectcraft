@@ -128,6 +128,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("motionBlurLevels", "Motion Blur Levels", num(8.0), slider(2.0, 64.0, 2.0, 32.0, 0)),
                 p("overrideShutterAngle", "Override Shutter Angle", Value::Bool(true), ParamUi::Checkbox),
                 p("shutterAngle", "Shutter Angle", num(180.0), slider(0.0, 3600.0, 0.0, 360.0, 1)),
+                p("shutterPhase", "Shutter Phase", num(0.0), slider(-3600.0, 3600.0, -360.0, 360.0, 1)),
                 p("nativeMotionBlur", "Native Motion Blur", Value::Enum(0), popup(&["Off", "On"])),
             ],
             force_motion_blur,
@@ -156,7 +157,7 @@ pub fn specs() -> Vec<EffectSpec> {
     ]
 }
 
-// ---------------------------------------------------------------- frame access
+// frame access
 
 /// Frames of the layer at several layer times, resampled onto one common pixel grid.
 struct Frames {
@@ -174,12 +175,13 @@ fn fetch(ctx: &EffectCtx, times: &[f64]) -> Option<Frames> {
 /// [`fetch`] with the first `effects` effects of the stack only (0: source and masks).
 fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> {
     let host = ctx.env.host?;
-    // Dedupe times (sub-microsecond differences are the same frame).
-    let mut uniq: Vec<i64> = times.iter().map(|t| (t * 1e6).round() as i64).collect();
-    uniq.sort_unstable();
-    uniq.dedup();
+    // Dedupe times (sub-microsecond differences are the same frame), but ask the host for a time as given: the
+    // microsecond can round a frame's start down into the frame before (at 24 fps every third frame, #4617).
+    let mut uniq: Vec<(i64, f64)> = times.iter().map(|&t| ((t * 1e6).round() as i64, t)).collect();
+    uniq.sort_by_key(|&(k, _)| k);
+    uniq.dedup_by_key(|&mut (k, _)| k);
     // Every effect before this one (the host bounds the count to them).
-    let bufs: Vec<(i64, Option<Buf>)> = uniq.iter().map(|&k| (k, host.self_at(k as f64 / 1e6, effects))).collect();
+    let bufs: Vec<(i64, Option<Buf>)> = uniq.iter().map(|&(k, t)| (k, host.self_at(t, effects))).collect();
     let first = bufs.iter().find_map(|(_, b)| b.as_ref())?;
     let scale = first.scale;
     // Union of every frame's extent in layer pixels (offset = where layer (0,0) sits).
@@ -267,8 +269,6 @@ fn mean_of(ctx: &EffectCtx, b: Buf, times: &[f64]) -> Buf {
     with_img(fr.grid, img)
 }
 
-// ---------------------------------------------------------------- Echo
-
 /// Echo: the layer at the current time and `numberOfEchoes` earlier (or later) times
 /// `echoTime` apart, each weighted Starting Intensity × Decay^i and combined by the Echo Operator
 /// (Add, Maximum, Minimum, Screen, Composite In Back, Composite In Front, Blend).
@@ -331,8 +331,6 @@ fn echo(ctx: &EffectCtx, b: Buf) -> Buf {
     with_img(fr.grid, out)
 }
 
-// ---------------------------------------------------------------- Posterize Time
-
 /// The layer time Posterize Time holds at `t` for `rate` frames per second.
 pub fn posterized_time(t: f64, rate: f64) -> f64 {
     if rate <= 0.0 {
@@ -354,8 +352,6 @@ fn posterize_time(ctx: &EffectCtx, b: Buf) -> Buf {
         None => b,
     }
 }
-
-// ---------------------------------------------------------------- Time Difference
 
 fn time_difference(ctx: &EffectCtx, b: Buf) -> Buf {
     let Some(host) = ctx.env.host else { return b };
@@ -409,8 +405,6 @@ fn time_difference(ctx: &EffectCtx, b: Buf) -> Buf {
     Buf { img: out, ..cur }
 }
 
-// ---------------------------------------------------------------- Time Displacement
-
 fn time_displacement(ctx: &EffectCtx, b: Buf) -> Buf {
     if ctx.env.host.is_none() {
         return b;
@@ -461,8 +455,6 @@ fn time_displacement(ctx: &EffectCtx, b: Buf) -> Buf {
     });
     with_img(grid, out)
 }
-
-// ---------------------------------------------------------------- Timewarp
 
 /// Source layer time Timewarp shows at layer time `t` when Speed is the same at every time:
 /// Source Frame maps directly, Speed (a rate in %) gives `t × speed / 100`. An animated Speed
@@ -995,13 +987,15 @@ fn matte_image(m: &[f32], like: &Image) -> Image {
     out
 }
 
-// ---------------------------------------------------------------- Temporal Motion Blur / Temporal Blend / Pixel Motion Blur
+// Temporal Motion Blur / Temporal Blend / Pixel Motion Blur
 
 fn force_motion_blur(ctx: &EffectCtx, b: Buf) -> Buf {
     let n = ctx.params.f("motionBlurLevels").round().clamp(2.0, 64.0) as usize;
     let angle = if ctx.params.b("overrideShutterAngle") { ctx.params.f("shutterAngle") } else { 180.0 };
     let span = angle.clamp(0.0, 3600.0) / 360.0 / ctx.fps();
-    let times: Vec<f64> = (0..n).map(|i| ctx.time + span * i as f64 / n as f64).collect();
+    // Shutter Phase moves the shutter's opening relative to the frame.
+    let start = ctx.time + ctx.params.f("shutterPhase").clamp(-3600.0, 3600.0) / 360.0 / ctx.fps();
+    let times: Vec<f64> = (0..n).map(|i| start + span * i as f64 / n as f64).collect();
     mean_of(ctx, b, &times)
 }
 
@@ -1133,6 +1127,37 @@ mod tests {
         let out = run_fx("ec.time.timewarp", &[("speed", num(25.0))], Image::filled(6, 4, [0.0, 1.0, 0.0, 1.0]), 1.0, env);
         assert_eq!(out.img.get(2, 2), [1.0, 0.0, 0.0, 1.0]);
         assert!(host.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().all(|&e| e == 0));
+    }
+
+    /// A 24 fps image sequence: at layer time `t` it holds frame `floor(t × 24)`, grey 0.05 per frame.
+    struct Sequence24;
+    impl EffectHost for Sequence24 {
+        fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+            None
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn self_at(&self, t: f64, _: usize) -> Option<Buf> {
+            let v = (t * 24.0).floor() as f32 * 0.05;
+            Some(Buf { img: Image::filled(6, 4, [v, v, v, 1.0]), offset: [0.0; 2], scale: 1.0 })
+        }
+    }
+
+    /// Pixel Motion Blur over a 24 fps sequence centres frame n on source frame n, every n (#4617): each output frame is
+    /// nearer to its own source frame than to the one before. The source frames
+    /// were asked for at their start time rounded to the microsecond, which for n = 3k + 2 falls just before the frame,
+    /// so every third frame showed the frame before.
+    #[test]
+    fn pixel_motion_blur_centres_every_frame_of_a_sequence() {
+        let host = Sequence24;
+        for n in 1..12 {
+            let t = f64::from(n) / 24.0;
+            let env = EffectEnv { host: Some(&host), frame_rate: 24.0, comp_time: t, ..Default::default() };
+            let out = run_fx("ec.time.pixelmotionblur", &[], Image::filled(6, 4, [0.0, 0.0, 0.0, 1.0]), t, env);
+            let shown = out.img.get(2, 2)[0] / 0.05;
+            assert!((shown - n as f32).abs() < 0.5, "frame {n} is nearest source frame {n}, not {shown}");
+        }
     }
 
     #[test]
