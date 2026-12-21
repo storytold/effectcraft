@@ -1601,6 +1601,27 @@ fn timecode_strings_round_like_time_to_frames() {
 }
 
 #[test]
+fn timecode_formatters_ignore_a_user_defined_time_to_frames() {
+    let f = fx();
+    // The runtime is reused, so each case puts the original back, even when the formatter throws.
+    for (call, expected) in [
+        ("timeToTimecode(0.01, 24, true)", "0:00:00:01"),
+        ("timeToTimecode(-0.01, 24)", "-0:00:00:01"),
+        ("timeToCurrentFormat(0.01, 30, true)", "0:00:00:01"),
+        ("timeToFeetAndFrames(0.01, 24, 16, true)", "0+01"),
+        ("timeToFeetAndFrames(-0.01, 24, 16)", "-0+01"),
+    ] {
+        let expression = format!(
+            "var saved = timeToFrames; timeToFrames = function () {{ return 7; }}; \
+             var out; try {{ out = {call}; }} finally {{ timeToFrames = saved; }} out"
+        );
+        assert_eq!(f.text(&expression, 0.0), expected, "{call}");
+    }
+    // The stand-in is gone again: timeToFrames is the built-in one.
+    assert_eq!(f.num("timeToFrames(0.05, 24, true)", 0.0), 2.0);
+}
+
+#[test]
 fn current_format_default_rate_is_the_exact_comp_rate() {
     let mut f = fx();
     f.p.comp_mut(f.cid).unwrap().frame_rate = FrameRate::FPS_29_97;
