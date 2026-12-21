@@ -65,7 +65,7 @@ merges that project into the open one, inside a folder named after the file, as 
 imports an `.aep`. Every item, layer and property id moves past the open project's, so precomps,
 parents, track mattes, Layer Control values, Essential Graphics and tracker targets keep pointing
 at the right things. It is one undo step. Footage paths relative to the imported project resolve
-next to it.
+next to it (next to the file it points to, when it is a symbolic link).
 
 Agents: `file.importProject {"path": "/projects/titles.ecproj"}` returns the comps, the root comps,
 `primaryComp` (the only root comp, if there is one) and any missing media.
@@ -188,8 +188,8 @@ including files overwritten at the same path and byte size.
   made on Windows opened on macOS); File ▸ Replace Footage on a missing item does the same. One
   undo step; `footage.missing` lists what is still missing.
 - **A project moved with its footage** finds it again on open: the footage check that runs after
-  File ▸ Open tries each missing file at the same place under the project's new folder, without
-  marking the project modified.
+  File ▸ Open tries each missing file at the same place under the project's new folder (for a
+  symbolic link, the folder of the file it points to), without marking the project modified.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation; a still is
   read as its one file, even when numbered files sit next to it.

@@ -38,7 +38,8 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     let importer = s.importer.clone();
     let rate = s.sequence_rate();
     let stored = s.stored_paths.clone();
-    let project_dir = s.path.as_deref().and_then(crate::commands::relink_moved::project_dir);
+    // for a linked project, the folder of the file it leads to, as for its relative footage
+    let project_dir = s.path.as_deref().map(crate::doc_path::document_of).as_deref().and_then(crate::commands::relink_moved::project_dir);
     let n = jobs.len();
     s.spawn_task("footageCheck", format!("Checking footage ({n} items)"), wait, move |ctl| {
         let mut found: Vec<(super::availability::Source, Found)> = Vec::with_capacity(jobs.len());

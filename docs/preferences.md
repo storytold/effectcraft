@@ -336,8 +336,12 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
 - A project save through a symbolic link replaces the file the link points to, with the temporary
   file next to that file, and the link stays. A link to a file that doesn't exist is an error, and
   nothing is written. A chain is followed up to the operating system's own limit (40 links on
-  Linux, 32 on macOS); a longer chain is an error. Settings, auto-saves and caches don't follow
-  links.
+  Linux, 32 on macOS and FreeBSD); a longer chain is an error. Settings, auto-saves and caches
+  don't follow links.
+- A project opened, imported or used as the New Project template through a symbolic link takes its
+  relative footage paths, and looks for footage moved with it, from the folder of the file the link
+  points to, not the link's folder, so a save through the link keeps them pointing at the same
+  files.
 - The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
   A save by another process reloads the project into the running session once it has no unsaved
   changes or active render; otherwise the status line asks for File ▸ Revert. Auto-save keeps

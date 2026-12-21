@@ -66,8 +66,9 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let file = std::path::Path::new(&path);
     // Existing freezes can have been created with the stored path or its resolved form.
     let mut freezes = crate::roto::imported_object_matte_freezes(&sub);
-    let missing = resolve_footage(s, &mut sub, &path);
-    s.stored_paths.add(&sub, Some(&path));
+    let document = crate::doc_path::document_of(&path);
+    let missing = resolve_footage(s, &mut sub, &document);
+    s.stored_paths.add(&sub, Some(&document));
     // The imported project's own render queue stays behind (as for templates).
     let base = s.project.next_id;
     if sub.next_id.checked_add(base).is_none() {

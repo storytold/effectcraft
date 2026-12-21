@@ -19,9 +19,10 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
         let bytes = s.services.read_file(&tpl).map_err(|e| EngineError::Other(format!("cannot read the new project template {tpl}: {e}")))?;
         let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("the new project template is not a project file".into()))?;
         let mut proj = Project::from_json(&text)?;
-        crate::doc_path::resolve_footage(&mut proj, Some(&tpl));
+        let document = crate::doc_path::document_of(&tpl);
+        crate::doc_path::resolve_footage(&mut proj, Some(&document));
         s.replace_project(proj, None);
-        s.stored_paths.add(&s.project, Some(&tpl));
+        s.stored_paths.add(&s.project, Some(&document));
         s.update_sentinel();
         return Ok(json!({"template": tpl}));
     }
@@ -43,13 +44,15 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.open", "missing `path`"))?;
     // Read the bytes and their stamp as one observation. If another process writes the project
     // while we read, retry instead of recording that later stamp as the identity of the bytes
-    // we loaded — otherwise the watcher would miss the external edit.
-    let (bytes, stamp) = {
+    // we loaded — otherwise the watcher would miss the external edit. A link at `path` that was
+    // pointed elsewhere during the read is retried too: the footage is resolved beside the file
+    // the bytes came from.
+    let (bytes, (document, stamp)) = {
         let mut attempts = 0;
         loop {
-            let before = s.services.stamp(path);
+            let before = (crate::doc_path::document_of(path), s.services.stamp(path));
             let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-            let after = s.services.stamp(path);
+            let after = (crate::doc_path::document_of(path), s.services.stamp(path));
             if before == after {
                 break (bytes, after);
             }
@@ -67,11 +70,11 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Footage saved with a relative path (imported by the CLI or an agent as `clip.mp4`, or
     // written by hand) is found next to the project file, as After Effects looks for footage
     // relative to the project (#652).
-    let refused = crate::doc_path::resolve_footage(&mut proj, Some(path));
+    let refused = crate::doc_path::resolve_footage(&mut proj, Some(&document));
     s.replace_project(proj, Some(path.to_string()));
     // The stamp belongs to the bytes just read, not to whatever the file holds now.
     s.project_stamp = stamp;
-    s.stored_paths.add(&s.project, Some(path));
+    s.stored_paths.add(&s.project, Some(&document));
     s.restore_view(&effectcraft_project::saved_view(&text));
     s.note_project_path(path);
     // Values past the limits (a corrupt or hostile file) were brought within them (#788).

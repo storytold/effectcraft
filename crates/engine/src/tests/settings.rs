@@ -874,6 +874,66 @@ fn a_project_save_through_a_symlink_replaces_the_file_it_points_to() {
     assert!(std::fs::read_to_string(&xml).unwrap().trim_start().starts_with('<'), "the XML project stays XML");
     assert!(std::fs::read_to_string(&json_file).unwrap().trim_start().starts_with('{'), "the JSON project stays JSON");
     let _ = std::fs::remove_dir_all(d);
+    a_linked_project_keeps_its_footage_beside_the_file();
+}
+
+/// The relative footage of a project reached through a link is beside the file the link leads to,
+/// for every way of reading it, so a save through the link doesn't point it anywhere else (#2873).
+#[cfg(unix)]
+fn a_linked_project_keeps_its_footage_beside_the_file() {
+    use effectcraft_project::{Footage, ItemKind};
+    use std::os::unix::fs::symlink;
+    let d = std::fs::canonicalize(tmp("linked-footage")).unwrap();
+    let (job, links) = (d.join("job"), d.join("deep/links"));
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::create_dir_all(&links).unwrap();
+    // the same names next to the links are not this project's files
+    for folder in [&job, &links] {
+        std::fs::write(folder.join("clip.png"), b"x").unwrap();
+        std::fs::write(folder.join("moved.png"), b"x").unwrap();
+    }
+    let mut s = Session::default();
+    let gone = d.join("gone/moved.png");
+    for (name, path) in [("clip", "clip.png"), ("moved", gone.to_str().unwrap())] {
+        let f = Footage { path: path.into(), width: 64, height: 48, has_video: true, ..Default::default() };
+        Arc::make_mut(&mut s.project).add_item(name, Default::default(), None, ItemKind::Footage(f));
+    }
+    let real = job.join("shot.ecproj");
+    s.execute("file.saveAs", json!({"path": real})).unwrap();
+    // a link reached through a linked folder: its `..` starts at the folder the link is really in
+    symlink("../../job/shot.ecproj", links.join("shot.ecproj")).unwrap();
+    symlink(&links, d.join("shortcut")).unwrap();
+    let link = d.join("shortcut/shot.ecproj");
+    let paths = |s: &Session| -> Vec<String> {
+        let mut v: Vec<String> =
+            s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.path.clone()) } else { None }).collect();
+        v.sort();
+        v
+    };
+    let clip = job.join("clip.png").to_str().unwrap().to_string();
+
+    let mut opened = Session::default();
+    opened.execute("file.open", json!({"path": link})).unwrap();
+    assert!(paths(&opened).contains(&clip), "open: {:?}", paths(&opened));
+    // footage that moved with the project is looked for in the file's folder, not the link's
+    opened.execute("footage.check", json!({"wait": true})).unwrap();
+    let beside = vec![clip.clone(), job.join("moved.png").to_str().unwrap().to_string()];
+    assert_eq!(paths(&opened), beside, "footage check");
+    opened.execute("file.save", json!({})).unwrap();
+    let mut direct = Session::default();
+    direct.execute("file.open", json!({"path": real})).unwrap();
+    assert_eq!(paths(&direct), beside, "saved through the link");
+
+    let mut imported = Session::default();
+    imported.execute("file.importProject", json!({"path": link})).unwrap();
+    assert!(paths(&imported).contains(&clip), "import: {:?}", paths(&imported));
+
+    let mut from_template = Session::default();
+    from_template.prefs.project.use_template = true;
+    from_template.prefs.project.template_path = link.to_str().unwrap().into();
+    from_template.execute("file.newProject", json!({})).unwrap();
+    assert!(paths(&from_template).contains(&clip), "template: {:?}", paths(&from_template));
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[cfg(unix)]
@@ -898,15 +958,16 @@ fn a_project_save_through_a_dangling_symlink_or_a_loop_is_an_error_and_writes_no
 #[cfg(unix)]
 #[test]
 fn a_project_save_follows_a_chain_of_forty_symlinks_and_not_forty_one() {
-    let d = tmp("save-link-chain");
+    // resolved, so the chain holds only the links made here (macOS's temporary folder is behind one)
+    let d = std::fs::canonicalize(tmp("save-link-chain")).unwrap();
     let mut s = session_with_comp();
     let real = d.join("real.ecproj");
     s.execute("file.saveAs", json!({"path": real.to_str().unwrap()})).unwrap();
     // link-1 points to the file, and each next one to the one before
     let mut previous = real.clone();
-    // the operating system's limit: 40 on Linux, 32 on macOS
+    // the operating system's limit: 40 on Linux, 32 on macOS and FreeBSD
     let max = crate::config::MAX_LINKS;
-    assert_eq!(max, if cfg!(target_os = "macos") { 32 } else { 40 });
+    assert_eq!(max, if cfg!(any(target_os = "macos", target_os = "freebsd")) { 32 } else { 40 });
     for n in 1..=max + 1 {
         let link = d.join(format!("link-{n}"));
         std::os::unix::fs::symlink(&previous, &link).unwrap();

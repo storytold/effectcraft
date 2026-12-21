@@ -268,10 +268,10 @@ pub fn atomic_write_with(path: &Path, data: &[u8], write: impl FnOnce(&mut std::
 }
 
 /// Most symlinks followed from one path, the limit the operating system uses when it opens the
-/// path again: 40 on Linux, 32 on macOS.
-#[cfg(not(target_os = "macos"))]
+/// path again: 40 on Linux, 32 on macOS and FreeBSD.
+#[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
 pub(crate) const MAX_LINKS: usize = 40;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(crate) const MAX_LINKS: usize = 32;
 
 /// The file a project save to `path` replaces: `path` itself, or the file at the end of the chain
