@@ -5,7 +5,9 @@
 //! the profile with a `mAB ` AToB table).
 
 use crate::import::fx_inject::{Default, Fx, bytes_with_effect, import_bytes, losses, other, sspc, v};
+use craft_cms::Profile;
 use craft_cms::lutfile::parse_cube;
+use craft_cms::pipeline::Pipeline;
 use effectcraft_aep::import::LossCategory;
 use effectcraft_aep::{Body, Chunk, ParamKind as K};
 use effectcraft_keyframe::Value;
@@ -220,26 +222,75 @@ fn apply_color_lut_with_an_unreadable_profile_stays_a_placeholder_and_says_why()
     assert!(found.iter().any(|l| l.ends_with("kept without rendering")), "{found:?}");
 }
 
+/// The pipeline of the profile in `sdat`, as the importer builds it: the reference the cube is
+/// compared with.
+fn pipeline_of(sdat: &[u8]) -> Pipeline {
+    let profile = Profile::parse(&sdat[28..]).expect("a profile");
+    let table = profile.a2b.iter().flatten().next().expect("an AToB table");
+    Pipeline::new(3, table.stages.clone()).expect("a pipeline")
+}
+
+/// The largest difference, over points between the cube's nodes, between the effect reading `cube`
+/// and the profile's own pipeline.
+fn largest_interior_error(cube: &str, sdat: &[u8]) -> f32 {
+    let reference = pipeline_of(sdat);
+    let lut = effectcraft_effects::load_lut(cube).expect("the effect reads the text");
+    let at = [0.07f32, 0.21, 0.38, 0.5, 0.63, 0.79, 0.93];
+    let mut worst = 0.0f32;
+    for r in at {
+        for g in at {
+            for b in at {
+                let rgb = [r, g, b];
+                let mut want = [0.0f32; 3];
+                reference.eval(&rgb, &mut want).expect("evaluates");
+                let got = lut.apply(rgb);
+                worst = worst.max(got.iter().zip(want).map(|(a, w)| (a - w).abs()).fold(0.0, f32::max));
+            }
+        }
+    }
+    worst
+}
+
 /// #5021: a grid much longer in one direction than the others (here 2 × 2 × 129, a few hundred
-/// nodes) is not sampled as a full 129³ cube: the cube holds about as many nodes as the grid, so a
-/// small file can't make the import evaluate millions of nodes and write tens of megabytes of text.
-/// The cube is still reported as approximate, as every uneven grid is.
+/// nodes) is not sampled as a full 129³ cube: the cube stays within a budget (the default cube, or
+/// eight times the grid's nodes), so a small file can't make the import evaluate millions of nodes
+/// and write tens of megabytes of text. The cube is still reported as approximate, as every uneven
+/// grid is, and between its nodes it follows the profile.
 #[test]
 fn an_uneven_grid_is_sampled_on_a_cube_of_its_own_node_count() {
     let grid = [2, 2, 129];
     let nodes: usize = grid.iter().product();
-    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat_grid(grid, |n| [n[0] as f64, n[1] as f64, n[2] as f64 / 128.0], None, None))));
+    // Nonlinear along the long axis (blue squared), linear along the others.
+    let node = |n: [usize; 3]| [n[0] as f64, n[1] as f64 * 0.5, (n[2] as f64 / 128.0).powi(2)];
+    let sdat = device_link_sdat_grid(grid, node, None, None);
+    let (cube, r) = imported_cube(&with_sdat(Some(sdat.clone())));
     let lut = parse_cube(&cube).expect("a cube file");
-    assert!(lut.size.pow(3) >= nodes, "no fewer nodes than the grid: {}", lut.size);
-    assert!(lut.size.pow(3) < 2 * nodes.max(8), "about as many nodes as the grid, not 129³: {}", lut.size);
-    assert!(cube.len() < 64 * 1024, "the text stays small: {} bytes", cube.len());
-    // Still the profile's values: the corners of the cube are the grid's corners.
+    assert!(lut.size < 129, "not the full 129³: {}", lut.size);
+    assert!(lut.size.pow(3) <= 33usize.pow(3).max(8 * nodes), "within the budget: {}", lut.size);
+    assert!(cube.len() < 2 * 1024 * 1024, "the text stays small: {} bytes", cube.len());
+    // The cube's nodes fall on every fourth node of the blue axis: its corners are the grid's corners.
     let corner = |r: usize, g: usize, b: usize| lut.data[3 * (r + lut.size * (g + lut.size * b))..][..3].to_vec();
     let last = lut.size - 1;
     assert!(corner(0, 0, 0).iter().all(|v| v.abs() < 1e-3), "{:?}", corner(0, 0, 0));
-    assert!(corner(last, last, last).iter().all(|v| (v - 1.0).abs() < 1e-3), "{:?}", corner(last, last, last));
+    assert!(corner(last, last, last).iter().zip([1.0, 0.5, 1.0]).all(|(v, w)| (v - w).abs() < 1e-3), "{:?}", corner(last, last, last));
+    // Between its nodes, the effect's reading of the cube is within 1e-3 of the profile's own value
+    // (the curvature of the blue ramp over a cube step).
+    let error = largest_interior_error(&cube, &sdat);
+    assert!(error < 1e-3, "interior error {error}");
     let found = losses(&r, LossCategory::Effects, MATCH_NAME);
     assert!(found.len() == 1 && found[0].contains("only approximates"), "{found:?}");
+}
+
+/// An uneven grid that was cheap to sample keeps every node of its longest axis: 33 × 33 × 17 is
+/// sampled on 33³ (twice its nodes), not on a smaller cube whose nodes miss the profile's.
+#[test]
+fn a_cheap_uneven_grid_keeps_its_longest_side() {
+    let node = |n: [usize; 3]| [(n[0] as f64 / 32.0).powi(2), (n[1] as f64 / 32.0).powi(3), (n[2] as f64 / 16.0).powi(2)];
+    let sdat = device_link_sdat_grid([33, 33, 17], node, None, None);
+    let (cube, _) = imported_cube(&with_sdat(Some(sdat.clone())));
+    assert_eq!(parse_cube(&cube).expect("a cube file").size, 33);
+    let error = largest_interior_error(&cube, &sdat);
+    assert!(error < 1e-3, "interior error {error}");
 }
 
 /// An even grid is still sampled at its own nodes, exactly.
