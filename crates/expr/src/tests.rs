@@ -1182,9 +1182,14 @@ fn seed_random_restarts_the_sequence() {
 /// undefined, so the expression result was not a number).
 #[test]
 fn comp_shutter_attributes() {
-    let f = fx();
-    assert_eq!(f.num("thisComp.shutterAngle", 0.0), 180.0);
-    assert_eq!(f.num("thisComp.shutterPhase", 0.0), -90.0);
+    let mut f = fx();
+    {
+        let c = f.p.comp_mut(f.cid).unwrap();
+        c.shutter_angle = 90.0;
+        c.shutter_phase = -45.0;
+    }
+    assert_eq!(f.num("thisComp.shutterAngle", 0.0), 90.0);
+    assert_eq!(f.num("thisComp.shutterPhase", 0.0), -45.0);
 }
 
 #[test]
