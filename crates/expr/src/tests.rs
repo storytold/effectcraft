@@ -1188,6 +1188,8 @@ fn mask_invert_and_create_path() {
     for call in ["thisLayer.mask('Mask 1').maskPath.createPath()", "createPath()"] {
         assert_eq!(f.num(&format!("{call}.points().length"), 0.0), 4.0, "{call}");
         assert_eq!(f.num(&format!("{call}.isClosed() ? 1 : 0"), 0.0), 1.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[1][0]"), 0.0), 100.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[1][1]"), 0.0), 0.0, "{call}");
         assert_eq!(f.num(&format!("{call}.points()[2][0]"), 0.0), 100.0, "{call}");
         assert_eq!(f.num(&format!("{call}.points()[2][1]"), 0.0), 100.0, "{call}");
     }
