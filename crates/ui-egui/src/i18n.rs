@@ -64,7 +64,7 @@ const CATALOG_CODES: [&str; 15] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", 
 pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
     match app.session.prefs.general.language.as_str() {
         // The catalog and web gates apply on every read: `system_language` caches its answer on
-        // native, and the web build's `?lang=` is not checked for a catalog.
+        // native, so that answer must not depend on which catalogs are loaded.
         "system" => code(system_language()),
         stored => code(stored),
     }
@@ -194,9 +194,10 @@ pub fn set_system_locales(requested: Option<String>, browser: Vec<String>) {
     let _ = SYSTEM_LOCALES.set((requested, browser));
 }
 
-/// `requested` when EffectCraft has a catalog for it, else the first of `browser` it has a
-/// catalog for and `drawable` accepts (English counts), else English: someone who prefers Dutch,
-/// then Czech, gets Czech.
+/// `requested` when EffectCraft has a catalog for it that the web build shows, else the first of
+/// `browser` it has such a catalog for and `drawable` accepts (English counts), else English:
+/// someone who prefers Dutch, then Czech, gets Czech. A language [`resolve_language`] never shows
+/// on web (`hi`) is passed over even when requested.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl Fn(&str) -> bool) -> &'static str {
     let english = |t: &str| t.split(['-', '_']).next().is_some_and(|p| p.eq_ignore_ascii_case("en"));
@@ -205,7 +206,7 @@ fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl F
         .into_iter()
         .chain(browser.iter().map(|t| (t.as_str(), false)))
         .map(|(t, asked)| (t, asked, supported(Some(t))))
-        .find(|(t, asked, code)| (*code != "en" && (*asked || drawable(code))) || english(t))
+        .find(|(t, asked, code)| (*code != "en" && resolve_language(code, true) == *code && (*asked || drawable(code))) || english(t))
         .map_or("en", |(_, _, code)| code)
 }
 
@@ -240,7 +241,7 @@ fn supported(locale: Option<&str>) -> &'static str {
         "fr" => "fr",
         "sv" => "sv",
         // Whether a Hindi catalog exists is decided when the language is read ([`code`]), not here:
-        // the native lookup is cached and the web `?lang=` path never reaches a catalog check.
+        // the native lookup is cached. The web build passes over `hi` in [`first_supported`].
         "hi" => "hi",
         // The only Portuguese catalog: Brazil's, also for Portugal rather than English.
         "pt" => "pt-br",
@@ -9351,10 +9352,13 @@ mod tests {
     }
 
     /// Match System on a Hindi locale: `supported` names `hi` whatever is loaded, and the catalog
-    /// and web gates apply when the language is read, so a cached or `?lang=` answer cannot skip
-    /// them.
+    /// and web gates apply when the language is read, so a cached answer cannot skip them. The web
+    /// build passes over a Hindi `?lang=` to the browser's languages.
     #[test]
     fn match_system_hindi_is_gated_when_read() {
+        let czech = ["cs".to_string()];
+        assert_eq!(first_supported(Some("hi"), &czech, web_draws), "cs", "?lang=hi falls through");
+        assert_eq!(first_supported(Some("hi-IN"), &[], web_draws), "en", "nothing to fall through to");
         assert_eq!(supported(Some("hi-IN")), "hi");
         assert_eq!(code(supported(Some("hi-IN"))), "en", "no Hindi catalog");
         assert_eq!(resolve_language(supported(Some("hi-IN")), true), "en", "web");
@@ -9370,6 +9374,7 @@ mod tests {
         let _reset = Reset(prev);
         assert_eq!(resolve_language(supported(Some("hi-IN")), false), "hi", "native with a catalog");
         assert_eq!(resolve_language(supported(Some("hi-IN")), true), "en", "web with a catalog");
+        assert_eq!(first_supported(Some("hi"), &czech, web_draws), "cs", "?lang=hi with a catalog");
     }
 
     #[test]
