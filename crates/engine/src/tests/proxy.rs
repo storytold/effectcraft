@@ -636,6 +636,98 @@ fn guess_alpha_invert_and_linear_light() {
     assert!(!foot(&s, w).tone_map_hdr);
 }
 
+/// An ACES profile assigned by hand in Interpret Footage, with Interpret As Linear Light, in a
+/// project with no working space keeps converting the footage, and renders the same after the
+/// project is saved and opened again (as a project saved before profiles were detected, its
+/// file does not mark the profile as one read from the footage).
+#[test]
+fn an_assigned_aces_profile_renders_the_same_after_reopening() {
+    let mut s = session();
+    let item = import(&mut s, "/m/matte_white.png");
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": item.0})).unwrap();
+    s.execute("file.interpretFootage", json!({"item": item.0, "linearLight": true})).unwrap();
+    let untagged = px(&s, c, 0.0, RenderOpts::default(), 1, 1);
+    s.execute("file.interpretFootage", json!({"item": item.0, "colorProfile": "acescg", "linearLight": true})).unwrap();
+    let assigned = px(&s, c, 0.0, RenderOpts::default(), 1, 1);
+    let apart = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    assert!(apart(assigned, untagged) > 0.05, "the profile converts the footage: {assigned:?} vs {untagged:?}");
+    let dir = std::env::temp_dir().join(format!("ec-assigned-aces-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("assigned.ecproj");
+    s.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("color_profile_detected"), "saved as an older project would be");
+    let mut o = session();
+    o.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    let c = o.active_comp_id().unwrap();
+    let reopened = px(&o, c, 0.0, RenderOpts::default(), 1, 1);
+    assert!(apart(reopened, assigned) < 1e-4, "{reopened:?} vs {assigned:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reload Footage reads a profile that was read from the file again, as the file has it now; a
+/// profile assigned in Interpret Footage stays.
+#[test]
+fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
+    use effectcraft_project::ColorSpace;
+    use std::sync::Mutex;
+    /// Probes every file as tagged with the primaries set here.
+    struct Tagged(Arc<Mutex<Option<ColorSpace>>>);
+    impl crate::Importer for Tagged {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            let tag = *self.0.lock().unwrap();
+            let f = Probe.probe(path)?;
+            Ok(Footage { color_profile: tag, color_profile_detected: tag.is_some(), ..f })
+        }
+    }
+    let tag = Arc::new(Mutex::new(Some(ColorSpace::AcesCg)));
+    let mut s = Session { footage: Arc::new(Synthetic::default()), importer: Some(Arc::new(Tagged(tag.clone()))), ..Default::default() };
+    let profile = |s: &Session, i: ItemId| match &s.project.item(i).unwrap().kind {
+        ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
+        _ => panic!("not footage"),
+    };
+    let detected = import(&mut s, "/m/plate.exr");
+    let assigned = import(&mut s, "/m/graded.exr");
+    s.execute("file.interpretFootage", json!({"item": assigned.0, "colorProfile": "aces2065"})).unwrap();
+    assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false));
+    *tag.lock().unwrap() = Some(ColorSpace::Aces2065);
+    s.execute("file.reloadFootage", json!({"items": [detected.0, assigned.0]})).unwrap();
+    assert_eq!(profile(&s, detected), (Some(ColorSpace::Aces2065), true), "the file's new primaries");
+    *tag.lock().unwrap() = None;
+    s.execute("file.reloadFootage", json!({"items": [detected.0, assigned.0]})).unwrap();
+    assert_eq!(profile(&s, detected), (None, false), "the file no longer carries primaries");
+    assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false), "the assigned profile stays");
+}
+
+/// Apply Interpretation copies a profile read from the file as an assignment, on OpenEXR footage
+/// too: the target's own file (an untagged EXR here) names no profile, so a reload keeps what was
+/// applied, and no target is marked as having read it from its file.
+#[test]
+fn apply_interpretation_marks_a_copied_profile_only_on_exr_footage() {
+    use effectcraft_project::ColorSpace;
+    let mut s = session();
+    let source = import(&mut s, "/m/plate.exr");
+    let exr = import(&mut s, "/m/other.exr");
+    let png = import(&mut s, "/m/red16.png");
+    if let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(source).unwrap().kind {
+        (f.color_profile, f.color_profile_detected) = (Some(ColorSpace::AcesCg), true);
+    }
+    let profile = |s: &Session, i: ItemId| match &s.project.item(i).unwrap().kind {
+        ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
+        _ => panic!("not footage"),
+    };
+    s.state.project_selection = vec![source];
+    s.execute("file.rememberInterpretation", json!({"item": source.0})).unwrap();
+    s.execute("file.applyInterpretation", json!({"items": [exr.0, png.0]})).unwrap();
+    assert_eq!(profile(&s, exr), (Some(ColorSpace::AcesCg), false));
+    assert_eq!(profile(&s, png), (Some(ColorSpace::AcesCg), false));
+    s.execute("file.reloadFootage", json!({"items": [exr.0, png.0]})).unwrap();
+    assert_eq!(profile(&s, exr), (Some(ColorSpace::AcesCg), false), "the applied profile stays on the untagged EXR");
+    assert_eq!(profile(&s, png), (Some(ColorSpace::AcesCg), false), "the applied profile stays on the PNG");
+}
+
 /// Color ▸ Cineon Settings: Logarithmic Conversion turns a DPX file's log code values into the
 /// Current Gamma between the converted points (off, they show as stored); the converted points
 /// are read and reported in the chosen Units; out-of-range values and footage that is not DPX

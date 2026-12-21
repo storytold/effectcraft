@@ -266,6 +266,43 @@ fn columns_toggle_and_layout() {
     assert!(app.ui.timeline.source_name);
 }
 
+/// #2747, #3685: a resized column pushes the columns after it, keeps its minimum and goes back
+/// to its default width; a moved column takes its new place, and property values never start
+/// left of the name column.
+#[test]
+fn columns_resize_and_move() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let at = |app: &EffectcraftApp| cols(0.0, 600.0, Vis::of(&app.ui.timeline));
+    crate::menus::invoke(&mut app, &ctx, "timeline.column", json!({"column": "comment", "visible": true})).unwrap();
+    let before = at(&app);
+    let wider = before.switches - before.comment + 60.0;
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "comment", "width": wider})).unwrap();
+    let after = at(&app);
+    assert!(after.switches > before.switches && after.parent > before.parent, "the columns right of Comment move right");
+    assert_eq!(after.value_x, after.switches);
+    let r = crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "name", "width": 1.0})).unwrap();
+    assert!(r["width"].as_f64().unwrap() > 1.0, "the name column keeps its minimum width");
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "comment"})).unwrap();
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "name"})).unwrap();
+    assert!(app.ui.timeline.column_widths.is_empty());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "switches", "width": 90})).is_err());
+
+    // Switches moved left of the name column: values start after the name and its comment.
+    crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "switches", "before": "av"})).unwrap();
+    let moved = at(&app);
+    assert!(moved.switches < moved.av && moved.av < moved.name);
+    assert!(moved.value_x >= moved.name_end && moved.value_x > moved.comment, "{} vs {}", moved.value_x, moved.name_end);
+    // …and after the Parent & Link column beside them, clear of its pick whip (centred at +9).
+    assert!(moved.value_x > moved.parent + 9.0 + 7.5, "{} vs {}", moved.value_x, moved.parent);
+    assert_eq!(column_at(&moved, moved.switches + 5.0), Some("switches"));
+    // Back where it was: the default order again.
+    crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "switches", "before": "modes"})).unwrap();
+    assert!(app.ui.timeline.column_order.is_empty());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "bogus"})).is_err());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "in", "before": 3})).is_err());
+}
+
 #[test]
 fn reveal_keys_add_with_shift_and_uu_reveals_modified() {
     let mut app = app();
@@ -1213,4 +1250,94 @@ fn essential_property_names_are_not_translated() {
     crate::i18n::set_current("en");
     assert!(chinese.iter().any(|t| t == "Position"), "the control name was translated in {chinese:?}");
     assert!(!chinese.iter().any(|t| t == "位置"), "{chinese:?}");
+}
+
+/// #5009: in the Source Name column a text layer shows its text. A duplicate whose text is edited
+/// shows the new text there, the original keeps its own, and a custom Layer Name stays as it is.
+#[test]
+fn source_name_shows_a_duplicated_text_layers_own_text() {
+    let mut app = app();
+    let id = app.session.execute("layer.newText", json!({"text": "Introduction"})).unwrap()["layer"].as_u64().unwrap();
+    app.session.execute("layer.select", json!({"layers": [id]})).unwrap();
+    app.session.execute("edit.duplicate", json!({})).unwrap();
+    let comp = app.session.active_comp().unwrap();
+    let copy = comp.layers.iter().find(|l| l.id.0 != id && l.text_source_name(&Value::Str(String::new())).is_some()).unwrap().id.0;
+    app.session.execute("layer.setText", json!({"layer": copy, "text": "Installation"})).unwrap();
+    let names = |app: &EffectcraftApp| {
+        let comp = app.session.active_comp().unwrap();
+        let ectx = session_eval_ctx(app, comp);
+        let name = |l: u64| display_name(app, comp.layer(LayerId(l)).unwrap(), ectx.as_ref());
+        (name(id), name(copy))
+    };
+    app.ui.timeline.source_name = true;
+    assert_eq!(names(&app), ("Introduction".to_string(), "Installation".to_string()));
+    // A Layer Name the user gave is shown in the Layer Name column only.
+    app.session.execute("layer.rename", json!({"layer": copy, "name": "Chapter 2"})).unwrap();
+    assert_eq!(names(&app).1, "Installation");
+    app.ui.timeline.source_name = false;
+    assert_eq!(names(&app).1, "Chapter 2");
+}
+
+/// A Source Text expression decides what the viewer draws, so it decides the Source Name too.
+#[test]
+fn source_name_follows_the_source_text_expression() {
+    struct Replace;
+    impl effectcraft_engine::render::ExprHost for Replace {
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, _: &Value) -> Result<Value, String> {
+            Ok(Value::Str("From expression\nsecond line".into()))
+        }
+    }
+    let mut app = app();
+    let id = app.session.execute("layer.newText", json!({"text": "Stored"})).unwrap()["layer"].as_u64().unwrap();
+    app.ui.timeline.source_name = true;
+    let name = |app: &EffectcraftApp| {
+        let comp = app.session.active_comp().unwrap();
+        display_name(app, comp.layer(LayerId(id)).unwrap(), session_eval_ctx(app, comp).as_ref())
+    };
+    app.session.expr = Some(Arc::new(Replace));
+    assert_eq!(name(&app), "Stored", "a host changes nothing while the property has no expression");
+    let cid = app.session.active_comp_id().unwrap();
+    let layer = Arc::make_mut(&mut app.session.project).comp_mut(cid).unwrap().layer_mut(LayerId(id)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_engine::project::Expression { text: "x".into(), enabled: true });
+    assert_eq!(name(&app), "From expression");
+    // A failing expression leaves the stored text, as the viewer does.
+    app.session.expr = None;
+    assert_eq!(name(&app), "Stored");
+}
+
+/// With the freeze-values-during-playback preference on, the Source Name reads the Source Text
+/// through the Timeline's display context: the expression runs once and its result is held.
+#[test]
+fn source_name_uses_the_frozen_display_context_during_playback() {
+    struct Counted(std::sync::atomic::AtomicUsize);
+    impl effectcraft_engine::render::ExprHost for Counted {
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, _: &Value) -> Result<Value, String> {
+            let call = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            Ok(Value::Str(format!("Evaluation {call}")))
+        }
+    }
+    let mut app = app();
+    let id = app.session.execute("layer.newText", json!({"text": "Stored"})).unwrap()["layer"].as_u64().unwrap();
+    let cid = app.session.active_comp_id().unwrap();
+    let layer = Arc::make_mut(&mut app.session.project).comp_mut(cid).unwrap().layer_mut(LayerId(id)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_engine::project::Expression { text: "x".into(), enabled: true });
+    let host = Arc::new(Counted(Default::default()));
+    app.session.expr = Some(host.clone());
+    app.ui.timeline.source_name = true;
+    app.session.prefs.previews.freeze_property_values_during_playback = true;
+    app.playback.playing = true;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut names = Vec::new();
+    ctx.run_ui(Default::default(), |ui| {
+        let display = crate::property_display::PropertyDisplay::new(&app, ui, ui.max_rect(), app.session.time());
+        let comp = app.session.active_comp().unwrap();
+        let ectx = EvalCtx { time: display.time, expr: display.expr(), ..EvalCtx::new(&app.session.project, cid, comp, display.time) };
+        let layer = comp.layer(LayerId(id)).unwrap();
+        names = (0..3).map(|_| display_name(&app, layer, Some(&ectx))).collect();
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(names, ["Evaluation 1"; 3]);
+    assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

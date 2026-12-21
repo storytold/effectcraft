@@ -358,8 +358,9 @@ impl Conversion {
     /// system gamma of a 100 cd/m² display ([`Ootf::sdr`]), so HLG 100% is SDR white, then
     /// BT.2020 → `to`'s primaries and `to`'s curve. Over-range signals stay over range; light
     /// whose BT.2020 luminance isn't above 0 is black, where the curves mirror negative values.
-    /// This is how Apple's players and SDR exports render HLG video (phone HDR recordings), to
-    /// within a few 8-bit codes. [`Conversion::new`] instead maps the BT.2408 reference white
+    /// This is the SDR display rendering BT.2100 defines for HLG video, to within a few 8-bit codes
+    /// of an independent derivation from the standard's formulas (the `hlg_video_tone_maps_to_sdr_by_bt2100`
+    /// test in `effectcraft-media`). [`Conversion::new`] instead maps the BT.2408 reference white
     /// (HLG 75%) to 1.0, for HDR work: in an SDR space everything above it comes out over
     /// range and stays so at 32 bpc; 8 and 16 bpc projects clip it when they quantise. `to` is
     /// meant to be an SDR space.

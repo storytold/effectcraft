@@ -6,8 +6,8 @@ use effectcraft_project::{ItemId, LayerId, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::prop::{KeyTimeBase, key_time, key_timing, prop_ref};
-use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, str_p, time_p};
+use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
+use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, resolve_effect_path, str_p, time_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
 fn has_key_clip(s: &Session) -> std::result::Result<(), String> {
@@ -94,7 +94,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let explicit = p.get("prop").and_then(Value::as_u64).or_else(|| {
         let path = str_p(p, "path")?;
-        comp.layer(*targets.first()?)?.props.prop(path).map(|pr| pr.uid)
+        let l = comp.layer(*targets.first()?)?;
+        l.props.prop(&resolve_effect_path(l, path)).map(|pr| pr.uid)
     });
     // Keys copied from several layers, pasted onto as many layers: the first copied layer's keys
     // go to the first target and so on (else every target gets every copied property).
@@ -119,9 +120,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     .or_else(|| {
                         s.state.selected_props.iter().filter(|(sl, _)| sl == lid).filter_map(|(_, u)| l.props.find(*u)).find(|pr| compatible(pr, sample))
                     })
-                    .or_else(|| l.props.prop(&c.path))
+                    .or_else(|| l.props.prop(&resolve_effect_path(l, &c.path)))
             } else {
-                l.props.prop(&c.path)
+                // Effect properties (Puppet pins...) are found through the effect's uid: the dots in a match id
+                // like `ec.distort.puppet` would otherwise cut the path apart.
+                l.props.prop(&resolve_effect_path(l, &c.path))
             };
             if let Some(pr) = target.filter(|pr| compatible(pr, sample) && !pr.static_only) {
                 plan.push((*lid, pr.uid, ci));
@@ -176,7 +179,7 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
         let l = comp.layer(*lid)?;
         let pr = match p.get("prop").and_then(Value::as_u64) {
             Some(u) => l.props.find(u),
-            None => l.props.prop(str_p(p, "path")?),
+            None => l.props.prop(&resolve_effect_path(l, str_p(p, "path")?)),
         }?;
         Some((*lid, pr))
     });
@@ -513,7 +516,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         };
         out.push(json!({
             "layer": l.id.0, "prop": pr.uid, "name": pr.name, "path": l.props.match_path_of(pr.uid),
-            "time": k.time.seconds(), "compTime": l.comp_time(k.time).seconds(), "value": k.value.to_json(),
+            "time": k.time.seconds(), "compTime": key_comp_time(l, k.time).seconds(), "value": k.value.to_json(),
             "in": interp_name(k.in_interp), "out": interp_name(k.out_interp), "temporal": temporal,
             "autoBezier": k.auto_bezier, "continuous": k.continuous, "roving": k.roving, "spatial": spatial_kind,
             "dims": dims, "units": units(pr), "inEase": side(false), "outEase": side(true),

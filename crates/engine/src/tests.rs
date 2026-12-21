@@ -12,6 +12,7 @@ mod anim_tools;
 mod aux_footage;
 mod blender;
 mod camera_track;
+mod clear;
 mod codec_options;
 mod color_view;
 mod crypto_pick;
@@ -60,6 +61,7 @@ mod quick_offset;
 mod render_footage;
 mod render_overwrite;
 mod render_queue_bulk;
+mod render_thread_stack;
 mod replace_source;
 mod rig3d;
 pub(crate) mod roto;
@@ -106,6 +108,13 @@ pub(super) fn worst_gap(a: &[f32], b: &[f32]) -> f32 {
             (x - y).abs()
         })
         .fold(0.0, f32::max)
+}
+
+/// A path `name` in a folder of its own that is removed with the returned guard.
+pub(super) fn tmp(name: &str) -> (tempfile::TempDir, String) {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join(name).to_string_lossy().to_string();
+    (d, path)
 }
 
 pub(super) fn open(json: &str) -> Session {

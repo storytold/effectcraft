@@ -194,7 +194,8 @@ fn cubic_w(t: f32) -> vec4<f32> {
     return vec4<f32>(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 
-// Image::sample_bicubic (Catmull-Rom; negatives clamped after ringing).
+// Image::sample_bicubic (Catmull-Rom; coverage ringing above 1 scales the pixel back,
+// negatives clamp after ringing).
 fn sample_bicubic(t: texture_2d<f32>, x: f32, y: f32) -> vec4<f32> {
     let fx = x - 0.5;
     let fy = y - 0.5;
@@ -210,6 +211,9 @@ fn sample_bicubic(t: texture_2d<f32>, x: f32, y: f32) -> vec4<f32> {
             let p = tex_get(t, xi - 1 + i, yi - 1 + j);
             o += p * (wx[i] * wy[j]);
         }
+    }
+    if (o.w > 1.0) {
+        o = o / o.w;
     }
     return max(o, vec4<f32>(0.0));
 }

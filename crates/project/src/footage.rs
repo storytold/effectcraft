@@ -226,6 +226,11 @@ pub struct Footage {
     /// Colour profile (from the file's metadata, or Interpret Footage). `None` = sRGB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_profile: Option<ColorSpace>,
+    /// `color_profile` was read from the file (an OpenEXR's ACES primaries) rather than assigned
+    /// in Interpret Footage or saved by an earlier version: it decides how a linear profile is
+    /// treated without a working space ([`Footage::detected_linear_profile`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub color_profile_detected: bool,
     /// One layer of a layered file (Photoshop) instead of its merged image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<SourceLayer>,
@@ -245,7 +250,8 @@ pub struct Footage {
     pub preserve_rgb: bool,
     /// Interpret Footage ▸ Color ▸ Tone Map HDR to SDR: Rec. 2100 HLG footage is converted for
     /// a standard-dynamic-range output as an SDR display shows HLG video (HLG 100% at SDR white,
-    /// as Apple's players render phone HDR recordings), with or without a working space
+    /// as BT.2100 defines HLG for an SDR display), without a working space or with an SDR
+    /// one (an HDR working space keeps HLG as scene light: `render::color::Pipe::hlg_to_sdr`)
     /// ([`Footage::tone_map_hdr_applies`]). Off, a working space takes it with the BT.2408
     /// reference white at 1.0, and without one its values enter as stored. Import turns it on
     /// for HLG footage, and so does assigning HLG to footage with another profile
@@ -279,6 +285,12 @@ pub struct Footage {
     /// timecodes into footage time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_timecode: Option<i64>,
+    /// The Dolby Vision configuration of the video track the file plays, from the stream
+    /// information its source reported when it was probed. It describes the file: what is shown is
+    /// the stream's base layer, without the Dolby Vision metadata. It changes the pixels only for
+    /// a movie whose container states no colour in full, whose base layer's colour it supplies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dolby_vision: Option<crate::dolby_vision::DolbyVisionSummary>,
     /// Markers the file carries (a WAV's cue points and XMP markers), at footage time. A layer
     /// made from the footage starts with them, and Update Markers From Source copies new ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -290,6 +302,11 @@ pub struct Footage {
     /// the page as a PDF viewer does, at its own size.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placed_page: bool,
+    /// New MPEG-2 imports can reconstruct sparse program stream timestamps
+    /// and start regular transport streams at the first picture. Older edits
+    /// and their saved analyses keep the original indexed timeline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mpeg_picture_clock: bool,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -316,6 +333,7 @@ impl Default for Footage {
             missing: false,
             sequence: vec![],
             color_profile: None,
+            color_profile_detected: false,
             fields: FieldOrder::Off,
             invert_alpha: false,
             linear_light: false,
@@ -328,8 +346,10 @@ impl Default for Footage {
             alphabetical: false,
             start_timecode: None,
             file_timecode: None,
+            dolby_vision: None,
             markers: vec![],
             placed_page: false,
+            mpeg_picture_clock: false,
         }
     }
 }
@@ -364,6 +384,14 @@ impl Footage {
     /// follow this, so assigning HLG renders the same however it is done.
     pub fn tone_map_hdr_with(&self, profile: Option<ColorSpace>) -> bool {
         if profile == Some(ColorSpace::Rec2100Hlg) && self.color_profile != profile { true } else { self.tone_map_hdr }
+    }
+
+    /// The footage's colour profile is a linear one (ACES) that was read from the file, not
+    /// assigned by hand: projects without a working space ignore it, and managed ones decode
+    /// float pixels as stored before converting from it. An assigned profile keeps the behaviour
+    /// projects saved it with.
+    pub fn detected_linear_profile(&self) -> bool {
+        self.color_profile_detected && self.color_profile.is_some_and(|c| c.is_linear())
     }
 
     /// How long the footage plays: its duration times Interpret Footage ▸ Loop.
