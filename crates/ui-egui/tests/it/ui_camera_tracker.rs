@@ -286,3 +286,22 @@ fn tracker_buttons_are_translated() {
     assert!(h.query_by_label("მოძრაობის ტრეკინგი").is_some(), "Track Motion's accessible name is Georgian");
     assert!(h.query_by_label("Track Motion").is_none());
 }
+
+/// A caption wider than its button is cut to the button (with "…"); a short one is left whole.
+#[test]
+fn button_caption_is_fitted_to_its_width() {
+    let (a, _, _) = app();
+    let h = Harness::builder()
+        .with_size(egui::vec2(400.0, 200.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| a);
+    let p = h.ctx.layer_painter(egui::LayerId::background());
+    let font = effectcraft_ui_egui::theme::Tokens::medium(12.0);
+    let fit = |s: &str, w: f32| {
+        effectcraft_ui_egui::widgets::text_fit(&p, egui::Pos2::ZERO, egui::Align2::LEFT_TOP, s, font.clone(), w, egui::Color32::WHITE).width()
+    };
+    let long = "მოძრაობის სტაბილიზაციის დეფორმაციის სტაბილიზატორი";
+    assert!(fit(long, 60.0) <= 60.0 + 0.5, "a long Georgian caption stays inside 60 pt");
+    assert!(fit("OK", 60.0) < 30.0, "a short caption is not cut");
+}
