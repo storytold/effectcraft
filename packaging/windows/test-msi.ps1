@@ -135,55 +135,65 @@ try {
     }
   }
   $condition = @(Read-MsiColumn $Database ('SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action` = ''' + $setDesktop[0] + ''''))[0]
-  # The all-users search must read the desktop Windows resolves (the folder the shortcut is
-  # installed to, which can be moved away from %PUBLIC%\Desktop), not a path built by hand. Follow
-  # the compiled tables from the property's AppSearch signature through the DrLocator parents.
-  $machineSignature = @(Read-MsiColumn $Database 'SELECT `Signature_` FROM `AppSearch` WHERE `Property` = ''EXISTINGDESKTOPSHORTCUT_MACHINE''')
-  if ($machineSignature.Count -ne 1) { throw "expected one search for EXISTINGDESKTOPSHORTCUT_MACHINE, found $($machineSignature.Count)" }
-  $reached = @($machineSignature[0])
-  for ($i = 0; $i -lt $reached.Count; $i++) {
-    foreach ($parent in @(Read-MsiColumn $Database ('SELECT `Parent` FROM `DrLocator` WHERE `Signature_` = ''' + $reached[$i] + ''''))) {
-      if ($parent -and $reached -notcontains $parent) { $reached += $parent }
+  # The searches for the all-users and the user's own desktop must read the folders Windows
+  # resolves (the common desktop is where a per-machine shortcut is installed and can be moved away
+  # from %PUBLIC%\Desktop), not a path built by hand, and not [DesktopFolder], which AppSearch
+  # resolves for the first context, before the wizard's scope page. Follow the compiled tables from
+  # the property's AppSearch signature through the DrLocator parents.
+  function Assert-ResolvedDesktopSearch([string] $Property, [int] $Root, [string] $Name) {
+    $signature = @(Read-MsiColumn $Database ('SELECT `Signature_` FROM `AppSearch` WHERE `Property` = ''' + $Property + ''''))
+    if ($signature.Count -ne 1) { throw "expected one search for $Property, found $($signature.Count)" }
+    $reached = @($signature[0])
+    for ($i = 0; $i -lt $reached.Count; $i++) {
+      foreach ($parent in @(Read-MsiColumn $Database ('SELECT `Parent` FROM `DrLocator` WHERE `Signature_` = ''' + $reached[$i] + ''''))) {
+        if ($parent -and $reached -notcontains $parent) { $reached += $parent }
+      }
+      foreach ($path in @(Read-MsiColumn $Database ('SELECT `Path` FROM `DrLocator` WHERE `Signature_` = ''' + $reached[$i] + ''''))) {
+        if ($path) { throw "the $Property search builds its folder by hand: $path" }
+      }
     }
-    foreach ($path in @(Read-MsiColumn $Database ('SELECT `Path` FROM `DrLocator` WHERE `Signature_` = ''' + $reached[$i] + ''''))) {
-      if ($path -match 'PUBLIC') { throw "the all-users desktop search builds its folder by hand: $path" }
+    $found = $false
+    foreach ($signature in $reached) {
+      $keys = @(Read-MsiColumn $Database ('SELECT `Key` FROM `RegLocator` WHERE `Signature_` = ''' + $signature + ''' AND `Name` = ''' + $Name + ''' AND `Root` = ' + $Root))
+      if ($keys -contains 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders') { $found = $true }
     }
+    if (-not $found) { throw "the $Property search does not read the $Name value of the Shell Folders key" }
+    Write-Output "ok $Property reads the resolved $Name folder"
   }
-  $commonDesktop = $false
-  foreach ($signature in $reached) {
-    $keys = @(Read-MsiColumn $Database ('SELECT `Key` FROM `RegLocator` WHERE `Signature_` = ''' + $signature + ''' AND `Name` = ''Common Desktop'' AND `Root` = 2'))
-    if ($keys -contains 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders') { $commonDesktop = $true }
-  }
-  if (-not $commonDesktop) { throw 'the all-users desktop search does not read the Common Desktop value of the Shell Folders key' }
-  Write-Output 'ok the all-users desktop search reads the resolved common desktop'
+  Assert-ResolvedDesktopSearch 'EXISTINGDESKTOPSHORTCUT_MACHINE' 2 'Common Desktop'
+  Assert-ResolvedDesktopSearch 'EXISTINGDESKTOPSHORTCUT_PERUSER' 1 'Desktop'
   $Session = $Installer.OpenPackage($Msi['0.0.3'], 1)
   $upgrade = '{00000000-0000-0000-0000-000000000000}'
   $userLink = 'C:\Users\Someone\Desktop\EffectCraft.lnk'
   $commonLink = 'D:\Moved\Common Desktop\EffectCraft.lnk'
   # Name, ALLUSERS, DESKTOPSHORTCUT, WIX_UPGRADE_DETECTED, UILevel (5 = the wizard runs), shortcut found
-  # on the user's desktop, on the all-users desktop, sets it. With no wizard ALLUSERS is final at
-  # AppSearch, so [DesktopFolder] is the folder of the chosen scope and the user search holds for both.
+  # in [DesktopFolder], on the user's own desktop, on the all-users desktop, sets it. With no wizard
+  # ALLUSERS is final at AppSearch, so [DesktopFolder] is the folder of the chosen scope and that search
+  # holds for both. With the wizard, [DesktopFolder] may be the common desktop although the user picks
+  # "Only for me" (ALLUSERS=1 on the command line), so only the own-desktop search counts for that scope.
   foreach ($case in @(
-      @('first install for me', '', '', '', 5, '', '', 1),
-      @('first install for everyone', '1', '', '', 5, '', '', 1),
-      @('first install, DESKTOPSHORTCUT=0', '1', '0', '', 5, '', '', 0),
-      @('update for me, shortcut still there', '', '', $upgrade, 5, $userLink, '', 1),
-      @('update for me, shortcut deleted', '', '', $upgrade, 5, '', '', 0),
-      @('update for me, a shortcut only on the all-users desktop', '', '', $upgrade, 5, '', $commonLink, 0),
-      @('update for everyone, shortcut still there', '1', '', $upgrade, 5, '', $commonLink, 1),
-      @('update for everyone, shortcut deleted', '1', '', $upgrade, 5, '', '', 0),
-      @('update for everyone, a shortcut only on the user desktop', '1', '', $upgrade, 5, $userLink, '', 0),
-      @('update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, 5, '', $commonLink, 0),
-      @('silent update for me, shortcut still there', '', '', $upgrade, 2, $userLink, '', 1),
-      @('silent update for me, shortcut deleted', '', '', $upgrade, 2, '', $commonLink, 0),
-      @('silent update for everyone, shortcut still there (found as [DesktopFolder])', '1', '', $upgrade, 2, $commonLink, '', 1),
-      @('silent update for everyone, shortcut deleted', '1', '', $upgrade, 2, '', '', 0),
-      @('silent update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, 2, $commonLink, '', 0))) {
-    foreach ($property in @(@('ALLUSERS', 1), @('DESKTOPSHORTCUT', 2), @('WIX_UPGRADE_DETECTED', 3), @('UILevel', 4), @('EXISTINGDESKTOPSHORTCUT_USER', 5), @('EXISTINGDESKTOPSHORTCUT_MACHINE', 6))) {
+      @('first install for me', '', '', '', 5, '', '', '', 1),
+      @('first install for everyone', '1', '', '', 5, '', '', '', 1),
+      @('first install, DESKTOPSHORTCUT=0', '1', '0', '', 5, '', '', '', 0),
+      @('update for me, shortcut still there', '', '', $upgrade, 5, $userLink, $userLink, '', 1),
+      @('update for me, shortcut deleted', '', '', $upgrade, 5, '', '', '', 0),
+      @('update for me, a shortcut only on the all-users desktop', '', '', $upgrade, 5, '', '', $commonLink, 0),
+      @('update for everyone, shortcut still there', '1', '', $upgrade, 5, $commonLink, '', $commonLink, 1),
+      @('update for everyone, shortcut deleted', '1', '', $upgrade, 5, '', '', '', 0),
+      @('update for everyone, a shortcut only on the user desktop', '1', '', $upgrade, 5, $userLink, $userLink, '', 0),
+      @('update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, 5, '', '', $commonLink, 0),
+      @('update with ALLUSERS=1 given, "Only for me", shortcut still on the user desktop', '', '', $upgrade, 5, '', $userLink, '', 1),
+      @('update with ALLUSERS=1 given, "Only for me", shortcut only on the common desktop', '', '', $upgrade, 5, $commonLink, '', $commonLink, 0),
+      @('silent update for me, shortcut still there', '', '', $upgrade, 2, $userLink, $userLink, '', 1),
+      @('silent update for me, shortcut deleted', '', '', $upgrade, 2, '', '', $commonLink, 0),
+      @('silent update for everyone, shortcut still there (found as [DesktopFolder])', '1', '', $upgrade, 2, $commonLink, '', '', 1),
+      @('silent update for everyone, shortcut deleted', '1', '', $upgrade, 2, '', '', '', 0),
+      @('silent update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, 2, $commonLink, '', '', 0))) {
+    foreach ($property in @(@('ALLUSERS', 1), @('DESKTOPSHORTCUT', 2), @('WIX_UPGRADE_DETECTED', 3), @('UILevel', 4), @('EXISTINGDESKTOPSHORTCUT_USER', 5), @('EXISTINGDESKTOPSHORTCUT_PERUSER', 6), @('EXISTINGDESKTOPSHORTCUT_MACHINE', 7))) {
       $value = if ($property[0] -eq 'UILevel') { [string] $case[$property[1]] } else { $case[$property[1]] }
       [void] $Session.GetType().InvokeMember('Property', 'SetProperty', $null, $Session, @($property[0], $value))
     }
-    if ($Session.EvaluateCondition($condition) -ne $case[7]) { throw "desktop shortcut default, $($case[0]): expected $($case[7])" }
+    if ($Session.EvaluateCondition($condition) -ne $case[8]) { throw "desktop shortcut default, $($case[0]): expected $($case[8])" }
   }
   Write-Output 'ok desktop shortcut default: first install, upgrade with and without the shortcut for both scopes, with and without the wizard, command line'
 } finally {
