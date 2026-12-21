@@ -57,6 +57,71 @@ pub struct PropertyOverride {
     pub(crate) font: bool,
 }
 
+/// How [`Renderer::warp_effect_source`] lays out the placed buffer.
+pub(crate) struct Placement {
+    /// Buffer pixels per destination unit, lowered only to stay within the memory budget.
+    pub(crate) scale: f64,
+    /// A rectangle a later cover allocates at that scale, so it is budgeted for as well.
+    pub(crate) cover: Option<kurbo::Rect>,
+    /// A perspective placement: the camera-depth (`w`) row of source layer → comp, and the
+    /// destination rectangle worth keeping (points near a horizon reach far past it).
+    pub(crate) perspective: Option<([f64; 3], kurbo::Rect)>,
+}
+
+/// The part of the convex polygon `points` where `row · (x, y, 1)` is at least `min`.
+fn clip_half_plane(points: &[effectcraft_geom::Vec2], row: [f64; 3], min: f64) -> Vec<effectcraft_geom::Vec2> {
+    let side = |p: effectcraft_geom::Vec2| row[0] * p.x + row[1] * p.y + row[2] - min;
+    let mut out = Vec::with_capacity(points.len() + 1);
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let (fa, fb) = (side(a), side(b));
+        if fa >= 0.0 {
+            out.push(a);
+        }
+        if (fa >= 0.0) != (fb >= 0.0) {
+            out.push(a + (b - a) * (fa / (fa - fb)));
+        }
+    }
+    out
+}
+
+/// [`effectcraft_raster::accumulate_warp`] for a perspective `m` (`source` pixel → `img` pixel),
+/// leaving out what a plain divide by `w` would draw mirrored or the camera does not see: `img`
+/// points whose `w` is not positive (beyond the horizon) and source points nearer than the
+/// camera's near plane (`depth` is the `w` row of source layer → comp).
+fn accumulate_in_front(img: &mut Image, source: &Buf, m: &effectcraft_geom::Mat3, depth: [f64; 3], sampling: effectcraft_raster::Sampling, weight: f32) {
+    use effectcraft_raster::Sampling;
+    use rayon::prelude::*;
+    let Some(inverse) = m.inverse() else { return };
+    let (width, height) = (f64::from(source.img.width), f64::from(source.img.height));
+    img.data.par_chunks_mut((img.width as usize).max(1)).enumerate().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let [a, b, w] = inverse.0.map(|r| r[0] * (x as f64 + 0.5) + r[1] * (y as f64 + 0.5) + r[2]);
+            if w.is_nan() || w <= 0.0 {
+                continue;
+            }
+            let p = vec2(a / w, b / w);
+            let layer = vec2((p.x - source.offset[0]) / source.scale, (p.y - source.offset[1]) / source.scale);
+            if depth[0] * layer.x + depth[1] * layer.y + depth[2] < three_d::camera::NEAR {
+                continue;
+            }
+            if p.x < -1.0 || p.y < -1.0 || p.x > width + 1.0 || p.y > height + 1.0 {
+                continue;
+            }
+            let s = match sampling {
+                Sampling::Nearest => source.img.get(p.x.floor() as i64, p.y.floor() as i64),
+                Sampling::Bilinear => source.img.sample_bilinear(p.x, p.y),
+                Sampling::Bicubic => source.img.sample_bicubic(p.x, p.y),
+            };
+            if s[3] <= 0.0 {
+                continue;
+            }
+            for (d, s) in px.iter_mut().zip(s) {
+                *d += s * weight;
+            }
+        }
+    });
+}
+
 /// A Media Replacement an Essential Properties override gives a footage layer of a collapsed
 /// precomp.
 #[derive(Clone, Copy, Debug)]
@@ -530,6 +595,39 @@ impl<'a> Renderer<'a> {
             k = k.min((16.0e6 / area).sqrt().max(1.0));
         }
         s * k
+    }
+
+    /// The scale of the buffer `layer`'s effects run on (pixels per effect-space unit): the
+    /// render scale for adjustment layers and composition-space effects, the decoded picture's
+    /// for footage and comp proxies, full size for a Preserve Resolution precomp, else
+    /// [`Self::raster_scale`].
+    pub(crate) fn effect_buffer_scale(&self, ctx: &EvalCtx, layer: &Layer) -> f64 {
+        let s = self.opts.scale;
+        if layer.switches.adjustment || ctx.effects_in_comp(layer) {
+            return s;
+        }
+        // A decoded picture `px` pixels wide for `w`×`h` layer pixels (see `footage_layout`).
+        let picture = |px: u32, w: u32, h: u32| {
+            let native = f64::from(px.max(1)) / f64::from(w.max(1));
+            if self.reduced_size(w, h).is_some() && native >= 1.0 { s } else { native }
+        };
+        match layer.source {
+            LayerSource::Footage { item } => {
+                let item = ctx.media_item(layer, item);
+                match self.project.item(item).map(|i| &i.kind) {
+                    Some(ItemKind::Footage(f)) if !(layer.switches.collapse && is_vector_footage(f)) => {
+                        picture(self.proxy_for(item).unwrap_or(f).width, f.width, f.height)
+                    }
+                    _ => self.raster_scale(ctx, layer),
+                }
+            }
+            LayerSource::Comp { item } => match (self.project.comp(item), self.proxy_for(item)) {
+                (Some(nc), Some(proxy)) => picture(proxy.width, nc.width, nc.height),
+                (Some(nc), None) if s < 1.0 && nc.preserve_resolution => 1.0,
+                _ => s,
+            },
+            _ => self.raster_scale(ctx, layer),
+        }
     }
 
     /// The layer-space part of a 3D text or shape layer the output shows, when only that part
@@ -1500,11 +1598,14 @@ impl<'a> Renderer<'a> {
         let times = self.effect_source_times_with(ctx, layer, Some(source.as_ref()));
         let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
         let transforms: Vec<_> = times.iter().map(|time| ctx.at(*time).layer_to_comp(layer).0).collect();
-        Some(self.warp_effect_source(layer, source.as_ref(), &transforms, ctx.effect_bounds(layer)))
+        let (size, origin) = ctx.effect_bounds(layer);
+        let cover = kurbo::Rect::new(origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]);
+        let to = Placement { scale: self.opts.scale, cover: Some(cover), perspective: None };
+        Some(self.warp_effect_source(layer, source.as_ref(), &transforms, &to))
     }
 
     /// Place content on the destination's pixel grid without allocating the entire domain.
-    pub(crate) fn warp_effect_source(&self, layer: &Layer, source: &Buf, transforms: &[effectcraft_geom::Mat3], (size, origin): ([f64; 2], [f64; 2])) -> Buf {
+    pub(crate) fn warp_effect_source(&self, layer: &Layer, source: &Buf, transforms: &[effectcraft_geom::Mat3], to: &Placement) -> Buf {
         let x0 = -source.offset[0] / source.scale;
         let y0 = -source.offset[1] / source.scale;
         let x1 = (source.img.width as f64 - source.offset[0]) / source.scale;
@@ -1513,7 +1614,14 @@ impl<'a> Renderer<'a> {
         let bounds = transforms
             .iter()
             .filter_map(|matrix| {
-                let points = corners.map(|(x, y)| matrix.apply(vec2(x, y)));
+                let mut points = corners.map(|(x, y)| vec2(x, y)).to_vec();
+                if let Some((depth, _)) = to.perspective {
+                    // `apply` divides by `w` whatever its sign: keep only what is in front of
+                    // the camera and on this side of the destination's horizon.
+                    points = clip_half_plane(&points, depth, three_d::camera::NEAR);
+                    points = clip_half_plane(&points, matrix.0[2], 1e-9);
+                }
+                let points: Vec<_> = points.into_iter().map(|p| matrix.apply(p)).collect();
                 let bounds = kurbo::Rect::new(
                     points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min),
                     points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min),
@@ -1524,16 +1632,17 @@ impl<'a> Renderer<'a> {
             })
             .reduce(|a, b| a.union(b))
             .unwrap_or(kurbo::Rect::ZERO);
+        let bounds = to.perspective.map_or(bounds, |(_, keep)| bounds.intersect(keep));
         let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: self.opts.scale };
         if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
             return empty();
         }
         // Off-comp paint can cast a shadow or be moved into view by an effect. Retain it,
-        // but budget for the logical domain too: a later cover must not allocate the large
-        // gap between a distant sparse source and the composition at full resolution.
-        let extent = bounds.union(kurbo::Rect::new(origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]));
+        // but budget for a later cover too: it must not allocate the large gap between a
+        // distant sparse source and the composition at full resolution.
+        let extent = to.cover.map_or(bounds, |cover| bounds.union(cover));
         // Reserve raster-window padding and bound each conversion before casting to u32.
-        let fit = self.opts.scale.min(16_380.0 / extent.width()).min(16_380.0 / extent.height());
+        let fit = to.scale.min(16_380.0 / extent.width()).min(16_380.0 / extent.height());
         if !fit.is_finite() || fit <= 0.0 {
             return empty();
         }
@@ -1555,7 +1664,10 @@ impl<'a> Renderer<'a> {
                 * *matrix
                 * effectcraft_geom::Mat3::scale(vec2(1.0 / source.scale, 1.0 / source.scale))
                 * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]));
-            effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight);
+            match to.perspective {
+                Some((depth, _)) => accumulate_in_front(&mut img, source, &m, depth, self.sampling(layer), weight),
+                None => effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight),
+            }
         }
         self.pipe.quantize(&mut img);
         Buf { img, offset, scale }

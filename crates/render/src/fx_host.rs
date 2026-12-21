@@ -1,11 +1,13 @@
 use super::frames::frame_blend_mode;
+use super::pipeline::Placement;
 use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, GroupKind, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
-use effectcraft_geom::{Mat3, vec2};
+use effectcraft_geom::{Mat3, Vec2, vec2};
 
 /// Layer parameters and audio for effects (see [`effectcraft_effects::EffectHost`]). What it
 /// hands out is in effect space (see [`effect_bounds`]): the other layer's for its pixels, the
 /// running layer's for its own frames and the comp scene. Set Channels aligns continuously
-/// rasterized text or shape pixels with the receiving layer through composition space.
+/// rasterized text or shape pixels with the receiving layer through composition space, at the
+/// scale of the receiving layer's buffer.
 pub(crate) struct FxHost<'r, 'a, 'c> {
     pub(crate) r: &'r Renderer<'a>,
     pub(crate) ctx: &'c EvalCtx<'a>,
@@ -37,11 +39,24 @@ impl FxHost<'_, '_, '_> {
             // compares it with the layer size) adds no shift or scale.
             let size = ctx.effect_bounds(self.layer).0;
             let effect_to_comp = if self.layer.switches.adjustment { Mat3::IDENTITY } else { ctx.effect_to_comp(self.layer) };
-            if effect_to_comp == source_to_comp {
+            let source_to_effect = effect_to_comp.inverse().map(|comp_to_effect| comp_to_effect * source_to_comp);
+            // A placement that only shifts the source needs no resample: its offset moves.
+            // (Equal matrices are one too, even when they can't be inverted.)
+            let shift = if effect_to_comp == source_to_comp { Some(vec2(0.0, 0.0)) } else { source_to_effect.and_then(translation) };
+            if let Some(shift) = shift {
+                buf.offset = [buf.offset[0] - shift.x * buf.scale, buf.offset[1] - shift.y * buf.scale];
                 return LayerPixels { buf, size };
             }
-            let source_to_effect = effect_to_comp.inverse().map(|comp_to_effect| comp_to_effect * source_to_comp);
-            let placed = renderer.warp_effect_source(other, &buf, source_to_effect.as_slice(), (size, [0.0; 2]));
+            let perspective = (!source_to_comp.is_affine() || source_to_effect.is_some_and(|m| !m.is_affine())).then(|| {
+                // What the stack's buffer spans (the comp below, for an adjustment layer), with
+                // room for what effects before this one add around it.
+                let [w, h] = if self.layer.switches.adjustment { [f64::from(ctx.comp.width), f64::from(ctx.comp.height)] } else { size };
+                (source_to_comp.0[2], kurbo::Rect::new(0.0, 0.0, w, h).inflate(w / 8.0, h / 8.0))
+            });
+            // As fine as the buffer that reads it (`self.r`: the nested renderer drops the
+            // scale of a collapsed parent precomp).
+            let to = Placement { scale: self.r.effect_buffer_scale(self.ctx, self.layer), cover: None, perspective };
+            let placed = renderer.warp_effect_source(other, &buf, source_to_effect.as_slice(), &to);
             return LayerPixels { buf: placed, size };
         }
         if layer_space {
@@ -49,6 +64,18 @@ impl FxHost<'_, '_, '_> {
         }
         LayerPixels { buf, size }
     }
+}
+
+/// The shift `m` makes when it only translates (a homography is the same at any positive factor).
+fn translation(m: Mat3) -> Option<Vec2> {
+    let w = m.0[2][2];
+    if w.is_nan() || w <= 0.0 {
+        return None;
+    }
+    let near = |i: usize, j: usize, to: f64, within: f64| (m.0[i][j] / w - to).abs() < within;
+    let only_shifts =
+        near(0, 0, 1.0, 1e-9) && near(1, 1, 1.0, 1e-9) && near(0, 1, 0.0, 1e-9) && near(1, 0, 0.0, 1e-9) && near(2, 0, 0.0, 1e-12) && near(2, 1, 0.0, 1e-12);
+    only_shifts.then(|| vec2(m.0[0][2] / w, m.0[1][2] / w))
 }
 
 pub(crate) fn channels_in_comp_space(effect: &GroupKind, source: &Layer) -> bool {
