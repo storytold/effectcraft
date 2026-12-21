@@ -447,6 +447,9 @@ fn load_file(path: &Path, id: &str) -> std::result::Result<Loaded, String> {
     seg::load(id, &bytes)
 }
 
+/// What the browser build says wherever a trained model would run.
+const DESKTOP_ONLY: &str = "trained models are available in the desktop app";
+
 /// Run `job` on a worker thread (`wait`: right here), reporting through `status` (desktop; the
 /// browser build has no trained models yet).
 fn spawn(
@@ -460,7 +463,7 @@ fn spawn(
 ) {
     if cfg!(target_arch = "wasm32") {
         set(status, |s| {
-            let message = "trained models are available in the desktop app".to_string();
+            let message = DESKTOP_ONLY.to_string();
             if generation.is_some() {
                 s.load_error = Some(message.clone());
             }
@@ -621,7 +624,11 @@ fn executable(file: &Path) -> bool {
 
 /// When the model downloads can run: they use the system `curl`, which a headless or minimal
 /// install may not have (#3051). Without it they are not available, and say how to install instead.
+/// The browser build has no process to run and no `PATH`: it gets the reason `spawn` gives there.
 fn curl_available(_: &Session) -> std::result::Result<(), String> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(DESKTOP_ONLY.to_string());
+    }
     curl_on(std::env::var_os("PATH"))
 }
 
@@ -1130,6 +1137,8 @@ mod download_tests {
         let error = download_waited(&session, Task::Mask, "roto.model.download").unwrap_err();
         assert!(matches!(error, EngineError::Other(_)), "{error:?}");
         assert!(!error.to_string().contains("invalid parameters"), "{error}");
-        assert!(error.to_string().contains("downloading needs curl"), "{error}");
+        // The browser build does not run the job: `spawn` records its own reason there.
+        let reason = if cfg!(target_arch = "wasm32") { DESKTOP_ONLY } else { "downloading needs curl" };
+        assert!(error.to_string().contains(reason), "{error}");
     }
 }
