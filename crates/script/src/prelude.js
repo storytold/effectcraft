@@ -620,8 +620,9 @@ TextDocument.prototype = {
   set autoKernType(v) {
     var map = { 11412: 0, 11413: "metrics", 11414: "optical" };
     if (typeof v !== "number" || !Object.prototype.hasOwnProperty.call(map, v)) throw __err("Bad AutoKernType value " + v);
-    var k = map[v];
-    this.__set("kerning", k);
+    // A manual amount already means no automatic kerning: keep it; only metrics/optical switch to 0.
+    if (v === AutoKernType.NO_AUTO_KERN && typeof this.__style("kerning", "metrics") === "number") return;
+    this.__set("kerning", map[v]);
   },
   get tsume() { return this.__style("tsume", 0); },
   set tsume(v) { this.__set("tsume", __num(v)); },
