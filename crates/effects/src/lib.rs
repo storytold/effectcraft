@@ -439,24 +439,37 @@ pub fn grow_sides(lo: [f64; 2], hi: [f64; 2], width: u32, height: u32) -> Option
 /// layer, cut by one factor so the grown image stays within [`MAX_GROWN_SIDE`] a side and the
 /// [`pixel_budget`] in all while keeping the requested proportions (#5020). Unchanged when they
 /// already fit. Shared with the GPU path so both render the same size.
-pub fn repetile_growth(w: f64, h: f64, [l, r, u, d]: [f64; 4]) -> [f64; 4] {
-    let (sx, sy) = (l + r, u + d);
+///
+/// `w`, `h` and the expansions are in buffer pixels at render `scale`; the factor is worked out
+/// in layer units (all divided by `scale`), so a reduced-resolution preview is cut exactly as
+/// much as the full render. The result is in buffer pixels again. The factor is solved in two
+/// steps, the side limit first and then the budget on the side-capped growth, so it stays finite
+/// however large the request is. A request that is not finite gives no growth.
+pub fn repetile_growth(w: f64, h: f64, scale: f64, [l, r, u, d]: [f64; 4]) -> [f64; 4] {
+    if ![l, r, u, d].iter().all(|v| v.is_finite()) {
+        return [0.0; 4];
+    }
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let (w, h) = (w / s, h / s);
+    // Half the per-axis sums, so a huge pair of values doesn't overflow while adding.
+    let (hx, hy) = ((l * 0.5 + r * 0.5) / s, (u * 0.5 + d * 0.5) / s);
     let mut f = 1.0_f64;
-    if sx > 0.0 {
-        f = f.min((MAX_GROWN_SIDE - w).max(0.0) / sx);
+    if hx > 0.0 {
+        f = f.min(0.5 * (MAX_GROWN_SIDE - w).max(0.0) / hx);
     }
-    if sy > 0.0 {
-        f = f.min((MAX_GROWN_SIDE - h).max(0.0) / sy);
+    if hy > 0.0 {
+        f = f.min(0.5 * (MAX_GROWN_SIDE - h).max(0.0) / hy);
     }
+    // The growth that is left after the side limit: at most MAX_GROWN_SIDE per axis.
+    let (gx, gy) = (hx * f * 2.0, hy * f * 2.0);
     let budget = pixel_budget(w, h);
-    if (w + sx * f) * (h + sy * f) > budget {
-        // (w + sx·f)(h + sy·f) = budget, solved for f with the root that doesn't cancel:
-        // a·f² + bq·f + c = 0 with c < 0, so f = -2c / (bq + √(bq² - 4ac)).
-        let (a, bq, c) = (sx * sy, w * sy + h * sx, w * h - budget);
-        let q = -2.0 * c / (bq + (bq * bq - 4.0 * a * c).max(0.0).sqrt());
-        f = f.min(q.max(0.0));
+    if (w + gx) * (h + gy) > budget {
+        // (w + gx·g)(h + gy·g) = budget, solved for g with the root that doesn't cancel:
+        // a·g² + bq·g + c = 0 with c < 0, so g = -2c / (bq + √(bq² - 4ac)).
+        let (a, bq, c) = (gx * gy, w * gy + h * gx, w * h - budget);
+        let g = -2.0 * c / (bq + (bq * bq - 4.0 * a * c).max(0.0).sqrt());
+        f *= g.clamp(0.0, 1.0);
     }
-    // An infinite request has f == 0; don't turn it into inf · 0 = NaN.
     [l, r, u, d].map(|v| if f.is_finite() && f > 0.0 { v * f } else { 0.0 })
 }
 

@@ -659,7 +659,7 @@ fn repetile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     // The same growth cut as the CPU effect, so both render one size.
-    let [l, r, u, d] = effectcraft_effects::repetile_growth(w, h, [l, r, u, d]);
+    let [l, r, u, d] = effectcraft_effects::repetile_growth(w, h, s, [l, r, u, d]);
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     if !e.g.fits(nw, nh) {
         return None;
