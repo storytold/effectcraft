@@ -75,10 +75,8 @@ fn fxc_colorama_phase(c: vec3<f32>, a: f32, mode: u32) -> f32 {
 // Selective Color range weights (color2::sc_weights).
 fn fxc_sc_weights(c0: vec3<f32>) -> array<f32, 9> {
     let c = clamp(c0, vec3<f32>(0.0), vec3<f32>(1.0));
-    // Stable descending sort of the channel indices. Use an array because llvmpipe does not
-    // preserve dynamically indexed writes to vector components here.
-    // A three-element sort written out: FXC cannot use a dynamically indexed array as an
-    // l-value (X3500, #613).
+    // Stable descending sort of the channel indices. A three-element sort written out: FXC
+    // cannot use a dynamically indexed array as an l-value (X3500, #613).
     var i0 = 0u;
     var i1 = 1u;
     var i2 = 2u;
