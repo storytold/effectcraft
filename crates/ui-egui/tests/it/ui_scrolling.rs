@@ -304,6 +304,15 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         (PanelKind::Character, "character.scroll", 240.0),
         (PanelKind::Paragraph, "paragraph.scroll", 240.0),
         (PanelKind::Info, "info.scroll", 240.0),
+        // Option panels beside a large viewer get a short dock and could not reach their last rows.
+        (PanelKind::Tracker, "tracker.scroll", 240.0),
+        (PanelKind::Paint, "paint.scroll", 240.0),
+        (PanelKind::Brushes, "brushes.scroll", 240.0),
+        (PanelKind::Wiggler, "wiggler.scroll", 240.0),
+        (PanelKind::MotionSketch, "motionSketch.scroll", 240.0),
+        (PanelKind::MaskInterpolation, "maskInterpolation.scroll", 240.0),
+        (PanelKind::ContentAwareFill, "contentAwareFill.scroll", 240.0),
+        (PanelKind::Metadata, "metadata.scroll", 240.0),
     ] {
         let h = if height > 300.0 { &mut tall } else { &mut short };
         let app = h.state_mut();

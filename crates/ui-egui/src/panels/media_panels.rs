@@ -298,11 +298,11 @@ fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> Option<Str
     (resp.lost_focus() && buf != text).then_some(buf)
 }
 
-pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0.0, t.panel_bg);
-    let Ok(v) = app.session.execute("item.metadata", json!({})) else { return };
+    let Ok(v) = app.session.execute("item.metadata", json!({})) else { return rect.min.y };
     let mut y = rect.min.y + 8.0;
     let x0 = rect.min.x + 12.0;
     let xv = x0 + 120.0;
@@ -349,6 +349,7 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         p.text(pos2(xv, y + 8.0), Align2::LEFT_CENTER, &val, Tokens::ui(11.5), t.text);
         y += 18.0;
     }
+    y
 }
 
 pub fn progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
