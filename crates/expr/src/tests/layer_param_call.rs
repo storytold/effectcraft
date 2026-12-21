@@ -42,9 +42,19 @@ fn calling_another_property_is_still_a_type_error() {
     let f = mapped();
     let e = f.ev(f.a, ROT, "transform.position(1)", 0.0).unwrap_err();
     assert!(e.contains("not a callable function"), "{e}");
-    // A Layer Control pointing at no layer: not callable either.
+}
+
+#[test]
+fn a_layer_control_set_to_no_layer_is_called_as_its_own_layer() {
+    // As in After Effects, a layer parameter set to None is the layer it sits on (B), so the call
+    // reaches B, not A: B's position x is 100, A's is 50.
     let f = map_to(false);
-    assert!(f.ev(f.b, ROT, "effect('Map')('Layer')('Effects')", 0.0).is_err());
+    let on_b = |e: &str| f.ev(f.b, ROT, e, 0.0).map(|v| v.as_f64()).unwrap_or_else(|e| panic!("{e}"));
+    assert_close!(on_b("effect('Map')('Layer')('Transform')('Position')[0]"), 100.0);
+    assert_close!(on_b("effect('Map')('Layer')('Effects').numProperties"), 1.0);
+    // Pointing at A, the same call reaches A.
+    let f = mapped();
+    assert_close!(f.ev(f.b, ROT, "effect('Map')('Layer')('Transform')('Position')[0]", 0.0).unwrap().as_f64(), 50.0);
 }
 
 #[test]

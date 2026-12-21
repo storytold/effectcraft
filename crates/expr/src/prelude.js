@@ -62,7 +62,12 @@ function __err(msg) {
 
 function __v(x) {
   // (a layer-valued property is callable, so `typeof` says function: see `__mkProp`)
-  if (x !== null && (typeof x === 'object' || typeof x === 'function') && x.__isProp === true) return x.value;
+  if (x === null) return x;
+  var t = typeof x;
+  if (t === 'object') return x.__isProp === true ? x.value : x;
+  // A group answers `__isGroup` from its prototype; reading `__isProp` on it would be a host
+  // lookup for a child of that name.
+  if (t === 'function' && x.__isGroup !== true && x.__isProp === true) return x.value;
   return x;
 }
 
@@ -1000,6 +1005,7 @@ var __mkProp = (function (P) {
     delete f.length;
     Object.setPrototypeOf(f, Prop.prototype);
     Prop.call(f, c, l, path);
+    f.__i = p.__i; // the info already read
     return new P(f, __propHandler);
   };
 })(Proxy);
