@@ -435,6 +435,31 @@ pub fn grow_sides(lo: [f64; 2], hi: [f64; 2], width: u32, height: u32) -> Option
     sides.iter().any(|&v| v != 0).then_some(sides)
 }
 
+/// Edge Tile Repeat's expansions `[left, right, up, down]` (pixels, not negative) for a `w` × `h`
+/// layer, cut by one factor so the grown image stays within [`MAX_GROWN_SIDE`] a side and the
+/// [`pixel_budget`] in all while keeping the requested proportions (#5020). Unchanged when they
+/// already fit. Shared with the GPU path so both render the same size.
+pub fn repetile_growth(w: f64, h: f64, [l, r, u, d]: [f64; 4]) -> [f64; 4] {
+    let (sx, sy) = (l + r, u + d);
+    let mut f = 1.0_f64;
+    if sx > 0.0 {
+        f = f.min((MAX_GROWN_SIDE - w).max(0.0) / sx);
+    }
+    if sy > 0.0 {
+        f = f.min((MAX_GROWN_SIDE - h).max(0.0) / sy);
+    }
+    let budget = pixel_budget(w, h);
+    if (w + sx * f) * (h + sy * f) > budget {
+        // (w + sx·f)(h + sy·f) = budget, solved for f with the root that doesn't cancel:
+        // a·f² + bq·f + c = 0 with c < 0, so f = -2c / (bq + √(bq² - 4ac)).
+        let (a, bq, c) = (sx * sy, w * sy + h * sx, w * h - budget);
+        let q = -2.0 * c / (bq + (bq * bq - 4.0 * a * c).max(0.0).sqrt());
+        f = f.min(q.max(0.0));
+    }
+    // An infinite request has f == 0; don't turn it into inf · 0 = NaN.
+    [l, r, u, d].map(|v| if f.is_finite() && f > 0.0 { v * f } else { 0.0 })
+}
+
 /// The pixel box (min, max) enclosing the four points of a quad.
 pub fn quad_bounds(q: &[[f64; 2]; 4]) -> ([f64; 2], [f64; 2]) {
     let f = |i: usize, init: f64, g: fn(f64, f64) -> f64| q.iter().fold(init, |a, p| g(a, p[i]));

@@ -398,25 +398,9 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
     let blend = (ctx.params.f("blendBorders") / 100.0).clamp(0.0, 1.0);
     let (bw, bh) = (blend * 0.5 * w, blend * 0.5 * h);
     let fade = |d: f64, span: f64| if span > 0.0 && d < span { 0.5 * (1.0 - d / span) as f32 } else { 0.0 };
-    // Cut every side by one factor so a huge saved expansion stays within the growth budget
-    // other growing effects use (#5020): at most MAX_GROWN_SIDE a side and pixel_budget in all.
-    let [l, r, u, d] = [l, r, u, d].map(|v| v.min(crate::MAX_GROWN_SIDE));
-    let (sx, sy) = (l + r, u + d);
-    let mut f = 1.0_f64;
-    if sx > 0.0 {
-        f = f.min((crate::MAX_GROWN_SIDE - w).max(0.0) / sx);
-    }
-    if sy > 0.0 {
-        f = f.min((crate::MAX_GROWN_SIDE - h).max(0.0) / sy);
-    }
-    let budget = crate::pixel_budget(w, h);
-    if (w + sx * f) * (h + sy * f) > budget {
-        // (w + sx·f)(h + sy·f) = budget, solved for f.
-        let (a, bq, c) = (sx * sy, w * sy + h * sx, w * h - budget);
-        let q = if a > 0.0 { (-bq + (bq * bq - 4.0 * a * c).max(0.0).sqrt()) / (2.0 * a) } else { -c / bq };
-        f = f.min(q.max(0.0));
-    }
-    let [l, r, u, d] = [l, r, u, d].map(|v| v * f);
+    // A huge saved expansion is cut by one factor to the growth budget other growing effects
+    // use (#5020); the GPU path takes the same cut.
+    let [l, r, u, d] = crate::repetile_growth(w, h, [l, r, u, d]);
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     let mut out = Image::new(nw, nh);
     let src = &b.img;
@@ -844,6 +828,32 @@ mod tests {
         assert!(f64::from(out.img.width) <= 16384.0 && f64::from(out.img.height) <= 16384.0);
         assert!(f64::from(out.img.width) * f64::from(out.img.height) <= 16_777_216.0 + 1.0e6);
         assert!(out.img.width > 10);
+    }
+
+    #[test]
+    fn repetile_growth_keeps_proportions_and_limits() {
+        let budget = 16_777_216.0;
+        // 1e12 right vs 100 down: the cut keeps the 1e10:1 ratio, so down stays negligible.
+        let [l, r, u, d] = crate::repetile_growth(10.0, 8.0, [0.0, 1e12, 0.0, 100.0]);
+        assert_eq!((l, u), (0.0, 0.0));
+        assert!(r > 1000.0 && d < 1e-3, "{r} {d}");
+        assert!((10.0 + r) * (8.0 + d) <= budget * (1.0 + 1e-9));
+        // Fits already: unchanged.
+        assert_eq!(crate::repetile_growth(10.0, 8.0, [1.0, 2.0, 3.0, 4.5]), [1.0, 2.0, 3.0, 4.5]);
+        // Tiny right, large down on 10000 x 1000 (budget 40 Mpx): the stable root lands on it
+        // instead of cancelling to a wrong factor.
+        let budget = 40_000_000.0;
+        let [_, r, _, d] = crate::repetile_growth(10000.0, 1000.0, [0.0, 1e-12, 0.0, 10000.0]);
+        assert!((10000.0 + r) * (1000.0 + d) <= budget * (1.0 + 1e-9), "{r} {d}");
+        assert!((10000.0 + r) * (1000.0 + d) >= budget * (1.0 - 1e-6), "{r} {d}");
+        let [_, _, _, d] = crate::repetile_growth(10000.0, 1000.0, [0.0, 1e-15, 0.0, 10000.0]);
+        assert!((1000.0 + d) * 10000.0 >= budget * (1.0 - 1e-6), "{d}");
+        // Down only (the linear case): 10000 x 4000.
+        let [_, r, _, d] = crate::repetile_growth(10000.0, 1000.0, [0.0, 0.0, 0.0, 10000.0]);
+        assert_eq!(r, 0.0);
+        assert!((d - 3000.0).abs() < 1e-6, "{d}");
+        // Infinite requests give no growth rather than NaN.
+        assert_eq!(crate::repetile_growth(10.0, 8.0, [f64::INFINITY, 0.0, 0.0, 5.0]), [0.0; 4]);
     }
 
     #[test]
