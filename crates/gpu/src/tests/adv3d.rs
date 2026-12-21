@@ -202,6 +202,8 @@ fn gpu_masked_surfaces_cover_fully_where_they_pass_the_cutoff() {
     // Every material in mask mode with alpha 0.6 at the default cutoff of 0.5: each sample is
     // either fully covered or empty, as on the CPU.
     let Some(g) = gpu() else { return };
+    // A reference to the device, whether `gpu()` lends a shared one or returns its own.
+    let g = &g;
     let (p, cid) = scene_project();
     let mut s = scene(&p, cid);
     for m in &mut s.materials {
@@ -210,7 +212,7 @@ fn gpu_masked_surfaces_cover_fully_where_they_pass_the_cutoff() {
     let gt = g.raster_3d(&s).expect("gpu raster");
     assert!(gt.color.iter().all(|c| c[3] < 1e-3 || c[3] > 0.999), "masked samples are opaque or empty");
     assert!(gt.color.iter().filter(|c| c[3] > 0.999).count() > gt.color.len() / 10);
-    compare(&s, &g);
+    compare(&s, g);
     // At half layer opacity the cutoff still tests the material's alpha alone (0.6 passes
     // 0.5, while 0.6 times 0.5 would not), so the same samples stay covered. The scene is
     // built again so that the half-opacity triangles go to the sorted transparent pass.
@@ -231,14 +233,14 @@ fn gpu_masked_surfaces_cover_fully_where_they_pass_the_cutoff() {
         gt.color.iter().filter(|c| c[3] > 0.999).count(),
         "half layer opacity keeps every sample that passed the cutoff"
     );
-    compare(&s, &g);
+    compare(&s, g);
     // Material alpha 0.4 fails the cutoff at half layer opacity too, so nothing draws.
     for m in &mut s.materials {
         m.base[3] = 0.4;
     }
     let below = g.raster_3d(&s).expect("gpu raster");
     assert!(below.color.iter().all(|c| c[3] < 1e-3), "half layer opacity discards samples below the cutoff");
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 #[test]
