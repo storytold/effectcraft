@@ -262,8 +262,9 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     assert!(h.state().session.state.camera_points.is_empty(), "a Spacebar pan selects no points");
 }
 
-/// The Tracker panel's four buttons are drawn, named for assistive tech and registered for automation in
-/// the interface language (Georgian here), whether enabled (Track Motion) or not.
+/// The Tracker panel's four buttons are drawn in the interface language (Georgian here) and an enabled
+/// one (Track Motion) is named for assistive tech in it too; a disabled one has no accessibility node.
+/// Their automation labels stay the English captions, so scripts find them in every locale.
 #[test]
 fn tracker_buttons_are_translated() {
     let (a, plate, _) = app();
@@ -277,11 +278,11 @@ fn tracker_buttons_are_translated() {
     h.state_mut().show_panel(PanelKind::Tracker);
     h.run_steps(4);
     let label = |id: &str| h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).label.clone();
-    assert_eq!(label("tracker.trackCamera"), "კამერის ტრეკინგი");
-    assert_eq!(label("tracker.warpStabilizer"), "დეფორმაციის სტაბილიზატორი");
-    assert_eq!(label("tracker.trackMotion"), "მოძრაობის ტრეკინგი");
-    assert_eq!(label("tracker.stabilizeMotion"), "მოძრაობის სტაბილიზაცია");
-    // Enabled buttons also carry the translated accessible name.
+    assert_eq!(label("tracker.trackCamera"), "Track Camera");
+    assert_eq!(label("tracker.warpStabilizer"), "Warp Stabilizer");
+    assert_eq!(label("tracker.trackMotion"), "Track Motion");
+    assert_eq!(label("tracker.stabilizeMotion"), "Stabilize Motion");
+    // Enabled buttons carry the translated accessible name.
     assert!(h.query_by_label("მოძრაობის ტრეკინგი").is_some(), "Track Motion's accessible name is Georgian");
     assert!(h.query_by_label("Track Motion").is_none());
 }
