@@ -75,7 +75,11 @@ every search; with an empty search the launcher lists the favorites grouped by k
 
 ## Commands
 
-All of it is available without the GUI:
+The engine commands below work from the GUI, the CLI and automation. `quickLauncher.copyCapture`
+only queues the frontend clipboard event (the desktop app performs the copy); a headless session
+discards it. `app.quickLauncher` with `favorite` is a frontend action too, so headless callers
+should use `quickLauncher.apply {favorite}` to apply a favorite. `quickLauncher.openGallery` and
+`quickLauncher.openSettings` similarly open frontend windows:
 
 | Command | |
 |---|---|

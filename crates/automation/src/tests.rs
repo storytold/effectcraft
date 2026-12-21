@@ -2538,4 +2538,61 @@ fn confined_headless_batch_resolves_launcher_selectors_at_execution() {
         .unwrap_err()
         .to_string();
     assert!(!err.contains("outside.ecpreset"), "intermediate setSettings output discloses no preset path: {err}");
+    // The engine result itself must not name the hidden preset at any favorites index.
+    b.with_session(|s| {
+        let v = s.execute("quickLauncher.setSettings", json!({})).unwrap();
+        assert!(!v.to_string().contains("outside.ecpreset"), "setSettings discloses no hidden preset path: {v}");
+    })
+    .unwrap();
+}
+
+#[test]
+fn confined_bridge_search_filters_before_offset_and_preserves_candidates() {
+    use crate::confine::Confinement;
+    use effectcraft_engine::launcher::{Favorite, Target};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut session = Session::default();
+    session.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36})).unwrap();
+    let solid = session.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    session.launcher.favorites = vec![
+        Favorite { target: Target::UserPreset("../outside.ecpreset".into()), shortcut: String::new() },
+        Favorite { target: Target::Effect("ec.blur.gaussian".into()), shortcut: String::new() },
+        Favorite { target: Target::Effect("ec.blur.fastbox".into()), shortcut: String::new() },
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let p = &msg["params"];
+            let reply = if msg["method"] == "engine.execute" {
+                match session.execute(p["command"].as_str().unwrap(), p["params"].clone()) {
+                    Ok(v) => json!({"ok": true, "result": v}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                }
+            } else {
+                json!({"ok": true, "result": null})
+            };
+            let mut reply = reply;
+            reply["id"] = msg["id"].clone();
+            writeln!(out, "{reply}").unwrap();
+        }
+    });
+    let mut b = Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap();
+    b.confine(Confinement::new(std::slice::from_ref(&root), &[]).unwrap());
+    // The desktop sees the outside favorite first; the client filters it before applying offset.
+    let first = b.exec("quickLauncher.search", json!({"query": "", "limit": 1})).unwrap();
+    assert_eq!(first["hits"][0]["target"]["id"], "ec.blur.gaussian", "{first}");
+    let second = b.exec("quickLauncher.search", json!({"query": "", "limit": 1, "offset": 1})).unwrap();
+    assert_eq!(second["hits"][0]["target"]["id"], "ec.blur.fastbox", "offset applies to visible hits: {second}");
+    let wide = b.exec("quickLauncher.search", json!({"query": "", "limit": 1, "candidateLimit": 3})).unwrap();
+    assert_eq!(wide["hits"].as_array().map(Vec::len), Some(1), "{wide}");
+    let candidates = wide["candidates"].as_array().cloned().unwrap_or_default();
+    assert_eq!(candidates.len(), 2, "only the two visible favorites remain: {wide}");
+    assert!(candidates.iter().all(|c| c["target"]["id"] != "../outside.ecpreset"), "{wide}");
 }

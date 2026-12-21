@@ -275,23 +275,30 @@ impl Backend {
     }
 
     /// A confined bridge/live search: page through ranked candidates from the desktop, keep only
-    /// hits whose user-preset path is inside this client's read roots, and return at most the
-    /// effective limit the engine reports for the first page.
+    /// hits whose user-preset path is inside this client's read roots, then apply the caller's
+    /// offset to those visible hits and return the effective limit (and requested candidates).
     fn bridge_confined_search(&mut self, c: &Confinement, params: &Value) -> Result<Value> {
         const PAGE: usize = 200;
-        let mut offset = params.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let requested_offset = params.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let wants_candidates = params.get("candidateLimit").and_then(Value::as_u64).is_some();
+        let requested_candidates = params.get("candidateLimit").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).map(|n| n.clamp(1, PAGE));
+        let mut desktop_offset = 0usize;
         let mut visible: Vec<Value> = Vec::new();
         let mut first: Option<Value> = None;
-        let mut effective_limit = None;
+        let mut effective_limit: Option<usize> = None;
+        let mut wanted: Option<usize> = None;
         loop {
             let mut page_params = params.clone();
             if let Some(o) = page_params.as_object_mut() {
+                // Internal desktop paging always starts at zero; the caller's offset is applied
+                // later, after client-invisible presets have been removed.
                 o.insert("candidateLimit".into(), json!(PAGE));
-                o.insert("offset".into(), json!(offset));
+                o.insert("offset".into(), json!(desktop_offset));
             }
             let mut result = self.run("quickLauncher.search", page_params)?;
             let limit = result.get("limit").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(PAGE).clamp(1, PAGE);
-            effective_limit.get_or_insert(limit);
+            let limit = *effective_limit.get_or_insert(limit);
+            let need = *wanted.get_or_insert_with(|| requested_offset.saturating_add(requested_candidates.unwrap_or(limit).max(limit)));
             // Take the page out of the response before keeping it as the template, so the
             // final reply does not carry the wider candidate list alongside the filtered hits.
             let candidates = result.get_mut("candidates").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
@@ -300,18 +307,23 @@ impl Backend {
             if first.is_none() {
                 first = Some(result);
             }
-            let need = effective_limit.unwrap_or(limit);
             if visible.len() >= need || page_len < PAGE {
                 break;
             }
-            offset = offset.saturating_add(PAGE);
+            desktop_offset = desktop_offset.saturating_add(PAGE);
         }
         let limit = effective_limit.unwrap_or(PAGE);
-        visible.truncate(limit);
+        let candidate_count = requested_candidates.unwrap_or(limit).max(limit);
+        let page: Vec<Value> = visible.into_iter().skip(requested_offset).take(candidate_count).collect();
+        let hits: Vec<Value> = page.iter().take(limit).cloned().collect();
         let mut out = first.unwrap_or_else(|| json!({"query": "", "hits": [], "hasSelection": false, "favoritesOnly": true, "limit": limit}));
         if let Some(o) = out.as_object_mut() {
-            o.insert("hits".into(), Value::Array(visible));
-            o.remove("candidates");
+            o.insert("hits".into(), Value::Array(hits));
+            if wants_candidates {
+                o.insert("candidates".into(), Value::Array(page));
+            } else {
+                o.remove("candidates");
+            }
         }
         Ok(out)
     }
@@ -383,12 +395,20 @@ impl Backend {
         let Some(index) = params.get("index").or_else(|| params.get("favorite")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else {
             return Ok(());
         };
-        let Ok(target) = self.favorite_target(index) else { return Ok(()) };
+        let target = self.favorite_target(index)?;
         if target.get("type").and_then(Value::as_str) == Some("userPreset") {
             let path = target.get("id").and_then(Value::as_str).ok_or_else(|| Error::BadArgs("the favorite preset has no path".into()))?;
             c.check(path, Access::Read).map_err(|_| Error::BadArgs("the favorite is a preset outside the automation read roots".into()))?;
         }
-        if let Some(o) = params.as_object_mut() {
+        if let Some(expected) = params.get("expectedTarget").filter(|v| !v.is_null()) {
+            let expected: effectcraft_engine::launcher::Target =
+                serde_json::from_value(expected.clone()).map_err(|e| Error::BadArgs(format!("`expectedTarget` is not a launcher target: {e}")))?;
+            let checked: effectcraft_engine::launcher::Target =
+                serde_json::from_value(target.clone()).map_err(|e| Error::BadArgs(format!("favorite target: {e}")))?;
+            if expected != checked {
+                return Err(Error::BadArgs("the favorite at `index` changed; retry".into()));
+            }
+        } else if let Some(o) = params.as_object_mut() {
             o.insert("expectedTarget".into(), target);
         }
         Ok(())
