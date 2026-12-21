@@ -1456,8 +1456,6 @@ fn script_key_lookup_fetches_only_that_key() {
     assert_eq!(o.result, json!([2000, 0.08, null, 1998, 0.04, 1998, "keyIndex 1999 is out of range 1..1998"]));
 }
 
-/// #815: a stroke's Dashes use After Effects' match names, and addProperty with them returns
-/// Dash 1 / Gap 1 / Offset or adds the Dash 2 / Gap 2 pair.
 /// #1796: Time Displacement's four After Effects parameters are 1–4 by number and by `-NNNN`
 /// match name. The hidden Source choice of its layer parameter is stored second; counted there
 /// it moved the three after it one up, so `property(2).setValue(…)` set the wrong parameter.
@@ -1496,6 +1494,8 @@ fn script_layer_source_choice_does_not_renumber_effect_parameters() {
     );
 }
 
+/// #815: a stroke's Dashes use After Effects' match names, and addProperty with them returns
+/// Dash 1 / Gap 1 / Offset or adds the Dash 2 / Gap 2 pair.
 #[test]
 fn script_stroke_dashes_use_after_effects_match_names() {
     let mut s = session();
