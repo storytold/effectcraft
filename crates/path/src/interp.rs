@@ -375,12 +375,17 @@ pub fn correspond(a: &ShapePath, b: &ShapePath, o: &InterpOpts) -> (ShapePath, S
         return (a.clone(), b.clone());
     }
     // A loaded path can have fewer handles than vertices: a missing one is a corner (#4296).
-    let fitted = |p: &ShapePath| {
-        let mut p = p.clone();
-        p.fit_tangents();
-        p
+    // Only a path whose handle lists disagree with its vertices is copied to be fitted.
+    let fitted = |p: &ShapePath| -> Option<ShapePath> {
+        let n = p.vertices.len();
+        (p.in_tangents.len() != n || p.out_tangents.len() != n).then(|| {
+            let mut p = p.clone();
+            p.fit_tangents();
+            p
+        })
     };
-    let (a, b) = (&fitted(a), &fitted(b));
+    let (fa, fb) = (fitted(a), fitted(b));
+    let (a, b) = (fa.as_ref().unwrap_or(a), fb.as_ref().unwrap_or(b));
     let closed = a.closed && b.closed;
     let curves = match o.matching {
         Matching::Curve => true,
