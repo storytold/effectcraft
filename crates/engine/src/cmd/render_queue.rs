@@ -576,8 +576,12 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("extraOutputs".into(), json!(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
+        // Errors Only writes its log only when the render fails, so it is shown once it exists.
         if let Some(p) = s.resolve_output(it) {
-            o.insert("logPath".into(), json!(effectcraft_project::render_queue::log_path(&p)));
+            let log = effectcraft_project::render_queue::log_path(&p);
+            if it.log != RenderLog::ErrorsOnly || s.services.exists(&log) {
+                o.insert("logPath".into(), json!(log));
+            }
         }
         o.insert("width".into(), json!(w));
         o.insert("height".into(), json!(h));
