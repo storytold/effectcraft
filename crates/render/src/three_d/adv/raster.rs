@@ -342,7 +342,8 @@ pub(crate) fn shadow_raster(s: &Scene, m: &ShadowMap, casters: &[usize]) -> Vec<
         let ids = [s.indices[3 * t] as usize, s.indices[3 * t + 1] as usize, s.indices[3 * t + 2] as usize];
         let mat = &s.materials[s.vertices[ids[0]].material as usize];
         // Mask mode casts where the material's alpha passes its cutoff (as `shade` draws it);
-        // blend mode casts where its alpha times the layer's opacity reaches one half.
+        // a textured blend caster casts where its alpha times the layer's opacity reaches one
+        // half; an untextured blend caster always casts.
         let (alpha_k, cutoff) = if mat.alpha_mode == 1 { (mat.base[3], mat.alpha_cutoff) } else { (mat.base[3] * mat.opacity, 0.5) };
         let alpha_tex = if mat.alpha_mode != 0 && mat.tex_base >= 0 { s.textures.get(mat.tex_base as usize) } else { None };
         if mat.alpha_mode == 1 && alpha_tex.is_none() && alpha_k < cutoff {
