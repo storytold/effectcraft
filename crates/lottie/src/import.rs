@@ -12,7 +12,7 @@ use effectcraft_project::{
     AlphaMode, AutoOrient, Comp, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Marker, MatteKind, Node, ParamUi, Project,
     PropGroup, Property, Solid, TrackMatte,
 };
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::Tick;
 
 use crate::anim::{self, Im, import_animated, import_prop};
 use crate::export::{fx_by_id, fx_by_type, fx_params, mask_mode_from};
@@ -115,7 +115,7 @@ pub fn import(
     let doc = document(bytes)?;
     let (Some(w), Some(h)) = (doc.width, doc.height) else { return Err(LottieError::Parse("missing `w`/`h`".into())) };
     let fr = doc.frame_rate.filter(|v| *v > 0.0).unwrap_or(30.0);
-    let rate = FrameRate::from_f64(fr);
+    let rate = effectcraft_project::limits::decimal_rate(fr);
     let tb = Timebase { rate };
     let name = doc.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(fallback_name).to_string();
     let ip = doc.in_point.unwrap_or(0.0);
@@ -156,7 +156,7 @@ pub fn import(
             let layer = layer_sizes.get(id).copied();
             let aw = a.width.map(|v| v as u32).or(layer.map(|l| l.0)).unwrap_or(w);
             let ah = a.height.map(|v| v as u32).or(layer.map(|l| l.1)).unwrap_or(h);
-            let arate = a.frame_rate.map(FrameRate::from_f64).unwrap_or(rate);
+            let arate = a.frame_rate.map(effectcraft_project::limits::decimal_rate).unwrap_or(rate);
             let c = Comp::new(aw, ah, arate, duration);
             let nm = a.name.as_deref().unwrap_or(id).to_string();
             let item = project.add_item(&nm, Label::Sandstone, Some(folder), ItemKind::Comp(Arc::new(c)));

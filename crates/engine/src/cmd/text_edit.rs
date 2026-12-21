@@ -282,7 +282,7 @@ fn session_on(s: &mut Session, lid: LayerId) -> TextEdit {
         _ => {
             let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
             let e = TextEdit { layer: lid, anchor: n, caret: n, session: next_edit_session(), ..Default::default() };
-            s.state.selected_layers = vec![lid];
+            super::layer::set_layers(&mut s.state, vec![lid]);
             s.state.text_edit = Some(e.clone());
             e
         }
@@ -369,7 +369,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     let created = b_p(p, "created").unwrap_or(false);
-    s.state.selected_layers = vec![lid];
+    super::layer::set_layers(&mut s.state, vec![lid]);
     s.state.text_edit = Some(TextEdit { layer: lid, anchor, caret, created, session: next_edit_session(), ..Default::default() });
     s.bump();
     Ok(state_json(s))

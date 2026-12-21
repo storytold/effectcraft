@@ -335,7 +335,8 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
 }
 
 /// `effect.warning`: what Effect Controls warns about an effect (a custom OCIO config it can't
-/// read, or transforms it passes through), `null` when it renders as asked.
+/// read, or transforms it passes through; a Particle Playground grid drawn coarser than its
+/// Particles Across / Down), `null` when it renders as asked.
 fn warning(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "effect.warning";
     let (cid, lid, uid) = find_fx(s, p, cmd)?;
@@ -867,11 +868,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if fx.len() == 1 { "Remove Effect" } else { "Remove Effects" };
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &fx {
-            let l = layer_mut(proj, cid, *lid)?;
-            if let Some(fx) = l.props.sub_mut("effects") {
-                fx.children.retain(|c| c.uid() != *uid);
-            }
-            st.selected_props.retain(|(_, u)| u != uid);
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -880,11 +882,14 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    s.edit("Remove All Effects", None, |proj, _| {
+    s.edit("Remove All Effects", None, |proj, st| {
         for lid in &ids {
-            if let Some(fx) = layer_mut(proj, cid, *lid)?.props.sub_mut("effects") {
-                fx.children.clear();
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.clear();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;

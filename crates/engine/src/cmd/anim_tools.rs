@@ -90,7 +90,9 @@ pub fn wiggle_keys(
     stream: u64,
 ) -> Vec<Keyframe> {
     let (t0, t1) = (keys[a].time, keys[b].time);
-    let (f0, f1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
+    // A time-reversed layer maps the later key to the earlier comp frame (#4962).
+    let (c0, c1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
+    let (f0, f1) = (c0.min(c1), c0.max(c1));
     let fps = fr.as_f64();
     let step = ((fps / o.frequency.max(0.01)).round() as i64).max(1);
     let orig = keys.to_vec();

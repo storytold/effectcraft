@@ -13,7 +13,7 @@ use effectcraft_project::render_queue::{
     RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse, without_project_extension,
 };
 use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, TemplateSlot};
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p};
@@ -176,7 +176,7 @@ fn apply_settings(rs: &mut RenderSettings, templates: &RenderTemplates, p: &Valu
         }
         Some(v) => {
             let f = v.as_f64().filter(|f| *f > 0.0 && *f <= 1000.0).ok_or_else(|| bad(cmd, "frameRate: fps > 0 or null (comp rate)"))?;
-            rs.frame_rate = Some(FrameRate::from_f64(f));
+            rs.frame_rate = Some(effectcraft_project::limits::decimal_rate(f));
         }
         None => {}
     }
@@ -576,8 +576,12 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("extraOutputs".into(), json!(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
+        // Errors Only writes its log only when the render fails, so it is shown once it exists.
         if let Some(p) = s.resolve_output(it) {
-            o.insert("logPath".into(), json!(effectcraft_project::render_queue::log_path(&p)));
+            let log = effectcraft_project::render_queue::log_path(&p);
+            if it.log != RenderLog::ErrorsOnly || s.services.exists(&log) {
+                o.insert("logPath".into(), json!(log));
+            }
         }
         o.insert("width".into(), json!(w));
         o.insert("height".into(), json!(h));
@@ -1021,9 +1025,12 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(refusal.reason.clone()));
     }
     let job = crate::ExportJob {
+        strict_footage: false,
+        stop: None,
         project: &s.project,
         footage: s.footage.as_ref(),
         expr: s.expr.as_deref(),
+        staged_timeline: false,
         accel: s.accel.as_deref(),
         item: &item,
         path: &path,
