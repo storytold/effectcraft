@@ -859,6 +859,25 @@ mod tests {
         }
     }
 
+    /// Above render scale 1 the buffer itself stays within the side limit and the budget (#5020):
+    /// an output render at 400 % must not allocate four times 16384 px a side.
+    #[test]
+    fn repetile_growth_above_scale_one_bounds_the_buffer() {
+        let s = crate::find("ec.stylize.ccrepetile").unwrap();
+        let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        params.values.insert("expandRight".to_string(), num(1e12));
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [40.0, 30.0], seed: 1, adjustment: false, env: Default::default() };
+        let out = crate::apply(s, &ctx, Buf { img: ramp(160, 120), offset: [0.0, 0.0], scale: 4.0 });
+        let (w, h) = (f64::from(out.img.width), f64::from(out.img.height));
+        assert!(w <= 16384.0 && h <= 16384.0, "{w}x{h}");
+        assert!(w * h <= 16_777_216.0 + 1.0e6, "{w}x{h}");
+        assert!(w > 160.0, "{w}");
+        // The function: a 1920 x 1080 layer at 400 % (a 7680 x 4320 buffer).
+        let [l, r, u, d] = crate::repetile_growth(7680.0, 4320.0, 4.0, [0.0, 1e12, 0.0, 0.0]);
+        assert_eq!((l, u, d), (0.0, 0.0, 0.0));
+        assert!(7680.0 + r <= 16384.0 + 1e-6 && r > 1000.0, "{r}");
+    }
+
     #[test]
     fn repetile_growth_survives_overflowing_requests() {
         let budget = 16_777_216.0;

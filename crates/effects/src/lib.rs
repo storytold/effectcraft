@@ -440,16 +440,20 @@ pub fn grow_sides(lo: [f64; 2], hi: [f64; 2], width: u32, height: u32) -> Option
 /// [`pixel_budget`] in all while keeping the requested proportions (#5020). Unchanged when they
 /// already fit. Shared with the GPU path so both render the same size.
 ///
-/// `w`, `h` and the expansions are in buffer pixels at render `scale`; the factor is worked out
-/// in layer units (all divided by `scale`), so a reduced-resolution preview is cut exactly as
-/// much as the full render. The result is in buffer pixels again. The factor is solved in two
-/// steps, the side limit first and then the budget on the side-capped growth, so it stays finite
+/// `w`, `h` and the expansions are in buffer pixels at render `scale`. Up to scale 1 the factor
+/// is worked out in layer units (all divided by `scale`), so a reduced-resolution preview is cut
+/// exactly as much as the full render. Above scale 1 (an output render at up to 400 %) the
+/// limits apply to the buffer pixels themselves, so the allocated image never passes
+/// [`MAX_GROWN_SIDE`] a side or the budget. The result is in buffer pixels. The factor is solved
+/// in two steps, the side limit first and then the budget on the side-capped growth, so it stays finite
 /// however large the request is. A request that is not finite gives no growth.
 pub fn repetile_growth(w: f64, h: f64, scale: f64, [l, r, u, d]: [f64; 4]) -> [f64; 4] {
     if ![l, r, u, d].iter().all(|v| v.is_finite()) {
         return [0.0; 4];
     }
-    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    // Layer units below scale 1; buffer pixels above it, where an output render's buffer is
+    // bigger than the layer and is what gets allocated.
+    let s = if scale.is_finite() && scale > 0.0 { scale.min(1.0) } else { 1.0 };
     let (w, h) = (w / s, h / s);
     // Half the per-axis sums, so a huge pair of values doesn't overflow while adding.
     let (hx, hy) = ((l * 0.5 + r * 0.5) / s, (u * 0.5 + d * 0.5) / s);
