@@ -239,7 +239,7 @@ impl FootageSource for Checked<'_> {
     // transient I/O error must not fail the frame; a picture that stays unreadable still does.
     fn frame_with(&self, item: ItemId, f: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
         let read = || self.inner.frame_with(item, f, t, size, float);
-        let result = read().or_else(|| (!self.inner.called_off()).then(&read).flatten());
+        let result = read().or_else(|| (!self.inner.called_off()).then(read).flatten());
         if result.is_none() {
             self.failed.store(true, Ordering::Relaxed);
         }
