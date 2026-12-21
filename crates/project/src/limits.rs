@@ -266,6 +266,29 @@ mod tests {
     }
 
     #[test]
+    fn an_essential_graphics_control_id_at_the_top_of_the_range_is_refused() {
+        // Controls take their ids from the project counter, so one past the limit counts too.
+        use crate::essential::{EgControl, EgKind, EssentialGraphics};
+        let control = |id| EgControl { id, name: "Note".into(), kind: EgKind::Comment { text: String::new() }, as_type: None };
+        let text = |id| {
+            let mut p = crate::Project::default();
+            let mut comp = Comp::new(64, 48, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+            // A control nested in a group, as well as one at the top.
+            let group = EgControl { id: 1, name: "Group".into(), kind: EgKind::Group { children: vec![control(id)] }, as_type: None };
+            comp.essential = Some(EssentialGraphics { name: String::new(), controls: vec![group] });
+            p.add_item("Comp", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
+            p.to_json()
+        };
+        let e = crate::Project::from_json(&text(u64::MAX)).expect_err("opened");
+        assert!(e.to_string().contains("ids"), "{e}");
+        let e = crate::Project::from_json(&text(MAX_NEXT_ID)).expect_err("opened");
+        assert!(e.to_string().contains("ids"), "{e}");
+        // The last id that leaves the counter at the limit still opens.
+        let p = crate::Project::from_json(&text(MAX_NEXT_ID - 1)).unwrap();
+        assert_eq!(p.next_id, MAX_NEXT_ID);
+    }
+
+    #[test]
     fn a_file_just_below_the_limit_opens_and_allocates_fresh_ids() {
         let text = saved(|_, l| l.id = crate::LayerId(MAX_NEXT_ID - 1));
         let mut p = crate::Project::from_json(&text).unwrap();

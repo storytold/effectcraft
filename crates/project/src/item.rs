@@ -239,6 +239,12 @@ impl Project {
                 for l in &c.layers {
                     m = m.max(l.id.0.saturating_add(1)).max(l.props.max_uid().saturating_add(1));
                 }
+                // Essential Graphics controls take their ids from the same counter.
+                if let Some(eg) = &c.essential {
+                    for ctl in eg.flat() {
+                        m = m.max(ctl.id.saturating_add(1));
+                    }
+                }
             }
         }
         self.next_id = m;

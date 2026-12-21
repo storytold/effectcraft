@@ -914,6 +914,12 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     let (manifest, mut sub, entries) = read_template(&bytes).map_err(|e| bad(C, e))?;
     let name = manifest.get("name").and_then(Value::as_str).unwrap_or("Template").to_string();
     let tcomp = manifest.get("comp").and_then(Value::as_u64).map(ItemId).ok_or_else(|| bad(C, "manifest has no `comp`"))?;
+    // Every id shifts past the open project's: refuse before anything is written or changed when
+    // the counter would pass what a project may hold (the template itself loaded, so it is the
+    // open project that has no room left).
+    if sub.next_id.checked_add(s.project.next_id).is_none_or(|n| n > effectcraft_project::limits::MAX_NEXT_ID) {
+        return Err(bad(C, format!("{path} can't be imported: the open project has no room left for its ids (they would go out of range)")));
+    }
     // Media next to the template: `<dir>/<stem> Media/<item>/<file>`.
     let pp = std::path::Path::new(&path);
     let dir = pp.parent().map(|d| d.to_path_buf()).unwrap_or_default();

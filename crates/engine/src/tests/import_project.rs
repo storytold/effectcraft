@@ -156,3 +156,44 @@ fn import_project_rejects_bad_files_and_leaves_the_project() {
     assert!(e.to_string().contains("ids"), "{e}");
     assert_eq!(t.project.items.len(), before);
 }
+
+/// The import's own bound: the file loads cleanly, but its counter added to the open project's
+/// would pass `MAX_NEXT_ID`. The open project is the one without room, and nothing of it changes.
+#[test]
+fn import_project_checks_the_combined_id_counter() {
+    use effectcraft_project::limits::MAX_NEXT_ID;
+
+    let dir = out_dir("import-project-counter");
+    let mut p = Project::default();
+    p.add_item(
+        "Clip",
+        Default::default(),
+        None,
+        ItemKind::Footage(Footage { path: "/offline/clip.mov".into(), kind: FootageKind::Video, ..Default::default() }),
+    );
+    let file = dir.join("small.ecproj");
+    std::fs::write(&file, p.to_json()).unwrap();
+    let n = Project::from_json(&p.to_json()).unwrap().next_id;
+    assert!(n > 0 && n < 100, "a small file");
+    let args = json!({"path": file.to_string_lossy()});
+
+    let mut t = Session::default();
+    t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let items = t.project.items.len();
+
+    // One over the bound: refused, with the import's own message, and the session is as it was.
+    let over = MAX_NEXT_ID - n + 1;
+    std::sync::Arc::make_mut(&mut t.project).next_id = over;
+    let paths = format!("{:?}", t.stored_paths);
+    let e = t.execute("file.importProject", args.clone()).unwrap_err();
+    assert!(e.to_string().contains("out of range") && e.to_string().contains("open project"), "{e}");
+    assert_eq!(t.project.next_id, over);
+    assert_eq!(t.project.items.len(), items);
+    assert_eq!(format!("{:?}", t.stored_paths), paths, "a refused import records no footage path");
+
+    // Exactly at the bound: imported.
+    std::sync::Arc::make_mut(&mut t.project).next_id = over - 1;
+    t.execute("file.importProject", args).unwrap();
+    assert_eq!(t.project.items.len(), items + 2, "the folder and the footage");
+    assert!(t.project.next_id <= MAX_NEXT_ID);
+}

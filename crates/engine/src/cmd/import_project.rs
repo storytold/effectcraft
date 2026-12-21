@@ -62,14 +62,16 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ecproj)"))?.to_string();
     let (mut sub, saved_by) = read_project(s, &path)?;
     crate::upgrade_effects(&mut sub);
+    // Refuse before anything of the session changes (its stored footage paths included). The file
+    // itself loaded, so its counter is in range: it is the open project that has no room left.
+    let base = s.project.next_id;
+    if sub.next_id.checked_add(base).is_none_or(|n| n > effectcraft_project::limits::MAX_NEXT_ID) {
+        return Err(bad(C, format!("{path} can't be imported: the open project has no room left for its ids (they would go out of range)")));
+    }
     let file = std::path::Path::new(&path);
     let missing = resolve_footage(s, &mut sub, &path);
     s.stored_paths.add(&sub, Some(&path));
     // The imported project's own render queue stays behind (as for templates).
-    let base = s.project.next_id;
-    if sub.next_id.checked_add(base).is_none_or(|n| n > effectcraft_project::limits::MAX_NEXT_ID) {
-        return Err(bad(C, format!("{path} has ids out of range")));
-    }
     essential::offset_ids(&mut sub, base);
     let roots: Vec<ItemId> = root_comps(&sub);
     let folder_name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Imported Project".into());

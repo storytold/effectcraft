@@ -275,6 +275,32 @@ fn template_export_import_round_trip_with_overrides() {
 }
 
 #[test]
+fn template_import_checks_the_combined_id_counter() {
+    use effectcraft_project::limits::MAX_NEXT_ID;
+    let dir = out_dir("ectemplate-counter");
+    let (mut s, card, _solid, _ids) = card();
+    let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    let (_, sub, _) = crate::cmd::essential::read_template(&std::fs::read(&path).unwrap()).unwrap();
+    let n = sub.next_id;
+
+    let mut t = Session::default();
+    t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let items = t.project.items.len();
+    // One over the bound: refused, and the open project is as it was.
+    let over = MAX_NEXT_ID - n + 1;
+    std::sync::Arc::make_mut(&mut t.project).next_id = over;
+    let e = t.execute("essential.importTemplate", json!({"path": path})).unwrap_err();
+    assert!(e.to_string().contains("out of range") && e.to_string().contains("open project"), "{e}");
+    assert_eq!((t.project.next_id, t.project.items.len()), (over, items));
+    assert!(!dir.join("Card Media").exists(), "nothing was written");
+    // Exactly at the bound: imported.
+    std::sync::Arc::make_mut(&mut t.project).next_id = over - 1;
+    t.execute("essential.importTemplate", json!({"path": path})).unwrap();
+    assert!(t.project.items.len() > items);
+}
+
+#[test]
 fn template_import_writes_media_only_into_its_media_folder() {
     let root = out_dir("ectemplate-names");
     let dir = root.join("a").join("b");
