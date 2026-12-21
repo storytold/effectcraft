@@ -3,8 +3,12 @@
 //! Instance (a 2D copy of a 3D model layer that 2D effects can be applied to). Null Controllers for
 //! Path Points, Nulls Following Path Points and Null Tracing Along Path (`nullsPathPoints` ->
 //! `paths.pointsFollowNulls`, `nullsFollowing` -> `paths.nullsFollowPoints`, `nullTracing` ->
-//! `paths.tracePath`) work on one path: the selected path, else the first path of the layer named by
-//! `layers[0]` (or `layer`); further `layers` entries are ignored and an empty `layers` is refused.
+//! `paths.tracePath`) work on one path. The layer is `layers[0]` (it beats `layer`), else `layer`, else
+//! the selection; when a layer is named, the path selected on that layer wins, else its first path (a
+//! path selected on another layer is not used). With no layer named, the selected path wins, else the
+//! first path of the first selected layer. Further `layers` entries are ignored, and an empty
+//! `layers` is refused. They return the result of the `paths.*` command (`nulls` or `null`, plus
+//! `layer` and `prop`), not `layers` and `skipped`.
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value as KV;
@@ -18,7 +22,10 @@ use crate::{EngineError, Result, Session, cmd};
 const OPS: &str = "editableText|shapesFromText|masksFromText|shapesFromVector|instance3d|nullsPathPoints|nullsFollowing|nullTracing";
 
 /// Layer ▸ Create (`layer.create`): the `op` ([`OPS`]) on the given or selected layers; returns
-/// the created layer ids and what was skipped.
+/// the created layer ids and what was skipped (`{layers, skipped}`). The three null ops
+/// (`nullsPathPoints`, `nullsFollowing`, `nullTracing`) instead return the result of their `paths.*`
+/// command: `{nulls, layer, prop}` (`{null, layer, prop}` for `nullTracing`), with no `layers` or
+/// `skipped`.
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let op = str_p(p, "op").ok_or_else(|| bad("layer.create", format!("missing `op` ({OPS})")))?;
     // The Layer ▸ Create null entries are the Create Nulls From Paths commands. They work on one path:
@@ -342,7 +349,8 @@ pub fn specs() -> Vec<CommandSpec> {
         "{op: editableText|shapesFromText|masksFromText|shapesFromVector|instance3d|\
         nullsPathPoints|nullsFollowing|nullTracing, layers?, loop?} (nullsPathPoints = paths.pointsFollowNulls, \
         nullsFollowing = paths.nullsFollowPoints, nullTracing = paths.tracePath, which also takes loop: they use the path selected on \
-        layers[0] (else the selection), else its first path; extra layers are ignored, an empty layers is refused)",
+        layers[0] (else the selection), else its first path; extra layers are ignored, an empty layers is refused; they return the \
+        paths command's result: {nulls, layer, prop}, or {null, layer, prop} for nullTracing, not {layers, skipped})",
         has_layers,
         create
     )]
