@@ -59,6 +59,11 @@ fn curve(gamma: Option<f64>) -> Vec<u8> {
 /// curves and A curves that are the identity or a gamma. With `scale` the table also has an
 /// identity M curves stage and a matrix that multiplies every channel by it (after the CLUT).
 fn device_link_sdat(grid: usize, node: impl Fn([usize; 3]) -> [f64; 3], a_gamma: Option<f64>, scale: Option<f64>) -> Vec<u8> {
+    device_link_sdat_grid([grid; 3], node, a_gamma, scale)
+}
+
+/// [`device_link_sdat`] with a CLUT of `grid[0]` × `grid[1]` × `grid[2]` nodes (red, green, blue).
+fn device_link_sdat_grid(grid: [usize; 3], node: impl Fn([usize; 3]) -> [f64; 3], a_gamma: Option<f64>, scale: Option<f64>) -> Vec<u8> {
     let b_curves: Vec<u8> = (0..3).flat_map(|_| curve(None)).collect();
     // The matrix (nine s15Fixed16 numbers, then the three offsets) and the M curves.
     let mut matrix = Vec::new();
@@ -73,11 +78,13 @@ fn device_link_sdat(grid: usize, node: impl Fn([usize; 3]) -> [f64; 3], a_gamma:
     let (matrix_at, m_curves_at) = (32 + b_curves.len(), 32 + b_curves.len() + matrix.len());
     let clut_at = m_curves_at + m_curves.len();
     let mut clut = vec![0u8; 20];
-    clut[..3].fill(u8::try_from(grid).expect("fits"));
+    for (at, n) in grid.iter().enumerate() {
+        clut[at] = u8::try_from(*n).expect("fits");
+    }
     clut[16] = 2;
-    for r in 0..grid {
-        for g in 0..grid {
-            for b in 0..grid {
+    for r in 0..grid[0] {
+        for g in 0..grid[1] {
+            for b in 0..grid[2] {
                 for value in node([r, g, b]) {
                     clut.extend(((value * 65535.0).round() as u16).to_be_bytes());
                 }
@@ -211,4 +218,34 @@ fn apply_color_lut_with_an_unreadable_profile_stays_a_placeholder_and_says_why()
     let found = losses(&r, LossCategory::Effects, MATCH_NAME);
     assert!(found.iter().any(|l| l.contains("color profile cannot be read")), "{found:?}");
     assert!(found.iter().any(|l| l.ends_with("kept without rendering")), "{found:?}");
+}
+
+/// #5021: a grid much longer in one direction than the others (here 2 × 2 × 129, a few hundred
+/// nodes) is not sampled as a full 129³ cube: the cube holds about as many nodes as the grid, so a
+/// small file can't make the import evaluate millions of nodes and write tens of megabytes of text.
+/// The cube is still reported as approximate, as every uneven grid is.
+#[test]
+fn an_uneven_grid_is_sampled_on_a_cube_of_its_own_node_count() {
+    let grid = [2, 2, 129];
+    let nodes: usize = grid.iter().product();
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat_grid(grid, |n| [n[0] as f64, n[1] as f64, n[2] as f64 / 128.0], None, None))));
+    let lut = parse_cube(&cube).expect("a cube file");
+    assert!(lut.size.pow(3) >= nodes, "no fewer nodes than the grid: {}", lut.size);
+    assert!(lut.size.pow(3) < 2 * nodes.max(8), "about as many nodes as the grid, not 129³: {}", lut.size);
+    assert!(cube.len() < 64 * 1024, "the text stays small: {} bytes", cube.len());
+    // Still the profile's values: the corners of the cube are the grid's corners.
+    let corner = |r: usize, g: usize, b: usize| lut.data[3 * (r + lut.size * (g + lut.size * b))..][..3].to_vec();
+    let last = lut.size - 1;
+    assert!(corner(0, 0, 0).iter().all(|v| v.abs() < 1e-3), "{:?}", corner(0, 0, 0));
+    assert!(corner(last, last, last).iter().all(|v| (v - 1.0).abs() < 1e-3), "{:?}", corner(last, last, last));
+    let found = losses(&r, LossCategory::Effects, MATCH_NAME);
+    assert!(found.len() == 1 && found[0].contains("only approximates"), "{found:?}");
+}
+
+/// An even grid is still sampled at its own nodes, exactly.
+#[test]
+fn an_even_grid_keeps_its_size() {
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(17, |n| [n[0] as f64 / 16.0, n[1] as f64 / 16.0, n[2] as f64 / 16.0], None, None))));
+    assert_eq!(parse_cube(&cube).expect("a cube file").size, 17);
+    assert!(losses(&r, LossCategory::Effects, MATCH_NAME).is_empty());
 }
