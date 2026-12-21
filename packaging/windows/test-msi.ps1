@@ -12,8 +12,12 @@
     4. repairs a damaged (unversioned) CLI there with the wizard's Repair mode,
     5. uninstalls: files, the App Paths registration and the desktop shortcut go,
     6. installs 0.0.3 with no folder and DESKTOPSHORTCUT=0: it must land in Program Files\ArtCraft\EffectCraft (ALLUSERS=1) with no
-       desktop shortcut, then uninstalls.
-  The installs before step 6 take the default desktop shortcut, which upgrades keep.
+       desktop shortcut, then uninstalls,
+    7. installs 0.0.2 with the default desktop shortcut, deletes it and upgrades to 0.0.3: the
+       shortcut must stay away (#5221); upgrades to 0.0.4 with DESKTOPSHORTCUT=1 and to 0.0.5 with
+       DESKTOPSHORTCUT=0 must follow the command line, then uninstalls.
+  The installs before step 6 take the default desktop shortcut, which upgrades keep while it is there.
+  Before installing, it also evaluates the compiled desktop shortcut condition for both scopes.
   The wizard itself needs a person (or the snapshot steps in the PR); this covers what msiexec /qn
   and upgrades do with the folder. Needs an elevated shell and WiX v5 (`wix`) on PATH.
   Run by .github/workflows/packaging-lint.yml.
@@ -83,7 +87,7 @@ if ($text -notmatch $pathValue) { throw "no App Paths Path value in $Wxs to leav
 Copy-Item (Join-Path $PSScriptRoot 'install-policy.wxi') (Join-Path $Work 'install-policy.wxi')
 
 $Msi = @{}
-foreach ($v in '0.0.1', '0.0.2', '0.0.3') {
+foreach ($v in '0.0.1', '0.0.2', '0.0.3', '0.0.4', '0.0.5') {
   $Msi[$v] = Join-Path $Work "effectcraft-$v.msi"
   $src = if ($v -eq '0.0.1') { $LegacyWxs } else { $Wxs }
   Invoke-Native "wix build $v" {
@@ -91,6 +95,72 @@ foreach ($v in '0.0.1', '0.0.2', '0.0.3') {
       -d "Version=$v" -d "BinDir=$Bin" -d "IconPath=$(Join-Path $Root 'assets\app-icon\effectcraft.ico')" -o $Msi[$v]
   }
   Invoke-Native "wix msi validate $v" { wix msi validate $Msi[$v] }
+}
+
+# The desktop shortcut default (#5221), in Windows Installer's own evaluator and without installing:
+# on for a first install; on for an upgrade only while the old shortcut is still on the desktop of
+# the chosen scope; and never over a value given on the command line. The install steps below run
+# per-machine only, so this is what covers an upgrade for one account.
+function Read-MsiColumn($Database, [string] $Sql) {
+  $view = $Database.OpenView($Sql)
+  try {
+    [void] $view.Execute()
+    while ($null -ne ($record = $view.Fetch())) {
+      $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+      [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($record)
+    }
+  } finally {
+    [void] $view.Close()
+    [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+  }
+}
+$Installer = New-Object -ComObject WindowsInstaller.Installer
+$Database = $Installer.OpenDatabase($Msi['0.0.3'], 0)
+$Session = $null
+try {
+  if (@(Read-MsiColumn $Database 'SELECT `Value` FROM `Property` WHERE `Property` = ''DESKTOPSHORTCUT''').Count) {
+    throw 'DESKTOPSHORTCUT has a static default, so an upgrade cannot leave a deleted shortcut away'
+  }
+  $setDesktop = @(Read-MsiColumn $Database 'SELECT `Action` FROM `CustomAction` WHERE `Source` = ''DESKTOPSHORTCUT''')
+  if ($setDesktop.Count -ne 1) { throw "expected one action that sets DESKTOPSHORTCUT, found $($setDesktop.Count)" }
+  $type = [int] @(Read-MsiColumn $Database ('SELECT `Type` FROM `CustomAction` WHERE `Action` = ''' + $setDesktop[0] + ''''))[0]
+  # msidbCustomActionTypeFirstSequence: if it ran again in the execute sequence, it would tick the
+  # box back on after the wizard unticked it.
+  if (($type -band 256) -eq 0) { throw "$($setDesktop[0]) must run only in the first sequence" }
+  foreach ($sequence in 'InstallUISequence', 'InstallExecuteSequence') {
+    $at = [int] @(Read-MsiColumn $Database ('SELECT `Sequence` FROM `' + $sequence + '` WHERE `Action` = ''' + $setDesktop[0] + ''''))[0]
+    foreach ($before in 'AppSearch', 'FindRelatedProducts', 'LaunchConditions') {
+      $beforeAt = [int] @(Read-MsiColumn $Database ('SELECT `Sequence` FROM `' + $sequence + '` WHERE `Action` = ''' + $before + ''''))[0]
+      if ($at -le $beforeAt) { throw "$sequence sets the desktop shortcut default before $before" }
+    }
+  }
+  $condition = @(Read-MsiColumn $Database ('SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action` = ''' + $setDesktop[0] + ''''))[0]
+  $Session = $Installer.OpenPackage($Msi['0.0.3'], 1)
+  $upgrade = '{00000000-0000-0000-0000-000000000000}'
+  $userLink = 'C:\Users\Someone\Desktop\EffectCraft.lnk'
+  $publicLink = 'C:\Users\Public\Desktop\EffectCraft.lnk'
+  # Name, ALLUSERS, DESKTOPSHORTCUT, WIX_UPGRADE_DETECTED, shortcut on the user's desktop, on the Public desktop, sets it.
+  foreach ($case in @(
+      @('first install for me', '', '', '', '', '', 1),
+      @('first install for everyone', '1', '', '', '', '', 1),
+      @('first install, DESKTOPSHORTCUT=0', '1', '0', '', '', '', 0),
+      @('update for me, shortcut still there', '', '', $upgrade, $userLink, '', 1),
+      @('update for me, shortcut deleted', '', '', $upgrade, '', '', 0),
+      @('update for me, a shortcut only on the Public desktop', '', '', $upgrade, '', $publicLink, 0),
+      @('update for everyone, shortcut still there', '1', '', $upgrade, '', $publicLink, 1),
+      @('update for everyone, shortcut deleted', '1', '', $upgrade, '', '', 0),
+      @('update for everyone, a shortcut only on the user desktop', '1', '', $upgrade, $userLink, '', 0),
+      @('update, shortcut still there, DESKTOPSHORTCUT=0', '1', '0', $upgrade, '', $publicLink, 0))) {
+    foreach ($property in @(@('ALLUSERS', 1), @('DESKTOPSHORTCUT', 2), @('WIX_UPGRADE_DETECTED', 3), @('EXISTINGDESKTOPSHORTCUT_USER', 4), @('EXISTINGDESKTOPSHORTCUT_MACHINE', 5))) {
+      [void] $Session.GetType().InvokeMember('Property', 'SetProperty', $null, $Session, @($property[0], $case[$property[1]]))
+    }
+    if ($Session.EvaluateCondition($condition) -ne $case[6]) { throw "desktop shortcut default, $($case[0]): expected $($case[6])" }
+  }
+  Write-Output 'ok desktop shortcut default: first install, upgrade with and without the shortcut for both scopes, command line'
+} finally {
+  if ($Session) { [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($Session) }
+  [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($Database)
+  [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($Installer)
 }
 
 # Spaces and a non-ASCII letter (written as a char so the script's own encoding doesn't matter).
@@ -139,4 +209,20 @@ Assert-InstalledIn $Default
 Assert-DesktopShortcut $false
 Invoke-Msiexec 'uninstall the default install' @('/x', "`"$($Msi['0.0.3'])`"")
 if (Test-Path -LiteralPath (Join-Path $Default 'effectcraft.exe')) { throw 'uninstall left effectcraft.exe behind' }
-Write-Output 'MSI folder handling ok'
+
+# A deleted desktop shortcut stays away on upgrade (#5221): the ArtCraft Launcher updates with no
+# properties, so deleting it is the only way its users can say no. The command line still wins.
+Invoke-Msiexec 'install with the default desktop shortcut' @('/i', "`"$($Msi['0.0.2'])`"")
+Assert-InstalledIn $Default
+Assert-DesktopShortcut $true
+Remove-Item -LiteralPath $DesktopLink
+Invoke-Msiexec 'upgrade after the desktop shortcut was deleted' @('/i', "`"$($Msi['0.0.3'])`"")
+Assert-InstalledIn $Default
+Assert-DesktopShortcut $false
+Invoke-Msiexec 'upgrade with DESKTOPSHORTCUT=1' @('/i', "`"$($Msi['0.0.4'])`"", 'DESKTOPSHORTCUT=1')
+Assert-DesktopShortcut $true
+Invoke-Msiexec 'upgrade with DESKTOPSHORTCUT=0' @('/i', "`"$($Msi['0.0.5'])`"", 'DESKTOPSHORTCUT=0')
+Assert-DesktopShortcut $false
+Invoke-Msiexec 'uninstall the upgraded default install' @('/x', "`"$($Msi['0.0.5'])`"")
+if (Test-Path -LiteralPath (Join-Path $Default 'effectcraft.exe')) { throw 'uninstall left effectcraft.exe behind' }
+Write-Output 'MSI folder and desktop shortcut handling ok'

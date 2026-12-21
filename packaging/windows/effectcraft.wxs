@@ -28,12 +28,27 @@
       <RegistrySearch Id="PreviousExeFolder" Root="HKLM" Type="file" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\effectcraft.exe" />
     </Property>
     <!-- The desktop shortcut: on by default for a fresh install (a box in the wizard, or
-         DESKTOPSHORTCUT=0 silently); an upgrade keeps what the installed copy chose, and adds none
-         to an install from before this option. -->
-    <Property Id="DESKTOPSHORTCUT" Value="1" Secure="yes" />
-    <Property Id="PREVIOUSDESKTOPSHORTCUT" Secure="yes">
-      </Property>
-    <SetProperty Id="DESKTOPSHORTCUT" Value="[PREVIOUSDESKTOPSHORTCUT]" After="CraftLoadOption1U" Sequence="both" Condition="WIX_UPGRADE_DETECTED" />
+         DESKTOPSHORTCUT=0 silently). An upgrade keeps it only if it is still on the desktop
+         (#5221): the ArtCraft Launcher updates with /passive and no properties, so deleting the
+         shortcut is the only way its users can say no. An install from before this option never
+         had one, so it gets none. A value given on the command line always wins.
+         AppSearch runs before the wizard's scope page sets ALLUSERS, so [DesktopFolder] names the
+         user's desktop then: search the Public desktop too, and check the one for the chosen scope
+         after LaunchConditions, once ALLUSERS and WIX_UPGRADE_DETECTED are final. "first": in full
+         UI it runs once, before the wizard, so unticking the box is not undone in the execute
+         sequence. -->
+    <Property Id="DESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="EXISTINGDESKTOPSHORTCUT_USER">
+      <DirectorySearch Id="DesktopSearchUser" Path="[DesktopFolder]" Depth="0">
+        <FileSearch Name="EffectCraft.lnk" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="EXISTINGDESKTOPSHORTCUT_MACHINE">
+      <DirectorySearch Id="DesktopSearchMachine" Path="[%PUBLIC]\Desktop" Depth="0">
+        <FileSearch Name="EffectCraft.lnk" />
+      </DirectorySearch>
+    </Property>
+    <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="LaunchConditions" Sequence="first" Condition="NOT DESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR (ALLUSERS = 1 AND EXISTINGDESKTOPSHORTCUT_MACHINE) OR (ALLUSERS &lt;&gt; 1 AND EXISTINGDESKTOPSHORTCUT_USER))" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="CraftSuiteFolder" Name="ArtCraft">
@@ -46,9 +61,7 @@
     <Feature Id="Main" Title="EffectCraft" Level="1">
       <ComponentGroupRef Id="EffectcraftFiles" />
     </Feature>
-  <Property Id="CRAFT_OPTION_1_M" Secure="yes"><RegistrySearch Id="CRAFT_OPTION_1_MSearch" Root="HKLM" Type="raw" Key="Software\EffectCraft" Name="DesktopShortcut" />
-    </Property><SetProperty Id="PREVIOUSDESKTOPSHORTCUT" Action="CraftLoadOption1M" Value="[CRAFT_OPTION_1_M]" After="LaunchConditions" Sequence="both" Condition="ALLUSERS = 1" /><Property Id="CRAFT_OPTION_1_U" Secure="yes"><RegistrySearch Id="CRAFT_OPTION_1_USearch" Root="HKCU" Type="raw" Key="Software\EffectCraft" Name="DesktopShortcut" />
-    </Property><SetProperty Id="PREVIOUSDESKTOPSHORTCUT" Action="CraftLoadOption1U" Value="[CRAFT_OPTION_1_U]" After="CraftLoadOption1M" Sequence="both" Condition="ALLUSERS &lt;&gt; 1" /></Package>
+  </Package>
 
   <Fragment>
     <ComponentGroup Id="EffectcraftFiles" Directory="INSTALLFOLDER">
@@ -62,7 +75,8 @@
 
         <RegistryValue Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\effectcraft.exe" Value="[#EffectcraftExe]" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\effectcraft.exe" Name="Path" Value="[INSTALLFOLDER]" Type="string" />
-        <!-- The desktop shortcut choice, for the next upgrade (empty: none). -->
+        <!-- The desktop shortcut choice. Upgrades no longer read it (they look for the shortcut
+             itself, #5221); install-policy.json records it in the registration inventory. -->
         <RegistryValue Root="HKMU" Key="Software\EffectCraft" Name="DesktopShortcut" Value="[DESKTOPSHORTCUT]" Type="string" />
       <RegistryValue Root="HKMU" Key="Software\EffectCraft" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" />
       </Component>
