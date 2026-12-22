@@ -89,6 +89,37 @@ fn deleting_viewer_track_points_preserves_the_effect_and_layer() {
     assert!(ct::deleted(&params).contains(&7));
 }
 
+/// In a comp with 3D layers Y pressed with the button held waits for the viewer, and so does a Delete
+/// after it. The track points take that Delete while the panels are drawn, so it does not run again
+/// afterwards as Clear, which removed the selected tracker effect.
+#[test]
+fn a_delete_after_a_waiting_axis_key_removes_the_points_and_not_the_effect() {
+    let (mut a, plate, uid) = app();
+    let selected = a.session.state.selected_props.clone();
+    let rig = a.session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    a.session.execute("layer.setSwitch", json!({"layer": rig, "switch": "threeD", "value": true})).unwrap();
+    a.session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    a.session.state.selected_props = selected.clone();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(4);
+    let point = rect(&h, "viewer.cameraTracker.point.7").center();
+    click(&mut h, point, Default::default());
+    assert_eq!(h.state().session.state.camera_points, vec![7]);
+    h.state_mut().ui.focused = PanelKind::Composition;
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.input_mut().events.extend([key(egui::Key::Y), key(egui::Key::Delete)]);
+    h.step();
+    h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    let layer = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(plate)).unwrap();
+    let effect = layer.props.find_group(uid).expect("the tracker effect stays");
+    assert!(ct::deleted(&effectcraft_engine::camera_track::static_params(effect)).contains(&7), "the point went");
+}
+
 #[test]
 fn viewer_points_selection_and_effect_controls() {
     let (a, _, _) = app();

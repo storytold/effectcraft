@@ -343,14 +343,19 @@ pub fn viewer_hook(
             run(app, &ctx, cmd, q);
         }
     });
-    if resp.hovered()
-        && app.dialog.is_none()
-        && !selected.is_empty()
-        && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-        && !crate::framework::widget_has_keyboard(&ctx)
-    {
+    if resp.hovered() && app.dialog.is_none() && !selected.is_empty() && !crate::framework::widget_has_keyboard(&ctx) && take_delete(ui) {
         run(app, &ctx, "camera.deletePoints", json!({"layer": a.layer.0, "effect": a.uid, "points": selected}));
     }
+}
+
+/// Whether Delete or Backspace was pressed this frame; takes the press out of the input, so a shortcut
+/// pass after the panels ([`crate::menus::handle_waiting_axis_keys`]) does not run it again.
+fn take_delete(ui: &egui::Ui) -> bool {
+    ui.input_mut(|i| {
+        let n = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, .. }));
+        i.events.len() < n
+    })
 }
 
 /// "Analyzing in background (step 1 of 2)" / "Solving camera" over the analysed layer, and a

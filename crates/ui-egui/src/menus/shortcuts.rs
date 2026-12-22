@@ -332,9 +332,13 @@ fn waiting_axis_keys_id() -> egui::Id {
 /// X, Y and Z held back by the frame's pass ([`crate::panels::viewer::axis_key_waits`]), with the keys
 /// that came after them: after the panels, the viewer has started the layer drag this frame's
 /// pointer move may start, so a key that keeps that drag on an axis runs no shortcut and any other
-/// runs its shortcut now, in the order they came.
+/// runs its shortcut now, in the order they came. A Delete or Backspace a panel took out of the input
+/// meanwhile is done: it deleted something there.
 pub fn handle_waiting_axis_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    if let Some(keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
+    if let Some(mut keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
+        keys.retain(|(key, mods, ..)| {
+            !matches!(key, egui::Key::Delete | egui::Key::Backspace) || mods.any() || ctx.input(|i| i.events.iter().any(|e| plain_press(e, *key)))
+        });
         handle_shortcuts_impl(app, ctx, Pass::Waiting(keys));
     }
 }
