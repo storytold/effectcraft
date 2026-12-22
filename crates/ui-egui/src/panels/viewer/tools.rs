@@ -137,6 +137,9 @@ pub(super) fn draw_rigs(
     pane: Option<&str>,
     mut light_handles: Option<&mut Vec<LightHandle>>,
 ) {
+    if app.preview_hides_layer_controls() {
+        return;
+    }
     use effectcraft_engine::geom::Vec3;
     use effectcraft_engine::project::{LayerSource, LightKind};
     let (w, h) = (ectx.comp.width as f64, ectx.comp.height as f64);

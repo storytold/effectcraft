@@ -957,15 +957,18 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 
     // Puppet pins and meshes of the selected layers (Puppet tools).
     // The selected layers with a Puppet effect, top of the stack first (the layers the Puppet
-    // tools work on).
+    // tools work on; also while a preview hides the pins, as a click still goes to these layers).
     if app.ui.tool.puppet_kind().is_some() {
+        let shown = !app.preview_hides_layer_controls();
         let sel_props: Vec<u64> = app.session.state.selected_props.iter().map(|(_, u)| *u).collect();
         for lid in &selected {
             if let Some(l) = comp.layer(*lid)
                 && let Some(ov) = super::puppet_tool::overlay(app, &ctx, cid, l, time)
             {
-                let hover = ui.input(|i| i.pointer.hover_pos());
-                pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, app.session.state.puppet.show_mesh, &sel_props, hover));
+                if shown {
+                    let hover = ui.input(|i| i.pointer.hover_pos());
+                    pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, app.session.state.puppet.show_mesh, &sel_props, hover));
+                }
                 puppet_layers.push((l, ov));
             }
         }

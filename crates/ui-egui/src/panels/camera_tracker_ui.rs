@@ -166,7 +166,9 @@ pub fn viewer_hook(
     let ctx = ui.ctx().clone();
     let comp = ectx.comp;
     banner(app, painter, map, ectx, l2c);
-    if !app.ui.viewer.show_layer_controls {
+    let mid = egui::Id::unique("viewer-camera-tracker-marquee");
+    if !app.layer_controls_visible() {
+        ui.data_mut(|d| d.remove::<Pos2>(mid));
         return;
     }
     let Some(a) = active(&app.session, comp, ectx, l2c) else { return };
@@ -237,7 +239,6 @@ pub fn viewer_hook(
     let hover = resp.hover_pos();
     let point_at = |p: Pos2| hits.iter().filter(|h| h.1.distance(p) <= h.2 + 3.0).min_by(|x, y| x.1.distance(p).total_cmp(&y.1.distance(p))).map(|h| h.0);
     let tri = hover.filter(|p| point_at(*p).is_none()).and_then(|p| triangle_at(&hits, p));
-    let mid = egui::Id::unique("viewer-camera-tracker-marquee");
     let marquee: Option<Pos2> = ui.data(|d| d.get_temp(mid));
     // Hover target / the selection's target.
     if marquee.is_none() {

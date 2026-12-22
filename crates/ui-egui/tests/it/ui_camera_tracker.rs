@@ -15,7 +15,7 @@ use serde_json::json;
 const W: f64 = 640.0;
 const H: f64 = 360.0;
 
-fn app() -> (EffectcraftApp, u64, u64) {
+pub(crate) fn app() -> (EffectcraftApp, u64, u64) {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Shot", "width": W as u32, "height": H as u32, "duration": 2, "frameRate": 30})).unwrap();
     let plate =
@@ -217,6 +217,28 @@ fn drag_with(h: &mut Harness<'_, EffectcraftApp>, button: egui::PointerButton, f
     }
     h.input_mut().events.push(egui::Event::PointerButton { pos: to, button, pressed: false, modifiers: Default::default() });
     h.run_steps(3);
+}
+
+/// #5403: a preview hides the track points, and a marquee that was being drawn over them is gone after it.
+#[test]
+fn a_preview_ends_the_marquee_over_the_track_points() {
+    let (a, ..) = app();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(4);
+    let marquee = |h: &Harness<'_, EffectcraftApp>| h.ctx.data(|d| d.get_temp::<egui::Pos2>(egui::Id::unique("viewer-camera-tracker-marquee")));
+    let at = rect(&h, "viewer.cameraTracker.point.7").center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.input_mut().events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(80.0, 40.0)));
+    h.run_steps(2);
+    assert_eq!(marquee(&h), Some(at));
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "playback.toggle", json!({})).unwrap();
+    h.step();
+    assert_eq!(marquee(&h), None);
 }
 
 /// #505: with the track points shown, the wheel still zooms the viewer, and a middle-button drag

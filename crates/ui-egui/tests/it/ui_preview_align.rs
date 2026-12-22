@@ -4,9 +4,11 @@
 
 use effectcraft_engine::Session;
 use effectcraft_engine::preview::PreviewShortcut;
+use effectcraft_engine::project::LayerId;
 use effectcraft_engine::time::Tick;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
+use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Pos2, pos2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -92,6 +94,44 @@ fn playback_follows_the_shortcut_options() {
     h.step();
     assert!(h.state().playback.playing);
     assert_eq!(h.state().playback.shortcut, PreviewShortcut::ShiftSpacebar);
+}
+
+#[test]
+fn a_preview_shows_every_layer_control_or_none() {
+    let (mut app, plate, camera) = crate::ui_camera_tracker::app();
+    let s = &mut app.session;
+    let mut run = |id: &str, p: serde_json::Value, made: &str| s.execute(id, p).unwrap().pointer(made).unwrap().as_u64().unwrap();
+    run("track.motion", json!({"layer": plate}), "/tracker");
+    let point = run("effect.apply", json!({"layer": plate, "effect": "ec.control.point"}), "/effects/0");
+    let mesh = run("effect.apply", json!({"layer": plate, "effect": "ec.distort.meshwarp"}), "/effects/0");
+    let shape = run("layer.newShape", json!({"kind": "rect"}), "/layer");
+    let gradient = run("layer.addShapeItem", json!({"layer": shape, "kind": "gfill"}), "/uid");
+    let text = run("layer.newText", json!({"text": "abc"}), "/layer");
+    let animator = run("layer.addTextAnimator", json!({"layer": text, "property": "fillColor"}), "/animator");
+    run("puppet.addPin", json!({"layer": plate, "position": [320, 180]}), "/pin");
+    run("layer.newLight", json!({"kind": "Point", "position": [320, 180, -200]}), "/layer");
+    let selected = [(plate, camera), (plate, point), (plate, mesh), (shape, gradient), (text, animator)].map(|(l, p)| (LayerId(l), p));
+    s.state.selected_layers = vec![LayerId(plate), LayerId(shape), LayerId(text)];
+    s.state.selected_props = selected.to_vec();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    let with_selection = ["handle", "track", "cameraTracker", "effectPoint", "meshWarp", "gradientPoint", "textRange", "light"];
+    for (tool, kinds) in [(Tool::Selection, &with_selection[..]), (Tool::PuppetBend, &["puppetPin", "light"])] {
+        h.state_mut().ui.tool = tool;
+        h.run_steps(3);
+        let shown = |h: &Harness<'_, EffectcraftApp>| -> Vec<&str> {
+            let is_shown = |k: &&str| h.state().auto.elements.iter().any(|e| e.id.starts_with(&format!("viewer.{k}.")));
+            kinds.iter().copied().filter(is_shown).collect()
+        };
+        assert_eq!(shown(&h), kinds, "before the preview");
+        for include in [false, true] {
+            set(&mut h, json!({"includeLayerControls": include}));
+            invoke(&mut h, "playback.toggle", json!({}));
+            h.step();
+            assert_eq!(shown(&h), if include { kinds } else { &[] }, "Layer Controls {include}");
+            invoke(&mut h, "playback.stop", json!({}));
+        }
+    }
 }
 
 #[test]
