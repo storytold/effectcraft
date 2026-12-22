@@ -90,11 +90,12 @@ impl ExprHost for Expressions {
         }
     }
 
-    fn reads(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> bool {
+    fn reads(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
         let watch = Watch { watched, read: AtomicBool::new(false) };
-        // Its own value and errors don't matter, only what it asks for on the way.
-        let _ = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
-        watch.read.into_inner()
+        // Its own value doesn't matter, only what it asks for on the way.
+        let done = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
+        let read = watch.read.into_inner();
+        (read || done.is_ok()).then_some(read)
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {

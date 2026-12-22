@@ -68,7 +68,7 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     }
     if let Ok(result) = &r {
         app.report_import_errors(id, result);
-        if id == "paths.pointsFollowNulls"
+        if matches!(id, "paths.pointsFollowNulls" | "layer.create")
             && let Some(warning) = result["warnings"][0].as_str()
         {
             app.say(ctx, crate::i18n::tr(warning).to_string());

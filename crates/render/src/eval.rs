@@ -15,9 +15,10 @@ pub trait ExprHost: Send + Sync {
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
     /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) evaluates the one of
-    /// the property `watched`, by itself or through other expressions.
-    fn reads(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> bool {
-        false
+    /// the property `watched`, by itself or through other expressions. `None` when it stopped with an
+    /// error (out of time, for one) before it did.
+    fn reads(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> Option<bool> {
+        Some(false)
     }
     /// Evaluate a text Expression Selector's Amount expression (on `prop`) for one unit:
     /// `textIndex` (1-based), `textTotal` and `selectorValue` (percent, per dimension) are

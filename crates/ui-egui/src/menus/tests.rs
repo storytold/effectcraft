@@ -675,8 +675,15 @@ fn points_follow_nulls_shows_its_warning() {
     s.execute("prop.set", json!({"layer": l, "path": path, "value": line})).unwrap();
     let position = format!("{}/transform/position", group["path"].as_str().unwrap());
     s.execute("prop.setExpression", json!({"layer": l, "path": position, "expression": "[time, 0]"})).unwrap();
-    invoke(&mut app, &ctx, "paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
-    assert!(app.ui.status.contains("not every frame"), "{}", app.ui.status);
+    // From the panel, and as Layer ▸ Create ▸ Null Controllers for Path Points.
+    for (id, params) in [("paths.pointsFollowNulls", json!({})), ("layer.create", json!({"op": "nullsPathPoints"}))] {
+        app.ui.status.clear();
+        let mut params = params;
+        (params["layer"], params["path"]) = (l.clone(), json!(path));
+        invoke(&mut app, &ctx, id, params).unwrap();
+        assert!(app.ui.status.contains("not every frame"), "{id}: {}", app.ui.status);
+        app.session.undo();
+    }
 }
 
 #[test]

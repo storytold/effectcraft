@@ -558,6 +558,18 @@ fn points_follow_nulls_says_when_it_did_not_check_every_frame() {
     }
 }
 
+/// A group's expression that stops with an error at some time leaves open whether it reads the
+/// path then: the rig says so. One that read the path before its error did read it.
+#[test]
+fn points_follow_nulls_says_when_a_group_could_not_be_checked() {
+    let (mut s, l, path) = group_driven_by("time > 0.5 ? missing.x : [50, 10]");
+    let r = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
+    assert!(r["warnings"][0].as_str().unwrap().contains("not every frame"), "{r}");
+    let (mut s, l, path) = group_driven_by("time > 0.5 ? content(1).content(1).path.points().missing.x : [50, 10]");
+    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+    assert!(e.contains("reads the path"), "{e}");
+}
+
 /// A group that an expression scales to 0 once the nulls are there would leave them without effect:
 /// refused, as one that is scaled to 0 from the start.
 #[test]

@@ -186,11 +186,10 @@ fn has_inverse(m: &Mat3) -> bool {
 /// The transform properties [`group_matrix_js`] reads: a group's Opacity is none of them.
 const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "skew", "skewAxis"];
 
-/// How many frames of a layer [`groups_read_the_path`] looks at: a number and not a time, so that a
-/// project gives the same answer on every computer and when its journal is replayed.
-const FRAMES_CHECKED: usize = 300;
-/// When it stops before that: only expressions that take many times longer than a frame may get there.
-const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many expressions [`groups_read_the_path`] evaluates, one per driven transform property and
+/// frame: a number and not a time, so that a project gives the same answer on every computer and
+/// when its journal is replayed.
+const EVALUATIONS: usize = 300;
 
 /// Whether a transform of the shape groups the rigged path `uid` lies in reads the path itself. The
 /// path reads those transforms, so such a transform and the path would read each other: the runtime
@@ -199,10 +198,10 @@ const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// path's expression in place (an expression can count the layers), to see whether they ask for the
 /// path, whatever they make of it. Without an expression engine nothing reads anything.
 ///
-/// A read can depend on the time, so the frames of the layer are looked at, [`FRAMES_CHECKED`] at
-/// most: `None` when there are more (or [`CHECK_LIMIT`] is up) and none of those reads the path. A
-/// read that depends on a
-/// value changed later is found no more than an expression written later.
+/// A read can depend on the time, so the frames of the layer are looked at, up to [`EVALUATIONS`].
+/// `None` when that did not reach every frame, or an expression stopped with an error, and no read
+/// was found until then. A read that depends on a value changed later is found no more than an
+/// expression written later.
 fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Option<bool> {
     let Some(expr) = s.expr.as_deref() else { return Some(false) };
     let Some(comp) = s.project.comp(cid) else { return Some(false) };
@@ -225,32 +224,27 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
             media_overrides: &[],
             reads: None,
         };
-        driven.iter().any(|pr| expr.reads(&ctx, layer, pr, uid))
+        driven.iter().map(|pr| expr.reads(&ctx, layer, pr, uid)).find(|read| *read != Some(false)).unwrap_or(Some(false))
     };
     // The comp's frames that show the layer, whose ends can lie between two.
     let step = comp.frame_duration().0.max(1);
     let frame_from = |t: Tick| (t.0.max(0) + step - 1) / step;
     let first = frame_from(layer.in_point);
     let frames = (frame_from(layer.out_point.min(comp.duration)) - first).max(0);
-    // The ends first, then ever finer steps between them: a read from some time on, or for a while,
-    // is met early.
+    // The current time and the ends first, then ever finer steps between them: a read from some time
+    // on, or for a while, is met early.
+    let last = (frames > 0).then_some(frames - 1);
     let steps = std::iter::successors(Some(frames.max(1)), |step| (*step > 1).then_some((step + 1) / 2));
-    let between = steps.flat_map(|step| (0..frames).step_by(step as usize));
-    let last = frames - 1;
-    if read_at(s.time_of(cid)) || (last >= 0 && read_at(Tick((first + last) * step))) {
-        return Some(true);
-    }
-    let started = web_time::Instant::now();
-    let mut seen = std::collections::HashSet::from([last]);
-    for n in between {
-        if !seen.insert(n) {
-            continue;
-        }
-        if seen.len() > FRAMES_CHECKED || started.elapsed() > CHECK_LIMIT {
+    let mut seen = std::collections::HashSet::new();
+    let shown = last.into_iter().chain(steps.flat_map(|step| (0..frames).step_by(step as usize))).filter(|n| seen.insert(*n));
+    let times = std::iter::once(s.time_of(cid)).chain(shown.map(|n| Tick((first + n) * step)));
+    for (n, time) in times.enumerate() {
+        if n > EVALUATIONS / driven.len() {
             return None;
         }
-        if read_at(Tick((first + n) * step)) {
-            return Some(true);
+        match read_at(time) {
+            Some(false) => {}
+            done => return done,
         }
     }
     Some(false)
