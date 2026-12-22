@@ -44,6 +44,26 @@ fn footage_colour_profile_is_interpreted() {
     assert_eq!(profile(&s), Some(ColorSpace::Rec2020));
 }
 
+/// A profile read from the file stays marked so when Interpret Footage is confirmed with it
+/// unchanged (the form sends the profile on every OK), and becomes an assigned one when it changes.
+#[test]
+fn confirming_interpret_footage_keeps_a_detected_profile() {
+    let mut s = Session::default();
+    s.execute("file.importPlaceholder", json!({"name": "render", "width": 64, "height": 36, "frameRate": 24, "duration": 2})).unwrap();
+    let item = *s.project.items.keys().last().unwrap();
+    let footage = |s: &mut Session| match &mut std::sync::Arc::make_mut(&mut s.project).item_mut(item).unwrap().kind {
+        effectcraft_project::ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
+        _ => panic!("not footage"),
+    };
+    if let effectcraft_project::ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(item).unwrap().kind {
+        (f.color_profile, f.color_profile_detected) = (Some(ColorSpace::AcesCg), true);
+    }
+    s.execute("file.interpretFootage", json!({"items": [item.0], "colorProfile": "acescg", "linearLight": true})).unwrap();
+    assert_eq!(footage(&mut s), (Some(ColorSpace::AcesCg), true));
+    s.execute("file.interpretFootage", json!({"items": [item.0], "colorProfile": "aces2065"})).unwrap();
+    assert_eq!(footage(&mut s), (Some(ColorSpace::Aces2065), false));
+}
+
 #[test]
 fn slip_moves_the_source_under_fixed_in_and_out() {
     use effectcraft_time::Tick;

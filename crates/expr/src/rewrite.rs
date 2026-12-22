@@ -835,6 +835,7 @@ pub fn check_nesting(src: &str) -> Result<(), String> {
     if over_rewrite_limit(src) {
         return Err(too_large());
     }
+    let src = &line_breaks_as_newlines(src);
     let (toks, tail) = tokenize(src);
     if too_nested(&toks) {
         return Err(too_deep());
@@ -853,7 +854,7 @@ pub fn check_nesting(src: &str) -> Result<(), String> {
 /// An error when plain JavaScript `src` (not rewritten: what `eval` and `Function` get at run
 /// time) nests deeper than [`MAX_NESTING`] levels.
 pub fn check_plain_nesting(src: &str) -> Result<(), String> {
-    if too_nested(&tokenize(src).0) { Err(too_deep()) } else { Ok(()) }
+    if too_nested(&tokenize(&line_breaks_as_newlines(src)).0) { Err(too_deep()) } else { Ok(()) }
 }
 
 fn too_deep() -> String {

@@ -83,6 +83,27 @@ fn controls_are_listed_typed_and_editable() {
 }
 
 #[test]
+fn reverting_or_pushing_one_essential_control_never_acts_on_all_overrides() {
+    let (mut s, card, _, ids) = card();
+    s.execute("comp.new", json!({"name": "Main"})).unwrap();
+    let layer = s.execute("layer.addItem", json!({"item": card.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.set", json!({"layer": layer, "control": ids["color"], "value": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    s.execute("essential.set", json!({"layer": layer, "control": ids["opacity"], "value": 55})).unwrap();
+    let query = |s: &mut Session| s.execute("essential.instance", json!({"layer": layer})).unwrap();
+    let before = query(&mut s);
+    for command in ["essential.revert", "essential.pushToComp"] {
+        assert!(s.execute_checked(command, json!({"layer": layer, "control": 1.5})).is_err());
+        assert_eq!(query(&mut s), before, "{command} leaves both overrides intact");
+    }
+
+    let color = ids["color"].as_u64().unwrap() as f64;
+    s.execute_checked("essential.revert", json!({"layer": layer, "control": color})).unwrap();
+    let after = query(&mut s);
+    assert_eq!(after["controls"][0]["overridden"], false);
+    assert_eq!(after["controls"][1]["overridden"], true);
+}
+
+#[test]
 fn master_properties_override_per_instance_push_and_revert() {
     let (mut s, card, solid, ids) = card();
     s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
@@ -675,4 +696,103 @@ fn an_instance_identity_is_refused_after_replacing_with_a_clone_of_the_project()
     assert_gone(&mut s, old, &ids);
     let now = s.execute("essential.instance", json!({"comp": main.0, "layer": layer})).unwrap()["instance"].as_u64().unwrap();
     assert_ne!(now, old);
+}
+
+/// #5066: a duplicated comp's Essential Graphics controls (properties, their links, media and
+/// controls inside groups) name the copy's own layers and property uids, keep their ids, and
+/// drive instances of the copy without touching the original or its instances.
+#[test]
+fn duplicating_a_comp_remaps_its_essential_graphics() {
+    let mut s = Session::default();
+    let clip = s
+        .edit("x", None, |proj, _| {
+            let f = effectcraft_project::Footage {
+                path: "clip.png".into(),
+                kind: effectcraft_project::FootageKind::Still,
+                width: 16,
+                height: 16,
+                has_video: true,
+                ..Default::default()
+            };
+            Ok(proj.add_item("clip.png", Default::default(), None, effectcraft_project::ItemKind::Footage(f)))
+        })
+        .unwrap();
+    s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let inner = s.active_comp_id().unwrap();
+    let foot = s.execute("layer.addItem", json!({"item": clip.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": foot, "switch": "video", "value": false})).unwrap();
+    let a = s.execute("layer.newSolid", json!({"name": "A", "color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let b = s.execute("layer.newSolid", json!({"name": "B", "color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let fade = s.execute("essential.addProperty", json!({"layer": a, "path": "transform/opacity", "name": "Fade"})).unwrap()["controls"][0].as_u64().unwrap();
+    s.execute("essential.linkProperty", json!({"control": fade, "layer": b, "path": "transform/opacity"})).unwrap();
+    let g = s.execute("essential.addGroup", json!({"name": "More"})).unwrap()["control"].as_u64().unwrap();
+    let spin = s.execute("essential.addProperty", json!({"layer": a, "path": "transform/rotation", "group": g})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirror = s.execute("essential.addMirror", json!({"control": fade, "group": g})).unwrap()["control"].as_u64().unwrap();
+    let media = s.execute("essential.addMedia", json!({"layer": foot, "group": g})).unwrap()["control"].as_u64().unwrap();
+    let original_eg = s.project.comp(inner).unwrap().essential.clone().unwrap();
+    let original_list = s.execute("essential.list", json!({"comp": inner.0})).unwrap();
+
+    let copy = ItemId(s.execute("project.duplicate", json!({"items": [inner.0]})).unwrap()["items"][0].as_u64().unwrap());
+    // The original keeps its controls exactly.
+    assert_eq!(s.project.comp(inner).unwrap().essential.as_ref(), Some(&original_eg));
+    assert_eq!(s.execute("essential.list", json!({"comp": inner.0})).unwrap(), original_list);
+
+    let l = s.execute("essential.list", json!({"comp": copy.0})).unwrap();
+    let ctl = |l: &Value, i: usize| l["controls"][i].clone();
+    let more = |l: &Value, i: usize| l["controls"][1]["children"][i].clone();
+    assert_eq!((ctl(&l, 0)["id"].as_u64(), ctl(&l, 0)["missing"].as_bool()), (Some(fade), Some(false)));
+    assert_eq!((ctl(&l, 0)["path"].as_str(), ctl(&l, 0)["value"].as_f64()), (Some("transform/opacity"), Some(100.0)));
+    assert_eq!(ctl(&l, 0)["links"][0]["layerName"], "B");
+    assert_eq!((more(&l, 0)["id"].as_u64(), more(&l, 0)["missing"].as_bool()), (Some(spin), Some(false)));
+    assert_eq!((more(&l, 1)["id"].as_u64(), more(&l, 1)["missing"].as_bool()), (Some(mirror), Some(false)));
+    assert_eq!((more(&l, 2)["id"].as_u64(), more(&l, 2)["item"].as_u64()), (Some(media), Some(clip.0)));
+
+    // An instance of the copy shows the controls with values; setting one changes only it.
+    s.execute("comp.new", json!({"name": "Host", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let host = s.active_comp_id().unwrap();
+    let ci = s.execute("layer.addItem", json!({"item": copy.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Host 0", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let host0 = s.active_comp_id().unwrap();
+    let oi = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+    let inst = s.execute("essential.instance", json!({"comp": host.0, "layer": ci})).unwrap();
+    let find = |inst: &Value, id: u64| inst["controls"].as_array().unwrap().iter().find(|c| c["control"] == id).unwrap().clone();
+    assert_eq!(find(&inst, fade)["value"], json!(100.0));
+    assert_eq!(find(&inst, spin)["value"], json!(0.0));
+    s.execute("essential.set", json!({"comp": host.0, "layer": ci, "control": "Fade", "value": 25})).unwrap();
+    let inst = s.execute("essential.instance", json!({"comp": host.0, "layer": ci})).unwrap();
+    assert_eq!((find(&inst, fade)["value"].clone(), find(&inst, fade)["overridden"].clone()), (json!(25.0), json!(true)));
+    assert_eq!(find(&inst, mirror)["value"], json!(25.0));
+    // Both linked solids render at 25 %.
+    let px = center(&s, host);
+    assert!((px[3] - (1.0 - 0.75 * 0.75)).abs() < 0.02, "copy instance: {px:?}");
+    // The original, its instance and the copy's source comp are untouched.
+    assert!((center(&s, host0)[3] - 1.0).abs() < 1e-3);
+    let oinst = s.execute("essential.instance", json!({"comp": host0.0, "layer": oi})).unwrap();
+    assert_eq!((find(&oinst, fade)["value"].clone(), find(&oinst, fade)["overridden"].clone()), (json!(100.0), json!(false)));
+    assert_eq!(s.project.comp(inner).unwrap().essential.as_ref(), Some(&original_eg));
+    let opa = |s: &Session, c: ItemId, l: LayerId| s.project.comp(c).unwrap().layer(l).unwrap().props.prop("transform/opacity").unwrap().value.as_f64();
+    assert_eq!(opa(&s, inner, LayerId(a)), 100.0);
+    let copy_a = LayerId(l["controls"][0]["layer"].as_u64().unwrap());
+    assert_eq!(opa(&s, copy, copy_a), 100.0);
+}
+
+/// #5066: an instance inside a duplicated comp keeps its overrides; they name its renumbered
+/// master properties.
+#[test]
+fn duplicating_a_comp_keeps_its_instances_overrides() {
+    let (mut s, card, _, ids) = card();
+    s.execute("comp.new", json!({"name": "Outer", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let outer = s.active_comp_id().unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": card.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.set", json!({"layer": inst, "control": ids["color"], "value": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    let copy = ItemId(s.execute("project.duplicate", json!({"items": [outer.0]})).unwrap()["items"][0].as_u64().unwrap());
+    let copied = s.project.comp(copy).unwrap().layers[0].id.0;
+    assert_ne!(copied, inst);
+    let find = |v: &Value| v["controls"].as_array().unwrap().iter().find(|c| c["control"] == ids["color"]).unwrap().clone();
+    let c = find(&s.execute("essential.instance", json!({"comp": copy.0, "layer": copied})).unwrap());
+    assert_eq!((c["overridden"].clone(), c["value"].clone()), (json!(true), json!([0.0, 0.0, 1.0, 1.0])));
+    let o = find(&s.execute("essential.instance", json!({"comp": outer.0, "layer": inst})).unwrap());
+    assert_eq!(o["overridden"], json!(true));
+    let px = center(&s, copy);
+    assert!(px[2] > 0.99 && px[0] < 0.01, "the copy's instance stays blue: {px:?}");
 }
