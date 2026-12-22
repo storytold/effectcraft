@@ -2,13 +2,16 @@
 //! folders holding it, selects it and scrolls to it, and Back puts the folders, selection and scroll back.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_engine::Session;
+use effectcraft_engine::media_browser::{Browser, Entry, VirtualTree};
 use effectcraft_engine::project::{Footage, FootageKind, ItemId};
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::dock::PanelKind;
 use egui::{Event, Modifiers, PointerButton, Rect, pos2};
 use egui_kittest::Harness;
-use serde_json::json;
+use serde_json::{Value, json};
 
 struct Probe;
 impl effectcraft_engine::Importer for Probe {
@@ -105,4 +108,76 @@ fn back_goes_when_another_project_replaces_the_one_it_was_shown_in() {
     h.run_steps(3);
     assert!(h.state().auto.find("project.back").is_none(), "no Back into the project that was replaced");
     assert!(h.state().ui.project_back.is_none());
+}
+
+/// A Media Browser showing `/drop/a.png`; with `fetching`, its files still have to be read, as in an opened folder of
+/// the web app.
+struct Drop {
+    tree: VirtualTree,
+    fetching: Arc<AtomicBool>,
+}
+impl Browser for Drop {
+    fn home(&self) -> String {
+        "/drop".into()
+    }
+    fn list(&self, dir: &str, only: bool) -> Result<Vec<Entry>, String> {
+        self.tree.list(dir, only)
+    }
+    fn fetch(&self, _: &[String], _: &Value) -> bool {
+        !self.fetching.load(Ordering::SeqCst)
+    }
+}
+
+fn browse(h: &mut Harness<'_, EffectcraftApp>, fetching: bool) -> Arc<AtomicBool> {
+    let mut tree = VirtualTree::default();
+    tree.add_file("/drop/a.png", "/drop/a.png", 1, None);
+    let fetching = Arc::new(AtomicBool::new(fetching));
+    h.state_mut().session.browser = Some(Arc::new(Drop { tree, fetching: fetching.clone() }));
+    h.state_mut().show_panel(PanelKind::MediaBrowser);
+    h.run_steps(3);
+    fetching
+}
+
+#[test]
+fn double_clicking_a_held_file_in_the_media_browser_shows_it() {
+    let (mut h, _, held, folder) = harness();
+    let n = h.state().session.project.items.len();
+    browse(&mut h, false);
+    let p = rect(&h, "mediaBrowser.entry.a.png").center();
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.step();
+    // two clicks a frame apart: the second double-clicks
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.step();
+    }
+    h.run_steps(4);
+    assert_eq!(h.state().session.project.items.len(), n, "no second copy");
+    assert_eq!(h.state().session.state.project_selection, [held], "it is selected");
+    assert!(h.state().ui.project_open_folders.contains(&folder.0), "its folder opened");
+    assert!(h.state().auto.find("project.back").is_some(), "Back shows");
+}
+
+#[test]
+fn a_held_file_that_had_to_be_fetched_is_shown_once_it_is_there() {
+    let (mut h, main, held, folder) = harness();
+    let n = h.state().session.project.items.len();
+    let fetching = browse(&mut h, true);
+    let ctx = h.ctx.clone();
+    let params = json!({"paths": ["/drop/a.png"], "skipImported": true});
+    let r = effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "mediaBrowser.import", params.clone()).unwrap();
+    assert_eq!(r["pending"], true, "the premise: {r}");
+    assert_eq!(h.state().session.state.project_selection, [main], "nothing to show yet");
+
+    fetching.store(false, Ordering::SeqCst);
+    h.state_mut().import_fetched(params);
+    h.run_steps(4);
+    assert_eq!(h.state().session.project.items.len(), n, "no second copy");
+    assert_eq!(h.state().session.state.project_selection, [held], "it is selected");
+    assert!(h.state().ui.project_open_folders.contains(&folder.0), "its folder opened");
+    assert!(h.state().ui.status.contains("a.png"), "the status line names it: {}", h.state().ui.status);
+    click(&mut h, "project.back");
+    assert_eq!(h.state().session.state.project_selection, [main], "Back returns the selection");
 }

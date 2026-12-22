@@ -175,7 +175,7 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let p = p.clone();
         let immediate_errors = pending.errors.clone();
-        let immediate_already = pending.already.clone();
+        let immediate_already = already_imported(s, &pending.already);
         // Compositions made during preparation stay when the job is canceled, so their notes are
         // shown now and returned in both results. The window keeps one notice at a time and shows
         // its first line, so they go in one notice led by a summary, and the finished job's toast
@@ -201,6 +201,7 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             }
             ctl.progress(total as u64, total as u64);
             let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| {
+                drop_changed_held(s, &mut pending);
                 let made = pending.comps.len() + probed.iter().filter(|r| r.is_ok()).count();
                 let mut r = add_footage(s, pending, probed)?;
                 if let Some(w) = r.get_mut("warnings").and_then(Value::as_array_mut) {
@@ -228,7 +229,7 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             result["errors"] = json!(immediate_errors);
             result["warnings"] = json!(immediate_warnings);
             if !immediate_already.is_empty() {
-                result["alreadyImported"] = json!(immediate_already);
+                result["alreadyImported"] = Value::Array(immediate_already);
             }
         }
         return Ok(result);
@@ -343,32 +344,95 @@ struct PendingImport {
     warnings: Vec<String>,
     /// EffectCraft projects merged in (`file.importProject` results); never added to a comp.
     projects: Vec<Value>,
-    /// The files left out because the project holds them already (`skipImported`): each one's path, item and folder.
-    already: Vec<Value>,
+    /// The files left out because the project holds them already (`skipImported`), and the items holding them.
+    already: Vec<(Source, ItemId)>,
 }
 
-/// The footage item that reads `src` already: the same whole file (not one layer of it) at the page `page` (0-based)
-/// as a file, or the same image sequence with the same frames, the paths compared as given and, where both exist on
-/// disk, as the files they name.
-fn held_footage(s: &Session, src: &Source, page: u32) -> Option<ItemId> {
-    let path = src.path();
-    let frames = match src {
-        Source::Sequence { files, alphabetical } => Some((files, *alphabetical)),
-        Source::File(_) => None,
-    };
-    let file = std::fs::canonicalize(path).ok();
-    let same = |other: &str| other == path || file.as_ref().is_some_and(|file| std::fs::canonicalize(other).ok().as_ref() == Some(file));
-    // a sequence is the same only with the same frames in the same order, played the same way (Force Alphabetical
-    // Order plays a gap in the numbers as no gap): two ranges can start at one file
-    let same_frames = |f: &effectcraft_project::Footage| match frames {
-        Some((files, alphabetical)) => f.kind == FootageKind::Sequence && f.sequence == *files && f.alphabetical == alphabetical,
-        None => f.kind != FootageKind::Sequence,
-    };
-    s.project
-        .items
-        .values()
-        .find(|item| matches!(&item.kind, ItemKind::Footage(f) if f.layer.is_none() && f.page == page && same_frames(f) && same(&f.path)))
-        .map(|item| item.id)
+#[cfg(test)]
+thread_local! {
+    static REAL_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many paths [`real_path`] looked up on this thread.
+#[cfg(test)]
+pub(crate) fn real_paths_read() -> usize {
+    REAL_PATHS.get()
+}
+
+/// The file `path` names on disk, through links and `..`; `None` if it isn't there.
+fn real_path(path: &str) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    REAL_PATHS.set(REAL_PATHS.get() + 1);
+    std::fs::canonicalize(path).ok()
+}
+
+/// Whether `f` reads the same of its file as `src` at the page `page` (0-based), whichever file it is: the whole file
+/// (not one layer of it), or an image sequence with the same frames.
+fn reads_as(f: &effectcraft_project::Footage, src: &Source, page: u32) -> bool {
+    f.layer.is_none()
+        && f.page == page
+        && match src {
+            // a sequence is the same only with the same frames in the same order, played the same way (Force
+            // Alphabetical Order plays a gap in the numbers as no gap): two ranges can start at one file
+            Source::Sequence { files, alphabetical } => f.kind == FootageKind::Sequence && f.sequence == *files && f.alphabetical == *alphabetical,
+            Source::File(_) => f.kind != FootageKind::Sequence,
+        }
+}
+
+/// The project's footage items by the path they read, as given and, where it exists on disk, as the file it names:
+/// looked up once for all the files of an import.
+#[derive(Default)]
+struct HeldFootage {
+    by_path: std::collections::HashMap<String, Vec<ItemId>>,
+    by_file: std::collections::HashMap<std::path::PathBuf, Vec<ItemId>>,
+}
+
+impl HeldFootage {
+    fn new(s: &Session) -> HeldFootage {
+        let mut held = HeldFootage::default();
+        for item in s.project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind {
+                held.by_path.entry(f.path.clone()).or_default().push(item.id);
+            }
+        }
+        for (path, items) in &held.by_path {
+            if let Some(file) = real_path(path) {
+                held.by_file.entry(file).or_default().extend(items);
+            }
+        }
+        held
+    }
+
+    /// The project's first footage item that reads `src` already, at the page `page` (0-based).
+    fn find(&self, s: &Session, src: &Source, page: u32) -> Option<ItemId> {
+        let by_file = real_path(src.path()).and_then(|file| self.by_file.get(&file));
+        let items = self.by_path.get(src.path()).into_iter().chain(by_file).flatten().copied();
+        items.filter(|i| matches!(s.project.item(*i).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page))).min()
+    }
+}
+
+/// The result's `alreadyImported`: each held file's path, item and folder.
+fn already_imported(s: &Session, already: &[(Source, ItemId)]) -> Vec<Value> {
+    already
+        .iter()
+        .map(|(src, item)| json!({"path": src.path(), "item": item.0, "folder": s.project.item(*item).and_then(|it| it.parent).map(|f| f.0)}))
+        .collect()
+}
+
+/// The project can change while a background import reads its files: a held file whose item is gone or reads another
+/// file by now becomes an error instead.
+fn drop_changed_held(s: &Session, pending: &mut PendingImport) {
+    let page = pending.prober.page;
+    let errors = &mut pending.errors;
+    pending.already.retain(|(src, item)| {
+        let path = src.path();
+        let same_file = |other: &str| other == path || real_path(path).is_some_and(|file| real_path(other) == Some(file));
+        let holds = matches!(s.project.item(*item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page) && same_file(&f.path));
+        if !holds {
+            errors.push(format!("{path}: the project item holding it was deleted or changed during the import; import it again"));
+        }
+        holds
+    });
 }
 
 /// Everything probing a file needs, apart from the session (it can run on a background thread).
@@ -609,9 +673,10 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     // a requested Photoshop layer is never the whole file an item holds, so it is always read
     let layer = p.get("layer").is_some_and(|l| !l.is_null());
     if b_p(p, "skipImported").unwrap_or(false) && !layer {
-        sources.retain(|src| match held_footage(s, src, page) {
+        let held = HeldFootage::new(s);
+        sources.retain(|src| match held.find(s, src, page) {
             Some(item) => {
-                already.push(json!({"path": src.path(), "item": item.0, "folder": s.project.item(item).and_then(|it| it.parent).map(|f| f.0)}));
+                already.push((src.clone(), item));
                 false
             }
             None => true,
@@ -695,7 +760,7 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
         out["projects"] = Value::Array(projects);
     }
     if !already.is_empty() {
-        out["alreadyImported"] = Value::Array(already);
+        out["alreadyImported"] = Value::Array(already_imported(s, &already));
     }
     Ok(out)
 }

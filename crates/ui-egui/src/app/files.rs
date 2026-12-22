@@ -26,6 +26,22 @@ impl EffectcraftApp {
         self.report_import_errors(command, result);
     }
 
+    /// The files of a pending `mediaBrowser.import` (`Browser::fetch`) are there: import them with its `params`, and
+    /// show the ones the project held already as at once.
+    pub fn import_fetched(&mut self, params: serde_json::Value) {
+        const IMPORT: &str = "mediaBrowser.import";
+        let back = self.held_back_point(IMPORT);
+        match self.session.execute(IMPORT, params) {
+            Ok(r) => {
+                self.report_import(IMPORT, &r, back);
+                if let Some(errs) = r["errors"].as_array().filter(|e| !e.is_empty()) {
+                    self.ui.status = errs.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>().join("; ");
+                }
+            }
+            Err(e) => self.ui.status = e.to_string(),
+        }
+    }
+
     /// Imports can succeed as commands while individual files fail before a job starts.
     pub(crate) fn report_import_errors(&mut self, command: &str, result: &serde_json::Value) {
         if !matches!(command, "file.import" | "file.importMultiple") {

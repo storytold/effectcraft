@@ -274,6 +274,71 @@ fn skip_imported_still_imports_other_frames_pages_and_layers_of_a_held_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A background import notes the item holding a file before it reads the others. If that item is deleted or reads
+/// another file by the time they arrive, the result says so and doesn't use it.
+#[test]
+fn a_held_item_that_changed_during_a_background_import_is_an_error() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            if path.ends_with(".xyz") {
+                return Err("unsupported file".into());
+            }
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    for change in ["project.delete", "file.replaceFootage"] {
+        let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+        let held = s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap()["items"][0].clone();
+        // the new file can't be read, so the held one is all the composition could be made of
+        let params = json!({"paths": ["/drop/a.png", "/drop/b.xyz"], "background": true, "skipImported": true, "newComp": true});
+        let r = s.execute("file.import", params).unwrap();
+        assert_eq!(r["alreadyImported"][0]["item"], held, "the premise: {r}");
+        s.execute(change, json!({"items": [held], "item": held, "path": "/drop/other.png"})).unwrap();
+        s.execute("jobs.wait", json!({})).unwrap();
+        let done = s.job_log.last().unwrap();
+        assert!(done.message.contains("/drop/a.png"), "{change}: the file is named: {}", done.message);
+        assert!(s.active_comp().is_none(), "{change}: no composition of what the item holds now");
+    }
+}
+
+/// `skipImported` reads each path's place on disk once per import, not once per imported file, and still names the
+/// first item that holds the file, also through a link.
+#[test]
+fn skip_imported_looks_up_each_held_path_once() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("ec-test-skip-lookup-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let files: Vec<String> = (0..20)
+        .map(|n| {
+            let f = dir.join(format!("still {n}.png"));
+            std::fs::write(&f, b"").unwrap();
+            f.to_str().unwrap().to_string()
+        })
+        .collect();
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+    // the same file as the last one, by another way to it, held before the others
+    let other_way = dir.join("sub").join("..").join("still 19.png").to_str().unwrap().to_string();
+    let first = s.execute("file.import", json!({"paths": [other_way]})).unwrap()["items"][0].clone();
+    s.execute("file.import", json!({"paths": files})).unwrap();
+
+    let before = crate::cmd::real_paths_read_for_tests();
+    let r = s.execute("file.import", json!({"paths": files, "skipImported": true})).unwrap();
+    let read = crate::cmd::real_paths_read_for_tests() - before;
+    let already = r["alreadyImported"].as_array().unwrap();
+    assert_eq!(already.len(), files.len(), "{r}");
+    assert_eq!(already[19]["item"], first, "the first item that holds the file");
+    assert!(read <= 2 * files.len() + 1, "{read} lookups for {} files and as many held items", files.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #2573: New Composition From Footage (`file.import {newComp}`) makes one composition of what
 /// the import made, first file on top, at once or when the background job lands; an import that
 /// made nothing makes no comp.

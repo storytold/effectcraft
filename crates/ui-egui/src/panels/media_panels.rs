@@ -263,7 +263,17 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ctx.request_repaint();
     }
     for (id, p) in actions {
+        run_action(app, &ctx, id, p);
+    }
+}
+
+/// Run what a click on a Media Browser entry asked for. An import runs as the window's other imports do, so a file the
+/// project holds already is shown and not imported again.
+fn run_action(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Value) {
+    if id != "mediaBrowser.import" {
         kit::exec(app, id, p);
+    } else if let Err(e) = crate::menus::invoke(app, ctx, id, p) {
+        app.ui.status = e;
     }
 }
 
