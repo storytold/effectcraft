@@ -2,7 +2,8 @@
 //!
 //! Usage: `effectcraft [--control <port>] [--demo|--empty|--home] [--] [project.ecproj | media files…]`
 //!
-//! An unknown option or a bad port prints an error and exits with status 1 before anything starts.
+//! An unknown option or a bad port prints an error and exits with status 1 before anything starts;
+//! `--help` prints the usage and `--version` the version.
 //!
 //! Without a project the app starts with an empty Untitled Project, as After Effects does;
 //! `--demo` opens the demo project instead (also Help ▸ Open Demo Project).
@@ -108,7 +109,7 @@ fn report_launch_profile_error(error: &str) {
             eprintln!("EffectCraft launch profile: {error}");
             return;
         }
-        file_dialogs::report_error("EffectCraft Nightly", error);
+        file_dialogs::report("EffectCraft Nightly", error, true);
     }
 }
 
@@ -275,6 +276,46 @@ struct Args {
     demo: bool,
     /// Show or skip the Home screen (`--home`), else the Startup preference decides.
     home: Option<bool>,
+    /// Print the usage and exit (`--help`).
+    help: bool,
+}
+
+/// What `--help` prints.
+const USAGE: &str = "\
+Usage: effectcraft [options] [--] [project.ecproj | media files...]
+
+Options:
+  --control <port>  Start the control server on this port (or set EFFECTCRAFT_CONTROL_PORT)
+  --demo            Open the demo project when no project is given
+  --empty           Open an empty project when no project is given (the default)
+  --home            Show the Home screen
+  --help            Print this help
+  --version         Print the version
+  --                Treat everything after this as files
+";
+
+/// Print `text` (to stderr for an error). A Windows release build has no console of its own
+/// (`windows_subsystem = "windows"`): there the text goes to the redirected stream or the console
+/// the app was started from, and only with neither (started from Explorer) to a message box, so
+/// a script never waits for a click.
+fn tell(text: &str, error: bool) {
+    use std::io::Write as _;
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    if !text_reaches_a_console(error) {
+        file_dialogs::report("EffectCraft", text, error);
+        return;
+    }
+    // A closed pipe (`--help | head`) is no reason to panic.
+    let _ = if error { std::io::stderr().write_all(text.as_bytes()) } else { std::io::stdout().write_all(text.as_bytes()) };
+}
+
+/// Whether text printed to stdout (stderr for an error) is seen: the stream is redirected, or the
+/// app attached to the console of the terminal that started it.
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn text_reaches_a_console(error: bool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let stream = if error { std::io::stderr().as_raw_handle() } else { std::io::stdout().as_raw_handle() };
+    !stream.is_null() || winsafe::AttachConsole(winsafe::PidParent::Parent).is_ok()
 }
 
 /// Parse the arguments after the program name; `Ok(None)` for `--version`. `env_port` is
@@ -295,6 +336,7 @@ fn parse_args(args: impl IntoIterator<Item = String>, env_port: Result<String, s
             "--demo" => out.demo = true,
             "--empty" => out.demo = false,
             "--home" => out.home = Some(true),
+            "--help" => return Ok(Some(Args { help: true, ..Args::default() })),
             "--version" => return Ok(None),
             _ => match a.strip_prefix("--control=") {
                 Some(v) => out.control_port = Some(control_port("--control", Some(v))?),
@@ -415,15 +457,19 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
     effectcraft_engine::logging::install_panic_hook();
     // A Nightly session never inherits the stable control port: its profile is driven by the Launcher.
     let env_port = if stable_services() { std::env::var("EFFECTCRAFT_CONTROL_PORT") } else { Err(std::env::VarError::NotPresent) };
-    let Args { control_port, files, demo, home } = match parse_args(arguments.iter().map(|a| a.to_string_lossy().into_owned()), env_port) {
+    let Args { control_port, files, demo, home, .. } = match parse_args(arguments.iter().map(|a| a.to_string_lossy().into_owned()), env_port) {
+        Ok(Some(Args { help: true, .. })) => {
+            tell(USAGE, false);
+            return Ok(());
+        }
         Ok(Some(args)) => args,
         Ok(None) => {
-            println!("effectcraft {}", env!("CARGO_PKG_VERSION"));
+            tell(&format!("effectcraft {}\n", env!("CARGO_PKG_VERSION")), false);
             return Ok(());
         }
         // Before the session log, preferences and the window: nothing has started yet.
         Err(e) => {
-            eprintln!("effectcraft: {e}");
+            tell(&format!("effectcraft: {e}\n"), true);
             std::process::exit(1);
         }
     };

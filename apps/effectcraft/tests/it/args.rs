@@ -74,3 +74,16 @@ fn version_still_prints_with_a_bad_port_variable() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("effectcraft {}\n", env!("CARGO_PKG_VERSION")));
 }
+
+#[test]
+fn help_prints_the_usage_and_exits() {
+    let config = config_dir("help");
+    let out = Command::new(binary()).arg("--help").env("EFFECTCRAFT_CONFIG_DIR", &config).env("EFFECTCRAFT_CONTROL_PORT", "abc").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let usage = String::from_utf8(out.stdout).unwrap();
+    for option in ["--control", "--demo", "--empty", "--home", "--version"] {
+        assert!(usage.contains(option), "{option} is not in the usage:\n{usage}");
+    }
+    assert_eq!(std::fs::read_dir(&config).unwrap().count(), 0, "nothing started");
+    let _ = std::fs::remove_dir_all(&config);
+}

@@ -41,8 +41,9 @@ pub type Asked = (FileDialog, DialogDone);
 /// Say something to a person who may have no console (a Windows release build has none): the one
 /// native message box the app opens. It runs before eframe exists, so it is not a [`guarded`] file
 /// picker; it is here because every `rfd` dialog belongs to this module (#3084).
-pub fn report_error(title: &str, message: &str) {
-    let _ = rfd::MessageDialog::new().set_title(title).set_description(message).set_level(rfd::MessageLevel::Error).set_buttons(rfd::MessageButtons::Ok).show();
+pub fn report(title: &str, message: &str, error: bool) {
+    let level = if error { rfd::MessageLevel::Error } else { rfd::MessageLevel::Info };
+    let _ = rfd::MessageDialog::new().set_title(title).set_description(message).set_level(level).set_buttons(rfd::MessageButtons::Ok).show();
 }
 
 /// Open dialog `what` (its title, for the error) with `open`: on the main thread only, and a
