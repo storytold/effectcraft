@@ -1671,7 +1671,7 @@ mod tests {
         drop(owner);
 
         let mut later = Written::default();
-        let mut out = later.stream(path, true).unwrap();
+        let mut out = later.stream(path, true, false).unwrap();
         out.write_all(b"late").unwrap();
         out.finish().unwrap();
         later.publish(None).unwrap();
