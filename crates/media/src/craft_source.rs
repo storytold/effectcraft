@@ -3366,11 +3366,7 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
         // the decoder's run carries. H.264 sets no minimum picture size: a P picture whose
         // macroblocks are all skipped takes a few bytes, and its slice header still names its PPS.
         mxf::Codec::Avc { .. } => packets(true, 0).map_or(ColorTags::UNSPECIFIED, |run| h264_color(&run)),
-        // The sequence display extension states the colour. A picture without a sequence header of
-        // its own uses the last one before it, and a header without that extension states none.
-        mxf::Codec::Mpeg2 => packets(true, 0)
-            .and_then(|run| run.iter().rev().find_map(|p| craft_video::mpeg2::probe(p))?.colour)
-            .map_or(ColorTags::UNSPECIFIED, |(primaries, transfer, matrix)| ColorTags { primaries, transfer, matrix, full_range: false }),
+        mxf::Codec::Mpeg2 => packets(true, 0).map_or(ColorTags::UNSPECIFIED, |run| mpeg2_color(&run)),
         // A VC-3 header names a matrix at most: the descriptor alone says which transfer was used.
         mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
         _ => return None,
@@ -3383,6 +3379,23 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
         Some(ColorSpace::Rec709) if color.primaries == Primaries::Bt709 => Some((color, descriptor)),
         _ => None,
     }
+}
+
+/// The colour that the sequence display extension states for the first picture in the last of
+/// `run`'s MPEG-2 samples. A decoder goes by the last sequence header before the picture, in its
+/// own sample or an earlier one; a header without that extension states no colour.
+fn mpeg2_color(run: &[Vec<u8>]) -> ColorTags {
+    // ITU-T H.262 table 6-1
+    const SEQUENCE_HEADER: [u8; 4] = [0, 0, 1, 0xb3];
+    const PICTURE: [u8; 4] = [0, 0, 1, 0];
+
+    let Some((sample, before)) = run.split_last() else { return ColorTags::UNSPECIFIED };
+    let head = sample.windows(4).position(|w| w == PICTURE).map_or(&sample[..], |at| &sample[..at]);
+    let sequence = before.iter().map(Vec::as_slice).chain([head]).rev().find_map(|data| {
+        let at = data.windows(4).rposition(|w| w == SEQUENCE_HEADER)?;
+        craft_video::mpeg2::probe(&data[at..])
+    });
+    sequence.and_then(|s| s.colour).map_or(ColorTags::UNSPECIFIED, |(primaries, transfer, matrix)| ColorTags { primaries, transfer, matrix, full_range: false })
 }
 
 /// The colour that the sequence parameter set of the first picture in the last of `run`'s H.264
@@ -5038,14 +5051,15 @@ mod tests {
         let predicted = [0, 0, 1, 0, 0, 0x57, 0xff, 0xfb, 0x80, 0, 0, 1, 0xb5, 0x81, 0x1f, 0xf3, 0x41, 0x80, 0, 0, 1, 1, 0x42, 0x70];
 
         let hlg = ColorInfo { primaries: Primaries::Bt2020, transfer: Transfer::Hlg, matrix: Matrix::Bt2020Ncl, range: Range::Limited };
-        for (name, codes, start, descriptor, expected) in [
-            ("a header that states nothing", None, 0, Label::Rec2020Hlg, hlg),
-            ("a header that states HLG", Some([9, 18, 9]), 0, Label::Rec2020Pq, hlg),
-            ("a P picture after a BT.709 header", Some([1, 1, 1]), 1, Label::Rec2020Hlg, ColorInfo::REC709),
+        let [silent, bt709, states_hlg] = [None, Some([1, 1, 1]), Some([9, 18, 9])].map(sequence);
+        for (name, first, start, descriptor, expected) in [
+            ("a header that states nothing", [&silent[..], &intra].concat(), 0, Label::Rec2020Hlg, hlg),
+            ("a header that states HLG", [&states_hlg[..], &intra].concat(), 0, Label::Rec2020Pq, hlg),
+            ("a P picture after a BT.709 header", [&bt709[..], &intra].concat(), 1, Label::Rec2020Hlg, ColorInfo::REC709),
+            ("the last header before the picture", [&bt709[..], &states_hlg, &intra, &bt709].concat(), 0, Label::Rec2020Pq, hlg),
         ] {
-            let intra = [&sequence(codes)[..], &intra].concat();
             // The writer has no MPEG-2 coding: the parsed track says what its samples hold.
-            let bytes = mxf_color_fixture(PictureCoding::Avc { profile_idc: 100, intra: false }, (16, 16), descriptor, &[&intra, &predicted]);
+            let bytes = mxf_color_fixture(PictureCoding::Avc { profile_idc: 100, intra: false }, (16, 16), descriptor, &[&first, &predicted]);
             let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
             file.tracks[0].codec = mxf::Codec::Mpeg2;
             file.tracks[0].start_position = start;
