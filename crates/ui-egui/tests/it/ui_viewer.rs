@@ -926,6 +926,47 @@ fn tool_creates_mask_draws_a_mask_on_the_selected_shape_layer() {
     assert_eq!(layer.props.sub("contents").unwrap().groups().count(), 1, "no new shape");
 }
 
+/// A mask dragged on a turned, unevenly scaled layer is the shape that the drag outlined in the
+/// composition: its points and its curves, not a box around two of its corners in the layer.
+#[test]
+fn a_mask_drawn_on_a_rotated_layer_is_the_shape_that_was_dragged() {
+    use effectcraft_engine::render::EvalCtx;
+    for (tool, kind) in [(Tool::Rectangle, "rect"), (Tool::Ellipse, "ellipse")] {
+        let mut h = harness();
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Turned", "color": "#208040", "width": 300, "height": 300})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/rotation", "value": 45})).unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/scale", "value": [100, 60]})).unwrap();
+        h.state_mut().ui.tool = tool;
+        h.run_steps(2);
+        let (a, b) = (screen(&h, [260.0, 140.0]), screen(&h, [380.0, 220.0]));
+        drag(&mut h, a, b);
+
+        let s = &h.state().session;
+        let (cid, comp) = (s.active_comp_id().unwrap(), s.active_comp().unwrap());
+        let layer = comp.layer(LayerId(l)).unwrap();
+        let path = layer.masks().unwrap().groups().next().expect("a mask").get("path").unwrap().value.as_path().unwrap().clone();
+        let m = EvalCtx::new(&s.project, cid, comp, s.time()).layer_to_comp(layer).0;
+        let in_comp = |p: [f64; 2]| {
+            let q = m.apply(effectcraft_engine::geom::vec2(p[0], p[1]));
+            [q.x, q.y]
+        };
+        let drawn = effectcraft_engine::commands::shape_tool::mask_path(kind, [320.0, 180.0], [120.0, 80.0]).unwrap();
+        assert!(path.closed);
+        assert_eq!(path.vertices.len(), drawn.vertices.len(), "{kind}");
+        let points = |p: &effectcraft_engine::keyframe::ShapePath, to: &dyn Fn([f64; 2]) -> [f64; 2]| -> Vec<[f64; 2]> {
+            (0..p.vertices.len())
+                .flat_map(|i| [[0.0; 2], p.in_tangents[i], p.out_tangents[i]].map(|t| to([p.vertices[i][0] + t[0], p.vertices[i][1] + t[1]])))
+                .collect()
+        };
+        for (got, want) in points(&path, &in_comp).iter().zip(points(&drawn, &|p| p)) {
+            // The drag's ends are screen points, so they can be a pixel off.
+            assert!((got[0] - want[0]).hypot(got[1] - want[1]) < 1.5, "{kind}: {got:?} is not at {want:?}");
+        }
+        assert!(s.state.selected_vertices.is_empty(), "no point of it is selected");
+    }
+}
+
 // ---- the shape tools' drag ghost
 
 /// Run frames until the viewer's background frame has landed, so the comp is painted (and not

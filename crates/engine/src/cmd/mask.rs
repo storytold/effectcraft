@@ -146,7 +146,8 @@ fn edit_path_counted<T>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(
     })
 }
 
-/// Pen tool: a new (open by default) mask from points.
+/// Pen tool: a new (open by default) mask from points, its last point selected unless `select` is
+/// false (the shape tools' masks).
 fn new_mask(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, "mask.new")?;
     let v = pts(p.get("vertices"));
@@ -161,6 +162,7 @@ fn new_mask(s: &mut Session, p: &Value) -> Result<Value> {
     let path = ShapePath { vertices: v, in_tangents: ins, out_tangents: outs, closed: b_p(p, "closed").unwrap_or(false), feather: Vec::new() };
     let mode = str_p(p, "mode").and_then(MaskMode::from_name).unwrap_or(MaskMode::Add);
     let cycle = s.prefs.appearance.cycle_mask_colors;
+    let select = b_p(p, "select").unwrap_or(true);
     let uid = s.edit("New Mask", None, |proj, st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
@@ -170,7 +172,9 @@ fn new_mask(s: &mut Session, p: &Value) -> Result<Value> {
         let uid = g.uid;
         masks.children.push(g.into());
         proj.next_id = next;
-        st.selected_vertices = vec![VertexRef { layer: lid, mask: uid, index: n - 1 }];
+        if select {
+            st.selected_vertices = vec![VertexRef { layer: lid, mask: uid, index: n - 1 }];
+        }
         Ok(uid)
     })?;
     s.events.push(crate::Event::Frontend {
@@ -767,7 +771,15 @@ fn remove_masks(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("mask.new", "New Mask from Points", [], None, "{layer?, vertices: [[x,y]…], inTangents?, outTangents?, closed?, mode?}", has_layers, new_mask),
+        cmd!(
+            "mask.new",
+            "New Mask from Points",
+            [],
+            None,
+            "{layer?, vertices: [[x,y]…], inTangents?, outTangents?, closed?, mode?, select? (its last point; default true)}",
+            has_layers,
+            new_mask
+        ),
         cmd!("mask.addVertex", "Add Mask Vertex", [], None, "{layer?, mask, point: [x,y], in?, out?, index?}", has_layers, add_vertex),
         cmd!("mask.setVertex", "Set Mask Vertex", [], None, "{layer?, mask, index, point?, in?, out?, merge?}", has_layers, set_vertex),
         cmd!("mask.setClosed", "Closed", [], None, "{layer?, mask, closed?}", has_layers, set_closed),
