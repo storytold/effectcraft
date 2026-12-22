@@ -983,7 +983,12 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     // rollback records each destination's original state exactly once.
     plan.reverse();
     let mut seen = std::collections::HashSet::new();
-    plan.retain(|(_, out, _)| seen.insert(out.clone()));
+    // Case-insensitive file systems (Windows, default macOS) alias `A.png` and `a.png`.
+    let key = |out: &std::path::Path| {
+        let s = out.to_string_lossy().into_owned();
+        if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
+    };
+    plan.retain(|(_, out, _)| seen.insert(key(out)));
     plan.reverse();
     // A symbolic link anywhere on the way to any destination refuses the whole import before
     // anything is written (#2121).
@@ -1019,13 +1024,19 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
             } else if before.is_none() {
                 let _ = std::fs::remove_file(&out);
             }
+            let mut rollback = vec![];
             for f in &created {
-                let _ = std::fs::remove_file(f);
+                if let Err(e) = std::fs::remove_file(f) {
+                    rollback.push(format!("could not remove {}: {e}", f.display()));
+                }
             }
             for (f, b) in overwritten.iter().rev() {
-                let _ = s.services.write_file(&f.to_string_lossy(), b);
+                if let Err(e) = s.services.write_file(&f.to_string_lossy(), b) {
+                    rollback.push(format!("could not restore {}: {e}", f.display()));
+                }
             }
-            return Err(bad(C, format!("cannot extract `{k}` to {}: {e}", out.display())));
+            let rollback = if rollback.is_empty() { String::new() } else { format!("; rollback incomplete: {}", rollback.join("; ")) };
+            return Err(bad(C, format!("cannot extract `{k}` to {}: {e}{rollback}", out.display())));
         }
         match original {
             Some(b) => overwritten.push((out.clone(), b)),

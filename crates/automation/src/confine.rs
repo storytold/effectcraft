@@ -565,7 +565,9 @@ impl Confinement {
             }
             // A template with nothing to extract only needs to be readable.
             Lookup::TemplateMedia(path) => {
-                if found.get("mediaFiles").and_then(Value::as_u64).unwrap_or(0) == 0 {
+                // Fail closed: only an explicit zero means nothing is extracted. A missing or
+                // invalid count (an older connected app) must not skip the write check.
+                if found.get("mediaFiles").and_then(Value::as_u64) == Some(0) {
                     return Ok(());
                 }
                 match found.get("mediaFolder").and_then(Value::as_str) {
