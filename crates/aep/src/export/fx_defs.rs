@@ -808,14 +808,16 @@ mod tests {
         }
     }
 
-    /// #1943: scripts find a parameter, and the groups that it is in, by the numbers recorded here.
-    /// Of a parameter that the importer doesn't read, the recorded type is compared.
+    /// #1943: scripts find a parameter, and the groups that it is in, by the numbers recorded here,
+    /// each by its own. Of a parameter that the importer doesn't read, the recorded type is compared.
     #[test]
     fn scripts_number_effect_parameters_as_recorded() {
         let mut wrong = Vec::new();
         for fx in FX_DEFS {
             // (scripts call some of the effects by our id)
             let Some(map) = by_match_name(fx.match_name).filter(|map| effectcraft_project::matchnames::effect(map.effect) == fx.match_name) else { continue };
+            // The parameter or group that has a name.
+            let mut named = std::collections::HashMap::new();
             for ps in &effectcraft_effects::find(map.effect).unwrap().params {
                 let names = script_names(map.effect, ps.id);
                 let right = if let Some(pm) = map.params.iter().find(|pm| pm.target == ps.id) {
@@ -834,7 +836,9 @@ mod tests {
                     let (last, groups) = names.split_last().unwrap();
                     code(last).is_none_or(|c| codes(ps).contains(&c)) && groups.iter().all(|g| code(g).is_none_or(|c| c == 13))
                 };
-                if !right {
+                let ids = ps.id.match_indices('/').map(|(end, _)| &ps.id[..end]).chain([ps.id]);
+                let own = names.iter().zip(ids).all(|(name, id)| *named.entry(name.clone()).or_insert(id) == id);
+                if !right || !own {
                     wrong.push(format!("{} {}: {names:?}", map.effect, ps.id));
                 }
             }
