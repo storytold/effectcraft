@@ -3137,13 +3137,14 @@ fn hiding_the_pins_ends_a_puppet_drag_or_recording() {
 }
 
 /// Another comp opened during a recording (a script or agent may do that between two frames) ends
-/// it, with the pins hidden at the same time or not: the recorded comp goes back to where it
-/// began, and the one opened keeps its time, also when it nests the recorded one and the two are
-/// kept in sync. A comp that has the recorded one's id but not its pin keeps its time too.
+/// it, with the pins hidden at the same time or not. The comps it moved the time of (the recorded
+/// one, and the one opened, which nests it and is kept in sync) go back to where they were, also
+/// when the pin is gone. One whose time was moved since keeps it, and so does another comp that
+/// has the recorded one's id.
 #[test]
 fn a_recording_ends_when_another_comp_is_opened() {
     use effectcraft_engine::time::Tick;
-    for (hide, replaced) in [(true, false), (false, false), (false, true)] {
+    for case in ["pins hidden too", "both seen", "time moved there", "pin deleted", "comp replaced"] {
         let (mut h, id, _) = puppet_harness();
         let s = &mut h.state_mut().session;
         assert!(s.prefs.general.sync_time_related_items);
@@ -3155,7 +3156,7 @@ fn a_recording_ends_when_another_comp_is_opened() {
         s.open_comp(main);
         h.state_mut().ui.tool = Tool::Puppet;
         h.run_steps(3);
-        let began = h.state().session.time_of(main);
+        let (began, other_began) = (h.state().session.time_of(main), h.state().session.time_of(other));
         let pin = drawn_pins(&h)[0];
         let keys = pin_keys(&h, id, pin);
         let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
@@ -3169,33 +3170,37 @@ fn a_recording_ends_when_another_comp_is_opened() {
             h.step();
         }
         assert_ne!(h.state().session.time_of(main), began, "recording");
+        assert_ne!(h.state().session.time_of(other), other_began, "in sync");
         let s = &mut h.state_mut().session;
-        if hide {
-            s.execute("puppet.mesh", json!({"showPins": false})).unwrap();
-        }
+        let moved = Tick::from_seconds_f64(2.0);
+        let (mut back, mut kept) = (began, other_began);
         s.open_comp(other);
-        s.state.times.insert(other, Tick::from_seconds_f64(2.0));
-        let kept = s.time_of(other);
-        let mut back = began;
-        if replaced {
-            back = Tick::from_seconds_f64(1.0);
-            let project = std::sync::Arc::make_mut(&mut s.project);
-            project.comp_mut(main).unwrap().layers.clear();
-            s.state.times.insert(main, back);
+        match case {
+            "pins hidden too" => drop(s.execute("puppet.mesh", json!({"showPins": false})).unwrap()),
+            "time moved there" => {
+                kept = moved;
+                s.state.times.insert(other, moved);
+            }
+            "pin deleted" => drop(s.execute("puppet.removePin", json!({"comp": main.0, "layer": id, "pin": pin})).unwrap()),
+            "comp replaced" => {
+                back = moved;
+                std::sync::Arc::make_mut(&mut s.project).comp_mut(main).unwrap().layers.clear();
+                s.state.times.insert(main, moved);
+            }
+            _ => {}
         }
         let end = at + vec2(60.0, 0.0);
         h.event(Event::PointerMoved(end));
         h.step();
         h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
         h.run_steps(2);
-        assert_eq!(h.state().session.time_of(other), kept, "hide {hide}: the comp opened keeps its time");
-        assert_eq!(h.state().session.time_of(main), back, "hide {hide}, replaced {replaced}: the recorded comp goes back, another keeps its time");
-        assert!(!h.state().ui.status.is_empty(), "hide {hide}: says why");
-        if replaced {
-            continue;
+        assert_eq!(h.state().session.time_of(other), kept, "{case}: the comp opened goes back, or keeps the time it was given");
+        assert_eq!(h.state().session.time_of(main), back, "{case}: so does the recorded one");
+        assert!(!h.state().ui.status.is_empty(), "{case}: says why");
+        if !matches!(case, "pin deleted" | "comp replaced") {
+            h.state_mut().session.open_comp(main);
+            assert_eq!(pin_keys(&h, id, pin), keys, "{case}: nothing recorded");
         }
-        h.state_mut().session.open_comp(main);
-        assert_eq!(pin_keys(&h, id, pin), keys, "hide {hide}: nothing recorded");
     }
 }
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
@@ -163,12 +165,18 @@ impl Session {
         commands::text_edit::after_external_change(self, edited.as_ref());
     }
 
-    /// Put `comp`'s current time back to `t`, or its last frame when it has become shorter. Unlike
-    /// [`Session::set_time_of`], the comps nested with it keep theirs: nobody moved the time.
-    pub fn restore_time_of(&mut self, c: ItemId, t: Tick) {
-        if let Some(comp) = self.project.comp(c) {
-            let t = comp_frame_at(comp, t);
-            self.state.times.insert(c, t);
+    /// Take back a run of time changes that found the comps' current times at `before` and `left`
+    /// them there: each goes back (to its last frame when it has become shorter). One that is
+    /// somewhere else by now was moved since, or is another comp with a reused id: it keeps its time.
+    pub fn restore_times(&mut self, before: &BTreeMap<ItemId, Tick>, left: &BTreeMap<ItemId, Tick>) {
+        for (c, was) in left {
+            let to = before.get(c).copied().unwrap_or(Tick::ZERO);
+            if let Some(comp) = self.project.comp(*c).filter(|_| to != *was)
+                && comp_frame_at(comp, self.time_of(*c)) == comp_frame_at(comp, *was)
+            {
+                let to = comp_frame_at(comp, to);
+                self.state.times.insert(*c, to);
+            }
         }
     }
 
