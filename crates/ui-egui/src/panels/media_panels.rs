@@ -284,8 +284,9 @@ fn rows_of(v: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// An editable comment field; returns the edited text when it changes.
-fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> Option<String> {
+/// An editable comment field; returns the edited text when it changes, and the bottom of the
+/// field as drawn (it grows with a long comment, past the `r` it starts in).
+fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> (Option<String>, f32) {
     let key = egui::Id::unique(("meta-comment", id));
     let mut buf: String = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| text.to_string());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
@@ -295,7 +296,7 @@ fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> Option<Str
     } else {
         ui.data_mut(|d| d.remove::<String>(key));
     }
-    (resp.lost_focus() && buf != text).then_some(buf)
+    ((resp.lost_focus() && buf != text).then_some(buf), resp.rect.max.y)
 }
 
 pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
@@ -304,6 +305,8 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 
     p.rect_filled(rect, 0.0, t.panel_bg);
     let Ok(v) = app.session.execute("item.metadata", json!({})) else { return rect.min.y };
     let mut y = rect.min.y + 8.0;
+    // Where the comment fields end, which can be past the rows after them.
+    let mut fields_end = y;
     let x0 = rect.min.x + 12.0;
     let xv = x0 + 120.0;
     let section = |p: &egui::Painter, y: &mut f32, title: &str| {
@@ -317,7 +320,9 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 
         kit::label(ui, pos2(x0, y), "Comment", &t);
         let r = Rect::from_min_size(pos2(xv, y), vec2((rect.max.x - xv - 12.0).max(80.0), 40.0));
         app.auto.add("metadata.itemComment", r, item["comment"].as_str().unwrap_or(""));
-        if let Some(c) = comment_field(ui, r, &format!("item{id}"), item["comment"].as_str().unwrap_or("")) {
+        let (edited, bottom) = comment_field(ui, r, &format!("item{id}"), item["comment"].as_str().unwrap_or(""));
+        fields_end = fields_end.max(bottom);
+        if let Some(c) = edited {
             kit::exec(app, "project.setComment", json!({"items": [id], "comment": c}));
         }
         y += 48.0;
@@ -340,7 +345,9 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 
     kit::label(ui, pos2(x0, y), "Comment", &t);
     let r = Rect::from_min_size(pos2(xv, y), vec2((rect.max.x - xv - 12.0).max(80.0), 40.0));
     app.auto.add("metadata.projectComment", r, proj["comment"].as_str().unwrap_or(""));
-    if let Some(c) = comment_field(ui, r, "project", proj["comment"].as_str().unwrap_or("")) {
+    let (edited, bottom) = comment_field(ui, r, "project", proj["comment"].as_str().unwrap_or(""));
+    fields_end = fields_end.max(bottom);
+    if let Some(c) = edited {
         kit::exec(app, "project.setProjectComment", json!({"comment": c}));
     }
     y += 48.0;
@@ -349,7 +356,7 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 
         p.text(pos2(xv, y + 8.0), Align2::LEFT_CENTER, &val, Tokens::ui(11.5), t.text);
         y += 18.0;
     }
-    y
+    y.max(fields_end)
 }
 
 pub fn progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {

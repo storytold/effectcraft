@@ -324,10 +324,36 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         let bar = rect(h, id);
         click_at(h, pos2(bar.center().x, bar.min.y + 2.0));
         assert_eq!(scrolled(h, id).0, 0.0, "{id}: at the top");
+        // The last control of Tracker, to see that the rows move and not only the bar's value.
+        let last = (id == "tracker.scroll").then_some("tracker.apply");
+        let last_at_top = last.map(|key| rect(h, key).min.y);
         drag(h, pos2(bar.center().x, bar.min.y + 6.0), pos2(bar.center().x, bar.max.y + 40.0));
         let end = scrolled(h, id).0;
         assert!((end - max).abs() < 0.01, "{id}: dragged to the end: {end} of {max}");
+        if let (Some(key), Some(top)) = (last, last_at_top) {
+            h.run_steps(2);
+            let moved = top - rect(h, key).min.y;
+            assert!((moved - end).abs() < 0.5, "{key} moves up with the rows: {moved} for a scroll of {end}");
+        }
     }
+}
+
+/// The project comment field of Metadata grows with its text, and the panel scrolls to its end
+/// even when it is taller than the rows after it.
+#[test]
+fn metadata_scrolls_to_the_end_of_a_long_comment() {
+    use effectcraft_ui_egui::dock::PanelKind;
+    let mut h = harness(1200.0, 240.0);
+    // 100 lines, each a text line (at least 10 points) tall: the field is over 1000 points tall,
+    // far more than the 18 points a row of the project after it takes.
+    let comment = (0..100).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    h.state_mut().session.execute("project.setProjectComment", json!({"comment": comment})).unwrap();
+    let app = h.state_mut();
+    app.show_panel(PanelKind::Metadata);
+    app.ui.maximized = Some(PanelKind::Metadata);
+    h.run_steps(3);
+    let (_, max) = scrolled(&h, "metadata.scroll");
+    assert!(max >= 1000.0 - 240.0, "the extent reaches the end of the field: {max}");
 }
 
 /// A window of `height` with one `panel` maximized, with rows to fill it: effects on the selected
