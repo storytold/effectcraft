@@ -59,7 +59,8 @@ fn ime_revision_allocation_stops_at_exhaustion_without_reusing_a_stamp() {
     assert_eq!(counter.load(Relaxed), u64::MAX);
 }
 
-use super::{CommandSpec, b_p, bad, comp_id, layer_mut, resolve_layer, str_p};
+use super::layer::create::text_range_p;
+use super::{CommandSpec, always, b_p, bad, comp_id, layer_mut, resolve_layer, str_p, uint_of, uint_p};
 use crate::{EditorState, EngineError, Result, Session, cmd};
 
 /// An on-canvas text editing session.
@@ -281,7 +282,7 @@ fn session_on(s: &mut Session, lid: LayerId) -> TextEdit {
         _ => {
             let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
             let e = TextEdit { layer: lid, anchor: n, caret: n, session: next_edit_session(), ..Default::default() };
-            s.state.selected_layers = vec![lid];
+            super::layer::set_layers(&mut s.state, vec![lid]);
             s.state.text_edit = Some(e.clone());
             e
         }
@@ -296,6 +297,17 @@ pub(crate) fn edit_doc(
     merge: Option<&str>,
     lid: LayerId,
     f: impl FnOnce(&mut TextDoc, &mut EditorState) -> Result<()>,
+) -> Result<()> {
+    let mut f = Some(f);
+    edit_doc_inner(s, label, merge, lid, &mut |doc, st| f.take().map_or(Ok(()), |f| f(doc, st)))
+}
+
+fn edit_doc_inner(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    lid: LayerId,
+    f: &mut dyn FnMut(&mut TextDoc, &mut EditorState) -> Result<()>,
 ) -> Result<()> {
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
     let t = s.time();
@@ -334,13 +346,6 @@ pub(crate) fn edit_doc(
     Ok(())
 }
 
-fn range_p(p: &Value) -> Option<std::ops::Range<usize>> {
-    let a = p.get("range")?.as_array()?;
-    let g = |i: usize| a.get(i).and_then(Value::as_u64).map(|x| x as usize);
-    let (x, y) = (g(0)?, g(1).or(g(0))?);
-    Some(x.min(y)..x.max(y))
-}
-
 fn state_json(s: &Session) -> Value {
     match &s.state.text_edit {
         Some(e) => json!({"layer": e.layer.0, "anchor": e.anchor, "caret": e.caret, "start": e.range().start, "end": e.range().end}),
@@ -352,19 +357,23 @@ fn state_json(s: &Session) -> Value {
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let lid = target(s, p, "text.edit")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
+    let caret = uint_p(p, "caret")?;
     let (anchor, caret) = match p.get("select") {
         Some(Value::Array(a)) => {
-            let g = |i: usize| a.get(i).and_then(Value::as_u64).map_or(n, |x| (x as usize).min(n));
-            (g(0), g(1))
+            let g = |i: usize| -> Result<usize> { Ok(uint_of(a.get(i), "select")?.map_or(n, |x| x.min(n as u64) as usize)) };
+            (g(0)?, g(1)?)
         }
         Some(Value::String(x)) if x == "none" => (n, n),
-        _ => match p.get("caret").and_then(Value::as_u64) {
-            Some(c) => ((c as usize).min(n), (c as usize).min(n)),
+        _ => match caret {
+            Some(c) => {
+                let c = c.min(n as u64) as usize;
+                (c, c)
+            }
             None => (0, n),
         },
     };
     let created = b_p(p, "created").unwrap_or(false);
-    s.state.selected_layers = vec![lid];
+    super::layer::set_layers(&mut s.state, vec![lid]);
     s.state.text_edit = Some(TextEdit { layer: lid, anchor, caret, created, session: next_edit_session(), ..Default::default() });
     s.bump();
     Ok(state_json(s))
@@ -386,9 +395,8 @@ pub(crate) fn end_edit(s: &mut Session, _: &Value) -> Result<Value> {
 fn set_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let lid = target(s, p, "text.setSelection")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
-    let mut e = session_on(s, lid);
-    let g = |k: &str| p.get(k).and_then(Value::as_u64).map(|x| (x as usize).min(n));
-    let (a, c) = match (g("start").or(g("anchor")), g("end").or(g("caret"))) {
+    let g = |k: &str| -> Result<Option<usize>> { Ok(uint_p(p, k)?.map(|x| x.min(n as u64) as usize)) };
+    let (a, c) = match (g("start")?.or(g("anchor")?), g("end")?.or(g("caret")?)) {
         (Some(a), Some(c)) => (a, c),
         (Some(a), None) | (None, Some(a)) => (a, a),
         (None, None) => match str_p(p, "select") {
@@ -396,6 +404,7 @@ fn set_selection(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad("text.setSelection", "give start/end (or anchor/caret), or select: \"all\"")),
         },
     };
+    let mut e = session_on(s, lid);
     if (e.anchor, e.caret) != (a, c) {
         e.pending = None;
     }
@@ -472,7 +481,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let lid = target(s, p, "text.insert")?;
     let text = str_p(p, "text").ok_or_else(|| bad("text.insert", "give text"))?.replace("\r\n", "\n").replace('\r', "\n");
     let e = session_on(s, lid);
-    let r = range_p(p).unwrap_or_else(|| e.range());
+    let r = text_range_p(p).unwrap_or_else(|| e.range());
     let pending = e.pending.clone();
     let merge = str_p(p, "merge").map(str::to_string);
     edit_doc(s, "Edit Text", merge.as_deref(), lid, |doc, st| {
@@ -499,7 +508,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let n = doc.char_len();
     let forward = str_p(p, "direction") == Some("forward");
     let word = b_p(p, "word").unwrap_or(false);
-    let r = match range_p(p) {
+    let r = match text_range_p(p) {
         Some(r) => r.start.min(n)..r.end.min(n),
         None if !e.is_empty() => e.range(),
         None if forward => e.caret..if word { effectcraft_keyframe::text_doc::word_right(&doc.text, e.caret) } else { (e.caret + 1).min(n) },
@@ -555,8 +564,8 @@ fn delete_surrounding(s: &mut Session, p: &Value) -> Result<Value> {
         Some(e) if e.layer == lid => e.clone(),
         _ => return Err(bad("text.deleteSurrounding", "not editing this text layer")),
     };
-    let count = |k: &str| p.get(k).and_then(Value::as_u64).map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
-    let (before_count, after_count) = (count("before"), count("after"));
+    let count = |k: &str| -> Result<usize> { Ok(uint_p(p, k)?.map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX))) };
+    let (before_count, after_count) = (count("before")?, count("after")?);
     let bytes = b_p(p, "bytes").unwrap_or(false);
     let merge = str_p(p, "merge").map(str::to_string);
     edit_doc(s, "Edit Text", merge.as_deref(), lid, |doc, st| {
@@ -903,10 +912,6 @@ pub fn fonts(_s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"count": list.len(), "families": list, "added": added}))
 }
 
-fn always_ok(_: &Session) -> std::result::Result<(), String> {
-    Ok(())
-}
-
 fn editing(s: &Session) -> std::result::Result<(), String> {
     if s.state.text_edit.is_some() { Ok(()) } else { Err("not editing text".into()) }
 }
@@ -924,14 +929,14 @@ pub fn specs() -> Vec<CommandSpec> {
             editing_or_text_layer,
             edit
         ),
-        cmd!("text.endEdit", "Exit Text Editing", [], None, "{}", always_ok, end_edit),
+        cmd!("text.endEdit", "Exit Text Editing", [], None, "{}", always, end_edit),
         cmd!(
             "text.fontFeatures",
             "OpenType Features",
             [],
             None,
             "{layer?, font?, style?} → {family, style, features: [tags], options: {smallCaps, superscript, stylisticSets: [n], fractions, …}} (what the font sets with its own glyphs)",
-            always_ok,
+            always,
             font_features
         ),
         cmd!(
@@ -940,7 +945,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{query?, variable?, rescan?} → {count, families: [{family, styles, origin: bundled|system|user, variable, nativeName?}], added} (variable: only variable fonts; rescan picks up fonts installed since launch)",
-            always_ok,
+            always,
             fonts
         ),
         cmd!(
@@ -999,9 +1004,4 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_formatting
         ),
     ]
-}
-
-/// Whether a layer is being edited (for the Character / Paragraph panels).
-pub fn editing_layer(s: &Session) -> Option<LayerId> {
-    s.state.text_edit.as_ref().map(|e| e.layer)
 }

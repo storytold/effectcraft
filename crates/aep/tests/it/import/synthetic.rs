@@ -8,18 +8,13 @@
 //! change made to what After Effects wrote is that the one `Utf8` chunk holding an embedded
 //! colour profile was replaced by `{}`.
 
+use crate::import::helpers::visit;
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
 use effectcraft_project::{FootageKind, ItemKind, Project};
+use effectcraft_time::{TICKS_PER_SECOND, Tick};
 
 const SYNTHETIC: &[u8] = include_bytes!("../../fixtures/synthetic.aep");
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
-}
 
 /// The project with `edit` applied to every chunk.
 fn mutate(edit: &mut dyn FnMut(&mut Chunk<'_>)) -> Vec<u8> {
@@ -323,6 +318,30 @@ fn a_folder_without_its_contents_list_is_reported() {
     };
     assert_eq!(removed, 1, "the synthetic project has one empty folder");
     reported_and_refused(&bytes, LossCategory::DamagedData, "contents list is missing");
+}
+
+/// The composition's duration is the `u32` at `cdta` byte 44 over the `u32` at byte 48, which
+/// need not be the composition's time scale (25 600 here): 720 / 24 is 30 s, not 720 / 25 600 s
+/// (#4502). A zero denominator falls back to the time scale.
+#[test]
+fn a_composition_duration_is_counted_in_its_own_denominator() {
+    let duration = |num: u32, den: u32| {
+        let bytes = mutate(&mut |c| {
+            if c.id == *b"cdta" {
+                set_data(c, 44, &num.to_be_bytes());
+                set_data(c, 48, &den.to_be_bytes());
+            }
+        });
+        let (p, r) = run(&bytes, true);
+        r.unwrap();
+        let comp = p.items.values().find_map(|i| if let ItemKind::Comp(c) = &i.kind { Some(c.clone()) } else { None }).expect("the composition");
+        (comp.duration, comp.work_area)
+    };
+    let seconds = |s: i64| Tick(s * TICKS_PER_SECOND);
+    assert_eq!(duration(720, 24), (seconds(30), (Tick::ZERO, seconds(30))), "720 / 24");
+    assert_eq!(duration(7_035_999, 48_000).0, Tick(7_035_999 * (TICKS_PER_SECOND / 48_000)), "7 035 999 / 48 000");
+    assert_eq!(duration(51_200, 25_600).0, seconds(2), "the time scale as the denominator");
+    assert_eq!(duration(51_200, 0).0, seconds(2), "no denominator");
 }
 
 #[test]
@@ -843,46 +862,109 @@ fn a_default_state_colour_record_holds_the_value() {
     assert_ne!(colour(&default_state), colour(&unchanged), "the recorded colour, not the default");
 }
 
-/// #3087: an expression on Orientation arrives with the stored value, as on any property; it was
-/// dropped together with the value and reported as "not decoded".
-#[test]
-fn an_orientation_expression_is_imported_with_its_value() {
-    let bytes = mutate(&mut |c| {
-        if !c.is_list(b"otst") {
+/// The project with its png item made one layer of a Photoshop file `art.psd`: the `opti` of
+/// docs/aep-format.md 3.3 (tag `8BPS`, the layer index at 14, a 1000 x 1000 document at 32 and 36,
+/// its bounds at 78-94, its name at 344) and the item `size` big.
+fn as_psd_layer(index: i32, bounds: [i32; 4], name: &str, size: (u32, u32)) -> Vec<u8> {
+    let mut opti = vec![0u8; 602];
+    opti[..4].copy_from_slice(b"8BPS");
+    opti[14..18].copy_from_slice(&index.to_be_bytes());
+    opti[32..36].copy_from_slice(&1000u32.to_le_bytes());
+    opti[36..40].copy_from_slice(&1000u32.to_le_bytes());
+    for (i, v) in bounds.iter().enumerate() {
+        opti[78 + 4 * i..82 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    opti[344..344 + name.len()].copy_from_slice(name.as_bytes());
+    let alias = br#"{"fullpath":"C:\\x\\art.psd","platform":1,"target_is_folder":false}"#.to_vec();
+    mutate(&mut |c| {
+        if !c.is_list(b"Pin ") {
             return;
         }
-        for child in c.children_mut() {
-            if child.is_list(b"tdbs") {
-                let Body::List { children, .. } = &mut child.body else { continue };
-                for k in children.iter_mut() {
-                    if k.is(b"tdsb") {
-                        set_data(k, 0, &1u32.to_be_bytes());
-                    } else if k.is(b"tdb4") {
-                        set_data(k, 120, &[1]);
-                    }
-                }
-                children.push(Chunk::data(*b"Utf8", b"[0, time * 90, 0]".to_vec()));
-            } else if child.is_list(b"otky") {
-                for k in child.children_mut() {
-                    let degrees: Vec<u8> = [10.0f64, 20.0, 30.0].iter().flat_map(|d| d.to_be_bytes()).collect();
-                    set_data(k, 0, &degrees);
-                }
+        let Body::List { children, .. } = &mut c.body else { return };
+        if !children.iter().any(|k| k.is(b"opti") && k.bytes().is_some_and(|d| d.get(..4) == Some(&b"png!"[..]))) {
+            return;
+        }
+        // No sequence naming between the alias and the `opti`.
+        children.retain(|k| k.is(b"sspc") || k.is(b"opti") || k.is_list(b"Als2"));
+        for k in children.iter_mut() {
+            if k.is(b"opti") {
+                k.body = Body::Data(opti.clone().into());
+            } else if k.is(b"sspc") {
+                set_data(k, 30, &size.0.to_be_bytes());
+                set_data(k, 34, &size.1.to_be_bytes());
             }
         }
-    });
-    let (p, r) = run(&bytes, true);
-    assert_eq!(losses(&r.unwrap(), LossCategory::TransformProperties), Vec::<String>::new());
-    let mut seen = 0;
-    for item in p.items.values() {
-        let ItemKind::Comp(c) = &item.kind else { continue };
-        for layer in &c.layers {
-            let Some(o) = layer.transform().and_then(|t| t.prop("orientation")).filter(|o| o.expr.is_some()) else { continue };
-            assert_eq!(o.value, effectcraft_keyframe::Value::Vec3([10.0, 20.0, 30.0]), "{}", layer.name);
-            assert_eq!(o.expr.as_ref().map(|e| (e.text.as_str(), e.enabled)), Some(("[0, time * 90, 0]", true)), "{}", layer.name);
-            seen += 1;
-        }
+        visit(children, &mut |k| {
+            if k.is(b"alas") {
+                k.body = Body::Data(alias.clone().into());
+            }
+        });
+    })
+}
+
+/// #3087: an item made from one layer of a Photoshop file shows that layer, named
+/// `<layer>/<file>`; it showed the whole document, named after the file. Item as big as the layer:
+/// Retain Layer Sizes; as big as the document: the layer on the document.
+#[test]
+fn a_photoshop_layer_item_shows_its_layer() {
+    for (size, layer_size) in [((48, 15), true), ((1000, 1000), false)] {
+        let (p, r) = run(&as_psd_layer(7, [749, 800, 764, 848], "Tëst", size), true);
+        r.unwrap();
+        let (name, f) = p.items.values().find_map(|i| if let ItemKind::Footage(f) = &i.kind { Some((i.name.clone(), f.clone())) } else { None }).unwrap();
+        assert_eq!(name, "Tëst/art.psd");
+        let l = f.layer.expect("the layer");
+        assert_eq!((l.index, l.name.as_str(), l.layer_size, (f.width, f.height)), (7, "Tëst", layer_size, size));
     }
-    assert!(seen > 0);
+}
+
+/// A layer as big as the document but off its corner fits both framings: shown at its own bounds
+/// and reported. One at the corner, or bigger than the document, reads one way and is not. An item
+/// as big as neither is shown on the document and reported.
+#[test]
+fn a_photoshop_layer_as_big_as_the_document_off_its_corner_is_reported() {
+    let framing = |bounds, size| {
+        let (p, r) = run(&as_psd_layer(3, bounds, "Moved", size), true);
+        let found = losses(&r.unwrap(), LossCategory::UnsupportedItems);
+        let said = |what: &str| found.iter().any(|d| d.contains("'Moved/art.psd'") && d.contains(what));
+        (the_footage(&p).layer.map(|l| l.layer_size), said("as big as the document"), said("neither the Photoshop layer's size"))
+    };
+    assert_eq!(framing([5, 10, 1005, 1010], (1000, 1000)), (Some(true), true, false));
+    assert_eq!(framing([0, 0, 1000, 1000], (1000, 1000)), (Some(true), false, false));
+    assert_eq!(framing([9, -346, 1083, 1086], (1432, 1074)), (Some(true), false, false));
+    assert_eq!(framing([749, 800, 764, 848], (1000, 1000)), (Some(false), false, false));
+    // An item as big as neither the layer nor the document: shown on the document, reported.
+    assert_eq!(framing([5, 10, 1005, 1010], (800, 800)), (Some(false), false, true));
+}
+
+/// #3087: a Photoshop layer without pixels (an adjustment layer) keeps the merged image and is
+/// reported; the merged image itself (index -1) is no layer.
+#[test]
+fn a_photoshop_layer_without_pixels_keeps_the_merged_image() {
+    let bytes = as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000));
+    let mut file = parse(&bytes).unwrap();
+    // Glow is on this same footage layer in the composition. Give its instance and
+    // definitions an unmapped match name while preserving the original records.
+    visit(&mut file.chunks, &mut |chunk| {
+        if chunk.is(b"tdmn") && chunk.bytes().is_some_and(|data| data.starts_with(b"ADBE Glo2\0")) {
+            set_data(chunk, 0, b"EC TestFX");
+        }
+    });
+    let (p, r) = run(&write(&file).unwrap(), true);
+    let r = r.unwrap();
+    let found = losses(&r, LossCategory::UnsupportedItems);
+    assert!(
+        found.iter().any(|d| {
+            d.contains("'Levels 1/art.psd'")
+                && d.contains("standalone footage uses the merged Photoshop image")
+                && d.contains("composition effects are reported separately")
+        }),
+        "{found:?}"
+    );
+    let effects = losses(&r, LossCategory::Effects);
+    assert!(effects.iter().any(|detail| detail.contains("(EC TestFX)")), "{effects:?}");
+    assert_eq!(the_footage(&p).layer, None);
+    let (p, _) = run(&as_psd_layer(-1, [0; 4], "", (1000, 1000)), true);
+    assert_eq!(the_footage(&p).layer, None);
 }
 
 /// `SYNTHETIC` with Levels' Channel and Clip to Output Black / White popups' item names (`pdnm`)
