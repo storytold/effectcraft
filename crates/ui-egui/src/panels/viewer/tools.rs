@@ -76,7 +76,8 @@ struct AxisLine {
 /// (`VIEW_CAM`) and `map`, 60 points long times `size`; `None` for one the camera's near plane clips
 /// away. The arrow drawn shrinks and grows with the layer's Scale; a drag is measured on the axis at its
 /// full length, so it follows the pointer however small the Scale. An axis that shows under 12 points
-/// even so points at the camera and is dragged along the stub drawn for it.
+/// both ways points at the camera, or nearly: it is drawn as a diagonal stub and dragged along that. One
+/// that only its Scale makes that short keeps its direction and as much of its full length as a stub has.
 fn axis_lines(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, size: f64) -> [Option<AxisLine>; 3] {
     let zoom = map.zoom as f64;
     let w = ectx.world_matrix(l);
@@ -99,19 +100,22 @@ fn axis_lines(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: b
             (unit, parent_space_dir(&parents, unit))
         };
         let share = w.apply_vec(unit).length();
-        // A World arrow keeps half its length at least, well over a stub's, while the layer can move along it.
+        // A World arrow keeps half its length at least while the layer can move along it.
         let share = if !object && step.length() > 0.0 { share.max(0.5) } else { share };
         let along = |len: f64| project_segment(&proj, from, from + world * len).map(|[o, e]| (o, [e[0] - o[0], e[1] - o[1]]));
         let shows = |s: [f64; 2]| (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom >= 12.0;
         let (at, drawn) = along(len * share)?;
         let k = 24.0 / zoom;
         let stub = [k, -k];
-        let travel = match along(len) {
-            Some((_, full)) if shows(full) => Travel { len, on_screen: full },
-            _ if shows(drawn) => Travel { len: len * share, on_screen: drawn },
-            _ => Travel { len, on_screen: stub },
+        let (arrow, travel) = match along(len) {
+            Some((_, full)) if shows(full) => {
+                // (drawn the way the drag goes: along the axis, not along a stub)
+                let fit = (k * std::f64::consts::SQRT_2 / full[0].hypot(full[1])).min(1.0);
+                (if shows(drawn) { drawn } else { full.map(|v| v * fit) }, Travel { len, on_screen: full })
+            }
+            _ if shows(drawn) => (drawn, Travel { len: len * share, on_screen: drawn }),
+            _ => (stub, Travel { len, on_screen: stub }),
         };
-        let arrow = if shows(drawn) { drawn } else { stub };
         Some(AxisLine { at, arrow, world, step, travel, depth })
     })
 }
@@ -123,7 +127,8 @@ fn axis_lines(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: b
 /// still be grabbed. `object` (Axes: Object) points the arrows along the layer's own axes;
 /// otherwise (Axes: World) along the world's X, Y and Z. Either way they are as long as the layer's
 /// own axes, so a scaled layer's gizmo keeps its size, but a world arrow is never under half its full
-/// length while the layer can move along it. `size` scales the arrows ([`size_for_distance`]). An arrow
+/// length while the layer can move along it, and no arrow gets too short to grab because of a small Scale
+/// alone. `size` scales the arrows ([`size_for_distance`]). An arrow
 /// along which the parent leaves the layer no way to move ([`parent_space_dir`]) drags nothing.
 pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, size: f64) -> Vec<Arrow> {
     let lines = axis_lines(ectx, l, a, map, object, size);

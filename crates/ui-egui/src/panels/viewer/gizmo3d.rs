@@ -225,9 +225,9 @@ fn clear_of_arrows(mut p: Part, arrows: &[Arrow]) -> Part {
 /// point) to `tip` (screen points): out along `along`, the layer's own axis on screen
 /// ([`axis_dirs`]), as far past the arrow's length as 72 points are past 60, and never nearer the
 /// tip than the arrow's reach and its own together, so a press on it is the handle's even where
-/// the axis is foreshortened. The arrow shrinks with the axis' Scale, to a stub at 0%, but the
-/// handle stays on the axis; only an axis pointing at the camera (`along` None) takes its
-/// arrow's (stub's) direction.
+/// the axis is foreshortened. The arrow shrinks with the axis' Scale, down to a stub's length, and
+/// both stay on the axis; only an axis pointing at the camera (`along` None) takes its arrow's
+/// (stub's) direction.
 fn scale_handle(layer: LayerId, axis: usize, tail: Pos2, tip: Pos2, along: Option<Vec2>) -> Option<Part> {
     let len = (tip - tail).length();
     if !len.is_finite() {

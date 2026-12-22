@@ -1328,3 +1328,46 @@ fn a_z_arrow_moves_a_selected_camera_or_light_along_its_aim() {
         assert!((r[0] + along).abs() < 1e-3 && r[1].abs() < 1e-3 && (r[2] - along).abs() < 1e-3, "{command}: as far, toward its Point of Interest: {r:?}");
     }
 }
+
+/// Off the view's centre a Z axis that shows well at its full length shows under 12 points at half the
+/// Scale. Its arrow still lies along it, and the layer goes the way the arrow is pulled. Breaks if the
+/// arrow turns into the diagonal stub of an axis that points at the camera while the drag is still
+/// measured along the axis.
+#[test]
+fn a_short_z_arrow_off_the_centre_moves_the_layer_the_way_it_points() {
+    for space in ["object", "world"] {
+        let (mut h, solid) = gizmo_harness(200, 200);
+        h.state_mut().ui.viewer.zoom = Some(1.0);
+        h.state_mut().session.execute("view.axisSpace", json!({"value": space})).unwrap();
+        set(&mut h, solid, "position", json!([570.0, 180.0, 0.0]));
+        set(&mut h, solid, "scale", json!([50.0, 50.0, 50.0]));
+        settle(&mut h);
+        let (a0, p0) = (anchor(&h, solid), transform(&mut h, solid, "position"));
+        let tip = centre(&h, &format!("viewer.gizmo.{solid}.z"));
+        assert!(tip.x < a0.x - 11.0 && (tip.y - a0.y).abs() < 1.0, "{space}: the Z arrow points at the centre: {:?}", tip - a0);
+        drag(&mut h, tip, tip + (tip - a0).normalized() * 30.0);
+        settle(&mut h);
+        let d = moved_from(&mut h, solid, &p0);
+        assert!(d[2] > 10.0 && d[..2] == [0.0; 2], "{space}: away from the camera, along Z: {d:?}");
+        let went = anchor(&h, solid) - a0;
+        assert!(went.x < -10.0 && went.y.abs() < 1.0, "{space}: with the pointer: {went:?}");
+    }
+}
+
+/// Under a Scale of 20% an own X arrow would show under 12 points: it keeps a length that can be grabbed,
+/// along X, and the layer follows it. An axis that points at the camera, as Z here, shows the diagonal stub.
+#[test]
+fn an_own_arrow_stays_on_its_axis_at_a_small_scale() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    set(&mut h, solid, "scale", json!([15.0, 15.0, 15.0]));
+    settle(&mut h);
+    let a0 = anchor(&h, solid);
+    let [x, y, z] = ["x", "y", "z"].map(|n| centre(&h, &format!("viewer.gizmo.{solid}.{n}")) - a0);
+    assert!(x.x > 12.0 && x.y.abs() < 1.0, "X is level: {x:?}");
+    assert!(y.y > 12.0 && y.x.abs() < 1.0, "Y is upright: {y:?}");
+    assert!(z.x > 12.0 && z.y < -12.0, "Z is the stub: {z:?}");
+    drag(&mut h, a0 + x, a0 + x + egui::vec2(40.0, 25.0));
+    settle(&mut h);
+    let went = anchor(&h, solid) - a0;
+    assert!((went.x - 40.0).abs() < 1.0 && went.y.abs() < 1e-3, "the pointer went 40 points along X, the layer {went:?}");
+}
