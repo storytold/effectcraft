@@ -43,7 +43,9 @@ fn fg2_in_bounds(p: vec2<i32>, at: u32, stride: u32) -> bool {
 }
 
 // ---------------------------------------------------------------- segments (generate3::raster_segs)
-// Items: (ax, ay, bx, by, radius, value, radius at b, kind, bounds). Kind 0 is a round-capped
+// Items: (floor(ax), floor(ay), bx − ax, by − ay, radius, value, radius at b, kind,
+// ax − floor(ax), ay − floor(ay), bounds): the start split into whole pixels and a fraction, so
+// a pixel centre's offset from it keeps its precision far from the origin. Kind 0 is a round-capped
 // segment (radius at b unused); kind 1 a square-ended ribbon (generate3::raster_ribbons) whose
 // radius runs from `radius` at a to `radius at b`, the distance measured across it (not from
 // the slanted edge, which would leave a seam in a soft brush where a steep taper meets the
@@ -61,18 +63,18 @@ fn fg2_segs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stride = P.u[0].y;
     let nv = P.u[0].w;
     let rg = fg2_tile(p, P.u[0].z);
-    let px = f32(p.x) + 0.5;
-    let py = f32(p.y) + 0.5;
     var o = vec4<f32>(0.0);
     for (var k = rg.x; k < rg.y; k++) {
         let at = P.u[0].x + u32(data[k]) * stride;
         if (!fg2_in_bounds(p, at, stride)) {
             continue;
         }
-        let ax = data[at];
-        let ay = data[at + 1u];
-        let dx = data[at + 2u] - ax;
-        let dy = data[at + 3u] - ay;
+        // The pixel centre relative to the item's start: whole pixels subtracted as integers,
+        // so the compiler cannot regroup them with the fraction into an absolute f32 position.
+        let qx = (f32(p.x - i32(data[at])) + 0.5) - data[at + 8u];
+        let qy = (f32(p.y - i32(data[at + 1u])) + 0.5) - data[at + 9u];
+        let dx = data[at + 2u];
+        let dy = data[at + 3u];
         var r = data[at + 4u];
         let v = data[at + 5u];
         let l2 = dx * dx + dy * dy;
@@ -84,20 +86,20 @@ fn fg2_segs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let l = sqrt(l2);
-            let along = ((px - ax) * dx + (py - ay) * dy) / l;
+            let along = (qx * dx + qy * dy) / l;
             if (along < -1e-3 || along > l + 1e-3) {
                 continue;
             }
             let tr = along / l;
             r = mix(r, data[at + 6u], clamp(tr, 0.0, 1.0));
-            d = abs((px - ax) * dy - (py - ay) * dx) / l;
+            d = abs(qx * dy - qy * dx) / l;
         } else {
             var t = 0.0;
             if (l2 > 1e-12) {
-                t = clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0, 1.0);
+                t = clamp((qx * dx + qy * dy) / l2, 0.0, 1.0);
             }
-            let ex = px - ax - dx * t;
-            let ey = py - ay - dy * t;
+            let ex = qx - dx * t;
+            let ey = qy - dy * t;
             d = sqrt(ex * ex + ey * ey);
         }
         for (var j = 0u; j < nv; j++) {

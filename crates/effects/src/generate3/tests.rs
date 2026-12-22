@@ -226,6 +226,54 @@ fn stroke_corner_near_a_short_taper_keeps_its_outer_bend() {
     assert!(r > 0.9 && t > r - 0.05, "{t} tapered, {r} untapered outside the bend");
 }
 
+/// A vertex where a tapered stroke runs straight on changes nothing: no round dab there bulges
+/// over the narrower taper just before it.
+#[test]
+fn stroke_straight_vertex_in_a_taper_changes_nothing() {
+    let draw = |points: Vec<[f64; 2]>| {
+        let masks = vec![MaskShape { name: "Mask 1".into(), points, closed: false, inverted: false }];
+        let env = EffectEnv { masks: &masks, ..Default::default() };
+        let set = [("brushSize", num(12.0)), ("brushHardness", num(100.0)), ("paintStyle", Value::Enum(1)), ("strokeTaper/startLength", num(12.5))];
+        run_env("ec.generate.stroke", &set, Image::new(64, 64), 0.0, env).img
+    };
+    // The 6 px taper is 3 px wide at the vertex (11, 32.5) and 1.5 px at pixel centre (9.5, 34.5),
+    // 2 px off the axis: outside the taper, inside a 3 px dab at the vertex.
+    let (line, split) = (draw(vec![[8.0, 32.5], [56.0, 32.5]]), draw(vec![[8.0, 32.5], [11.0, 32.5], [56.0, 32.5]]));
+    let worst = line.data.iter().zip(&split.data).map(|(a, b)| (a[3] - b[3]).abs()).fold(0.0, f32::max);
+    assert!(split.data[34 * 64 + 9][3] < 0.01 && worst < 0.01, "pixel (9, 34) {}, worst difference {worst}", split.data[34 * 64 + 9][3]);
+}
+
+/// Where a taper turns a corner, every piece that reaches the corner has the taper's half-width
+/// there: a piece stretched past the corner to close the bend keeps the corner's half-width
+/// instead of carrying its own slope over the extra length.
+#[test]
+fn stroke_taper_pieces_keep_the_corner_half_width() {
+    // A 60° corner half a pixel into a 1 px start taper on a 6 px brush: 3 px wide there.
+    let corner = [8.5, 32.0];
+    let masks = vec![MaskShape { name: "Mask 1".into(), points: vec![[8.0, 32.0], corner, [32.5, 73.569219]], closed: false, inverted: false }];
+    let env = EffectEnv { masks: &masks, ..Default::default() };
+    let s = crate::find("ec.generate.stroke").unwrap();
+    let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+    params.values.insert("brushSize".into(), num(12.0));
+    params.values.insert("strokeTaper/startLength".into(), num(100.0 / 48.5));
+    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [64.0, 80.0], seed: 3, adjustment: false, env };
+    let b = Buf { img: Image::new(64, 80), offset: [0.0, 0.0], scale: 1.0 };
+    let Coverage::Segs { ribbons, .. } = paint_plan("ec.generate.stroke", &ctx, &b).unwrap().cov else { panic!("a stroke paints segments") };
+    let mut seen = 0;
+    for s in &ribbons {
+        let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
+        let l = (dx * dx + dy * dy).sqrt();
+        let (qx, qy) = (corner[0] - s.a[0], corner[1] - s.a[1]);
+        let (along, across) = ((qx * dx + qy * dy) / l, (qx * dy - qy * dx) / l);
+        if l > 1e-9 && across.abs() < 1e-6 && (-1e-6..=l + 1e-6).contains(&along) {
+            let r = s.ra + (s.rb - s.ra) * (along / l).clamp(0.0, 1.0);
+            assert!((r - 3.0).abs() < 0.01, "{s:?} is {r} px wide at the corner");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2, "pieces on both sides of the corner reach it: {seen}");
+}
+
 /// A short taper cuts only its own end of the stroke into pieces: the full-width body stays one
 /// piece, so tapering a long stroke does not multiply the rasterising work along all of it.
 #[test]
@@ -285,8 +333,7 @@ fn ribbons_cover_the_same_pixels_from_their_oriented_bounds() {
 /// stroke does not end in a round cap reaching back over it.
 #[test]
 fn stroke_short_taper_comes_to_a_point() {
-    // The same line as two points and as a dense polyline (as a curved mask arrives), whose
-    // corners get round dabs.
+    // The same line as two points and as a dense polyline (as a curved mask arrives).
     let line = vec![[8.0, 32.0], [56.0, 32.0]];
     let dense: Vec<[f64; 2]> = (8..=56).map(|x| [x as f64, 32.0]).collect();
     // A redundant vertex a pixel from the tip, on pixel centres.

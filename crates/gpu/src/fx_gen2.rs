@@ -188,12 +188,20 @@ fn raster_items(
     ribbons: &[Ribbon],
     variants: &[Variant],
 ) -> Option<GpuImage> {
-    const STRIDE: usize = 8 + 4;
+    const STRIDE: usize = 10 + 4;
     let mut items = Items::new(STRIDE, w, h);
+    // An item's start point goes in as whole pixels plus the fraction left over, and its end
+    // as the offset from the start, so the kernel measures a pixel centre's distance from the
+    // start without the rounding of an absolute f32 position (about 0.0005 px past 8192 px,
+    // half a ribbon's end slack).
+    let rec = |a: [f64; 2], z: [f64; 2], r: f32, v: f32, rb: f32, kind: f32| {
+        let (fx, fy) = (a[0].floor(), a[1].floor());
+        [fx as f32, fy as f32, (z[0] - a[0]) as f32, (z[1] - a[1]) as f32, r, v, rb, kind, (a[0] - fx) as f32, (a[1] - fy) as f32]
+    };
     let pad = |r: f64| variants.iter().map(|k| k.radius(r)).fold(f64::NEG_INFINITY, f64::max) + 1.0;
     let bounds = |a: [f64; 2], z: [f64; 2], pad: f64| [a[0].min(z[0]) - pad, a[1].min(z[1]) - pad, a[0].max(z[0]) + pad, a[1].max(z[1]) + pad];
     for (a, z, r, v) in segs {
-        items.push(bounds(a, z, pad(r)), &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, r as f32, v, r as f32, 0.0]);
+        items.push(bounds(a, z, pad(r)), &rec(a, z, r as f32, v, r as f32, 0.0));
     }
     // A ribbon's tiles are those its square-ended quad reaches (at each end the widest variant's
     // brush), not a box padded by its radius both ways, which for the short pieces of a wide
@@ -201,7 +209,7 @@ fn raster_items(
     let reach = |r: f64| variants.iter().map(|k| k.radius(r)).fold(f64::NEG_INFINITY, f64::max);
     for s in ribbons {
         let (a, z) = (s.a, s.b);
-        items.push(s.bounds(reach(s.ra), reach(s.rb), 1.0), &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, s.ra as f32, 1.0, s.rb as f32, 1.0]);
+        items.push(s.bounds(reach(s.ra), reach(s.rb), 1.0), &rec(a, z, s.ra as f32, 1.0, s.rb as f32, 1.0));
     }
     let (data, items_at, tx) = items.data()?;
     let buf = e.data(&data);

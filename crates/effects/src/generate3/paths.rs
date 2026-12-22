@@ -313,11 +313,14 @@ impl StrokeTaper {
     }
 }
 
+/// The sharpest turn a taper's mitred piece ends close; a sharper corner gets a round dab.
+const MITER_TURN: f64 = std::f64::consts::FRAC_PI_3;
+
 /// A polyline stroked with the brush radius `r` narrowed by `taper`, as square-ended ribbons
-/// with round dabs only where the brush keeps a round end: at the polyline's corners and at an
-/// end without a taper. (A round cap at the full-width body would reach back over a short
-/// taper and hide its point.) Only the tapered ends are cut into pieces; the body between them
-/// is one ribbon per polyline edge.
+/// with round dabs only where the brush keeps a round end: at corners sharper than
+/// [`MITER_TURN`] and at an end without a taper. (A round cap at the full-width body would
+/// reach back over a short taper and hide its point.) Only the tapered ends are cut into
+/// pieces; the body between them is one ribbon per polyline edge.
 fn tapered_segs(pts: &[[f64; 2]], r: f64, taper: &StrokeTaper, segs: &mut Vec<Seg>, ribbons: &mut Vec<Ribbon>) {
     let lens: Vec<f64> = pts.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()).collect();
     let len: f64 = lens.iter().sum();
@@ -353,7 +356,7 @@ fn tapered_segs(pts: &[[f64; 2]], r: f64, taper: &StrokeTaper, segs: &mut Vec<Se
     // pixel, and at a sharp turn the next edge's own square end already reaches further back,
     // so a limit would only cut a notch into the outer side of the bend.
     let reach = |s: f64, d0: [f64; 2], d1: [f64; 2]| {
-        let turn = (d0[0] * d1[0] + d0[1] * d1[1]).clamp(-1.0, 1.0).acos().min(std::f64::consts::FRAC_PI_3);
+        let turn = (d0[0] * d1[0] + d0[1] * d1[1]).clamp(-1.0, 1.0).acos().min(MITER_TURN);
         radius(s) * (turn * 0.5).tan()
     };
     if ls <= 0.0 {
@@ -365,7 +368,12 @@ fn tapered_segs(pts: &[[f64; 2]], r: f64, taper: &StrokeTaper, segs: &mut Vec<Se
         let prev = dirs[..k].iter().rev().flatten().next().copied();
         let next = dirs[k + 1..].iter().flatten().next().copied();
         let (back, ahead) = (prev.map_or(0.0, |p| reach(acc, p, d)), next.map_or(0.0, |n| reach(acc + l, d, n)));
-        if prev.is_some() {
+        // A round dab only at a corner sharper than the miter closes: on a gentler turn the
+        // mitred ends already cover it, and on a straight run it would only bulge over the
+        // narrower taper just before the vertex.
+        if let Some(p) = prev
+            && p[0] * d[0] + p[1] * d[1] < MITER_TURN.cos()
+        {
             segs.push(dab(w[0], tip_room(acc, radius(acc))));
         }
         let at = |s: f64| {
@@ -381,11 +389,24 @@ fn tapered_segs(pts: &[[f64; 2]], r: f64, taper: &StrokeTaper, segs: &mut Vec<Se
             for i in 0..n {
                 let (s0, s1) = (a + (b - a) * i as f64 / n as f64, a + (b - a) * (i + 1) as f64 / n as f64);
                 let (mut p0, mut p1) = (at(s0), at(s1));
-                if s0 <= acc {
-                    p0 = [p0[0] - d[0] * back, p0[1] - d[1] * back];
+                // The miter past a corner keeps the corner's own half-width: the full-width body
+                // reaches over it as it is, a taper piece gets a ribbon of its own at the corner's
+                // half-width (stretched over the extra length, the piece's slope would move it).
+                if s0 <= acc && back > 0.0 {
+                    let q = [p0[0] - d[0] * back, p0[1] - d[1] * back];
+                    if step > 0.0 {
+                        ribbons.push(Ribbon { a: q, b: p0, ra: radius(s0), rb: radius(s0) });
+                    } else {
+                        p0 = q;
+                    }
                 }
-                if s1 >= acc + l {
-                    p1 = [p1[0] + d[0] * ahead, p1[1] + d[1] * ahead];
+                if s1 >= acc + l && ahead > 0.0 {
+                    let q = [p1[0] + d[0] * ahead, p1[1] + d[1] * ahead];
+                    if step > 0.0 {
+                        ribbons.push(Ribbon { a: p1, b: q, ra: radius(s1), rb: radius(s1) });
+                    } else {
+                        p1 = q;
+                    }
                 }
                 ribbons.push(Ribbon { a: p0, b: p1, ra: radius(s0), rb: radius(s1) });
             }
