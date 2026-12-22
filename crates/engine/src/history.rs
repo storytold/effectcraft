@@ -407,9 +407,10 @@ impl History {
     }
 
     /// Drop every state but the current one (Edit ▸ Purge ▸ Undo). The current state keeps its id,
-    /// and no id handed out so far is ever handed out again.
+    /// and no id handed out so far is ever handed out again. An open `engine.batch` stays open
+    /// (`batch_depth` is kept): clearing must not silently end the batch's transaction.
     pub fn clear(&mut self) {
-        *self = History { current_id: self.current_id, ids: self.ids.clone(), ..History::default() };
+        *self = History { current_id: self.current_id, batch_depth: self.batch_depth, ids: self.ids.clone(), ..History::default() };
     }
 
     /// Start over for another project (New / Open Project): [`History::clear`], and the project

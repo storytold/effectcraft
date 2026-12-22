@@ -334,6 +334,59 @@ fn a_batch_survives_lowering_the_undo_levels_while_it_runs() {
     assert_eq!(labels, ["mixed"], "{labels:?}");
 }
 
+/// #3991 as reported: a 54-step keyframing batch at the default undo levels is one undo step,
+/// and the steps before it stay reachable.
+#[test]
+fn a_54_step_batch_at_default_undo_levels_is_one_step() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 10})).unwrap();
+    solid(&mut s, "A");
+    let levels = s.prefs.general.undo_levels as usize;
+    let before_labels: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    let before_batch = s.project.clone();
+    let keys: Vec<Value> = (0..54)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}}))
+        .collect();
+    assert!(keys.len() > levels, "the batch must be larger than the default undo levels");
+    s.execute_checked("engine.batch", json!({"label": "54 keys", "steps": keys})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels.iter().filter(|l| **l == "54 keys").count(), 1, "{labels:?}");
+    assert!(labels.iter().all(|l| *l != "Add Keyframe"), "{labels:?}");
+    // One Undo restores the project as it was before the batch.
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+    let after: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    assert_eq!(after, before_labels, "the steps before the batch are still there");
+    assert!(s.undo(), "the steps before the batch stay reachable");
+}
+
+/// A grouped command inside a batch must not apply the undo limit itself: it would trim the
+/// batch's pre-state away before the batch folds onto it (#3991).
+#[test]
+fn a_grouped_command_inside_a_batch_keeps_it_one_step() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 4;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    solid(&mut s, "A");
+    solid(&mut s, "B");
+    // `prop.set` with `selected` on two selected layers runs through `grouped` ("Change Property").
+    s.execute("layer.select", json!({"layers": ["A", "B"]})).unwrap();
+    let before_batch = s.project.clone();
+    let undo_before = s.history.undo.len();
+    let mut steps: Vec<Value> = (0..5)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}}))
+        .collect();
+    steps.push(json!({"command": "prop.set", "params": {"layer": "A", "path": "transform/opacity", "value": 40, "selected": true}}));
+    assert!(steps.len() > s.prefs.general.undo_levels as usize);
+    s.execute_checked("engine.batch", json!({"label": "keys and opacity", "steps": steps})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels.last(), Some(&"keys and opacity"), "{labels:?}");
+    assert!(labels.iter().all(|l| *l != "Add Keyframe" && *l != "Change Property"), "{labels:?}");
+    assert!(s.history.undo.len() <= undo_before + 1, "{labels:?}");
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+}
+
 #[test]
 fn modified_mark_follows_undo_and_no_op_edits_record_nothing() {
     let mut s = Session::default();
