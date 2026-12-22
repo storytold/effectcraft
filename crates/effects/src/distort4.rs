@@ -330,6 +330,28 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
     m
 }
 
+/// The widest or tallest mesh Liquify builds, layer pixels per axis.
+const MAX_MESH_EXTENT: f64 = 32768.0;
+
+/// The mesh size covering the layer and every stroke's brush, so strokes beyond the layer (an
+/// adjustment layer smaller than the comp it brushes in comp space) still land. Non-finite
+/// points are skipped; each axis is capped at `MAX_MESH_EXTENT`.
+fn mesh_extent(strokes: &[LiquifyStroke], layer_size: [f64; 2]) -> [f64; 2] {
+    let mut e = layer_size;
+    for s in strokes {
+        let r = (s.size * 0.5).max(1.0);
+        for p in &s.points {
+            for (ek, pk) in e.iter_mut().zip(p) {
+                let v = pk + r;
+                if v.is_finite() {
+                    *ek = ek.max(v);
+                }
+            }
+        }
+    }
+    e.map(|v| if v.is_finite() { v.clamp(1.0, MAX_MESH_EXTENT) } else { 1.0 })
+}
+
 type MeshCache = Mutex<HashMap<u64, Arc<Mesh>>>;
 
 /// Liquify's displacement mesh for the instance (replayed strokes, cached; also used by the
@@ -361,7 +383,8 @@ pub fn liquify_mesh(ctx: &EffectCtx) -> Arc<Mesh> {
         Some(p) => point_in_poly(&p.points, x, y) != p.inverted,
         None => false,
     };
-    let m = Arc::new(build_mesh(&strokes, ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0), &frozen));
+    let [w, h] = mesh_extent(&strokes, ctx.layer_size);
+    let m = Arc::new(build_mesh(&strokes, w, h, &frozen));
     if let Ok(mut c) = cache.lock() {
         if c.len() > 32 {
             c.clear();
@@ -733,6 +756,26 @@ mod tests {
         let m = build_mesh(&[s.clone(), bad], 64.0, 64.0, &|_, _| false);
         assert!(m.d.iter().any(|d| d[0] != 0.0), "the dab landing on the layer still warps");
         assert!(m.d.iter().all(|d| d[0].is_finite() && d[1].is_finite() && d[0].abs() <= s.size && d[1].abs() <= s.size));
+    }
+
+    #[test]
+    fn liquify_mesh_covers_strokes_beyond_the_layer() {
+        // An adjustment layer smaller than the comp gets comp-space strokes past its own size.
+        let layer = [100.0, 50.0];
+        let s = LiquifyStroke { tool: 0, size: 64.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[120.0, 90.0], [150.0, 90.0]] };
+        let [w, h] = mesh_extent(std::slice::from_ref(&s), layer);
+        let m = build_mesh(std::slice::from_ref(&s), w, h, &|_, _| false);
+        assert!((m.nx - 1) as f64 * m.cell >= 150.0 && (m.ny - 1) as f64 * m.cell >= 90.0);
+        let near = m.at(145.0, 90.0);
+        assert!(near[0] != 0.0 || near[1] != 0.0, "the stroke warps where it was drawn");
+        let layer_only = build_mesh(std::slice::from_ref(&s), layer[0], layer[1], &|_, _| false);
+        assert_eq!(layer_only.at(145.0, 90.0), [0.0; 2], "a layer-sized mesh misses it");
+        // A stroke inside the layer keeps the layer's size; a hostile point stays bounded.
+        let inside = LiquifyStroke { points: vec![[10.0, 10.0]], size: 4.0, ..s.clone() };
+        assert_eq!(mesh_extent(&[inside], layer), layer);
+        let huge = LiquifyStroke { points: vec![[1e9, 1e9], [f64::NAN, f64::INFINITY]], ..s };
+        let e = mesh_extent(&[huge], layer);
+        assert!(e.iter().all(|v| (1.0..=MAX_MESH_EXTENT).contains(v)), "{e:?}");
     }
 
     /// A textured frame panning right at 3 px per frame, captured with a rolling shutter: row
