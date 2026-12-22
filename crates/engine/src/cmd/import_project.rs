@@ -18,13 +18,15 @@ pub fn is_project_path(path: &str) -> bool {
     lower.ends_with(".ecproj") || lower.ends_with(".ecprojx")
 }
 
-/// Read a project file (JSON or its XML copy), as File ▸ Open does.
-fn read_project(s: &Session, path: &str) -> Result<(Project, Option<String>)> {
-    let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+/// Read a project file (JSON or its XML copy), as File ▸ Open does, with the document its footage
+/// is resolved against: observed together with the bytes, so a link changed during the read can't
+/// give one project's bytes another project's folder.
+fn read_project(s: &Session, path: &str) -> Result<(Project, Option<String>, String)> {
+    let (bytes, document, _) = super::file::read_document(s, path, &format!("cannot read {path}"))?;
     let text = String::from_utf8(bytes).map_err(|_| bad(C, format!("{path} is not a text project file")))?;
     let text = if crate::xml_project::is_xml(&text) { crate::xml_project::from_xml(&text).map_err(EngineError::Other)? } else { text };
     let project = Project::from_json(&text).map_err(|e| bad(C, format!("{path} is not a project EffectCraft can open: {e}")))?;
-    Ok((project, effectcraft_project::saved_by(&text)))
+    Ok((project, effectcraft_project::saved_by(&text), document))
 }
 
 /// Footage paths stored in the imported project are resolved against its file
@@ -60,7 +62,7 @@ fn root_comps(project: &Project) -> Vec<ItemId> {
 
 fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ecproj)"))?.to_string();
-    let (mut sub, saved_by) = read_project(s, &path)?;
+    let (mut sub, saved_by, document) = read_project(s, &path)?;
     // (channel selection can't be animated, as in After Effects: said with the import's warnings)
     let lost = crate::upgrade_effects(&mut sub);
     // Refuse before anything of the session changes (its stored footage paths included). The file
@@ -72,8 +74,8 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let file = std::path::Path::new(&path);
     // Existing freezes can have been created with the stored path or its resolved form.
     let mut freezes = crate::roto::imported_object_matte_freezes(&sub);
-    let missing = resolve_footage(s, &mut sub, &path);
-    s.stored_paths.add(&sub, Some(&path));
+    let missing = resolve_footage(s, &mut sub, &document);
+    s.stored_paths.add(&sub, Some(&document));
     // The imported project's own render queue stays behind (as for templates).
     freezes.extend(crate::roto::imported_object_matte_freezes(&sub));
     essential::offset_ids(&mut sub, base);

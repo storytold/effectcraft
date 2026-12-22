@@ -99,7 +99,8 @@ merges that project into the open one, inside a folder named after the file, as 
 imports an `.aep`. Every item, layer and property id moves past the open project's, so precomps,
 parents, track mattes, Layer Control values, Essential Graphics and tracker targets keep pointing
 at the right things. It is one undo step. Footage paths relative to the imported project resolve
-next to it.
+next to it (next to the file it points to, when it is a symbolic link; a link to a path that isn't
+valid Unicode is refused, not read with the footage taken from the link's folder).
 
 Agents: `file.importProject {"path": "/projects/titles.ecproj"}` returns the comps, the root comps,
 `primaryComp` (the only root comp, if there is one) and any missing media.
@@ -271,10 +272,11 @@ including files overwritten at the same path and byte size.
   Footage also searches for companions when you locate a missing item. Both operations take
   one undo step. Use `footage.missing` to see what is still missing.
 - **A project moved with its footage** finds it again on open: the footage check that runs after
-  File ▸ Open tries each missing file at the same place under the project's new folder, without
-  marking the project modified. When locating moved files, EffectCraft leaves an MPEG-2 item
-  missing if the candidate cannot use its saved picture timing. Use File ▸ Replace Footage
-  on that item to accept different timing.
+  File ▸ Open tries each missing file at the same place under the project's new folder (for a
+  symbolic link, the folder of the file it points to), without marking the project modified.
+  When locating moved files, EffectCraft leaves an MPEG-2 item missing if the candidate cannot
+  use its saved picture timing. Use File ▸ Replace Footage on that item to accept different
+  timing.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation, except a
   colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is
