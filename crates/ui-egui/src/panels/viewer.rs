@@ -957,23 +957,26 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 
     // Puppet pins and meshes of the selected layers (Puppet tools).
     // The selected layers with a Puppet effect, top of the stack first (the layers the Puppet
-    // tools work on; also while a preview hides the pins, as a click still goes to these layers).
+    // tools work on). Pins that a preview hides stay where they are for a click and a marquee.
     if app.ui.tool.puppet_kind().is_some() {
         let shown = !app.preview_hides_layer_controls();
+        let mut painter = painter.clone();
+        if !shown {
+            painter.set_invisible();
+        }
         let sel_props: Vec<u64> = app.session.state.selected_props.iter().map(|(_, u)| *u).collect();
         for lid in &selected {
             if let Some(l) = comp.layer(*lid)
                 && let Some(ov) = super::puppet_tool::overlay(app, &ctx, cid, l, time)
             {
-                if shown {
-                    let hover = ui.input(|i| i.pointer.hover_pos());
-                    pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, app.session.state.puppet.show_mesh, &sel_props, hover));
-                }
+                let hover = ui.input(|i| i.pointer.hover_pos());
+                let show_mesh = shown && app.session.state.puppet.show_mesh;
+                pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, show_mesh, &sel_props, hover));
                 puppet_layers.push((l, ov));
             }
         }
         puppet_layers.sort_by_key(|(l, _)| comp.index_of(l.id));
-        for h in &pin_hits {
+        for h in pin_hits.iter().filter(|_| shown) {
             app.auto.add(&format!("viewer.puppetPin.{}", h.pin), Rect::from_center_size(h.pos, vec2(10.0, 10.0)), "Puppet pin");
             if let Some(hp) = h.handle {
                 let ring = h.pos + (h.pos - hp);
