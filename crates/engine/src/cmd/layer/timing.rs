@@ -573,9 +573,11 @@ struct Code {
     /// Where the quoted strings are in `text`, quotes included.
     strings: Vec<std::ops::Range<usize>>,
     in_template: bool,
-    /// The brackets that are open, and the last one closed.
-    open: Vec<Bracket>,
-    closed: Option<Bracket>,
+    /// The brackets that are open, with where they are, and the last one closed.
+    open: Vec<(Bracket, usize)>,
+    closed: Option<(Bracket, usize)>,
+    /// The parameter lists of its functions.
+    parameters: Vec<std::ops::Range<usize>>,
     /// A `/` came right after a `}`: only a parser can tell for every case what that is, a labelled
     /// block or a function's body for one.
     unsure: bool,
@@ -616,7 +618,7 @@ impl Code {
             }
             '$' if rest.starts_with("${") => {
                 self.text.push('(');
-                self.open.push(Bracket::Substitution);
+                self.open.push((Bracket::Substitution, self.text.len()));
                 self.in_template = false;
                 return 2;
             }
@@ -628,7 +630,7 @@ impl Code {
     /// Reads one comment, string, regular expression or character of code; how long it is.
     fn token(&mut self, rest: &str, c: char) -> usize {
         let comment = rest.starts_with("//") || rest.starts_with("/*");
-        self.unsure |= c == '/' && !comment && self.text.trim_end().ends_with('}') && self.closed != Some(Bracket::Object);
+        self.unsure |= c == '/' && !comment && self.text.trim_end().ends_with('}') && !self.closed_a(Bracket::Object);
         let len = match rest.get(..2) {
             Some("//") => rest.find(LINE_ENDS).unwrap_or(rest.len()),
             Some("/*") => rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4),
@@ -653,15 +655,22 @@ impl Code {
             return len;
         }
         let mut shown = c;
+        let at = self.text.len();
+        // `(…) {` and `(…) =>`, unless the brackets are those of a statement.
+        let before = if c == '>' { self.text.strip_suffix('=').unwrap_or("") } else { &self.text };
+        if matches!(c, '{' | '>') && before.trim_end().ends_with(')') && self.closed_a(Bracket::Value) {
+            self.parameters.extend(self.closed.map(|(_, from)| from..at));
+        }
         match c {
             '`' => self.in_template = true,
-            '(' => self.open.push(if self.ends_in_any(&["if", "while", "for", "with"]) { Bracket::Statement } else { Bracket::Value }),
-            '{' if self.at_block() => self.open.push(Bracket::Statement),
-            '{' if self.text.trim_end().ends_with(['=', '(', ',', '[', '?']) => self.open.push(Bracket::Object),
-            '{' => self.open.push(Bracket::Value),
+            '(' if self.ends_in_any(&["if", "while", "for", "with", "switch"]) => self.open.push((Bracket::Statement, at)),
+            '(' => self.open.push((Bracket::Value, at)),
+            '{' if self.at_block() => self.open.push((Bracket::Statement, at)),
+            '{' if self.text.trim_end().ends_with(['=', '(', ',', '[', '?']) => self.open.push((Bracket::Object, at)),
+            '{' => self.open.push((Bracket::Value, at)),
             ')' | '}' => {
                 self.closed = self.open.pop();
-                if self.closed == Some(Bracket::Substitution) {
+                if self.closed_a(Bracket::Substitution) {
                     self.in_template = true;
                     shown = ')';
                 }
@@ -670,6 +679,11 @@ impl Code {
         }
         self.text.push(shown);
         c.len_utf8()
+    }
+
+    /// Whether the last bracket closed is a `kind`.
+    fn closed_a(&self, kind: Bracket) -> bool {
+        self.closed.is_some_and(|(k, _)| k == kind)
     }
 
     /// Whether the code so far ends with one of `words`, which is no member's name.
@@ -688,7 +702,7 @@ impl Code {
     fn at_operand(&self) -> bool {
         let before = self.text.trim_end();
         match before.chars().next_back() {
-            Some(')' | '}') => self.closed == Some(Bracket::Statement),
+            Some(')' | '}') => self.closed_a(Bracket::Statement),
             Some('+' | '-') => !before.ends_with("++") && !before.ends_with("--"),
             Some(c) if c.is_alphanumeric() || matches!(c, '_' | '$') => {
                 self.ends_in_any(&["return", "typeof", "case", "in", "of", "delete", "void", "do", "else", "yield", "await"])
@@ -745,27 +759,29 @@ fn escaped_char(rest: &str) -> Option<(char, usize)> {
 
 /// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
-    let Code { text: code, strings, unsure, in_comments, .. } = Code::of(text);
-    let quoted = |at: usize| strings.iter().any(|r| r.contains(&at));
-    // Whether the expression gives `name` a meaning of its own, or hands it on.
-    let rebound = |name: &str| {
-        code.match_indices(name).filter(|(at, _)| !quoted(*at)).any(|(at, _)| {
-            let (before, after) = (code.get(..at).unwrap_or("").trim_end(), code.get(at + name.len()..).unwrap_or(""));
-            let whole =
-                ends_in_word(code.get(..at + name.len()).unwrap_or(""), name) && !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
-            let next = after.trim_start();
+    let Code { text: code, strings, unsure, in_comments, parameters, .. } = Code::of(text);
+    let string_at = |at: usize| strings.get(strings.partition_point(|r| r.end <= at)).filter(|r| r.start <= at);
+    let quoted = |at: usize| string_at(at).is_some();
+    // Where `code[within]` has `name` as a word of its own, with the code before it and after it.
+    let words = |name: &'static str, within: std::ops::Range<usize>| {
+        let (code, quoted) = (code.as_str(), &quoted);
+        let found = code.get(within.clone()).unwrap_or("").match_indices(name).map(move |(at, _)| at + within.start);
+        found.filter(|at| !quoted(*at)).filter_map(move |at| {
+            let (upto, after) = code.split_at_checked(at + name.len())?;
+            let whole = ends_in_word(upto, name) && !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+            whole.then(|| (upto.strip_suffix(name).unwrap_or(upto).trim_end(), after.trim_start()))
+        })
+    };
+    // Whether the expression gives `name` a meaning of its own, or hands `comp` on.
+    let rebound = |name: &'static str| {
+        let bound = words(name, 0..code.len()).any(|(before, next)| {
             let set = next.starts_with('=') && !next.starts_with("==");
             // `{comp: 1}` only names a member.
             let key = next.starts_with(':') && before.ends_with(['{', ',']);
-            let body = after.split_once(')').map_or("", |(_, body)| body.trim_start());
-            let parameter = next.starts_with("=>") || (next.starts_with([',', ')']) && (body.starts_with('{') || body.starts_with("=>")));
-            whole
-                && !key
-                && (set
-                    || parameter
-                    || (name == "comp" && !next.starts_with('('))
-                    || ["function", "var", "let", "const"].iter().any(|w| ends_in_word(before, w)))
-        })
+            !key && (set || (name == "comp" && !next.starts_with('(')) || ["function", "var", "let", "const"].iter().any(|w| ends_in_word(before, w)))
+        });
+        // As a parameter, and not the value one has by default.
+        bound || parameters.iter().any(|list| words(name, list.clone()).any(|(before, _)| !before.ends_with('=')))
     };
     let (own_comp, own_this) = (rebound("comp"), rebound("thisComp"));
     let on = |owner: &str| {
@@ -778,7 +794,7 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
     };
     let call = |at: usize| {
         let end = at + "layer".len();
-        let (owner, rest) = match strings.iter().find(|r| r.contains(&at)) {
+        let (owner, rest) = match string_at(at) {
             // `thisComp["layer"](…)` is the same call; anything else in a string is only text.
             Some(r) if r.start + 1 == at && r.end == end + 1 => {
                 (Some(code.get(..r.start)?.trim_end().strip_suffix('[')?), code.get(r.end..)?.trim_start().strip_prefix(']')?)
