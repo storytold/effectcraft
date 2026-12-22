@@ -125,7 +125,9 @@ pub(crate) fn file_text(s: &Session, path: &str) -> Result<String> {
 /// Write the project to `path`. `in_place` is Save, which writes the project back where it came
 /// from: when `path` is the one it was opened from or last saved to, and its links now lead to
 /// another file than then, the save is refused and nothing is written. Save As, Increment and
-/// Save write the path they were given wherever it leads.
+/// Save write the path they were given wherever it leads. When a link is pointed elsewhere while
+/// the project is written, the save is an error that names the file it went to, and the project
+/// stays unsaved.
 fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
     // A save through a symlink replaces the file it points to, so the link stays (#2873). Only
     // project saves follow links: settings, auto-saves and caches are files EffectCraft makes.
@@ -142,6 +144,15 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
     // keeps that file XML.
     let json = file_text(s, target)?;
     s.services.write_project(target, json.as_bytes()).map_err(|e| cannot(&e))?;
+    // The link may have been pointed elsewhere since it was followed: the project is then in
+    // `document`, but `path` no longer opens it. That is no save the person can rely on, so the
+    // project stays unsaved (still marked changed, path and recorded file as they were) and they
+    // are told where it went.
+    if crate::doc_path::document_of(path).ok().as_deref() != Some(document.as_str()) {
+        return Err(EngineError::Other(format!(
+            "{path} was pointed at another file while it was being saved: the project is in {document}, which {path} no longer opens; use Save As to choose where to keep it"
+        )));
+    }
     s.path = Some(path.to_string());
     s.project_document = Some((path.to_string(), document));
     // Only trust the stamp if the file still holds exactly what we wrote. If another process

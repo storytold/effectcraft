@@ -354,7 +354,8 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   don't follow links. File ▸ Save refuses to write, and writes nothing, when the project's path
   now leads to another file than the one it was opened from or last saved to (a link pointed
   elsewhere, or put where the file was); File ▸ Save As to that path writes the file it now leads
-  to. An export, Save a Copy or Collect Files is refused onto the project's path, the file it
+  to. A link pointed elsewhere while the project is being written is an error that names the file
+  the project went to, and the project stays unsaved. An export, Save a Copy or Collect Files is refused onto the project's path, the file it
   leads to, every link on the way, and the file it led to when the project was opened or last
   saved.
 - A project opened, imported or used as the New Project template through a symbolic link takes its

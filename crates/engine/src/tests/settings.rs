@@ -940,6 +940,34 @@ fn a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened() {
     s.execute("file.save", json!({})).unwrap();
     assert!(std::fs::read_to_string(&b).unwrap().contains("Again") && is_link(&link));
     assert_eq!(std::fs::read(&a).unwrap(), a_before);
+    // A link pointed at B while A is being written: A holds the project, but the link no longer
+    // opens it, so the save is no success: an error naming A, and the project stays unsaved.
+    struct Repoints {
+        link: PathBuf,
+        to: PathBuf,
+    }
+    impl crate::Services for Repoints {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)?;
+            std::fs::remove_file(&self.link)?;
+            symlink(&self.to, &self.link)
+        }
+    }
+    let racing = d.join("links/racing.ecproj");
+    symlink("../a.ecproj", &racing).unwrap();
+    let b_before = std::fs::read(&b).unwrap();
+    let services = Repoints { link: racing.clone(), to: PathBuf::from("../b.ecproj") };
+    let mut t = Session { services: Arc::new(services), ..Default::default() };
+    t.execute("file.open", json!({"path": racing})).unwrap();
+    t.execute("comp.new", json!({"name": "Raced"})).unwrap();
+    let e = t.execute("file.save", json!({})).expect_err("Save reported success for a link that no longer opens the project").to_string();
+    assert!(e.contains("a.ecproj") && e.contains("no longer opens"), "{e}");
+    assert!(std::fs::read_to_string(&a).unwrap().contains("Raced"), "the project is in the file the link led to");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before);
+    assert!(t.is_dirty(), "the project was marked saved");
     let _ = std::fs::remove_dir_all(d);
 }
 
