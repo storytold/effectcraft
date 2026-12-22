@@ -341,23 +341,77 @@ fn let_is_a_name(items: &[Item], i: usize) -> bool {
     operand || !declares
 }
 
-/// Mark each `let` in `items` that declares nothing, and each `await` that no async function is
-/// around, as a name.
-/// Known limit: in a plain function inside an async one `await` is still read as the operator.
+/// Is the item at `i` the `async` before a function's, method's or arrow function's header?
+fn is_async_modifier(items: &[Item], i: usize) -> bool {
+    items[i].tok().is_some_and(|t| t.is_kw(&["async"])) && !names_a_member(items, i) && items.get(i + 1).is_some_and(|x| !x.nl())
+}
+
+/// Whether the arrow function whose `=>` is at `i` is async (`async x =>`, `async (…) =>`).
+fn arrow_is_async(items: &[Item], i: usize) -> bool {
+    i.checked_sub(2).is_some_and(|k| is_async_modifier(items, k))
+}
+
+/// Whether the function whose body is the `{ … }` at `i` is async; `None` when it is no function's.
+fn body_is_async(items: &[Item], i: usize) -> Option<bool> {
+    let word = |k: usize, words: &[&str]| items[k].tok().is_some_and(|t| t.is_kw(words));
+    let mut k = i.checked_sub(1)?;
+    if items[k].is("=>") {
+        return Some(arrow_is_async(items, k));
+    }
+    if items[k].group() != Some("(") {
+        return None;
+    }
+    k = k.checked_sub(1)?;
+    let for_await = word(k, &["await"]) && k.checked_sub(1).is_some_and(|f| word(f, &["for"]));
+    if for_await || word(k, HEADER_KW) {
+        return None;
+    }
+    // Backwards from the `(`: a name or a key, `#` or `*`, `function`, `async`.
+    let mut at = Some(k);
+    if !word(k, &["function"]) && !items[k].is("*") {
+        at = k.checked_sub(1);
+    }
+    while let Some(sign) = at.filter(|k| items[*k].is("#") || items[*k].is("*")) {
+        at = sign.checked_sub(1);
+    }
+    let function = at.is_some_and(|k| word(k, &["function"]));
+    if function {
+        at = at?.checked_sub(1);
+    }
+    let is_async = at.is_some_and(|k| is_async_modifier(items, k));
+    // Known limit: `f()` and a block on the next line look like a method whose `{` is on the next
+    // line, so such a method counts as part of the function around it.
+    (function || is_async || !items[i].nl()).then_some(is_async)
+}
+
+/// Mark each `let` in `items` that declares nothing, and each `await` outside async functions, as a
+/// name. `in_async`: the function around `items` is async.
 fn mark_names(items: &mut [Item], in_async: bool) {
-    // Whether item `i` is in the expression an async arrow function gives (`async () => await f()`).
-    let mut in_arrow = false;
+    // The arrow functions item `i` is in the expression of (`async () => await f()`): whether each
+    // is async, and its open `? :`.
+    let mut arrows: Vec<(bool, usize)> = Vec::new();
     for i in 0..items.len() {
-        // `async function* name(…) {`, `async name(…) {`, `async (…) =>`, `async x =>`; with a line
-        // break after it `async` is a name.
-        let head = (i.saturating_sub(5)..i).rev().take_while(|k| !(items[*k].is(";") || items[*k].is(",") || items[*k].group() == Some("{")));
-        let after_async = head.into_iter().any(|k| items[k].tok().is_some_and(|t| t.is_kw(&["async"])) && !items[k + 1].nl());
-        in_arrow &= !(items[i].is(";") || items[i].is(",") || starts_new_line_statement(items, i));
-        in_arrow |= after_async && items[i].is("=>") && items.get(i + 1).and_then(Item::group) != Some("{");
-        let within = in_async || in_arrow;
+        if items[i].is(";") || items[i].is(",") || starts_new_line_statement(items, i) {
+            arrows.clear();
+        } else if items[i].is(":") {
+            // The `:` of a conditional around an arrow function ends it.
+            while arrows.pop_if(|(_, conditionals)| *conditionals == 0).is_some() {}
+            if let Some((_, conditionals)) = arrows.last_mut() {
+                *conditionals -= 1;
+            }
+        } else if items[i].is("?")
+            && let Some((_, conditionals)) = arrows.last_mut()
+        {
+            *conditionals += 1;
+        }
+        let within = arrows.last().map_or(in_async, |(is_async, _)| *is_async);
+        if items[i].is("=>") {
+            arrows.push((arrow_is_async(items, i), 0));
+        }
+        let body = body_is_async(items, i).unwrap_or(within);
         let let_name = let_is_a_name(items, i);
         match &mut items[i] {
-            Item::Group { open, inner, .. } => mark_names(inner, within || (after_async && open.text == "{")),
+            Item::Group { open, inner, .. } => mark_names(inner, if open.text == "{" { body } else { within }),
             Item::Tok(t) => t.is_name = (!within && t.text == "await") || (let_name && t.text == "let"),
         }
     }
@@ -1295,6 +1349,34 @@ mod tests {
         {
             assert_eq!(n(&rewrite(&format!("{head} x += await\nf() }}"))), n(&format!("{head} x = __add(x, (await\nf())) }}")), "{head}");
         }
+        for head in [
+            "async function g() { for await (y of z) {",
+            "async function g() { f()\n{",
+            "function f() { h = async () => {",
+            "async function g() { h = c ? async () => 0 : 1;",
+            "o = { async 'm'() {",
+            "o = { async async() {",
+            "class C { async #m() {",
+            "class C { static async *#m() {",
+            "o = { async [k]() {",
+        ] {
+            assert_eq!(n(&rewrite(&format!("{head} x += await\nf() }}"))), n(&format!("{head} x = __add(x, (await\nf())) }}")), "{head}");
+        }
+        // The nearest function decides, and `async` can be a name.
+        for head in [
+            "async function g() { function f() {",
+            "async function g() { h = () => {",
+            "async function g() { o = { m() {",
+            "async function g() { o = { get m() {",
+            "o = { async() {",
+            "o = { m: async => {",
+            "function async() {",
+            "o.async(y);{",
+        ] {
+            assert_eq!(n(&rewrite(&format!("{head} x += await\nx }}"))), n(&format!("{head} x = __add(x, (await))\nx }}")), "{head}");
+        }
+        assert_eq!(n(&rewrite("c ? async () => 0 : x += await\nx")), n("c ? async () => 0 : x = __add(x, (await))\nx"));
+        assert_eq!(n(&rewrite("c ? async () => d ? 1 : x += await\nf() : 2")), n("c ? async () => d ? 1 : x = __add(x, (await\nf())) : 2"));
         assert_eq!(n(&rewrite("h = async () => x += await\nf()")), n("h = async () => x = __add(x, (await\nf()))"));
     }
 
