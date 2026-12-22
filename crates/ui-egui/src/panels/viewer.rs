@@ -970,6 +970,7 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let options = &app.session.state.puppet;
     if app.ui.tool.puppet_kind().is_some() && (options.show_pins || options.show_mesh) {
         let sel_props: Vec<u64> = app.session.state.selected_props.iter().map(|(_, u)| *u).collect();
+        let mut grace = super::puppet_tool::OVERLAY_GRACE;
         for lid in &selected {
             let Some(l) = comp.layer(*lid) else { continue };
             let edited = effectcraft_engine::commands::puppet::find_puppet(&app.session, cid, *lid);
@@ -977,7 +978,7 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             // another's is ready, the layer still counts, by its art alone.
             let mut judged = None;
             for fx in super::puppet_tool::effects(l) {
-                if let Some(ov) = super::puppet_tool::overlay(app, &ctx, cid, l, fx, time) {
+                if let Some(ov) = super::puppet_tool::overlay(app, &ctx, cid, l, fx, time, &mut grace) {
                     let hover = ui.input(|i| i.pointer.hover_pos());
                     pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, &app.session.state.puppet, &sel_props, hover));
                     if edited == Some(fx.uid) {
@@ -1365,12 +1366,13 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
 type GestureOrigin = (u64, Option<effectcraft_project::ItemId>);
 
 /// Whether the history state the last step of the gesture in progress left (`History::current_id`)
-/// is still the current one or before it, and was not undone: a pin added after that can have the
-/// id of the one that is dragged.
-fn gesture_state_stands(app: &EffectcraftApp, ui: &egui::Ui, gid: egui::Id) -> bool {
+/// was undone: a pin added after that can have the id of the one that is dragged.
+fn gesture_state_undone(app: &EffectcraftApp, ui: &egui::Ui, gid: egui::Id) -> bool {
     let history = &app.session.history;
     let left: Option<u64> = ui.data(|d| d.get_temp(gid));
-    left.is_none_or(|id| id == history.current_id || history.undo.iter().rev().any(|(_, state)| history.id_of(state) == id))
+    // Not on the working line alone tells nothing: the undo levels can have pushed it out.
+    let mut undone = history.redo.iter().chain(history.branches.iter().flat_map(|b| &b.steps));
+    left.is_some_and(|id| undone.any(|(_, state)| history.id_of(state) == id))
 }
 
 /// Forget the gesture in progress. The current times a recording ran along with go back, whether it
@@ -1888,7 +1890,7 @@ fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::I
     let here: GestureOrigin = (app.session.script_ui.project_epoch, app.session.state.active_comp);
     // A recording and a marquee edit nothing before the release.
     let moves = matches!(gesture, Some(PuppetPin { .. } | PuppetRotate { .. } | PuppetScale { .. }));
-    let left = ui.data(|d| d.get_temp(gid)) != Some(here) || (moves && !gesture_state_stands(app, ui, gid));
+    let left = ui.data(|d| d.get_temp(gid)) != Some(here) || (moves && gesture_state_undone(app, ui, gid));
     let hidden = !app.session.state.puppet.show_pins;
     if !left && !hidden {
         return false;

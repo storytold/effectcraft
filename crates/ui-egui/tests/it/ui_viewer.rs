@@ -3421,6 +3421,15 @@ fn a_pin_drag_goes_on_through_other_edits() {
         h.state_mut().session.execute("prop.set", edit).unwrap();
         h.step();
     }
+    h.event(Event::PointerMoved(at + vec2(30.0, 0.0)));
+    h.step();
+    let held = (position(&h) != held).then(|| position(&h)).expect("the drag goes on");
+    // Nor do so many that the undo levels leave no step of the drag.
+    h.state_mut().session.prefs.general.undo_levels = 1;
+    for opacity in [60, 50, 40] {
+        h.state_mut().session.execute("prop.set", json!({"layer": id, "path": "transform/opacity", "value": opacity})).unwrap();
+        h.step();
+    }
     h.event(Event::PointerMoved(at + vec2(40.0, 0.0)));
     h.step();
     assert_ne!(position(&h), held, "the drag goes on");

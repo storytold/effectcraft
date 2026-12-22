@@ -71,13 +71,13 @@ pub fn hit(hits: &[PinHit], p: Pos2) -> Option<(PinHit, PinPart)> {
 /// What an overlay is evaluated for: (project revision, project epoch, comp, layer, effect, comp time).
 type OverlayKey = (u64, u64, u64, u64, effectcraft_engine::project::Uid, i64);
 
-/// How long a frame waits for a layer's first overlay evaluated off the UI thread: about a frame
-/// at 60 Hz, so a light precomp's pins show as soon as the tool is chosen.
+/// How long a frame waits for first overlays evaluated off the UI thread, all of them together:
+/// about a frame at 60 Hz, so a light precomp's pins show as soon as the tool is chosen.
 #[cfg(not(test))]
-const OVERLAY_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
+pub const OVERLAY_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
 /// Tests see the evaluation in flight, however fast it is.
 #[cfg(test)]
-const OVERLAY_GRACE: std::time::Duration = std::time::Duration::ZERO;
+pub const OVERLAY_GRACE: std::time::Duration = std::time::Duration::ZERO;
 
 /// A layer's Puppet overlay: the last one evaluated (`None` when the layer has no pixels) and
 /// what for, and the one being evaluated off the UI thread.
@@ -132,8 +132,17 @@ pub fn recorded_with(layer: &Layer, pin: u64, selected: &[(LayerId, u64)]) -> Ve
 /// nested composition, at full size) is evaluated off the UI thread: with the Puppet tool active,
 /// every Position or Scale change anywhere re-rendered it on this thread and slowed the whole
 /// window (#2516). Until it lands the frame draws the layer's last overlay, and repaints when it
-/// does; with none yet (the tool just chosen), it waits up to [`OVERLAY_GRACE`] for it first.
-pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &Layer, fx: &PropGroup, t: Tick) -> Option<Overlay> {
+/// does; with none yet (the tool just chosen), it waits for it first, for as much as is left of the
+/// frame's `grace` ([`OVERLAY_GRACE`]).
+pub fn overlay(
+    app: &EffectcraftApp,
+    ctx: &egui::Context,
+    cid: ItemId,
+    layer: &Layer,
+    fx: &PropGroup,
+    t: Tick,
+    grace: &mut std::time::Duration,
+) -> Option<Overlay> {
     let key = (app.session.revision, app.session.script_ui.project_epoch, cid.0, layer.id.0, fx.uid, t.0);
     let id = egui::Id::unique(("puppet-overlay", layer.id.0, fx.uid));
     let slot = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::Mutex<OverlaySlot>>>(id).clone());
@@ -157,7 +166,15 @@ pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &L
         // Waited for only while there is no overlay to draw: with one, every edit elsewhere would
         // block the frame for up to the grace. An inline result (the web) is taken first, without
         // the clock `recv_timeout` reads, which the web doesn't have.
-        let waited = rx.try_recv().ok().or_else(|| if slot.last(key).is_none() { rx.recv_timeout(OVERLAY_GRACE).ok() } else { None });
+        let waited = rx.try_recv().ok().or_else(|| {
+            if slot.last(key).is_some() || grace.is_zero() {
+                return None;
+            }
+            let began = std::time::Instant::now();
+            let landed = rx.recv_timeout(*grace).ok();
+            *grace = grace.saturating_sub(began.elapsed());
+            landed
+        });
         match waited {
             Some(ov) => {
                 slot.shown = Some((key, ov.clone()));
@@ -417,7 +434,7 @@ mod overlay_tests {
     /// The overlay of the layer's one Puppet effect.
     fn overlay_now(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, id: LayerId) -> Option<Overlay> {
         let l = layer(app, cid, id);
-        overlay(app, ctx, cid, &l, effects(&l).next()?, Tick(0))
+        overlay(app, ctx, cid, &l, effects(&l).next()?, Tick(0), &mut OVERLAY_GRACE.clone())
     }
 
     /// The overlay, once evaluated for the project as it is (at most 30 s).
