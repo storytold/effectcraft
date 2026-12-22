@@ -209,6 +209,31 @@ fn adjustment_layer_blends_in_its_mode() {
     }
 }
 
+/// Output Frame Width is the resolution a VR effect works at. On an adjustment layer the picture
+/// still covers the comp, as on a layer.
+#[test]
+fn vr_effects_on_an_adjustment_layer_cover_the_comp_at_any_output_frame_width() {
+    for id in ["ec.vr.converter", "ec.vr.spheretoplane"] {
+        let render = |width: f64| {
+            let (mut p, cid, comp) = setup();
+            let mut adj = solid(&mut p, &comp, [1.0; 3], 200, 100);
+            adj.switches.adjustment = true;
+            add_effect_200(&mut p, &mut adj, id, &[("outputFrameWidth", Value::Scalar(width))]);
+            let mark = solid(&mut p, &comp, [1.0, 0.0, 0.0], 24, 12);
+            let below = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
+            p.comp_mut(cid).unwrap().layers = vec![adj, mark, below].into();
+            render_frame(&p, cid, Tick::ZERO, 1.0)
+        };
+        let whole = render(0.0);
+        for width in [70.0, 100.0, 300.0, 900.0] {
+            let img = render(width);
+            let off = whole.data.iter().zip(&img.data).map(|(a, b)| (a[0] - b[0]).abs() + (a[2] - b[2]).abs()).sum::<f32>() / whole.data.len() as f32;
+            let cover = img.data.iter().map(|q| q[3]).fold(1.0, f32::min);
+            assert!(off < 0.015 && cover > 0.999, "{id} at {width}: {off} from the picture at 0, coverage {cover}");
+        }
+    }
+}
+
 /// A blurred hidden stroke map warps the image inside a shape adjustment layer (#5225).
 #[test]
 fn displacement_map_on_shape_adjustment_reads_blurred_hidden_stroke() {
