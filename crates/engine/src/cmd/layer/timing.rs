@@ -454,25 +454,21 @@ fn position_expression_warnings(layer: &Layer, nested: &effectcraft_project::Com
 /// below it, while the `added` layers replacing it renumber those, or by a computed value.
 /// Detection is by text; the expressions are left as they are.
 fn expression_warnings((name, comp): (&str, &effectcraft_project::Comp), layer: &Layer, added: usize) -> Vec<String> {
-    let quoted = [format!("\"{}\"", layer.name), format!("'{}'", layer.name)];
     let mut out = vec![];
     for o in comp.layers.iter().filter(|o| o.id != layer.id) {
         o.props.walk("", &mut |_, p| {
             let Some(e) = &p.expr else { return };
-            let named = quoted.iter().any(|q| e.text.contains(q.as_str()));
-            out.extend(
-                reference_warning(comp, layer, added, named, &layer_args(&e.text, Some(name))).map(|why| format!("layer “{}” {} {why}", o.name, p.name)),
-            );
+            out.extend(reference_warning(comp, layer, added, &layer_args(&e.text, Some(name))).map(|why| format!("layer “{}” {} {why}", o.name, p.name)));
         });
     }
     out
 }
 
-/// What an expression that calls `layer(…)` of `comp` with `calls` (and is `named` to refer to
-/// `layer` anyway) loses when the `added` layers replace `layer` there.
-fn reference_warning(comp: &effectcraft_project::Comp, layer: &Layer, added: usize, named: bool, calls: &[LayerArg]) -> Option<String> {
+/// What an expression that calls `layer(…)` of `comp` with `calls` loses when the `added` layers
+/// replace `layer` there.
+fn reference_warning(comp: &effectcraft_project::Comp, layer: &Layer, added: usize, calls: &[LayerArg]) -> Option<String> {
     let index = comp.layers.iter().position(|l| l.id == layer.id).map_or(0, |i| i.saturating_add(1));
-    if named || calls.contains(&LayerArg::Name(layer.name.clone())) || calls.contains(&LayerArg::Index(index)) {
+    if calls.contains(&LayerArg::Name(layer.name.clone())) || calls.contains(&LayerArg::Index(index)) {
         return Some(format!("has an expression that refers to “{}” (it will no longer find it)", layer.name));
     }
     if added != 1 && calls.iter().any(|a| matches!(a, LayerArg::Index(n) if *n > index)) {
@@ -569,49 +565,131 @@ fn ends_in_word(text: &str, word: &str) -> bool {
     text.strip_suffix(word).is_some_and(|b| !b.trim_end().ends_with('.') && !b.ends_with(|c: char| c.is_alphanumeric() || "_$".contains(c)))
 }
 
-/// `text` without its comments, and where its quoted strings are in that. A template counts as
-/// code, since one can hold some.
-fn without_comments(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
-    let (mut code, mut strings, mut rest) = (String::new(), vec![], text);
-    while let Some(c) = rest.chars().next() {
-        let comment = match rest.get(..2) {
-            Some("//") => Some(rest.find('\n').unwrap_or(rest.len())),
-            Some("/*") => Some(rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4)),
-            _ => None,
-        };
-        let len = comment.unwrap_or_else(|| if matches!(c, '"' | '\'' | '`') { literal_len(rest, c) } else { c.len_utf8() });
-        if comment.is_some() {
-            code.push(' ');
-        } else {
-            if matches!(c, '"' | '\'') {
-                strings.push(code.len()..code.len() + len);
-            }
-            code.push_str(rest.get(..len).unwrap_or(""));
-        }
-        rest = rest.get(len..).unwrap_or("");
-    }
-    (code, strings)
+/// The code of an expression: its comments, regular expressions and the text of its templates are
+/// left out, and what a template works out (`${…}`) is in brackets.
+#[derive(Default)]
+struct Code {
+    text: String,
+    /// Where the quoted strings are in `text`, quotes included.
+    strings: Vec<std::ops::Range<usize>>,
+    /// For each `${` that is open, how many `{` are open in it.
+    substitutions: Vec<usize>,
+    in_template: bool,
 }
 
-/// How long the string or template is that `text` starts with, quotes included.
-fn literal_len(text: &str, quote: char) -> usize {
+impl Code {
+    fn of(mut rest: &str) -> Self {
+        let mut code = Self::default();
+        while let Some(c) = rest.chars().next() {
+            let len = if code.in_template { code.template_text(rest, c) } else { code.token(rest, c) };
+            rest = rest.get(len..).unwrap_or("");
+        }
+        code
+    }
+
+    /// Reads one character (or `${`) of a template's text; how long it is.
+    fn template_text(&mut self, rest: &str, c: char) -> usize {
+        match c {
+            '\\' => return 1 + rest.chars().nth(1).map_or(0, char::len_utf8),
+            '`' => {
+                self.text.push(c);
+                self.in_template = false;
+            }
+            '$' if rest.starts_with("${") => {
+                self.text.push('(');
+                self.substitutions.push(0);
+                self.in_template = false;
+                return 2;
+            }
+            _ => {}
+        }
+        c.len_utf8()
+    }
+
+    /// Reads one comment, string, regular expression or character of code; how long it is.
+    fn token(&mut self, rest: &str, c: char) -> usize {
+        let len = match rest.get(..2) {
+            Some("//") => rest.find(LINE_ENDS).unwrap_or(rest.len()),
+            Some("/*") => rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4),
+            _ if c == '/' && self.at_operand() => regex_len(rest).unwrap_or(0),
+            _ => 0,
+        };
+        if len > 0 {
+            self.text.push(' ');
+            return len;
+        }
+        if matches!(c, '"' | '\'') {
+            let len = string_len(rest, c);
+            self.strings.push(self.text.len()..self.text.len() + len);
+            self.text.push_str(rest.get(..len).unwrap_or(""));
+            return len;
+        }
+        let mut shown = c;
+        match (c, self.substitutions.last_mut()) {
+            ('`', _) => self.in_template = true,
+            ('{', Some(open)) => *open += 1,
+            ('}', Some(0)) => {
+                self.substitutions.pop();
+                self.in_template = true;
+                shown = ')';
+            }
+            ('}', Some(open)) => *open -= 1,
+            _ => {}
+        }
+        self.text.push(shown);
+        c.len_utf8()
+    }
+
+    /// Whether a value comes next, so that a `/` starts a regular expression and divides nothing.
+    /// shortcut: one after a `)` or `}` (`if (a) /b/.test(c)`) is taken for a division; use the
+    /// expression engine's own tokens if that is ever met.
+    fn at_operand(&self) -> bool {
+        let before = self.text.trim_end();
+        let word = before.rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).next().unwrap_or("");
+        match before.chars().next_back() {
+            _ if !word.is_empty() => matches!(word, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "do" | "else" | "yield" | "await"),
+            last => !matches!(last, Some(')' | ']' | '}' | '"' | '\'' | '`')),
+        }
+    }
+}
+
+const LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// How long the string is that `text` starts with, quotes included.
+fn string_len(text: &str, quote: char) -> usize {
     let mut escaped = false;
     for (at, c) in text.char_indices().skip(1) {
         match c {
             _ if escaped => escaped = false,
             '\\' => escaped = true,
-            c if c == quote => return at + 1,
-            '\n' if quote != '`' => return at,
+            '\n' | '\r' => return at,
+            _ if c == quote => return at + 1,
             _ => {}
         }
     }
     text.len()
 }
 
-/// Each `layer(…)` call of expression `text` (spaces and comments allowed, none in a string), with
-/// what it is called on.
+/// How long the regular expression is that `text` starts with, up to its flags, if it is one.
+fn regex_len(text: &str) -> Option<usize> {
+    let (mut escaped, mut in_class) = (false, false);
+    for (at, c) in text.char_indices().skip(1) {
+        match c {
+            _ if LINE_ENDS.contains(&c) => return None,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
-    let (code, strings) = without_comments(text);
+    let Code { text: code, strings, .. } = Code::of(text);
     let call = |at: usize| {
         let end = at + "layer".len();
         let (owner, rest) = match strings.iter().find(|r| r.contains(&at)) {
@@ -822,7 +900,7 @@ fn unprecompose_reasons(
         let mut why = unprecompose_warnings((name_of(proj, cid), comp), layer, nested);
         why.extend(inner_expression_warnings(nested, after, made));
         for o in outside {
-            why.extend(reference_warning(comp, layer, nested.layers.len(), false, &o.calls).map(|w| format!("{} {w}", o.place)));
+            why.extend(reference_warning(comp, layer, nested.layers.len(), &o.calls).map(|w| format!("{} {w}", o.place)));
         }
         why
     });

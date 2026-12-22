@@ -3018,6 +3018,10 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("comp('Main') .layer(1)", "refers to “Other”"),
         ("comp('Main')[\"layer\"](1)", "refers to “Other”"),
         ("'it\\'s'; `don't ${comp(\"Main\").layer(\"Other\")}`; comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
+        ("Number(`it's ${comp(\"Main\")[\"layer\"](\"Other\")} \\` ${ {a: `}`}.a }`)", "refers to “Other”"),
+        ("`${ {a: `}`}.a }`; comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
+        ("var quote = /[/\"]/; comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
+        ("var half = 4 / 2; // \"\rcomp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(1 + 0)", "picks a layer by a computed value"),
         ("var c = comp(\"Main\"); c.layer(1)", "refers to “Other”"),
@@ -3059,6 +3063,8 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         // Only text.
         "'comp(\"Main\").layer(\"Other\")'.length",
         "100 // comp(\"Main\").layer(\"Other\")",
+        "`comp(\"Main\").layer(\"Other\")`.length",
+        "/comp(\"Main\").layer(\"Other\")/.source.length",
         "/*/ comp(\"Main\").layer(\"Other\") */ 100",
     ] {
         let (mut s, pre, other) = with_other(text);
@@ -3110,6 +3116,8 @@ fn unprecompose_warns_about_expressions_that_refer_to_it() {
     // Naming another layer, or another comp's layer at the same index, is no reference to it.
     set(&mut s, d, "transform/position", "thisComp.layer(\"C\").transform.position");
     set(&mut s, d, "transform/rotation", &format!("comp(\"Other\").layer({index}).transform.rotation"));
+    // Nor is its name in a comment or a string.
+    set(&mut s, d, "transform/opacity", "// keep \"Inner\" here\n\"Inner\".length");
     let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
     let exprs: Vec<String> =
         dry["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.contains("expression")).map(str::to_string).collect();
