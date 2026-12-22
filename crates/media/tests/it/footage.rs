@@ -2069,13 +2069,9 @@ fn rotated_mp4_matches_reference_orientation() {
         encoder_skip("libx264");
         return;
     }
-    let Some(p) = try_ffmpeg_fixture(
-        "h264_display_rotation_90.mp4",
+    let Some(upright) = try_ffmpeg_fixture(
+        "h264_testsrc2_320x180.mp4",
         &[
-            // Recent ffmpeg no longer writes a rotated file from rotate metadata, so the rotation is set here.
-            "-noautorotate",
-            "-display_rotation",
-            "90",
             "-f",
             "lavfi",
             "-i",
@@ -2087,6 +2083,10 @@ fn rotated_mp4_matches_reference_orientation() {
             "yuv420p",
         ],
     ) else {
+        return;
+    };
+    // ffmpeg 6 ignores rotate metadata, and ffmpeg 8.1 writes `-display_rotation` only when it copies the stream.
+    let Some(p) = try_ffmpeg_fixture("h264_copied_rotation_90.mp4", &["-display_rotation", "90", "-i", &upright.to_string_lossy(), "-c", "copy"]) else {
         return;
     };
     let f = probe(&p).expect("probe rotated mp4");
