@@ -1373,6 +1373,7 @@ fn tone_mapped_hlg_views_take_the_comps_blend_space_round_trip() {
 fn create_proxy_from_a_script_needs_the_permission_to_write_files() {
     let mut s = session();
     s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16, "frameRate": 10, "duration": 1})).unwrap();
+    s.state.project_selection = vec![s.active_comp_id().unwrap()];
     let queued = s.project.render_queue.len();
     for (allowed, ok) in [(false, false), (true, true)] {
         s.prefs.scripting.allow_scripts_write_files = allowed;
