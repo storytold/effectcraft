@@ -153,19 +153,26 @@ fn escape_value(hex: &[char]) -> Option<char> {
     char::from_u32(v)
 }
 
-/// Can a `/` after the tokens so far start a regular expression literal?
-fn regex_allowed(prev: &[Tok]) -> bool {
+/// Do these tokens end with a loop's `for` or `for await`, whose `(` comes next?
+fn ends_with_for(toks: &[Tok]) -> bool {
+    let is = |k: usize, w: &str| toks.len().checked_sub(k).is_some_and(|i| toks[i].is_kw(&[w]) && !is_member_name(toks, i));
+    is(1, "for") || (is(1, "await") && is(2, "for"))
+}
+
+/// Can a `/` after the tokens so far start a regular expression literal? `in_for` says whether
+/// the innermost `(` open there is a loop's (`for (`).
+fn regex_allowed(prev: &[Tok], in_for: bool) -> bool {
     let Some(t) = prev.last() else { return true };
     match t.kind {
         Kind::Num | Kind::Str | Kind::Template | Kind::Regex => false,
         // A keyword after `.`, `?.` or `#` is a member's name (`o.default / 2`): a value.
         Kind::Ident if is_member_name(prev, prev.len() - 1) => false,
         // `of` is a keyword only between a loop's target and its iterable (`for (x of /a/.exec(s))`);
-        // anywhere else it is a name (`var of = 6; of / 2`). `let` cannot be followed by a regex, so
+        // anywhere else it is a name (`var of = 6; of / 2`), also on the line after a value. `let` cannot be followed by a regex, so
         // it is a name wherever a `/` follows it. (`yield` and `await` can be either, which only a
         // parse could tell apart: they stay keywords.)
         // The target before it may be a keyword-named member (`for (o.default of /a/.exec(s))`).
-        Kind::Ident if t.is_kw(&["of"]) => prev.len().checked_sub(2).is_some_and(|k| ends_value(&prev[k]) || is_member_name(prev, k)),
+        Kind::Ident if t.is_kw(&["of"]) => in_for && prev.len().checked_sub(2).is_some_and(|k| ends_value(&prev[k]) || is_member_name(prev, k)),
         Kind::Ident if t.is_kw(&["let"]) => false,
         Kind::Ident => t.is_kw(DELIM_KW) || t.is_kw(PREFIX_KW),
         Kind::Punct => !matches!(t.text.as_str(), ")" | "]" | "}" | "++" | "--"),
@@ -204,9 +211,10 @@ struct Code {
     after_for: bool,
     /// Whether what came before that name ends a value (`x`, `o.default`, `)`), for a loop's `of`.
     before_ends_value: bool,
-    /// For each open `(`, whether it opens a control header (`if (`), and whether the last one
-    /// closed did: a statement follows that `)`, not an operator.
-    parens: Vec<bool>,
+    /// For each open `(`, whether it opens a control header (`if (`) and whether that is a loop's
+    /// (`for (`), and whether the last one closed was a header's: a statement follows that `)`,
+    /// not an operator.
+    parens: Vec<(bool, bool)>,
     header_closed: bool,
     /// For each open `{`, whether it opens a block (after a control header's `)`, `;`, `{`, `}`,
     /// `else`, `do`, `try`, `finally`, `catch`) and not an object literal or a function body, and
@@ -220,13 +228,14 @@ impl Code {
     fn note(&mut self, c: &[char], ch: char, i: usize) {
         match ch {
             '(' => {
-                let header = self.last.zip(self.word).is_some_and(|((_, at), (start, member))| {
+                let opened = self.last.zip(self.word).filter(|(_, (_, member))| !member).map(|((_, at), (start, _))| {
                     let is = |k: &str| c[start..=at].iter().copied().eq(k.chars());
-                    !member && (HEADER_KW.iter().any(|k| is(k)) || (self.after_for && is("await")))
+                    let is_loop = is("for") || (self.after_for && is("await"));
+                    (is_loop || HEADER_KW.iter().any(|k| is(k)), is_loop)
                 });
-                self.parens.push(header);
+                self.parens.push(opened.unwrap_or_default());
             }
-            ')' => self.header_closed = self.parens.pop().unwrap_or(false),
+            ')' => self.header_closed = self.parens.pop().is_some_and(|(header, _)| header),
             '{' => {
                 let block = self.last.is_some_and(|(p, at)| match p {
                     ')' => self.header_closed,
@@ -259,6 +268,13 @@ impl Code {
         self.last = Some((ch, i));
     }
 
+    /// Note the `len` characters of an escape at `i` in a name (`\u{61}typeof`): part of the name,
+    /// which is then no keyword, and its braces are no brackets.
+    fn note_escape(&mut self, c: &[char], i: usize, len: usize) {
+        self.note(c, 'a', i);
+        self.last = Some(('a', i + len - 1));
+    }
+
     /// Can a `/` here start a regular expression? The same question as [`regex_allowed`], read
     /// from characters: after an operator or a keyword that takes an operand (`typeof /[/*]/`),
     /// a control header (`if (a) /[/*]/.test(b)`) or a block (`if (a) {} /[/*]/.test(b)`), yes;
@@ -287,7 +303,7 @@ impl Code {
             false
         } else if word.iter().copied().eq("of".chars()) {
             // A keyword only after a loop's target (`for (x of /a/.exec(s))`); else a name.
-            self.before_ends_value
+            self.before_ends_value && self.parens.last().is_some_and(|(_, is_loop)| *is_loop)
         } else {
             is_operand_keyword(word)
         }
@@ -347,6 +363,12 @@ fn skip_template(c: &[char], mut i: usize, last_close: usize) -> usize {
         let Some(&(depth, _)) = stack.last() else { break };
         let top = stack.len() - 1;
         match c[i] {
+            '\\' if depth > 0 && ident_escape_len(c, i) > 0 => {
+                let len = ident_escape_len(c, i);
+                stack[top].1.note_escape(c, i, len);
+                i += len;
+                continue;
+            }
             '\\' => i += 1,
             '`' if depth == 0 => {
                 stack.pop();
@@ -472,6 +494,8 @@ fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize) -> (Vec<Tok>
     let mut out: Vec<Tok> = Vec::new();
     let mut ws = String::new();
     let mut depth = 0usize;
+    // For each open `(`, whether it is a loop's.
+    let mut parens: Vec<bool> = vec![];
     while i < c.len() {
         let ch = c[i];
         if is_space(ch) {
@@ -519,10 +543,15 @@ fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize) -> (Vec<Tok>
                 }
             }
             Kind::Ident
-        } else if ch == '/' && regex_allowed(&out) {
+        } else if ch == '/' && regex_allowed(&out, parens.last() == Some(&true)) {
             i = skip_regex(c, i);
             Kind::Regex
         } else {
+            if ch == '(' {
+                parens.push(ends_with_for(&out));
+            } else if ch == ')' {
+                parens.pop();
+            }
             if to_close && ch == '{' {
                 depth += 1;
             } else if to_close && ch == '}' {
@@ -1000,7 +1029,13 @@ fn substitutions(template: &str) -> Vec<String> {
                                 continue;
                             }
                         }
-                        // An escaped character (in a name, a regex) is no comment or brace.
+                        '\\' if ident_escape_len(&c, j) > 0 => {
+                            let len = ident_escape_len(&c, j);
+                            code.note_escape(&c, j, len);
+                            j += len;
+                            continue;
+                        }
+                        // An escaped character (in a regex) is no comment or brace.
                         '\\' => {
                             code.note(&c, '\\', j);
                             j += 2;
@@ -1574,6 +1609,7 @@ mod tests {
     fn a_slash_in_a_substitution_is_read_by_what_comes_before_it() {
         for code in [
             "(async () => { for await (x of y) /[/*]/.test(s); })()",
+            "(() => { for (x of /[/*]/.exec(s)) { } })()",
             "8 / /[/*]/.test(s)",
             "a+++/[/*]/.source",
             "typeof\u{feff}/[/*]/",
@@ -1592,7 +1628,22 @@ mod tests {
             assert_eq!(n(&rewrite(&format!("{t}; a + b"))), n(&format!("{t}; __add(a,  b)")), "{t}");
             assert_eq!(substitutions(&t), [code], "{t}");
         }
-        for value in ["/a/", "/a/g", "a++", "a--", "({})", "{}", "{a: 1}", "function () {}", "(function () {})", "x = {}"] {
+        for value in [
+            "/a/",
+            "/a/g",
+            "a++",
+            "a--",
+            "({})",
+            "{}",
+            "{a: 1}",
+            "function () {}",
+            "(function () {})",
+            "x = {}",
+            "6\nof",
+            "o.\\u{61}typeof",
+            "o.\\u0061typeof",
+            "\\u{74}ypeof",
+        ] {
             let t = format!("`${{{value} / b}} ${{c / d}}`");
             assert_eq!(substitutions(&t), [format!("{value} / b"), "c / d".to_string()], "{t}");
         }
@@ -1669,6 +1720,13 @@ mod tests {
         // `of` and `let` are names unless a loop's `of` follows its target (`for (x of /a+b/.exec(s))`).
         // The `/ 2` is no regex running to the end of the line, so the sum after it is rewritten.
         assert_eq!(n(&rewrite("var of = 6; of / 2; x + 1")), n("var of = 6; of / 2; __add(x,  1)"));
+        // Also on the line after a value: only a loop's header makes it a keyword.
+        assert_eq!(n(&rewrite("var of = 6\nof / 2; x + 1")), n("var of = 6\nof / 2; __add(x,  1)"));
+        assert_eq!(n(&rewrite("f(6\n, of / 2); x + 1")), n("f(6\n, of / 2); __add(x,  1)"));
+        assert_eq!(written_names("var of=6\nof/2; length=5; length===5?1:0"), ["of", "length"]);
+        for head in ["for (x of ", "for await (x of ", "for (const [a, b] of "] {
+            assert_eq!(n(&rewrite(&format!("{head}/[/*]/.exec(s)) a + b"))), n(&format!("{head}/[/*]/.exec(s)) __add(a,  b)")), "{head}");
+        }
         assert_eq!(n(&rewrite("var a = let / 2; x + 1")), n("var a = let / 2; __add(x,  1)"));
         assert_eq!(n(&rewrite("for (x of /a+b/.exec(s)) {}")), n("for (x of /a+b/.exec(s)) {}"));
         assert_eq!(n(&rewrite("for (var [k] of /a+b/g[0]) {}")), n("for (var [k] of /a+b/g[0]) {}"));
