@@ -37,22 +37,31 @@ fn plugins_list(s: &mut Session, _: &Value) -> Result<Value> {
 fn plugins_load(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "effect.plugins.load";
     let loader = s.plugin_loader.ok_or_else(|| EngineError::Other("WebAssembly effect plug-ins are not available in this build".into()))?;
+    let mut errors = vec![];
     let files: Vec<String> = match (str_p(p, "path"), str_p(p, "folder")) {
         (Some(path), _) => vec![path.to_string()],
         (None, Some(dir)) => {
-            let mut v: Vec<String> = std::fs::read_dir(dir)
-                .map_err(|e| bad(c, format!("cannot list {dir}: {e}")))?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm")))
-                .map(|p| p.to_string_lossy().to_string())
-                .collect();
+            let mut v = vec![];
+            for e in std::fs::read_dir(dir).map_err(|e| bad(c, format!("cannot list {dir}: {e}")))?.flatten() {
+                let path = e.path();
+                if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm")) {
+                    continue;
+                }
+                let path = path.to_string_lossy().to_string();
+                // The folder was the one named: a link in it may lead anywhere, so it is left
+                // unread (name the file itself with `path` to load it).
+                if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                    errors.push(json!({"path": path, "error": "a link in the folder is not followed; give its path to load it"}));
+                    continue;
+                }
+                v.push(path);
+            }
             v.sort();
             v
         }
         _ => return Err(bad(c, "give `path` or `folder`")),
     };
-    let (mut loaded, mut errors) = (vec![], vec![]);
+    let mut loaded = vec![];
     for f in &files {
         let r = s.services.read_file(f).map_err(|e| format!("cannot read {f}: {e}")).and_then(|bytes| loader(&bytes, f));
         match r {

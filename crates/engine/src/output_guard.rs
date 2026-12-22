@@ -505,6 +505,28 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Makes `base/<parts…>` for a command that writes into folders it names itself (a template's
+/// media folder, Collect Files' footage folder). `base` is the folder the caller chose and
+/// authorised; each folder below it is created here or must already be a plain folder: a link
+/// there could lead the writes out of `base` to wherever the link points, so it is an error.
+pub(crate) fn make_plain_dirs(base: &Path, parts: &[&str]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    let mut dir = base.to_path_buf();
+    for part in parts {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} is a link; it is not followed", dir.display())));
+            }
+            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a folder", dir.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&dir)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(dir)
+}
+
 /// Whether a file (or a link, even one leading nowhere) is at `path`.
 fn exists(path: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
@@ -1406,6 +1428,25 @@ mod tests {
         assert!(!refused(&dir.join("Clip_0001.png").to_string_lossy()), "another extension");
         let error = s.refuse_export(frame).unwrap_err().to_string();
         assert!(error.contains("plates") && error.contains("footage"), "{error}");
+    }
+
+    #[test]
+    fn derived_folders_are_made_but_never_followed_through_a_link() {
+        let base = tempfile::tempdir().unwrap();
+        let made = make_plain_dirs(base.path(), &["x Media", "1"]).unwrap();
+        assert!(made.is_dir() && made.starts_with(base.path()));
+        // Existing plain folders are reused.
+        assert_eq!(make_plain_dirs(base.path(), &["x Media", "1"]).unwrap(), made);
+        let outside = tempfile::tempdir().unwrap();
+        let link = base.path().join("(Footage)");
+        if link_folder(outside.path(), &link) {
+            let err = make_plain_dirs(base.path(), &["(Footage)"]).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+        let file = base.path().join("plain");
+        std::fs::write(&file, b"").unwrap();
+        assert!(make_plain_dirs(base.path(), &["plain"]).is_err());
     }
 
     /// Make `alias` a symbolic link to the folder `target`; `false` when it can't be made here.

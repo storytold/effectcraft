@@ -1963,3 +1963,20 @@ fn the_queue_skips_a_nested_composition_drawn_through_its_proxy() {
     assert_eq!(proxy_use(&mut s, ProxyUse::CurrentSettings), ["vendor.helper.gone"]);
     assert!(proxy_use(&mut s, ProxyUse::UseAll).is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn loading_a_plugin_folder_does_not_follow_links_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("plain.wasm"), b"module").unwrap();
+    std::fs::write(outside.path().join("secret.wasm"), b"private").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.wasm"), dir.path().join("linked.wasm")).unwrap();
+    let mut s = Session::default();
+    s.plugin_loader = Some(|bytes, name| if bytes == b"module" { Ok(json!({"name": name})) } else { Err("read it".into()) });
+    let r = s.execute("effect.plugins.load", json!({"folder": dir.path().to_string_lossy()})).unwrap();
+    assert_eq!(r["loaded"].as_array().unwrap().len(), 1, "{r}");
+    let errors = r["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{r}");
+    assert!(errors[0]["path"].as_str().unwrap().ends_with("linked.wasm") && errors[0]["error"].as_str().unwrap().contains("link"), "{r}");
+}
