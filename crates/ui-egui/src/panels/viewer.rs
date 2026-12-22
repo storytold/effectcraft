@@ -1838,7 +1838,8 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
 /// End a Puppet drag that can't go on: Show Pins was turned off, so it would edit pins that can't
 /// be seen, or it is a recording and its comp is no longer the one open: it would run another
 /// comp's time and write to its layers. What a drag did until then stays (one undo step). A
-/// recording is dropped, and its comp's current time goes back to where it began.
+/// recording is dropped, and its comp's current time goes back to where it began, unless the comp
+/// no longer has the pin: after an undo past its creation another comp can have its id.
 fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
     use Gesture::{PinMarquee, PuppetPin, PuppetRecord, PuppetRotate, PuppetScale};
     let active = app.session.state.active_comp;
@@ -1848,9 +1849,12 @@ fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::I
     if !left && !hidden {
         return false;
     }
-    if let Some(PuppetRecord { comp, cti, .. }) = gesture {
+    if let Some(PuppetRecord { comp, layer, pin, cti, .. }) = gesture {
         if left {
-            app.session.restore_time_of(*comp, *cti);
+            let recorded = app.session.project.comp(*comp).and_then(|c| c.layer(*layer));
+            if recorded.is_some_and(|l| l.props.find_group(*pin).is_some()) {
+                app.session.restore_time_of(*comp, *cti);
+            }
         } else {
             app.session.set_time(*cti);
         }

@@ -3139,11 +3139,11 @@ fn hiding_the_pins_ends_a_puppet_drag_or_recording() {
 /// Another comp opened during a recording (a script or agent may do that between two frames) ends
 /// it, with the pins hidden at the same time or not: the recorded comp goes back to where it
 /// began, and the one opened keeps its time, also when it nests the recorded one and the two are
-/// kept in sync.
+/// kept in sync. A comp that has the recorded one's id but not its pin keeps its time too.
 #[test]
 fn a_recording_ends_when_another_comp_is_opened() {
     use effectcraft_engine::time::Tick;
-    for hide in [true, false] {
+    for (hide, replaced) in [(true, false), (false, false), (false, true)] {
         let (mut h, id, _) = puppet_harness();
         let s = &mut h.state_mut().session;
         assert!(s.prefs.general.sync_time_related_items);
@@ -3176,14 +3176,24 @@ fn a_recording_ends_when_another_comp_is_opened() {
         s.open_comp(other);
         s.state.times.insert(other, Tick::from_seconds_f64(2.0));
         let kept = s.time_of(other);
+        let mut back = began;
+        if replaced {
+            back = Tick::from_seconds_f64(1.0);
+            let project = std::sync::Arc::make_mut(&mut s.project);
+            project.comp_mut(main).unwrap().layers.clear();
+            s.state.times.insert(main, back);
+        }
         let end = at + vec2(60.0, 0.0);
         h.event(Event::PointerMoved(end));
         h.step();
         h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
         h.run_steps(2);
         assert_eq!(h.state().session.time_of(other), kept, "hide {hide}: the comp opened keeps its time");
-        assert_eq!(h.state().session.time_of(main), began, "hide {hide}: the recorded comp goes back");
+        assert_eq!(h.state().session.time_of(main), back, "hide {hide}, replaced {replaced}: the recorded comp goes back, another keeps its time");
         assert!(!h.state().ui.status.is_empty(), "hide {hide}: says why");
+        if replaced {
+            continue;
+        }
         h.state_mut().session.open_comp(main);
         assert_eq!(pin_keys(&h, id, pin), keys, "hide {hide}: nothing recorded");
     }
