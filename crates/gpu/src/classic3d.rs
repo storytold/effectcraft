@@ -16,6 +16,8 @@ use crate::ops::mode_id;
 /// Fragments kept per pixel (`MAX_FRAGS` in the shader). Runs that could stack more planes on
 /// one pixel render on the CPU.
 const MAX_FRAGS: usize = 32;
+/// The most planes one run draws on the GPU (the check of their overlaps compares each pair).
+const MAX_PLANES: usize = 4096;
 
 /// Little-endian words for the shader's storage structs.
 #[derive(Default)]
@@ -79,10 +81,12 @@ fn pack(sizes: &[(u32, u32)], max: u32) -> Option<(u32, u32, Vec<(u32, u32)>)> {
     (height <= max).then_some((width.max(1), height.max(1), pos))
 }
 
-/// Upper bound of the planes drawn on any one pixel: a pixel covered by a set of planes lies in
-/// each one's box, so every plane of the set overlaps the box of any member.
-fn max_overlap(boxes: &[[i64; 4]]) -> usize {
-    boxes.iter().map(|a| boxes.iter().filter(|b| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]).count()).max().unwrap_or(0)
+/// Whether more than [`MAX_FRAGS`] planes can land on one pixel: counts per plane and stops at the
+/// first plane with too many, and gives up (`true`: the CPU draws it) on more planes than
+/// [`MAX_PLANES`], so a project of very many small planes can't make this the slow part.
+fn overlaps_too_much(boxes: &[[i64; 4]]) -> bool {
+    boxes.len() > MAX_PLANES
+        || boxes.iter().any(|a| boxes.iter().filter(|b| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]).take(MAX_FRAGS + 1).count() > MAX_FRAGS)
 }
 
 fn light_kind(k: LightKind) -> u32 {
@@ -135,7 +139,7 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     if boxes.is_empty() {
         return Some(canvas.clone());
     }
-    if max_overlap(&boxes) > MAX_FRAGS
+    if overlaps_too_much(&boxes)
         || run.planes.iter().any(|p| p.winv.0[3] != [0.0, 0.0, 0.0, 1.0] || p.geos.iter().any(|g| g.world.0[3] != [0.0, 0.0, 0.0, 1.0]))
     {
         return None;
@@ -246,6 +250,11 @@ mod tests {
             }
         }
         assert!(pack(&[(300, 10)], 256).is_none());
-        assert_eq!(max_overlap(&[[0, 0, 10, 10], [5, 5, 15, 15], [20, 20, 30, 30]]), 2);
+        assert!(!overlaps_too_much(&[[0, 0, 10, 10], [5, 5, 15, 15], [20, 20, 30, 30]]));
+        // More planes on one pixel than the kernel keeps, and more planes than are compared.
+        assert!(!overlaps_too_much(&[[0, 0, 10, 10]; MAX_FRAGS]));
+        assert!(overlaps_too_much(&[[0, 0, 10, 10]; MAX_FRAGS + 1]));
+        let apart: Vec<[i64; 4]> = (0..=MAX_PLANES as i64).map(|i| [i * 10, 0, i * 10 + 5, 5]).collect();
+        assert!(overlaps_too_much(&apart));
     }
 }

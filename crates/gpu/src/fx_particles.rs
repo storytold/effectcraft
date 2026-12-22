@@ -91,7 +91,7 @@ impl Chunked {
         if !self.items.fits(bb) && !self.items.is_empty() {
             self.flush(e, src);
         }
-        self.items.push(bb, rec);
+        self.items.add(bb, rec);
     }
 
     fn flush(&mut self, e: &mut Enc, src: &GpuImage) {
