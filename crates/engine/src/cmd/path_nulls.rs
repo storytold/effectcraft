@@ -21,9 +21,9 @@
 //! nulls whose Position follows each pin (`toComp` of its Position).
 
 use effectcraft_effects::puppet::PinKind;
-use effectcraft_geom::vec2;
+use effectcraft_geom::{Mat3, vec2};
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, ItemId, Layer, LayerId, Uid};
+use effectcraft_project::{Comp, ItemId, Layer, LayerId, Node, PropGroup, Uid};
 use serde_json::{Value, json};
 
 use super::link::quote;
@@ -83,9 +83,21 @@ struct PathInfo {
     comp_pts: Vec<[f64; 2]>,
     path: effectcraft_keyframe::ShapePath,
     reference: String,
+    /// For a shape path inside transformed groups, expression code setting `M` to their matrix as
+    /// the nulls see it (see [`group_matrix_js`]); `None` for a mask or a path in no group.
+    groups: Option<String>,
+    /// The same, as the path's own layer sees it (for the path's own expression).
+    own_groups: Option<String>,
     layer_name: String,
     prop_name: String,
     span: (f64, f64),
+}
+
+impl PathInfo {
+    /// A point of the path in its layer's space: `point` (path space) through the groups' `M`.
+    fn through_groups(&self, point: &str) -> String {
+        if self.groups.is_some() { format!("gmApply(M, {point})") } else { point.to_string() }
+    }
 }
 
 /// Reads a mask or shape path at the current time and returns its comp-space vertices, value, expression reference and layer name.
@@ -110,7 +122,9 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
     if path.vertices.is_empty() {
         return Err(bad(cmd, "the path has no vertices"));
     }
-    let m = ctx.layer_to_comp(layer).0;
+    // A shape path inside groups is drawn through their transforms too (#5261); a mask is in none.
+    let item = layer.props.parent_of(uid).map(|g| g.uid);
+    let m = ctx.layer_to_comp(layer).0 * item.and_then(|i| effectcraft_render::shapes::item_matrix(&ctx, layer, i)).unwrap_or(Mat3::IDENTITY);
     let comp_pts = path
         .vertices
         .iter()
@@ -120,8 +134,74 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
         })
         .collect();
     let reference = from_other_layer(comp, layer, uid).ok_or_else(|| bad(cmd, "can't reference that path"))?;
+    let groups = enclosing_groups(layer, uid);
+    let no_group_ref = || bad(cmd, "can't reference the transform of that path's group");
+    let (own_groups, groups) = if groups.is_empty() {
+        (None, None)
+    } else {
+        (
+            Some(group_matrix_js(&groups, |u| super::link::reference(comp, layer, layer, u, true)).ok_or_else(no_group_ref)?),
+            Some(group_matrix_js(&groups, |u| from_other_layer(comp, layer, u)).ok_or_else(no_group_ref)?),
+        )
+    };
     let prop_name = layer.props.name_path_of(uid).and_then(|n| n.split('/').rev().nth(1).map(str::to_string)).unwrap_or_else(|| pr.name.clone());
-    Ok(PathInfo { comp_pts, path, reference, layer_name: layer.name.clone(), prop_name, span: (layer.in_point.seconds(), layer.out_point.seconds()) })
+    Ok(PathInfo {
+        comp_pts,
+        path,
+        reference,
+        groups,
+        own_groups,
+        layer_name: layer.name.clone(),
+        prop_name,
+        span: (layer.in_point.seconds(), layer.out_point.seconds()),
+    })
+}
+
+/// The shape groups `uid` lies in, outermost first: their transforms carry it into layer space, as
+/// in `effectcraft_render::shapes::item_matrix`. None for a mask.
+fn enclosing_groups(layer: &Layer, uid: Uid) -> Vec<&PropGroup> {
+    let chain = layer.props.node_chain(uid).unwrap_or_default();
+    chain
+        .into_iter()
+        .filter_map(|n| match n {
+            Node::Group(g) if g.match_id == "group" => Some(g),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Expression code that sets `M` to the matrix of `groups` (outermost first) as
+/// `[a, b, c, d, e, f]` (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`), read live from their
+/// transforms through `reference`, so the rig keeps up with an animated group. It is the product
+/// `item_matrix` draws the path with: position · rotation · skew · scale · −anchor per group, the
+/// skew as `Mat3::skew_deg(-skew, skewAxis)`. Also defines `gmApply(m, point)` and `gmInvert(m)`.
+/// `None` when a transform property can't be referenced.
+fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<String>) -> Option<String> {
+    const PARTS: [(&str, &str); 6] =
+        [("anchor", "[0, 0]"), ("position", "[0, 0]"), ("scale", "[100, 100]"), ("rotation", "0"), ("skew", "0"), ("skewAxis", "0")];
+    let mut calls = vec![];
+    for g in groups {
+        let tr = g.sub("transform");
+        let mut args = vec![];
+        for (name, default) in PARTS {
+            args.push(match tr.and_then(|t| t.get(name)) {
+                Some(pr) => reference(pr.uid)?,
+                None => default.to_string(),
+            });
+        }
+        calls.push(format!("gmGroup({})", args.join(", ")));
+    }
+    Some(format!(
+        "function gmMul(m, n) {{ return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], \
+         m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]; }}\n\
+         function gmRot(d) {{ var r = degreesToRadians(d); return [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]; }}\n\
+         function gmGroup(a, p, s, r, k, ax) {{ var t = Math.tan(degreesToRadians(-k)); \
+         return [[1, 0, 0, 1, p[0], p[1]], gmRot(r), gmRot(ax), [1, 0, t, 1, 0, 0], gmRot(-ax), [s[0] / 100, 0, 0, s[1] / 100, 0, 0], [1, 0, 0, 1, -a[0], -a[1]]].reduce(gmMul); }}\n\
+         function gmApply(m, v) {{ return [m[0] * v[0] + m[2] * v[1] + m[4], m[1] * v[0] + m[3] * v[1] + m[5]]; }}\n\
+         function gmInvert(m) {{ var d = m[0] * m[3] - m[1] * m[2]; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }}\n\
+         var M = [{}].reduce(gmMul);\n",
+        calls.join(", ")
+    ))
 }
 
 /// An expression reference to `uid` of `layer` as another layer (the nulls) sees it.
@@ -242,7 +322,12 @@ fn nulls_follow_points(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out = vec![];
         for (i, at) in pi.comp_pts.iter().enumerate() {
             let (id, _) = new_null(s, cid, &format!("{}: {} [{}]", pi.layer_name, pi.prop_name, i + 1), *at)?;
-            let e = format!("var src = thisComp.layer({});\nvar p = src.toComp({}.points()[{i}]);\n[p[0], p[1]]", quote(&pi.layer_name), pi.reference);
+            let e = format!(
+                "var src = thisComp.layer({});\n{}var p = src.toComp({});\n[p[0], p[1]]",
+                quote(&pi.layer_name),
+                pi.groups.as_deref().unwrap_or(""),
+                pi.through_groups(&format!("{}.points()[{i}]", pi.reference))
+            );
             s.execute("prop.setExpression", json!({"comp": cid.0, "layer": id, "path": "transform/position", "expression": e}))?;
             out.push(id);
         }
@@ -279,8 +364,10 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let arr = |v: &[[f64; 2]]| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
         let e = format!(
-            "var nulls = [{}];\nvar pts = [];\nfor (var i = 0; i < nulls.length; i++) {{\n  var n = thisComp.layer(nulls[i]);\n  var q = fromComp(n.toComp(n.transform.anchorPoint));\n  pts.push([q[0], q[1]]);\n}}\ncreatePath(pts, {}, {}, {})",
+            "{}var nulls = [{}];\nvar pts = [];\nfor (var i = 0; i < nulls.length; i++) {{\n  var n = thisComp.layer(nulls[i]);\n  var q = {};\n  pts.push([q[0], q[1]]);\n}}\ncreatePath(pts, {}, {}, {})",
+            pi.own_groups.as_ref().map(|g| format!("{g}var Mi = gmInvert(M);\n")).unwrap_or_default(),
             names.join(", "),
+            if pi.own_groups.is_some() { "gmApply(Mi, fromComp(n.toComp(n.transform.anchorPoint)))" } else { "fromComp(n.toComp(n.transform.anchorPoint))" },
             arr(&pi.path.in_tangents),
             arr(&pi.path.out_tangents),
             pi.path.closed
@@ -310,9 +397,10 @@ fn trace_path(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute("prop.setExpression", json!({"comp": cid.0, "layer": id, "path": "effects/#1/slider", "expression": "loopOut(\"cycle\")"}))?;
         }
         let e = format!(
-            "var src = thisComp.layer({});\nvar p = src.toComp({}.pointOnPath(effect(\"Progress\")(\"Slider\") / 100));\n[p[0], p[1]]",
+            "var src = thisComp.layer({});\n{}var p = src.toComp({});\n[p[0], p[1]]",
             quote(&pi.layer_name),
-            pi.reference
+            pi.groups.as_deref().unwrap_or(""),
+            pi.through_groups(&format!("{}.pointOnPath(effect(\"Progress\")(\"Slider\") / 100)", pi.reference))
         );
         s.execute("prop.setExpression", json!({"comp": cid.0, "layer": id, "path": "transform/position", "expression": e}))?;
         Ok(id)
