@@ -406,6 +406,55 @@ impl FootageSource for Gate {
     }
 }
 
+/// A clip on a network drive: the first `fails` reads of source frame 2 end in an I/O error.
+struct DropsOut {
+    inner: Arc<dyn FootageSource>,
+    fails: Mutex<usize>,
+    error: AtomicBool,
+}
+
+impl FootageSource for DropsOut {
+    fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
+        let mut fails = self.fails.lock().unwrap();
+        if footage.frame_rate.frame_at(t) == 2 && *fails > 0 {
+            *fails -= 1;
+            self.error.store(true, Relaxed);
+            return None;
+        }
+        self.inner.frame(item, footage, t)
+    }
+    fn take_read_error(&self, _: &Footage) -> Option<String> {
+        self.error.swap(false, Relaxed).then(|| "An unexpected network error occurred. (os error 59)".into())
+    }
+}
+
+/// #5145: one failed read on a network drive doesn't end the tracker's run; one that keeps
+/// failing does, and the job then says which frame it was and why.
+#[test]
+fn propagate_retries_a_frame_read_that_fails_with_an_io_error() {
+    hold_roto_cache_test_lock();
+    let run = |name: &str, fails: usize| {
+        let (mut s, clip, uid) = painted(center, name);
+        s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+        s.layer_cache = Default::default();
+        s.footage = Arc::new(DropsOut { inner: s.footage.clone(), fails: Mutex::new(fails), error: AtomicBool::new(false) });
+        effectcraft_effects::roto::set_model(Some(Arc::new(Exact)));
+        let _model = ClearModel;
+        toasts(&mut s);
+        let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+        let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+        let tracked = !crate::roto::str_of(g, effectcraft_effects::roto::TRACKED).is_empty();
+        (r.is_ok(), tracked, toasts(&mut s))
+    };
+    let (ok, tracked, said) = run("network-blip.mov", 2);
+    assert!(ok && tracked, "the tracker did not get past a read that recovers: {said:?}");
+    assert!(!said.iter().any(|(m, _)| m.contains("could not be read")), "{said:?}");
+    // The read recovers only after the tracker gave up on it: the classic engine finishes the run.
+    let (ok, tracked, said) = run("network-gone.mov", 4);
+    assert!(ok && !tracked, "{said:?}");
+    assert!(said.iter().any(|(m, _)| m.contains("frame 2 could not be read") && m.contains("os error 59")), "the job did not say what failed: {said:?}");
+}
+
 /// Wait for the running job and take its result: its worker is joined, then polled, as each frame
 /// would poll it.
 fn finish_job(s: &mut Session) {

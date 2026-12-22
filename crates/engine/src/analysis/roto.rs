@@ -25,7 +25,7 @@ use effectcraft_effects::object_matte as om;
 use effectcraft_effects::roto::{self as fx, FROZEN, FrozenCache, INPUT_KEY, TRACKED};
 use effectcraft_effects::{Params, flatten_params};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
+use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, PropGroup, Uid};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
 use effectcraft_time::Tick;
@@ -522,6 +522,21 @@ struct Work {
     object_matte: bool,
 }
 
+/// How long a job waits before each new try of a frame whose read failed with an I/O error (#5145).
+const READ_RETRY_WAITS: [web_time::Duration; 3] = if cfg!(test) {
+    [web_time::Duration::from_millis(1); 3]
+} else {
+    [web_time::Duration::from_millis(250), web_time::Duration::from_secs(1), web_time::Duration::from_secs(4)]
+};
+
+/// Block for `wait`, or until the job is cancelled.
+fn pause(wait: web_time::Duration, cancel: &dyn Fn() -> bool) {
+    let t0 = web_time::Instant::now();
+    while t0.elapsed() < wait && !cancel() {
+        std::thread::sleep(wait.min(web_time::Duration::from_millis(20)));
+    }
+}
+
 /// Renders the effect's input frames for a worker, keeping the last few. With a browser job
 /// worker's GPU (deferred readbacks), [`FrameSource::prefetch`] renders the frames a step
 /// will read in passes beforehand; [`FrameSource::get`] renders on the CPU what it lacks.
@@ -601,6 +616,40 @@ impl<'a> FrameSource<'a> {
         Some(img)
     }
 
+    /// [`FrameSource::get`] for a background job: a read that fails with an I/O error (a network
+    /// drive that drops out for a moment) is tried again after each of [`READ_RETRY_WAITS`]. When
+    /// the last try fails too, `unread` says which frame it was and why.
+    fn get_retrying(&mut self, f: i64, cancel: &dyn Fn() -> bool, unread: &mut Option<String>) -> Option<Arc<Image>> {
+        let mut waits = READ_RETRY_WAITS.iter();
+        loop {
+            if let Some(img) = self.get(f) {
+                return Some(img);
+            }
+            let why = self.take_read_error()?;
+            match waits.next() {
+                // (the browser can't block, and reads no network drive)
+                Some(wait) if !cfg!(target_arch = "wasm32") => pause(*wait, cancel),
+                _ => {
+                    *unread = Some(format!("frame {f} could not be read: {why}"));
+                    return None;
+                }
+            }
+            if cancel() {
+                return None;
+            }
+        }
+    }
+
+    /// The I/O error the layer's footage last failed to read with, if it did.
+    // shortcut: a layer that shows footage itself; footage inside a pre-comp renders as empty
+    // instead of failing, and would need the renderer to report its failed reads.
+    fn take_read_error(&self) -> Option<String> {
+        let LayerSource::Footage { item } = self.layer.source else { return None };
+        let item = self.ctx0.media_item(self.layer, item);
+        let ItemKind::Footage(f) = &self.r.project.item(item)?.kind else { return None };
+        self.r.footage.take_read_error(self.r.proxy_for(item).unwrap_or(f))
+    }
+
     fn render(&self, f: i64, r: &Renderer) -> Option<Arc<Image>> {
         let t = comp_time_of(self.comp, self.layer, f);
         let buf = r.layer_input(&self.ctx0.at(t), self.layer, self.index)?;
@@ -678,7 +727,8 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
     // below then finds every frame cached. Without one (or if it fails) nothing changes: the
     // classic engine runs frame by frame.
     if w.task == RotoTask::Propagate && !w.object_matte && chain.has_tracker() {
-        let mut get = |g: i64| src.get(g);
+        let mut unread = None;
+        let mut get = |g: i64| src.get_retrying(g, &cancel, &mut unread);
         let mut report = |p: fx::TrackProgress| {
             let mut s = lock(&shared.state);
             (s.preparing, s.done) = match p {
@@ -708,7 +758,12 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
         s.preparing = None;
         match result {
             Ok(summary) => s.tracked = summary,
-            Err(e) => s.tracker_note = Some(format!("tracker unavailable, classic engine used: {e}")),
+            Err(e) => {
+                s.tracker_note = Some(match unread {
+                    Some(why) => format!("tracker stopped, classic engine used: {why}"),
+                    None => format!("tracker unavailable, classic engine used: {e}"),
+                });
+            }
         }
     } else if w.task == RotoTask::Propagate && !w.object_matte {
         // With the classic engine, Propagate leaves no saved tracking behind.
@@ -725,7 +780,8 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
         }
         // The frame and its neighbours (what a step reads), on the GPU.
         src.prefetch(&[*f, f - 1, f + 1]).await;
-        let mut get = |g: i64| src.get(g);
+        let mut unread = None;
+        let mut get = |g: i64| src.get_retrying(g, &cancel, &mut unread);
         let ok = match (w.task, w.object_matte) {
             (RotoTask::Propagate, true) => om::ensure(&w.params, w.size, w.fps, *f, model.clone(), &mut get, &cancel).is_some(),
             (RotoTask::Freeze, true) => {
@@ -763,7 +819,7 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
             },
         };
         if !ok && !cancel() {
-            return fail(&format!("frame {f} could not be segmented"));
+            return fail(&unread.unwrap_or_else(|| format!("frame {f} could not be segmented")));
         }
         let mut s = lock(&shared.state);
         s.done = k as u64 + 1;
@@ -1036,7 +1092,10 @@ impl Session {
                         msg = format!("{name}: the {what} changed while propagating");
                     }
                 }
-                self.events.push(Event::Toast { message: msg, error: false });
+                if let Some(note) = &st.tracker_note {
+                    msg = format!("{msg} ({note})");
+                }
+                self.events.push(Event::Toast { message: msg, error: st.tracker_note.is_some() });
                 // Rendered frames depend on the cache: redraw.
                 self.bump();
             }
