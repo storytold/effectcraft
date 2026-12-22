@@ -243,6 +243,7 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let signed = match s {
                 Src::Red | Src::Green | Src::Blue | Src::Luminance | Src::Lightness => (2.0 * v - 1.0) * a as f64,
                 Src::Saturation => 2.0 * v * a as f64 - 1.0,
+                Src::Off => 0.0,
                 _ => 2.0 * v - 1.0,
             };
             signed * m
@@ -1073,10 +1074,10 @@ mod tests {
         assert_eq!(o.img, img);
         let o = run(
             "ec.distort.displacementmap",
-            &[("useForHorizontal", Value::Enum(8)), ("useForVertical", Value::Enum(9)), ("maxHorizontal", num(2.0)), ("expandOutput", Value::Bool(false))],
+            &[("useForHorizontal", Value::Enum(8)), ("useForVertical", Value::Enum(10)), ("maxHorizontal", num(2.0)), ("expandOutput", Value::Bool(false))],
             img.clone(),
         );
-        // Full → +2 px horizontally: pixel x shows source x + 2; Half → no vertical displacement.
+        // Full → +2 px horizontally: pixel x shows source x + 2; Off → no vertical displacement.
         let (a, b2) = (o.img.get(5, 5), img.get(7, 5));
         assert!((0..4).all(|i| (a[i] - b2[i]).abs() < 1e-5), "{a:?} vs {b2:?}");
     }
@@ -1372,7 +1373,7 @@ mod tests {
         let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
         for (k, v) in [
             ("displacementMapLayer", Value::Layer(Some(7))),
-            ("useForVertical", Value::Enum(9)),
+            ("useForVertical", Value::Enum(10)),
             ("maxHorizontal", num(3.0)),
             ("expandOutput", Value::Bool(false)),
         ] {
@@ -1464,14 +1465,14 @@ mod tests {
             (7, [0.0; 4], -3.0),
             (8, [0.0; 4], 3.0),
             (9, [0.0; 4], 0.0),
-            (10, [0.0; 4], -3.0),
+            (10, [0.0; 4], 0.0),
             (0, [2.0, 0.0, 0.0, 1.0], 3.0),
             (0, [-2.0, 0.0, 0.0, 1.0], -3.0),
             (4, [2.0, 0.0, 0.0, 1.0], -1.206),
             (6, [2.0, 0.0, 0.0, 1.0], 0.0),
         ] {
             params.values.insert("useForHorizontal".into(), Value::Enum(channel));
-            params.values.insert("useForVertical".into(), Value::Enum(9));
+            params.values.insert("useForVertical".into(), Value::Enum(10));
             let host = FlatHost(pixel);
             let env = crate::EffectEnv { host: Some(&host), ..Default::default() };
             let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [32.0, 24.0], seed: 1, adjustment: true, env };
@@ -1484,7 +1485,7 @@ mod tests {
         // A missing Effects & Masks reference falls back to the coverage-weighted self map.
         params.values.insert("displacementMapLayerSource".into(), Value::Enum(2));
         params.values.insert("useForHorizontal".into(), Value::Enum(0));
-        params.values.insert("useForVertical".into(), Value::Enum(9));
+        params.values.insert("useForVertical".into(), Value::Enum(10));
         let mut img = img;
         for pixel in &mut img.data {
             for channel in pixel {

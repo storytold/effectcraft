@@ -339,6 +339,9 @@ fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
 
 // Displacement alone uses Rec. 601 luminance and channel-specific alpha handling.
 fn dst_displace_factor(s: u32, c: vec3<f32>, a: f32) -> f32 {
+    if (s == 10u) {
+        return 0.0;
+    }
     let v = select(dst_pick(s, c, a), dot(c, vec3<f32>(0.299, 0.587, 0.114)), s == 4u);
     if (s <= 2u || s == 4u || s == 6u) {
         return (2.0 * v - 1.0) * a;
