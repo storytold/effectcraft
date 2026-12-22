@@ -7,8 +7,10 @@
 use crate::ui_timeline_shapes::shared_harness;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
+use egui::accesskit::Role;
 use egui::{Event, Modifiers, MouseWheelUnit, Pos2, Vec2, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 /// A 20 s comp with 41 rows (so the layer outline can scroll) and a keyframed Plate in the
@@ -140,6 +142,31 @@ fn middle_drag_pans_the_value_axis() {
     assert!(!h.state().ui.timeline.graph_auto_zoom, "manual navigation turns Auto-zoom off");
     assert!((after.0 - before.0).abs() > 1.0, "the value range pans: {before:?} -> {after:?}");
     assert_eq!(h.state().ui.timeline.scroll_y, scroll, "the layer outline did not scroll");
+}
+
+/// The scroll bar beside the graph moves the graph, not the layer rows (#1979): up shows higher
+/// values, and it works from the keyboard. The layers' own bar is back once the graph closes.
+#[test]
+fn the_scroll_bar_beside_the_graph_pans_the_value_axis() {
+    let mut h = harness();
+    let scroll = outline_scroll(&mut h, 1.0);
+    let before = range(&h);
+    assert!(h.state().auto.find("timeline.scroll").is_none(), "no layers bar beside the graph");
+    let bar = h.get_by_role_and_label(Role::ScrollBar, "Graph scroll bar").rect();
+    drag(&mut h, egui::PointerButton::Primary, bar.center(), bar.center() - vec2(0.0, 20.0));
+    let up = range(&h);
+    assert!(up.0 > before.0 && up.1 > before.1, "dragging up shows higher values: {before:?} -> {up:?}");
+    assert!(((up.1 - up.0) - (before.1 - before.0)).abs() < 1e-3, "the value span is unchanged");
+    assert!(!h.state().ui.timeline.graph_auto_zoom, "manual navigation turns Auto-zoom off");
+    h.get_by_role_and_label(Role::ScrollBar, "Graph scroll bar").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert!(range(&h).0 < up.0, "the down arrow shows lower values: {up:?} -> {:?}", range(&h));
+    assert_eq!(h.state().ui.timeline.scroll_y, scroll, "the layer outline did not scroll");
+    h.state_mut().ui.timeline.graph_editor = false;
+    h.run_steps(2);
+    assert!(h.state().auto.find("timeline.scroll").is_some(), "the layers bar is back with the layer bars");
 }
 
 /// The Spacebar hand pans the value axis over the plot, as it pans the viewer elsewhere.

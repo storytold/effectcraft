@@ -5760,6 +5760,7 @@ fn pick_whip_drag(g: &mut Rw) {
 }
 
 fn alt_scale_and_graph(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &EvalCtx<'_>) {
+    let rect = g.tl.rect;
     let graph_x0 = g.tl.graph_x0;
     let tm = g.tl.tm;
     let rows_rect = g.tl.rows_rect;
@@ -5777,7 +5778,7 @@ fn alt_scale_and_graph(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, 
             app,
             ui,
             &gp,
-            super::graph::GraphView { comp: &comp, ectx, tm },
+            super::graph::GraphView { comp: &comp, ectx, tm, scroll_track: rows_scroll_track(rect, rows_rect) },
             Rect::from_min_max(pos2(graph_x0, rows_rect.min.y), rows_rect.max),
             &mut *actions,
         );
@@ -6155,11 +6156,14 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
             }
         }
     }
-    // The layer rows' scroll bar, always shown, on the right edge in the rows' gutter.
-    let vtrack = Rect::from_min_max(pos2(rect.max.x - widgets::SCROLL_GUTTER + 1.0, rows_rect.min.y + 1.0), pos2(rect.max.x - 1.0, rows_rect.max.y - 1.0));
-    let name = crate::i18n::tr("Layers scroll bar").to_string();
-    let label = widgets::BarLabel { key: "timeline.scroll", name: &name, vertical: true };
-    app.ui.timeline.scroll_y = widgets::scroll_bar_named(ui, &mut app.auto, label, vtrack, app.ui.timeline.scroll_y, max_scroll, &t);
+    // The layer rows' scroll bar, always shown beside the layer bars. Beside the Graph Editor the
+    // same track scrolls the graph's values instead (`graph::value_scroll_bar`).
+    if !app.ui.timeline.graph_editor {
+        let name = crate::i18n::tr("Layers scroll bar").to_string();
+        let label = widgets::BarLabel { key: "timeline.scroll", name: &name, vertical: true };
+        let track = rows_scroll_track(rect, rows_rect);
+        app.ui.timeline.scroll_y = widgets::scroll_bar_named(ui, &mut app.auto, label, track, app.ui.timeline.scroll_y, max_scroll, &t);
+    }
     let tgl = Rect::from_min_size(pos2(row.min.x + 10.0, row.center().y - 9.0), vec2(150.0, 18.0));
     let tresp = ui.interact(tgl, egui::Id::unique("tl-toggle-modes"), Sense::click());
     p.text(
@@ -6183,6 +6187,11 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
         }
     }
     row
+}
+
+/// The vertical scroll bar's track: the gutter on the right edge of the rows.
+fn rows_scroll_track(rect: Rect, rows_rect: Rect) -> Rect {
+    Rect::from_min_max(pos2(rect.max.x - widgets::SCROLL_GUTTER + 1.0, rows_rect.min.y + 1.0), pos2(rect.max.x - 1.0, rows_rect.max.y - 1.0))
 }
 
 /// The zoom slider's track in the controls `row`: after the toggle, with a button either side,

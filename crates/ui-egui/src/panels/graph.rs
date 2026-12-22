@@ -468,11 +468,13 @@ pub(crate) struct GraphView<'a> {
     pub comp: &'a Comp,
     pub ectx: &'a EvalCtx<'a>,
     pub tm: TMap,
+    /// Where the value axis' scroll bar goes.
+    pub scroll_track: Rect,
 }
 
 /// Show Reference Graph: the other graph type, faint, scaled to the plot.
 fn reference_graph(app: &EffectcraftApp, view: GraphView, plot: Rect, speed: bool, pc: &egui::Painter, pal: &GraphPalette) {
-    let GraphView { comp, ectx, tm } = view;
+    let GraphView { comp, ectx, tm, .. } = view;
     let other = curves(app, comp, ectx, tm, plot, !speed, pal);
     let (mut rlo, mut rhi) = (f64::INFINITY, f64::NEG_INFINITY);
     for c in &other {
@@ -625,6 +627,26 @@ pub(crate) fn wheel_nav(app: &mut EffectcraftApp, ui: &egui::Ui, plot: Rect) {
     }
 }
 
+/// The value axis' scroll bar, beside the graph: pans the range drawn, `(lo, hi)`, over the curves'
+/// own range `auto` and half a view past either end, so it also moves a graph that Auto-zoom fits.
+fn value_scroll_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, track: Rect, auto: (f64, f64), (lo, hi): (f64, f64)) {
+    let span = hi - lo;
+    let (bottom, top) = ((auto.0 - span / 2.0).min(lo), (auto.1 + span / 2.0).max(hi));
+    // Pixels at the graph's own scale keep the thumb's length at the visible part of the track.
+    let px = f64::from(track.height().max(1.0)) / span;
+    let (offset, max) = (((top - hi) * px) as f32, ((top - bottom - span) * px) as f32);
+    let name = crate::i18n::tr("Graph scroll bar").to_string();
+    let label = crate::widgets::BarLabel { key: "timeline.graphScroll", name: &name, vertical: true };
+    let t = app.tokens;
+    let new = crate::widgets::scroll_bar_named(ui, &mut app.auto, label, track, offset, max, &t);
+    if (new - offset).abs() > 0.01
+        && let Some(range) = pan_range((lo, hi), f64::from(offset - new) / px)
+    {
+        app.ui.timeline.graph_auto_zoom = false;
+        app.ui.timeline.graph_range = Some(range);
+    }
+}
+
 /// Draw the value grid lines and their labels, bounded even if a bad range reaches here.
 fn value_grid(pc: &egui::Painter, plot: Rect, (lo, hi): (f64, f64), pal: &GraphPalette) {
     let span = hi - lo;
@@ -659,7 +681,7 @@ fn fit_on_open(app: &mut EffectcraftApp, ctx: &egui::Context, cs: &[Curve], tm: 
 
 /// Draw the Graph Editor into `area` (the right side of the Timeline) and queue edits.
 pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, view: GraphView, area: Rect, actions: &mut Actions) {
-    let GraphView { comp, ectx, tm } = view;
+    let GraphView { comp, ectx, tm, scroll_track } = view;
     let t = app.tokens;
     let pal = GraphPalette::new(&t);
     let ctx = ui.ctx().clone();
@@ -691,6 +713,7 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     if (app.ui.timeline.graph_auto_zoom && !dragging) || !stored_ok {
         app.ui.timeline.graph_range = Some((lo, hi));
     }
+    value_scroll_bar(app, ui, scroll_track, auto, (lo, hi));
     let span = hi - lo;
     let ymap = |v: f64| plot.max.y - ((v - lo) / span) as f32 * plot.height();
     let vmap = |y: f32| lo + (plot.max.y - y) as f64 / plot.height() as f64 * span;
