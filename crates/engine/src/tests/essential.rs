@@ -411,6 +411,54 @@ fn template_media_is_not_written_through_a_symbolic_link() {
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
+/// Entries whose names differ only in case share one file on a case-insensitive file system:
+/// the import writes it once, and footage naming either entry points at it. (On a
+/// case-sensitive file system both entries are written, and the footage still points into the
+/// media folder.)
+#[test]
+fn template_media_entries_that_differ_only_in_case_all_map_to_the_extracted_file() {
+    let dir = out_dir("ectemplate-media-case");
+    std::fs::write(dir.join("A.png"), b"source").unwrap();
+    let mut s = Session::default();
+    let clip = s
+        .edit("x", None, |proj, _| {
+            let f = effectcraft_project::Footage {
+                path: dir.join("A.png").to_string_lossy().into_owned(),
+                kind: effectcraft_project::FootageKind::Still,
+                width: 16,
+                height: 16,
+                has_video: true,
+                ..Default::default()
+            };
+            Ok(proj.add_item("A.png", Default::default(), None, effectcraft_project::ItemKind::Footage(f)))
+        })
+        .unwrap();
+    s.execute("comp.new", json!({"name": "Case", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": clip.0})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity"})).unwrap();
+    let src = dir.join("Case.ectemplate");
+    s.execute("essential.exportTemplate", json!({"comp": comp.0, "path": src.to_string_lossy()})).unwrap();
+    // The entry the footage names is `media/<id>/A.png`; another entry differs only in case.
+    let aliased = dir.join("Aliased.ectemplate");
+    with_media(&src.to_string_lossy(), &aliased, &[(&format!("media/{}/a.png", clip.0), b"later")]);
+    let mut t = Session::default();
+    t.execute("essential.importTemplate", json!({"path": aliased.to_string_lossy()})).unwrap();
+    let media = dir.join("Aliased Media");
+    let path = t
+        .project
+        .items
+        .values()
+        .find_map(|it| match &it.kind {
+            effectcraft_project::ItemKind::Footage(f) => Some(f.path.clone()),
+            _ => None,
+        })
+        .expect("the imported footage");
+    assert!(std::path::Path::new(&path).starts_with(&media), "the footage points into the media folder: {path}");
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+}
+
 #[test]
 fn template_import_writes_media_only_into_its_media_folder() {
     let root = out_dir("ectemplate-names");

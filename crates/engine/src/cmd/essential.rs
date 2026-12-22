@@ -1031,6 +1031,9 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         let s = out.to_string_lossy().into_owned();
         if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
     };
+    // Every planned entry name with its destination key, kept ones and dropped ones alike: a
+    // dropped entry's footage still has to be pointed at the file that was written for its key.
+    let names: Vec<(String, String)> = plan.iter().map(|(k, out, _)| (k.to_string(), key(out))).collect();
     plan.retain(|(_, out, _)| seen.insert(key(out)));
     plan.reverse();
     // A symbolic link anywhere on the way to any destination refuses the whole import before
@@ -1039,6 +1042,7 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         no_links(&media_dir, out).map_err(|e| bad(C, format!("cannot extract `{k}` to {}: {e}", out.display())))?;
     }
     let mut written = std::collections::HashMap::new();
+    let mut by_key: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // What a failed write undoes (#2121).
     let mut undo = MediaUndo::default();
     for (k, out, v) in plan {
@@ -1069,6 +1073,15 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
             None => {}
         }
         written.insert(k.clone(), out.to_string_lossy().to_string());
+        by_key.insert(key(&out), out.to_string_lossy().to_string());
+    }
+    // An entry the de-duplication dropped maps to the file written for its destination.
+    for (k, ky) in names {
+        if !written.contains_key(&k)
+            && let Some(w) = by_key.get(&ky)
+        {
+            written.insert(k, w.clone());
+        }
     }
     for it in sub.items.values_mut() {
         if let ItemKind::Footage(f) = &mut it.kind {
