@@ -1252,14 +1252,18 @@ fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
     }
 }
 
-/// `p` with symbolic links resolved: its longest existing ancestor's real path plus the rest
-/// (which doesn't exist yet, so can't be a link).
+/// `p` with symbolic links resolved: its longest existing ancestor's real path plus the rest,
+/// which doesn't exist yet. `None` when a link on the way leads to nothing: a file that turns up
+/// there would be read through it, wherever that is.
 fn resolve(p: &Path) -> Option<PathBuf> {
     let mut rest = vec![];
     let mut at = p;
     loop {
         if let Ok(real) = at.canonicalize() {
             return Some(rest.iter().rev().fold(real, |acc: PathBuf, c| acc.join(c)));
+        }
+        if at.is_symlink() {
+            return None;
         }
         rest.push(at.file_name()?.to_os_string());
         at = at.parent()?;
@@ -1305,6 +1309,24 @@ mod tests {
         "track.property",
         "track.setTarget",
     ];
+
+    /// A link counts by where it leads, also while nothing is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_roots_is_refused_whether_its_file_is_there_or_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [root, outside] = ["in", "out"].map(|dir| {
+            let path = tmp.path().join(dir);
+            std::fs::create_dir(&path).unwrap();
+            path
+        });
+        std::os::unix::fs::symlink(outside.join("clip.mov"), root.join("link.mov")).unwrap();
+        let roots = Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
+        let allowed = |name: &str| roots.check(&root.join(name).to_string_lossy(), Access::Read).is_ok();
+        assert!(allowed("missing.mov") && !allowed("link.mov"));
+        std::fs::write(outside.join("clip.mov"), b"clip").unwrap();
+        assert!(!allowed("link.mov"));
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

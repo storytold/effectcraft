@@ -2242,6 +2242,23 @@ impl Bridged {
         std::fs::write(&path, edl).unwrap();
         json!({"path": path})
     }
+
+    /// The same for a timeline whose one clip has no media, but is called `media`.
+    fn timeline_without_media(&self, media: &std::path::Path) -> Value {
+        let time = |value: f64| json!({"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": value});
+        let clip = json!({
+            "OTIO_SCHEMA": "Clip.2",
+            "name": media,
+            "source_range": {"OTIO_SCHEMA": "TimeRange.1", "start_time": time(0.0), "duration": time(50.0)},
+            "media_references": {"DEFAULT_MEDIA": {"OTIO_SCHEMA": "MissingReference.1"}},
+            "active_media_reference_key": "DEFAULT_MEDIA",
+        });
+        let track = json!({"OTIO_SCHEMA": "Track.1", "kind": "Video", "children": [clip]});
+        let otio = json!({"OTIO_SCHEMA": "Timeline.1", "name": "cut", "tracks": {"OTIO_SCHEMA": "Stack.1", "children": [track]}});
+        let path = self.read.join("cut.otio");
+        std::fs::write(&path, otio.to_string()).unwrap();
+        json!({"path": path})
+    }
 }
 
 impl Drop for Bridged {
@@ -2252,30 +2269,35 @@ impl Drop for Bridged {
     }
 }
 
-/// The app would read the media a timeline names, wherever they are. Its import is refused when one
-/// is outside the roots, and the answer doesn't tell whether that file is there.
+/// The app would read the media a timeline names, wherever they are, and pick up offline ones once
+/// it finds them. The import is refused when one is outside the roots, and the answer doesn't tell
+/// whether that file is there.
 #[test]
 fn bridged_automation_roots_refuse_a_timeline_that_names_media_outside_them() {
     let mut app = Bridged::new("bridge-timeline-media");
     let (read, outside) = (app.read.clone(), app.outside.clone());
-    let mut import = |media: &std::path::Path| {
-        let params = app.timeline(&[media]);
+    let mut import = |media: &std::path::Path, offline: bool| {
+        let params = if offline { app.timeline_without_media(media) } else { app.timeline(&[media]) };
         let answer = app.b.exec("file.importTimeline", params).map_err(|e| e.to_string());
         (answer, app.log.lock().unwrap().drain(..).any(|m| m["params"]["command"] == "file.importTimeline"))
     };
     std::fs::write(outside.join("there.mov"), b"outside").unwrap();
-    let [there, missing] = ["there.mov", "missing.mov"].map(|name| {
-        let (answer, reached) = import(&outside.join(name));
-        assert!(!reached, "{name}");
-        answer.unwrap_err().replace(name, "")
-    });
-    assert!(there.contains("outside the automation roots"), "{there}");
-    assert_eq!(there, missing);
+    for offline in [false, true] {
+        let [there, missing] = ["there.mov", "missing.mov"].map(|name| {
+            let (answer, reached) = import(&outside.join(name), offline);
+            assert!(!reached, "{name}, offline {offline}: {answer:?}");
+            answer.unwrap_err().replace(name, "")
+        });
+        assert!(there.contains("outside the automation roots"), "{there}");
+        assert_eq!(there, missing);
+    }
     // Media in the root, and ones missing there, are the app's to find.
     std::fs::write(read.join("there.mov"), b"inside").unwrap();
     for name in ["there.mov", "missing.mov"] {
-        let (answer, reached) = import(&read.join(name));
-        assert!(answer.is_ok() && reached, "{name}: {answer:?}");
+        for offline in [false, true] {
+            let (answer, reached) = import(&read.join(name), offline);
+            assert!(answer.is_ok() && reached, "{name}, offline {offline}: {answer:?}");
+        }
     }
 }
 
