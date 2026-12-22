@@ -473,6 +473,32 @@ fn expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, added: u
     out
 }
 
+/// One warning per property of `nested`'s layers whose expression names a layer beside it that has
+/// another name in the comp `after` expansion (its name was taken: “A” becomes “A 2”), or names
+/// one by a number that is another layer's there. `made` are the layers' copies. Detection is by
+/// text, as in [`expression_warnings`].
+fn inner_expression_warnings(nested: &effectcraft_project::Comp, after: &effectcraft_project::Comp, made: &[LayerId]) -> Vec<String> {
+    let copies: Vec<&Layer> = made.iter().filter_map(|id| after.layer(*id)).collect();
+    let renamed: Vec<(&str, &str)> =
+        nested.layers.iter().zip(&copies).filter(|(l, copy)| l.name != copy.name).map(|(l, copy)| (l.name.as_str(), copy.name.as_str())).collect();
+    let moved = after.layers.iter().position(|l| made.first() == Some(&l.id)) != Some(0);
+    let mut out = vec![];
+    for l in nested.layers.iter() {
+        l.props.walk("", &mut |_, p| {
+            let Some(e) = p.expr.as_ref() else { return };
+            for (old, new) in &renamed {
+                if e.text.contains(&format!("\"{old}\"")) || e.text.contains(&format!("'{old}'")) {
+                    out.push(format!("layer “{}” {} has an expression that refers to “{old}”, which is named “{new}” here", l.name, p.name));
+                }
+            }
+            if moved && !indexed_layers(&e.text).is_empty() {
+                out.push(format!("layer “{}” {} names a layer by number, and the layers have other numbers here", l.name, p.name));
+            }
+        });
+    }
+    out
+}
+
 /// The indexes expression `text` calls `layer(<index>)` with (spaces allowed) on this comp: bare,
 /// `thisComp.layer(…)`, not `comp("Other").layer(…)` or `thisLayer(…)`.
 fn indexed_layers(text: &str) -> Vec<usize> {
@@ -586,9 +612,14 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         let why = if skipped.is_empty() { "select a pre-comp layer".to_string() } else { skipped.join("; ") };
         return Err(bad(c, why));
     }
+    // Expanded on a copy first, for the names and numbers the layers get when all are in.
+    let mut trial = (*s.project).clone();
+    let copies = targets.iter().map(|(layer, nested)| expand_precomp(&mut trial, cid, layer, nested)).collect::<Result<Vec<_>>>()?;
+    let after = trial.comp(cid).ok_or(EngineError::NoComp)?;
     let (mut warnings, mut warned) = (vec![], vec![]);
-    for (layer, nested) in &targets {
-        let why = unprecompose_warnings(&comp, layer, nested);
+    for ((layer, nested), made) in targets.iter().zip(&copies) {
+        let mut why = unprecompose_warnings(&comp, layer, nested);
+        why.extend(inner_expression_warnings(nested, after, made));
         if !why.is_empty() {
             warned.push(format!("“{}”", layer.name));
         }

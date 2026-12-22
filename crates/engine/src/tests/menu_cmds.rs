@@ -2788,12 +2788,12 @@ fn unprecompose_expands_every_selected_precomp_layer() {
     let order = |s: &Session| -> Vec<String> { s.active_comp().unwrap().layers.iter().map(|l| l.name.clone()).collect() };
     let names = order(&s);
     let plain = solid(&mut s, "#ffffff");
-    s.execute("layer.rename", json!({"layers": [plain], "name": "Plain"})).unwrap();
+    s.execute("layer.rename", json!({"layer": plain, "name": "Plain"})).unwrap();
     let two = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Two"})).unwrap()["layer"].as_u64().unwrap();
     let one = s.execute("layer.precompose", json!({"layers": [c], "name": "One"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
     let locked = s.state.selected_layers[0].0;
-    s.execute("layer.rename", json!({"layers": [locked], "name": "Locked"})).unwrap();
+    s.execute("layer.rename", json!({"layer": locked, "name": "Locked"})).unwrap();
     s.execute("layer.setSwitch", json!({"layers": [locked], "switch": "lock", "value": true})).unwrap();
     let (undo, whole) = (s.history.undo.len(), whole_project(&s));
 
@@ -2944,6 +2944,45 @@ fn unprecompose_forced_drops_the_links_other_layers_had_to_it() {
     s.execute("edit.undo", json!({})).unwrap();
     assert!(whole_project(&s) == before, "undo restores the links");
     assert_eq!(s.history.undo.len(), undo);
+}
+
+/// An expression inside the nested comp that names a layer beside it would read another one when
+/// that layer gets a new name (“A” is taken, by a layer of the comp or by the copy an earlier
+/// pre-comp layer gave) or a number is another layer's: a reason to ask, not a silent change.
+#[test]
+fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
+    let scene = |text: &str| {
+        let (mut s, outer, inner, pre) = unprecompose_scene();
+        s.execute("comp.open", json!({"comp": inner})).unwrap();
+        let b = id_named(&s, "B");
+        s.execute("prop.setExpression", json!({"layer": b, "path": "transform/opacity", "expression": text})).unwrap();
+        s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+        (s, pre)
+    };
+    let warnings = |s: &mut Session, layers: &[u64]| {
+        s.execute("layer.unprecompose", json!({"layers": layers, "dryRun": true})).unwrap()["warnings"].as_array().unwrap().clone()
+    };
+    let by_name = "thisComp.layer(\"A\").transform.opacity";
+    // Alone it keeps its names.
+    let (mut s, pre) = scene(by_name);
+    assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
+    // Two instances: the second one's A is “A 2”.
+    s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
+    let copy = s.state.selected_layers[0].0;
+    let w = warnings(&mut s, &[pre, copy]);
+    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “B” Opacity has an expression that refers to “A”, which is named “A 2” here"), "{w:?}");
+    assert!(s.execute("layer.unprecompose", json!({"layers": [pre, copy]})).is_err());
+    // A layer of the comp has the name.
+    let (mut s, pre) = scene(by_name);
+    let taken = solid(&mut s, "#ffffff");
+    s.execute("layer.rename", json!({"layer": taken, "name": "A"})).unwrap();
+    warned_then_forced(&mut s, pre, "which is named “A 2” here");
+    // By number: only when the layers are not at the top.
+    let (mut s, pre) = scene("thisComp.layer(1).transform.opacity");
+    s.execute("layer.arrange", json!({"layers": [pre], "to": "front"})).unwrap();
+    assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
+    s.execute("layer.arrange", json!({"layers": [pre], "to": "back"})).unwrap();
+    warned_then_forced(&mut s, pre, "names a layer by number, and the layers have other numbers here");
 }
 
 /// Expressions of other layers that name the pre-comp layer (in quotes, or by its index) would no

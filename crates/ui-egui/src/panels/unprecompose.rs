@@ -39,11 +39,12 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     if warnings.is_empty() {
         return Ok(false);
     }
-    // The layers the warnings are about, whatever is selected by the time the prompt is answered.
+    // Only the layers the warnings are about, whatever is selected or unlocked by the time the
+    // prompt is answered. The others are named now.
+    report_skipped(app, id, &r);
     let mut pinned = params.as_object().cloned().unwrap_or_default();
-    if !pinned.contains_key("layer") && !pinned.contains_key("layers") {
-        pinned.insert("layers".into(), json!(app.session.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>()));
-    }
+    pinned.remove("layer");
+    pinned.insert("layers".into(), r["precomps"].clone());
     if let Some(comp) = app.session.active_comp_id().filter(|_| !pinned.contains_key("comp")) {
         pinned.insert("comp".into(), json!(comp.0));
     }
@@ -222,8 +223,25 @@ mod tests {
         assert!(app.dialog_state.unprecompose.several);
         let (_, warnings) = app.dialog_state.unprecompose.command.clone().unwrap();
         assert!(warnings.len() == 1 && warnings[0].starts_with('“') && warnings[0].contains("Opacity"), "{warnings:?}");
+        assert_eq!(app.ui.status, "“Plain” is not a pre-comp layer");
         finish(&mut app, &ctx, true);
         assert_eq!(layer_count(&app.session), 5, "two solids each, and Plain");
-        assert_eq!(app.ui.status, "“Plain” is not a pre-comp layer");
+    }
+
+    /// The answer covers the layers the prompt listed: one that was locked then and is unlocked
+    /// before the answer is not unpacked.
+    #[test]
+    fn a_layer_unlocked_while_the_prompt_is_open_is_left_alone() {
+        let (ctx, mut app) = fresh();
+        let one = scene(&mut app);
+        app.session.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
+        let two = app.session.state.selected_layers[0].0;
+        app.session.execute("prop.set", json!({"layer": one, "path": "transform/opacity", "value": 50})).unwrap();
+        app.session.execute("layer.setSwitch", json!({"layers": [two], "switch": "lock", "value": true})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"layers": [one, two]})).unwrap();
+        assert!(app.ui.status.contains("locked"), "{}", app.ui.status);
+        app.session.execute("layer.setSwitch", json!({"layers": [two], "switch": "lock", "value": false})).unwrap();
+        finish(&mut app, &ctx, true);
+        assert_eq!(layer_count(&app.session), 3, "two solids and the other pre-comp layer");
     }
 }
