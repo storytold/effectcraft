@@ -207,6 +207,36 @@ fn particle_world_motion_blur_trails() {
     assert!((ba - sa).abs() < sa * 0.6 + 1.0, "alpha energy roughly kept: {ba} vs {sa}");
 }
 
+/// #5220: with the comp's shutter open, a flake draws as a trail from where it is when the shutter
+/// opens to where it is when it closes, its light spread along the way.
+#[test]
+fn snowfall_motion_blur_trails_follow_the_flake() {
+    let vals = [
+        ("flakes", num(1.0)),
+        ("size", num(10.0)),
+        ("speed", num(600.0)),
+        ("wind", num(600.0)),
+        ("wiggle/wiggleAmount", num(0.0)),
+        // Brings the one flake into view.
+        ("extras/offset", Value::Vec2([0.0, 40.0])),
+        ("compositeWithOriginal", Value::Bool(false)),
+    ];
+    // The pixels lit at `t` seconds, as [left, top, right, bottom], and their alpha together.
+    let lit = |t: f64, shutter: Option<(f64, f64, u32)>| {
+        let env = EffectEnv { frame_rate: 10.0, shutter, ..Default::default() };
+        let img = run_fx("ec.sim.ccsnowfall", &vals, Image::new(80, 80), t, env).img;
+        let at = (0..80).flat_map(|y| (0..80).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y)[3] > 0.0);
+        let bounds = at.fold([80, 80, 0, 0], |b, (x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
+        (bounds, img.data.iter().map(|p| p[3]).sum::<f32>())
+    };
+    let ((open, alpha), (close, _)) = (lit(1.0, None), lit(1.1, None));
+    assert!(open[0] > 0 && open[1] > 0 && close[2] < 79 && close[3] < 79, "the flake stays in view: {open:?} {close:?}");
+    assert!(close[0] > open[0] && close[1] > open[1], "it falls and drifts right: {open:?} {close:?}");
+    let (trail, spread) = lit(1.0, Some((360.0, 0.0, 16)));
+    assert_eq!(trail, [open[0], open[1], close[2], close[3]]);
+    assert!((spread - alpha).abs() < alpha * 0.1, "the light is kept: {spread} vs {alpha}");
+}
+
 #[test]
 fn particle_world_draws_only_after_birth() {
     let v = pw_vals(11.0);
