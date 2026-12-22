@@ -2,7 +2,7 @@
 //! undo/redo and serde round-trips).
 
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{LayerId, Node, Project, PropGroup};
+use effectcraft_project::{GroupKind, LayerId, MaskMode, Node, Project, PropGroup};
 use serde_json::json;
 
 use crate::Session;
@@ -156,6 +156,15 @@ fn presets_apply_render_and_round_trip() {
     let b = cov(&s.render(cid, effectcraft_time::Tick::from_seconds_f64(1.0), opts));
     let c = cov(&s.render(cid, effectcraft_time::Tick::from_seconds_f64(3.0), opts));
     assert!(a < b && b < c, "{a} {b} {c}");
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let st = layer.props.prop("text/sourceText").unwrap();
+    assert!(st.has_expression(), "typewriterCursor sets sourceText expression");
+    assert_eq!(layer.props.group("text/animators/#1").unwrap().prop("selectors/rangeSelector/start").unwrap().keys.len(), 2);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!s.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap().has_expression());
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "Typewriter"})).unwrap();
     s.execute("layer.addTextSelector", json!({"layer": t, "kind": "wiggly"})).unwrap();
     s.execute("layer.addTextSelector", json!({"layer": t, "kind": "expression"})).unwrap();
     s.execute("layer.enablePerChar3D", json!({"layer": t})).unwrap();
@@ -170,9 +179,130 @@ fn presets_apply_render_and_round_trip() {
 }
 
 #[test]
+fn disabled_source_expression_warning_is_limited_to_cursor_preset() {
+    let (mut s, t) = session();
+    let cid = s.active_comp_id().unwrap();
+    let source_text = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap().props.prop_mut("text/sourceText").unwrap();
+    source_text.expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: false });
+
+    let fade = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "fadeUpCharacters"})).unwrap();
+    assert!(fade.get("warnings").is_none());
+
+    let cursor = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert!(
+        cursor["warnings"]
+            .as_array()
+            .is_some_and(|warnings| { warnings.first().and_then(serde_json::Value::as_str).is_some_and(|warning| warning.contains("Enable it")) })
+    );
+    let source_text = s.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
+    let expression = source_text.expr.as_ref().unwrap();
+    assert!(expression.text.starts_with("/* EffectCraft typewriter cursor animators="));
+    assert!(expression.text.contains("eval(\"value\")"));
+    assert!(!expression.enabled);
+}
+
+#[test]
+fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
+    let (mut s, t) = session();
+    let cid = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_project::Expression { text: "value + \"!\"".into(), enabled: true });
+
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    assert!(expression.starts_with("/* EffectCraft typewriter cursor animators="), "{expression}");
+    assert!(expression.contains("source=76616c7565202b20222122"), "{expression}");
+    assert!(expression.contains("eval(\"__add(value,"), "{expression}");
+    assert!(expression.contains("__cursorSourceValue.__isTextStyle"), "{expression}");
+    assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 2);
+
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let second = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(second["animators"].as_array().unwrap().len(), 2);
+    let layer = &s.active_comp().unwrap().layers[0];
+    let first_start = layer.props.group("text/animators/#1").unwrap().prop("selectors/rangeSelector/start").unwrap();
+    let second_start = layer.props.group("text/animators/#3").unwrap().prop("selectors/rangeSelector/start").unwrap();
+    assert!(first_start.keys.first().unwrap().time.seconds() < 0.01);
+    assert!((second_start.keys.first().unwrap().time.seconds() - 1.0).abs() < 0.01);
+    assert!((second_start.keys.last().unwrap().time.seconds() - 3.0).abs() < 0.01);
+    assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 4);
+    assert!(layer.props.prop("text/sourceText").unwrap().has_expression());
+}
+
+#[test]
+fn cursor_preset_renames_animators_that_differ_from_its_names_only_by_case_or_spacing() {
+    let (mut s, t) = session();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["position"], "name": "typewriter cursor"})).unwrap();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["position"], "name": "CursorColor"})).unwrap();
+
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let names: Vec<&str> = layer.props.group("text/animators").unwrap().groups().map(|animator| animator.name.as_str()).collect();
+    assert_eq!(names, ["typewriter cursor", "CursorColor", "Typewriter Cursor 2", "Cursor Color 2"]);
+    let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    assert!(expression.contains("var __cursorGroupNames = [\"Typewriter Cursor 2\"];"), "{expression}");
+    assert!(expression.contains("animators(\"Cursor Color 2\")"), "{expression}");
+    assert!(!expression.contains("animators(\"Cursor Color\")"), "{expression}");
+
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 6);
+}
+
+#[test]
+fn cursor_preset_applied_again_keeps_the_cursor_paint_the_user_set() {
+    let (mut s, t) = session();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/animators/#2/properties/fillColor", "value": [0, 1, 0, 1]})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/animators/#2/properties/cursorPaint", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/animators/#2/properties/cursorStrokeWidth", "value": 7})).unwrap();
+
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let value = |path: &str| layer.props.prop(path).unwrap().value.components();
+    assert_eq!(value("text/animators/#4/properties/fillColor"), [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(value("text/animators/#4/properties/cursorPaint"), [1.0]);
+    assert_eq!(value("text/animators/#4/properties/cursorStrokeWidth"), [7.0]);
+    // The stroke colour was not touched, so it keeps the preset's default.
+    assert_eq!(value("text/animators/#4/properties/strokeColor"), value("text/animators/#2/properties/strokeColor"));
+}
+
+#[test]
+fn cursor_preset_refuses_to_replace_an_edited_composed_expression() {
+    let (mut s, t) = session();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr.as_mut().unwrap().text.push_str("\n// user edit");
+    let animator_count = layer.props.group("text/animators").unwrap().groups().count();
+
+    assert!(s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).is_err());
+    assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), animator_count);
+}
+
+#[test]
+fn cursor_preset_refuses_to_reapply_unverifiable_legacy_compositions() {
+    let (mut s, t) = session();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap();
+    let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    let (marker, rest) = expression.split_once(" bindings=").unwrap();
+    let (_, source) = rest.split_once(" source=").unwrap();
+    let legacy_expression = format!("{marker}Typewriter Cursor,Cursor Color source={source}");
+    layer.props.prop_mut("text/sourceText").unwrap().expr.as_mut().unwrap().text = legacy_expression;
+    let animator_count = layer.props.group("text/animators").unwrap().groups().count();
+
+    assert!(s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).is_err());
+    assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), animator_count);
+}
+
+#[test]
 fn cached_text_presets_keep_the_catalog_and_application_independent() {
     let expected = [
         ("typewriter", "Typewriter"),
+        ("typewriterCursor", "Typewriter with Blinking Cursor"),
         ("fadeUpCharacters", "Fade Up Characters"),
         ("bounceInWords", "Bounce In Words"),
         ("trackingIn", "Tracking In"),
@@ -529,4 +659,61 @@ fn text_background_reports_extruded_text() {
     assert!(r["notDrawn"].as_str().is_some_and(|w| w.contains("extruded")), "{r}");
     let r = s.execute("layer.setTextBackground", json!({"layer": t, "enabled": true})).unwrap();
     assert!(r["notDrawn"].as_str().is_some_and(|w| w.contains("extruded")), "{r}");
+}
+
+/// A text layer with two closed masks, both in the default Add mode.
+fn text_with_two_closed_masks() -> (Session, u64) {
+    let (mut s, t) = session();
+    let ring = json!([[0, -100], [100, 0], [0, 100], [-100, 0]]);
+    s.execute("mask.new", json!({"layer": t, "vertices": ring, "closed": true})).unwrap();
+    s.execute("mask.new", json!({"layer": t, "vertices": ring, "closed": true})).unwrap();
+    (s, t)
+}
+
+fn mask_modes(s: &Session, t: u64) -> Vec<MaskMode> {
+    let l = s.active_comp().unwrap().layer(LayerId(t)).unwrap();
+    l.masks()
+        .unwrap()
+        .groups()
+        .map(|g| match g.kind {
+            GroupKind::Mask { mode, .. } => mode,
+            _ => panic!("not a mask"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_mask_chosen_as_the_text_path_stops_clipping_the_text() {
+    let (mut s, t) = text_with_two_closed_masks();
+    let modes = |s: &Session| mask_modes(s, t);
+    let path = |s: &Session| text_group(s).prop("pathOptions/path").unwrap().value.as_enum();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::Add]);
+
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 2})).unwrap();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::None], "the chosen mask stops clipping, the other is untouched");
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((path(&s), modes(&s)), (0, vec![MaskMode::Add, MaskMode::Add]), "one undo step restores both");
+    s.execute("edit.redo", json!({})).unwrap();
+
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 0})).unwrap();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::None], "back to no path leaves the mask as it is");
+}
+
+#[test]
+fn unrelated_property_edits_leave_mask_modes_alone() {
+    let (mut s, t) = text_with_two_closed_masks();
+    // Values that would read as a mask index if the edit were mistaken for the Path choice.
+    let unrelated = |s: &mut Session| {
+        s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/firstMargin", "value": 2})).unwrap();
+        s.execute("prop.set", json!({"layer": t, "path": "transform/opacity", "value": 1})).unwrap();
+    };
+    unrelated(&mut s);
+    assert_eq!(mask_modes(&s, t), [MaskMode::Add, MaskMode::Add], "no mask is the text's path");
+
+    // With Mask 2 as the path and switched back to Add by hand, later edits keep the user's mode.
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 2})).unwrap();
+    s.execute("layer.mask.mode", json!({"layer": t, "mode": "Add"})).unwrap();
+    unrelated(&mut s);
+    assert_eq!(mask_modes(&s, t), [MaskMode::Add, MaskMode::Add], "only a change of Path switches a mask to None");
 }
