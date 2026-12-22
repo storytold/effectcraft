@@ -1016,8 +1016,7 @@ fn a_confined_session_without_an_autosave_folder_writes_no_autosave() {
     for d in [&write_root, &project_dir] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mut session = Session::default();
-    session.path = Some(project_dir.join("a.ecproj").to_string_lossy().into_owned());
+    let session = Session { path: Some(project_dir.join("a.ecproj").to_string_lossy().into_owned()), ..Session::default() };
     let mut backend = Backend::headless(session);
     backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
     let mut s = McpServer::new(backend);
