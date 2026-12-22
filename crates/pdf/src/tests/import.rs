@@ -742,7 +742,7 @@ fn a_page_tree_node_reached_twice_shares_its_resources() {
         (4, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 10 10] >>".into(), None),
     ];
     let file = crate::object::File::parse(&pdf(&objs, 1)).unwrap();
-    let pages = crate::page::pages(&file);
+    let pages = crate::page::page_tree(&file).pages;
     let [a, b] = pages.as_slice() else { panic!("two pages, got {}", pages.len()) };
     assert!(std::rc::Rc::ptr_eq(&a.resources, &b.resources), "the resources are copied once");
 }

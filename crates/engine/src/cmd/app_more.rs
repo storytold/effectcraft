@@ -9,7 +9,7 @@ use effectcraft_project::{Comp, FootageKind, ItemId, ItemKind, LayerSource};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, has_layers, has_project_selection, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, has_layers, has_project_selection, str_p, uint_p};
 use crate::{EngineError, Event, Result, Session, cmd, query};
 
 /// Run `f` (which may run several undoable commands) as one undo step named `label`; on error
@@ -37,6 +37,7 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     let saved_history = s.history.clone();
     let saved = std::mem::take(&mut s.history.undo);
     let before = s.project.clone();
+    let before_id = s.history.current_id;
     let before_state = s.state.clone();
     let event_mark = s.events.len();
     let r = f(s);
@@ -47,9 +48,15 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     match r {
         Ok(()) => {
             if changed {
+                // The state before the group keeps the id it had as the current one.
+                s.history.register(&before, before_id);
                 s.history.undo.push((label.to_string(), before));
+                // Inside an `engine.batch` the stack holds the batch's pre-state, the anchor it
+                // folds its steps onto: trimming here could drop it and leave the batch as
+                // separate steps (#3991). `close_batch` trims once the batch closes. (`batch_depth`
+                // is untouched by the undo-stack swap above and restored with `saved_history`.)
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
-                if s.history.undo.len() > levels {
+                if s.history.batch_depth == 0 && s.history.undo.len() > levels {
                     let extra = s.history.undo.len() - levels;
                     s.history.undo.drain(..extra);
                 }
@@ -87,19 +94,26 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(n) = p.get("steps").and_then(Value::as_u64) {
-        if n as usize > s.history.undo.len() {
+    // Checked once, against the state before the first step.
+    super::edit::check_expect(s, p, "edit.history")?;
+    let (steps, redo) = (uint_p(p, "steps")?, uint_p(p, "redo")?);
+    if let Some(n) = steps {
+        if n > s.history.undo.len() as u64 {
             return Err(bad("edit.history", format!("only {} undo steps", s.history.undo.len())));
         }
         for _ in 0..n {
-            s.undo();
+            if !s.undo() {
+                break;
+            }
         }
-    } else if let Some(n) = p.get("redo").and_then(Value::as_u64) {
-        if n as usize > s.history.redo.len() {
+    } else if let Some(n) = redo {
+        if n > s.history.redo.len() as u64 {
             return Err(bad("edit.history", format!("only {} redo steps", s.history.redo.len())));
         }
         for _ in 0..n {
-            s.redo();
+            if !s.redo() {
+                break;
+            }
         }
     }
     let undo: Vec<&str> = s.history.undo.iter().rev().map(|(l, _)| l.as_str()).collect();
@@ -114,9 +128,14 @@ fn has_history(s: &Session) -> std::result::Result<(), String> {
 // recent footage / presets
 
 fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = match (str_p(p, "path"), p.get("index").and_then(Value::as_u64)) {
+    let path = match (str_p(p, "path"), uint_p(p, "index")?) {
         (Some(x), _) => x.to_string(),
-        (None, Some(i)) => s.prefs.recent_footage.get(i as usize).cloned().ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
+        (None, Some(i)) => s
+            .prefs
+            .recent_footage
+            .get(usize::try_from(i).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
         _ => s.prefs.recent_footage.first().cloned().ok_or_else(|| bad("file.importRecent", "no recent footage"))?,
     };
     super::file::import(s, &json!({"paths": [path]}))
@@ -134,9 +153,14 @@ fn clear_recent_footage(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn apply_recent_preset(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = match (str_p(p, "path"), p.get("index").and_then(Value::as_u64)) {
+    let path = match (str_p(p, "path"), uint_p(p, "index")?) {
         (Some(x), _) => x.to_string(),
-        (None, Some(i)) => s.prefs.recent_presets.get(i as usize).cloned().ok_or_else(|| bad("anim.applyRecentPreset", format!("no recent preset #{i}")))?,
+        (None, Some(i)) => s
+            .prefs
+            .recent_presets
+            .get(usize::try_from(i).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| bad("anim.applyRecentPreset", format!("no recent preset #{i}")))?,
         _ => s.prefs.recent_presets.first().cloned().ok_or_else(|| bad("anim.applyRecentPreset", "no recent animation presets"))?,
     };
     let mut q = json!({"path": path});
@@ -173,7 +197,7 @@ fn save_copy_xml(s: &mut Session, p: &Value) -> Result<Value> {
 /// composition of its layers; every layer using the footage now uses the comp, and the footage
 /// item goes. One undo step.
 fn replace_with_layered_comp(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = p.get("item").and_then(Value::as_u64).map(ItemId).or_else(|| s.state.project_selection.first().copied());
+    let item = uint_p(p, "item")?.map(ItemId).or_else(|| s.state.project_selection.first().copied());
     let item = item.ok_or_else(|| bad("file.replaceWithLayeredComp", "select a layered footage item"))?;
     let path = match s.project.item(item).map(|i| &i.kind) {
         Some(ItemKind::Footage(f)) if f.codec == "PSD" || f.path.to_ascii_lowercase().ends_with(".psd") => f.path.clone(),
@@ -214,7 +238,7 @@ fn replace_with_layered_comp(s: &mut Session, p: &Value) -> Result<Value> {
 /// step.
 fn replace_with_precomp(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "file.replaceWithPrecomp";
-    let item = p.get("item").and_then(Value::as_u64).map(ItemId).or_else(|| s.state.project_selection.first().copied());
+    let item = uint_p(p, "item")?.map(ItemId).or_else(|| s.state.project_selection.first().copied());
     let item = item.ok_or_else(|| bad(CMD, "select a footage or solid item"))?;
     let it = s.project.item(item).ok_or_else(|| bad(CMD, "no such item"))?.clone();
     let (w, h, pixel_aspect, rate, own) = match &it.kind {
@@ -361,8 +385,17 @@ pub(crate) fn view_command(v: effectcraft_render::three_d::View3D) -> &'static s
 fn assign_view_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     let slot = slot_p(p, "view.assign3dShortcut", false)?;
     let cid = comp_id(s, p)?;
-    let cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
-    reassign(s, view_command(cur), &slot, "view.assign3dShortcut")
+    let vs = s.state.views3d.get(&cid).cloned().unwrap_or_default();
+    // A camera picked by name is not a command a shortcut can name yet (a binding of
+    // `view.3d.activeCamera` would let go of the pick and show the comp's topmost camera):
+    // refuse instead of binding the wrong view.
+    if let Some(name) = s.project.comp(cid).and_then(|comp| vs.picked_camera_name(comp, vs.active())) {
+        return Err(bad(
+            "view.assign3dShortcut",
+            format!("the view looks through the camera “{name}”, which no shortcut can name yet: choose Active Camera in View ▸ Switch 3D View, then assign"),
+        ));
+    }
+    reassign(s, view_command(vs.current), &slot, "view.assign3dShortcut")
 }
 
 /// Window ▸ Assign Shortcut to `"<workspace>"` Workspace: Shift+F10, Shift+F11 or Shift+F12.
@@ -607,7 +640,7 @@ fn create_vr_environment(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let src = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
-    let size = p.get("size").and_then(Value::as_u64).unwrap_or(1024).clamp(64, 8192);
+    let size = uint_p(p, "size")?.unwrap_or(1024).clamp(64, 8192);
     let center = match p.get("position").and_then(Value::as_array) {
         Some(a) => [0, 1, 2].map(|i| a.get(i).and_then(Value::as_f64).unwrap_or(0.0)),
         None => [src.width as f64 / 2.0, src.height as f64 / 2.0, 0.0],
@@ -703,7 +736,7 @@ fn extract_cubemap(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let src = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
-    let face = p.get("faceSize").and_then(Value::as_u64).unwrap_or((src.width / 4).max(16) as u64).clamp(16, 8192);
+    let face = uint_p(p, "faceSize")?.unwrap_or((src.width / 4).max(16) as u64).clamp(16, 8192);
     let (w, h) = (face * 3, face * 2);
     let r = grouped(s, "Extract Cubemap", |s| {
         let cube = id_of(
@@ -730,7 +763,15 @@ fn extract_cubemap(s: &mut Session, p: &Value) -> Result<Value> {
 /// logging and the system report, VR environment/cubemap creation and System Information.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.history", "History", [], None, "{steps?: n (undo n steps), redo?: n}", has_history, history),
+        cmd!(
+            "edit.history",
+            "History",
+            [],
+            None,
+            "{steps?: n (undo n steps), redo?: n, expect?: state id (refused when it is not the current state)}",
+            has_history,
+            history
+        ),
         cmd!("file.importRecent", "Import Recent Footage", [], None, "{index? | path?}", has_recent_footage, import_recent),
         cmd!("file.clearRecentFootage", "Clear Recent Footage", ["File", "Import Recent Footage"], None, "{}", has_recent_footage, clear_recent_footage),
         cmd!(

@@ -79,7 +79,7 @@ fn protocol_round_trips() {
     s.execute("renderQueue.add", serde_json::json!({})).unwrap();
     let item = s.project.render_queue[0].clone();
     let reqs = [
-        WorkerJob::Render { items: vec![vec![(item.clone(), "/out.gif".into())]] },
+        WorkerJob::Render { strict_footage: true, items: vec![vec![(item.clone(), "/out.gif".into())]] },
         WorkerJob::Warp { comp, layer: LayerId(3), effect: 9 },
         WorkerJob::WarpPlan { comp, layer: LayerId(3), effect: 9, time: Tick::from_seconds_f64(0.5) },
         WorkerJob::RotoFreeze { comp, layer: LayerId(3), effect: 9 },
@@ -208,6 +208,22 @@ fn render_runs_through_the_offload() {
     assert!(s.render_job.is_none() || s.render_job.as_ref().unwrap().remote.is_none());
 }
 
+#[test]
+fn render_runs_through_the_offload_for_a_project_past_the_file_id_limit() {
+    // The open project allocated past the file-open limit after it opened: the worker still
+    // takes its copy and renders.
+    let mut s =
+        Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), offload: Some(Arc::new(Inline)), ..Default::default() };
+    s.execute("file.openDemoProject", serde_json::json!({})).unwrap();
+    s.execute("renderQueue.add", serde_json::json!({"output": "/x.gif"})).unwrap();
+    Arc::make_mut(&mut s.project).next_id = effectcraft_project::limits::MAX_NEXT_ID + 1;
+    let ids = s.start_render(false).unwrap();
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    let it = s.project.render_queue.iter().find(|i| i.id == ids[0]).unwrap();
+    assert_eq!(it.status, RenderStatus::Done, "{:?}", it.status);
+}
+
 /// Runs jobs in a session sharing `footage` (the synthetic clip of the tracking tests).
 struct InlineWith(Arc<dyn effectcraft_render::FootageSource>);
 impl Offload for InlineWith {
@@ -311,4 +327,18 @@ fn progress_hook_is_scoped() {
     }));
     report(3, 3);
     assert_eq!(*seen.borrow(), vec![(1, 3), (2, 3)]);
+}
+
+#[test]
+fn worker_proxy_files_follow_queue_settings_and_include_sequence_frames() {
+    use effectcraft_project::{Footage, Proxy};
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", serde_json::json!({})).unwrap();
+    let comp = std::sync::Arc::make_mut(&mut s.project).items.values_mut().find(|it| matches!(it.kind, ItemKind::Comp(_))).unwrap();
+    let footage = Footage { path: "proxy1.png".into(), sequence: vec!["proxy1.png".into(), "proxy2.png".into()], has_video: true, ..Default::default() };
+    comp.proxy = Some(Box::new(Proxy { footage, enabled: false }));
+    assert!(!files_with_proxies(&s.project, &[ProxyUse::CurrentSettings]).contains(&"proxy1.png".into()));
+    let files = files_with_proxies(&s.project, &[ProxyUse::UseNone, ProxyUse::UseCompOnly]);
+    assert_eq!(files.iter().filter(|p| *p == "proxy1.png").count(), 1);
+    assert!(files.contains(&"proxy2.png".into()));
 }

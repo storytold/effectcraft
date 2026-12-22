@@ -23,7 +23,7 @@ use effectcraft_raster::{Image, Px, hash_noise};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
 
-use super::camera::{CameraState, NEAR, active_camera};
+use super::camera::{CameraState, NEAR, active_camera, layer_camera};
 use super::light::{LightState, Material, lights_at, shade};
 use crate::{EvalCtx, Renderer};
 
@@ -51,6 +51,10 @@ pub(crate) struct Item<'a> {
     buf: Arc<Buf>,
     bicubic: bool,
     geos: Vec<Geo>,
+    /// Motion-blur sub-samples requested (≥ `geos.len()`): a sub-sample with no geometry (the
+    /// plane off the frame, edge-on or behind the camera then) is dropped from `geos` but still
+    /// counts, so the samples that remain keep their share instead of filling in for it.
+    samples: usize,
     mat: Material,
     opacity: f32,
     /// Drawn (false for "Casts Shadows: Only" and shadow-only casters outside the run).
@@ -174,7 +178,10 @@ pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     }
     match r.opts.view {
         Some(v) if r.depth == 0 => v,
-        _ => active_camera(ctx),
+        _ => match r.opts.camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera() && r.depth == 0) {
+            Some(l) => layer_camera(ctx, l),
+            None => active_camera(ctx),
+        },
     }
 }
 
@@ -233,11 +240,7 @@ pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option
 
 /// Number of motion-blur sub-samples for a layer.
 fn mb_samples(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> usize {
-    if r.opts.motion_blur && ctx.comp.enable_motion_blur && r.layer_motion_blur(layer) {
-        if r.opts.draft { 4 } else { ctx.comp.motion_blur_samples.clamp(2, 64) as usize }
-    } else {
-        1
-    }
+    if r.mb_on(ctx, layer) { if r.opts.draft { 4 } else { ctx.comp.motion_blur_samples.clamp(2, 64) as usize } } else { 1 }
 }
 
 /// Prepare a layer (buffer, geometry, material). `None` when it shows nothing.
@@ -322,6 +325,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         bicubic: matches!(r.sampling(layer), effectcraft_raster::Sampling::Bicubic),
         buf,
         geos,
+        samples: n,
         opacity: ctx.opacity(layer) as f32 * r.opacity_mul(),
         draw: in_run && mat.casts_shadows != 2,
         mat,
@@ -723,7 +727,8 @@ fn before(a: &(f64, usize, Px, usize), b: &(f64, usize, Px, usize)) -> bool {
 
 /// Shaded premultiplied fragment of a plane at an output pixel centre, with its depth.
 fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item]) -> Option<(f64, Px)> {
-    let n = it.geos.len();
+    // Each requested sub-sample weighs 1/n, including those dropped for having no geometry.
+    let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
     for g in &it.geos {
@@ -868,8 +873,11 @@ pub struct Plane3d {
     /// buffer's).
     pub dof: Option<PlaneDof>,
     pub bicubic: bool,
-    /// One per motion-blur sub-sample (equal weights).
+    /// One per motion-blur sub-sample that has geometry.
     pub geos: Vec<Geo>,
+    /// Motion-blur sub-samples requested (≥ `geos.len()`): each weighs `1 / samples`, so a
+    /// sub-sample missing from `geos` (the plane off the frame then) contributes nothing.
+    pub samples: usize,
     pub mat: Material,
     pub opacity: f32,
     pub draw: bool,
@@ -910,6 +918,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
             dof: it.dof,
             bicubic: it.bicubic,
             geos: it.geos,
+            samples: it.samples,
             mat: it.mat,
             opacity: it.opacity,
             draw: it.draw,

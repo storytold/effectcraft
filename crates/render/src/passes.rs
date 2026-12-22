@@ -39,6 +39,12 @@ pub fn is_deferred(accel: Option<&dyn Accelerator>) -> bool {
     accel.is_some_and(|a| a.miss_gate().is_some())
 }
 
+/// A blocking caller cannot yield to the browser to complete GPU readbacks.
+/// Select the CPU in that case and retain synchronous accelerators elsewhere.
+pub fn for_blocking_export(accel: Option<&dyn Accelerator>) -> Option<&dyn Accelerator> {
+    accel.filter(|a| !is_deferred(Some(*a)))
+}
+
 /// Run `render` (one render with the accelerator it is given) until a pass doesn't miss: see
 /// the module docs. After [`MAX_PASSES`] it renders once without the accelerator (the CPU).
 /// Caches the render writes to must hold the accelerator's miss gate

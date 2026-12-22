@@ -311,6 +311,18 @@ impl Reader<'_> {
             out.try_reserve(1).map_err(|_| allocation())?;
             out.insert(name, object);
         }
+        // Only the outermost dictionary can lose a whole entry to depth
+        // recovery. Retain the presence of an unreadable child list so the
+        // page walk can distinguish branches from leaves without a known type.
+        if depth == 0
+            && !out.contains_key("Kids")
+            && !matches!(out.get("Type").and_then(Obj::name), Some("Page" | "Pages"))
+            && Lexer::has_compound_entry(dict.data(), b"Kids")
+        {
+            self.value()?;
+            out.try_reserve(1).map_err(|_| allocation())?;
+            out.insert(self.name(b"Kids")?, Obj::OmittedKids);
+        }
         Ok(out)
     }
 

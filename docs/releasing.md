@@ -82,7 +82,7 @@ packages.
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (universal: Apple silicon and Intel) | `effectcraft-<v>-macos-universal.dmg`, `effectcraft-cli-<v>-macos-universal.zip` | `macos-15` |
+| macOS 11+ (Apple silicon, Intel, and universal) | `effectcraft-<v>-macos-<arch>.dmg`, `effectcraft-cli-<v>-macos-<arch>.zip` | `macos-15` |
 | Windows 10+ x64 | `effectcraft-<v>-windows-x64.msi`, `effectcraft-<v>-windows-x64-portable.zip` | `windows-latest` |
 | Windows 10+ x86 (32-bit) | `effectcraft-<v>-windows-x86.msi`, `effectcraft-<v>-windows-x86-portable.zip` | `windows-latest` |
 | Windows 11 ARM64 | `effectcraft-<v>-windows-arm64.msi`, `effectcraft-<v>-windows-arm64-portable.zip` | cross-compiled on `windows-latest` |
@@ -93,6 +93,8 @@ packages.
 | Flatpak x86_64, aarch64 | `effectcraft-<v>-linux-{x86_64,aarch64}.flatpak` (the Linux tarball, repackaged) | `ubuntu-24.04`, `ubuntu-24.04-arm` |
 | FreeBSD 14+ x86_64 | `effectcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 14.3 VM on `ubuntu-latest` |
 | Web | `effectcraft-web-<v>.zip` (a static site; see [web.md](web.md)) | `ubuntu-latest` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 The ARM64 MSI is installed and run on ARM64 hardware by
 [`windows-arm64.yml`](../.github/workflows/windows-arm64.yml).
@@ -159,6 +161,21 @@ The macOS and Windows jobs and the draft-release job run in the `release` enviro
 the `release` branch can use and which holds the signing secrets. The jobs that sign nothing run
 without it and get no secrets. Every secret is optional: a missing one produces an unsigned artifact
 and a warning in the job summary, never a failed build.
+
+After packaging, run `packaging/macos/verify.sh` to check the default universal build. If you passed
+`--arch` to `package.sh`, pass the same value to the verifier, as the release job does.
+
+The verifier checks the DMG checksum and signature, mounts it read-only and checks the app and
+Applications link. It checks the app's bundle ID and version, then checks signatures and architectures
+for the app and both copies of the CLI (in the app and the standalone ZIP). It reads the GUI and CLI version
+banners in each architecture slice without running the binaries, and checks each slice's
+signature properties.
+
+Set `MACOS_SIGN_IDENTITY` to the signing identity used by the build. With a value other than empty or
+`-`, the verifier requires Developer ID signatures, secure timestamps, the hardened runtime on executables
+and a match for `APPLE_TEAM_ID` when supplied. With `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` also
+set, it requires stapled tickets on the DMG and app and Gatekeeper acceptance as notarized for the
+DMG, app and standalone CLI.
 
 | Platform | Secrets |
 |---|---|

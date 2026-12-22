@@ -17,7 +17,14 @@ use crate::widgets::{open_popup, popup_is_open, pressed_outside, select_all};
 /// user picks a colour.
 pub fn srgb_color_button(ui: &mut Ui, c: &mut [f32; 3]) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), srgb_hex(*c)));
+    resp.widget_info(|| {
+        // The hex is the name, and the value too: a row that labels the well (`labelled_by`)
+        // replaces the name, and the colour must still be read from the value.
+        let hex = srgb_hex(*c);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), hex.clone());
+        info.current_text_value = Some(hex);
+        info
+    });
     let stroke = if resp.hovered() { ui.visuals().widgets.hovered.fg_stroke } else { ui.visuals().widgets.inactive.bg_stroke };
     ui.painter().rect_filled(rect, 2.0, srgb32(*c));
     ui.painter().rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);

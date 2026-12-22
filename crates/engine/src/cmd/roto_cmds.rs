@@ -269,7 +269,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((uid, d))
     })?;
     if !s.state.selected_props.iter().any(|(l, u)| *l == lid && *u == uid) {
-        s.state.selected_layers = vec![lid];
+        super::layer::set_layers(&mut s.state, vec![lid]);
     }
     Ok(json!({
         "layer": lid.0, "effect": uid, "frame": frame, "kind": kind, "radius": radius, "object": object,
@@ -629,7 +629,7 @@ fn object_matte_apply(s: &mut Session, p: &Value) -> Result<Value> {
         proj.next_id = proj.next_id.max(next);
         Ok(u)
     })?;
-    s.state.selected_layers = vec![lid];
+    super::layer::set_layers(&mut s.state, vec![lid]);
     let (track, before, after) = object_matte_reach(s, cid, lid, uid);
     Ok(json!({"layer": lid.0, "effect": uid, "frame": frame, "track": track, "updated": existing.is_some(), "span": [frame - before, frame + after]}))
 }

@@ -758,7 +758,7 @@ pub fn keyframe_bounds(center: Pos2, size: f32, left: effectcraft_engine::keyfra
 /// The halves of a [`keyframe`] glyph. Flat, without a dark outline (as in After Effects), so
 /// keys that overlap read as one shape instead of a tangle of borders (#284); the hairline in
 /// the fill colour closes the seam between the halves.
-fn keyframe_shapes(
+pub(crate) fn keyframe_shapes(
     center: Pos2,
     size: f32,
     left: effectcraft_engine::keyframe::KeyHalf,

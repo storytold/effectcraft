@@ -1036,6 +1036,21 @@ fn set_text_schema_accepts_every_opentype_key_and_requires_none() {
     assert!(doc(&s, t).style_at(0).opentype.stylistic_set(20));
 }
 
+#[test]
+fn decimal_selection_endpoints_and_deletion_counts_keep_the_selected_text() {
+    let (mut s, layer) = session("abcdef");
+    assert!(s.execute_checked("text.setSelection", json!({"start": 2.5, "end": 4})).is_err());
+    assert!(s.state.text_edit.is_none(), "a refused selection does not start an edit session");
+
+    s.execute_checked("text.setSelection", json!({"start": 2.0, "end": 4.0})).unwrap();
+    assert_eq!(sel(&s), (2, 4));
+    assert!(s.execute_checked("text.deleteSurrounding", json!({"before": 1, "after": 1.5})).is_err());
+    assert_text(&s, layer, "abcdef");
+    s.execute_checked("text.deleteSurrounding", json!({"before": 2.0, "after": 1.0})).unwrap();
+    assert_text(&s, layer, "cdf");
+    assert_eq!(sel(&s), (0, 2));
+}
+
 /// Incoming IME replacement (stock `DeleteSurrounding` / the fork's `DeleteSurroundingBytes`):
 /// the characters around the selection go, the selected text stays for the following commit, and
 /// a byte count that ends inside a UTF-8 character leaves that character.

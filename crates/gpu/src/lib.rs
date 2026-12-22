@@ -225,6 +225,10 @@ impl Gpu {
     /// Render a top-level comp frame and leave it on the GPU as a display texture (no
     /// readback unless a CPU fallback step needs one). `None` = render on the CPU.
     pub fn render_display(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<DisplayFrame> {
+        // The native viewer maps a display texture over the entire composition.
+        if r.opts.roi.is_some() {
+            return None;
+        }
         self.ctx.check_health().map_err(|e| log::error!("gpu display: {e}")).ok()?;
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
@@ -410,7 +414,8 @@ impl Accelerator for Gpu {
 
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
         self.ctx.check_health().ok()?;
-        if !self.ctx.can_readback() || self.ctx.deferred.is_some() {
+        // The encoder expects the full frame dimensions, including both chroma planes.
+        if r.opts.roi.is_some() || !self.ctx.can_readback() || self.ctx.deferred.is_some() {
             return None;
         }
         // Sizes the kernel can't take fall back before any GPU work, not after a render.

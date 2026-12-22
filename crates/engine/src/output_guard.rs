@@ -146,26 +146,52 @@ impl Protected {
     pub(crate) fn of(s: &Session) -> Protected {
         s.output_guards.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut found = Protected::default();
-        for item in s.project.items.values() {
-            let name: Arc<str> = item.name.as_str().into();
-            if let ItemKind::Footage(f) = &item.kind {
-                found.add_footage(s, f, &Source::Footage(name.clone()));
-            }
-            if let Some(proxy) = &item.proxy {
-                found.add_footage(s, &proxy.footage, &Source::Proxy(name));
-            }
-        }
+        found.add_sources(s, &s.project);
         if let Some(path) = s.path.as_deref().filter(|p| !p.is_empty()) {
             found.add(PathBuf::from(path), Source::Project);
+            // Opened through a symbolic link, the project is the file the link points to. Each
+            // link on the way there is protected too: replacing one in the middle of a chain
+            // would send the next save somewhere else, and the project file would miss it.
+            let start = Path::new(path);
+            let mut via = Vec::new();
+            let followed = crate::config::follow_links_via(start, &mut via);
+            for link in via.into_iter().filter(|link| link != start) {
+                found.add(link, Source::Project);
+            }
+            match crate::doc_path::document_of(path) {
+                Ok(file) if file != path => found.add(PathBuf::from(file), Source::Project),
+                Ok(_) => {}
+                // a target that isn't Unicode has no document, but it is still the project's file
+                Err(_) => {
+                    if let Some(file) = followed.ok().filter(|file| file != start) {
+                        found.add(file, Source::Project);
+                    }
+                }
+            }
+            // A link pointed elsewhere since the project was opened or last saved leaves the file
+            // it led to then holding the saved project: that stays the project's file too.
+            if let Some((_, was)) = s.project_document.as_ref().filter(|(at, was)| at == path && was != path) {
+                found.add(PathBuf::from(was), Source::Project);
+            }
         }
         found
     }
 
-    fn add_footage(&mut self, s: &Session, f: &Footage, source: &Source) {
-        for stored in std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()) {
-            // The file the media layer opens for the path the project stores.
-            let path = s.stored_path(stored).unwrap_or_else(|_| PathBuf::from(stored));
-            self.add(path, source.clone());
+    fn add_sources(&mut self, s: &Session, project: &effectcraft_project::Project) {
+        let mut add_footage = |f: &Footage, source: Source| {
+            for stored in std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()) {
+                // The file the media layer opens for the path the project stores.
+                let path = s.stored_path(stored).unwrap_or_else(|_| PathBuf::from(stored));
+                self.add(path, source.clone());
+            }
+        };
+        for item in project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind {
+                add_footage(f, Source::Footage(item.name.as_str().into()));
+            }
+            if let Some(proxy) = &item.proxy {
+                add_footage(&proxy.footage, Source::Proxy(item.name.as_str().into()));
+            }
         }
     }
 
@@ -853,6 +879,17 @@ impl Session {
     /// The files the project reads.
     pub(crate) fn protected_files(&self) -> Protected {
         Protected::of(self)
+    }
+
+    /// Undo can remove an imported pre-render from the live project while the
+    /// project on disk still needs it. Keep both sets until the next save.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn timeline_sources(&self) -> Protected {
+        let mut files = self.protected_files();
+        if !Arc::ptr_eq(&self.project, &self.saved_project) {
+            files.add_sources(self, &self.saved_project);
+        }
+        files
     }
 
     /// What reads the file at `path`, if the project does.

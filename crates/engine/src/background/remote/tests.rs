@@ -153,6 +153,26 @@ fn replica_follows_edits_through_diffs_and_renders_the_same_frames() {
 }
 
 #[test]
+fn replica_loads_a_project_whose_counter_passed_the_file_limit() {
+    // Opened at the limit, then one more id allocated: the page's project is past what a file may
+    // hold, but the worker must still take it (a resync would send it again and be refused again).
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    Arc::make_mut(&mut s.project).next_id = effectcraft_project::limits::MAX_NEXT_ID + 1;
+    let mut m = Mirror::default();
+    let mut w = server(&s);
+    let first = m.sync(s.revision, &s.project).unwrap();
+    assert!(w.handle(round(&first)).is_empty(), "no Resync");
+    assert_eq!(**w.project().unwrap(), *s.project);
+    // A later edit travels as a patch and applies on top of it.
+    s.execute("layer.newSolid", json!({"color": "#ff8800", "name": "Orange"})).unwrap();
+    let msg = m.sync(s.revision, &s.project).unwrap();
+    assert!(matches!(msg, FrameMsg::Patch { .. }));
+    assert!(w.handle(round(&msg)).is_empty(), "no Resync");
+    assert_eq!(**w.project().unwrap(), *s.project);
+}
+
+#[test]
 fn frame_messages_are_tagged_on_the_wire() {
     for m in [
         FrameMsg::Purge,
@@ -170,6 +190,17 @@ fn frame_messages_are_tagged_on_the_wire() {
     ] {
         let a = serde_json::to_string(&m).unwrap();
         assert!(a.starts_with("{\"type\":"), "{a}");
+    }
+    for r in [
+        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, half: false, layer_misses: vec!["0a".into()], layer_hits: vec![] },
+        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, half: true, layer_misses: vec!["0a".into()], layer_hits: vec![] },
+        FrameReply::Stored { key: "00ff".into(), bytes: 9, layer: false },
+        FrameReply::Stored { key: "00fe".into(), bytes: 8, layer: true },
+        FrameReply::Info { gpu: Some("Adapter (BrowserWebGpu)".into()), error: None },
+        FrameReply::Failed { id: 1, error: "x".into(), stale: true },
+        FrameReply::Resync { error: "y".into() },
+    ] {
+        assert_eq!(round(&r), r);
     }
 }
 
@@ -252,6 +283,12 @@ impl Accelerator for Deferred {
     fn miss_gate(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         Some(self.gate.clone())
     }
+}
+
+#[test]
+fn blocking_exports_do_not_wait_for_deferred_readbacks() {
+    let acc = Deferred::default();
+    assert!(effectcraft_render::passes::for_blocking_export(Some(&acc)).is_none());
 }
 
 #[test]

@@ -762,6 +762,32 @@ fn rig_orbit_keeps_distance_and_pan_moves_both() {
     assert!(off.y.abs() / off.length() < 0.9999);
 }
 
+/// #3845: each pane of a 2- or 4-view layout is a layout position; the active one's view is
+/// `current`, so activating another pane moves no view, and the layouts show positions 0 and 3
+/// (2 views), all four, or the active one alone.
+#[test]
+fn positions_activate_without_moving_views() {
+    let mut vs = Views3D::default();
+    assert_eq!(vs.active(), 3);
+    assert_eq!([0, 1, 2, 3].map(|p| vs.view_at(p)), [View3D::Top, View3D::Front, View3D::Right, View3D::ActiveCamera]);
+    vs.activate(0);
+    assert_eq!((vs.active(), vs.current), (0, View3D::Top));
+    assert_eq!([0, 1, 2, 3].map(|p| vs.view_at(p)), [View3D::Top, View3D::Front, View3D::Right, View3D::ActiveCamera]);
+    vs.set_view_at(0, View3D::Left);
+    assert_eq!((vs.current, vs.last), (View3D::Left, View3D::Top), "the active position's view is `current`");
+    vs.set_view_at(3, View3D::Custom2);
+    assert_eq!((vs.current, vs.view_at(3)), (View3D::Left, View3D::Custom2), "another position leaves `current` alone");
+    vs.activate(3);
+    assert_eq!((vs.current, vs.view_at(0)), (View3D::Custom2, View3D::Left));
+    vs.activate(4);
+    assert_eq!(vs.active(), 3, "no position 4");
+    assert_eq!(vs.shown(1), vec![3]);
+    assert_eq!(vs.shown(2), vec![0, 3]);
+    assert_eq!(vs.shown(4), vec![0, 1, 2, 3]);
+    vs.activate(1);
+    assert_eq!(vs.shown(1), vec![1], "one view shows the active position");
+}
+
 // ---- the eight camera tools (#2586): pivots of the Cursor / Scene / Camera POI variants
 
 const CW: f64 = 1920.0;
@@ -952,4 +978,25 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     let c = super::camera::bounds_center(&[vec3(0.0, 0.0, 0.0), vec3(100.0, 50.0, -40.0), vec3(20.0, 10.0, 60.0)]).unwrap();
     assert!((c - vec3(50.0, 25.0, 10.0)).length() < 1e-12);
     assert!(super::camera::bounds_center(&[]).is_none());
+}
+
+/// A motion-blurred 3D layer that leaves the frame during the shutter: each sub-sample keeps its
+/// share of the requested count, so the one sub-sample that sees a pixel doesn't take the weight
+/// of the sub-samples that fell outside the frame.
+#[test]
+fn a_blurred_plane_leaving_the_frame_keeps_each_samples_share() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid3(&mut p, &comp, [1.0; 3], 10, 10, [100.0, 50.0, 0.0]);
+    l.switches.motion_blur = true;
+    // Over the shutter at frame ¼ (frames 0 to ½) the solid sweeps x 100 → 1600: the first
+    // sub-sample is at x 100, the second at the right edge, the rest beyond it.
+    l.props.prop_mut("transform/position").unwrap().keys = vec![
+        effectcraft_keyframe::Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
+        effectcraft_keyframe::Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([3100.0, 50.0, 0.0])),
+    ];
+    push(&mut p, cid, l);
+    let samples = comp.motion_blur_samples as f32;
+    let img = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() }).comp_frame(cid, Tick::from_seconds_f64(0.25 / 30.0));
+    let a = img.get(100, 50)[3];
+    assert!(a > 0.0 && a < 2.0 / samples, "one of {samples} sub-samples covers the pixel: alpha {a}");
 }

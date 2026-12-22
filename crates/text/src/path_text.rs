@@ -2,6 +2,7 @@
 //! (Path Options: Reverse Path, Perpendicular To Path, Force Alignment, First / Last Margin).
 
 use kurbo::{BezPath, PathEl, Point, Vec2};
+use std::ops::Range;
 
 /// A flattened path measured by arc length.
 #[derive(Clone, Debug, Default)]
@@ -118,19 +119,71 @@ pub fn place(pm: &PathMeasure, s: f64, baseline_offset: f64, perpendicular: bool
     (p + off, angle)
 }
 
+/// How a line fits its path: the path's length and whether it is a loop, First / Last Margin and
+/// Force Alignment.
+#[derive(Clone, Copy, Debug)]
+pub struct PathFit {
+    pub length: f64,
+    pub closed: bool,
+    pub first_margin: f64,
+    pub last_margin: f64,
+    pub force: bool,
+}
+
+impl PathFit {
+    /// Whether Force Alignment spreads the line round the whole loop: the path is closed and
+    /// First Margin and length minus Last Margin are the same point on it, a whole number of
+    /// turns (not zero) apart. Margins that leave part of the loop open fit a partial arc instead.
+    pub fn spans_loop(&self) -> bool {
+        if !(self.closed && self.force && self.length > 0.0) {
+            return false;
+        }
+        let span = self.length - self.last_margin - self.first_margin;
+        let turns = (span / self.length).round();
+        turns != 0.0 && (span - turns * self.length).abs() <= 1e-9 * self.length
+    }
+}
+
 /// Arc-length positions for character pivots of one line, given each pivot's x along the
-/// line, the line's [x0, x1] extent and alignment (0 = left, 1 = centre, 2 = right).
-pub fn arc_positions(xs: &[f64], line: [f64; 2], align: u8, length: f64, first_margin: f64, last_margin: f64, force: bool) -> Vec<f64> {
+/// line, the line's [x0, x1] extent, the [left, right] edges of its visible content and alignment
+/// (0 = left, 1 = centre, 2 = right). With Force Alignment only the pivots in `visible` (the line
+/// without its logically trailing white space, at either visual end) are fitted round the path,
+/// open or closed; the rest follow them by the same map, so trailing white space never moves the
+/// fit. A single visible pivot cannot span an open path, so an open path with fewer than two
+/// visible pivots fits every pivot instead. When the margins span the whole loop
+/// ([`PathFit::spans_loop`]) the content's outer edges `ends` go on the margins, so the gap across
+/// the seam matches the others; on a partial arc the first and last visible pivots go on them.
+pub fn arc_positions(xs: &[f64], visible: Range<usize>, line: [f64; 2], ends: [f64; 2], align: u8, fit: &PathFit) -> Vec<f64> {
     if xs.is_empty() {
         return vec![];
     }
+    let PathFit { length, closed, first_margin, last_margin, force } = *fit;
     if force {
         let (a, b) = (first_margin, length - last_margin);
-        let (x0, x1) = (xs[0], xs[xs.len() - 1]);
-        if (x1 - x0).abs() < 1e-9 {
-            return vec![a; xs.len()];
-        }
-        return xs.iter().map(|x| a + (b - a) * (x - x0) / (x1 - x0)).collect();
+        let seam = fit.spans_loop();
+        let fitted = match xs.get(visible) {
+            Some(v) if !v.is_empty() && (closed || v.len() > 1) => v,
+            _ => xs,
+        };
+        let (x0, x1) = (fitted[0], fitted[fitted.len() - 1]);
+        let (pivot_span, edge_span) = (x1 - x0, ends[1] - ends[0]);
+        let pivots_meet = pivot_span.abs() < 1e-9;
+        let apart = fitted.iter().any(|x| (x - x0).abs() >= 1e-9);
+        // The edges enclose every fitted pivot (their slots reach past the first and last), so an
+        // edge span narrower than the pivots' spread is not the line's extent: dividing by it
+        // would scatter the characters round the loop.
+        let (lo, hi) = fitted.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        let edges_usable = seam && apart && edge_span.abs() >= (hi - lo).max(1e-9) && (pivots_meet || edge_span.signum() == pivot_span.signum());
+        let (l0, l1) = match (edges_usable, pivots_meet) {
+            (true, _) => (ends[0], ends[1]),
+            (false, false) => (x0, x1),
+            // The loop's content keeps its shape, translated onto the start, when its edges
+            // give a span (a single visible character's trailing white space keeps its place).
+            (false, true) if seam && edge_span.abs() >= 1e-9 => return xs.iter().map(|x| a + x - x0).collect(),
+            // The pivots coincide and the edges give no span: the characters collapse to the start.
+            (false, true) => return vec![a; xs.len()],
+        };
+        return xs.iter().map(|x| a + (b - a) * (x - l0) / (l1 - l0)).collect();
     }
     match align {
         1 => {
@@ -222,9 +275,71 @@ mod tests {
         let (q, a) = place(&m, 30.0, 10.0, false);
         assert!(a == 0.0 && (q.y - 80.0).abs() < 1e-9);
         let xs = [0.0, 10.0, 20.0];
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], 0, 100.0, 5.0, 0.0, false), vec![5.0, 15.0, 25.0]);
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], 2, 100.0, 0.0, 10.0, false), vec![70.0, 80.0, 90.0]);
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], 1, 100.0, 0.0, 0.0, false), vec![40.0, 50.0, 60.0]);
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], 0, 100.0, 10.0, 10.0, true), vec![10.0, 50.0, 90.0]);
+        let fit = |first_margin, last_margin, force| PathFit { length: 100.0, closed: false, first_margin, last_margin, force };
+        assert_eq!(arc_positions(&xs, 0..3, [0.0, 20.0], [-5.0, 25.0], 0, &fit(5.0, 0.0, false)), vec![5.0, 15.0, 25.0]);
+        assert_eq!(arc_positions(&xs, 0..3, [0.0, 20.0], [-5.0, 25.0], 2, &fit(0.0, 10.0, false)), vec![70.0, 80.0, 90.0]);
+        assert_eq!(arc_positions(&xs, 0..3, [0.0, 20.0], [-5.0, 25.0], 1, &fit(0.0, 0.0, false)), vec![40.0, 50.0, 60.0]);
+        assert_eq!(arc_positions(&xs, 0..3, [0.0, 20.0], [-5.0, 25.0], 0, &fit(10.0, 10.0, true)), vec![10.0, 50.0, 90.0]);
+    }
+
+    #[test]
+    fn forced_text_on_a_loop_keeps_distinct_pivots_apart_when_its_edges_collapse() {
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 0.0, last_margin: 0.0, force: true };
+        assert_eq!(arc_positions(&[-2.5, -7.5, -12.5], 0..3, [0.0, 0.0], [-7.5, -7.5], 0, &fit), vec![0.0, 50.0, 100.0]);
+        assert_eq!(arc_positions(&[5.0, 5.0], 0..2, [0.0, 10.0], [0.0, 10.0], 0, &fit), vec![0.0, 0.0]);
+        assert_eq!(arc_positions(&[5.0, 15.0, 5.0], 0..3, [0.0, 20.0], [0.0, 20.0], 0, &fit), vec![25.0, 75.0, 25.0]);
+    }
+
+    #[test]
+    fn a_narrow_edge_span_does_not_scatter_the_pivots_round_a_loop() {
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 0.0, last_margin: 0.0, force: true };
+        let pos = arc_positions(&[5.0, 6.0, 7.0], 0..3, [0.0, 20.0], [0.0, 0.001], 0, &fit);
+        assert!(pos.iter().all(|p| (0.0..=100.0).contains(p)), "{pos:?}");
+        assert!(pos.windows(2).all(|w| w[1] > w[0]), "{pos:?}");
+    }
+
+    #[test]
+    fn a_loop_whose_pivots_and_edges_all_coincide_collapses_to_its_start() {
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 30.0, last_margin: 0.0, force: true };
+        let pos = arc_positions(&[5.0, 15.0, 5.0], 0..3, [0.0, 20.0], [0.0, 0.0], 0, &fit);
+        assert!(pos.iter().all(|p| (p - 30.0).abs() < 1e-9), "{pos:?}");
+    }
+
+    #[test]
+    fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
+        // Margins 10 and 40 leave 60..110 of the loop open: the first and last visible pivots go
+        // on 10 and 100 - 40 = 60, the others in proportion, trailing white space after them.
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 10.0, last_margin: 40.0, force: true };
+        assert!(!fit.spans_loop());
+        assert_eq!(arc_positions(&[5.0, 15.0], 0..2, [0.0, 20.0], [0.0, 20.0], 0, &fit), vec![10.0, 60.0]);
+        assert_eq!(arc_positions(&[5.0, 10.0, 15.0], 0..3, [0.0, 20.0], [0.0, 20.0], 0, &fit), vec![10.0, 35.0, 60.0]);
+        assert_eq!(arc_positions(&[5.0, 15.0, 25.0], 0..2, [0.0, 30.0], [0.0, 20.0], 0, &fit), vec![10.0, 60.0, 110.0]);
+        // Margins 10 and -10 span the whole loop from 10 to 110: the edges 0 and 20 go there.
+        let shifted_loop = PathFit { last_margin: -10.0, ..fit };
+        assert!(shifted_loop.spans_loop());
+        assert_eq!(arc_positions(&[5.0, 15.0], 0..2, [0.0, 20.0], [0.0, 20.0], 0, &shifted_loop), vec![35.0, 85.0]);
+    }
+
+    #[test]
+    fn trailing_white_space_on_a_loop_follows_the_fitted_content() {
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 0.0, last_margin: 0.0, force: true };
+        assert_eq!(arc_positions(&[5.0, 15.0, 25.0, 35.0], 0..2, [0.0, 40.0], [0.0, 20.0], 0, &fit), vec![25.0, 75.0, 125.0, 175.0]);
+        assert_eq!(arc_positions(&[5.0, 15.0, 25.0], 0..1, [0.0, 30.0], [0.0, 10.0], 0, &fit), vec![0.0, 10.0, 20.0]);
+        let right_to_left = PathFit { length: 90.0, ..fit };
+        assert_eq!(arc_positions(&[-5.0, 5.0, 15.0, 25.0], 1..4, [-10.0, 30.0], [0.0, 30.0], 0, &right_to_left), vec![-15.0, 15.0, 45.0, 75.0]);
+        let open = PathFit { closed: false, ..fit };
+        assert_eq!(arc_positions(&[5.0, 15.0, 25.0], 0..1, [0.0, 30.0], [0.0, 10.0], 0, &open), vec![0.0, 50.0, 100.0]);
+    }
+
+    #[test]
+    fn trailing_white_space_on_an_open_path_does_not_move_the_fit() {
+        let fit = PathFit { length: 100.0, closed: false, first_margin: 0.0, last_margin: 0.0, force: true };
+        let alone = arc_positions(&[5.0, 15.0], 0..2, [0.0, 20.0], [0.0, 20.0], 0, &fit);
+        let with = arc_positions(&[5.0, 15.0, 25.0], 0..2, [0.0, 30.0], [0.0, 30.0], 0, &fit);
+        assert_eq!(alone.len(), 2);
+        assert_eq!(with.len(), 3);
+        for (a, b) in alone.iter().zip(&with) {
+            assert!((a - b).abs() < 1e-9, "{alone:?} became {with:?}");
+        }
     }
 }

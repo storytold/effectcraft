@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use candle_core::{Device, Tensor};
 use effectcraft_segment::{MaskModel, ModelInfo, SAM2_TINY};
+use rayon::prelude::*;
 
-use crate::model::Encoded;
 use crate::prompt::{INPUT_SIZE, Prompt};
-use crate::session::VideoModel;
+use crate::resize::bilinear_resize_map;
+use crate::session::{FrameFeatures, VideoModel};
 use crate::{Error, Result};
 
 /// Largest frame accepted (pixels per side and in total).
@@ -23,18 +24,16 @@ pub fn preprocess(rgb: &[[f32; 3]], w: usize, h: usize) -> Result<Tensor> {
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
     let mut planar = vec![0f32; 3 * pixels];
-    for (i, px) in rgb.iter().enumerate() {
-        for c in 0..3 {
+    planar.par_chunks_mut(pixels).enumerate().for_each(|(c, plane)| {
+        for (o, px) in plane.iter_mut().zip(rgb) {
             let v = px.get(c).copied().unwrap_or(0.0);
-            if let Some(o) = planar.get_mut(c * pixels + i) {
-                *o = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-            }
+            *o = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         }
-    }
-    let x = Tensor::from_vec(planar, (1, 3, h, w), &Device::Cpu)?.upsample_bilinear2d(INPUT_SIZE, INPUT_SIZE, false)?;
-    let mean = Tensor::from_slice(&MEAN, (1, 3, 1, 1), &Device::Cpu)?;
-    let std = Tensor::from_slice(&STD, (1, 3, 1, 1), &Device::Cpu)?;
-    Ok(x.broadcast_sub(&mean)?.broadcast_div(&std)?)
+    });
+    let normalised = bilinear_resize_map(&planar, 3, (h, w), (INPUT_SIZE, INPUT_SIZE), |c, v| {
+        (v - MEAN.get(c).copied().unwrap_or(0.0)) / STD.get(c).copied().unwrap_or(1.0)
+    });
+    Ok(Tensor::from_vec(normalised, (1, 3, INPUT_SIZE, INPUT_SIZE), &Device::Cpu)?)
 }
 
 pub(crate) fn validate_frame_size(w: usize, h: usize, len: usize) -> Result<usize> {
@@ -57,7 +56,7 @@ fn fingerprint(rgb: &[[f32; 3]], w: usize, h: usize) -> u64 {
 pub struct Sam2Mask {
     model: Arc<VideoModel>,
     info: &'static ModelInfo,
-    last: Mutex<Option<(u64, Arc<Encoded>)>>,
+    last: Mutex<Option<(u64, Arc<FrameFeatures>)>>,
     used: Mutex<std::time::Instant>,
     pub(crate) peak: std::sync::atomic::AtomicU64,
 }
@@ -82,14 +81,14 @@ impl Sam2Mask {
         &self.model
     }
 
-    fn encoded(&self, rgb: &[[f32; 3]], w: usize, h: usize) -> Result<Arc<Encoded>> {
+    fn encoded(&self, rgb: &[[f32; 3]], w: usize, h: usize) -> Result<Arc<FrameFeatures>> {
         let key = fingerprint(rgb, w, h);
         if let Some((k, e)) = self.last.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
             && *k == key
         {
             return Ok(e.clone());
         }
-        let enc = Arc::new(self.model.encode(&preprocess(rgb, w, h)?)?);
+        let enc = Arc::new(self.model.frame_features(&preprocess(rgb, w, h)?)?);
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, enc.clone()));
         Ok(enc)
     }
@@ -105,11 +104,15 @@ impl Sam2Mask {
             return Err(Error::Input("SAM 2 needs at least one point or a box".into()));
         }
         let multimask = p.points.len() + 2 * usize::from(p.bbox.is_some()) <= 1;
-        let out = self.model.image.segment(&enc, &p, multimask)?;
-        let ious = out.iou.flatten_all()?.to_vec1::<f32>()?;
-        let best = ious.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
-        let logits = out.masks.narrow(1, best, 1)?.upsample_bilinear2d(h, w, false)?;
-        Ok(candle_nn::ops::sigmoid(&logits)?.flatten_all()?.to_vec1::<f32>()?)
+        // the decoder and the resize to the frame run on the GPU when the frame was encoded there
+        let result = self.model.click(&enc, &p, multimask, (w, h), || preprocess(rgb, w, h));
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, features)) = last.as_mut()
+            && !self.model.retain_usable_features(features)
+        {
+            *last = None;
+        }
+        result
     }
 }
 
@@ -204,6 +207,32 @@ mod tests {
         assert_eq!(t.dims(), [1, 3, INPUT_SIZE, INPUT_SIZE]);
         let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert!(v.iter().all(|x| x.is_finite()));
+    }
+
+    /// The model input is what the step-by-step candle pipeline makes of the frame (clamp, planar, resize,
+    /// subtract the mean, divide by the deviation), bit for bit, including non-finite and out-of-range values.
+    #[test]
+    fn preprocess_equals_the_candle_pipeline_bit_for_bit() {
+        let (w, h) = (37usize, 21usize);
+        let rgb: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| match i % 11 {
+                0 => [f32::NAN, 1.7, -0.3],
+                1 => [f32::INFINITY, 0.0, 0.5],
+                _ => [(i % 13) as f32 / 12.0, (i % 7) as f32 / 6.0, (i % 5) as f32 / 4.0],
+            })
+            .collect();
+        let mut planar = vec![0f32; 3 * w * h];
+        for (i, px) in rgb.iter().enumerate() {
+            for c in 0..3 {
+                planar[c * w * h + i] = if px[c].is_finite() { px[c].clamp(0.0, 1.0) } else { 0.0 };
+            }
+        }
+        let x = Tensor::from_vec(planar, (1, 3, h, w), &Device::Cpu).unwrap().upsample_bilinear2d(INPUT_SIZE, INPUT_SIZE, false).unwrap();
+        let mean = Tensor::from_slice(&[0.485f32, 0.456, 0.406], (1, 3, 1, 1), &Device::Cpu).unwrap();
+        let std = Tensor::from_slice(&[0.229f32, 0.224, 0.225], (1, 3, 1, 1), &Device::Cpu).unwrap();
+        let want = x.broadcast_sub(&mean).unwrap().broadcast_div(&std).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let got = preprocess(&rgb, w, h).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     /// The Settings list asks for hints without creating the GPU device: before anything has loaded a

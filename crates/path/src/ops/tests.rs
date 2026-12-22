@@ -243,6 +243,14 @@ fn pucker_moves_vertices_outwards() {
     assert_eq!(pucker_bloat(&[sq(0.0, 0.0, 1.0)], 0.0)[0], sq(0.0, 0.0, 1.0));
 }
 
+#[test]
+fn bloat_keeps_a_centred_ellipse_centred() {
+    // An ellipse closes with a curve back onto its first vertex; that end point is not a second vertex.
+    let e = crate::ellipse([100.0, 100.0], [0.0, 0.0]);
+    let c = pucker_bloat(std::slice::from_ref(&e), 50.0)[0].bounding_box().center();
+    assert!(c.distance(Point::ZERO) < 1e-6, "bloated ellipse drifted to {c:?}");
+}
+
 // ---------------------------------------------------------------- twist
 
 #[test]
