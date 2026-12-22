@@ -58,7 +58,12 @@ pub fn gop_stats() -> GopStats {
 }
 
 pub use pool::{DEFAULT_BUDGET, MediaPool, PoolStats};
-pub use probe::{DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_model, probe_noting};
+pub use probe::{
+    DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_bytes_noting_with_origin, probe_model, probe_noting, probe_noting_with_origin,
+    probe_picture_clock_bytes, probe_picture_clock_bytes_outcome, probe_with_origin,
+};
+#[cfg(any(unix, windows))]
+pub use probe::{probe_picture_clock, probe_picture_clock_outcome, probe_relink_file, probe_relink_file_noting};
 
 /// Errors from probing or decoding footage.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -150,10 +155,17 @@ pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<Vec<u
 /// [`read_regular_file`] with the file's identity, from the metadata of the open file (no
 /// second look at the path).
 pub(crate) fn read_regular_file_stamped(path: &std::path::Path) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
-    use std::io::Read;
     #[cfg(test)]
     count_open(path);
-    let (mut file, meta) = effectcraft_project::open_regular_file(path)?;
+    read_open_regular_file(path, effectcraft_project::open_regular_file(path)?.0)
+}
+
+fn read_open_regular_file(path: &std::path::Path, mut file: std::fs::File) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
+    use std::io::Read;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));
+    }
     // A renamed bundle is checked after its read, before it is parsed.
     let limit = input_limit(path);
     if limit.is_some_and(|max| meta.len() > max) {

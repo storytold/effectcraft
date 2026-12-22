@@ -415,7 +415,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ("solids", "Solids", o.solids),
     ] {
         let shown = tr(label);
-        let w = 18.0 + shown.chars().count() as f32 * 6.6;
+        // Sized to the caption as drawn: a per-character estimate is too small for full-width text.
+        let w = 18.0 + p.layout_no_wrap(shown.to_string(), Tokens::medium(12.0), t.text).size().x;
         let r = Rect::from_min_size(pos2(x - w, bar.min.y + 5.0), vec2(w, 20.0));
         x -= w + 6.0;
         let resp = widgets::text_button(ui, r, shown, on, &t, egui::Id::unique(("flow-opt", key)));

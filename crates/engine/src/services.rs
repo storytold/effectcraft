@@ -9,9 +9,37 @@ pub fn pcraft_too_large() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "PhotoCraft bundle exceeds the 512 MiB input limit")
 }
 
+/// The exact stream whose version the recovery job captured before
+/// probing. The importer must not resolve its name a second time.
+pub enum PictureInput {
+    File(std::fs::File),
+    Bytes { data: std::sync::Arc<[u8]>, version: u64 },
+}
+
+pub(crate) fn metadata_stamp(meta: &std::fs::Metadata) -> Option<crate::footage_reload::Stamp> {
+    let modified = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => after.as_nanos(),
+        Err(before) => before.duration().as_nanos().wrapping_neg(),
+    };
+    Some((meta.len(), modified))
+}
+
 /// Host services (file access) injected by the frontend.
 pub trait Services: Send + Sync {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>>;
+    /// Open a recovery candidate under the host's read policy. The probe
+    /// must use this handle, even if another file takes its place.
+    fn open_picture_file(&self, _path: &str) -> std::io::Result<std::fs::File> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn picture_input(&self, path: &str) -> std::io::Result<PictureInput> {
+        self.open_picture_file(path).map(PictureInput::File)
+    }
+    /// Check an already opened recovery file against this service's own
+    /// policy before the caller reads it. Unknown backends cannot vouch for it.
+    fn verify_picture_file(&self, _path: &str, _file: &std::fs::File) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// Content identity for media, independent of its stored path.
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         Ok(Sha256::digest(self.read_file(path)?).into())
@@ -40,16 +68,32 @@ pub trait Services: Send + Sync {
         Ok(bytes)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()>;
+    /// [`Services::write_file`] for a project save, which has followed the symbolic links at the
+    /// path it was given to `path`. A host that limits where files are written checks `path` here:
+    /// a link can change after the command itself was allowed.
+    fn write_project(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.write_file(path, data)
+    }
+    /// Whether this service's read policy permits `path`, whether or not a file
+    /// is there now. Hosts without a folder policy permit every path.
+    fn allows(&self, _path: &str) -> bool {
+        true
+    }
+    /// Offer the timeline and its staged media together, after every required picture succeeded.
+    /// Return the offered archive name and, if its files could not also be
+    /// installed in the tab, the reason. An error means no archive was offered.
+    #[cfg(target_arch = "wasm32")]
+    fn write_timeline(&self, _path: &str, _data: &[u8], _movies: Vec<(String, Vec<u8>)>) -> std::io::Result<(String, Option<String>)> {
+        Err(std::io::Error::other("this host cannot publish timeline movies"))
+    }
     /// Whether a file exists (the background footage check after open).
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()
     }
-    /// A file's size and modification time (nanoseconds since 1970), to notice that it changed
+    /// A file's size and modification time (signed Unix nanoseconds stored as u128), to notice that it changed
     /// on disk (Settings ▸ Import ▸ Reload Footage Changed on Disk); `None` when it can't be read.
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-        let meta = std::fs::metadata(path).ok()?;
-        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some((meta.len(), modified.as_nanos()))
+        metadata_stamp(&std::fs::metadata(path).ok()?)
     }
     /// Keep a file the app made for itself (footage extracted from a template): like
     /// [`Services::write_file`], creating its folder, but never offered as a download (web: it
@@ -61,13 +105,15 @@ pub trait Services: Send + Sync {
         self.write_file(path, data)
     }
     /// The files in folder `dir` (full paths; no folders, no hidden files), for image-sequence
-    /// detection on import. Empty when it can't be read.
+    /// detection on import. A link to a file counts, listed by its own path, so a folder of links
+    /// to frames is a sequence (#3569). Empty when it can't be read.
     fn list_dir(&self, dir: &str) -> Vec<String> {
-        let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) else { return vec![] };
-        rd.filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && !e.file_name().to_string_lossy().starts_with('.'))
-            .map(|e| e.path().to_string_lossy().to_string())
-            .collect()
+        native_files(dir, &|link| std::fs::metadata(link).is_ok_and(|m| m.is_file()))
+    }
+    /// [`Services::list_dir`] for a caller that says itself which links count, so a link's target
+    /// is looked up only if `counts` does it. Only [`FsServices`] asks; others list as usual.
+    fn list_dir_with_links(&self, dir: &str, _counts: &dyn Fn(&str) -> bool) -> Vec<String> {
+        self.list_dir(dir)
     }
     /// Whether `path` is a folder (dropped or picked folders import their files).
     fn is_dir(&self, path: &str) -> bool {
@@ -82,10 +128,55 @@ pub trait Services: Send + Sync {
     }
 }
 
+/// The files in the native folder `dir`, with the links `counts` accepts (see
+/// [`Services::list_dir`]).
+fn native_files(dir: &str, counts: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) else { return vec![] };
+    rd.filter_map(|e| e.ok())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| {
+            // `DirEntry::file_type` doesn't follow links: only `counts` looks a link's target up.
+            let kind = e.file_type().ok()?;
+            let path = e.path().to_string_lossy().to_string();
+            (if kind.is_symlink() { counts(&path) } else { kind.is_file() }).then_some(path)
+        })
+        .collect()
+}
+
+/// A snapshot of the opened Windows file or directory. Keeping the
+/// directory handle between recovery attempts would block folder renames.
+#[cfg(windows)]
+pub fn windows_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64, Option<u64>)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index(), info.creation_time()))
+}
+
 /// Native filesystem.
 pub struct FsServices;
 
 impl Services for FsServices {
+    fn list_dir_with_links(&self, dir: &str, counts: &dyn Fn(&str) -> bool) -> Vec<String> {
+        native_files(dir, counts)
+    }
+    // The native filesystem has no additional folder policy.
+    fn verify_picture_file(&self, _path: &str, _file: &std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A named pipe must not wait for a writer before the type check.
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         use std::io::{Error, ErrorKind, Read};
         if !std::fs::metadata(path)?.is_file() {
@@ -157,6 +248,67 @@ pub trait Importer: Send + Sync {
     /// Probe one file and return footage metadata. Image sequences are the engine's
     /// ([`sequence`]): it groups numbered stills and probes their first file here.
     fn probe(&self, path: &str) -> std::result::Result<effectcraft_project::Footage, String>;
+    /// Memory-backed importers share one byte source between all edits of a path.
+    /// Before replacing it in an automatic scan, check that picture-clock edits can
+    /// still use those bytes. On disk the replacement has already happened.
+    fn can_refresh_picture_source(&self, _path: &str) -> bool {
+        true
+    }
+    /// Re-probe an existing edit using its saved MPEG-2 clock.
+    /// Importers without MPEG support can use the ordinary probe.
+    fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
+        self.probe(path)
+    }
+    /// Probe `path` for an edit that played `replaced` until now and keeps its saved clock
+    /// (Replace Footage). An importer that shares one file between edits (the browser's) needs
+    /// to know whether the edit is one of those already using `path`.
+    fn probe_replacing(&self, path: &str, mpeg_picture_clock: bool, _replaced: &str) -> std::result::Result<effectcraft_project::Footage, String> {
+        self.probe_with_origin(path, mpeg_picture_clock)
+    }
+    /// A reload (File ▸ Reload Footage, or a changed file's automatic one) is about to probe,
+    /// and `project` is the project as of that command: every earlier edit of the same batch,
+    /// an Undo among them, is in it. An importer that shares one byte source between all
+    /// edits of a path (the browser's) refreshes from it which edits play which clock before
+    /// its probes decide whether a replacement may be installed. File-based importers keep
+    /// the no-op.
+    fn reload_begins(&self, _project: &effectcraft_project::Project) {}
+    /// Reload a video on its saved clock and report streams left out of that read.
+    fn probe_reload(&self, path: &str, picture: bool) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
+        if picture { self.probe_noting(path) } else { self.probe_with_origin(path, false).map(|f| (f, None)) }
+    }
+    /// Opt in to measuring a supported ordinary native video through its opened file.
+    /// Unknown importers and formats keep their existing path probe.
+    fn probe_native_indexed_video(&self, _path: &str, _file: std::fs::File) -> Option<std::result::Result<effectcraft_project::Footage, String>> {
+        None
+    }
+    /// Probe a recursive search result from the verified input on the legacy clock.
+    /// Reopening its pathname could select a different file with the same timestamp.
+    fn probe_relink(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
+        Err("cannot verify the relink candidate".into())
+    }
+    /// The checked probe and any omission to report if this candidate is applied.
+    fn probe_relink_noting(
+        &self,
+        path: &str,
+        input: PictureInput,
+        picture: bool,
+    ) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
+        let footage = if picture { self.probe_picture_clock(path, input) } else { self.probe_relink(path, input) }?;
+        Ok((footage, None))
+    }
+    /// Check an inferred location using only the named stream, without loading side files.
+    fn probe_picture_clock(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
+        Err("cannot verify saved MPEG picture timing".into())
+    }
+    /// The operation that picture-verified the candidate at `path` (its
+    /// [`probe_picture_clock`](Self::probe_picture_clock) measured revision `version`
+    /// on the MPEG picture clock) has now committed that exact revision: Replace
+    /// Footage, a relink or recovery applied it. A memory-backed importer that
+    /// deferred installing the candidate until its commit was certain installs it
+    /// here; probing alone never meant the operation would commit it (a search may
+    /// not select it, a companion or version check may refuse it). File-based
+    /// importers have nothing deferred and keep the no-op.
+    fn candidate_committed(&self, _path: &str, _version: u64) {}
     /// [`probe`](Self::probe), and what the import left out of the file (a 3D model's textures
     /// over the limits), which the import shows the user.
     fn probe_noting(&self, path: &str) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
@@ -179,6 +331,7 @@ mod tests {
     fn fs_services_read_only_regular_files() {
         let dir = std::env::temp_dir();
         assert!(FsServices.read_file(&dir.to_string_lossy()).is_err());
+        assert!(FsServices.open_picture_file(&dir.to_string_lossy()).is_err());
         #[cfg(unix)]
         assert!(FsServices.read_file("/dev/zero").is_err());
         let f = dir.join(format!("ec-services-read-{}.txt", std::process::id()));

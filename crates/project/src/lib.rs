@@ -8,9 +8,11 @@
 
 pub mod ae_order;
 pub mod build;
+pub mod dolby_vision;
 pub mod essential;
 mod file_check;
 pub mod limits;
+pub mod matchnames;
 pub mod props;
 mod regular_file;
 pub use regular_file::open_regular_file;

@@ -8,7 +8,7 @@
 //! (`[#####]`) that becomes the zero-padded frame number. A relative result is resolved against the
 //! project's folder (or the working directory for unsaved projects).
 
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use serde::{Deserialize, Serialize};
 
 use crate::{Comp, ItemId};
@@ -170,9 +170,11 @@ impl Pulldown {
     pub fn fields(self, k: u64) -> Option<(i64, i64)> {
         let r = self.rotation()?;
         let film = |f: i64| f.div_euclid(10) * 4 + CADENCE[f.rem_euclid(10) as usize];
-        let f0 = 2 * (k as i64 + r);
+        // Clamp an index past i64::MAX forward instead of wrapping it to a frame before the
+        // start (or overflowing the doubling); real indices are below `frame_count`.
+        let f0 = i64::try_from(k).unwrap_or(i64::MAX).saturating_add(r).saturating_mul(2);
         let base = film(2 * r);
-        Some((film(f0) - base, film(f0 + 1) - base))
+        Some((film(f0) - base, film(f0.saturating_add(1)) - base))
     }
     /// The W/S pattern of five consecutive output frames.
     pub fn pattern(self) -> String {
@@ -398,14 +400,14 @@ impl RenderSettings {
         let r = self.rate(comp);
         if let Some((a, b)) = self.pulldown.fields(i) {
             // Film frames at 4/5 of the output rate, from the first one starting in the span.
-            let film = FrameRate::new(r.num * 4, r.den * 5);
-            let f0 = Self::ceil_frame(film, self.span(comp).0);
-            return FrameSample::Fields { first: film.tick_of(f0 + a), second: film.tick_of(f0 + b), upper_first };
+            let film = FilmGrid::new(r);
+            let f0 = film.ceil_frame(self.span(comp).0);
+            return FrameSample::Fields { first: film.tick_of(f0.saturating_add(a)), second: film.tick_of(f0.saturating_add(b)), upper_first };
         }
-        let f = self.first_frame(comp) + i as i64;
+        let f = self.first_frame(comp).saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
         let t = r.tick_of(f);
-        let half = Tick((r.tick_of(f + 1).0 - t.0) / 2);
-        FrameSample::Fields { first: t, second: Tick(t.0 + half.0), upper_first }
+        let half = Tick(r.tick_of(f.saturating_add(1)).0.saturating_sub(t.0) / 2);
+        FrameSample::Fields { first: t, second: Tick(t.0.saturating_add(half.0)), upper_first }
     }
     /// The comp-time span `[start, end)` to render.
     pub fn span(&self, comp: &Comp) -> (Tick, Tick) {
@@ -431,7 +433,7 @@ impl RenderSettings {
     /// First output-rate frame starting at or after `t`.
     fn ceil_frame(r: FrameRate, t: Tick) -> i64 {
         let f = r.frame_at(t);
-        if r.tick_of(f) < t { f + 1 } else { f }
+        if r.tick_of(f) < t { f.saturating_add(1) } else { f }
     }
     /// Output-rate frame number of output frame 0 (the first frame starting inside the span).
     pub fn first_frame(&self, comp: &Comp) -> i64 {
@@ -440,12 +442,12 @@ impl RenderSettings {
     /// Number of output frames: those starting in `[start, end)` (at least 1).
     pub fn frame_count(&self, comp: &Comp) -> u64 {
         let (_, b) = self.span(comp);
-        let n = Self::ceil_frame(self.rate(comp), b) - self.first_frame(comp);
+        let n = Self::ceil_frame(self.rate(comp), b).saturating_sub(self.first_frame(comp));
         n.max(1) as u64
     }
     /// Comp time of output frame `i`.
     pub fn frame_time(&self, comp: &Comp, i: u64) -> Tick {
-        self.rate(comp).tick_of(self.first_frame(comp) + i as i64)
+        self.rate(comp).tick_of(self.first_frame(comp).saturating_add(i64::try_from(i).unwrap_or(i64::MAX)))
     }
     pub fn effective_scale(&self, comp: &Comp) -> f64 {
         let s = self.resolution.clamp(0.01, 4.0);
@@ -510,6 +512,52 @@ impl RenderSettings {
             ("Use Storage Overflow", if self.storage_overflow { "On" } else { "Off" }.into()),
         ]
     }
+}
+
+/// The pulldown film grid, 4/5 of the output rate `r`, kept as an exact ratio in wider arithmetic
+/// so huge coprime components select the same film frames as the exact rate would.
+struct FilmGrid {
+    /// Film frames per second is `num / den`, reduced, with `den > 0`.
+    num: i128,
+    den: i128,
+}
+
+impl FilmGrid {
+    fn new(r: FrameRate) -> Self {
+        let mut num = i128::from(r.num) * 4;
+        let mut den = i128::from(r.den) * 5;
+        if den < 0 {
+            (num, den) = (-num, -den);
+        }
+        let (mut a, mut b) = (num.unsigned_abs(), den.unsigned_abs());
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let g = i128::try_from(a.max(1)).unwrap_or(1);
+        Self { num: num / g, den: (den / g).max(1) }
+    }
+    /// Film frame containing `t` (floored).
+    fn frame_at(&self, t: Tick) -> i64 {
+        let n = i128::from(t.0).saturating_mul(self.num);
+        clamp_i64(n.div_euclid(i128::from(TICKS_PER_SECOND).saturating_mul(self.den)))
+    }
+    /// First tick of film frame `f` (ceiling at a fractional tick boundary), as `FrameRate::tick_of`.
+    fn tick_of(&self, f: i64) -> Tick {
+        let n = i128::from(f).saturating_mul(i128::from(TICKS_PER_SECOND)).saturating_mul(self.den);
+        let d = if self.num == 0 { 1 } else { self.num };
+        let q = n.checked_div_euclid(d).unwrap_or(i128::MAX);
+        let r = n.checked_rem_euclid(d).unwrap_or(0);
+        Tick(clamp_i64(if d > 0 && r != 0 { q.saturating_add(1) } else { q }))
+    }
+    /// First film frame starting at or after `t`.
+    fn ceil_frame(&self, t: Tick) -> i64 {
+        let f = self.frame_at(t);
+        if self.tick_of(f) < t { f.saturating_add(1) } else { f }
+    }
+}
+
+fn clamp_i64(v: i128) -> i64 {
+    i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// Output Module ▸ Format.
@@ -636,7 +684,7 @@ impl OutputFormat {
             "png" | "pngsequence" => OutputFormat::PngSequence,
             "jpg" | "jpeg" | "jpegsequence" => OutputFormat::JpegSequence,
             "tif" | "tiff" | "tiffsequence" => OutputFormat::TiffSequence,
-            "exr" | "openexr" | "openexrsequence" => OutputFormat::ExrSequence,
+            "exr" | "exrsequence" | "openexr" | "openexrsequence" => OutputFormat::ExrSequence,
             "tga" | "targa" | "targasequence" => OutputFormat::TargaSequence,
             "gif" | "animatedgif" => OutputFormat::Gif,
             "webm" | "vp9" | "webmvp9opus" => OutputFormat::WebM,
@@ -1917,6 +1965,16 @@ mod tests {
         assert_eq!(expand_template(&numbered_template(DEFAULT_TEMPLATE, 1), OutputFormat::H264, &v), "footage_1.mp4");
     }
 
+    /// The Output Module menu sends each format by its enum name (`format!("{f:?}")`), so every
+    /// name must parse back — `ExrSequence` did not, and picking OpenEXR in the menu silently did
+    /// nothing (format, extension and frame-number token all stayed as they were).
+    #[test]
+    fn from_name_parses_every_debug_name() {
+        for f in OutputFormat::ALL {
+            assert_eq!(OutputFormat::from_name(&format!("{f:?}")), Some(f), "{f:?}");
+        }
+    }
+
     #[test]
     fn set_format_fixes_names() {
         let mut m = OutputModule::default();
@@ -2015,6 +2073,75 @@ mod tests {
         assert_eq!(s.sample(&c, 3), FrameSample::Fields { first: Tick::from_seconds_f64(0.12), second: Tick::from_seconds_f64(0.14), upper_first: false });
         let p = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
         assert_eq!(p.sample(&c, 3), FrameSample::Progressive(Tick::from_seconds_f64(0.12)));
+    }
+
+    /// Frame-rate components too large to scale in i64 (an in-range ratio the rate cap keeps
+    /// unchanged), and an output index past i64::MAX, must not overflow frame arithmetic.
+    #[test]
+    fn huge_frame_rate_does_not_overflow() {
+        let c = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
+        for rate in [
+            FrameRate::new(i64::MAX, 1),
+            FrameRate::new(3_000_000_000_000_000_000, 2_000_000_000_000_000_000),
+            FrameRate::new(3_000_000_000_000_000_001, 2_000_000_000_000_000_000),
+        ] {
+            for (field_render, pulldown) in
+                [(FieldRender::Off, Pulldown::Off), (FieldRender::UpperFirst, Pulldown::Off), (FieldRender::UpperFirst, Pulldown::Wssww)]
+            {
+                let s = RenderSettings { frame_rate: Some(rate), field_render, pulldown, time_span: TimeSpan::LengthOfComp, ..Default::default() };
+                let _ = (s.first_frame(&c), s.frame_count(&c), s.frame_time(&c, 1), s.sample(&c, 1));
+                let _ = (s.frame_time(&c, u64::MAX), s.sample(&c, u64::MAX));
+            }
+        }
+        // Coprime huge components must preserve the 4/5 pulldown film rate, including past the first 5-frame cycle.
+        let huge = RenderSettings {
+            frame_rate: Some(FrameRate::new(3_000_000_000_000_000_001, 2_000_000_000_000_000_000)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::LengthOfComp,
+            ..Default::default()
+        };
+        let small = RenderSettings {
+            frame_rate: Some(FrameRate::new(3, 2)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::LengthOfComp,
+            ..Default::default()
+        };
+        for frame in 0..=7 {
+            match (huge.sample(&c, frame), small.sample(&c, frame)) {
+                (FrameSample::Fields { first: hf, second: hs, upper_first: hu }, FrameSample::Fields { first: sf, second: ss, upper_first: su }) => {
+                    assert_eq!(hu, su, "frame {frame}");
+                    assert!((hf.0 - sf.0).abs() <= 1, "frame {frame}: {hf:?} vs {sf:?}");
+                    assert!((hs.0 - ss.0).abs() <= 1, "frame {frame}: {hs:?} vs {ss:?}");
+                }
+                other => panic!("frame {frame}: {other:?}"),
+            }
+        }
+        // A reduced ratio still past i64 keeps the exact film grid: frame 2 starts one tick before
+        // the span, so sample 0 is film frame 3 in both fields.
+        let start = Tick(1_270_080_000_001);
+        let s = RenderSettings {
+            frame_rate: Some(FrameRate::new(4_000_000_000_000_000_001, 8_000_000_000_000_000_001)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::Custom { start, end: Tick::from_seconds_f64(10.0) },
+            ..Default::default()
+        };
+        let long = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(10.0));
+        assert_eq!(s.rate(&long), FrameRate::new(4_000_000_000_000_000_001, 8_000_000_000_000_000_001));
+        let frame3 = Tick(1_905_120_000_000);
+        assert_eq!(s.sample(&long, 0), FrameSample::Fields { first: frame3, second: frame3, upper_first: true });
+        // An index past i64::MAX clamps forward; it must not wrap to a frame before the start.
+        let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        assert!(s.frame_time(&c, u64::MAX) > s.frame_time(&c, 0));
+        // The pulldown branch clamps the same way, in `Pulldown::fields` and in `sample`.
+        assert!(Pulldown::Wssww.fields(u64::MAX).is_some_and(|(a, b)| a > 0 && b >= a));
+        let p = RenderSettings { field_render: FieldRender::UpperFirst, pulldown: Pulldown::Wssww, time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        match p.sample(&c, u64::MAX) {
+            FrameSample::Fields { first, second, .. } => assert!(first > p.frame_time(&c, 0) && second >= first, "{first:?} {second:?}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A saved Frame Rate override outside the supported rates is clamped, so a short comp cannot

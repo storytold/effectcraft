@@ -2,11 +2,14 @@
 //! effect, mask, shape item or text animator (what scripting's `PropertyGroup.name`, `enabled`,
 //! `remove()`, `duplicate()` and `moveTo()` do, and what agents need without a UI selection).
 
-use effectcraft_project::{ItemId, LayerId, LayerSource, Node, PropGroup, Uid};
+use std::collections::HashSet;
+
+use effectcraft_project::styles;
+use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Node, PropGroup, Uid};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p};
-use crate::{EngineError, Result, Session, cmd};
+use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p, uint_fit, uint_p};
+use crate::{EditorState, EngineError, Result, Session, cmd};
 
 /// Groups that can be renamed, removed, duplicated and reordered: instances in indexed lists.
 fn is_instance(g: &PropGroup) -> bool {
@@ -16,7 +19,7 @@ fn is_instance(g: &PropGroup) -> bool {
 /// `{layer, prop: uid}` → (comp, layer, group uid), checking that the group is an instance.
 fn group_ref(s: &Session, p: &Value, cmd: &str, need_instance: bool) -> Result<(ItemId, LayerId, Uid)> {
     let (cid, lid) = layer_p(s, p, cmd)?;
-    let uid = p.get("prop").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "missing `prop` (group uid)"))?;
+    let uid = uint_p(p, "prop")?.ok_or_else(|| bad(cmd, "missing `prop` (group uid)"))?;
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
     let g = l.props.find_group(uid).ok_or_else(|| bad(cmd, format!("no property group @{uid}")))?;
     if need_instance && !is_instance(g) {
@@ -61,26 +64,137 @@ fn remove_groups(s: &mut Session, cid: ItemId, groups: &[(LayerId, Uid)], label:
     s.edit(label, None, |proj, st| {
         for (lid, uid) in groups {
             // A group inside one removed before it went with it.
-            if let Some(parent) = layer_mut(proj, cid, *lid)?.props.parent_of_mut(*uid) {
-                parent.children.retain(|n| n.uid() != *uid);
-            }
+            remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(parent) = l.props.parent_of_mut(*uid) {
+                    parent.children.retain(|n| n.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         st.selected_props.retain(|(_, u)| !groups.iter().any(|(_, g)| g == u));
         Ok(())
     })
 }
 
-/// Edit ▸ Clear with masks, shape items, text animators or trackers selected in the active comp:
-/// removes those groups (not their layers) in one undo step. None when none are selected.
-pub(crate) fn remove_selected(s: &mut Session) -> Result<Option<Value>> {
-    let (Some(cid), Some(c)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
-    let groups: Vec<(LayerId, Uid)> =
-        s.state.selected_props.iter().filter(|(lid, uid)| c.layer(*lid).and_then(|l| l.props.find_group(*uid)).is_some_and(is_instance)).copied().collect();
-    if groups.is_empty() {
+#[derive(Clone, Copy)]
+enum Deletion {
+    Node,
+    Style,
+    Items,
+}
+
+impl Deletion {
+    fn of(layer: &Layer, uid: Uid) -> Option<Deletion> {
+        let chain = layer.props.node_chain(uid)?;
+        let group = chain.last()?.as_group()?;
+        let parent = chain.iter().rev().nth(1).and_then(|n| n.as_group());
+        let parent_id = parent.map(|p| p.match_id.as_str());
+        if is_instance(group) {
+            return Some(Deletion::Node);
+        }
+        let whole_styles = group.match_id == styles::GROUP && parent.is_none();
+        if whole_styles || (parent_id == Some(styles::GROUP) && group.match_id != styles::BLENDING) {
+            return Some(Deletion::Style);
+        }
+        let list = match group.match_id.as_str() {
+            "masks" | "effects" => parent.is_none(),
+            "animators" => parent_id == Some("text"),
+            "contents" => parent.is_none_or(is_instance),
+            _ => false,
+        };
+        (list && !group.children.is_empty()).then_some(Deletion::Items)
+    }
+
+    fn apply(self, layer: &mut Layer, uid: Uid) -> Result<()> {
+        match self {
+            Deletion::Node => {
+                if let Some(parent) = layer.props.parent_of_mut(uid) {
+                    parent.children.retain(|n| n.uid() != uid);
+                }
+            }
+            Deletion::Style => super::styles::remove_style(layer, uid)?,
+            Deletion::Items => {
+                if let Some(g) = layer.props.find_group_mut(uid) {
+                    g.children.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_node(layer: &Layer, uid: Uid) -> bool {
+    layer.props.node_chain(uid).is_some()
+}
+
+fn locked(layer: &Layer) -> Option<String> {
+    layer.switches.locked.then(|| format!("“{}” is locked (Layer ▸ Switches ▸ Unlock All Layers)", layer.name))
+}
+
+/// Run `remove` on `layer`, and deselect the rows and keyframes of what it took away: a dead row
+/// left selected would make Delete and Cut refuse to act on the layer.
+pub(crate) fn remove_and_deselect<T>(st: &mut EditorState, layer: &mut Layer, remove: impl FnOnce(&mut Layer) -> Result<T>) -> Result<T> {
+    let lid = layer.id;
+    let rows = st.selected_props.iter().filter(|(l, _)| *l == lid).map(|(_, u)| *u);
+    let keys = st.selected_keys.iter().filter(|k| k.layer == lid).map(|k| k.prop);
+    let mut gone: Vec<Uid> = rows.chain(keys).filter(|u| has_node(layer, *u)).collect();
+    let out = remove(layer)?;
+    gone.retain(|u| !has_node(layer, *u));
+    st.selected_props.retain(|(l, u)| *l != lid || !gone.contains(u));
+    st.selected_keys.retain(|k| k.layer != lid || !gone.contains(&k.prop));
+    Ok(out)
+}
+
+/// Property rows selected on layers of the active comp, whether or not they still exist.
+pub(crate) fn selected_rows(s: &Session) -> Vec<(LayerId, Uid)> {
+    let Some(comp) = s.active_comp() else { return vec![] };
+    s.state.selected_props.iter().filter(|(l, _)| comp.layer(*l).is_some()).copied().collect()
+}
+
+/// Edit ▸ Clear with property rows selected in the active comp: removes what each selected row
+/// on an unlocked layer stands for, all in one undo step, and never the layers they belong to.
+/// `None` when no row is selected; an error, changing nothing, when none of the selected rows can
+/// be deleted.
+pub(crate) fn delete_selected_props(s: &mut Session) -> Result<Option<Value>> {
+    const CMD: &str = "edit.clear";
+    let mut rows = selected_rows(s);
+    // `prop.select` can add a row twice: it still stands for one thing.
+    let mut seen = HashSet::new();
+    rows.retain(|row| seen.insert(*row));
+    let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
+    if rows.is_empty() {
         return Ok(None);
     }
-    remove_groups(s, cid, &groups, "Delete")?;
-    Ok(Some(json!(groups.len())))
+    let live: Vec<(&Layer, Uid)> = rows.iter().filter_map(|&(l, u)| comp.layer(l).filter(|l| has_node(l, u)).map(|l| (l, u))).collect();
+    let Some(&(first_layer, first_uid)) = live.first() else {
+        return Err(bad(CMD, "the selected property no longer exists; select the layer to delete it"));
+    };
+    let deletable: Vec<(&Layer, Uid, Deletion)> = live.iter().filter_map(|&(l, u)| Some((l, u, Deletion::of(l, u)?))).collect();
+    let deletions: Vec<(LayerId, Uid, Deletion)> = deletable.iter().filter(|(l, ..)| !l.switches.locked).map(|&(l, u, d)| (l.id, u, d)).collect();
+    if deletions.is_empty() {
+        // A row that can never be deleted on a locked layer: selecting the layer wouldn't help.
+        if let Some(message) = live.iter().find_map(|(l, _)| locked(l)) {
+            return Err(bad(CMD, message));
+        }
+        let name = first_layer.props.name_path_of(first_uid).unwrap_or_default();
+        return Err(bad(CMD, format!("{name} can't be deleted; select the layer to delete it")));
+    }
+    delete_rows(s, cid, "Delete", &deletions)?;
+    Ok(Some(json!(deletions.len())))
+}
+
+fn delete_rows(s: &mut Session, cid: ItemId, label: &str, rows: &[(LayerId, Uid, Deletion)]) -> Result<()> {
+    s.edit(label, None, |proj, st| {
+        for (lid, uid, deletion) in rows {
+            deletion.apply(layer_mut(proj, cid, *lid)?, *uid)?;
+        }
+        let comp = proj.comp(cid).ok_or(EngineError::NoComp)?;
+        let live = |lid: LayerId, uid: Uid| comp.layer(lid).is_some_and(|l| has_node(l, uid));
+        st.selected_props.retain(|(l, u)| live(*l, *u));
+        st.selected_keys.retain(|k| live(k.layer, k.prop));
+        st.selected_vertices.retain(|v| live(v.layer, v.mask));
+        Ok(())
+    })
 }
 
 /// Shape items (groups, paths, paints and path operations) selected in the Contents of the
@@ -190,11 +304,17 @@ pub(crate) fn paste_masks(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"masks": pasted.iter().map(|(_, u)| *u).collect::<Vec<_>>()}))
 }
 
-/// Edit ▸ Cut's removal of the selected shape items (once copied).
-pub(crate) fn cut_contents(s: &mut Session, items: &[(LayerId, Uid)]) -> Result<Value> {
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    remove_groups(s, cid, items, "Cut")?;
-    Ok(json!({"contents": items.len()}))
+/// Edit ▸ Cut's removal of the effects, masks or shape items Copy just captured, in one undo step;
+/// refused, changing nothing, when one of them is on a locked layer.
+pub(crate) fn cut_rows(s: &mut Session, kind: &str, rows: &[(LayerId, Uid)]) -> Result<Value> {
+    let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Err(EngineError::NoComp) };
+    if let Some(message) = rows.iter().find_map(|(l, _)| comp.layer(*l).and_then(locked)) {
+        return Err(bad("edit.cut", message));
+    }
+    let rows: Vec<(LayerId, Uid, Deletion)> = rows.iter().map(|&(l, u)| (l, u, Deletion::Node)).collect();
+    delete_rows(s, cid, "Cut", &rows)?;
+    // Shape items answer with their kind; effects and masks with the plain count.
+    Ok(if kind == "contents" { json!({"contents": rows.len()}) } else { json!(rows.len()) })
 }
 
 /// Edit ▸ Paste with shape items on the clipboard: copies go into each selected shape layer's
@@ -332,8 +452,8 @@ fn shape_contents(root: &PropGroup, uid: Uid, depth: usize) -> Option<&PropGroup
 fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "prop.moveGroup";
     let (cid, lid, uid) = group_ref(s, p, c, true)?;
-    let to = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(c, "missing `index` (1-based)"))? as usize;
-    let destination = p.get("parent").map(|v| v.as_u64().ok_or_else(|| bad(c, "`parent` must be a Contents group uid"))).transpose()?;
+    let to = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(c, "missing `index` (1-based)"))?;
+    let destination = uint_p(p, "parent")?;
     s.edit("Reorder", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let source_parent = l.props.parent_of(uid).ok_or_else(|| bad(c, "group vanished"))?.uid;
