@@ -1382,6 +1382,11 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     v.gid = gid;
 }
 
+/// Whether a press at `pos` with `tool` is on a ring or a scale handle of the 3D gizmo.
+fn on_gizmo_part(tool: Tool, parts: &[gizmo3d::Part], pos: Pos2) -> bool {
+    matches!(tool, Tool::Selection | Tool::Rotate) && gizmo3d::part_at(parts, pos).is_some()
+}
+
 fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let map = v.map;
     let ctx = v.ctx.clone();
@@ -1411,7 +1416,8 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         ui.data_mut(|d| d.remove::<Gesture>(egui::Id::unique("viewer-gesture")));
     }
     // On-canvas text editing (Type tool, double-click a text layer) owns its clicks and drags.
-    let text_owns = super::viewer_text::hook(app, ui, &painter, &map, ectx, resp, space_pan);
+    let on_gizmo = resp.interact_pointer_pos().is_some_and(|pos| on_gizmo_part(app.ui.tool, &v.gizmo_hits, pos));
+    let text_owns = super::viewer_text::hook(app, ui, &painter, &map, ectx, resp, (space_pan, on_gizmo));
     v.key_hits = key_hits;
     v.motion_frames = motion_frames;
     v.paths = paths;
@@ -2521,7 +2527,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             }
             // A press on a ring or a scale handle of the 3D gizmo is the gizmo's: without a drag it
             // changes nothing. (Shift adds the layer under it to the selection, as elsewhere.)
-            Tool::Selection | Tool::Rotate if !mods.shift && gizmo3d::part_at(&v.gizmo_hits, pos).is_some() => {}
+            t if !mods.shift && on_gizmo_part(t, &v.gizmo_hits, pos) => {}
             // The Roto Brush paints in the Layer panel only: select as usual and say so.
             rt if rt.roto_kind(false).is_some() => {
                 if click_pick(app, ectx, cpt, mods.shift).is_none() {
@@ -2601,7 +2607,7 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
         && !text_owns
         && !app.ui.tool.is_pen()
         && let Some(pos) = resp.interact_pointer_pos()
-        && !(matches!(app.ui.tool, Tool::Selection | Tool::Rotate) && gizmo3d::part_at(&v.gizmo_hits, pos).is_some())
+        && !on_gizmo_part(app.ui.tool, &v.gizmo_hits, pos)
     {
         let cpt = map.to_comp(pos);
         let roto = app.ui.tool.roto_kind(false).is_some();

@@ -930,6 +930,35 @@ fn a_click_on_a_ring_or_a_scale_handle_keeps_the_selection() {
     }
 }
 
+/// A double-click on a ring or a scale handle over a text layer leaves the text alone; one on the text
+/// beside the gizmo opens it for editing.
+#[test]
+fn a_double_click_on_a_ring_or_a_scale_handle_edits_no_text_under_it() {
+    for (mode, tool, part) in [("rotate", Tool::Selection, "ring.z"), ("move", Tool::Rotate, "ring.z"), ("scale", Tool::Selection, "scale.x")] {
+        let (mut h, solid) = harness(mode);
+        h.state_mut().ui.tool = tool;
+        h.state_mut().ui.viewer.zoom = Some(1.0);
+        let s = &mut h.state_mut().session;
+        let text = s.execute("layer.newText", json!({"text": "Under the gizmo", "size": 60, "box": [20, 20, 600, 320]})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        settle(&mut h);
+        let at = centre(&h, &format!("viewer.gizmo.{solid}.{part}"));
+        for (at, edits) in [(at, None), (at + vec2(100.0, -60.0), Some(text))] {
+            h.run_steps(40); // (no double-click with what came before)
+            h.event(Event::PointerMoved(at));
+            h.step();
+            for _ in 0..2 {
+                let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                h.input_mut().events.extend([button(true), button(false)]);
+                h.step();
+            }
+            h.run_steps(3);
+            let editing = h.state().session.state.text_edit.as_ref().map(|e| e.layer.0);
+            assert_eq!(editing, edits, "{mode} {tool:?}: a double-click at {at:?}");
+        }
+    }
+}
+
 /// A shape is made with the keys as they were when the button came up, as the drag showed it: Shift let
 /// go after the button in the same input still squares it.
 #[test]
