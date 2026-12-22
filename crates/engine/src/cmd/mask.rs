@@ -299,13 +299,15 @@ fn rect_box(sp: &ShapePath) -> Option<([f64; 2], [f64; 2])> {
         return None;
     }
     let eps = 1e-9 * (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.0);
-    let x_edge = |v: [f64; 2]| v[0] == lo[0] || v[0] == hi[0];
-    let y_edge = |v: [f64; 2]| v[1] == lo[1] || v[1] == hi[1];
+    // A mask drawn on a layer turned by 90° has rounding errors in its points.
+    let same = |a: f64, b: f64| (a - b).abs() <= eps;
+    let x_edge = |v: [f64; 2]| same(v[0], lo[0]) || same(v[0], hi[0]);
+    let y_edge = |v: [f64; 2]| same(v[1], lo[1]) || same(v[1], hi[1]);
     let zero = |t: Option<&[f64; 2]>| t.is_none_or(|t| *t == [0.0, 0.0]);
     let seg = |i: usize| (sp.vertices[i], sp.vertices[(i + 1) % n]);
     let straight = |i: usize| {
         let (a, b) = seg(i);
-        zero(sp.out_tangents.get(i)) && zero(sp.in_tangents.get((i + 1) % n)) && ((a[0] == b[0] && x_edge(a)) || (a[1] == b[1] && y_edge(a)))
+        zero(sp.out_tangents.get(i)) && zero(sp.in_tangents.get((i + 1) % n)) && ((same(a[0], b[0]) && x_edge(a)) || (same(a[1], b[1]) && y_edge(a)))
     };
     let corner = |i: usize| {
         let (a, b) = seg(i);

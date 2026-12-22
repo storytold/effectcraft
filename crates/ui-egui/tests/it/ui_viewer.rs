@@ -967,6 +967,26 @@ fn a_mask_drawn_on_a_rotated_layer_is_the_shape_that_was_dragged() {
     }
 }
 
+/// A rectangle dragged on a layer turned by a right angle is one that `mask.setRoundness` takes.
+#[test]
+fn a_mask_drawn_on_a_layer_turned_by_a_right_angle_can_be_rounded() {
+    for angle in [90, 180, 270] {
+        let mut h = harness();
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Turned", "color": "#208040", "width": 300, "height": 300})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/rotation", "value": angle})).unwrap();
+        h.state_mut().ui.tool = Tool::Rectangle;
+        h.run_steps(2);
+        let (a, b) = (screen(&h, [260.0, 140.0]), screen(&h, [380.0, 220.0]));
+        drag(&mut h, a, b);
+
+        let s = &mut h.state_mut().session;
+        let mask = s.active_comp().unwrap().layer(LayerId(l)).unwrap().masks().unwrap().groups().next().expect("a mask").uid;
+        let r = s.execute("mask.setRoundness", json!({"layer": l, "mask": mask, "roundness": 10}));
+        assert!(r.is_ok(), "{angle}°: {r:?}");
+    }
+}
+
 // ---- the shape tools' drag ghost
 
 /// Run frames until the viewer's background frame has landed, so the comp is painted (and not
