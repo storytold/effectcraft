@@ -1,13 +1,13 @@
-//! A null layer's `source` (#1674): scripts written for After Effects name it with the null.
+//! A null layer's `source` (#1674), which export scripts name along with the null.
 
 use effectcraft_engine::keyframe::Value as KV;
 use serde_json::json;
 
 use super::{comp_named, layer, ok, session};
 
-/// The part of a Google Earth Studio export that makes a track point: a null with a text label.
+/// The part of an export script that makes a track point: a null with a text label.
 #[test]
-fn earth_studio_style_script_places_its_track_points() {
+fn an_export_script_places_its_track_points() {
     let mut s = session();
     ok(
         &mut s,

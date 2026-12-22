@@ -1826,12 +1826,11 @@ Object.defineProperty(FootageItem.prototype, "mainSource", {
     return this.__mainSource;
   },
 });
-// A null layer's source. The After Effects Scripting Guide gives every AV layer one except text
-// layers (AVLayer.source), so scripts name a null's source along with the null: Google Earth
-// Studio's do for each track point (#1674). EffectCraft's nulls have no item in the Project panel.
-// This stands in for one: a solid of the null's size, which keeps the name a script gives it while
-// that script runs. What needs an item of the panel (moving it, deleting it, adding it to a comp)
-// fails and says so.
+// A null layer's source. The scripting reference gives every AV layer one except text layers
+// (AVLayer.source), so export scripts name a null's source along with the null, for each track
+// point (#1674). EffectCraft's nulls have no item in the Project panel. This stands in for one: a
+// solid of the null's size, which keeps the name a script gives it while that script runs. What
+// needs an item of the panel (moving it, deleting it, adding it to a comp) fails and says so.
 function NullSource(layer) {
   this.__layer = layer;
   this.__kind = "FootageItem";
