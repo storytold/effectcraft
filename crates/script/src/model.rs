@@ -5,7 +5,7 @@
 use effectcraft_engine::Session;
 use effectcraft_engine::color::Label;
 use effectcraft_engine::commands::key_comp_time;
-use effectcraft_keyframe::{Interp, TextDoc, Value as KV};
+use effectcraft_keyframe::{Interp, Kerning, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
 use effectcraft_render::EvalCtx;
@@ -628,6 +628,15 @@ fn textdoc(s: &Session, a: &J) -> R {
         }
         for (k, v) in attrs {
             if k == "text" || v.is_null() {
+                continue;
+            }
+            // `autoKernType = NO_AUTO_KERN`: a character with a manual amount keeps it.
+            if k == "kerning" && v == "none" {
+                d.apply_style_all(|s| {
+                    if !matches!(s.kerning, Kerning::Manual(_)) {
+                        s.kerning = Kerning::Manual(0.0);
+                    }
+                });
                 continue;
             }
             match d.set_attr(k, v, None) {
