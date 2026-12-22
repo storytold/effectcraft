@@ -542,6 +542,8 @@ pub struct EffectcraftApp {
     /// The Type tool's text layouts while the pointer moves ([`panels::viewer_text`]).
     pub(crate) text_hover: std::cell::RefCell<panels::viewer_text::HoverLayouts>,
     pub(crate) dialog_state: panels::dialogs::DialogState,
+    /// AI Chat: a pending model reply or agent fetch from a worker thread (`panels::ai_chat`).
+    pub(crate) ai_chat: panels::ai_chat::Runtime,
     pub integrated_titlebar: bool,
     /// Audio preview while playing (audio clock drives playback).
     pub audio: Option<audio::AudioPlayback>,
