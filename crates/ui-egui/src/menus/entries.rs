@@ -22,6 +22,7 @@ pub fn menus() -> Vec<&'static str> {
 
 pub(crate) fn entry_label(app: &EffectcraftApp, e: &MenuEntry) -> String {
     let shown = match e.command.as_str() {
+        "edit.undo" if super::clipboard::pending_for_history(app) => return crate::i18n::tr("Cancel Paste").into(),
         "edit.undo" => app.session.history.undo.last().map(|u| format!("Undo {}", u.0)).unwrap_or_else(|| "Can't Undo".into()),
         "edit.redo" => app.session.history.redo.last().map(|u| format!("Redo {}", u.0)).unwrap_or_else(|| "Can't Redo".into()),
         // Window ▸ Layer: the layer open in the Layer panel.
@@ -121,6 +122,12 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
     if cfg!(target_os = "macos") && e.command.starts_with("edit.") && app.file_dialogs.count() > 0 {
         return false;
     }
+    if matches!(e.command.as_str(), "edit.undo" | "edit.redo") && super::clipboard::pending_for_history(app) {
+        return e.command == "edit.undo";
+    }
+    if e.command == "edit.paste" && super::clipboard::pending_for_history(app) {
+        return false;
+    }
     // The Project-panel enabled rules mirror the invoke redirects, so they stand down for the
     // same reason (see the redirect block): while a text edit is open the menu items must be
     // enabled by what their routed command can do, or the menu grays out commands that work.
@@ -154,6 +161,14 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
         return !app.ui.dock_locked;
     }
     if e.command == "window.panel" {
+        return true;
+    }
+    if e.command == "edit.paste"
+        && super::invoke::no_params(&e.params)
+        && app.session.state.text_edit.is_none()
+        && app.hooks.clipboard_svg_offered
+        && app.session.is_enabled("edit.pasteSvg")
+    {
         return true;
     }
     app.session.is_enabled(&e.command)

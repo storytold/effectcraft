@@ -226,6 +226,8 @@ The most important missing piece: it turns every other estimate here into a meas
   `shape_tool_options_paint_new_shapes`, `masks_of_every_shape_tool_kind`,
   `tool_creates_mask_draws_a_mask_on_the_selected_shape_layer` and
   `fill_options_paint_the_next_shape` (Tool Creates Shape / Mask, Fill and Stroke Options).
+- Desktop Edit ▸ Paste reads native SVG artwork into a new shape layer. When the native SVG cannot
+  be imported, Paste checks other clipboard text for SVG before using EffectCraft's own clipboard.
 - Done when: no open bug blocks a basic workflow (import, arrange, animate, preview, render) on
   any of the three desktop platforms, and every bug users report gets triaged within a day.
 
