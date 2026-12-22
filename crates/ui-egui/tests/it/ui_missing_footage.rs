@@ -530,26 +530,50 @@ fn a_proxy_still_missing_is_not_called_online() {
     assert!(!status.is_empty() && !status.contains("All footage"), "{status}");
 }
 
-/// A stored path on another computer is never looked for: its row says why, and neither the drive nor Reload is
-/// said to bring it back.
-#[test]
-fn a_path_that_is_not_followed_says_why() {
-    let (dir, path) = unplugged_with(|s, _| {
+/// A project whose footage item is stored at a path on another computer, `Away/plate.png` next to it.
+fn on_another_computer() -> (tempfile::TempDir, String) {
+    unplugged_with(|s, _| {
         for item in Arc::make_mut(&mut s.project).items.values_mut() {
             if let ItemKind::Footage(f) = &mut item.kind {
                 f.path = r"\\192.0.2.1\share\plate.png".into();
             }
         }
-    });
+    })
+}
+
+/// A stored path on another computer is not opened: its row says why, and the drive is not said to bring the file
+/// back. A copy in the project's folder is, by Reload.
+#[test]
+fn a_path_that_is_not_followed_says_why_and_reload_finds_a_copy_next_to_the_project() {
+    let (dir, path) = on_another_computer();
     let mut h = open(&path);
     assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
     h.run_steps(2);
     assert!(h.query_by_label_contains("another computer").is_some(), "the row says why");
     assert!(h.query_by_label_contains("Plug the drive back in").is_none(), "no drive brings it back");
+    assert!(h.query_all_by_label_contains("ot looked for").next().is_none(), "a copy next to the project is looked for");
     click(&mut h, "dialog.missingFootage.reload");
     assert!(wait_for(&mut h, 10, checked), "the look ended");
     h.run_steps(3);
     let status = h.state().ui.status.clone();
-    assert!(!status.contains("still not where"), "it was not looked for there: {status}");
-    drop(dir);
+    assert!(status.contains("project's folder"), "it says where it looked: {status}");
+    std::fs::copy(dir.path().join("Away").join("plate.png"), dir.path().join("plate.png")).unwrap();
+    click(&mut h, "dialog.missingFootage.reload");
+    assert!(wait_for(&mut h, 10, |h| !showing(h)), "Reload found the copy");
+    assert_eq!(missing(&h), 0);
+}
+
+/// Find in Folder…, which the window advises for such a path, finds the file by the name the path ends with.
+#[test]
+fn a_find_relinks_a_path_on_another_computer() {
+    let (dir, path) = on_another_computer();
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    let folder = dir.path().join("Away").to_string_lossy().into_owned();
+    h.state_mut().hooks.pick_folder = Some(Box::new(move || Some(folder.clone())));
+    click(&mut h, "dialog.missingFootage.find");
+    assert!(wait_for(&mut h, 10, |h| !searching(h)), "the search ended");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 0, "the file was found");
+    assert!(!showing(&h));
 }

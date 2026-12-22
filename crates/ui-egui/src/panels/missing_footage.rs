@@ -3,9 +3,10 @@
 //! Reload (`footage.check` in the background: look again where the files were), Find in Folder… (`file.relinkFootage`)
 //! and Close. The footage watcher looks again by itself every few seconds, so plugging the drive back in is enough: the
 //! rows of the files found again leave the list, and the window closes when none is left. A stored path that is not
-//! followed ([`effectcraft_engine::doc_path`]) is not looked for; its row says why. Proxies that are missing are not
-//! listed (the original plays). Only the desktop app checks on open ([`effectcraft_engine::Session::check_footage_on_open`]):
-//! the web app, where nothing looks for the files and no folder can be searched, has no such window.
+//! followed ([`effectcraft_engine::doc_path`]) is not opened; its row says why. Reload still finds a copy of such a file
+//! in the project's folder. Proxies that are missing are not listed (the original plays). Only the desktop app checks on
+//! open ([`effectcraft_engine::Session::check_footage_on_open`]): the web app, where nothing looks for the files and no
+//! folder can be searched, has no such window.
 //!
 //! The window is offered once per opened project. Only Close and Escape dismiss it: it comes back when something else
 //! took its place (a Find in Folder… that leaves files missing, a cancelled Unsaved Changes prompt) and when the open
@@ -51,7 +52,7 @@ struct Row {
     id: u64,
     name: String,
     path: String,
-    /// Why its stored path is not followed: the file is not looked for.
+    /// Why its stored path is not followed: the file is not opened there.
     refused: Option<String>,
 }
 
@@ -164,7 +165,7 @@ fn look_ended(app: &mut EffectcraftApp, rows: &[Row]) {
         app.ui.status = if rows.iter().any(|r| r.refused.is_none()) {
             tr("The missing files are still not where the project names them.")
         } else {
-            tr("The files are not looked for at the paths the project names. Use Find in Folder...")
+            tr("No copy of the missing files was found in the project's folder. Use Find in Folder...")
         }
         .to_string();
     }
@@ -196,11 +197,14 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             tr_args("{} footage item(s) can't find their files. Plug the drive back in and they come back by themselves.", &[&rows.len()])
         } else if refused < rows.len() {
             tr_args(
-                "{} footage item(s) can't find their files. Plug the drive back in and they come back by themselves, except those not looked for.",
+                "{} footage item(s) can't find their files. Plug the drive back in and they come back by themselves, except those whose path is not opened.",
                 &[&rows.len()],
             )
         } else {
-            tr_args("The files of {} footage item(s) are not looked for. Use Find in Folder... to choose where they are.", &[&rows.len()])
+            tr_args(
+                "The paths of {} footage item(s) are not opened. Use Find in Folder..., or copy the files into the project's folder and press Reload.",
+                &[&rows.len()],
+            )
         };
         ui.add(egui::Label::new(egui::RichText::new(text).color(t.tab_text_active)).wrap());
         ui.add_space(6.0);
@@ -211,7 +215,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         ui.label(egui::RichText::new(&row.name).color(t.tab_text_active));
                         ui.add(egui::Label::new(egui::RichText::new(&row.path).color(t.text_dim).size(11.0)).truncate()).on_hover_text(&row.path);
                         if let Some(why) = &row.refused {
-                            let why = tr_args("Not looked for: {}", &[why]);
+                            let why = tr_args("Path not opened: {}", &[why]);
                             ui.add(egui::Label::new(egui::RichText::new(&why).color(t.tab_text_active).size(11.0)).truncate()).on_hover_text(&why);
                         }
                     })

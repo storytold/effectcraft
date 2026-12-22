@@ -48,7 +48,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 return Err(crate::render_queue::CANCELLED.into());
             }
             let f = &j.footage;
-            // A path that is not followed is never looked for (the item stays missing).
+            // A path that is not followed is not opened: only a copy in the project's folder (below) brings the item back.
             let followed = stored.check(f).is_ok();
             let exists = |p: &str| stored.exists(services.as_ref(), p);
             let present = followed
