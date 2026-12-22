@@ -346,7 +346,9 @@ impl FrameServer {
     }
 
     fn load(&mut self, revision: u64) -> Result<(), String> {
-        let p = Project::from_json(&self.doc.to_string()).map_err(|e| e.to_string())?;
+        // The page's copy of the open project, not a file: it may have allocated past the file-open
+        // id limit since it was opened.
+        let p = Project::from_json_transfer(&self.doc.to_string()).map_err(|e| e.to_string())?;
         self.salt = effectcraft_render::disk_cache::footage_salt_with(&p, self.virtual_id.as_deref());
         self.cache.set_store_salt(self.salt);
         self.project = Some(Arc::new(p));

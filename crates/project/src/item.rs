@@ -336,13 +336,28 @@ impl Project {
     /// [`Project::from_json`], also returning one line per value that was out of [`limits`] and
     /// was corrected (a composition of a billion pixels, a zero frame rate…), so a corrupt or
     /// hostile file still opens, within bounds, and the user can be told what changed.
+    ///
+    /// A file whose id counter is past [`limits::MAX_NEXT_ID`] is refused; for the app's own copy
+    /// of the open project (which may have allocated past it since it was opened) use
+    /// [`Project::from_json_transfer`].
     pub fn from_json_repaired(s: &str) -> Result<(Project, Vec<String>), ProjectError> {
+        Project::read_json(s, true)
+    }
+    /// [`Project::from_json`] for a copy of the open project handed to another engine instance (a
+    /// render or analysis worker, the web frame worker): the same repairs, but no file-open
+    /// refusal of an id counter past [`limits::MAX_NEXT_ID`]. A project loaded at the limit that
+    /// then allocated is still the user's open project, and the worker must run its jobs; only
+    /// writing it to a file is refused ([`Project::check_next_id_savable`]).
+    pub fn from_json_transfer(s: &str) -> Result<Project, ProjectError> {
+        Project::read_json(s, false).map(|(p, _)| p)
+    }
+    fn read_json(s: &str, file_open: bool) -> Result<(Project, Vec<String>), ProjectError> {
         let mut p: Project = serde_json::from_str(s).map_err(|e| ProjectError::Invalid(e.to_string()))?;
         if p.schema > SCHEMA_VERSION {
             return Err(ProjectError::Invalid(format!("project schema {} is newer than this version supports ({SCHEMA_VERSION})", p.schema)));
         }
         p.fix_next_id();
-        if p.next_id > limits::MAX_NEXT_ID {
+        if file_open && p.next_id > limits::MAX_NEXT_ID {
             return Err(ProjectError::Invalid(format!(
                 "project ids reach {}, past the largest this version can allocate safely ({})",
                 p.next_id,

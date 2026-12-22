@@ -306,6 +306,27 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_copy_past_the_file_limit_loads_but_a_file_does_not() {
+        // The open project allocated past the limit after it opened: the app's own copy for a
+        // worker still loads (with the same repairs), while a file with that counter is refused.
+        let mut p = crate::Project::from_json(&saved(|_, l| l.id = crate::LayerId(MAX_NEXT_ID - 1))).unwrap();
+        p.alloc();
+        assert!(p.next_id > MAX_NEXT_ID);
+        let text = p.to_json();
+        let back = crate::Project::from_json_transfer(&text).unwrap();
+        assert_eq!(back, p);
+        assert!(crate::Project::from_json(&text).is_err());
+        // Exactly at the limit both load.
+        p.next_id = MAX_NEXT_ID;
+        assert_eq!(crate::Project::from_json_transfer(&p.to_json()).unwrap().next_id, MAX_NEXT_ID);
+        // A bad document is still an error, and a newer schema is still refused.
+        assert!(crate::Project::from_json_transfer("{").is_err());
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["schema"] = (crate::SCHEMA_VERSION + 1).into();
+        assert!(crate::Project::from_json_transfer(&v.to_string()).is_err());
+    }
+
+    #[test]
     fn a_file_just_below_the_limit_opens_and_allocates_fresh_ids() {
         let text = saved(|_, l| l.id = crate::LayerId(MAX_NEXT_ID - 1));
         let mut p = crate::Project::from_json(&text).unwrap();

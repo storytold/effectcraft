@@ -313,16 +313,48 @@ fn template_export_refuses_a_counter_past_the_limit() {
     let (mut s, card, _solid, _ids) = card();
     let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
     let _ = std::fs::remove_file(&path);
-    // Exactly at the limit: exported, and the template reads back.
-    std::sync::Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID;
+    // One below the limit: exported, and it imports into a fresh project (whose counter is 1, so
+    // the shifted counter is exactly the limit).
+    std::sync::Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID - 1;
     s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
-    crate::cmd::essential::read_template(&std::fs::read(&path).unwrap()).unwrap();
+    let mut t = Session::default();
+    assert_eq!(t.project.next_id, 1);
+    t.execute("essential.importTemplate", json!({"path": path})).unwrap();
+    assert_eq!(t.project.next_id, MAX_NEXT_ID);
     std::fs::remove_file(&path).unwrap();
-    // One past: refused, and nothing is written.
-    std::sync::Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID + 1;
-    let e = s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap_err();
-    assert!(e.to_string().contains("can't be saved"), "{e}");
-    assert!(!std::path::Path::new(&path).exists());
+    // At the limit no project could import it, and past it the file would not open: refused,
+    // and nothing is written.
+    for next_id in [MAX_NEXT_ID, MAX_NEXT_ID + 1] {
+        std::sync::Arc::make_mut(&mut s.project).next_id = next_id;
+        let e = s.execute("essential.exportTemplate", json!({"path": path, "comp": card.0})).unwrap_err();
+        assert!(e.to_string().contains("can't be exported"), "{e}");
+        assert!(!std::path::Path::new(&path).exists());
+    }
+}
+
+#[test]
+fn template_import_refuses_a_manifest_comp_that_would_overflow_before_writing_media() {
+    let dir = out_dir("ectemplate-comp-overflow");
+    let (mut s, card, _solid, _ids) = card();
+    let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&path).unwrap());
+    for (k, v) in &mut entries {
+        if k == "manifest.json" {
+            let mut m: serde_json::Value = serde_json::from_slice(v).unwrap();
+            m["comp"] = json!(u64::MAX);
+            *v = serde_json::to_vec(&m).unwrap();
+        }
+    }
+    entries.push(("media/4/clip.png".to_string(), b"data".to_vec()));
+    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+    let mut t = Session::default();
+    t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let (next_id, items) = (t.project.next_id, t.project.items.len());
+    let e = t.execute("essential.importTemplate", json!({"path": path})).unwrap_err();
+    assert!(e.to_string().contains("out of range"), "{e}");
+    assert_eq!((t.project.next_id, t.project.items.len()), (next_id, items));
+    assert!(!dir.join("Card Media").exists(), "nothing was written");
 }
 
 #[test]

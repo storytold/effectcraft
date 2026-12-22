@@ -809,8 +809,19 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ectemplate)"))?.to_string();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let eg = comp.essential.clone().filter(|e| !e.controls.is_empty()).ok_or_else(|| bad(C, "the composition has no Essential Graphics controls"))?;
-    // The archive's project copies the counter, and importing refuses one past the limit.
-    s.project.check_next_id_savable()?;
+    // The archive's project copies the counter. Importing shifts every id past the destination's
+    // counter (at least 1) and refuses a sum past the limit, so a counter at the limit would make
+    // a template no project could import (and one past it is not a file that opens at all).
+    if s.project.next_id >= effectcraft_project::limits::MAX_NEXT_ID {
+        return Err(bad(
+            C,
+            format!(
+                "the template can't be exported: the project's ids reach {}, too many for any project to import it (at most {})",
+                s.project.next_id,
+                effectcraft_project::limits::MAX_NEXT_ID - 1
+            ),
+        ));
+    }
     let comp_name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let name = str_p(p, "name").map(str::to_string).unwrap_or_else(|| if eg.name.is_empty() { comp_name.clone() } else { eg.name.clone() });
     // The project subset: the comp and everything it uses, at the root.
@@ -918,8 +929,10 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     let tcomp = manifest.get("comp").and_then(Value::as_u64).map(ItemId).ok_or_else(|| bad(C, "manifest has no `comp`"))?;
     // Every id shifts past the open project's: refuse before anything is written or changed when
     // the counter would pass what a project may hold (the template itself loaded, so it is the
-    // open project that has no room left).
-    if sub.next_id.checked_add(s.project.next_id).is_none_or(|n| n > effectcraft_project::limits::MAX_NEXT_ID) {
+    // open project that has no room left). The manifest's `comp` shifts too, and it is not
+    // checked by loading.
+    let max = effectcraft_project::limits::MAX_NEXT_ID;
+    if sub.next_id.checked_add(s.project.next_id).is_none_or(|n| n > max) || tcomp.0.checked_add(s.project.next_id).is_none_or(|n| n > max) {
         return Err(bad(C, format!("{path} can't be imported: the open project has no room left for its ids (they would go out of range)")));
     }
     // Media next to the template: `<dir>/<stem> Media/<item>/<file>`.
