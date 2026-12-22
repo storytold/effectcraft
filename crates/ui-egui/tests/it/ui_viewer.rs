@@ -3248,33 +3248,52 @@ fn a_recording_ends_when_its_comp_is_closed() {
     }
 }
 
-/// A selected pin deleted during a recording (by a script or agent) is left out: the dragged pin
-/// is still recorded.
+/// A selected pin deleted during a recording (by a script or agent), or turned into one that records
+/// no motion, is left out: the dragged pin is still recorded. Without the dragged pin nothing is,
+/// and the current time goes back.
 #[test]
 fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
-    let (mut h, id, bend) = puppet_harness();
-    h.state_mut().ui.tool = Tool::Puppet;
-    h.run_steps(2);
-    let pins: Vec<u64> = drawn_pins(&h).into_iter().filter(|p| *p != bend).collect();
-    let (lead, other) = (pins[0], pins[1]);
-    h.state_mut().session.execute("puppet.selectPins", json!({"layer": id, "pins": pins})).unwrap();
-    let at = rect(&h, &format!("viewer.puppetPin.{lead}")).center();
-    let modifiers = egui::Modifiers::COMMAND;
-    h.event(Event::ModifiersChanged(modifiers));
-    h.event(Event::PointerMoved(at));
-    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
-    h.step();
-    for i in 1..=8 {
-        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+    for case in ["other deleted", "other starch", "dragged deleted"] {
+        let (mut h, id, bend) = puppet_harness();
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(2);
+        let pins: Vec<u64> = drawn_pins(&h).into_iter().filter(|p| *p != bend).collect();
+        let (lead, other) = (pins[0], pins[1]);
+        h.state_mut().session.execute("puppet.selectPins", json!({"layer": id, "pins": pins})).unwrap();
+        let began = h.state().session.time();
+        let at = rect(&h, &format!("viewer.puppetPin.{lead}")).center();
+        let modifiers = egui::Modifiers::COMMAND;
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
         h.step();
+        for i in 1..=8 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        assert_ne!(h.state().session.time(), began, "recording");
+        let s = &mut h.state_mut().session;
+        if case == "other starch" {
+            let l = s.active_comp().unwrap().layer(LayerId(id)).unwrap();
+            let kind = l.props.find_group(other).unwrap().get("kind").unwrap().uid;
+            let starch = effectcraft_engine::effects::puppet::PinKind::Starch.index();
+            s.execute("prop.set", json!({"layer": id, "prop": kind, "value": starch})).unwrap();
+        } else {
+            let gone = if case == "other deleted" { other } else { lead };
+            s.execute("puppet.removePin", json!({"layer": id, "pin": gone})).unwrap();
+        }
+        let end = at + vec2(45.0, 0.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        if case == "dragged deleted" {
+            assert_eq!(h.state().session.time(), began, "{case}: status {}", h.state().ui.status);
+            assert_eq!(pin_keys(&h, id, other).1.len(), 1, "{case}: nothing recorded");
+        } else {
+            assert!(pin_keys(&h, id, lead).1.len() > 1, "{case}: {:?}, status {}", pin_keys(&h, id, lead), h.state().ui.status);
+        }
     }
-    h.state_mut().session.execute("puppet.removePin", json!({"layer": id, "pin": other})).unwrap();
-    let end = at + vec2(45.0, 0.0);
-    h.event(Event::PointerMoved(end));
-    h.step();
-    h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
-    h.run_steps(2);
-    assert!(pin_keys(&h, id, lead).1.len() > 1, "recorded: {:?}, status {}", pin_keys(&h, id, lead), h.state().ui.status);
 }
 
 /// With several Puppet effects a press is judged by the mesh of the one it edits. Where only

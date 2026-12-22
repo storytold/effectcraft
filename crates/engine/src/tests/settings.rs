@@ -562,6 +562,13 @@ fn noted_time_changes_go_back_without_touching_other_times() {
     s.state.times.insert(inner, at(0.5));
     s.restore_times(&moved);
     assert_eq!(times(&s), [at(1.0), at(0.5), at(3.0)]);
+    // One given a time in between goes back to that.
+    let mut moved = Default::default();
+    s.set_time_noting(at(2.0), &mut moved);
+    s.state.times.insert(inner, at(3.0));
+    s.set_time_noting(at(2.5), &mut moved);
+    s.restore_times(&moved);
+    assert_eq!(times(&s), [at(1.0), at(3.0), at(3.0)]);
     // Nothing moved it, but it has become shorter.
     s.set_time(at(3.9));
     let moved = [(outer, (at(3.9), at(3.9)))].into();

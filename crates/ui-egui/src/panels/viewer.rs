@@ -2141,6 +2141,11 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     let gesture = v.gesture.clone();
     let comp = v.comp;
     if resp.drag_stopped() {
+        // The frame of the release has added its sample to a recording, and moved the time with it.
+        let gesture = match gesture {
+            Some(g @ Gesture::PuppetRecord { .. }) => ui.data(|d| d.get_temp(gid)).or(Some(g)),
+            other => other,
+        };
         if let (Some(g), Some(pos)) = (gesture, resp.interact_pointer_pos()) {
             match g {
                 Gesture::PinMarquee { start } => {
@@ -2160,11 +2165,14 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         }
                     }
                 }
-                Gesture::PuppetRecord { layer, pin, mut others, cti, samples, .. } => {
-                    // One deleted meanwhile would make the engine refuse the whole recording.
-                    others.retain(|p| comp.layer(layer).is_some_and(|l| l.props.find_group(*p).is_some()));
+                Gesture::PuppetRecord { layer, pin, others, cti, moved, samples, .. } => {
+                    // One deleted or replaced meanwhile would make the engine refuse the whole recording.
+                    let taken: Vec<_> = others.iter().chain([&pin]).map(|p| (layer, *p)).collect();
+                    let others = comp.layer(layer).map(|l| super::puppet_tool::recorded_with(l, pin, &taken)).unwrap_or_default();
                     let pts: Vec<serde_json::Value> = samples.iter().map(|(t, p)| json!([t, p[0], p[1]])).collect();
                     let q = json!({"layer": layer.0, "pin": pin, "pins": others, "samples": pts, "start": cti.seconds()});
+                    // Whether it is recorded or refused, the time it ran along with goes back.
+                    app.session.restore_times(&moved);
                     match app.session.execute("puppet.recordPin", q) {
                         Ok(_) => {
                             for p in std::iter::once(pin).chain(others) {

@@ -166,14 +166,15 @@ impl Session {
     }
 
     /// [`Session::set_time`], noting in `moved` each comp whose current time this changes: the time
-    /// from before its first change, and the one it has now.
+    /// from before the first change (or the last one it was given in between), and the one now.
     pub fn set_time_noting(&mut self, t: Tick, moved: &mut BTreeMap<ItemId, (Tick, Tick)>) {
         let before = self.state.times.clone();
         self.set_time(t);
         for (c, now) in &self.state.times {
             let was = before.get(c).copied().unwrap_or(Tick::ZERO);
             if was != *now {
-                moved.entry(*c).or_insert((was, *now)).1 = *now;
+                let from = moved.get(c).filter(|(_, left)| *left == was).map_or(was, |(from, _)| *from);
+                moved.insert(*c, (from, *now));
             }
         }
     }
