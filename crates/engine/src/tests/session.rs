@@ -102,6 +102,9 @@ fn imported_files_go_into_the_comp_where_they_were_dropped() {
     // Without `addToComp` they only import.
     s.execute("file.import", json!({"paths": ["/drop/c.png"]})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.len(), 3);
+    // The check takes `frame` for `time`.
+    s.execute_checked("file.import", json!({"paths": ["/drop/d.png"], "addToComp": true, "index": 1, "frame": 45})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers[0].in_point, effectcraft_time::Tick::from_seconds_f64(1.5));
     assert!(s.execute("layer.addItem", json!({"item": "a.png", "position": [1.0]})).is_err(), "position needs x and y");
 }
 

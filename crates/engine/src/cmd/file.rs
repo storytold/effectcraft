@@ -252,7 +252,7 @@ fn finish_import(s: &mut Session, r: &mut Value, target: Option<ItemId>, p: &Val
 }
 
 /// With `addToComp`, put what an import (its result `r`) made into `target`, the comp that was
-/// active before it, one layer under the other, at the drop's `time`, `index` and `position`
+/// active before it, one layer under the other, at the drop's `time` (or `frame`), `index` and `position`
 /// (as in `layer.addItem`): the comps of layered files (their layers' footage stays in the
 /// Project panel) and the other footage. `target` stays open. Returns what couldn't be added.
 pub(crate) fn add_to_comp(s: &mut Session, r: &Value, target: Option<ItemId>, p: &Value) -> Vec<String> {
@@ -260,7 +260,7 @@ pub(crate) fn add_to_comp(s: &mut Session, r: &Value, target: Option<ItemId>, p:
     let add = imported(s, r);
     let mut errors = vec![];
     for (k, item) in add.into_iter().enumerate() {
-        let mut params = json!({"comp": cid.0, "item": item, "time": p.get("time"), "position": p.get("position")});
+        let mut params = json!({"comp": cid.0, "item": item, "time": p.get("time"), "frame": p.get("frame"), "position": p.get("position")});
         // A value that is not a whole number goes on as written, for `layer.addItem` to refuse.
         if let Some(v) = p.get("index").filter(|v| !v.is_null()) {
             params["index"] = whole_u64(v).map_or_else(|| v.clone(), |i| json!(i.saturating_add(k as u64)));
