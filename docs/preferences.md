@@ -67,6 +67,13 @@ Commands (CLI, MCP, control channel):
   without input or edits, the viewer renders the work area into the RAM preview in the
   background, from the current time on, until it is cached or the budget is full. On by default,
   as in After Effects, so the first playback of a comp left alone for a second is already cached
+- `previews.onlyCacheActiveComp`: Only Cache Active Composition (on by default): background
+  caching and playback prefetch focus on the active composition, and passive viewers wait while
+  it plays. Switching tabs keeps the frames already cached, drops the previous tab's queued
+  non-urgent frames (background and look-ahead prefetch), and calls off its running non-urgent
+  local renders, so an inactive tab no longer slows the active preview. Off: switching tabs lets
+  already-queued frames finish rendering, keeps queued idle frames ahead of the playhead, and
+  lets passive viewers keep updating during playback
 - `previews.fastPreviews`: Fast Previews (Draft 3D, Faster Effects)
 - `previews.freezePropertyValuesDuringPlayback`: Freeze Property Values During Playback. Off
   by default. Holds the Timeline, Properties, Effect Controls and Essential Graphics readouts during preview;
@@ -138,8 +145,9 @@ Commands (CLI, MCP, control channel):
 - `threeD.defaultRenderer`: Default 3D Renderer
 - `labels.N.name` / `labels.N.color`: the 16 label names and colours, used by the Label menu,
   the timeline, project panel, render queue and viewer handles
-- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) and Motion
-  Blur switches limit the layers of the nested comp (viewer, Render Queue, `render`)
+- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) switch limits
+  the layers of the nested comp, and a nested comp follows the Enable Motion Blur switch of the
+  comp it is rendered in instead of its own (viewer, Render Queue, `render`)
 - `general.preserveConstantVertexCount`: adding or deleting mask / shape path vertices at one
   keyframe does the same on every other keyframe (added vertices split the matching segment)
 - `general.syncTimeRelatedItems`: moving the current time moves it in the comps nested in this
@@ -262,6 +270,9 @@ Commands (CLI, MCP, control channel):
 - `video.enableOutput`, `video.device`, `video.outputDuringPlayback`, `video.mirrorOnMonitor`,
   `video.disableWhenBackground`: Video Preview, a second window (or full screen on the display
   it is on) showing the composition frame, Mercury Transmit-style
+- `video.windowPosition`: where the Video Preview window last was (`[x, y]`, its outer top-left
+  in points; empty until it is first shown), saved when it moves so it reopens, and goes full
+  screen, on the same monitor
 - `threeD.showReferenceAxes`: world X/Y/Z axes in the viewer corner of comps with 3D layers
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard

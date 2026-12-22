@@ -1,8 +1,10 @@
 use super::geometry::{NEAR_W, anchor_in_comp, cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
 use super::gizmo3d::{ARROW_GRAB, own_axes, segment_distance, size_for_distance};
+use super::pen::PenAction;
 use super::{
-    CameraState, Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, MoveLayer, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt,
+    CameraState, Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, MoveLayer, Pos2, Rect, Stroke, Tool, VertexHit, ViewerMap, gv2, json, ov,
+    three_d, vec2, vt,
 };
 use effectcraft_engine::geom::{Mat4, Vec3};
 
@@ -331,7 +333,7 @@ pub(super) fn begin_light_drag(ectx: &EvalCtx, h: LightHandle, start: [f64; 2]) 
     Some(Gesture::Light { layer: h.layer, path, start, initial, ax: [ax.x, ax.y, ax.z], ay: [ay.x, ay.y, ay.z] })
 }
 
-/// Camera and light wireframes seen through `cam` (`through_active`: `cam` is the active camera,
+/// Camera and light wireframes seen through `cam` (`through`: the camera layer `cam` belongs to,
 /// which is then not drawn). `pane` names the automation ids: `None` for the main view
 /// (`viewer.camera.<id>`), `Some(view)` for a view of a 2- or 4-view layout
 /// (`viewer.view.<view>.camera.<id>`).
@@ -343,14 +345,13 @@ pub(super) fn draw_rigs(
     ectx: &EvalCtx,
     selected: &[LayerId],
     cam: CameraState,
-    through_active: bool,
+    through: Option<LayerId>,
     pane: Option<&str>,
     mut light_handles: Option<&mut Vec<LightHandle>>,
 ) {
     use effectcraft_engine::geom::Vec3;
     use effectcraft_engine::project::{LayerSource, LightKind};
     let (w, h) = (ectx.comp.width as f64, ectx.comp.height as f64);
-    let active = ectx.comp.active_camera(ectx.time).map(|c| c.id);
     let prefix = pane.map(|v| format!("viewer.view.{v}.")).unwrap_or_else(|| "viewer.".to_string());
     let proj = |p: Vec3| cam.project(w, h, p).map(|v| map.to_screen([v.x, v.y]));
     let seg = |a: Vec3, b: Vec3, stroke: Stroke| {
@@ -368,7 +369,7 @@ pub(super) fn draw_rigs(
             Some(three_d::camera::parent_world(ectx, l).apply(ectx.value(l, pr).as_vec3().into()))
         };
         if l.is_camera() {
-            if through_active && Some(l.id) == active {
+            if Some(l.id) == through {
                 continue;
             }
             let zoom = l.props.prop("cameraOptions/zoom").map(|p| ectx.value(l, p).as_f64()).unwrap_or(1000.0);
@@ -464,12 +465,10 @@ pub(super) fn select_motion_key(app: &mut EffectcraftApp, k: &ov::KeyHit) -> boo
     app.session.execute("keys.select", json!({"keys": k.select_entries()})).is_ok()
 }
 
-/// The pointer for a Pen slot tool: the tool's own pen, the Pen showing Add Vertex's over a path
-/// it would add a point to (After Effects).
-pub(super) fn pen_cursor_icon(tool: Tool, over_path: bool) -> crate::icons::Icon {
+/// The pointer for a Pen slot tool other than the Pen, which asks [`super::pen::PenAction::cursor`].
+pub(super) fn pen_cursor_icon(tool: Tool) -> crate::icons::Icon {
     use crate::icons::Icon;
     match tool {
-        Tool::Pen if over_path => Icon::PenAdd,
         Tool::PenAdd => Icon::PenAdd,
         Tool::PenDelete => Icon::PenDelete,
         Tool::PenConvert => Icon::PenConvert,
@@ -495,72 +494,105 @@ pub(super) fn pen_cursor(ctx: &egui::Context, at: Pos2, icon: crate::icons::Icon
     crate::icons::paint(&painter, rect, icon, Color32::WHITE);
 }
 
-/// Handle a Pen-tool press at `pos`: close the current path when its first vertex is hit; otherwise append a snapped
-/// (Shift: 45-degree) vertex, resume an open path's end, add a motion-path keyframe, insert a vertex on a visible
-/// path segment, or start a new mask/shape path on the selected layer or a new shape layer. Records the resulting
-/// path id and tangent gesture in context data for the drag that follows.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn pen_press(
-    app: &mut EffectcraftApp,
-    ui: &mut egui::Ui,
-    ectx: &EvalCtx,
-    map: &ViewerMap,
-    paths: &[ov::PathInfo],
-    motion_frame: Option<ov::PathFrame>,
-    pos: Pos2,
-    mods: egui::Modifiers,
-) {
-    use effectcraft_engine::project::LayerSource;
-    let gid = egui::Id::unique("viewer-gesture");
-    let current: Option<(LayerId, u64)> = ui.data(|d| d.get_temp(pen_id()));
+/// Run the part of a Pen action that happens on the press: drawing (start, append, close) and the
+/// one-press additions (a vertex on a segment, a keyframe on a motion path). Editing actions wait
+/// for the click or the drag.
+pub(super) fn pen_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, map: &ViewerMap, action: PenAction, pos: Pos2, mods: egui::Modifiers) {
+    match action {
+        PenAction::Close => close_path(app, ui, ectx),
+        PenAction::Append => append_vertex(app, ui, ectx, map, pos, mods),
+        PenAction::NewPath => start_path(app, ui, ectx, map, pos, mods),
+        PenAction::InsertVertex { layer, mask, segment, t } => {
+            let _ = app.session.execute("mask.insertVertex", json!({"layer": layer.0, "mask": mask, "segment": segment, "t": t}));
+        }
+        PenAction::AddMotionKey(f) => add_motion_key(app, f),
+        _ => {}
+    }
+}
+
+pub(super) fn pen_click(app: &mut EffectcraftApp, ctx: &egui::Context, key_hits: &[ov::KeyHit], action: PenAction) {
+    match action {
+        PenAction::SelectMoveVertex { hit, toggle, resume } => {
+            let me = json!({"layer": hit.layer.0, "mask": hit.mask, "index": hit.index});
+            let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": toggle, "toggle": toggle}));
+            if resume {
+                ctx.data_mut(|d| d.insert_temp(pen_id(), (hit.layer, hit.mask)));
+            }
+        }
+        PenAction::ConvertVertex(hit) => convert_vertex(app, &hit),
+        PenAction::DeleteVertex(hit) => delete_vertex(app, &hit),
+        PenAction::MotionKey { key, add } => {
+            let _ = app.session.execute("keys.select", json!({"keys": key.select_entries(), "add": add}));
+        }
+        PenAction::ConvertMotionKey(key) => convert_motion_key(app, key_hits, &key),
+        PenAction::DeleteMotionKey(key) => delete_motion_key(app, &key),
+        _ => {}
+    }
+}
+
+pub(super) fn convert_vertex(app: &mut EffectcraftApp, h: &VertexHit) {
+    let _ = app.session.execute("mask.convertVertex", json!({"layer": h.layer.0, "mask": h.mask, "index": h.index}));
+}
+
+pub(super) fn delete_vertex(app: &mut EffectcraftApp, h: &VertexHit) {
+    let _ = app.session.execute("mask.deleteVertices", json!({"vertices": [{"layer": h.layer.0, "mask": h.mask, "index": h.index}]}));
+}
+
+/// A key showing direction handles becomes Linear, one without, Auto Bezier.
+pub(super) fn convert_motion_key(app: &mut EffectcraftApp, key_hits: &[ov::KeyHit], k: &ov::KeyHit) {
+    let curved = key_hits.iter().any(|h| h.tangent.is_some() && h.layer == k.layer && h.prop == k.prop && h.time == k.time);
+    if k.converts() && select_motion_key(app, k) {
+        let spatial = if curved { "linear" } else { "autoBezier" };
+        let _ = app.session.execute("keys.interpolation", json!({"spatial": spatial}));
+    }
+}
+
+pub(super) fn delete_motion_key(app: &mut EffectcraftApp, k: &ov::KeyHit) {
+    if select_motion_key(app, k) {
+        let _ = app.session.execute("keys.delete", json!({}));
+    }
+}
+
+fn snapped(app: &EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map: &ViewerMap, pos: Pos2, mods: egui::Modifiers) -> [f64; 2] {
     let c0 = map.to_comp(pos);
     let corr = vt::snap(app, ui.ctx(), ectx, map, &[], &[c0], mods);
-    let c = [c0[0] + corr[0], c0[1] + corr[1]];
-    if let Some((lid, uid)) = current
-        && let Some(p) = ov::path_of(ectx, lid, uid)
-        && let Some(inv) = p.m.inverse()
-    {
-        let n = p.sp.vertices.len();
-        let first = p.sp.vertices.first().map(|v| {
-            let q = p.m.apply(gv2(v[0], v[1]));
-            map.to_screen([q.x, q.y])
-        });
-        if n >= 2 && first.is_some_and(|f| f.distance(pos) < 8.0) {
-            let _ = app.session.execute("mask.setClosed", json!({"layer": lid.0, "mask": uid, "closed": true}));
-            ui.data_mut(|d| {
-                d.remove::<(LayerId, u64)>(pen_id());
-                d.remove::<Gesture>(gid);
-            });
-            return;
-        }
-        // Shift keeps the new segment at a multiple of 45° from the vertex before it (#1544).
-        let last = p.sp.vertices.last().map(|v| p.m.apply(gv2(v[0], v[1])));
-        let c = match last {
-            Some(q) if mods.shift => constrain_45([q.x, q.y], c),
-            _ => c,
-        };
-        let lp = inv.apply(gv2(c[0], c[1]));
-        let lp = [lp.x, lp.y];
-        if let Ok(v) = app.session.execute("mask.addVertex", json!({"layer": lid.0, "mask": uid, "point": lp})) {
-            let index = v.as_u64().unwrap_or(0) as usize;
-            ui.data_mut(|d| d.insert_temp(gid, Gesture::Pen { layer: lid, mask: uid, index, vertex: lp, inv, press: pos }));
-        }
-        return;
+    [c0[0] + corr[0], c0[1] + corr[1]]
+}
+
+fn close_path(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx) {
+    let gid = egui::Id::unique("viewer-gesture");
+    let Some(p) = super::pen::current_path(ui.ctx(), ectx) else { return };
+    let _ = app.session.execute("mask.setClosed", json!({"layer": p.layer.0, "mask": p.uid, "closed": true}));
+    ui.data_mut(|d| {
+        d.remove::<(LayerId, u64)>(pen_id());
+        d.remove::<Gesture>(gid);
+    });
+}
+
+/// Append a snapped (Shift: 45-degree, #1544) vertex to the path being drawn; a drag then pulls its tangents.
+fn append_vertex(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, map: &ViewerMap, pos: Pos2, mods: egui::Modifiers) {
+    let gid = egui::Id::unique("viewer-gesture");
+    let Some(p) = super::pen::current_path(ui.ctx(), ectx) else { return };
+    let Some(inv) = p.m.inverse() else { return };
+    let c = snapped(app, ui, ectx, map, pos, mods);
+    let last = p.sp.vertices.last().map(|v| p.m.apply(gv2(v[0], v[1])));
+    let c = match last {
+        Some(q) if mods.shift => constrain_45([q.x, q.y], c),
+        _ => c,
+    };
+    let lp = inv.apply(gv2(c[0], c[1]));
+    let lp = [lp.x, lp.y];
+    if let Ok(v) = app.session.execute("mask.addVertex", json!({"layer": p.layer.0, "mask": p.uid, "point": lp})) {
+        let index = v.as_u64().unwrap_or(0) as usize;
+        ui.data_mut(|d| d.insert_temp(gid, Gesture::Pen { layer: p.layer, mask: p.uid, index, vertex: lp, inv, press: pos }));
     }
-    // Clicking the last vertex of an open path (e.g. after Esc ended it) resumes drawing it.
-    if let Some(cur) = ov::open_end_at(paths, map, pos, 8.0) {
-        ui.data_mut(|d| d.insert_temp(pen_id(), cur));
-        return;
-    }
-    // On a visible path's segment the Pen adds a vertex there; on a motion path, a keyframe.
-    if let Some(f) = motion_frame {
-        add_motion_key(app, f);
-        return;
-    }
-    if let Some((l, m, seg, t)) = ov::segment_at(paths, map, pos, 5.0) {
-        let _ = app.session.execute("mask.insertVertex", json!({"layer": l.0, "mask": m, "segment": seg, "t": t}));
-        return;
-    }
+}
+
+/// Start a new mask or shape path on the selected layer, or a new shape layer, at the press.
+fn start_path(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, map: &ViewerMap, pos: Pos2, mods: egui::Modifiers) {
+    use effectcraft_engine::project::LayerSource;
+    let gid = egui::Id::unique("viewer-gesture");
+    let c = snapped(app, ui, ectx, map, pos, mods);
     let target = app
         .session
         .state

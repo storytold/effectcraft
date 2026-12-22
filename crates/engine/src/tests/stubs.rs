@@ -95,6 +95,19 @@ fn set_first_vertex_and_free_transform() {
 }
 
 #[test]
+fn malformed_explicit_mask_does_not_rotate_the_selected_mask() {
+    let mut s = comp();
+    let (layer, mask) = masked(&mut s);
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": mask, "index": 2}]})).unwrap();
+    let before = mask_path(&s, layer, mask);
+    let err = s.execute_checked("path.setFirstVertex", json!({"mask": 1.5})).unwrap_err();
+    assert!(err.to_string().contains("`mask`"), "{err}");
+    assert_eq!(mask_path(&s, layer, mask).vertices, before.vertices);
+    s.execute_checked("path.setFirstVertex", json!({"layer": layer, "mask": mask as f64, "index": 2.0})).unwrap();
+    assert_eq!(mask_path(&s, layer, mask).vertices[0], before.vertices[2]);
+}
+
+#[test]
 fn group_and_ungroup_shapes() {
     let mut s = comp();
     let l = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
@@ -223,7 +236,7 @@ impl Exporter for MockExporter {
     }
 }
 
-struct MockImporter;
+pub(super) struct MockImporter;
 
 impl Importer for MockImporter {
     fn probe(&self, path: &str) -> Result<Footage, String> {
@@ -258,12 +271,48 @@ fn rq() -> (Session, Arc<MockExporter>) {
     (s, ex)
 }
 
+#[test]
+fn media_browser_rejects_an_invalid_layer_index_before_import() {
+    let (mut s, _) = rq();
+    s.browser = Some(Arc::new(crate::media_browser::FsBrowser));
+    let before = s.project.clone();
+    let err = s.execute_checked("mediaBrowser.import", json!({"paths": ["mock.mov"], "addToComp": true, "index": 1.5})).unwrap_err();
+    assert!(err.to_string().contains("index"), "{err}");
+    assert_eq!(s.project, before, "the invalid drop does not create footage");
+    s.execute_checked("mediaBrowser.import", json!({"paths": ["mock.mov"], "addToComp": true, "index": 1.0})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers.len(), 1, "an integer-valued decimal inserts the clip");
+}
+
 /// An output path that is absolute on every platform. `/tmp/...` has no drive letter on Windows,
 /// where it means "the current drive" to the OS but resolves against the home folder's drive in
 /// the render queue, so a test cannot know which drive to expect.
 pub(crate) fn tmp_out(rel: &str) -> String {
     let base = std::env::temp_dir().join("effectcraft-rq-tests");
     rel.split('/').fold(base, |p, part| p.join(part)).to_string_lossy().into_owned()
+}
+
+#[test]
+fn completed_output_frames_span_segments_and_reset_per_item() {
+    use crate::render_queue::{JobShared, run_items};
+    let (mut s, ex) = rq();
+    s.prefs.export.segment_sequences = true;
+    s.prefs.export.segment_sequence_files = 1;
+    s.execute("renderQueue.add", json!({"format":"png","output":tmp_out("om/main.png"),"end":0.1})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"png","output":tmp_out("om/extra.png")})).unwrap();
+    s.execute("renderQueue.add", json!({"format":"gif","output":tmp_out("om/next.gif")})).unwrap();
+    let items = s.project.render_queue.iter().map(|it| s.outputs_of(it, None).unwrap()).collect();
+    let shared = JobShared::default();
+    let mut starts = vec![];
+    // The mock returns one frame without ever invoking the progress callback.
+    effectcraft_render::passes::block_on(run_items(&s, false, ex, items, &shared, &mut |job| {
+        let p = job.snapshot();
+        if let Some(path) = p.output {
+            assert_eq!((p.done, p.total), (0, 0));
+            starts.push((path, p.completed_output_frames));
+        }
+    }));
+    starts.dedup();
+    assert_eq!(starts.iter().map(|(_, offset)| *offset).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 0]);
 }
 
 #[test]
@@ -426,6 +475,32 @@ fn log_notify_and_overflow_settings() {
     s.execute("renderQueue.setRender", json!({"index": 1, "render": true})).unwrap();
     s.execute("renderQueue.render", json!({})).unwrap();
     assert!(!s.drain_events().iter().any(|e| matches!(e, Event::Frontend { command, .. } if command == "renderQueue.notify")));
+}
+
+#[test]
+fn log_path_is_reported_only_for_a_log_that_exists_or_will_be_written() {
+    use effectcraft_project::render_queue::{RenderStatus, log_path};
+    let (mut s, _) = rq();
+    let dir = format!("rq-log-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(tmp_out(&dir));
+    std::fs::create_dir_all(tmp_out(&dir)).unwrap();
+    // Errors Only (the default), Plus Settings, and Errors Only again for a render that fails.
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/ok.mp4"))})).unwrap();
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/set.mp4")), "log": "plusSettings"})).unwrap();
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/failed.mp4"))})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.project.render_queue.iter().all(|it| it.status == RenderStatus::Done));
+    // A failed Errors Only render leaves its log beside the output.
+    let failed_log = log_path(&tmp_out(&format!("{dir}/failed.mp4")));
+    std::fs::write(&failed_log, "error").unwrap();
+    let list = s.execute("renderQueue.list", json!({})).unwrap();
+    let items = list["items"].as_array().unwrap();
+    let ok_log = log_path(items[0]["outputPath"].as_str().unwrap());
+    assert!(!std::path::Path::new(&ok_log).exists(), "nothing wrote the Errors Only log");
+    assert!(items[0].get("logPath").is_none(), "a successful Errors Only render has no log: {}", items[0]);
+    assert!(items[1]["logPath"].is_string(), "Plus Settings always writes its log: {}", items[1]);
+    assert_eq!(items[2]["logPath"].as_str().map(std::path::Path::new), Some(std::path::Path::new(&failed_log)), "{}", items[2]);
+    let _ = std::fs::remove_dir_all(tmp_out(&dir));
 }
 
 #[test]

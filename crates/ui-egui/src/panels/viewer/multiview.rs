@@ -187,12 +187,21 @@ pub(super) fn fit_map(area: Rect, comp: [f32; 2], frame: PaneFrame, fit_up_to_10
 }
 
 /// The selected layers' outlines, anchor points and axis gizmos in the inactive pane at layout
-/// position `pos`, through that pane's view (`view`; None = the comp's camera), so a layer or a
+/// position `pos`, through that pane's view (`view`; None = the comp's camera; `through`: the camera
+/// layer it looks through), so a layer or a
 /// part of its gizmo can be aimed at before the press that activates the pane. Registers
 /// `viewer.pane.{pos}.anchor.{layer}`, `viewer.pane.{pos}.gizmo.{layer}.{x|y|z}` and the rings' and
 /// scale handles' `viewer.pane.{pos}.gizmo.{layer}.{ring|scale}.{x|y|z}` where they show inside
 /// the pane.
-pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx, pos: usize, view: Option<CameraState>) {
+pub(super) fn draw_selection(
+    app: &mut EffectcraftApp,
+    painter: &egui::Painter,
+    map: &ViewerMap,
+    ectx: &EvalCtx,
+    pos: usize,
+    view: Option<CameraState>,
+    through: Option<LayerId>,
+) {
     if !app.layer_controls_visible() {
         return;
     }
@@ -238,7 +247,7 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         parts.extend(g.parts);
     }
     if !parts.is_empty() {
-        let (before, editing) = before_gizmo(app, painter, map, ectx, view.is_none());
+        let (before, editing) = before_gizmo(app, painter, map, ectx, through);
         // (a press here finds no gizmo on a layer whose path is being edited)
         parts.retain(|p| !editing.contains(&p.layer));
         let arrows: Vec<_> = arrows.into_iter().filter(|(l, _)| !editing.contains(l)).map(|(_, grab)| grab).collect();
@@ -247,11 +256,11 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
     VIEW_CAM.with(|c| c.set(viewer_cam));
 }
 
-/// What a press in the side pane showing `map` through the current view (`VIEW_CAM`; `through_active`:
-/// the comp's camera) takes before the gizmo once it has made the pane active, and the layers whose
+/// What a press in the side pane showing `map` through the current view (`VIEW_CAM`; `through`:
+/// the camera layer it looks through) takes before the gizmo once it has made the pane active, and the layers whose
 /// path is being edited, which then show no gizmo. Laid out by what draws these controls in the
 /// active pane, with nothing painted or registered: the side pane does not show them.
-fn before_gizmo(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx, through_active: bool) -> (BeforeGizmo, Vec<LayerId>) {
+fn before_gizmo(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx, through: Option<LayerId>) -> (BeforeGizmo, Vec<LayerId>) {
     if app.ui.tool != Tool::Selection {
         return Default::default();
     }
@@ -275,7 +284,7 @@ fn before_gizmo(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerM
         }
     }
     let ft = ov::draw_free_transform(app, painter.ctx(), painter, map, &paths);
-    draw_rigs(app, painter, map, ectx, &selected, cam_state(ectx), through_active, None, Some(&mut lights));
+    draw_rigs(app, painter, map, ectx, &selected, cam_state(ectx), through, None, Some(&mut lights));
     let mut tracks = vec![];
     if let Some((layer, tracker)) = tracker::viewer_track(app)
         && selected.contains(&layer)
@@ -371,7 +380,7 @@ mod tests {
     /// frames: they lost them on every frame, and in a full cache each landed frame went at once.
     #[test]
     fn a_viewer_in_a_floating_window_keeps_its_side_panes_frames() {
-        use crate::frames::{FrameKey, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob};
+        use crate::frames::{FrameKey, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels};
         /// A frame renderer that hands every frame back at once.
         struct Lands;
         impl RemoteFrames for Lands {
@@ -379,7 +388,7 @@ mod tests {
                 1
             }
             fn start(&self, _: RemoteJob, done: RemoteDone) {
-                done(Ok(RemoteFrame { width: 2, height: 2, rgba: vec![0; 16], ms: 0.0 }));
+                done(Ok(RemoteFrame { width: 2, height: 2, pixels: RemotePixels::Rgba8(vec![0; 16]), ms: 0.0 }));
             }
         }
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());

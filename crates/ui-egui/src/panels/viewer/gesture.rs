@@ -148,7 +148,8 @@ pub(super) enum Gesture {
         inv: Mat3,
         layer: LayerId,
     },
-    /// Dragging a vertex's Bezier tangent (both sides symmetric unless Alt breaks them).
+    /// Dragging a vertex's Bezier tangent (both sides symmetric unless the press was Alt: `one_side`,
+    /// fixed at press like the pointer's glyph, so Alt pressed or released mid-drag changes nothing).
     Tangent {
         layer: LayerId,
         mask: u64,
@@ -156,6 +157,7 @@ pub(super) enum Gesture {
         out: bool,
         vertex: [f64; 2],
         inv: Mat3,
+        one_side: bool,
     },
     /// Dragging a Puppet pin (comp → layer matrix inverse). `place`: a Starch or Overlap pin this
     /// drag placed, which goes on the mesh under the release point (as a click there would).

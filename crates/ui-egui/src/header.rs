@@ -1,5 +1,5 @@
 //! The Tools bar: home, the tool slots, tool options, snapping, workspaces and the community
-//! buttons (Discord is always one click away).
+//! buttons.
 
 use crate::i18n::{tr, tr_args};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -25,13 +25,58 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t.header_bg);
     p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.app_bg));
-    let cy = rect.center().y;
-    let x = rect.min.x + if app.integrated_titlebar && !app.ui.show_menu_bar { 80.0 } else { 10.0 };
-    let x = brand_and_home(app, ui, &p, x, cy);
-    let x = tool_slots(app, ui, &p, x, cy);
-    let x = tool_options_bar(app, ui, &p, x + 10.0, cy, rect.max.x - right_side_width(&p));
-    let x = snapping_toggle(app, ui, &p, x, cy);
-    right_side(app, ui, &p, rect, x, cy);
+    let mut bar = rect;
+    bar.min.x += if app.integrated_titlebar && !app.ui.show_menu_bar { 80.0 } else { 10.0 };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+    child.shrink_clip_rect(bar);
+    let scroll = &mut child.style_mut().spacing.scroll;
+    scroll.floating = false;
+    scroll.bar_width = 4.0;
+    scroll.bar_inner_margin = 1.0;
+    scroll.bar_outer_margin = 1.0;
+    // Reveal focus in one frame. A pending animation can scroll the next focused tool out of view.
+    egui::ScrollArea::horizontal().animated(false).id_salt("tools-bar").horizontal_scroll_bar_label(tr("Tools").to_string()).auto_shrink([false, false]).show(
+        &mut child,
+        |ui| {
+            let p = ui.painter().clone();
+            let first = app.auto.elements.len();
+            let start = ui.max_rect().min;
+            let cy = bar.center().y;
+            let x = brand_and_home(app, ui, &p, start.x, cy);
+            let x = tool_slots(app, ui, &p, x, cy);
+            let x = tool_options_bar(app, ui, &p, x + 10.0, cy, start.x + bar.width() - right_side_width(&p));
+            let x = snapping_toggle(app, ui, &p, x, cy);
+            let end = right_side(app, ui, &p, start.x + bar.width() - 10.0, x + 8.0, cy);
+            // Expose only the clickable part of a scrolled tool to ui.inspect and ui.click.
+            // A fly-out menu has its own clip rectangle outside the bar.
+            let clip = ui.clip_rect().intersect(bar);
+            app.auto
+                .elements
+                .extract_if(first.., |element| {
+                    let [x, y, w, h] = element.rect;
+                    let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
+                    if r.top() < bar.top()
+                        || r.bottom() > bar.bottom()
+                        || element.response_id.and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| r.layer_id != ui.layer_id())
+                    {
+                        return false;
+                    }
+                    let visible = r.intersect(clip);
+                    element.rect = [visible.left(), visible.top(), visible.width(), visible.height()];
+                    !visible.is_positive()
+                })
+                .for_each(drop);
+            ui.allocate_rect(Rect::from_min_max(start, pos2(end + 10.0, cy + 13.0)), Sense::hover());
+            if let Some(id) = ui.ctx().memory(|m| m.focused())
+                && let Some(response) = ui.ctx().read_response(id)
+                && response.gained_focus()
+                && response.layer_id == ui.layer_id()
+                && Rect::from_min_max(start, pos2(end + 10.0, bar.bottom())).contains_rect(response.rect)
+            {
+                ui.scroll_to_rect(response.rect, None);
+            }
+        },
+    );
 }
 
 /// The brand mark (About) and the Home button; returns the x after them.
@@ -301,11 +346,9 @@ fn snapping_width(p: &egui::Painter) -> f32 {
     20.0 + 4.0 + label_width(p, "Snapping", Tokens::ui(12.0)) + 2.0 + 18.0 + 6.0
 }
 
-/// The room [`right_side`] takes up to its workspaces button.
+/// The room [`right_side`] takes with the whole Discord button, up to its workspaces button.
 fn right_side_width(p: &egui::Painter) -> f32 {
-    let community = 10.0 + discord_width(p) + 6.0 + 2.0 * 30.0;
-    let (appearance, separator, workspaces) = (30.0, 20.0, 20.0);
-    community + appearance + separator + workspaces
+    8.0 + RIGHT_CONTROLS + 6.0 + discord_width(p) + 10.0
 }
 
 /// The choices of [`gizmo_mode_switch`] and [`axes_switch`] in one button's menu, for a bar with no
@@ -392,7 +435,7 @@ fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32)
     x + 10.0
 }
 
-/// The Snapping checkbox, its label and options menu; returns the x where it started.
+/// The Snapping checkbox, its label and options menu; returns the right edge of the menu button.
 fn snapping_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, x: f32, cy: f32) -> f32 {
     let t = app.tokens;
     let snap = Rect::from_min_size(pos2(x, cy - 10.0), vec2(20.0, 20.0));
@@ -406,43 +449,65 @@ fn snapping_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
         app.ui.snapping = app.session.state.snapping;
     }
     app.auto.add("header.snapping", snap, "Snapping");
-    snapping_options(app, ui, Rect::from_min_size(pos2(label.max.x + 2.0, cy - 9.0), vec2(18.0, 18.0)));
-    x
+    let options = Rect::from_min_size(pos2(label.max.x + 2.0, cy - 9.0), vec2(18.0, 18.0));
+    snapping_options(app, ui, options);
+    options.right()
 }
 
-/// Right side: community buttons, appearance and workspaces; `left` is where the tools end.
-fn right_side(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, left: f32, cy: f32) {
+/// Keep Discord next to Snapping when the full group would overlap. The other
+/// buttons continue to the right in the same scrollable row.
+fn right_side(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, right: f32, left: f32, cy: f32) -> f32 {
     let t = app.tokens;
-    let rx = community_buttons(app, ui, p, rect.max.x - 10.0, cy);
+    let label = p.layout_no_wrap(tr("Discord").to_string(), Tokens::semibold(12.0), Color32::WHITE);
+    let pill_width = discord_width(p);
+    let compact = right - left < RIGHT_CONTROLS + 6.0 + pill_width;
+    let (discord, end) = if compact {
+        let icon = Rect::from_min_size(pos2(left, cy - 13.0), vec2(30.0, 26.0));
+        (icon, icon.right() + 6.0 + RIGHT_CONTROLS)
+    } else {
+        (Rect::from_min_size(pos2(right - pill_width, cy - 13.0), vec2(pill_width, 26.0)), right)
+    };
+    discord_button(app, ui, p, discord, (!compact).then_some(label));
+    let rx = community_links(app, ui, if compact { end } else { discord.left() - 6.0 }, cy);
     let mut rx = appearance_button(app, ui, rx, cy);
     rx -= 10.0;
     p.line_segment([pos2(rx, cy - 10.0), pos2(rx, cy + 10.0)], Stroke::new(1.0, t.separator));
     rx -= 10.0;
     let rx = workspace_menu(app, ui, p, rx, cy);
-    workspace_tabs(app, ui, p, rx, left, cy);
+    if !compact {
+        workspace_tabs(app, ui, p, rx, left, cy);
+    }
+    end
 }
 
-/// The width of the Discord pill: it fits its label (icon, gap, text) with even padding. It was a fixed
-/// 104 px with the text at its left, which left a wide gap on the right (#581).
+/// The width of the GitHub, website and appearance buttons, the separator and the workspace menu.
+const RIGHT_CONTROLS: f32 = 3.0 * 30.0 + 20.0 + 20.0;
+
+/// The width of the Discord button with its label.
 fn discord_width(p: &egui::Painter) -> f32 {
-    10.0 + 14.0 + 6.0 + label_width(p, "Discord", Tokens::semibold(12.0)) + 12.0
+    42.0 + label_width(p, "Discord", Tokens::semibold(12.0))
 }
 
-/// The Discord pill and the GitHub and website buttons, right to left from `rx`; returns the new `rx`.
-fn community_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, mut rx: f32, cy: f32) -> f32 {
-    let t = app.tokens;
-    let label = p.layout_no_wrap(tr("Discord").to_string(), Tokens::semibold(12.0), Color32::WHITE);
-    let discord = Rect::from_min_max(pos2(rx - discord_width(p), cy - 13.0), pos2(rx, cy + 13.0));
+fn discord_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, discord: Rect, label: Option<std::sync::Arc<egui::Galley>>) {
+    let cy = discord.center().y;
     let dresp = ui.interact(discord, egui::Id::unique("hdr-discord"), Sense::click());
     let dc = Color32::from_rgb(0x58, 0x65, 0xf2);
     p.rect_filled(discord, 13.0, if dresp.hovered() { dc.gamma_multiply(1.2) } else { dc });
-    icons::paint(p, Rect::from_center_size(pos2(discord.min.x + 17.0, cy), vec2(14.0, 14.0)), Icon::Chat, Color32::WHITE);
-    p.galley(pos2(discord.min.x + 30.0, cy - label.size().y / 2.0), label, Color32::WHITE);
-    app.auto.add("header.discord", discord, "Join the ArtCraft Discord");
+    let center = if label.is_some() { pos2(discord.min.x + 17.0, cy) } else { discord.center() };
+    icons::paint(p, Rect::from_center_size(center, vec2(14.0, 14.0)), Icon::Chat, Color32::WHITE);
+    if let Some(label) = label {
+        p.galley(pos2(discord.min.x + 30.0, cy - label.size().y / 2.0), label, Color32::WHITE);
+    }
+    crate::a11y::button(&dresp, tr("Discord"), ui.is_enabled());
+    widgets::focus_outline(ui, &dresp, &app.tokens);
+    app.auto.add_response("header.discord", &dresp, "Join the ArtCraft Discord");
     if dresp.on_hover_text(tr("Join the ArtCraft community on Discord")).clicked() {
         let _ = app.session.execute("help.discord", json!({}));
     }
-    rx = discord.min.x - 6.0;
+}
+
+fn community_links(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut rx: f32, cy: f32) -> f32 {
+    let t = app.tokens;
     for (id, icon, tip, cmd) in
         [("hdr-github", Icon::Code, "EffectCraft on GitHub", "help.github"), ("hdr-web", Icon::Globe, "EffectCraft on getartcraft.com", "help.appPage")]
     {
@@ -479,7 +544,7 @@ fn appearance_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, rx: f32, cy: f
 /// The appearance button's context menu: settings and the favorite themes.
 fn appearance_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
     let settings = ui.button(tr("Appearance Settings…"));
-    app.auto.add("header.appearanceSettings", settings.rect, "Appearance Settings…");
+    app.auto.add_response("header.appearanceSettings", &settings, "Appearance Settings…");
     if settings.clicked() {
         crate::panels::settings::open(app, "appearance");
         ui.close();
@@ -492,7 +557,7 @@ fn appearance_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
         }
         for (label, id) in group {
             let r = ui.selectable_label(app.ui.theme.name() == *id, tr(label));
-            app.auto.add(&format!("header.favoriteTheme.{id}"), r.rect, label);
+            app.auto.add_response(&format!("header.favoriteTheme.{id}"), &r, label);
             if r.clicked() {
                 if let Some(kind) = crate::theme::ThemeKind::from_name(id) {
                     app.set_theme(ui.ctx(), kind);
@@ -509,7 +574,9 @@ fn workspace_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     let more = Rect::from_min_max(pos2(rx - 20.0, cy - 11.0), pos2(rx, cy + 11.0));
     let mresp = ui.interact(more, egui::Id::unique("ws-more"), Sense::click());
     p.text(more.center(), Align2::CENTER_CENTER, "»", Tokens::ui(15.0), if mresp.hovered() { t.text } else { t.text_dim });
-    app.auto.add("header.workspaces", more, "Workspaces");
+    crate::a11y::button(&mresp, tr("Workspaces"), ui.is_enabled());
+    widgets::focus_outline(ui, &mresp, &t);
+    app.auto.add_response("header.workspaces", &mresp, "Workspaces");
     let current = app.ui.workspace.clone();
     crate::widgets::context_menu(&mresp, |ui| ws_menu(app, ui, &current));
     if mresp.clicked() {
@@ -528,7 +595,7 @@ fn workspace_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     more.min.x - 6.0
 }
 
-/// Workspace tabs, right to left from `rx`, stopping 120 px right of `left`.
+/// Workspace tabs, right to left from `rx`, stopping at `left`.
 /// After Effects 2026's order (right to left here): Default, Review, Learn, Small Screen, Standard.
 fn workspace_tabs(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, mut rx: f32, left: f32, cy: f32) {
     let t = app.tokens;
@@ -537,7 +604,7 @@ fn workspace_tabs(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
         let g = p.layout_no_wrap(crate::i18n::command_label("window.workspace", name).to_string(), Tokens::ui(12.0), t.text);
         let w = g.size().x + 16.0;
         let r = Rect::from_min_max(pos2(rx - w, cy - 13.0), pos2(rx, cy + 13.0));
-        if r.min.x < left + 120.0 {
+        if r.min.x < left {
             break;
         }
         let active = app.ui.workspace == name;
@@ -1070,6 +1137,120 @@ mod tests {
             },
         );
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn narrow_toolbar_keeps_snapping_and_discord_separate() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.integrated_titlebar = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let bar = Rect::from_min_size(egui::Pos2::ZERO, vec2(748.0, 40.0));
+        let screen = Rect::from_min_size(bar.min, vec2(bar.width(), 480.0));
+        let draw = |app: &mut EffectcraftApp, events| {
+            app.auto.begin_frame();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| show(app, ui, bar));
+            output.textures_delta.clear();
+        };
+        draw(&mut app, vec![]);
+        let bounds = |id| {
+            let [x, y, w, h] = app.auto.find(id).unwrap().rect;
+            Rect::from_min_size(pos2(x, y), vec2(w, h))
+        };
+        let options = bounds("header.snappingOptions");
+        let discord = bounds("header.discord");
+        assert!(bar.contains_rect(discord) && bar.contains_rect(options));
+        assert!(options.right() < discord.left());
+        assert!(app.auto.find("header.github").is_none());
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(-500.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(bar.center()), wheel]);
+        // Let smooth scrolling settle before targeting the revealed control.
+        for _ in 0..20 {
+            draw(&mut app, vec![]);
+        }
+        for id in ["header.workspaces", "header.appearance", "header.web", "header.github"] {
+            let [x, y, w, h] = app.auto.find(id).unwrap_or_else(|| panic!("missing {id} after scrolling")).rect;
+            assert!(bar.contains_rect(Rect::from_min_size(pos2(x, y), vec2(w, h))), "{id}");
+        }
+        let [x, y, w, h] = app.auto.find("header.appearance").unwrap().rect;
+        let pos = pos2(x + w / 2.0, y + h / 2.0);
+        let before = app.session.prefs.appearance.appearance_mode.clone();
+        let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        draw(&mut app, vec![click(true)]);
+        draw(&mut app, vec![click(false)]);
+        assert_ne!(app.session.prefs.appearance.appearance_mode, before);
+
+        // A context menu can straddle the bar's lower edge. Report its full row for ui.inspect.
+        let secondary = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(&mut app, vec![secondary(true)]);
+        draw(&mut app, vec![secondary(false)]);
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let row = app.auto.find("header.appearanceSettings").unwrap();
+        let rect = ctx.read_response(row.response_id.unwrap()).unwrap().rect;
+        assert!(rect.top() < bar.bottom() && rect.bottom() > bar.bottom(), "{rect:?}");
+        assert_eq!(row.rect, [rect.left(), rect.top(), rect.width(), rect.height()]);
+    }
+
+    #[test]
+    fn integrated_toolbar_reveals_keyboard_focus_past_the_window_buttons() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.integrated_titlebar = true;
+        app.ui.show_menu_bar = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let bar = Rect::from_min_size(egui::Pos2::ZERO, vec2(748.0, 40.0));
+        // Reverse focus immediately, before an animated reveal would have settled.
+        for (target, id, frames) in [("hdr-github", "header.github", 3), ("tool-home", "header.home", 24)] {
+            for frame in 0..frames {
+                app.auto.begin_frame();
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bar), ..Default::default() }, |ui| {
+                    if frame == 1 {
+                        ui.memory_mut(|m| m.request_focus(egui::Id::unique(target)));
+                    }
+                    show(&mut app, ui, bar);
+                });
+                output.textures_delta.clear();
+            }
+            let [x, _, width, _] = app.auto.find(id).unwrap_or_else(|| panic!("focus did not reveal {id}")).rect;
+            assert!(x >= 80.0 && width >= 25.0 && x + width <= bar.right(), "{id} at {x} with width {width}");
+        }
+    }
+
+    #[test]
+    fn focus_in_a_floating_panel_does_not_scroll_the_toolbar() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.integrated_titlebar = true;
+        app.ui.show_menu_bar = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let bar = Rect::from_min_size(egui::Pos2::ZERO, vec2(748.0, 40.0));
+        for frame in 0..6 {
+            app.auto.begin_frame();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bar), ..Default::default() }, |ui| {
+                let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("floating-panel"));
+                let panel = ui.new_child(egui::UiBuilder::new().layer_id(layer));
+                let widget = panel.interact(Rect::from_min_size(pos2(8.0, 8.0), vec2(24.0, 24.0)), egui::Id::unique("floating-control"), Sense::click());
+                if frame == 1 {
+                    ui.memory_mut(|m| m.request_focus(egui::Id::unique("hdr-github")));
+                } else if frame == 3 {
+                    widget.request_focus();
+                }
+                show(&mut app, ui, bar);
+            });
+            output.textures_delta.clear();
+            if frame >= 2 {
+                assert!(app.auto.find("header.github").is_some(), "toolbar jumped on frame {frame}");
+            }
+        }
     }
 
     #[test]
