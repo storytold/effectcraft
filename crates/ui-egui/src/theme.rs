@@ -61,8 +61,8 @@ pub struct Tokens {
     pub focus: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
-    /// Text and links in the accent colour (Reset, Change Renderer…, hyperlinks), resting and
-    /// hovered. The accent itself stays for fills, outlines and marks.
+    /// Text, links and small icons in the accent colour (Reset, Change Renderer…, hyperlinks, the
+    /// Home tiles' icons), resting and hovered. The accent itself stays for fills, outlines and marks.
     pub accent_text: Color32,
     pub accent_text_hover: Color32,
     pub text: Color32,

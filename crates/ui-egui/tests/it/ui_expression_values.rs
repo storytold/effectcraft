@@ -217,7 +217,8 @@ fn is_on_fill(h: &Harness<'_, EffectcraftApp>, at: Pos2, fill: Color32) -> bool 
     h.output().shapes.iter().any(|c| walk(&c.shape, at, fill))
 }
 
-/// The colours of the lines painted inside `area` in the last frame (an icon's strokes).
+/// The colours of the lines and filled shapes painted inside `area` in the last frame (an icon's
+/// strokes and fills).
 fn line_colors(h: &Harness<'_, EffectcraftApp>, area: Rect) -> Vec<Color32> {
     fn walk(s: &Shape, area: Rect, out: &mut Vec<Color32>) {
         match s {
@@ -227,6 +228,7 @@ fn line_colors(h: &Harness<'_, EffectcraftApp>, area: Rect) -> Vec<Color32> {
                 if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
                     out.push(c);
                 }
+                out.push(p.fill);
             }
             _ => {}
         }
@@ -235,7 +237,51 @@ fn line_colors(h: &Harness<'_, EffectcraftApp>, area: Rect) -> Vec<Color32> {
     for c in &h.output().shapes {
         walk(&c.shape, area, &mut out);
     }
+    out.retain(|c| c.a() > 0);
     out
+}
+
+/// The colour the rectangles painted over `at` in the last frame add up to.
+fn fill_at(h: &Harness<'_, EffectcraftApp>, at: Pos2) -> Color32 {
+    fn walk(s: &Shape, at: Pos2, under: &mut Color32) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, at, under)),
+            Shape::Rect(r) if r.rect.contains(at) => *under = under.blend(r.fill),
+            _ => {}
+        }
+    }
+    let mut out = Color32::BLACK;
+    h.output().shapes.iter().for_each(|c| walk(&c.shape, at, &mut out));
+    out
+}
+
+/// Charcoal: the icon of each quick-start tile on the Home page, resting and hovered, has 3:1
+/// contrast on its tinted badge.
+#[test]
+fn charcoal_home_tile_icons_stand_out_on_their_badge() {
+    let mut app = EffectcraftApp::new(Session::default());
+    app.ui.start_screen = true;
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let mut weak = vec![];
+    for id in ["app.newComp", "file.openDemoProject", "file.import", "templates"] {
+        let tile = rect_of(&h, &format!("home.{id}"));
+        let icon = tile.left_center() + vec2(30.0, 0.0);
+        for (state, at) in [("resting", pos2(5.0, 5.0)), ("hovered", tile.center())] {
+            hover(&mut h, at);
+            let badge = fill_at(&h, icon);
+            assert_ne!(badge, fill_at(&h, tile.right_center() - vec2(4.0, 0.0)), "{id} {state}: the icon is on a tinted badge");
+            let colors = line_colors(&h, tile);
+            assert!(!colors.is_empty(), "{id} {state}: the icon is shown");
+            for color in colors {
+                let ratio = contrast_ratio(color, badge);
+                if ratio < 3.0 {
+                    weak.push(format!("{id} {state}: {color:?} is {ratio:.2}:1 on {badge:?}"));
+                }
+            }
+        }
+    }
+    assert!(weak.is_empty(), "{}", weak.join("\n"));
 }
 
 /// Charcoal: the names and values the Timeline paints on a selected property's row, ordinary and
