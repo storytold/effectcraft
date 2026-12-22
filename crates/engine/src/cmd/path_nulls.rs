@@ -88,6 +88,8 @@ struct PathInfo {
     groups: Option<String>,
     /// The same, as the path's own layer sees it (for the path's own expression).
     own_groups: Option<String>,
+    /// The groups' matrix now (identity for a mask or a path in no group).
+    group_m: Mat3,
     layer_name: String,
     prop_name: String,
     span: (f64, f64),
@@ -124,7 +126,8 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
     }
     // A shape path inside groups is drawn through their transforms too (#5261); a mask is in none.
     let item = layer.props.parent_of(uid).map(|g| g.uid);
-    let m = ctx.layer_to_comp(layer).0 * item.and_then(|i| effectcraft_render::shapes::item_matrix(&ctx, layer, i)).unwrap_or(Mat3::IDENTITY);
+    let group_m = item.and_then(|i| effectcraft_render::shapes::item_matrix(&ctx, layer, i)).unwrap_or(Mat3::IDENTITY);
+    let m = ctx.layer_to_comp(layer).0 * group_m;
     let comp_pts = path
         .vertices
         .iter()
@@ -140,7 +143,7 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
         (None, None)
     } else {
         (
-            Some(group_matrix_js(&groups, |u| super::link::reference(comp, layer, layer, u, true)).ok_or_else(no_group_ref)?),
+            Some(group_matrix_js(&groups, |u| super::link::reference_distinct(comp, layer, layer, u)).ok_or_else(no_group_ref)?),
             Some(group_matrix_js(&groups, |u| from_other_layer(comp, layer, u)).ok_or_else(no_group_ref)?),
         )
     };
@@ -151,6 +154,7 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
         reference,
         groups,
         own_groups,
+        group_m,
         layer_name: layer.name.clone(),
         prop_name,
         span: (layer.in_point.seconds(), layer.out_point.seconds()),
@@ -174,7 +178,8 @@ fn enclosing_groups(layer: &Layer, uid: Uid) -> Vec<&PropGroup> {
 /// `[a, b, c, d, e, f]` (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`), read live from their
 /// transforms through `reference`, so the rig keeps up with an animated group. It is the product
 /// `item_matrix` draws the path with: position · rotation · skew · scale · −anchor per group, the
-/// skew as `Mat3::skew_deg(-skew, skewAxis)`. Also defines `gmApply(m, point)` and `gmInvert(m)`.
+/// skew as `Mat3::skew_deg(-skew, skewAxis)`. Also defines `gmApply(m, point)` and `gmInvert(m)`,
+/// which is `null` while a group is scaled flat.
 /// `None` when a transform property can't be referenced.
 fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<String>) -> Option<String> {
     const PARTS: [(&str, &str); 6] =
@@ -198,18 +203,20 @@ fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<Stri
          function gmGroup(a, p, s, r, k, ax) {{ var t = Math.tan(degreesToRadians(-k)); \
          return [[1, 0, 0, 1, p[0], p[1]], gmRot(r), gmRot(ax), [1, 0, t, 1, 0, 0], gmRot(-ax), [s[0] / 100, 0, 0, s[1] / 100, 0, 0], [1, 0, 0, 1, -a[0], -a[1]]].reduce(gmMul); }}\n\
          function gmApply(m, v) {{ return [m[0] * v[0] + m[2] * v[1] + m[4], m[1] * v[0] + m[3] * v[1] + m[5]]; }}\n\
-         function gmInvert(m) {{ var d = m[0] * m[3] - m[1] * m[2]; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }}\n\
+         function gmInvert(m) {{ var d = m[0] * m[3] - m[1] * m[2]; if (!(Math.abs(d) > 1e-12)) return null; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }}\n\
          var M = [{}].reduce(gmMul);\n",
         calls.join(", ")
     ))
 }
 
-/// An expression reference to `uid` of `layer` as another layer (the nulls) sees it.
+/// An expression reference to `uid` of `layer` as another layer (the nulls) sees it. A shape
+/// group or item that shares its name with a sibling is selected by index, so the rig reads the
+/// one it was made from.
 fn from_other_layer(comp: &Comp, layer: &Layer, uid: Uid) -> Option<String> {
     let mut other = layer.clone();
     other.id = LayerId(u64::MAX);
     other.name = "\u{0}".into();
-    super::link::reference(comp, &other, layer, uid, true)
+    super::link::reference_distinct(comp, &other, layer, uid)
 }
 
 /// A Puppet pin to rig: its layer, name, Position property, where it is now (comp space) and the
@@ -353,6 +360,12 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (cid, lid, uid) = target(s, p, C)?;
     let pi = info(s, cid, lid, uid, C)?;
+    // Scaled flat, a group drops a coordinate of every vertex: nulls placed now could not give the
+    // path back its shape.
+    let det = pi.group_m.determinant().abs();
+    if det.is_nan() || det <= 1e-12 {
+        return Err(bad(C, "a group of that path is scaled to 0: give it a scale first"));
+    }
     let nulls = super::app_more::grouped(s, "Points Follow Nulls", |s| {
         let mut out = vec![];
         let mut names = vec![];
@@ -364,10 +377,22 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let arr = |v: &[[f64; 2]]| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
         let e = format!(
-            "{}var nulls = [{}];\nvar pts = [];\nfor (var i = 0; i < nulls.length; i++) {{\n  var n = thisComp.layer(nulls[i]);\n  var q = {};\n  pts.push([q[0], q[1]]);\n}}\ncreatePath(pts, {}, {}, {})",
+            "{}var nulls = [{}];\nvar pts = [];\nfor (var i = 0; i < nulls.length; i++) {{\n  var n = thisComp.layer(nulls[i]);\n  var q = {};\n  pts.push([q[0], q[1]]);\n}}\n{}{}createPath(pts, {}, {}, {})",
             pi.own_groups.as_ref().map(|g| format!("{g}var Mi = gmInvert(M);\n")).unwrap_or_default(),
             names.join(", "),
-            if pi.own_groups.is_some() { "gmApply(Mi, fromComp(n.toComp(n.transform.anchorPoint)))" } else { "fromComp(n.toComp(n.transform.anchorPoint))" },
+            if pi.own_groups.is_some() {
+                "Mi === null ? [0, 0] : gmApply(Mi, fromComp(n.toComp(n.transform.anchorPoint)))"
+            } else {
+                "fromComp(n.toComp(n.transform.anchorPoint))"
+            },
+            // While a group is scaled flat the path keeps the shape it was rigged with: there is no
+            // way back from the nulls.
+            if pi.own_groups.is_some() { format!("Mi === null ? createPath({}, ", arr(&pi.path.vertices)) } else { String::new() },
+            if pi.own_groups.is_some() {
+                format!("{}, {}, {}) : ", arr(&pi.path.in_tangents), arr(&pi.path.out_tangents), pi.path.closed)
+            } else {
+                String::new()
+            },
             arr(&pi.path.in_tangents),
             arr(&pi.path.out_tangents),
             pi.path.closed

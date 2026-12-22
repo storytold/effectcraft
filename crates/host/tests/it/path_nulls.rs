@@ -116,3 +116,86 @@ fn a_grouped_shape_path_follows_its_nulls_without_moving() {
     assert!(near(after[0], to), "vertex at {:?}, its null at {to:?}", after[0]);
     assert!(near(after[1], before[1]) && near(after[2], before[2]));
 }
+
+/// Two sibling groups named alike, the path in the second, which is moved; beside the path, in
+/// its group, a different path of the same name. Returns the session, the layer and the path.
+fn twin_groups() -> (Session, u64, String) {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "Paths", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
+    let first = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let second = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let decoy = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": second["uid"]})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": second["uid"]})).unwrap();
+    for (it, name) in [(&first, "Twin"), (&second, "Twin"), (&decoy, "Path"), (&item, "Path")] {
+        s.execute("prop.renameGroup", json!({"layer": l, "prop": it["uid"], "name": name})).unwrap();
+    }
+    let shape = |v: [[i32; 2]; 3]| json!({"vertices": v, "in_tangents": [[0, 0], [0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0], [0, 0]], "closed": true});
+    let second_path = s
+        .project
+        .comp(s.active_comp_id().unwrap())
+        .unwrap()
+        .layer(effectcraft_project::LayerId(l))
+        .unwrap()
+        .props
+        .path_of(item["uid"].as_u64().unwrap())
+        .unwrap();
+    let decoy_path = s
+        .project
+        .comp(s.active_comp_id().unwrap())
+        .unwrap()
+        .layer(effectcraft_project::LayerId(l))
+        .unwrap()
+        .props
+        .path_of(decoy["uid"].as_u64().unwrap())
+        .unwrap();
+    s.execute("prop.set", json!({"layer": l, "path": format!("{decoy_path}/path"), "value": shape([[5, 5], [8, 5], [8, 9]])})).unwrap();
+    let path = format!("{second_path}/path");
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": shape([[0, 0], [30, 0], [30, 20]])})).unwrap();
+    for (k, v) in [("position", json!([50, 0])), ("rotation", json!(20))] {
+        s.execute("prop.set", json!({"layer": l, "path": format!("{}/transform/{k}", second["path"].as_str().unwrap()), "value": v})).unwrap();
+    }
+    (s, l, path)
+}
+
+/// The rigs read the group and the path they were made from, not the first of the same name.
+#[test]
+fn a_rig_reads_its_own_group_and_path_among_namesakes() {
+    let (mut s, l, path) = twin_groups();
+    let before = drawn(&s, l);
+    let nulls = ids(&s.execute("paths.nullsFollowPoints", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    let mine = &before[before.len() - 3..];
+    for (n, v) in nulls.iter().zip(mine) {
+        let at = following(&mut s, *n);
+        assert!(near(at, *v), "null {n} follows {at:?}, its vertex is drawn at {v:?}");
+    }
+    let (mut s, l, path) = twin_groups();
+    let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    let rigged = drawn(&s, l);
+    assert!(rigged.iter().zip(&before).all(|(a, b)| near(*a, *b)), "rigging moved the path: {rigged:?}, was {before:?}");
+    let to = [mine[0][0] + 7.0, mine[0][1] - 3.0];
+    s.execute("prop.set", json!({"layer": nulls[0], "path": "transform/position", "value": to})).unwrap();
+    let after = drawn(&s, l);
+    assert!(near(after[after.len() - 3], to), "vertex at {:?}, its null at {to:?}", after[after.len() - 3]);
+}
+
+/// A group scaled flat drops a coordinate of every vertex: Points Follow Nulls refuses to rig it,
+/// and a rigged path keeps its own shape while a group is flattened later, and follows its nulls
+/// again once the group has a scale.
+#[test]
+fn points_follow_nulls_survives_a_group_scaled_to_zero() {
+    let (mut s, l, inner, path) = grouped_path();
+    let scale = format!("{inner}/transform/scale");
+    s.execute("prop.set", json!({"layer": l, "path": scale, "value": [0, 80]})).unwrap();
+    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+    assert!(e.contains("scaled to 0"), "{e}");
+    s.execute("prop.set", json!({"layer": l, "path": scale, "value": [150, 80]})).unwrap();
+    let before = drawn(&s, l);
+    s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
+    s.execute("prop.set", json!({"layer": l, "path": scale, "value": [0, 80]})).unwrap();
+    let v = s.execute("prop.get", json!({"layer": l, "path": path})).unwrap();
+    assert!(v.get("expressionError").is_none(), "{v}");
+    s.execute("prop.set", json!({"layer": l, "path": scale, "value": [150, 80]})).unwrap();
+    let back = drawn(&s, l);
+    assert!(back.iter().zip(&before).all(|(a, b)| near(*a, *b)), "the path is at {back:?}, was {before:?}");
+}
