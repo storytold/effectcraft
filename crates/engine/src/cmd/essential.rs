@@ -809,6 +809,8 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ectemplate)"))?.to_string();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let eg = comp.essential.clone().filter(|e| !e.controls.is_empty()).ok_or_else(|| bad(C, "the composition has no Essential Graphics controls"))?;
+    // The archive's project copies the counter, and importing refuses one past the limit.
+    s.project.check_next_id_savable()?;
     let comp_name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let name = str_p(p, "name").map(str::to_string).unwrap_or_else(|| if eg.name.is_empty() { comp_name.clone() } else { eg.name.clone() });
     // The project subset: the comp and everything it uses, at the root.

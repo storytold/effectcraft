@@ -286,15 +286,7 @@ impl Project {
                 self.schema
             )));
         }
-        // Loading refuses a counter past the limit, so a file written with one could not be opened
-        // again (a project loaded at the limit passes it with its next new id).
-        if self.next_id > limits::MAX_NEXT_ID {
-            return Err(ProjectError::Invalid(format!(
-                "the project can't be saved: its ids reach {}, past the largest a project file can hold ({})",
-                self.next_id,
-                limits::MAX_NEXT_ID
-            )));
-        }
+        self.check_next_id_savable()?;
         #[derive(Serialize)]
         struct File<'a> {
             #[serde(rename = "savedBy")]
@@ -314,6 +306,23 @@ impl Project {
             .map_err(|e| ProjectError::Invalid(format!("the project can't be saved: it holds a value a project file can't store ({e})")))?;
         Ok(text)
     }
+    /// Refuses an id counter past [`limits::MAX_NEXT_ID`]: loading refuses a file with one, so a
+    /// file written with it could not be opened again (a project loaded at the limit passes it
+    /// with its next new id). Every writer of a project file that opens again (save, Collect
+    /// Files, template export, auto-save) checks this before [`Project::to_json`] or
+    /// [`Project::to_json_compact`], which don't.
+    pub fn check_next_id_savable(&self) -> Result<(), ProjectError> {
+        if self.next_id > limits::MAX_NEXT_ID {
+            return Err(ProjectError::Invalid(format!(
+                "the project can't be saved: its ids reach {}, past the largest a project file can hold ({})",
+                self.next_id,
+                limits::MAX_NEXT_ID
+            )));
+        }
+        Ok(())
+    }
+    /// The project as pretty JSON, unchecked: call [`Project::check_next_id_savable`] first when
+    /// the text is written to a file.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }

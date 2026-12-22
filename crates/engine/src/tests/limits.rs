@@ -117,6 +117,25 @@ fn a_project_whose_counter_passed_the_limit_is_not_written_to_a_file() {
 }
 
 #[test]
+fn collect_files_refuses_a_counter_past_the_limit() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    let folder = tmp("collect-counter");
+    let _ = std::fs::remove_dir_all(&folder);
+    // Exactly at the limit: collected, and the project file it writes opens again.
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID;
+    let r = s.execute("file.collectFiles", json!({"folder": folder})).unwrap();
+    let out = r["project"].as_str().unwrap().to_string();
+    effectcraft_project::Project::from_json(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    // One past: refused before anything is written.
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID + 1;
+    let e = s.execute("file.collectFiles", json!({"folder": folder})).unwrap_err();
+    assert!(e.to_string().contains("can't be saved"), "{e}");
+    assert!(!std::path::Path::new(&folder).exists(), "no folder or file is written");
+}
+
+#[test]
 fn a_project_within_the_limits_opens_unchanged() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 24, "duration": 2})).unwrap();

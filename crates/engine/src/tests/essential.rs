@@ -281,6 +281,11 @@ fn template_import_checks_the_combined_id_counter() {
     let (mut s, card, _solid, _ids) = card();
     let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
     s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    // The card has no footage, so add a media entry: an accepted import writes it, which shows
+    // that the refusal below comes before the media is written.
+    let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&path).unwrap());
+    entries.push(("media/4/clip.png".to_string(), b"data".to_vec()));
+    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
     let (_, sub, _) = crate::cmd::essential::read_template(&std::fs::read(&path).unwrap()).unwrap();
     let n = sub.next_id;
 
@@ -298,6 +303,26 @@ fn template_import_checks_the_combined_id_counter() {
     std::sync::Arc::make_mut(&mut t.project).next_id = over - 1;
     t.execute("essential.importTemplate", json!({"path": path})).unwrap();
     assert!(t.project.items.len() > items);
+    assert!(dir.join("Card Media").join("4").join("clip.png").is_file(), "the accepted import extracts the media");
+}
+
+#[test]
+fn template_export_refuses_a_counter_past_the_limit() {
+    use effectcraft_project::limits::MAX_NEXT_ID;
+    let dir = out_dir("ectemplate-export-counter");
+    let (mut s, card, _solid, _ids) = card();
+    let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    // Exactly at the limit: exported, and the template reads back.
+    std::sync::Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID;
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    crate::cmd::essential::read_template(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // One past: refused, and nothing is written.
+    std::sync::Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID + 1;
+    let e = s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap_err();
+    assert!(e.to_string().contains("can't be saved"), "{e}");
+    assert!(!std::path::Path::new(&path).exists());
 }
 
 #[test]

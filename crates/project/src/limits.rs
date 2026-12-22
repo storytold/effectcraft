@@ -32,7 +32,8 @@ pub const ADAPTIVE_SAMPLE_LIMIT: (u32, u32) = (16, 256);
 /// 2³² below `u64::MAX`, so even after loading a project at the limit there is room for four
 /// billion more ids, far beyond what any edit session allocates. A file whose ids or counter go
 /// past it is refused rather than letting the counter overflow or wrap to ids already in use
-/// (#1251). Saving refuses a counter past it too, so a saved file always opens again.
+/// (#1251). Every writer of a project file (Save, Collect Files, template export, auto-save)
+/// refuses a counter past it too, so a written file always opens again.
 pub const MAX_NEXT_ID: u64 = u64::MAX - (1 << 32);
 
 /// A width or height from 1 to [`MAX_SIZE`].

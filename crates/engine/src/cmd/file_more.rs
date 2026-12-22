@@ -376,6 +376,8 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = str_p(p, "folder").ok_or_else(|| bad("file.collectFiles", "missing `folder`"))?.trim_end_matches('/').to_string();
+    // Refused before any file is copied: the project file written below must open again.
+    s.project.check_next_id_savable()?;
     // Collect Files makes its folder (and the footage folder inside it).
     #[cfg(not(target_arch = "wasm32"))]
     std::fs::create_dir_all(format!("{folder}/(Footage)")).map_err(|e| EngineError::Other(format!("cannot create {folder}: {e}")))?;

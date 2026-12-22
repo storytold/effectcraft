@@ -848,6 +848,8 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     if !overwrite && user_files(s).contains(&file) {
         return Err(bad(C, format!("a template named “{name}” already exists")));
     }
+    // The archive's project is the open one, and opening it refuses a counter past the limit.
+    s.project.check_next_id_savable()?;
     let cid = s.active_comp_id().or_else(|| main_comp(&s.project)).ok_or(EngineError::NoComp)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     // The active comp becomes the template's main comp: give it the poster time it shows now.
@@ -1089,6 +1091,20 @@ mod tests {
         assert!(list(&s).iter().all(|t| t.builtin));
         assert!(s.execute("templates.delete", json!({"id": "user/My Promo.ectemplate"})).is_err());
         assert!(s.execute("templates.create", json!({"id": "user/../x.ectemplate"})).is_err());
+    }
+
+    #[test]
+    fn save_as_refuses_a_counter_past_the_project_limit() {
+        use effectcraft_project::limits::MAX_NEXT_ID;
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        s.execute("templates.create", json!({"id": "kinetic-type"})).unwrap();
+        // At the limit the template saves; one past it, it would not open again.
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID;
+        s.execute("templates.saveAs", json!({"name": "At Limit"})).unwrap();
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID + 1;
+        let e = s.execute("templates.saveAs", json!({"name": "Past Limit"})).unwrap_err();
+        assert!(e.to_string().contains("can't be saved"), "{e}");
+        assert!(list(&s).iter().all(|t| t.builtin || t.name == "At Limit"));
     }
 
     #[test]

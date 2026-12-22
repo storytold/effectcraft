@@ -259,9 +259,14 @@ impl Session {
     /// With [`autosave::AutoSaveState::background`] the project is serialised and written on a
     /// background thread (the path is returned at once; [`Session::autosave_wait`] waits).
     /// Auto-saves are compact JSON (opened like any project); File ▸ Save writes pretty JSON.
+    /// A project whose id counter is past [`effectcraft_project::limits::MAX_NEXT_ID`] (which
+    /// loading refuses) is not written: this returns an error and the previous auto-save stays.
     pub fn autosave_now(&mut self) -> Result<String> {
         // One write at a time: the previous one must land before its slot rotates.
         self.autosave_wait()?;
+        // A snapshot File ▸ Open would refuse is no recovery copy: keep the last good one and
+        // record nothing for this revision.
+        self.project.check_next_id_savable().map_err(|e| EngineError::Other(format!("auto-save failed: {e}")))?;
         let root = self.default_autosave_root();
         let prefs = self.autosave_prefs();
         let fail = |e: std::io::Error| EngineError::Other(format!("auto-save failed: {e}"));
