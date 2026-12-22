@@ -163,26 +163,29 @@ pub fn parse_strokes(s: &str) -> Vec<LiquifyStroke> {
     s.lines().filter_map(LiquifyStroke::parse).collect()
 }
 
-/// Displacement mesh: offsets (layer pixels) at grid nodes spaced `cell` apart.
+/// Displacement mesh: offsets (layer pixels) at grid nodes spaced `cell` apart; node `(i, j)`
+/// sits at layer point `origin + (i, j) * cell`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh {
     pub nx: usize,
     pub ny: usize,
     pub cell: f64,
+    /// Layer point of node (0, 0): zero, or the grid line at or past the farthest brush edge
+    /// left of / above the layer, so strokes there land too. Always ≤ 0 and a multiple of
+    /// `cell`, so nodes keep their layer positions whatever strokes are added.
+    pub origin: [f64; 2],
     pub d: Vec<[f64; 2]>,
     pub freeze: Vec<f64>,
 }
 
 impl Mesh {
-    fn new(w: f64, h: f64, cell: f64) -> Mesh {
-        let nx = (w / cell).ceil() as usize + 1;
-        let ny = (h / cell).ceil() as usize + 1;
-        Mesh { nx, ny, cell, d: vec![[0.0; 2]; nx * ny], freeze: vec![0.0; nx * ny] }
+    fn new(origin: [f64; 2], nx: usize, ny: usize, cell: f64) -> Mesh {
+        Mesh { nx, ny, cell, origin, d: vec![[0.0; 2]; nx * ny], freeze: vec![0.0; nx * ny] }
     }
     /// Bilinear displacement at a layer point (zero outside the mesh).
     pub fn at(&self, x: f64, y: f64) -> [f64; 2] {
-        let fx = x / self.cell;
-        let fy = y / self.cell;
+        let fx = (x - self.origin[0]) / self.cell;
+        let fy = (y - self.origin[1]) / self.cell;
         if fx < 0.0 || fy < 0.0 || fx > (self.nx - 1) as f64 || fy > (self.ny - 1) as f64 {
             return [0.0; 2];
         }
@@ -198,13 +201,62 @@ impl Mesh {
 /// The most dabs one stroke segment lays (a huge segment spaces them wider than r/4).
 const MAX_SEGMENT_DABS: usize = 4096;
 
-/// Replay strokes into a displacement mesh over a `w`×`h` layer. `frozen(x, y)` reports
-/// mask-frozen points (Freeze Area Mask).
+/// The farthest any mesh coordinate reaches from the layer origin, layer pixels.
+const MAX_MESH_COORD: f64 = 32768.0;
+/// The most nodes a mesh has per axis; with the finest cell (2 px) that spans 4096 px.
+const MAX_MESH_NODES: usize = 2049;
+
+/// One axis of the mesh domain: `(origin, node count)` covering the layer `[0, layer]` and
+/// the brush span `[lo, hi]`. The span is clamped to ±`MAX_MESH_COORD`; when it needs more
+/// than `MAX_MESH_NODES` the layer is covered first and the rest is shared between the two
+/// sides (half each, a side that needs less giving its share to the other), so a hostile far
+/// point cannot push the layer out of the mesh.
+fn mesh_axis(layer: f64, lo: f64, hi: f64, cell: f64) -> (f64, usize) {
+    let lo = lo.clamp(-MAX_MESH_COORD, 0.0);
+    let hi = hi.clamp(layer, MAX_MESH_COORD.max(layer));
+    // One cell is kept back for snapping the origin down onto the grid.
+    let extra = ((MAX_MESH_NODES - 2) as f64 * cell - layer).max(0.0);
+    let (need_lo, need_hi) = (-lo, hi - layer);
+    let (lo, hi) = if need_lo + need_hi > extra {
+        let take_lo = need_lo.min((extra * 0.5).max(extra - need_hi));
+        let take_hi = need_hi.min(extra - take_lo);
+        (-take_lo, layer + take_hi)
+    } else {
+        (lo, hi)
+    };
+    let origin = (lo / cell).floor() * cell;
+    let n = (((hi - origin) / cell).ceil() as usize + 1).clamp(2, MAX_MESH_NODES);
+    (origin, n)
+}
+
+/// Replay strokes into a displacement mesh for a `w`×`h` layer. The cell size comes from the
+/// layer alone; the mesh covers the layer and every stroke's brush (strokes beyond the layer,
+/// e.g. an adjustment layer smaller than the comp it brushes in comp space, still land), within
+/// the bounds of [`mesh_axis`]. Non-finite points are left out of the domain. `frozen(x, y)`
+/// reports mask-frozen points (Freeze Area Mask).
 pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f64, f64) -> bool + Sync)) -> Mesh {
-    let cell = (w.max(h) / 128.0).clamp(2.0, 16.0);
-    let mut m = Mesh::new(w, h, cell);
+    let size = [w, h].map(|v| if v.is_finite() { v.clamp(1.0, MAX_MESH_COORD) } else { 1.0 });
+    let cell = (size[0].max(size[1]) / 128.0).clamp(2.0, 16.0);
+    let (mut lo, mut hi) = ([0.0f64; 2], size);
+    for s in strokes {
+        let r = (s.size * 0.5).max(1.0);
+        for p in &s.points {
+            for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
+                if (v - r).is_finite() && (v + r).is_finite() {
+                    *l = l.min(v - r);
+                    *h = h.max(v + r);
+                }
+            }
+        }
+    }
+    let (ox, nx) = mesh_axis(size[0], lo[0], hi[0], cell);
+    let (oy, ny) = mesh_axis(size[1], lo[1], hi[1], cell);
+    let origin = [ox, oy];
+    // Absolute node index of node (0, 0), so per-node noise keys on the node's layer position.
+    let (ix0, iy0) = ((ox / cell).round() as i64, (oy / cell).round() as i64);
+    let mut m = Mesh::new(origin, nx, ny, cell);
     for (i, f) in m.freeze.iter_mut().enumerate() {
-        let (x, y) = ((i % m.nx) as f64 * cell, (i / m.nx) as f64 * cell);
+        let (x, y) = (ox + (i % m.nx) as f64 * cell, oy + (i / m.nx) as f64 * cell);
         if frozen(x, y) {
             *f = 1.0;
         }
@@ -216,7 +268,7 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
         // Dabs every r/4 along the stroke (at most MAX_SEGMENT_DABS per segment); each dab knows
         // the local motion of the brush, at most r.
         let mut dabs: Vec<([f64; 2], [f64; 2])> = vec![];
-        if s.points.len() == 1 {
+        if s.points.len() == 1 && s.points[0].iter().all(|v| v.is_finite()) {
             dabs.push((s.points[0], [0.0; 2]));
         }
         for seg in s.points.windows(2) {
@@ -234,13 +286,14 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
             }
         }
         for (di, (c, mv)) in dabs.iter().enumerate() {
-            let (gx0, gx1) = (((c[0] - r) / cell).floor().max(0.0) as usize, (((c[0] + r) / cell).ceil() as usize).min(m.nx - 1));
-            let (gy0, gy1) = (((c[1] - r) / cell).floor().max(0.0) as usize, (((c[1] + r) / cell).ceil() as usize).min(m.ny - 1));
+            let (cx, cy) = (c[0] - ox, c[1] - oy);
+            let (gx0, gx1) = (((cx - r) / cell).floor().max(0.0) as usize, (((cx + r) / cell).ceil() as usize).min(m.nx - 1));
+            let (gy0, gy1) = (((cy - r) / cell).floor().max(0.0) as usize, (((cy + r) / cell).ceil() as usize).min(m.ny - 1));
             // Only Clone reads the mesh as it was before this dab.
             let prev = if tool == "clone" { m.d.clone() } else { Vec::new() };
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
-                    let (x, y) = (gx as f64 * cell, gy as f64 * cell);
+                    let (x, y) = (ox + gx as f64 * cell, oy + gy as f64 * cell);
                     let (dx, dy) = (x - c[0], y - c[1]);
                     let dist = (dx * dx + dy * dy).sqrt();
                     if dist >= r {
@@ -270,8 +323,9 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
                         "turbulence" => {
                             let j = s.jitter / 100.0 * r * 0.1;
                             let seed = (si as u32).wrapping_mul(7919) ^ di as u32;
-                            d[0] += (hash1(gx as u32, gy as u32, seed) as f64 * 2.0 - 1.0) * j * w;
-                            d[1] += (hash1(gx as u32, gy as u32, seed ^ 0x55) as f64 * 2.0 - 1.0) * j * w;
+                            let (hx, hy) = ((ix0 + gx as i64) as u32, (iy0 + gy as i64) as u32);
+                            d[0] += (hash1(hx, hy, seed) as f64 * 2.0 - 1.0) * j * w;
+                            d[1] += (hash1(hx, hy, seed ^ 0x55) as f64 * 2.0 - 1.0) * j * w;
                             d[0] -= mv[0] * w;
                             d[1] -= mv[1] * w;
                         }
@@ -310,8 +364,8 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
                             // Copy the distortion found at the clone source.
                             let sx = x + s.clone_offset[0];
                             let sy = y + s.clone_offset[1];
-                            let fx = (sx / cell).round().clamp(0.0, (m.nx - 1) as f64) as usize;
-                            let fy = (sy / cell).round().clamp(0.0, (m.ny - 1) as f64) as usize;
+                            let fx = ((sx - ox) / cell).round().clamp(0.0, (m.nx - 1) as f64) as usize;
+                            let fy = ((sy - oy) / cell).round().clamp(0.0, (m.ny - 1) as f64) as usize;
                             let src = prev[fy * m.nx + fx];
                             let tgt = [src[0] + s.clone_offset[0], src[1] + s.clone_offset[1]];
                             d[0] += (tgt[0] - d[0]) * w;
@@ -328,28 +382,6 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
         }
     }
     m
-}
-
-/// The widest or tallest mesh Liquify builds, layer pixels per axis.
-const MAX_MESH_EXTENT: f64 = 32768.0;
-
-/// The mesh size covering the layer and every stroke's brush, so strokes beyond the layer (an
-/// adjustment layer smaller than the comp it brushes in comp space) still land. Non-finite
-/// points are skipped; each axis is capped at `MAX_MESH_EXTENT`.
-fn mesh_extent(strokes: &[LiquifyStroke], layer_size: [f64; 2]) -> [f64; 2] {
-    let mut e = layer_size;
-    for s in strokes {
-        let r = (s.size * 0.5).max(1.0);
-        for p in &s.points {
-            for (ek, pk) in e.iter_mut().zip(p) {
-                let v = pk + r;
-                if v.is_finite() {
-                    *ek = ek.max(v);
-                }
-            }
-        }
-    }
-    e.map(|v| if v.is_finite() { v.clamp(1.0, MAX_MESH_EXTENT) } else { 1.0 })
 }
 
 type MeshCache = Mutex<HashMap<u64, Arc<Mesh>>>;
@@ -383,8 +415,7 @@ pub fn liquify_mesh(ctx: &EffectCtx) -> Arc<Mesh> {
         Some(p) => point_in_poly(&p.points, x, y) != p.inverted,
         None => false,
     };
-    let [w, h] = mesh_extent(&strokes, ctx.layer_size);
-    let m = Arc::new(build_mesh(&strokes, w, h, &frozen));
+    let m = Arc::new(build_mesh(&strokes, ctx.layer_size[0], ctx.layer_size[1], &frozen));
     if let Ok(mut c) = cache.lock() {
         if c.len() > 32 {
             c.clear();
@@ -415,8 +446,8 @@ fn liquify(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let (sx, sy) = (lx + d[0] * pct, ly + d[1] * pct);
             let mut c = if d == [0.0; 2] { *px } else { src.sample_bilinear(sx * scale + o[0], sy * scale + o[1]) };
             if show_freeze {
-                let fx = ((lx - off[0]) / mesh.cell).round().clamp(0.0, (mesh.nx - 1) as f64) as usize;
-                let fy = ((ly - off[1]) / mesh.cell).round().clamp(0.0, (mesh.ny - 1) as f64) as usize;
+                let fx = ((lx - off[0] - mesh.origin[0]) / mesh.cell).round().clamp(0.0, (mesh.nx - 1) as f64) as usize;
+                let fy = ((ly - off[1] - mesh.origin[1]) / mesh.cell).round().clamp(0.0, (mesh.ny - 1) as f64) as usize;
                 let f = mesh.freeze[fy * mesh.nx + fx] as f32;
                 if f > 0.0 {
                     c[0] = c[0] * (1.0 - 0.5 * f) + 0.5 * f;
@@ -763,19 +794,52 @@ mod tests {
         // An adjustment layer smaller than the comp gets comp-space strokes past its own size.
         let layer = [100.0, 50.0];
         let s = LiquifyStroke { tool: 0, size: 64.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[120.0, 90.0], [150.0, 90.0]] };
-        let [w, h] = mesh_extent(std::slice::from_ref(&s), layer);
-        let m = build_mesh(std::slice::from_ref(&s), w, h, &|_, _| false);
-        assert!((m.nx - 1) as f64 * m.cell >= 150.0 && (m.ny - 1) as f64 * m.cell >= 90.0);
+        let m = build_mesh(std::slice::from_ref(&s), layer[0], layer[1], &|_, _| false);
         let near = m.at(145.0, 90.0);
         assert!(near[0] != 0.0 || near[1] != 0.0, "the stroke warps where it was drawn");
-        let layer_only = build_mesh(std::slice::from_ref(&s), layer[0], layer[1], &|_, _| false);
-        assert_eq!(layer_only.at(145.0, 90.0), [0.0; 2], "a layer-sized mesh misses it");
-        // A stroke inside the layer keeps the layer's size; a hostile point stays bounded.
+        // A stroke inside the layer keeps the layer's mesh.
+        let empty = build_mesh(&[], layer[0], layer[1], &|_, _| false);
         let inside = LiquifyStroke { points: vec![[10.0, 10.0]], size: 4.0, ..s.clone() };
-        assert_eq!(mesh_extent(&[inside], layer), layer);
-        let huge = LiquifyStroke { points: vec![[1e9, 1e9], [f64::NAN, f64::INFINITY]], ..s };
-        let e = mesh_extent(&[huge], layer);
-        assert!(e.iter().all(|v| (1.0..=MAX_MESH_EXTENT).contains(v)), "{e:?}");
+        let mi = build_mesh(&[inside], layer[0], layer[1], &|_, _| false);
+        assert_eq!((mi.nx, mi.ny, mi.cell, mi.origin), (empty.nx, empty.ny, empty.cell, empty.origin));
+        // Left of and above the layer (offset past the point) lands too.
+        let neg = LiquifyStroke { size: 30.0, points: vec![[-50.0, 50.0], [-40.0, 50.0]], ..s.clone() };
+        let mn = build_mesh(&[neg], 100.0, 100.0, &|_, _| false);
+        let d = mn.at(-45.0, 50.0);
+        assert!(d[0] != 0.0 || d[1] != 0.0, "a stroke left of the layer warps where it was drawn");
+    }
+
+    #[test]
+    fn liquify_remote_stroke_keeps_earlier_strokes() {
+        // A far stroke widens the mesh but keeps its cell, so a small earlier stroke survives.
+        let small = LiquifyStroke { tool: 0, size: 2.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[99.0, 100.0], [100.0, 100.0]] };
+        let remote = LiquifyStroke { size: 64.0, points: vec![[500.0, 300.0], [540.0, 300.0]], ..small.clone() };
+        let alone = build_mesh(std::slice::from_ref(&small), 512.0, 512.0, &|_, _| false);
+        let both = build_mesh(&[small, remote], 512.0, 512.0, &|_, _| false);
+        assert_eq!(both.cell, alone.cell, "the cell follows the layer, not the strokes");
+        let d = both.at(100.0, 100.0);
+        assert!(d[0] != 0.0 || d[1] != 0.0, "the small stroke still warps");
+        assert_eq!(both.at(100.0, 100.0), alone.at(100.0, 100.0));
+    }
+
+    #[test]
+    fn liquify_mesh_domain_is_bounded() {
+        // Hostile far points on every side keep the node count bounded and the layer covered.
+        let layer = [64.0, 48.0];
+        let huge = LiquifyStroke {
+            tool: 0,
+            size: 30.0,
+            pressure: 100.0,
+            jitter: 0.0,
+            clone_offset: [0.0, 0.0],
+            points: vec![[1e9, 1e9], [-1e9, -1e9], [f64::NAN, f64::INFINITY], [32.0, 24.0]],
+        };
+        let m = build_mesh(&[huge], layer[0], layer[1], &|_, _| false);
+        assert!(m.nx <= MAX_MESH_NODES && m.ny <= MAX_MESH_NODES, "{}x{}", m.nx, m.ny);
+        assert!(m.origin.iter().all(|o| o.is_finite() && *o <= 0.0), "{:?}", m.origin);
+        let far = [m.origin[0] + (m.nx - 1) as f64 * m.cell, m.origin[1] + (m.ny - 1) as f64 * m.cell];
+        assert!(far[0] >= layer[0] && far[1] >= layer[1], "the layer stays inside: {far:?}");
+        assert!(m.d.iter().all(|d| d[0].is_finite() && d[1].is_finite()));
     }
 
     /// A textured frame panning right at 3 px per frame, captured with a rolling shutter: row
