@@ -237,10 +237,10 @@ fn pane_scale(pixels: f32) -> f64 {
     if eighths.is_nan() { 1.0 / 8.0 } else { eighths.clamp(1.0, 8.0) / 8.0 }
 }
 
-/// The render scale of a side pane of a comp at Resolution `res`: what the pane's magnification
-/// needs (`pane_scale`), and when `res` is not Auto never more than `res`. So a large pane of a
-/// comp at Half renders at half size, as the active pane, and a small pane of a comp at Full renders
-/// no more pixels than it shows.
+/// The render scale of a side pane of a comp at Resolution `res`: the pane's magnification rounded
+/// up to the next eighth (`pane_scale`), and when `res` is not Auto never more than `res`. So a
+/// large pane of a comp at Half renders at half size, as the active pane, and at Full a small pane
+/// renders as with Auto.
 fn pane_scale_in(res: effectcraft_engine::project::Resolution, pixels: f32) -> f64 {
     let needed = pane_scale(pixels);
     if res.is_auto() { needed } else { needed.min(res.scale(1.0, 1.0)) }
@@ -477,9 +477,9 @@ mod pane_tests {
         assert_eq!([0.0, -1.0, f32::NAN, f32::NEG_INFINITY].map(pane_scale), [0.125; 4]);
     }
 
-    /// The comp's Resolution is the most a side pane renders: a large pane of a comp at Half, Third
-    /// or Quarter renders at that Resolution, as its active pane does; a pane never renders more
-    /// pixels than it shows; Auto follows the magnification.
+    /// A side pane renders at its magnification, rounded up to the next eighth, and never above the
+    /// comp's Resolution: a large pane of a comp at Half, Third or Quarter renders at that
+    /// Resolution, as its active pane does; Auto follows the magnification.
     #[test]
     fn side_panes_follow_the_comps_resolution() {
         use effectcraft_engine::project::Resolution;
@@ -488,7 +488,7 @@ mod pane_tests {
             assert_eq!(pane_scale_in(res, 3.0), most);
             assert_eq!(pane_scale_in(res, 0.1), pane_scale(0.1).min(most));
         }
-        assert!(pane_scale_in(Resolution::Full, 0.1) < 1.0, "a small pane renders no more than it shows");
+        assert!(pane_scale_in(Resolution::Full, 0.1) < 1.0, "at Full a small pane renders below full size");
         assert_eq!(pane_scale_in(Resolution::Auto, 0.337), pane_scale(0.337));
         assert!(pane_scale_in(Resolution::Half, 0.9) < pane_scale_in(Resolution::Auto, 0.9));
     }
