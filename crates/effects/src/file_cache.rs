@@ -209,6 +209,23 @@ impl Drop for Reading {
     }
 }
 
+/// Decides whether the files named by effect parameters (LUTs, OCIO files) may be read.
+type ReadGate = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+static READ_GATE: std::sync::RwLock<Option<ReadGate>> = std::sync::RwLock::new(None);
+
+/// Let only the files `allow` accepts be read for effects (`None`: any file, as by default). A
+/// host that confines file access (the automation roots) sets it: effect files are named by
+/// parameters and by OCIO configs, and read later by the renderer, so a check of the command's
+/// own parameters does not see them. A file refused reads as missing.
+pub fn set_read_gate(allow: Option<ReadGate>) {
+    *READ_GATE.write().unwrap_or_else(PoisonError::into_inner) = allow;
+}
+
+fn read_allowed(path: &str) -> bool {
+    READ_GATE.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_none_or(|allow| allow(path))
+}
+
 /// The stamp of the file at `path` now: one `metadata` call.
 pub(crate) fn file_stamp(path: &str) -> FileStamp {
     std::fs::metadata(path).ok().map(|md| (md.len(), md.modified().ok()))
@@ -217,6 +234,10 @@ pub(crate) fn file_stamp(path: &str) -> FileStamp {
 /// Read the text file at `path` for the running load, stamped before reading (a file written
 /// after it was stamped has a newer stamp, and is read again next time).
 pub(crate) fn read(path: &str) -> std::io::Result<String> {
+    if !read_allowed(path) {
+        note_file(path, None);
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the folders this session may read"));
+    }
     note_file(path, file_stamp(path));
     std::fs::read_to_string(path)
 }
@@ -398,6 +419,25 @@ pub(crate) fn followed_stamp(path: &str) -> Option<FileStamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host's read gate refuses a file before it is opened, and other files still read.
+    #[test]
+    fn a_read_gate_refuses_a_file_without_opening_it() {
+        let _serial = serial_lut_test();
+        let dir = std::env::temp_dir().join(format!("ec-read-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (open, shut) = (dir.join("open.txt"), dir.join("gated-by-test.txt"));
+        std::fs::write(&open, "a").unwrap();
+        std::fs::write(&shut, "b").unwrap();
+        set_read_gate(Some(std::sync::Arc::new(|p: &str| !p.contains("gated-by-test"))));
+        let refused = read(&shut.to_string_lossy());
+        let allowed = read(&open.to_string_lossy());
+        set_read_gate(None);
+        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(allowed.unwrap(), "a");
+        assert_eq!(read(&shut.to_string_lossy()).unwrap(), "b", "without a gate, any file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Past [`MAX_FOLLOWED_FILES`], the file just read is still followed (a list of its own: the
     /// shared one's files belong to the other tests too).
