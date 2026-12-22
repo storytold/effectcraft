@@ -494,6 +494,25 @@ fn effective_binding(
     Ok(chosen.map(|(id, params)| (id.clone(), if params.is_null() { json!({}) } else { params.clone() })))
 }
 
+/// [`effective_binding`] for a key press that runs: when bindings of several scopes tie, the status
+/// line says so and nothing runs.
+fn chosen_binding(
+    app: &mut EffectcraftApp,
+    binds: &[Binding],
+    key: egui::Key,
+    mods: egui::Modifiers,
+    physical_key: Option<egui::Key>,
+) -> Option<(String, Value)> {
+    match effective_binding(app, binds, key, mods, physical_key) {
+        Ok(c) => c,
+        Err(scopes) => {
+            let panels: Vec<String> = scopes.iter().map(|s| effectcraft_engine::shortcuts::scope_label(s)).collect();
+            app.ui.status = format!("This shortcut belongs to {}: focus one of them", panels.join(" and "));
+            None
+        }
+    }
+}
+
 /// Numpad 0 right after a numpad digit is part of the layer number (1, 0 → layer 10); otherwise
 /// it is the Preview key, or whatever the active preset binds it to: a binding of another command
 /// keeps running. `true`: the press was taken as a digit. A press where layer numbers aren't
@@ -626,15 +645,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             }
             continue;
         }
-        let chosen = match effective_binding(app, &binds, key, mods, physical_key) {
-            Ok(c) => c,
-            Err(scopes) => {
-                let panels: Vec<String> = scopes.iter().map(|s| effectcraft_engine::shortcuts::scope_label(s)).collect();
-                app.ui.status = format!("This shortcut belongs to {}: focus one of them", panels.join(" and "));
-                None
-            }
-        };
-        if let Some((id, params)) = chosen {
+        if let Some((id, params)) = chosen_binding(app, &binds, key, mods, physical_key) {
             // Effect Controls leaves modified arrows to their bindings. At the end of the
             // layer stack there is no navigation, so keep the effect row selected.
             if app.ui.focused == PanelKind::EffectControls
