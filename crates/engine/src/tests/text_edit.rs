@@ -745,6 +745,23 @@ fn sync_related_times_replaces_the_edited_document_when_it_moves_the_active_comp
 }
 
 #[test]
+fn taking_back_a_time_change_replaces_the_edited_document_it_changes() {
+    let (mut s, t) = session("abcdef");
+    animate_source(&mut s, t);
+    add_source_key(&mut s, t, 1.0, "a");
+    s.set_time(effectcraft_time::Tick::from_seconds_f64(1.0));
+    let mut moved = Default::default();
+    s.set_time_noting(effectcraft_time::Tick::ZERO, &mut moved);
+    begin_edit_at(&mut s, t, 6);
+    let owner = ime_owner(&s);
+    s.restore_times(&moved);
+
+    assert_text(&s, t, "a");
+    assert_eq!(sel(&s), (1, 1), "the selection is clamped");
+    assert_ime_epoch_changed(&s, owner, "the document changed");
+}
+
+#[test]
 fn applying_a_preset_that_writes_source_text_replaces_the_edited_document() {
     let (mut s, t) = editing("abc", 1);
     let owner = ime_owner(&s);

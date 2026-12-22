@@ -165,19 +165,32 @@ impl Session {
         commands::text_edit::after_external_change(self, edited.as_ref());
     }
 
-    /// Take back a run of time changes that found the comps' current times at `before` and `left`
-    /// them there: each goes back (to its last frame when it has become shorter). One that is
-    /// somewhere else by now was moved since, or is another comp with a reused id: it keeps its time.
-    pub fn restore_times(&mut self, before: &BTreeMap<ItemId, Tick>, left: &BTreeMap<ItemId, Tick>) {
-        for (c, was) in left {
-            let to = before.get(c).copied().unwrap_or(Tick::ZERO);
-            if let Some(comp) = self.project.comp(*c).filter(|_| to != *was)
-                && comp_frame_at(comp, self.time_of(*c)) == comp_frame_at(comp, *was)
-            {
-                let to = comp_frame_at(comp, to);
-                self.state.times.insert(*c, to);
+    /// [`Session::set_time`], noting in `moved` each comp whose current time this changes: the time
+    /// from before its first change, and the one it has now.
+    pub fn set_time_noting(&mut self, t: Tick, moved: &mut BTreeMap<ItemId, (Tick, Tick)>) {
+        let before = self.state.times.clone();
+        self.set_time(t);
+        for (c, now) in &self.state.times {
+            let was = before.get(c).copied().unwrap_or(Tick::ZERO);
+            if was != *now {
+                moved.entry(*c).or_insert((was, *now)).1 = *now;
             }
         }
+    }
+
+    /// Take back the changes noted by [`Session::set_time_noting`]: each comp goes back to its time
+    /// from before (to its last frame when it has become shorter), but keeps one it was given since.
+    pub fn restore_times(&mut self, moved: &BTreeMap<ItemId, (Tick, Tick)>) {
+        let edited = commands::text_edit::active_editor_snapshot(self);
+        for (c, (was, left)) in moved {
+            if let Some(comp) = self.project.comp(*c)
+                && comp_frame_at(comp, self.time_of(*c)) == comp_frame_at(comp, *left)
+            {
+                let t = comp_frame_at(comp, *was);
+                self.state.times.insert(*c, t);
+            }
+        }
+        commands::text_edit::after_external_change(self, edited.as_ref());
     }
 
     /// Settings ▸ General ▸ Synchronize Time of All Related Items: moving the current time of

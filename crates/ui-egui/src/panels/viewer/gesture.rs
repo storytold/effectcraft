@@ -158,8 +158,8 @@ pub(super) enum Gesture {
         inv: Mat3,
         began: f64,
         cti: Tick,
-        /// The comps' current times when it began, and as its last frame left them.
-        times: [std::collections::BTreeMap<ItemId, Tick>; 2],
+        /// The current times it moved (`Session::set_time_noting`).
+        moved: std::collections::BTreeMap<ItemId, (Tick, Tick)>,
         samples: Vec<(f64, [f64; 2])>,
     },
     /// Pen tool: pulling the tangents of the vertex just placed.
