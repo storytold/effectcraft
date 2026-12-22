@@ -104,6 +104,8 @@ pub struct Tokens {
     pub switch_well: Color32,
     pub tl_nav_bar: Color32,
     pub tl_work_area_bar: Color32,
+    /// Timeline: the edge round every layer's bar, transparent in themes that draw none.
+    pub layer_bar_edge: Color32,
     /// The Timeline's expression field and the colour of enabled expressions (their text and
     /// the names of properties that have one).
     pub expr_bg: Color32,
@@ -192,6 +194,7 @@ impl Tokens {
             switch_well: Color32::from_rgb(0x19, 0x19, 0x19),
             tl_nav_bar: Color32::from_rgb(0x55, 0x55, 0x55),
             tl_work_area_bar: Color32::from_rgb(0x5c, 0x5c, 0x5c),
+            layer_bar_edge: Color32::TRANSPARENT,
             expr_bg: Color32::from_rgb(0x1a, 0x1a, 0x1a),
             expr_text: Color32::from_rgb(0xe8, 0x7c, 0x5c),
             labels: default_labels(),
@@ -253,6 +256,7 @@ impl Tokens {
                 fx_header_active: Color32::from_rgb(0x1c, 0x2b, 0x47),
                 tl_graph_selected: Color32::from_rgb(0x29, 0x29, 0x29),
                 switch_well: Color32::from_rgb(0x11, 0x11, 0x11),
+                layer_bar_edge: Color32::from_white_alpha(40),
                 expr_bg: Color32::from_rgb(0x11, 0x11, 0x11),
                 // Lighter than Dark's: names and values with an expression show on a selected row too.
                 expr_text: Color32::from_rgb(0xf0, 0x8f, 0x72),

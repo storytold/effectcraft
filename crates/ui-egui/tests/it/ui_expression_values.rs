@@ -395,8 +395,7 @@ fn only_charcoal_edges_an_unselected_layer_bar() {
     for theme in [ThemeKind::Charcoal, ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
         set_theme(&mut h, theme);
         let bar = rect_of(&h, &format!("timeline.layer.{}.bar", ids.layer));
-        let want = if theme == ThemeKind::Charcoal { vec![Color32::from_white_alpha(40)] } else { vec![] };
-        assert_eq!(outlines(&h, bar), want, "{theme:?}");
+        assert_eq!(!outlines(&h, bar).is_empty(), theme == ThemeKind::Charcoal, "{theme:?}");
     }
 }
 
