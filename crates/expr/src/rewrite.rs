@@ -557,24 +557,38 @@ fn assignment_end(items: &[Item], i: usize) -> usize {
 
 /// Does the item at `j` of a right-hand side start a statement because it is on a new line
 /// (automatic semicolon insertion)? Only when a value ends before the line break and the item
-/// cannot continue it: an operator, a `.`, a `(` or a `[` does. After a `yield` every line break
-/// ends the statement. (`of` is a name here: a loop's comes in no assignment.)
+/// cannot continue it: an operator, a `.`, a `(` or a `[` does, but no `(` or `[` continues `i++`,
+/// and nothing a `yield`.
 fn starts_new_line_statement(items: &[Item], j: usize) -> bool {
-    let (Some(it), Some(prev)) = (items.get(j), j.checked_sub(1)) else { return false };
+    let (Some(it), Some(k)) = (items.get(j), j.checked_sub(1)) else { return false };
     if !it.nl() {
         return false;
     }
-    let (value, yields) = match items[prev].tok() {
-        Some(t) if t.kind == Kind::Ident && names_a_member(items, prev) => (true, false),
-        Some(t) => (ends_value(t) || t.is_kw(&["of"]), t.is_kw(&["yield"])),
-        None => (true, false),
-    };
-    yields
-        || (value
-            && match it {
-                Item::Tok(t) => starts_statement(t) || t.is_kw(&["of"]),
-                Item::Group { open, .. } => open.is("{"),
-            })
+    let is_update = |k: usize| items[k].is("++") || items[k].is("--");
+    let postfix = is_update(k) && !items[k].nl() && k.checked_sub(1).is_some_and(|b| !is_update(b) && ends_operand(items, b));
+    if postfix {
+        return starts_afresh(it) || matches!(it.group(), Some("(" | "["));
+    }
+    let yields = items[k].tok().is_some_and(|t| t.is_kw(&["yield"])) && !names_a_member(items, k);
+    yields || (!is_update(k) && ends_operand(items, k) && starts_afresh(it))
+}
+
+/// Does the item at `k` (no `++` or `--`) end a value? (`of` is a name here: a loop's comes in no
+/// assignment.)
+fn ends_operand(items: &[Item], k: usize) -> bool {
+    match items[k].tok() {
+        Some(t) if t.kind == Kind::Ident && names_a_member(items, k) => true,
+        Some(t) => (ends_value(t) && !t.is_kw(&["function"])) || t.is_kw(&["of"]),
+        None => true,
+    }
+}
+
+/// Can an item after a value and a line break only start a new statement?
+fn starts_afresh(it: &Item) -> bool {
+    match it {
+        Item::Tok(t) => starts_statement(t) || t.is_kw(&["of"]),
+        Item::Group { open, .. } => open.is("{"),
+    }
 }
 
 /// Is the item at `j` a member's name (`a.x`, `a?.x`, `this.#x`)?
@@ -613,6 +627,10 @@ fn rewrite_seq(items: &[Item], stmts: bool) -> String {
                 let target = compound_assignment_target(items, i, j);
                 out.push_str(&p.ws);
                 out.push_str(&format!("{target} ={}{h}({target}, ({rhs}))", op.ws));
+                // The call must not take the next line as its own (`x += i++⏎(2)`).
+                if items.get(end).is_some_and(|it| !(it.is(";") || it.is(",") || it.is(":") || starts_afresh(it))) {
+                    out.push(';');
+                }
                 i = end;
                 continue;
             }
@@ -728,7 +746,7 @@ fn ends_value(t: &Tok) -> bool {
 fn starts_statement(t: &Tok) -> bool {
     match t.kind {
         Kind::Num | Kind::Str => true,
-        Kind::Ident => !t.is_kw(&["in", "instanceof", "of"]),
+        Kind::Ident => !t.is_kw(&["in", "instanceof", "of", "extends"]),
         Kind::Punct => matches!(t.text.as_str(), "{" | "!" | "~" | "++" | "--"),
         Kind::Template | Kind::Regex => false,
     }
@@ -1037,7 +1055,16 @@ mod tests {
             assert_eq!(n(&rewrite(&format!("x += o.in\n{next}"))), n(&format!("x = __add(x, (o.in))\n{next}")), "{next}");
         }
         // Every line break ends a `yield`.
-        assert_eq!(n(&rewrite("function* g() { x += yield\n(2) }")), n("function* g() { x = __add(x, (yield))\n(2) }"));
+        assert_eq!(n(&rewrite("function* g() { x += yield\n(2) }")), n("function* g() { x = __add(x, (yield));\n(2) }"));
+        assert_eq!(n(&rewrite("function* g() { x += yield\n- y }")), n("function* g() { x = __add(x, (yield));\n__neg(y) }"));
+        // A `(` or `[` does not continue `i++`, but it does continue a name; a `++` may come before one.
+        assert_eq!(n(&rewrite("x += i++\n(2)")), n("x = __add(x, (i++));\n(2)"));
+        assert_eq!(n(&rewrite("x += i--\n[0]")), n("x = __add(x, (i--));\n[0]"));
+        assert_eq!(n(&rewrite("x += a\n(2)")), n("x = __add(x, (a\n(2)))"));
+        assert_eq!(n(&rewrite("x += ++\ni")), n("x = __add(x, (++\ni))"));
+        // Nor does a function's or a class's header end at a line break.
+        assert_eq!(n(&rewrite("x += function\nf(a){ return a }(4)")), n("x = __add(x, (function\nf(a){ return a }(4)))"));
+        assert_eq!(n(&rewrite("x += class C\nextends B\n{ m() {} }")), n("x = __add(x, (class C\nextends B\n{ m() {} }))"));
     }
 
     #[test]
