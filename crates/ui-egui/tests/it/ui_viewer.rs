@@ -3251,7 +3251,7 @@ fn a_recording_ends_when_its_comp_is_closed() {
 /// A selected pin deleted during a recording (by a script or agent), or turned into one that records
 /// no motion, is left out: the dragged pin is still recorded. Without the dragged pin nothing is,
 /// nor when the release is missed (the next press ends it), nor in a copy of the project opened
-/// meanwhile. The current time goes back each time.
+/// meanwhile. The current time goes back each time, but not the copy's own.
 #[test]
 fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
     for case in ["other deleted", "other starch", "dragged deleted", "release missed", "missed, then pressed", "copy opened"] {
@@ -3273,6 +3273,7 @@ fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
             h.step();
         }
         assert_ne!(h.state().session.time(), began, "recording");
+        let mut opened = began;
         let s = &mut h.state_mut().session;
         if case == "other starch" {
             let l = s.active_comp().unwrap().layer(LayerId(id)).unwrap();
@@ -3282,7 +3283,9 @@ fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
         } else if case == "copy opened" {
             let copy = std::env::temp_dir().join(format!("effectcraft-puppet-recording-{}.ecproj", std::process::id()));
             s.execute("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+            opened = s.time();
             s.execute("file.open", json!({"path": copy.to_string_lossy()})).unwrap();
+            s.set_time(opened);
             std::fs::remove_file(copy).unwrap();
             assert!(s.active_comp().unwrap().layer(LayerId(id)).unwrap().props.find_group(lead).is_some(), "the same ids");
         } else if case.ends_with("deleted") {
@@ -3308,7 +3311,7 @@ fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
             let button = if case == "release missed" { egui::PointerButton::Middle } else { egui::PointerButton::Primary };
             drag_with(&mut h, button, end + vec2(0.0, 90.0), end + vec2(40.0, 110.0));
         }
-        assert_eq!(h.state().session.time(), began, "{case}: status {}", h.state().ui.status);
+        assert_eq!(h.state().session.time(), opened, "{case}: status {}", h.state().ui.status);
         if missed || matches!(case, "dragged deleted" | "copy opened") {
             assert_eq!(pin_keys(&h, id, other).1.len(), 1, "{case}: nothing recorded");
         } else {

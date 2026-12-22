@@ -764,7 +764,9 @@ fn record_pin(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(st.selected_keys.len())
     })?;
     // The current time returns to where recording began.
-    s.set_time_of(cid, start);
+    let edited = super::text_edit::active_editor_snapshot(s);
+    s.state.times.insert(cid, start);
+    super::text_edit::after_external_change(s, edited.as_ref());
     let end = fr.tick_of((f0 + nframes).min(end_frame));
     Ok(json!({"keys": n, "start": start.seconds(), "end": end.seconds(), "frames": nframes + 1}))
 }

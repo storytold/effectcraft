@@ -1357,9 +1357,11 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
 }
 
 /// Forget the gesture in progress. The current times a recording ran along with go back, whether it
-/// was recorded, refused or dropped.
+/// was recorded, refused or dropped, but not in another project opened since.
 fn end_gesture(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id) {
-    if let Some(Gesture::PuppetRecord { moved, .. }) = ui.data(|d| d.get_temp(gid)) {
+    if let Some(Gesture::PuppetRecord { epoch, moved, .. }) = ui.data(|d| d.get_temp(gid))
+        && epoch == app.session.script_ui.project_epoch
+    {
         app.session.restore_times(&moved);
     }
     ui.data_mut(|d| d.remove::<Gesture>(gid));
