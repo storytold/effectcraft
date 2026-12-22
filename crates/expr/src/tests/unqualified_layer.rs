@@ -37,7 +37,9 @@ fn camera_and_light_options_work_without_this_layer() {
     assert_eq!(on(cam, "cameraOption.zoom"), Ok(640.0));
     assert_eq!(on(lamp, "lightOption.intensity"), Ok(75.0));
     // A layer without the group says so, as `thisLayer.cameraOption` does.
-    assert_eq!(on(f.a, "cameraOption.zoom"), on(f.a, "thisLayer.cameraOption.zoom"));
+    let missing = on(f.a, "cameraOption.zoom");
+    assert!(missing.as_ref().is_err_and(|e| e.contains("cameraOptions")), "{missing:?}");
+    assert_eq!(missing, on(f.a, "thisLayer.cameraOption.zoom"));
 }
 
 /// Before they were names of their own, these could only be an expression's variables; they still
