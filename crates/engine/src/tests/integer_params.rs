@@ -23,11 +23,13 @@ fn undo_steps(s: &Session) -> usize {
     s.history.undo.len()
 }
 
-/// The invalid-parameters message of a refused call, which must name the command and the key.
+/// The invalid-parameters message of a refused call, which must name the command and the key. The
+/// command itself must refuse it, not the check for unknown keys that runs before it.
 fn refused(s: &mut Session, id: &str, params: Value, key: &str) -> String {
     match s.execute_checked(id, params.clone()) {
         Err(EngineError::BadParams { cmd, msg }) => {
             assert_eq!(cmd, id, "{params}");
+            assert!(!msg.starts_with("unknown parameter"), "{id} {params} never reached the command: {msg}");
             assert!(msg.contains(&format!("`{key}`")), "{id} {params}: {msg}");
             msg
         }
@@ -259,15 +261,21 @@ fn a_refused_key_transform_does_not_replace_the_active_gesture() {
     assert_eq!(prop.keys[0].value.as_f64(), 55.0);
 }
 
+/// `file.import` refuses the `index` in its own reader. `index` is not a key its params doc
+/// declares, so `execute_checked` would refuse any value as unknown before the command ran.
+fn import_refuses_the_index(s: &mut Session, params: Value) {
+    match s.execute("file.import", params.clone()) {
+        Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == "file.import" && msg.starts_with("index: "), "{params}: {cmd}: {msg}"),
+        other => panic!("{params} should be refused: {other:?}"),
+    }
+}
+
 #[test]
 fn import_into_the_comp_refuses_an_unreadable_index_before_importing() {
     let (mut s, _) = project();
+    s.importer = Some(std::sync::Arc::new(MockImporter));
     let items = s.project.items.len();
-    let params = json!({"paths": ["missing.png"], "addToComp": true, "index": 2.5});
-    match s.execute("file.import", params) {
-        Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == "file.import" && msg.contains("index"), "{cmd}: {msg}"),
-        other => panic!("should be refused: {other:?}"),
-    }
+    import_refuses_the_index(&mut s, json!({"paths": ["mock.mov"], "addToComp": true, "index": 2.5}));
     assert_eq!(s.project.items.len(), items, "nothing was imported");
 }
 
@@ -326,7 +334,7 @@ fn import_into_a_new_comp_does_not_read_the_index() {
     s.execute("file.import", call(true)).unwrap();
     assert_ne!(s.active_comp_id(), comp, "the footage went into a comp of its own");
     let items = s.project.items.len();
-    refused(&mut s, "file.import", call(false), "index");
+    import_refuses_the_index(&mut s, call(false));
     assert_eq!(s.project.items.len(), items, "nothing was imported");
 }
 
@@ -334,9 +342,10 @@ fn import_into_a_new_comp_does_not_read_the_index() {
 #[test]
 fn import_page_beyond_u32_is_refused_not_wrapped() {
     let (mut s, _) = project();
+    s.importer = Some(std::sync::Arc::new(MockImporter));
     let items = s.project.items.len();
     for page in [json!(4294967297u64), json!(4294967297.0), json!(1e30), json!(0), json!(2.5)] {
-        match s.execute("file.import", json!({"paths": ["missing.png"], "page": page})) {
+        match s.execute("file.import", json!({"paths": ["mock.mov"], "page": page})) {
             Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == "file.import" && msg.contains("page"), "{page}: {msg}"),
             other => panic!("{page} should be refused: {other:?}"),
         }
@@ -351,14 +360,16 @@ fn footage_item_ids_are_refused_not_dropped() {
     let (mut s, _) = project();
     let item = s.active_comp_id().unwrap().0;
     for (key, value) in [("items", json!([2.5, item])), ("items", json!([item, null])), ("item", json!(2.5)), ("item", json!("2")), ("item", json!(true))] {
-        let mut params = json!({"color": "#336699"});
+        // Replace with Solid declares `item` only; Reload Footage reads a list too.
+        let (command, mut params) = if key == "items" { ("file.reloadFootage", json!({})) } else { ("file.replaceWithSolid", json!({"color": "#336699"})) };
         params[key] = value;
-        refused(&mut s, "file.replaceWithSolid", params, key);
+        refused(&mut s, command, params, key);
     }
     // Written as a double, the id is the item: it is a comp, so not a file, not an unreadable id.
     for params in [json!({"item": item as f64}), json!({"items": [item as f64]})] {
-        match s.execute_checked("file.revealInFinder", params) {
-            Err(EngineError::BadParams { msg, .. }) => assert!(!msg.contains("whole number"), "{msg}"),
+        // `execute`: the command declares `item` only, and reads `items` too.
+        match s.execute("file.revealInFinder", params) {
+            Err(EngineError::BadParams { msg, .. }) => assert!(msg.contains("not a file"), "{msg}"),
             other => panic!("{other:?}"),
         }
     }
@@ -475,19 +486,24 @@ fn project_item_ids_never_fall_back_to_the_selection() {
     let other = s.execute("file.import", json!({"paths": ["b.mov"]})).unwrap()["items"][0].as_u64().unwrap();
     s.state.project_selection = vec![ItemId(other)];
     let before = s.project.clone();
-    for (id, params) in [
-        ("project.rename", json!({"item": 2.5, "name": "x"})),
-        ("project.rename", json!({"item": true, "name": "x"})),
-        ("project.delete", json!({"items": other})),
-        ("project.setComment", json!({"items": 2.5, "comment": "x"})),
-        ("project.select", json!({"items": clip})),
-        ("footage.open", json!({"item": true})),
-        ("item.metadata", json!({"item": 2.5})),
-        ("layer.addItem", json!({"item": true})),
-        ("layer.replaceSource", json!({"item": true})),
-        ("layer.newModel", json!({"item": true})),
+    let not_an_id = "`item` is a whole number";
+    let not_a_list = "`items` is a list";
+    for (id, params, why) in [
+        ("project.rename", json!({"item": 2.5, "name": "x"}), "no project item 2.5"),
+        ("project.rename", json!({"item": true, "name": "x"}), "no project item true"),
+        ("project.delete", json!({"items": other}), not_a_list),
+        ("project.setComment", json!({"items": 2.5, "comment": "x"}), not_a_list),
+        ("project.select", json!({"items": clip}), not_a_list),
+        ("footage.open", json!({"item": true}), not_an_id),
+        ("item.metadata", json!({"item": 2.5}), not_an_id),
+        ("layer.addItem", json!({"item": true}), not_an_id),
+        ("layer.replaceSource", json!({"item": true}), not_an_id),
+        ("layer.newModel", json!({"item": true}), not_an_id),
     ] {
-        assert!(s.execute(id, params.clone()).is_err(), "{id} {params}");
+        match s.execute(id, params.clone()) {
+            Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == id && msg.contains(why), "{id} {params}: {cmd}: {msg}"),
+            other => panic!("{id} {params} should be refused: {other:?}"),
+        }
         assert_eq!(s.project, before, "{id} {params}");
         assert_eq!(s.state.project_selection, [ItemId(other)], "{id} {params}");
     }
