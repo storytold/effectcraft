@@ -67,7 +67,20 @@ Commands (CLI, MCP, control channel):
   without input or edits, the viewer renders the work area into the RAM preview in the
   background, from the current time on, until it is cached or the budget is full. On by default,
   as in After Effects, so the first playback of a comp left alone for a second is already cached
+- `previews.onlyCacheActiveComp`: Only Cache Active Composition (on by default): background
+  caching and playback prefetch focus on the active composition, and passive viewers wait while
+  it plays. Switching tabs keeps the frames already cached, drops the previous tab's queued
+  non-urgent frames (background and look-ahead prefetch), and calls off its running non-urgent
+  local renders, so an inactive tab no longer slows the active preview. Off: switching tabs lets
+  already-queued frames finish rendering, keeps queued idle frames ahead of the playhead, and
+  lets passive viewers keep updating during playback
 - `previews.fastPreviews`: Fast Previews (Draft 3D, Faster Effects)
+- `previews.freezePropertyValuesDuringPlayback`: Freeze Property Values During Playback. Off
+  by default. Holds the Timeline, Properties, Effect Controls and Essential Graphics readouts during preview;
+  active controls remain live, and stopping or editing the project refreshes them. The viewer,
+  expressions used for rendering and engine commands keep their normal time. Project panel
+  composition thumbnails automatically hold their last image during video preview and catch up
+  after stopping, independently of this preference.
 - `appearance.appearanceMode`: Appearance Mode (`auto` / `dark` / `light`). `auto` (Sync with System) follows the operating system's light or dark appearance while the app runs: on Linux the desktop app reads the XDG desktop portal (`org.freedesktop.appearance` `color-scheme`) once and then listens for its `SettingChanged` signal on a worker thread, repainting only when the value changes (nothing polls); `gsettings` runs at most once at start-up, by absolute path, when the portal gives no answer. Elsewhere it uses what the window system reports. With no answer it shows the dark theme. New installs stay `dark`; Sync with System is opt-in. The Tools bar's appearance button (a monitor, sun or moon) cycles Sync with System, Light and Dark (`view.theme.toggle`, Next Appearance Mode).
 - `appearance.darkTheme`: Dark Theme (`dark` / `darker`), shown in dark appearance
 - `appearance.lightTheme`: Light Theme (`light`), shown in light appearance. Settings ▸ Appearance shows the mode above a light and a dark theme card, each with a preview of the EffectCraft window in that theme.
@@ -77,6 +90,9 @@ Commands (CLI, MCP, control channel):
 - `appearance.uiScale`: UI Scale, the size of the whole interface (any whole percentage from
   75 to 200, on top of the display's own scaling), dragged or typed; it applies as soon as it is
   dragged or entered
+- `appearance.quickApplyAtPointer`: Open Quick Apply Near the Pointer. Off by default. When enabled,
+  Edit ▸ Quick Apply opens a compact search bar just above the pointer. Type to see matches, use Up
+  and Down to select, and press Enter to apply the selected result or Escape to close the bar.
 - `appearance.useLabelColorForHandles`: Use Label Color for Layer Handles and Paths
 - `grids.gridColor`: Color
 - `grids.gridSpacing`: Gridline Every
@@ -129,8 +145,9 @@ Commands (CLI, MCP, control channel):
 - `threeD.defaultRenderer`: Default 3D Renderer
 - `labels.N.name` / `labels.N.color`: the 16 label names and colours, used by the Label menu,
   the timeline, project panel, render queue and viewer handles
-- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) and Motion
-  Blur switches limit the layers of the nested comp (viewer, Render Queue, `render`)
+- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) switch limits
+  the layers of the nested comp, and a nested comp follows the Enable Motion Blur switch of the
+  comp it is rendered in instead of its own (viewer, Render Queue, `render`)
 - `general.preserveConstantVertexCount`: adding or deleting mask / shape path vertices at one
   keyframe does the same on every other keyframe (added vertices split the matching segment)
 - `general.syncTimeRelatedItems`: moving the current time moves it in the comps nested in this
@@ -143,6 +160,8 @@ Commands (CLI, MCP, control channel):
 - `composition.motionPath`, `composition.motionPathSeconds`, `composition.motionPathKeyframes`:
   how much of a position motion path the viewer draws (all, none, N seconds or N keyframes
   around the current time)
+- `composition.moveEntireMotionPath` (off): dragging a layer with the Selection tool moves
+  all its Position keys together. Dragging a visible path key still edits that key.
 - `previews.showInternalWireframes`: outlines of the layers inside a selected collapsed precomp
 - `previews.zoomQuality`: Faster = nearest-neighbour viewer scaling, More Accurate = averaged
   (bilinear, mipmapped) when the frame is shown below 100 %; magnified frames show their pixels as
@@ -151,7 +170,6 @@ Commands (CLI, MCP, control channel):
 - `appearance.useLabelColorForTabs`: Composition / Timeline tabs show the comp's label colour,
   Effect Controls / Properties the layer's
 - `appearance.cycleMaskColors`: new masks cycle through the mask colours (off: all the first)
-- `appearance.useGradients`: soft gradient on panel tab strips
 - `appearance.inWindowMenuBarMac`: on macOS, draw the menu bar inside the window instead of the
   native menu bar
 - `grids.gridStyle`, `grids.guideStyle`: lines, dashed lines or dots (grid, proportional grid,
@@ -177,6 +195,11 @@ Commands (CLI, MCP, control channel):
 - `import.unlabeledAlpha`: alpha of TGA / TIFF / movie footage (Ask opens Interpret Footage;
   Guess takes premultiplied for movies, straight for stills)
 - `import.dragImportAs`: layered files dropped on the window import as footage or a comp
+- `import.systemFileDialog`: File ▸ Import ▸ File… and Multiple Files… open the system's file
+  dialog, and numbered stills ask about the sequence options after the pick; off (the default),
+  they open EffectCraft's import file browser with the options below the file list (desktop)
+- `import.collapseSequences`: the import file browser's Collapse Sequences option, each run of
+  numbered stills listed as one entry with its frame range (off at first, remembered from the browser)
 - `export.defaultOutputFolder`: where relative Render Queue outputs go
 - `export.segmentSequences`, `export.segmentSequenceFiles`: sequences split into numbered
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into
@@ -247,17 +270,20 @@ Commands (CLI, MCP, control channel):
 - `video.enableOutput`, `video.device`, `video.outputDuringPlayback`, `video.mirrorOnMonitor`,
   `video.disableWhenBackground`: Video Preview, a second window (or full screen on the display
   it is on) showing the composition frame, Mercury Transmit-style
+- `video.windowPosition`: where the Video Preview window last was (`[x, y]`, its outer top-left
+  in points; empty until it is first shown), saved when it moves so it reopens, and goes full
+  screen, on the same monitor
 - `threeD.showReferenceAxes`: world X/Y/Z axes in the viewer corner of comps with 3D layers
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
-- `scripting.allowScriptsWriteFiles`: the scripting file / network gate (and `File.execute()`)
-- `scripting.warnExecutingFiles`: `File.execute()` asks before opening a file
-- `scripting.editorFontSize`, `scripting.syntaxHighlighting`, `scripting.lineNumbers`,
-  `scripting.autoComplete` (Tab accepts), `scripting.bracketMatching`, `scripting.wordWrap`:
-  the Timeline's expression editor
-- `scripting.errorBanner`: a banner along the bottom of the Composition panel names the first
-  failing expression (click: reveal it)
+- `scripting.allowScriptsWriteFiles` (off): the scripting file / network gate, including `File.execute()`.
+- `scripting.warnExecutingFiles` (on): `File.execute()` asks before opening a file.
+- `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),
+  `scripting.autoComplete` (on, Tab accepts), `scripting.bracketMatching` (on), and `scripting.wordWrap` (off)
+  control the Timeline's expression editor.
+- `scripting.errorBanner` (on) shows an error message with the property, layer and composition names along the bottom of the Composition panel. Click the message to reveal the expression in the Timeline.
+  Click the banner to reveal it.
 - `roto.model` (Settings ▸ Roto Brush): the segmentation model Roto Brush 2.0 / 3.0 use,
   `classical` (built in) or `mobilesam` (once installed). The page lists every registered model
   with its authors, licence, size, source and status, with Download, Install from File… and
@@ -276,7 +302,7 @@ step with the schema.
   web; there is no pure-Rust way to open the system colour panels.
 - `composition.hardwareAcceleratePanels`: the Composition, Layer and Footage panels are always
   drawn by the GPU (egui on wgpu).
-- `scripting.enableJsDebugger`: the JavaScript engine has no step debugger; script errors report
+- `scripting.enableJsDebugger` (off): the JavaScript engine has no step debugger; script errors report
   their file and line in the Script Console.
 
 Effect Controls uses compact, fixed 20 pt parameter rows, as After Effects does: each group level is indented beneath its effect, sibling names and values align, and a gap separates effects. The timeline keeps its fixed 19 pt rows. Both follow the whole-interface UI Scale.
@@ -319,6 +345,27 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   Untitled projects go to the custom folder, or to `EffectCraft Auto-Save` in the config directory.
 - Every project and auto-save write is atomic: a temporary file is written and flushed, then
   renamed over the target, so a crash mid-write leaves the previous file intact.
+- On Linux and macOS a save keeps the file's mode. When a save replaces an existing file, the
+  temporary file is readable by its owner only until it has that file's mode, so a private project
+  is never written into a more open file; if the file system refuses the mode, the save goes on
+  with the owner-only file. The new file also gets the old file's group when that is allowed; when it
+  isn't, the old group's access bits are not copied, so another group never reads what only the old
+  group could. A new file gets the usual default mode.
+- A project save through a symbolic link replaces the file the link points to, with the temporary
+  file next to that file, and the link stays. A link to a file that doesn't exist is an error, and
+  nothing is written. A chain is followed up to the operating system's own limit (40 links on
+  Linux, 32 on macOS and FreeBSD); a longer chain is an error. Settings, auto-saves and caches
+  don't follow links. File ▸ Save refuses to write, and writes nothing, when the project's path
+  now leads to another file than the one it was opened from or last saved to (a link pointed
+  elsewhere, or put where the file was); File ▸ Save As to that path writes the file it now leads
+  to. A link pointed elsewhere while the project is being written is an error that names the file
+  the project went to, and the project stays unsaved. An export, Save a Copy or Collect Files is refused onto the project's path, the file it
+  leads to, every link on the way, and the file it led to when the project was opened or last
+  saved.
+- A project opened, imported or used as the New Project template through a symbolic link takes its
+  relative footage paths, and looks for footage moved with it, from the folder of the file the link
+  points to, not the link's folder, so a save through the link keeps them pointing at the same
+  files.
 - The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
   A save by another process reloads the project into the running session once it has no unsaved
   changes or active render; otherwise the status line asks for File ▸ Revert. Auto-save keeps

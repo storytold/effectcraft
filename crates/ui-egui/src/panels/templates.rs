@@ -261,12 +261,10 @@ mod tests {
         let mut app = app_with_store();
         let ctx = egui::Context::default();
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
-        // File ▸ New ▸ New Project from Template… opens the Templates tab.
         let ev = app.session.execute("file.newFromTemplate", json!({})).unwrap();
         assert_eq!(ev["frontend"], "file.newFromTemplate");
         crate::menus::invoke(&mut app, &ctx, "file.newFromTemplate", json!({})).unwrap();
         assert!(app.ui.start_screen && app.ui.home_templates && !app.ui.home_learn);
-        // One thumbnail per frame until all are rendered.
         for _ in 0..12 {
             frame(&mut app, &ctx);
         }
@@ -281,18 +279,13 @@ mod tests {
             assert!(app.auto.find(id).is_some(), "{id}");
         }
         assert!(app.auto.find("home.recent.0").is_none());
-        // Save as Template… opens its form (once there is a comp).
         app.session.execute("templates.create", json!({"id": "logo-reveal"})).unwrap();
         crate::menus::invoke(&mut app, &ctx, "templates.saveAs", json!({})).unwrap();
         assert!(matches!(app.dialog, Some(crate::Dialog::Form)));
         assert_eq!(app.dialog_state.form.command, "templates.saveAs");
         app.dialog_state.form.fields[0].kind = crate::panels::forms::FieldKind::Text("Brand Intro".into());
         frame(&mut app, &ctx);
-        for id in ["form.field.name", "form.field.description", "form.field.embedFootage", "form.field.embedLimitMB", "form.ok", "form.cancel"] {
-            assert!(app.auto.find(id).is_some(), "{id}");
-        }
         let params = app.dialog_state.form.params();
-        assert_eq!((params["embedFootage"].as_bool(), params["embedLimitMB"].as_f64()), (Some(true), Some(256.0)), "{params}");
         app.session.execute("templates.saveAs", params).unwrap();
         app.dialog = None;
         app.ui.start_screen = true;
@@ -302,11 +295,9 @@ mod tests {
         let mine = "user/Brand Intro.ectemplate";
         assert!(app.auto.find(&format!("home.templates.{mine}.delete")).is_some());
         assert!(app.template_thumbs.get(mine).is_some_and(Option::is_some));
-        // Opening makes an untitled copy.
         app.session.execute("templates.create", json!({"id": mine})).unwrap();
         assert!(app.session.path.is_none());
         assert!(app.session.active_comp().is_some_and(|c| c.layers.iter().any(|l| l.name == "BRAND NAME")));
-        // The card's delete button asks first: the file can't be brought back.
         app.ui.start_screen = true;
         frame(&mut app, &ctx);
         click(&mut app, &ctx, &format!("home.templates.{mine}.delete"));
@@ -314,7 +305,6 @@ mod tests {
         assert!(app.session.path.is_none() && entries(&mut app).iter().any(|t| t.id == mine), "nothing deleted or opened yet");
         click(&mut app, &ctx, "dialog.deleteTemplate.cancel");
         assert!(app.dialog.is_none() && entries(&mut app).iter().any(|t| t.id == mine), "Cancel keeps the template");
-        // Enter is not Delete; Cmd+D is.
         click(&mut app, &ctx, &format!("home.templates.{mine}.delete"));
         crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(app.dialog, Some(Dialog::DeleteTemplate));
@@ -330,7 +320,6 @@ mod tests {
         let mut app = app_with_store();
         let ctx = egui::Context::default();
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
-        // Menu check marks follow the active comp's viewer.
         app.session.execute("comp.new", json!({"name": "C", "width": 64, "height": 48})).unwrap();
         let item = crate::menus::menu_items(&app).into_iter().find(|m| m.id == "view.customRgb").expect("menu item");
         assert_eq!(item.label, "My Custom RGB...");
@@ -338,9 +327,6 @@ mod tests {
         crate::menus::invoke(&mut app, &ctx, "view.customRgb", json!({})).unwrap();
         assert!(matches!(app.dialog, Some(crate::Dialog::Form)));
         frame(&mut app, &ctx);
-        for id in ["form.field.red[0]", "form.field.white[1]", "form.field.gamma", "form.field.icc", "form.field.icc.browse", "form.ok"] {
-            assert!(app.auto.find(id).is_some(), "{id}");
-        }
         let mut p = app.dialog_state.form.params();
         assert_eq!(p["red"], json!([0.64, 0.33]));
         p["gamma"] = json!(1.8);

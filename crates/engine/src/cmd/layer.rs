@@ -10,11 +10,14 @@ use effectcraft_project::{
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut, layer_p, layers_or, layers_p, merge_p, resolve_layer, str_p, unlocked};
+use super::{
+    CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, int_p, item_p, layer_mut, layer_p, layers_or, layers_p, merge_p, resolve_layer, str_p, uint_p,
+    unlocked, whole_u64,
+};
 use crate::{EngineError, Result, Session, cmd};
 
 mod contents;
-mod create;
+pub(crate) mod create;
 mod parent;
 mod replace;
 mod select;
@@ -22,14 +25,15 @@ mod switches;
 mod timing;
 mod transform;
 
+pub(super) use contents::default_shape_item;
 use contents::{add_mask, add_shape_item, mask_props, set_text};
 use create::{add_item, new_adjustment, new_null, new_shape, new_solid, new_text};
 pub(crate) use create::{color_p, fit_span, index_p, insert_layer, insert_layer_at, new_layer_span, place, position_p, show_span};
 pub(crate) use parent::parent_fixes;
 use parent::set_parent;
 use replace::{has_replace_source, replace_source};
-pub(crate) use select::select_only;
 use select::{select, select_next, select_prev, select_step};
+pub(crate) use select::{select_layers, select_only, set_layers};
 use switches::{blend, rename, set_comment, set_switch, track_matte};
 use timing::{arrange, move_frames, precompose, slip, timing, unprecompose};
 use transform::{has_layer_settings, layer_settings, transform_op};
@@ -97,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Layers",
             [],
             None,
-            "{layers: [id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
+            "{layers: [id|@id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?, keepProperties? (selected property rows stay, except on a layer toggled off)}",
             has_comp,
             select
         ),
@@ -207,11 +211,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Mask",
             ["Layer", "Mask"],
             Some("Cmd+Shift+N"),
-            "{layer?, shape?: rect|ellipse|rounded|polygon|star, rect? [x,y,w,h] (layer space; a polygon or star fits its width), roundness? (a rounded rectangle's corner radius in px; default 20), mode?}",
+            "{layer?, shape?: rect|ellipse|rounded|polygon|star, rect? [x,y,w,h] (layer space; a polygon or star fits its width), fitToLayer? (use the full image or video layer bounds instead of rect), roundness? (a rounded rectangle's corner radius in px; default 20), mode?}",
             has_layers,
             add_mask
         ),
-        cmd!("layer.setMask", "Mask Mode", [], None, "{layer?, mask: index|uid|name, mode?, inverted?}", has_layers, mask_props),
+        cmd!("layer.setMask", "Mask Mode", [], None, "{layer?, mask: index|uid|@uid|name, mode?, inverted?}", has_layers, mask_props),
         cmd!(
             "layer.addShapeItem",
             "Add (Shape)",
@@ -235,12 +239,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform",
             ["Layer", "Transform"],
             None,
-            "{layers?, op: reset|center|fit|fitWidth|fitHeight|flipH|flipV}",
+            "{layer?, layers?, op: reset|center|fit|fitWidth|fitHeight|flipH|flipV|offsetPosition, delta? [x,y,z] (offsetPosition translates Position and every key in parent space), merge?}",
             has_layers,
             transform_op
         ),
     ]
 }
-
-#[allow(dead_code)]
-fn unused(_: &Comp) {}

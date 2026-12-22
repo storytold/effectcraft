@@ -7,7 +7,16 @@
 //!   survive in 32 bpc. 16 bpc uses After Effects' 0..32768 range.
 //! * **Working space** (colour management). Footage is converted from its colour profile (its
 //!   metadata, else sRGB) into the working space; the top-level comp output is converted from
-//!   the working space to the sRGB display. Without a working space nothing is converted.
+//!   the working space to the sRGB display. Without a working space nothing is converted, but
+//!   HLG footage for SDR (below).
+//! * **HLG footage for SDR** (Interpret Footage ▸ Tone Map HDR to SDR, on for HLG imports):
+//!   for an SDR output, Rec. 2100 HLG footage is converted as an SDR display shows it, with HLG
+//!   100% at SDR white ([`Conversion::hlg_to_sdr`]), unless Preserve RGB passes its values through
+//!   unconverted ([`Footage::tone_map_hdr_applies`]). Otherwise, without a working space it always
+//!   is, into the Working Gamma's encoding (its values would otherwise be used as if they were
+//!   sRGB): nothing converts to the output space then, so that has no effect. With one it is
+//!   converted into the working space while the working and output spaces are SDR; an HDR one
+//!   (Rec. 2100 PQ or HLG) keeps the scene-light conversion.
 //! * **Linearize Working Space**: the working space is linear light, so sources (footage and
 //!   the colours of solids, text and shapes, which are authored in the working space's encoding)
 //!   are linearised before masks and effects, and everything runs in linear.
@@ -60,22 +69,38 @@ impl Pipe {
 
     /// The space whose curve encodes working-space pixels (unmanaged: the Working Gamma's, sRGB
     /// at 2.2 and Rec. 709's pure 2.4 power curve at 2.4).
-    fn curve(&self) -> ColorSpace {
+    pub(crate) fn curve(&self) -> ColorSpace {
         self.space.unwrap_or(if self.gamma24 { ColorSpace::Rec709 } else { ColorSpace::Srgb })
     }
 
     /// The space Interpret As Linear Light encodes footage `f` in: its colour profile, else sRGB
     /// (managed; the working space converts from there) or the Working Gamma's curve (unmanaged).
+    /// Unmanaged, a linear profile read from the file (an ACES EXR) is ignored too: with no
+    /// working space to convert from it, its curve would leave linear values in the
+    /// gamma-encoded composition. One assigned in Interpret Footage still applies, as it did.
     pub fn linear_footage_space(&self, f: &Footage) -> ColorSpace {
-        f.color_profile.unwrap_or(if self.space.is_some() { ColorSpace::Srgb } else { self.curve() })
+        let profile = f.color_profile.filter(|_| self.space.is_some() || !f.detected_linear_profile());
+        profile.unwrap_or(if self.space.is_some() { ColorSpace::Srgb } else { self.curve() })
     }
 
     /// How float footage `f` (OpenEXR, float TIFF; linear light) is decoded: as stored when
     /// Interpret As Linear Light encodes it afterwards (once, with
-    /// [`Pipe::linear_footage_space`]), else with the Working Gamma's curve when unmanaged and
-    /// the sRGB curve otherwise (the working space converts from there).
+    /// [`Pipe::linear_footage_space`]), or when a managed project converts it from a linear colour
+    /// profile read from the file (ACEScg, ACES2065-1: its values already are that space's); back
+    /// into its HLG or PQ signal when the pipeline decodes its Rec. 2100 profile (with a working
+    /// space, or HLG the tone map converts), so the light is decoded once, with float footage
+    /// that has no such signal encoded as below; else with the Working Gamma's curve when
+    /// unmanaged and the sRGB curve otherwise (the working space converts from there).
     pub fn float_curve(&self, f: &Footage) -> crate::FloatCurve {
-        if f.linear_light_applies() { crate::FloatCurve::Linear } else { self.float_encoding() }
+        let decodes_signal = f.color_profile.is_some_and(ColorSpace::is_hdr) && ((self.space.is_some() && !f.preserve_rgb) || self.hlg_to_sdr(f).is_some());
+        let linear_profile = self.space.is_some() && f.detected_linear_profile();
+        if f.linear_light_applies() || linear_profile {
+            crate::FloatCurve::Linear
+        } else if decodes_signal {
+            crate::FloatCurve::Signal { gamma24: self.float_encoding() == crate::FloatCurve::Gamma24 }
+        } else {
+            self.float_encoding()
+        }
     }
 
     /// The curve float footage is encoded with when nothing interprets it afterwards: the
@@ -85,10 +110,46 @@ impl Pipe {
     }
 
     /// Footage `f` from its colour profile (`None` = sRGB) → working space; nothing for
-    /// Preserve RGB, whose values enter the working space as the file stores them.
+    /// Preserve RGB, whose values enter the working space as the file stores them. HLG footage
+    /// with Tone Map HDR to SDR converts as [`Pipe::hlg_to_sdr`] says, also without a working
+    /// space: to the Working Gamma's curve then.
     pub fn media_in(&self, f: &Footage) -> Option<Conversion> {
+        if let Some(c) = self.tone_map_in(f) {
+            return Some(c);
+        }
         let ws = self.space.filter(|_| !f.preserve_rgb)?;
         Conversion::new(f.color_profile.unwrap_or(ColorSpace::Srgb), false, ws, self.linear)
+    }
+
+    /// The conversion [`Pipe::media_in`] makes of HLG footage `f` for SDR, where
+    /// [`Pipe::hlg_to_sdr`] applies.
+    pub fn tone_map_in(&self, f: &Footage) -> Option<Conversion> {
+        self.hlg_to_sdr(f).map(|(to, linear)| Conversion::hlg_to_sdr(to, linear))
+    }
+
+    /// How native-size analysis frames ([`crate::footage_analysis_frame`]) read footage `f`: with
+    /// [`Pipe::float_curve`] where [`Pipe::hlg_to_sdr`] applies, because that conversion decodes
+    /// the footage's Rec. 2100 profile and needs the signal handed over; the plain
+    /// [`crate::FootageSource::frame`] curve elsewhere, so footage no conversion touches is
+    /// analysed from the frames its analysis keys stand for.
+    pub fn analysis_float(&self, f: &Footage) -> crate::FloatCurve {
+        self.hlg_to_sdr(f).map_or(crate::FloatCurve::Srgb, |_| self.float_curve(f))
+    }
+
+    /// The space footage `f` is converted to from HLG for SDR, and whether it is linear: the
+    /// working space, or without one the Working Gamma's encoding. `None` unless
+    /// [`Footage::tone_map_hdr_applies`]. Without a working space nothing else counts: nothing
+    /// converts to the output space then ([`Pipe::output`]). With one, also `None` when the
+    /// working or output space is HDR (Rec. 2100 PQ / HLG), which takes HLG as scene light, the
+    /// BT.2408 reference white at 1.0.
+    pub fn hlg_to_sdr(&self, f: &Footage) -> Option<(ColorSpace, bool)> {
+        if !f.tone_map_hdr_applies() {
+            return None;
+        }
+        match self.space {
+            None => Some((self.curve(), false)),
+            Some(ws) => (!ws.is_hdr() && !self.out.is_hdr()).then_some((ws, self.linear)),
+        }
     }
 
     /// Authored colours (solids, text, shapes) → working space: linearised in a linear working
@@ -402,19 +463,70 @@ mod tests {
         }
     }
 
-    /// Both forms `round_half_up` picks between agree on everything quantising feeds it:
-    /// 0..=levels, exact halves included.
+    /// Float footage in a linear colour profile (an ACES EXR) reaches a managed project as its
+    /// linear values converted from that profile, Interpret As Linear Light on or off: the
+    /// float decode must not sRGB-encode values the profile then reads as linear. Unmanaged
+    /// projects ignore the profile and keep encoding float footage as before.
     #[test]
-    fn rounding_forms_agree() {
-        for levels in [255.0f32, 32_768.0] {
-            for i in 0..=(levels as u32 * 16) {
-                let v = i as f32 / 16.0;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
+    fn linear_profile_float_footage_is_converted_from_its_linear_values() {
+        let file = [0.8f32, 0.3, 0.1];
+        let decode = |curve: crate::FloatCurve, v: f32| match curve {
+            crate::FloatCurve::Srgb | crate::FloatCurve::Signal { gamma24: false } => ColorSpace::Srgb.encode(v),
+            crate::FloatCurve::Gamma24 | crate::FloatCurve::Signal { gamma24: true } => v.powf(1.0 / 2.4),
+            crate::FloatCurve::Linear => v,
+        };
+        for ws in [ColorSpace::Aces2065, ColorSpace::AcesCg, ColorSpace::Srgb] {
+            let pipe = Pipe::of(&ProjectSettings { working_space: Some(ws), ..Default::default() });
+            for profile in [ColorSpace::Aces2065, ColorSpace::AcesCg] {
+                for linear_light in [false, true] {
+                    let f = Footage { color_profile: Some(profile), color_profile_detected: true, linear_light, ..Default::default() };
+                    let mut got = Image::new(1, 1);
+                    let c = file.map(|v| decode(pipe.float_curve(&f), v));
+                    got.data[0] = [c[0], c[1], c[2], 1.0];
+                    if linear_light {
+                        got = crate::frames::interpret_pixels(&got, &f, pipe.linear_footage_space(&f));
+                    }
+                    if let Some(m) = pipe.media_in(&f) {
+                        convert(&mut got, &m);
+                    }
+                    let mut want = Image::new(1, 1);
+                    want.data[0] = [file[0], file[1], file[2], 1.0];
+                    if let Some(m) = Conversion::new(profile, true, ws, pipe.linear) {
+                        convert(&mut want, &m);
+                    }
+                    for (g, w) in got.data[0].iter().zip(&want.data[0]) {
+                        assert!((g - w).abs() < 1e-4, "{profile:?} in {ws:?}, linear light {linear_light}: {:?} vs {:?}", got.data[0], want.data[0]);
+                    }
+                }
             }
-            for i in 0..=100_000 {
-                let v = (i as f32 / 100_000.0) * levels;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
-            }
+        }
+        // No working space: an ACES profile changes nothing, Interpret As Linear Light on or off.
+        let unmanaged = Pipe::of(&ProjectSettings::default());
+        for linear_light in [false, true] {
+            let aces = Footage { color_profile: Some(ColorSpace::Aces2065), color_profile_detected: true, linear_light, ..Default::default() };
+            let plain = Footage { linear_light, ..Default::default() };
+            assert_eq!(unmanaged.float_curve(&aces), unmanaged.float_curve(&plain), "linear light {linear_light}");
+            assert_eq!(unmanaged.linear_footage_space(&aces), unmanaged.linear_footage_space(&plain), "linear light {linear_light}");
+        }
+    }
+
+    /// A linear profile assigned in Interpret Footage, as projects saved before profiles were
+    /// read from OpenEXR files have them, keeps applying as it did: a PNG assigned ACEScg with
+    /// Interpret As Linear Light in a project without a working space is encoded in ACEScg, not
+    /// the Working Gamma's curve, and a managed project decodes float footage assigned ACES as
+    /// any other float footage. Only profiles read from the file get the new handling.
+    #[test]
+    fn assigned_linear_profiles_keep_their_behaviour() {
+        let unmanaged = Pipe::of(&ProjectSettings::default());
+        for profile in [ColorSpace::AcesCg, ColorSpace::Aces2065] {
+            let assigned = Footage { path: "plate.png".into(), color_profile: Some(profile), linear_light: true, ..Default::default() };
+            assert_eq!(unmanaged.linear_footage_space(&assigned), profile, "{profile:?}");
+            let detected = Footage { color_profile_detected: true, ..assigned.clone() };
+            assert_ne!(unmanaged.linear_footage_space(&detected), profile, "{profile:?}");
+            let managed = Pipe::of(&ProjectSettings { working_space: Some(ColorSpace::AcesCg), ..Default::default() });
+            let float = Footage { path: "plate.exr".into(), color_profile: Some(profile), ..Default::default() };
+            assert_eq!(managed.float_curve(&float), managed.float_encoding(), "{profile:?}");
+            assert_ne!(managed.float_curve(&Footage { color_profile_detected: true, ..float.clone() }), managed.float_encoding(), "{profile:?}");
         }
     }
 }

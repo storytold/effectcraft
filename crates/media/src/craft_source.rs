@@ -10,32 +10,38 @@
 //! Video codecs admitted by [`supports_video_codec`] in every container: `H264`, `Hevc`, `Av1`,
 //! `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video` and `Ffv1`. Audio goes through
 //! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); a track it declines
-//! sends the whole file to `filmcraft-codecs`.
+//! sends the whole file to `filmcraft-codecs`. A file with `Vorbis` sound goes to `filmcraft-codecs`
+//! when that reader shows its picture ([`places_vorbis_by_container_time`] says why).
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
-//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
+//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, declined audio, frames whose sample
+//!   descriptions state different Dolby Vision configurations ([`mixes_dolby_vision`]), or a
+//!   Dolby Vision HDR base layer whose colour the container leaves out
+//!   ([`leaves_color_to_dolby_vision`]).
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
 //!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
-//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, or declined audio
-//!   (for example `Vorbis`).
+//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, declined audio, or a
+//!   Dolby Vision colour left out as in MP4.
 //! - **MXF (OP1a/OP-Atom)**: shared, with sound `Pcm` and `Aes3` (D-10) read by
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
 //!   Fallback: other codecs (`Mjpeg`, `Mpeg4Video`, `Theora`, `Apv`), other raw AVI layouts, or
-//!   declined audio.
+//!   declined audio. MPEG-TS/PS leave out `Opus` and `Mpeg4Video` streams and tell the import
+//!   what was left out, and refuse a file with nothing else.
 //! - **YUV4MPEG2 (`Y4M`)**: `craft_media_source::y4m`. Fallback: files it reports as unsupported
 //!   (for example a frame above the shared media buffer limit).
 //! - **Standalone audio**: `craft_audio::Decoder` with `decode-native` for `WAV`, `AIFF`,
-//!   `MP3`/`MP2`/`MP1`, `AAC` (ADTS), `AC-3` and `Ogg` (`Opus`); bounded FLAC uses the shared
-//!   native FLAC decoder. Fallback: `Ogg Vorbis`, `CAF`, or FLAC and WAV/AIFF input the shared
+//!   `MP3`/`MP2`/`MP1`, `AAC` (ADTS), `AC-3` and `Ogg` (`Opus` and `Vorbis`); bounded FLAC uses
+//!   the shared native FLAC decoder. Fallback: `CAF`, or FLAC and WAV/AIFF input the shared
 //!   readers decline.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_audio::{AudioBuffer, TrackDecoder as AudioTrackDecoder};
 use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
 use craft_frame::{Chroma, PixelData, Region, VideoFrame};
 use craft_media::avi::{self, AviFile};
 use craft_media::bitstream::unescape_rbsp;
+use craft_media::dolby_vision::DolbyVisionSummary;
 use craft_media::isobmff::{self, Mp4File};
 use craft_media::matroska::{self, MkvFile};
 use craft_media::mpegts;
@@ -45,9 +51,10 @@ use craft_media_source::cancel::cancelled;
 use craft_media_source::{
     AudioStreamInfo, FrameRequest, MAX_AUDIO_STREAMS, MediaError, MediaInfo, MediaKind, MediaSource, Result, SharedBytes, SharedSource, VideoStreamInfo,
 };
-use craft_time::{FrameRate, Tick};
 use craft_video::frame::{ColorFamily, ColorTags, Plane, Samples, Subsampling, VideoFrame as DecodedVideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
+use effectcraft_time::{FrameRate, Tick};
+use filmcraft_codecs::ColorCodes;
 
 mod raw_avi;
 use raw_avi::RawAvi;
@@ -69,9 +76,13 @@ const AUDIO_SEEK_BACKUP_PACKETS: usize = 2;
 
 /// Complete first-sample read cap for the ProRes alpha probe; larger samples use the legacy route.
 const MAX_PRORES_ALPHA_SAMPLE_BYTES: u32 = 32 * 1024 * 1024;
-/// Complete first-presented sample cap for the MXF ProRes colour probe. Larger samples retain the
-/// existing colour policy; the ProRes header parser requires the complete declared frame.
-const MAX_MXF_PRORES_COLOR_SAMPLE_BYTES: u32 = 4 * 1024 * 1024;
+/// Complete first-presented sample cap for the MXF colour probe, and for the samples it reads
+/// together (an H.264 picture with the samples from where decoding starts). Larger samples retain
+/// the existing colour policy; the ProRes header parser requires the complete declared frame.
+const MAX_MXF_COLOR_SAMPLE_BYTES: u32 = 4 * 1024 * 1024;
+/// A ProRes frame's size, identifier and frame header up to its colour fields: a shorter sample
+/// states no colour.
+const PRORES_FRAME_HEADER_BYTES: u32 = 28;
 
 /// Only migrate APV MP4 files with bounded complete access-unit reads.
 const MAX_SHARED_APV_SAMPLE_BYTES: u32 = 32 * 1024 * 1024;
@@ -190,7 +201,13 @@ pub(crate) const NATIVE_SNIFF_HEAD_LEN: usize = 64 * 1024 + 16;
 /// Open an in-place ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
 /// Returns `None` when the container/codec/audio combination should fall back to `filmcraft-codecs`.
 #[cfg(any(unix, windows))]
-pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Option<Result<SharedSource>> {
+pub(crate) fn open_reader(
+    name: &str,
+    head: &[u8],
+    reader: &SharedBytes,
+    timing: &mut MpegClock,
+    fallback_note: &mut Option<MpegOmission>,
+) -> Option<Result<SharedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
     if looks_like_isobmff(usual_head) {
         return open_isobmff(name, reader.clone());
@@ -205,7 +222,7 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Opti
         return open_avi(name, reader.clone());
     }
     if let Some(fmt) = mpegts::sniff(usual_head) {
-        return open_mpeg(name, fmt, reader.clone());
+        return open_mpeg(name, fmt, reader.clone(), timing, fallback_note);
     }
     if craft_media_source::y4m::sniff(usual_head) {
         return open_y4m(name, reader.clone());
@@ -216,8 +233,18 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Opti
     open_standalone_audio(name, usual_head, reader.clone())
 }
 
+#[cfg(test)]
+fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
+    open_bytes_with_fallback(name, bytes, &mut MpegClock::new(true), &mut None)
+}
+
 /// Open an in-memory ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
-pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
+pub(crate) fn open_bytes_with_fallback(
+    name: &str,
+    bytes: Arc<[u8]>,
+    timing: &mut MpegClock,
+    fallback_note: &mut Option<MpegOmission>,
+) -> Option<Result<SharedSource>> {
     if looks_like_isobmff(&bytes) {
         return open_isobmff(name, Arc::new(bytes));
     }
@@ -231,7 +258,7 @@ pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSo
         return open_avi(name, Arc::new(bytes));
     }
     if let Some(fmt) = mpegts::sniff(&bytes) {
-        return open_mpeg(name, fmt, Arc::new(bytes));
+        return open_mpeg(name, fmt, Arc::new(bytes), timing, fallback_note);
     }
     if craft_media_source::y4m::sniff(&bytes) {
         return open_y4m(name, Arc::new(bytes));
@@ -739,7 +766,10 @@ fn isobmff_audio_position(track: &isobmff::Track, sample_idx: usize, native_rate
     i64::try_from(scaled).unwrap_or(if scaled < 0 { i64::MIN } else { i64::MAX })
 }
 
-fn open_audio_tracks<I>(container: &ContainerFile, source: &dyn ByteSource, candidates: I) -> Option<(Vec<AudioTrackEntry>, Vec<AudioStreamInfo>)>
+/// `None` when the audio reader declines a track (the caller falls back to the other
+/// reader); `Some(Err(_))` when a lookahead read fails. A read failure is not a refusal:
+/// MPEG picture-clock probes must report it. Other openers can try the fallback reader.
+fn open_audio_tracks<I>(container: &ContainerFile, source: &dyn ByteSource, candidates: I) -> Option<Result<(Vec<AudioTrackEntry>, Vec<AudioStreamInfo>)>>
 where
     I: IntoIterator<Item = (usize, usize, CodecParams, u64)>,
 {
@@ -752,8 +782,10 @@ where
         let n = AUDIO_LOOKAHEAD.min(sample_count);
         let mut lookahead = Vec::with_capacity(n);
         for s_idx in 0..n {
-            let pkt = container.read_sample(source, idx, s_idx).ok()?;
-            lookahead.push(pkt);
+            match container.read_sample(source, idx, s_idx) {
+                Ok(pkt) => lookahead.push(pkt),
+                Err(e) => return Some(Err(e)),
+            }
         }
         let refs: Vec<&[u8]> = lookahead.iter().map(Vec::as_slice).collect();
         let mut dec = AudioTrackDecoder::new(&params, &refs).ok()?;
@@ -791,7 +823,7 @@ where
             },
         });
     }
-    Some((audio_tracks, audio_infos))
+    Some(Ok((audio_tracks, audio_infos)))
 }
 
 /// A probe hint only: a single configured SPS can signal a visible size different from the
@@ -880,6 +912,45 @@ fn continuous_edit_mapping(track: &isobmff::Track, movie_timescale: u32) -> Opti
     }
     let offset = i64::try_from(lead / movie_clock - i128::from(media.media_time)).ok()?;
     (offset == track.edit_offset).then_some((media.media_time, offset))
+}
+
+/// A VFR track's decode duration (mdhd) can end before its last displayed
+/// picture. Only extend for a picture starting in the missing part of a
+/// single media edit. Keep shorter edits under the probe's trim policy.
+fn indexed_video_extension(file: &Mp4File, track: &isobmff::Track, file_size: u64) -> Option<Tick> {
+    let [edit] = track.edits.as_slice() else { return None };
+    if file.fragmented || file.fragment_count != 0 || track.duration == 0 {
+        return None;
+    }
+    let (origin, _) = continuous_edit_mapping(track, file.timescale)?;
+    let movie_clock = i128::from(file.timescale);
+    let length = i64::try_from(edit.segment_duration).ok()?;
+    let edit_end = i128::from(length) * i128::from(track.timescale);
+    let media_end = i128::from(track.duration);
+    if edit_end <= media_end * movie_clock {
+        return None;
+    }
+
+    // Decode order need not be presentation order. Compare in the common
+    // clock before rounding so the exclusive edit boundary stays exclusive.
+    let mut last_end = None;
+    for sample in &track.samples {
+        let start = i128::from(sample.pts) - i128::from(origin);
+        if start >= media_end && start * movie_clock < edit_end {
+            if sample.duration == 0 || sample.size == 0 || sample.offset.checked_add(u64::from(sample.size))? > file_size {
+                return None;
+            }
+            let end = i64::try_from(start + i128::from(sample.duration)).ok()?;
+            last_end = last_end.max(Some(end));
+        }
+    }
+    let ticks = |units: i64, clock: u32| {
+        let t = (i128::from(units) * i128::from(effectcraft_time::TICKS_PER_SECOND)).checked_div(i128::from(clock))?;
+        i64::try_from(t).ok().map(Tick)
+    };
+    let indexed = ticks(last_end?, track.timescale)?;
+    let shown = ticks(length, file.timescale)?;
+    Some(indexed.min(shown))
 }
 
 /// The EDL origin is the timecode at presentation time zero, not the raw
@@ -994,6 +1065,32 @@ fn open_isobmff(name: &str, source: SharedBytes) -> Option<Result<SharedSource>>
     open_isobmff_with_workers(name, source, worker_cap()).map(|result| result.map(|source| source as SharedSource))
 }
 
+/// Whether `track`'s frames use more than one sample description and those they name don't all
+/// state the same Dolby Vision configuration. FilmCraft's reader says whether that changes how the
+/// frames show (`VideoStreamInfo::dolby_vision_switches`, which the shared stream information
+/// lacks), so it gets such a movie: the question has one answer, for EffectCraft and FilmCraft
+/// alike. A description no frame names says nothing of how they show, so it sends no movie away
+/// from the reader that decodes it.
+fn mixes_dolby_vision(track: &isobmff::Track) -> bool {
+    let configuration = |e: Option<&isobmff::SampleEntry>| e.and_then(|e| e.video.as_ref()?.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+    // (a frame whose index names no description is read from the first, as `decoded_entry` reads
+    // the first frame's: leaving it out would hide a change behind it)
+    let named = |s: &isobmff::Sample| s.description_index.checked_sub(1).and_then(|i| track.entries.get(i as usize)).or(track.entries.first());
+    track.has_mixed_descriptions() && {
+        let decoded = configuration(track.decoded_entry());
+        track.samples.iter().any(|s| configuration(named(s)) != decoded)
+    }
+}
+
+/// Whether a Dolby Vision `record` names an HDR base layer whose colour the container's `codes` don't
+/// state in full. FilmCraft's reader gets such a movie: it ranks what the container, the stream and
+/// the record say, for the import and for the frames, so that too has one answer.
+fn leaves_color_to_dolby_vision(record: Option<DolbyVisionSummary>, codes: Option<ColorCodes>) -> bool {
+    let stated =
+        codes.is_some_and(|c| Matrix::from_code(c.matrix).is_some() && Transfer::from_code(c.transfer).is_some() && primaries_from_code(c.primaries).is_some());
+    !stated && record.and_then(filmcraft_codecs::base_layer_color).is_some()
+}
+
 /// [`open_isobmff`] with an explicit decoder worker cap. Tests select worker counts
 /// for threaded playback or deterministic reordering; production passes [`worker_cap`].
 fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) -> Option<Result<Arc<CraftMediaSource>>> {
@@ -1013,7 +1110,14 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
 
     let (video_info, video_state, presentation, duration) = if let Some(v_idx) = video_idx {
         let video_track = &file.tracks[v_idx];
+        if mixes_dolby_vision(video_track) {
+            return None;
+        }
         let video_params = video_track.codec_params();
+        // What the footage says of its picture is read from the sample description the decoder is
+        // handed, which is the one the frames name and not always the first the track lists.
+        let entry = video_track.decoded_entry();
+        let video = entry.and_then(|e| e.video.as_ref());
         let apv_profile = if video_params.codec == CodecId::Apv {
             Some(simple_mp4_apv_profile(&file, video_track)?)
         } else {
@@ -1022,23 +1126,42 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             }
             None
         };
-        let container_color = video_track.video().and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        // The configuration of the track decoded, never of another the file lists: a fragmented
+        // movie can declare video tracks whose samples never come.
+        let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+        let colr = video.and_then(|v| v.color.as_ref());
+        let codes = colr.and_then(|c| match *c {
+            isobmff::ColorInfo::Nclx { primaries, transfer, matrix, .. } | isobmff::ColorInfo::Nclc { primaries, transfer, matrix } => {
+                Some(ColorCodes::from_wide(primaries.into(), transfer.into(), matrix.into(), None))
+            }
+            isobmff::ColorInfo::Icc { .. } => None,
+        });
+        if leaves_color_to_dolby_vision(dolby_vision, codes) {
+            return None;
+        }
+        let mut container_color = colr.map(color_from_isobmff);
+        // Match FilmCraft's MP4 reader. An explicit full-range apvC overrides
+        // limited nclx range without replacing the container's other tags.
+        if let Some(isobmff::CodecConfig::Apv(cfg)) = entry.map(|e| &e.codec)
+            && cfg.color_description_present
+            && cfg.full_range
+            && let Some(color) = &mut container_color
+        {
+            color.range = Range::Full;
+        }
         let color = container_color.unwrap_or(ColorInfo::REC709);
-        let (mut width, mut height) = video_track
-            .video()
-            .map(|v| (u32::from(v.width), u32::from(v.height)))
-            .filter(|&(w, h)| w > 0 && h > 0)
-            .unwrap_or((video_track.width, video_track.height));
+        let (mut width, mut height) =
+            video.map(|v| (u32::from(v.width), u32::from(v.height))).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((video_track.width, video_track.height));
         // Probe needs dimensions before decoding. Retain the original rational aperture separately
         // so frame conversion can use the actual visible size, even with in-band parameter sets.
-        let aperture = video_track.video().and_then(|v| v.clean_aperture);
+        let aperture = video.and_then(|v| v.clean_aperture);
         if let Some(clap) = aperture {
-            (width, height) = nal_visible_size_hint(&video_track.entries[0].codec).unwrap_or((width, height));
+            (width, height) = entry.and_then(|e| nal_visible_size_hint(&e.codec)).unwrap_or((width, height));
             if let Some(region) = clean_aperture_region(clap, (width, height)) {
                 (width, height) = (region.w as u32, region.h as u32);
             }
         }
-        let mut par = video_track.video().and_then(|v| v.pixel_aspect).filter(|&(n, d)| n > 0 && d > 0).unwrap_or((1, 1));
+        let mut par = video.and_then(|v| v.pixel_aspect).filter(|&(n, d)| n > 0 && d > 0).unwrap_or((1, 1));
         let rotation = video_track.display_rotation().unwrap_or(0) % 4;
         if rotation % 2 == 1 {
             std::mem::swap(&mut width, &mut height);
@@ -1051,24 +1174,25 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         } else if let Some(profile) = apv_profile {
             profile.default_chroma().has_alpha()
         } else {
-            video_track.video().is_some_and(|v| v.depth == 32)
+            video.is_some_and(|v| v.depth == 32)
         };
         let frame_rate = estimate_isobmff_frame_rate(video_track);
-        let duration = Tick::from_units(i64::try_from(video_track.duration).unwrap_or(i64::MAX), i64::from(video_track.timescale));
+        let duration = indexed_video_extension(&file, video_track, source.len())
+            .unwrap_or_else(|| Tick::from_units(i64::try_from(video_track.duration).unwrap_or(i64::MAX), i64::from(video_track.timescale)));
         let (codec_name, pixel_format, bitrate) = if let Some(profile) = apv_profile {
             let format = if has_alpha { "YUVA 4:4:4:4 10-bit" } else { "YUV 4:2:2 10-bit" };
             let bytes: u128 = video_track.samples.iter().map(|sample| u128::from(sample.size)).sum();
             let bitrate = (bytes * 8 * u128::from(video_track.timescale)).checked_div(u128::from(video_track.duration)).and_then(|b| u64::try_from(b).ok());
             (profile.name().into(), format.into(), bitrate)
         } else {
-            let bitrate = video_track.entries.first().and_then(|e| e.bitrate).map(|b| u64::from(b.avg_bitrate)).filter(|&b| b > 0);
+            let bitrate = entry.and_then(|e| e.bitrate).map(|b| u64::from(b.avg_bitrate)).filter(|&b| b > 0);
             (video_params.codec.name().to_string(), String::new(), bitrate)
         };
         let video_decoder = match TrackDecoder::with_options(&video_params, TrackDecoderOptions { threads: Some(workers), draft: false }) {
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None };
+        let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation, aperture }, duration)
     } else {
@@ -1084,9 +1208,15 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
     };
 
     let start_timecode = video_idx.zip(video_info.as_ref()).and_then(|(idx, info)| isobmff_timecode_origin(&file, idx, info.frame_rate));
-    let apv_cache = video_idx.is_some_and(|idx| matches!(file.tracks[idx].codec(), Some(isobmff::CodecConfig::Apv(_)))).then(ApvFrameCache::default);
+    // The cache routes frames through the APV decode path, so it follows the sample description
+    // the decoder is handed, not the first the track lists: frames of another description must
+    // not be decoded as APV because an unused description at the front says so.
+    let apv_cache = video_idx
+        .and_then(|idx| file.tracks[idx].decoded_entry())
+        .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
+        .then(ApvFrameCache::default);
     let container = ContainerFile::Isobmff(file);
-    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1150,7 +1280,16 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         if v_meta.is_some_and(|v| v.alpha_mode == 1) {
             return None;
         }
-        let container_color = v_meta.and_then(|v| v.color.as_ref()).map(color_from_matroska);
+        let element = v_meta.and_then(|v| v.color.as_ref());
+        let codes = element.map(|c| {
+            // H.273's 2 is "unspecified", as is an element left out
+            let [primaries, transfer, matrix] = [c.primaries, c.transfer_characteristics, c.matrix_coefficients].map(|code| code.unwrap_or(2));
+            ColorCodes::from_wide(primaries, transfer, matrix, None)
+        });
+        if leaves_color_to_dolby_vision(video_track.dolby_vision, codes) {
+            return None;
+        }
+        let container_color = element.map(color_from_matroska);
         let color = container_color.unwrap_or(ColorInfo::REC709);
         let (mut width, mut height) = v_meta.map_or((0, 0), |v| (v.pixel_width, v.pixel_height));
         let mut par = matroska_par(v_meta, width, height);
@@ -1188,6 +1327,8 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
             has_alpha: coded_alpha,
             bitrate: None,
             hdr: None,
+            // the decoded track's own, from its block addition mapping
+            dolby_vision: video_track.dolby_vision,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), container_color, par, rotation, duration)
@@ -1197,7 +1338,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
     };
 
     let container = ContainerFile::Matroska(Box::new(file));
-    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1241,7 +1382,11 @@ fn finish_container_source(
     duration: Tick,
     audio_candidates: Vec<(usize, usize, CodecParams, u64)>,
 ) -> Option<Result<SharedSource>> {
-    let (mut audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (mut audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
+        Ok(tracks) => tracks,
+        Err(e) if matches!(container, ContainerFile::Mpeg { .. }) => return Some(Err(e)),
+        Err(_) => return None,
+    };
     if video.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1410,8 +1555,7 @@ fn open_parsed_mxf(name: &str, source: SharedBytes, file: mxf::MxfFile) -> Optio
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        let (color, container_color) =
-            mxf_prores_color(&file, &*source, v_idx).map_or((ColorInfo::REC709, None), |(probe, descriptor)| (probe, Some(descriptor)));
+        let (color, container_color) = mxf_picture_color(&file, &*source, v_idx).unwrap_or((ColorInfo::REC709, None));
         let v_info = VideoStreamInfo {
             width,
             height,
@@ -1423,6 +1567,7 @@ fn open_parsed_mxf(name: &str, source: SharedBytes, file: mxf::MxfFile) -> Optio
             has_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation: 0, aperture: None }, duration)
@@ -1478,6 +1623,7 @@ fn default_video_info(width: u32, height: u32, frame_rate: FrameRate, codec: &Co
         has_alpha: false,
         bitrate: None,
         hdr: None,
+        dolby_vision: None,
     }
 }
 
@@ -1593,6 +1739,130 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), video, duration.max(delayed_audio_end), audio_candidates)
 }
 
+/// The index flags sequence headers but does not retain their rates.
+/// A failed read is kept in `failed`: it proves nothing about the stream's timing.
+fn mpeg2_sequence_rate<S: ByteSource + ?Sized>(
+    file: &mut mpegts::File,
+    source: &S,
+    video_idx: usize,
+    i: usize,
+    failed: &mut Option<MediaError>,
+) -> Option<FrameRate> {
+    let size = file.streams.get(video_idx)?.units.get(i)?.size;
+    mpeg2_rate_from_prefix(size, |limit| {
+        // read_unit uses the indexed size as its read limit. Restore it even on error.
+        file.streams[video_idx].units[i].size = limit;
+        let prefix = file.read_unit(source, video_idx, i);
+        file.streams[video_idx].units[i].size = size;
+        prefix.map_err(|e| *failed = Some(MediaError::Io(e.to_string()))).ok()
+    })
+}
+
+fn mpeg2_rate_from_prefix(size: u32, mut read: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<FrameRate> {
+    // A header with both quantisation matrices takes 140 bytes, followed by
+    // the 10-byte extension. H.262 permits zero stuffing between them.
+    let bound = size.min(mpegts::MAX_UNIT_BYTES);
+    let mut limit = bound.min(150);
+    loop {
+        let prefix = read(limit)?;
+        let sequence = craft_video::mpeg2::probe(&prefix)?;
+        if sequence.mpeg2 {
+            let (num, den) = sequence.frame_rate?;
+            return sequence.progressive_sequence.then(|| FrameRate::new(i64::from(num), i64::from(den)));
+        }
+        // Grow only while a stuffed extension could still straddle the end.
+        // Its first two bytes are zero, even if just one byte is missing.
+        if limit == bound || prefix.len() != limit as usize || prefix[140..prefix.len() - 8].iter().any(|&b| b != 0) {
+            return None;
+        }
+        limit = bound.min(limit.saturating_mul(2));
+    }
+}
+
+/// Every available timestamp must agree with the coded cadence and every
+/// temporal reference with decode order before we count whole pictures.
+/// `Ok(None)` means the stream was inspected and keeps indexed timing; a failed read is an error.
+fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize) -> Result<Option<(i64, FrameRate, Tick)>> {
+    let mut failed = None;
+    let clock = mpeg2_inspect_clock(file, source, video_idx, &mut failed);
+    failed.map_or(Ok(clock), Err)
+}
+
+fn mpeg2_inspect_clock<S: ByteSource + ?Sized>(
+    file: &mut mpegts::File,
+    source: &S,
+    video_idx: usize,
+    failed: &mut Option<MediaError>,
+) -> Option<(i64, FrameRate, Tick)> {
+    use mpegts::{Codec, Format};
+
+    let video = file.streams.get(video_idx)?;
+    // MPEG-1 packs can carry MPEG-2 pictures. Verify the sequence header below.
+    if !matches!(video.codec, Codec::Mpeg1Video | Codec::Mpeg2Video) || !file.warnings.is_empty() || video.skipped_bytes != 0 {
+        return None;
+    }
+    let first = video.units.first()?;
+    let start = first.pts?;
+    if !first.key || video.units.len() < 2 {
+        return None;
+    }
+    let rate = mpeg2_sequence_rate(file, source, video_idx, 0, failed)?;
+    let period = 90_000 * rate.den;
+    let step = period.checked_div(rate.num)?;
+    if step * rate.num != period || step <= 0 {
+        return None;
+    }
+    let video = &file.streams[video_idx];
+    let mut gop_start = 0;
+    let mut stamps = 0;
+    for (i, unit) in video.units.iter().enumerate() {
+        let picture = unit.picture?;
+        if picture.gop {
+            gop_start = i;
+        }
+        if !matches!(picture.coding_type, 1 | 2)
+            || !picture.progressive_frame
+            || picture.structure != 3
+            || picture.repeat_first_field
+            || picture.broken_link
+            || usize::from(picture.temporal_reference) != i - gop_start
+            || unit.size == 0
+            || unit.size > mpegts::MAX_UNIT_BYTES
+        {
+            return None;
+        }
+        if let Some(pts) = unit.pts {
+            if pts.checked_sub(start)? != i64::try_from(i).ok()?.checked_mul(step)? {
+                return None;
+            }
+            stamps += 1;
+        }
+    }
+    match file.format {
+        Format::Ps { .. } if stamps >= 2 && stamps < video.units.len() => {}
+        Format::Ts { .. } if stamps == video.units.len() => match clean_ts_packet_index(file, source) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                *failed = Some(e);
+                return None;
+            }
+        },
+        _ => return None,
+    }
+    let count = i64::try_from(video.units.len()).ok()?;
+    start.checked_add(count.checked_mul(step)?)?;
+    // Even with regular timestamps, a sparse tail can change cadence.
+    // If any later sequence cannot confirm the clock, keep indexed timing.
+    for i in 1..video.units.len() {
+        if file.streams[video_idx].units[i].picture.is_some_and(|p| p.sequence_header) && mpeg2_sequence_rate(file, source, video_idx, i, failed) != Some(rate)
+        {
+            return None;
+        }
+    }
+    Some((start, rate, rate.tick_of(count)))
+}
+
 fn estimate_mpeg_frame_rate_pts(pts: impl IntoIterator<Item = i64>) -> FrameRate {
     let mut pts: Vec<i64> = pts.into_iter().take(64).collect();
     pts.sort_unstable();
@@ -1611,58 +1881,174 @@ fn estimate_mpeg_frame_rate(units: &[mpegts::Unit]) -> FrameRate {
 
 /// A timestamp is the start of a picture, not the end of its display interval.
 fn regular_ts_picture_end(units: &[mpegts::Unit], origin_pts: i64, rate: FrameRate) -> Option<Tick> {
-    let [first, second, rest @ ..] = units else { return None };
-    let first_pts = first.pts?;
-    // A complete index can still contain a unit the public reader refuses to allocate.
-    let readable = |unit: &mpegts::Unit| unit.size > 0 && unit.size <= mpegts::MAX_UNIT_BYTES;
-    if !first.key || first_pts != origin_pts || rate.num <= 0 || rate.den <= 0 || !readable(first) || !readable(second) {
+    let first = units.first()?;
+    if units.len() < 2 || !first.key || first.pts? != origin_pts || rate.num <= 0 || rate.den <= 0 {
         return None;
     }
-    let mut last = second.pts?;
-    let step = last.checked_sub(first_pts)?;
-    // Do not infer a tail from a snapped rate or extrapolate an irregular track.
-    if step <= 0 || i128::from(step) * i128::from(rate.num) != 90_000 * i128::from(rate.den) {
+    // A snapped rate must still give an exact step on the 90 kHz clock.
+    let period = 90_000 * i128::from(rate.den);
+    let frequency = i128::from(rate.num);
+    if period % frequency != 0 {
         return None;
     }
-    for unit in rest {
-        let pts = unit.pts?;
-        if pts.checked_sub(last)? != step || !readable(unit) {
+    let step = i64::try_from(period / frequency).ok()?;
+    // B pictures arrive out of presentation order. N distinct slots in 0..N
+    // prove a gapless grid without moving any units out of decode order.
+    let mut seen = vec![0_u64; units.len().div_ceil(64)];
+    for unit in units {
+        let offset = unit.pts?.checked_sub(origin_pts)?;
+        if unit.size == 0 || unit.size > mpegts::MAX_UNIT_BYTES || offset % step != 0 {
             return None;
         }
-        last = pts;
+        let slot = usize::try_from(offset / step).ok()?;
+        if slot >= units.len() {
+            return None;
+        }
+        let word = &mut seen[slot / 64];
+        let bit = 1_u64 << (slot % 64);
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
     }
-    let end = last.checked_add(step)?.checked_sub(origin_pts)?;
-    let ticks = i128::from(end) * i128::from(craft_time::TICKS_PER_SECOND) / 90_000;
+    let end = i64::try_from(units.len()).ok()?.checked_mul(step)?;
+    origin_pts.checked_add(end)?;
+    let ticks = i128::from(end) * i128::from(effectcraft_time::TICKS_PER_SECOND) / 90_000;
     Some(Tick(i64::try_from(ticks).ok()?))
 }
 
-fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S) -> bool {
-    let mpegts::Format::Ts { packet_size, sync_offset } = file.format else { return false };
+/// A failed read is an error, distinct from an index that is not clean.
+fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S) -> Result<bool> {
+    let mpegts::Format::Ts { packet_size, sync_offset } = file.format else { return Ok(false) };
     if !file.warnings.is_empty() || !matches!(packet_size, 188 | 192 | 204) || sync_offset >= packet_size || !source.len().is_multiple_of(packet_size as u64) {
-        return false;
+        return Ok(false);
     }
     // Unlike the scanner's recovery path, require the five sync bytes it uses to
     // identify a TS to align from byte zero, with no ignored partial packet at EOF.
     let mut head = [0u8; 5 * 204];
-    let Some(prefix) = head.get_mut(..5 * packet_size) else { return false };
-    source.read_at(0, prefix).is_ok() && (0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47))
+    let Some(prefix) = head.get_mut(..5 * packet_size) else { return Ok(false) };
+    if source.len() < prefix.len() as u64 {
+        return Ok(false);
+    }
+    source.read_at(0, prefix).map_err(|e| MediaError::Io(e.to_string()))?;
+    Ok((0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47)))
 }
 
-fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Result<SharedSource>> {
-    let file = mpegts::open(&*source).ok()?;
+/// Whether the demuxer names a stream that neither this route nor FilmCraft's reader plays. Nothing
+/// decodes MPEG-4 Part 2. Opus puts several packets under one timestamp and carries its own start
+/// and end trims, which the audio timeline doesn't read: most of the sound would be lost.
+fn unplayed_mpeg_codec(codec: &mpegts::Codec) -> bool {
+    matches!(codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
+}
+
+/// FilmCraft exposes only one placeholder when it rejects every audio track.
+/// Keep the full list from the demuxer until the reader reports what played.
+pub(crate) struct MpegOmission {
+    name: String,
+    codecs: Vec<mpegts::Codec>,
+}
+
+impl MpegOmission {
+    /// Include every codec of a kind when the chosen reader plays none of it.
+    pub(crate) fn message(&self, has_video: bool, has_audio: bool) -> Option<String> {
+        let left = |kind: mpegts::Kind, word: &str, plays: bool| {
+            let mut codecs = Vec::new();
+            for codec in self.codecs.iter().filter(|c| c.kind() == kind && (!plays || unplayed_mpeg_codec(c))) {
+                let label = codec.name();
+                if !codecs.contains(&label) {
+                    codecs.push(label);
+                }
+            }
+            (!codecs.is_empty()).then(|| format!("its {} {word}", codecs.join(" and ")))
+        };
+        let clauses: Vec<String> =
+            [left(mpegts::Kind::Video, "picture", has_video), left(mpegts::Kind::Audio, "sound", has_audio)].into_iter().flatten().collect();
+        if clauses.is_empty() {
+            return None;
+        }
+        Some(format!("{}: {} can't be played, so {} left out", self.name, clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
+    }
+}
+
+/// A probe may discover that the file no longer supports its saved clock.
+/// Record the reader's decision, even when both timelines have identical metadata.
+pub(crate) struct MpegClock {
+    requested: bool,
+    pub(crate) applied: bool,
+}
+
+impl MpegClock {
+    pub(crate) fn new(requested: bool) -> Self {
+        Self { requested, applied: false }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn requested(&self) -> bool {
+        self.requested
+    }
+
+    /// Playback cannot update a project's analysis keys. Only reload can accept a different clock.
+    pub(crate) fn check_playback(&self) -> std::result::Result<(), &'static str> {
+        if self.requested != self.applied {
+            return Err("MPEG picture timing changed. Reload the footage before playback.");
+        }
+        Ok(())
+    }
+}
+
+fn open_mpeg(
+    name: &str,
+    fmt: mpegts::Format,
+    source: SharedBytes,
+    timing: &mut MpegClock,
+    fallback_note: &mut Option<MpegOmission>,
+) -> Option<Result<SharedSource>> {
+    // A failed read cannot prove indexed timing. A legacy edit already uses
+    // that clock and may still play through the fallback reader.
+    let mut file = match mpegts::open(&*source) {
+        Ok(file) => file,
+        Err(mpegts::Error::Io(e)) if timing.requested => return Some(Err(MediaError::Io(e.to_string()))),
+        Err(_) => return None,
+    };
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
-    let video_idx = file.streams.iter().position(|s| s.kind() == mpegts::Kind::Video && !s.units.is_empty());
-    let audio_candidates: Vec<(usize, usize, CodecParams, u64)> = file
-        .streams
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.kind() == mpegts::Kind::Audio && !s.units.is_empty())
-        .map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0))
-        .collect();
+    let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_codec(&s.codec);
+    let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
+    let audio_candidates: Vec<(usize, usize, CodecParams, u64)> =
+        file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
     if video_idx.is_none() && audio_candidates.is_empty() {
+        // FilmCraft's reader would open such a file as a picture of no size or as silence.
+        // A stream with no packets is no picture or sound the file holds, so it names nothing.
+        let unplayed = file.streams.iter().find(|s| !s.units.is_empty() && unplayed_mpeg_codec(&s.codec))?;
+        return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
+    }
+
+    // Keep multiple tracks and omission reporting on their existing paths.
+    // Legacy edits and their saved analyses refer to the old indexed pictures.
+    // Do not reinterpret even an unchanged file on reopen or reload.
+    let clock = if timing.requested
+        && audio_candidates.len() <= 1
+        && file.streams.len() == 1 + audio_candidates.len()
+        && let Some(idx) = video_idx
+    {
+        // A read failure is not evidence of indexed timing: report it instead of falling back.
+        match mpeg2_picture_clock(&mut file, &*source, idx) {
+            Ok(clock) => clock,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
+    };
+    // The fallback can reject a codec the shared reader normally plays.
+    // Preserve the identities until the chosen reader reports its streams.
+    *fallback_note =
+        Some(MpegOmission { name: name.to_owned(), codecs: file.streams.iter().filter(|s| !s.units.is_empty()).map(|s| s.codec.clone()).collect() });
+    if clock.is_some() && matches!(file.format, mpegts::Format::Ps { .. }) {
+        // FilmCraft reconstructs missing PS timestamps from the picture order.
+        timing.applied = true;
         return None;
     }
+    let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);
 
     let (video, duration) = if let Some(v_idx) = video_idx {
         let video_stream = &file.streams[v_idx];
@@ -1688,14 +2074,19 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
             }
             let _ = video_decoder.reset();
         }
-        let frame_rate = estimate_mpeg_frame_rate(&video_stream.units);
+        let frame_rate = clock.map_or_else(|| estimate_mpeg_frame_rate(&video_stream.units), |(_, rate, _)| rate);
         let indexed_span = || video_stream.pts_range().map_or(Tick::ZERO, |(_, hi)| Tick::from_units(hi.saturating_sub(origin_pts), 90_000));
-        let duration =
-            if file.streams.len() == 1 && video_params.codec == CodecId::H264 && video_stream.skipped_bytes == 0 && clean_ts_packet_index(&file, &*source) {
-                regular_ts_picture_end(&video_stream.units, origin_pts, frame_rate).unwrap_or_else(indexed_span)
-            } else {
-                indexed_span()
-            };
+        let duration = if let Some((_, _, end)) = clock {
+            end
+        } else if file.streams.len() == 1
+            && video_params.codec == CodecId::H264
+            && video_stream.skipped_bytes == 0
+            && matches!(clean_ts_packet_index(&file, &*source), Ok(true))
+        {
+            regular_ts_picture_end(&video_stream.units, origin_pts, frame_rate).unwrap_or_else(indexed_span)
+        } else {
+            indexed_span()
+        };
         let info = default_video_info(decoded_dims.0, decoded_dims.1, frame_rate, &video_params);
         let state = VideoState::packet(video_decoder);
         (Some(ContainerVideoPart { track_idx: v_idx, info, state }), duration)
@@ -1708,7 +2099,18 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
         (None, duration)
     };
 
-    finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates)
+    let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
+    if !timing.requested && matches!(opened, Some(Err(MediaError::Io(_)))) {
+        return None;
+    }
+    timing.applied = clock.is_some() && matches!(opened, Some(Ok(_)));
+    if let Some(Ok(source)) = &opened
+        && let Some(omission) = fallback_note.take()
+        && let Some(note) = omission.message(source.info().video.is_some(), source.info().audio().is_some())
+    {
+        crate::probe::note_left_out(note);
+    }
+    opened
 }
 struct CachedFrame {
     pts: i64,
@@ -1746,6 +2148,7 @@ impl VideoState {
             emitted_max_pts: None,
             draft_change: None,
             flushed: false,
+            failed_pts: None,
             decoded: Vec::new(),
             cached_bytes: 0,
         }))
@@ -1764,6 +2167,10 @@ struct PacketVideoState {
     /// changed the mode returned early (cancelled or failed).
     draft_change: Option<(usize, bool)>,
     flushed: bool,
+    /// The picture whose conversion failed, which the decoder will not give again. A request for
+    /// it, or for an earlier picture, restarts at a sync sample, so that asking for that picture
+    /// again fails again instead of returning a later one; a request after it carries on.
+    failed_pts: Option<i64>,
     decoded: Vec<CachedFrame>,
     /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
     /// the total without re-measuring every cached frame.
@@ -1943,7 +2350,7 @@ impl CraftMediaSource {
             }
             let decoded = DecodedVideoFrame::try_from(decoded).map_err(|e| MediaError::Decode(e.to_string()))?;
             let mut frame = to_craft_frame(decoded, self.presentation, Tick::ZERO)?;
-            // Film's explicit nclx wins for APV YUV, even when the AU says full range.
+            // Use the range resolved from nclx and apvC at open time.
             // The shared converter preserves both coded and per-AU auxiliary alpha.
             if let Some(color) = self.presentation.container_color {
                 frame.color = color;
@@ -2012,7 +2419,8 @@ impl MediaSource for CraftMediaSource {
         // failed) and left those draft pictures in flight. A draft request accepts them.
         let mode_changed_in_flight =
             !want_draft && target_idx < state.next_decode_idx && state.draft_change.is_some_and(|(from, draft)| !draft && target_idx < from);
-        if mode_changed_in_flight || target_passed || before_gop || jump_ahead {
+        let failed_at_or_after = state.failed_pts.is_some_and(|failed| target_pts <= failed);
+        if failed_at_or_after || mode_changed_in_flight || target_passed || before_gop || jump_ahead {
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
             state.decoder.reset().map_err(video_decode_error)?;
@@ -2023,6 +2431,7 @@ impl MediaSource for CraftMediaSource {
             state.emitted_max_pts = None;
             state.draft_change = None;
             state.flushed = false;
+            state.failed_pts = None;
         }
 
         let sample_count = self.file.sample_count(video_idx);
@@ -2357,6 +2766,17 @@ fn drain_audio_window(buf: &mut [Vec<f32>], decoded_pos: &mut i64, channels_coun
     out
 }
 
+/// The container name of an Ogg file the standalone route opened.
+const STANDALONE_OGG: &str = "ogg";
+
+/// Whether a source this module opened places Vorbis packets at their container times. A Vorbis
+/// packet's length depends on the block size of the packet before it, which [`AudioStarts`]
+/// doesn't read: at rounded container times the packets overlap or leave holes, a click where they
+/// join. The standalone Ogg route decodes the packets in order, so its sound doesn't click.
+pub(crate) fn places_vorbis_by_container_time(info: &MediaInfo) -> bool {
+    info.container != STANDALONE_OGG && info.audio_streams.iter().any(|a| a.codec == CodecId::Vorbis.name())
+}
+
 #[cfg(any(unix, windows))]
 fn open_standalone_audio(name: &str, head: &[u8], source: SharedBytes) -> Option<Result<SharedSource>> {
     let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str());
@@ -2367,7 +2787,7 @@ fn open_standalone_audio(name: &str, head: &[u8], source: SharedBytes) -> Option
         craft_audio::Container::MpegAudio => "mp3",
         craft_audio::Container::Adts => "aac",
         craft_audio::Container::Ac3 => "ac3",
-        craft_audio::Container::Ogg => "ogg",
+        craft_audio::Container::Ogg => STANDALONE_OGG,
         _ => return None,
     };
 
@@ -2511,7 +2931,9 @@ fn push_decoded(
         let picture_draft = vf.draft;
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
-        let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick)?);
+        let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick).inspect_err(|_| {
+            state.failed_pts = Some(pts);
+        })?);
         state.emitted_max_pts = Some(state.emitted_max_pts.map_or(pts, |max| max.max(pts)));
         stats::frames(1);
         if picture_draft {
@@ -2544,6 +2966,31 @@ mod rgb8_tests;
 
 #[cfg(test)]
 mod wide_rgb_tests;
+
+/// One immutable table per transfer and RGB depth (9 through 16 bits), shared by all sources.
+/// The hot path needs only a lookup. Build fallibly before publication so a failed allocation
+/// leaves the slot available for the next frame.
+fn wide_rgb_transfer_table(bit_depth: u8, curve: Transfer) -> Result<&'static [f32]> {
+    static TABLES: [[OnceLock<Vec<f32>>; 8]; 5] = [const { [const { OnceLock::new() }; 8] }; 5];
+    let curve_index = match curve {
+        Transfer::Bt709 => 0,
+        Transfer::Srgb => 1,
+        Transfer::Linear => 2,
+        Transfer::Pq => 3,
+        Transfer::Hlg => 4,
+    };
+    // The wide RGB branch has already checked the depth.
+    let slot = &TABLES[curve_index][usize::from(bit_depth - 9)];
+    if let Some(table) = slot.get() {
+        return Ok(table);
+    }
+
+    let max_code = (1usize << bit_depth) - 1;
+    let mut table = Vec::new();
+    table.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
+    table.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, curve)));
+    Ok(slot.get_or_init(|| table))
+}
 
 fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: Tick) -> Result<VideoFrame> {
     let FramePresentation { container_color, par: default_par, rotation, aperture } = presentation;
@@ -2599,12 +3046,8 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
             let b = plane_u16(b, luma)?;
             let alpha_max = alpha.as_ref().map_or(1, |a| ((1u32 << a.bit_depth()) - 1) as u16);
             let alpha = alpha.map(|a| plane_u16(a, luma)).transpose()?.into_iter().flatten().chain(std::iter::repeat(alpha_max));
-            // One transfer lookup per code avoids evaluating the curve per pixel and keeps
-            // every decoded code distinct, including at 16 bits.
-            let max_code = (1usize << bit_depth) - 1;
-            let mut transfer = Vec::new();
-            transfer.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
-            transfer.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, color.transfer)));
+            let transfer = wide_rgb_transfer_table(bit_depth, color.transfer)?;
+            let max_code = transfer.len() - 1;
             let linear = |value: u16| transfer[usize::from(value).min(max_code)];
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(samples).map_err(|_| MediaError::Decode("could not allocate the RGB picture".into()))?;
@@ -2612,7 +3055,11 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
                 let a = (f32::from(a) / f32::from(alpha_max)).min(1.0);
                 rgba.extend_from_slice(&[linear(r) * a, linear(g) * a, linear(b) * a, a]);
             }
-            color.transfer = Transfer::Linear;
+            // HLG and PQ keep their tag, so a read for a pipeline that decodes the footage's
+            // Rec. 2100 profile (`FloatCurve::Signal`) gets the light back as that signal.
+            if crate::convert::signal_curve(color.transfer).is_none() {
+                color.transfer = Transfer::Linear;
+            }
             PixelData::RgbaF32(Arc::new(rgba))
         }
         ColorFamily::YCbCr => {
@@ -2626,6 +3073,11 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
             let (Some(y), Some(cb), Some(cr)) = (iter.next(), iter.next(), iter.next()) else {
                 return Err(MediaError::Decode("missing YUV planes".into()));
             };
+            // H.264 and HEVC code luma and chroma depths apart, but a frame here has one depth for
+            // all its planes: reading chroma at the luma depth would show the wrong colours.
+            if [&cb, &cr].iter().any(|p| p.bit_depth() != bit_depth) {
+                return Err(MediaError::Unsupported("different luma and chroma bit depths".into()));
+            }
             let (luma, chroma_region) = aperture
                 .and_then(|clap| clean_aperture_region(clap, (width, height)))
                 .and_then(|r| aligned_aperture(r, width as usize, height as usize, chroma))
@@ -2863,6 +3315,9 @@ fn plane_u16(p: Plane, aperture: Option<Region>) -> Result<Vec<u16>> {
     }
 }
 
+/// The frame's tags where they say something, else the container's. A set full-range flag wins:
+/// craft-video sets it on an RGB frame whose stream states no range, so a container's limited
+/// tag then does not apply.
 fn resolve_color(vui: ColorTags, container: Option<ColorInfo>) -> ColorInfo {
     let base = container.unwrap_or(ColorInfo::REC709);
     let matrix = Matrix::from_code(vui.matrix).unwrap_or(base.matrix);
@@ -2872,37 +3327,111 @@ fn resolve_color(vui: ColorTags, container: Option<ColorInfo>) -> ColorInfo {
     ColorInfo { matrix, transfer, primaries, range }
 }
 
-/// Resolve the clip's initial probe colour from the first presented ProRes frame, without
-/// changing decoder state or a project's saved interpretation. Later frames still resolve their
-/// own decoder fields against the descriptor; this is not a variable-profile clip probe.
-fn mxf_prores_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) -> Option<(ColorInfo, ColorInfo)> {
+/// Resolve the clip's initial probe colour from the first presented picture, without changing
+/// decoder state or a project's saved interpretation, with the descriptor's colour (`None` when
+/// its labels state none). What the picture's header states wins and the descriptor fills in the
+/// rest, so a header counts without the descriptor's labels too: the decoder tags the frames with
+/// it either way. Later frames still resolve their own decoder fields against the descriptor;
+/// this is not a variable-profile clip probe.
+fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) -> Option<(ColorInfo, Option<ColorInfo>)> {
     use effectcraft_project::ColorSpace;
 
     let track = file.tracks.get(track_idx)?;
-    if !matches!(track.codec, mxf::Codec::ProRes { .. }) {
-        return None;
-    }
-    let descriptor = color_from_mxf(track.picture.as_ref()?)?;
-    let (start, len) = mxf_picture_window(track);
-    if len == 0 {
-        return None;
-    }
-    let index = track.sample_at(start)?;
-    let sample = track.samples.get(index)?;
-    if !(28..=MAX_MXF_PRORES_COLOR_SAMPLE_BYTES).contains(&sample.size) {
-        return None;
-    }
-    let packet = file.read_sample(source, track_idx, index).ok()?;
-    let tags = craft_video::prores::probe(&packet).ok()?.color;
-    let tags = ColorTags { primaries: tags.primaries, transfer: tags.transfer, matrix: tags.matrix, full_range: false };
-    let color = resolve_color(tags, Some(descriptor));
+    let descriptor = color_from_mxf(track.picture.as_ref()?);
+    // The stored samples up to the first presented picture, from the sync sample before it when
+    // `from_sync`, as a decoder reads them to show that picture; `None` past the read bound or
+    // when the picture is shorter than `min_picture` bytes.
+    let packets = |from_sync: bool, min_picture: u32| -> Option<Vec<Vec<u8>>> {
+        let (start, len) = mxf_picture_window(track);
+        if len == 0 {
+            return None;
+        }
+        let index = track.sample_at(start)?;
+        let first = if from_sync { track.sync_before(index).min(index) } else { index };
+        let run = track.samples.get(first..=index)?;
+        let total: u64 = run.iter().map(|s| u64::from(s.size)).sum();
+        ((min_picture..=MAX_MXF_COLOR_SAMPLE_BYTES).contains(&run.last()?.size) && total <= u64::from(MAX_MXF_COLOR_SAMPLE_BYTES))
+            .then(|| (first..=index).map(|i| file.read_sample(source, track_idx, i).ok()).collect())
+            .flatten()
+    };
+    let tags = match track.codec {
+        mxf::Codec::ProRes { .. } => {
+            let c = craft_video::prores::probe(packets(false, PRORES_FRAME_HEADER_BYTES)?.last()?).ok()?.color;
+            ColorTags { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: false }
+        }
+        // A picture after the sync sample can use parameter sets that only an earlier sample of
+        // the decoder's run carries. H.264 sets no minimum picture size: a P picture whose
+        // macroblocks are all skipped takes a few bytes, and its slice header still names its PPS.
+        // A picture the read bound or a failed read leaves out names no colour, and the descriptor
+        // still gives it one, as a VC-3 picture's does.
+        mxf::Codec::Avc { .. } => packets(true, 0).map_or(ColorTags::UNSPECIFIED, |run| h264_color(&run)),
+        // A VC-3 header names a matrix at most: the descriptor alone says which transfer was used.
+        mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
+        _ => return None,
+    };
+    let color = resolve_color(tags, descriptor);
     // Only opt in when the managed compositor can represent the resolved primaries/transfer.
     // The general profile mapper also approximates some other pairs for existing routes.
-    match crate::probe::profile_of_craft(&color) {
+    match crate::probe::profile_of(&color) {
         Some(ColorSpace::Rec2100Pq | ColorSpace::Rec2100Hlg) => Some((color, descriptor)),
         Some(ColorSpace::Rec709) if color.primaries == Primaries::Bt709 => Some((color, descriptor)),
         _ => None,
     }
+}
+
+/// The colour that the sequence parameter set of the first picture in the last of `run`'s H.264
+/// byte-stream samples states, as the decoder tags the picture: the samples before it are those
+/// a decoder reads first, and their parameter sets count too. A sample can carry several: the
+/// picture's parameter set names the one it uses, so another one never decides the colour.
+fn h264_color(run: &[Vec<u8>]) -> ColorTags {
+    use craft_media::bitstream::{annexb_nals, unescape_rbsp};
+    use craft_video::h264::decode::{
+        Error,
+        params::{Pps, Sps},
+        slice::{NalHeader, SliceHeader},
+    };
+
+    let Some((picture, before)) = run.split_last() else { return ColorTags::UNSPECIFIED };
+    let mut spss: Vec<Option<Sps>> = (0..32).map(|_| None).collect();
+    let mut ppss: Vec<Option<Pps>> = (0..256).map(|_| None).collect();
+    let nals = before.iter().flat_map(|p| annexb_nals(p).into_iter().map(|nal| (false, nal))).chain(annexb_nals(picture).into_iter().map(|nal| (true, nal)));
+    for (presented, nal) in nals {
+        let Some((header, payload)) = nal.split_first().and_then(|(h, p)| Some((NalHeader::parse(*h).ok()?, p))) else { continue };
+        let rbsp = unescape_rbsp(payload);
+        // nal_unit_type (ITU-T H.264 table 7-1)
+        match header.nal_unit_type {
+            7 => {
+                if let Ok(sps) = Sps::parse(&rbsp)
+                    && let Some(slot) = spss.get_mut(sps.id as usize)
+                {
+                    *slot = Some(sps);
+                }
+            }
+            8 => {
+                if let Ok(pps) = Pps::parse(&rbsp, &spss)
+                    && let Some(slot) = ppss.get_mut(pps.id as usize)
+                {
+                    *slot = Some(pps);
+                }
+            }
+            1 | 5 if presented => {
+                let used = SliceHeader::parse(&rbsp, header, |id| {
+                    let pps = ppss.get(id as usize).and_then(Option::as_ref).ok_or_else(|| Error::MissingParameterSet(format!("PPS {id}")))?;
+                    let sps =
+                        spss.get(pps.sps_id as usize).and_then(Option::as_ref).ok_or_else(|| Error::MissingParameterSet(format!("SPS {}", pps.sps_id)))?;
+                    Ok((pps, sps))
+                });
+                return used.ok().and_then(|(_, _, sps)| sps.vui.as_ref()).map_or(ColorTags::UNSPECIFIED, |v| ColorTags {
+                    primaries: v.colour_primaries,
+                    transfer: v.transfer_characteristics,
+                    matrix: v.matrix_coefficients,
+                    full_range: v.full_range,
+                });
+            }
+            _ => {}
+        }
+    }
+    ColorTags::UNSPECIFIED
 }
 
 fn color_from_mxf(picture: &mxf::PictureInfo) -> Option<ColorInfo> {
@@ -2983,23 +3512,23 @@ fn matroska_duration(file: &MkvFile, track: &matroska::Track) -> Tick {
 }
 
 fn tick_to_units(t: Tick, timescale: u32) -> i64 {
-    let v = (i128::from(t.0) * i128::from(timescale)) / i128::from(craft_time::TICKS_PER_SECOND);
+    let v = (i128::from(t.0) * i128::from(timescale)) / i128::from(effectcraft_time::TICKS_PER_SECOND);
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
 fn tick_to_matroska_units(t: Tick, timebase: (u64, u64)) -> i64 {
-    let denom = i128::from(craft_time::TICKS_PER_SECOND) * i128::from(timebase.0.max(1));
+    let denom = i128::from(effectcraft_time::TICKS_PER_SECOND) * i128::from(timebase.0.max(1));
     let v = (i128::from(t.0) * i128::from(timebase.1)) / denom;
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
 fn tick_to_rational_units(t: Tick, num: i64, den: i64) -> i64 {
-    let denom = i128::from(craft_time::TICKS_PER_SECOND) * i128::from(den.max(1));
+    let denom = i128::from(effectcraft_time::TICKS_PER_SECOND) * i128::from(den.max(1));
     let v = (i128::from(t.0) * i128::from(num.max(1))) / denom;
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
-fn snap_common_fps(fps: f64) -> Option<FrameRate> {
+pub(crate) fn snap_common_fps(fps: f64) -> Option<FrameRate> {
     if !fps.is_finite() || fps <= 0.0 {
         return None;
     }
@@ -3055,14 +3584,41 @@ fn estimate_matroska_frame_rate(track: &matroska::Track) -> FrameRate {
     FrameRate::FPS_30
 }
 
+#[cfg(test)]
+pub(crate) mod dolby_vision_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod flac_tracks_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod raw_avi_tests;
+#[cfg(test)]
+mod vorbis_tracks_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mpeg2_rate_reads_past_sequence_stuffing_without_reading_the_picture() {
+        for padding in [0, 1, 17, 1024] {
+            // 160x96 at 25 fps, with both 64-entry matrices present.
+            let mut unit = vec![0, 0, 1, 0xb3, 0x0a, 0, 0x60, 0x13, 0xff, 0xff, 0xe0, 0x1a];
+            unit.extend([0x20; 63]);
+            unit.push(0x21);
+            unit.extend([0x10; 64]);
+            assert_eq!(unit.len(), 140);
+            unit.resize(140 + padding, 0);
+            unit.extend([0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0]);
+            unit.resize(4096, 0);
+            let mut reads = vec![];
+            let rate = mpeg2_rate_from_prefix(unit.len() as u32, |limit| {
+                reads.push(limit);
+                Some(unit[..limit as usize].to_vec())
+            });
+            assert_eq!(rate, Some(FrameRate::new(25, 1)), "padding {padding}, reads {reads:?}");
+            assert_eq!(reads[0], 150);
+            assert!(*reads.last().unwrap() < 4096);
+        }
+    }
 
     /// A decoder's "unsupported" stays unsupported; anything else is a decode failure.
     #[test]
@@ -3230,7 +3786,14 @@ mod tests {
         alpha: Vec<Option<Vec<u16>>>,
     }
 
-    fn generated_apv_mp4(brand: isobmff::Brand, coded_alpha: bool, incomplete_config: bool, coarse_timebase: bool, rec709: bool) -> ApvFixture {
+    fn generated_apv_mp4(
+        brand: isobmff::Brand,
+        coded_alpha: bool,
+        incomplete_config: bool,
+        coarse_timebase: bool,
+        rec709: bool,
+        full_range: bool,
+    ) -> ApvFixture {
         use std::io::Cursor;
 
         use craft_video::apv::{Encoder, EncoderConfig, Frame, Profile, decode_frame};
@@ -3239,12 +3802,12 @@ mod tests {
         let profile = if coded_alpha { Profile::P4444_10 } else { Profile::P422_10 };
         let mut config = EncoderConfig::new(profile, 16, 16);
         config.qp = Some(16);
-        // The APV header and apvC both disagree with the authoritative explicit nclx.
+        // The APV header and apvC disagree with the Rec.709 nclx tags.
         config.color_description_present = true;
         config.color.primaries = 9;
         config.color.transfer = 16;
         config.color.matrix = 9;
-        config.color.full_range = true;
+        config.color.full_range = full_range;
         let mut encoder = Encoder::with_config(config).unwrap();
         let mut record = encoder.decoder_config_record();
         if incomplete_config {
@@ -3291,16 +3854,29 @@ mod tests {
         ApvFixture { bytes: writer.finish().unwrap().into_inner().into(), y: expected_y, alpha: expected_alpha }
     }
 
-    fn assert_apv_seek_parity(shared: &crate::stream::MediaSource, film: &crate::stream::MediaSource, step: i64, y: &[Vec<u16>], alpha: &[Option<Vec<u16>>]) {
+    fn assert_apv_seek_parity(
+        shared: &crate::stream::MediaSource,
+        film: &crate::stream::MediaSource,
+        step: i64,
+        y: &[Vec<u16>],
+        alpha: &[Option<Vec<u16>>],
+        full_range: bool,
+    ) {
         use crate::stream::DecodedFrame;
 
-        let boundary = step - craft_time::TICKS_PER_SECOND / 50_000;
+        let boundary = step - effectcraft_time::TICKS_PER_SECOND / 50_000;
         for (at, i) in [(step, 1), (0, 0), (boundary - 1, 0), (boundary, 1), (step - 1, 1), (0, 0)] {
             let time = effectcraft_time::Tick(at);
             let DecodedFrame::Craft(new) = shared.video_frame(time, 1.0).unwrap() else { panic!("shared frame") };
             let DecodedFrame::Film(old) = film.video_frame(time, 1.0).unwrap() else { panic!("legacy frame") };
-            assert_eq!(new.color, ColorInfo::REC709);
-            assert_eq!(old.color, filmcraft_color::ColorInfo::REC709);
+            let mut expected = ColorInfo::REC709;
+            let mut film_expected = filmcraft_color::ColorInfo::REC709;
+            if full_range {
+                expected.range = Range::Full;
+                film_expected.range = filmcraft_color::Range::Full;
+            }
+            assert_eq!(new.color, expected);
+            assert_eq!(old.color, film_expected);
             // Film carries the presentation position in its cache key, not its APV pixel payload.
             assert_eq!(old.pts.0, 0);
             assert_eq!(new.pts.0, old.pts.0);
@@ -3361,7 +3937,7 @@ mod tests {
             }
         }
 
-        let step = craft_time::TICKS_PER_SECOND / 25;
+        let step = effectcraft_time::TICKS_PER_SECOND / 25;
         for (colour, bits, plane_count, chroma_len) in
             [("420jpeg", 8, 3, 2), ("444alpha", 8, 4, 8), ("mono", 8, 1, 0), ("420p10", 10, 3, 2), ("422p12", 12, 3, 4)]
         {
@@ -3400,9 +3976,9 @@ mod tests {
         use crate::stream::MediaSource as Opened;
         use effectcraft_project::{AlphaMode, ColorSpace};
 
-        let step = craft_time::TICKS_PER_SECOND / 25;
-        for coded_alpha in [false, true] {
-            let ApvFixture { bytes, y, alpha } = generated_apv_mp4(isobmff::Brand::Mp4, coded_alpha, false, false, true);
+        let step = effectcraft_time::TICKS_PER_SECOND / 25;
+        for (coded_alpha, full_range) in [(false, true), (true, true), (false, false), (true, false)] {
+            let ApvFixture { bytes, y, alpha } = generated_apv_mp4(isobmff::Brand::Mp4, coded_alpha, false, false, true, full_range);
             let path = "paired-apv.mp4";
             assert_ne!(y[0], y[1], "regression requires visibly different frames");
             assert_eq!(alpha[0].is_some(), coded_alpha);
@@ -3431,7 +4007,7 @@ mod tests {
             assert_eq!(shared_video.bitrate, film_video.bitrate);
 
             let film = Opened::Film(direct_film);
-            assert_apv_seek_parity(&shared, &film, step, &y, &alpha);
+            assert_apv_seek_parity(&shared, &film, step, &y, &alpha, full_range);
         }
     }
 
@@ -3439,7 +4015,7 @@ mod tests {
     fn apv_mov_incomplete_apvc_and_coarse_timebase_keep_the_playable_film_route() {
         use crate::stream::MediaSource as Opened;
         for (brand, incomplete, coarse) in [(isobmff::Brand::Mov, false, false), (isobmff::Brand::Mp4, true, false), (isobmff::Brand::Mp4, false, true)] {
-            let bytes = generated_apv_mp4(brand, false, incomplete, coarse, true).bytes;
+            let bytes = generated_apv_mp4(brand, false, incomplete, coarse, true, true).bytes;
             let parsed = isobmff::open(bytes.as_ref()).unwrap();
             assert_eq!(parsed.is_quicktime, brand == isobmff::Brand::Mov);
             // Byte routing, independent of the apparent extension.
@@ -3455,7 +4031,7 @@ mod tests {
         use effectcraft_project::ColorSpace;
 
         // Same fine-timebase isom encode as the admitted test, differing only in nclx.
-        let bytes = generated_apv_mp4(isobmff::Brand::Mp4, false, false, false, false).bytes;
+        let bytes = generated_apv_mp4(isobmff::Brand::Mp4, false, false, false, false, true).bytes;
         let parsed = isobmff::open(bytes.as_ref()).unwrap();
         assert_eq!(parsed.major_brand.0, *b"isom");
         assert_eq!(parsed.tracks[0].timescale, 25_000);
@@ -3503,12 +4079,12 @@ mod tests {
         expected_positions: &[i64],
         lead: usize,
     ) -> Vec<Vec<f32>> {
-        let (mut tracks, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
+        let (mut tracks, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
         assert_eq!(*source.packets.lock().unwrap(), (0..AUDIO_LOOKAHEAD).collect::<Vec<_>>());
 
         let first = expected_positions[0];
         assert_eq!(tracks[0].decoder_parts().1.decoded_pos, first);
-        let (mut reference, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
+        let (mut reference, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
         reference[0].decoder_parts().1.audio_starts = AudioStarts::complete(expected_positions.to_vec());
 
         let decode = |track: &mut AudioTrackEntry, src: &dyn ByteSource, start, frames| {
@@ -3559,8 +4135,8 @@ mod tests {
             decode_audio_range(file, src, 0, OPUS_RATE, 1, preroll, state, start, frames).unwrap()
         };
         // A genuinely random first request is not the leading-silence shortcut.
-        let (mut fresh, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
-        let (mut eager, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params, delay)]).unwrap();
+        let (mut fresh, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
+        let (mut eager, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params, delay)]).unwrap().unwrap();
         eager[0].decoder_parts().1.audio_starts = AudioStarts::complete(expected_positions.to_vec());
         if laced {
             assert_eq!(file.audio_seek_info(0, expected_positions, fresh[0].decoder_parts().0, start).0, 144);
@@ -3615,12 +4191,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn worker_cap_is_bounded() {
-        let cap = worker_cap();
-        assert!((1..=MAX_WORKERS).contains(&cap), "cap={cap}");
-    }
-
     /// Generated AAC permits unequal track/sample clocks, unlike the MOV writer's PCM tracks.
     #[test]
     fn mov_aac_edit_positions_saturate_with_unequal_clocks() {
@@ -3653,7 +4223,7 @@ mod tests {
             // Check the conversion itself: a decode error substituted with silence cannot pass.
             assert_eq!(isobmff_audio_position(track, 0, RATE), expected);
             let file = ContainerFile::Isobmff(mov);
-            let (mut tracks, infos) = open_audio_tracks(&file, &bytes, [(0, packets.len(), params, 0)]).expect("shared AAC source");
+            let (mut tracks, infos) = open_audio_tracks(&file, &bytes, [(0, packets.len(), params, 0)]).expect("shared AAC source").unwrap();
             assert_eq!(infos[0].sample_rate, RATE);
             let (preroll, state) = tracks[0].decoder_parts();
             assert_eq!(state.audio_starts.start(&file, 0, 0), Some(expected));
@@ -3885,7 +4455,7 @@ mod tests {
         let opened = crate::stream::open_source(&configured_path).expect("open in place").0.expect("open configured FFV1");
         assert!(matches!(&opened, Opened::Craft(_)));
         let zero = effectcraft_time::Tick::ZERO;
-        let later = effectcraft_time::Tick(craft_time::TICKS_PER_SECOND / 25);
+        let later = effectcraft_time::Tick(effectcraft_time::TICKS_PER_SECOND / 25);
         for (pts, luma) in [(zero, 48), (later, 192), (zero, 48)] {
             let frame = match opened.video_frame(pts, 1.0).expect("decode configured FFV1") {
                 DecodedFrame::Craft(frame) => Some(frame),
@@ -3948,6 +4518,58 @@ mod tests {
         if let PixelData::Yuv8 { planes: [y, ..], .. } = &rot360.data {
             assert_eq!(&**y, &[1, 2, 3, 4, 5, 6, 7, 8]);
         }
+    }
+
+    #[test]
+    fn a_picture_with_different_luma_and_chroma_depths_is_refused() {
+        let grey = |bits: u8| Plane::packed(2, 2, bits, Samples::U16(vec![1 << (bits - 1); 4])).expect("plane");
+        let picture = |luma: u8, chroma: u8| {
+            let planes = vec![grey(luma), grey(chroma), grey(chroma)];
+            DecodedVideoFrame::new(2, 2, ColorFamily::YCbCr, Subsampling::S444, planes, None).expect("frame")
+        };
+        let show = |frame| to_craft_frame(frame, FramePresentation { container_color: None, par: (1, 1), rotation: 0, aperture: None }, Tick::ZERO);
+        for depth in [8, 10] {
+            assert!(show(picture(depth, depth)).is_ok(), "{depth}-bit luma and chroma");
+        }
+        for (luma, chroma) in [(8, 10), (10, 8)] {
+            let shown = show(picture(luma, chroma));
+            assert!(matches!(shown, Err(MediaError::Unsupported(_))), "{luma}-bit luma with {chroma}-bit chroma");
+        }
+    }
+
+    /// A Matroska movie of one FFV1 picture that decodes but can't be shown: its chroma is 4:1:0.
+    /// With a second one, the request after the refusal would fail on that one, not on this.
+    fn refused_ffv1_sample() -> Arc<[u8]> {
+        use craft_video::ffv1::{Colorspace, Encoder, EncoderConfig, Frame};
+        let frame = Frame {
+            width: 16,
+            height: 16,
+            colorspace: Colorspace::YCbCr,
+            bit_depth: 8,
+            chroma_shift: (2, 2),
+            planes: vec![vec![64; 256], vec![128; 16], vec![128; 16]],
+        };
+        let encoder = Encoder::new(&frame, EncoderConfig::default()).expect("FFV1 encoder");
+        let packet = encoder.encode(&frame).expect("FFV1 keyframe");
+        let mut track = matroska::TrackSpec::new(matroska::TrackKind::Video, "V_FFV1");
+        track.video_size = Some((16, 16));
+        track.default_duration_ns = Some(40_000_000);
+        track.codec_private = encoder.config_record();
+        let mut mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![track], matroska::MuxOptions::default()).expect("MKV writer");
+        mux.write_frame(0, 0, true, &packet, None).expect("write the keyframe");
+        mux.finish().expect("finish MKV").into_inner().into()
+    }
+
+    #[test]
+    fn a_refused_picture_keeps_failing_the_same_way() {
+        use crate::stream::MediaSource as Opened;
+        let Opened::Craft(source) = crate::stream::open_bytes("refused.mkv", refused_ffv1_sample()).expect("shared route") else {
+            panic!("expected the shared reader");
+        };
+        let refused = source.video_frame(FrameRequest::full(Tick::ZERO)).expect_err("the 4:1:0 picture cannot be shown");
+        assert!(matches!(&refused, MediaError::Unsupported(_)), "{refused}");
+        let again = source.video_frame(FrameRequest::full(Tick::ZERO)).expect_err("a refused picture cannot be shown by asking again");
+        assert_eq!(again.to_string(), refused.to_string(), "asking again must not change how the request fails");
     }
 
     #[test]
@@ -4040,8 +4662,8 @@ mod tests {
         assert_eq!(matroska_par(None, 640, 360), (1, 1));
         assert_eq!(snap_common_fps(23.976), Some(FrameRate::FPS_23_976));
         assert_eq!(snap_common_fps(f64::NAN), None);
-        assert_eq!(tick_to_matroska_units(Tick(craft_time::TICKS_PER_SECOND), (1, 1000)), 1000);
-        assert_eq!(tick_to_units(Tick(craft_time::TICKS_PER_SECOND), 90000), 90000);
+        assert_eq!(tick_to_matroska_units(Tick(effectcraft_time::TICKS_PER_SECOND), (1, 1000)), 1000);
+        assert_eq!(tick_to_units(Tick(effectcraft_time::TICKS_PER_SECOND), 90000), 90000);
     }
 
     fn prores_matroska(packets: &[&[u8]]) -> Arc<[u8]> {
@@ -4189,9 +4811,13 @@ mod tests {
     }
 
     fn mxf_prores_color_fixture(color: mxf::write::ColorSpace, packets: &[&[u8]]) -> Arc<[u8]> {
+        mxf_color_fixture(mxf::write::PictureCoding::ProRes { profile: 4 }, (16, 12), color, packets)
+    }
+
+    fn mxf_color_fixture(coding: mxf::write::PictureCoding, (width, height): (u32, u32), color: mxf::write::ColorSpace, packets: &[&[u8]]) -> Arc<[u8]> {
         let ids = mxf::write::PackageIds::from_seed("eff-mxf-color", "op1a");
         let mut cfg = mxf::write::WriterConfig::new(mxf::write::Pattern::Op1a, mxf::Rational::new(25, 1), ids);
-        let mut picture = mxf::write::PictureDesc::new(mxf::write::PictureCoding::ProRes { profile: 4 }, 16, 12);
+        let mut picture = mxf::write::PictureDesc::new(coding, width, height);
         picture.color = color;
         cfg.picture = Some(picture);
         let mut writer = mxf::write::MxfWriter::new(std::io::Cursor::new(Vec::new()), cfg).expect("writer");
@@ -4229,6 +4855,173 @@ mod tests {
             assert!(info.hdr.is_none(), "color labels alone are not HDR static metadata");
             let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
             assert_eq!(decoded.color, expected);
+        }
+    }
+
+    #[test]
+    fn mxf_descriptor_color_reaches_intra_h264_and_vc3() {
+        use craft_video::{dnx, h264::ColorConfig};
+        use effectcraft_project::ColorSpace;
+        use mxf::write::{ColorSpace as Label, PictureCoding};
+
+        let pq = ColorInfo { primaries: Primaries::Bt2020, transfer: Transfer::Pq, matrix: Matrix::Bt2020Ncl, range: Range::Limited };
+        let hlg = ColorInfo { transfer: Transfer::Hlg, ..pq };
+        let vc3 = {
+            let mut config = dnx::EncoderConfig::new(dnx::Profile::Lb, 256, 128);
+            config.color_volume = dnx::ColorVolume::Bt2020Ncl;
+            let grey = dnx::Frame::new(256, 128, config.chroma(), 8, false);
+            dnx::Encoder::with_config(config).expect("VC-3 encoder").encode(&grey).expect("encode VC-3")
+        };
+        let h264 =
+            |(primaries, transfer, matrix), full_range| two_h264_frames_tagged(ColorConfig { primaries, transfer, matrix, full_range }, true).swap_remove(0);
+        // An HLG SPS the picture doesn't use, renumbered 1, ahead of the `picture`'s own SPS 0.
+        let unused_hlg_sps_before = |picture: Vec<u8>| {
+            use craft_media::bitstream::{BitReader, BitWriter, annexb_nals, escape_rbsp, unescape_rbsp};
+            let hlg = h264((9, 18, 9), false);
+            let nal = annexb_nals(&hlg).into_iter().find(|n| n[0] & 0x1f == 7).expect("HLG SPS");
+            let rbsp = unescape_rbsp(&nal[1..]);
+            let mut r = BitReader::new(&rbsp);
+            let mut w = BitWriter::new();
+            // profile_idc, the constraint flags and level_idc, then seq_parameter_set_id
+            w.write_bits(r.read_bits(24).unwrap(), 24);
+            r.read_ue().unwrap();
+            w.write_ue(1);
+            // the rest, up to the stop bit (the last bit set)
+            let stop = rbsp.len() * 8 - 1 - rbsp.last().unwrap().trailing_zeros() as usize;
+            while r.position() < stop {
+                w.write_bit(r.read_bit().unwrap());
+            }
+            w.rbsp_trailing();
+            [&[0, 0, 0, 1, nal[0]][..], &escape_rbsp(&w.finish()), &picture].concat()
+        };
+        let avc = PictureCoding::Avc { profile_idc: 100, intra: true };
+        for (name, coding, size, packet, descriptor, profile, expected) in [
+            ("H.264 that states nothing", avc, (16, 16), h264((2, 2, 2), false), Label::Rec2020Hlg, ColorSpace::Rec2100Hlg, hlg),
+            ("H.264 that states nothing", avc, (16, 16), h264((2, 2, 2), false), Label::Rec2020Pq, ColorSpace::Rec2100Pq, pq),
+            ("H.264 that states HLG", avc, (16, 16), h264((9, 18, 9), false), Label::Rec2020Pq, ColorSpace::Rec2100Hlg, hlg),
+            ("full-range H.264", avc, (16, 16), h264((2, 2, 2), true), Label::Rec2020Hlg, ColorSpace::Rec2100Hlg, ColorInfo { range: Range::Full, ..hlg }),
+            ("H.264 that states BT.709", avc, (16, 16), h264((1, 1, 1), false), Label::Rec2020Hlg, ColorSpace::Rec709, ColorInfo::REC709),
+            (
+                "H.264 whose picture uses a BT.709 SPS after an HLG one",
+                avc,
+                (16, 16),
+                unused_hlg_sps_before(h264((1, 1, 1), false)),
+                Label::Rec2020Hlg,
+                ColorSpace::Rec709,
+                ColorInfo::REC709,
+            ),
+            ("DNxHR", PictureCoding::Vc3 { cid: 1274 }, (256, 128), vc3.clone(), Label::Rec2020Hlg, ColorSpace::Rec2100Hlg, hlg),
+            ("DNxHR", PictureCoding::Vc3 { cid: 1274 }, (256, 128), vc3, Label::Rec2020Pq, ColorSpace::Rec2100Pq, pq),
+        ] {
+            let bytes = mxf_color_fixture(coding, size, descriptor, &[&packet]);
+            let footage = crate::probe::probe_bytes("color.mxf", bytes.clone()).expect("public probe");
+            assert_eq!(footage.color_profile, Some(profile), "{name} under {descriptor:?}");
+            assert_eq!(footage.tone_map_hdr, profile == ColorSpace::Rec2100Hlg, "{name} under {descriptor:?}");
+
+            let source = open_bytes("color.mxf", bytes).expect("recognized MXF").expect("shared MXF");
+            assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under {descriptor:?}");
+            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+            assert_eq!(decoded.color, expected, "{name} under {descriptor:?}");
+        }
+        // A descriptor whose labels state no colour: the picture's header alone decides, and a
+        // header that states nothing opens as Rec. 709.
+        let prores = PictureCoding::ProRes { profile: 4 };
+        for (name, coding, size, packet, profile, expected) in [
+            ("H.264 that states HLG", avc, (16, 16), h264((9, 18, 9), false), ColorSpace::Rec2100Hlg, hlg),
+            ("H.264 that states nothing", avc, (16, 16), h264((2, 2, 2), false), ColorSpace::Rec709, ColorInfo::REC709),
+            ("ProRes that states HLG", prores, (16, 12), mxf_prores_color_packet((9, 18, 9)), ColorSpace::Rec2100Hlg, hlg),
+        ] {
+            let bytes = mxf_color_fixture(coding, size, Label::Rec709, &[&packet]);
+            let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
+            let picture = file.tracks[0].picture.as_mut().expect("picture descriptor");
+            (picture.color_primaries, picture.transfer_characteristic, picture.coding_equations) = (None, None, None);
+            let source = open_parsed_mxf("color.mxf", Arc::new(bytes), file).expect("shared MXF").expect("open parsed");
+            let footage = crate::probe::footage_from_craft_info("color.mxf", source.info());
+            assert_eq!(footage.color_profile, Some(profile), "{name} without colour labels");
+            assert_eq!(footage.tone_map_hdr, profile == ColorSpace::Rec2100Hlg, "{name} without colour labels");
+            assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} without colour labels");
+            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+            assert_eq!(decoded.color, expected, "{name} without colour labels");
+        }
+    }
+
+    /// An H.264 MXF whose material starts at a P picture, after the intra picture that carries the
+    /// parameter sets: its colour is that of the SPS the P picture uses, which the decoder reads
+    /// from the intra picture it starts at, and the descriptor fills in only what that SPS leaves
+    /// unspecified. A P picture of a few bytes, shorter than any ProRes frame, counts the same.
+    #[test]
+    fn mxf_h264_colour_takes_parameter_sets_from_where_decoding_starts() {
+        use craft_media::bitstream::annexb_nals;
+        use craft_video::h264::ColorConfig;
+        use effectcraft_project::ColorSpace;
+        use mxf::write::{ColorSpace as Label, PictureCoding};
+
+        let hlg = ColorInfo { primaries: Primaries::Bt2020, transfer: Transfer::Hlg, matrix: Matrix::Bt2020Ncl, range: Range::Limited };
+        for (name, (primaries, transfer, matrix), profile, expected) in [
+            ("an SPS that states BT.709", (1, 1, 1), ColorSpace::Rec709, ColorInfo::REC709),
+            ("an SPS that states nothing", (2, 2, 2), ColorSpace::Rec2100Hlg, hlg),
+        ] {
+            let frames = two_h264_frames_tagged(ColorConfig { primaries, transfer, matrix, full_range: false }, false);
+            let parameter_sets = |packet: &[u8]| annexb_nals(packet).into_iter().filter(|n| matches!(n[0] & 0x1f, 7 | 8)).count();
+            assert!(parameter_sets(&frames[0]) >= 2, "the intra picture carries the SPS and PPS");
+            assert_eq!(parameter_sets(&frames[1]), 0, "the P picture doesn't repeat them");
+            // The flat test picture's P frame takes a few bytes, as one whose macroblocks are all
+            // skipped does. Filler data (NAL type 12), which decoders skip, makes it as large as
+            // a real one.
+            assert!(frames[1].len() < PRORES_FRAME_HEADER_BYTES as usize, "the P picture is {} bytes", frames[1].len());
+            let filled = [&frames[1][..], &[0, 0, 0, 1, 0x0c], &[0xff; 32], &[0x80]].concat();
+            for (size, p_frame) in [("short", &frames[1]), ("filled", &filled)] {
+                let name = format!("{name}, a {size} P picture,");
+                let bytes = mxf_color_fixture(PictureCoding::Avc { profile_idc: 100, intra: false }, (16, 16), Label::Rec2020Hlg, &[&frames[0], p_frame]);
+                let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
+                // The material starts at the P picture, which a decoder can't start at.
+                file.tracks[0].start_position = 1;
+                file.tracks[0].samples[1].key = false;
+                let source = open_parsed_mxf("color.mxf", Arc::new(bytes), file).expect("shared MXF").expect("open parsed");
+                let footage = crate::probe::footage_from_craft_info("color.mxf", source.info());
+                assert_eq!(footage.color_profile, Some(profile), "{name} under an HLG descriptor");
+                assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under an HLG descriptor");
+                let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+                // Both pictures decode to the same colour: only the time tells the presented P
+                // picture, at the material's zero point, from the sync picture before it.
+                assert_eq!(decoded.pts, Tick::ZERO, "{name} under an HLG descriptor: the presented picture");
+                assert_eq!(decoded.color, expected, "{name} under an HLG descriptor: the decoded picture");
+            }
+        }
+    }
+
+    /// DNxHR 444 RGB that its MXF descriptor labels HLG or PQ reaches a managed project as the
+    /// signal it codes, which the footage's Rec. 2100 profile then decodes once.
+    #[test]
+    fn mxf_dnxhr_444_rgb_reaches_the_compositor_as_its_signal() {
+        use craft_video::dnx;
+        use effectcraft_project::{ColorSpace, ProjectSettings};
+        use effectcraft_render::color::Pipe;
+        use mxf::write::{ColorSpace as Label, PictureCoding};
+
+        let (width, height) = (256, 128);
+        let config = dnx::EncoderConfig::new(dnx::Profile::R444, width, height);
+        let depth = config.bit_depth;
+        let mut picture = dnx::Frame::new(width, height, config.chroma(), depth, false);
+        // A flat colour: the planes hold G, B and R.
+        let max = (1u16 << depth) - 1;
+        let [r, g, b] = [0.88, 0.31, 0.62].map(|level: f32| (level * f32::from(max)).round() as u16);
+        picture.rgb = true;
+        (picture.y, picture.cb, picture.cr) = (vec![g; picture.y.len()], vec![b; picture.cb.len()], vec![r; picture.cr.len()]);
+        let packet = dnx::Encoder::with_config(config).expect("DNxHR 444 encoder").encode(&picture).expect("encode DNxHR 444");
+        for (label, profile) in [(Label::Rec2020Hlg, ColorSpace::Rec2100Hlg), (Label::Rec2020Pq, ColorSpace::Rec2100Pq)] {
+            let bytes = mxf_color_fixture(PictureCoding::Vc3 { cid: dnx::Profile::R444.cid() }, (width, height), label, &[&packet]);
+            let footage = crate::probe::probe_bytes("rgb.mxf", bytes.clone()).expect("public probe");
+            assert_eq!(footage.color_profile, Some(profile), "{label:?}");
+            let source = open_bytes("rgb.mxf", bytes).expect("recognized MXF").expect("shared MXF");
+            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+            let managed = Pipe::of(&ProjectSettings { working_space: Some(ColorSpace::Srgb), ..Default::default() });
+            let image = crate::convert::frame_to_image(&*decoded, crate::convert::AlphaOp::of(&footage, managed.float_curve(&footage)));
+            let got = image.data[image.data.len() / 2];
+            for (channel, code) in [r, g, b].into_iter().enumerate() {
+                let want = f32::from(code) / f32::from(max);
+                assert!((got[channel] - want).abs() < 2.0 / f32::from(max), "{label:?} channel {channel}: {got:?}, want {want}");
+            }
         }
     }
 
@@ -4299,22 +5092,25 @@ mod tests {
         file.tracks[0].start_position = 1;
         let sample = file.tracks[0].samples[1];
         let mut reads = Reads { bytes: &bytes, log: Mutex::new(Vec::new()), fail: false };
-        let (probe, descriptor) = mxf_prores_color(&file, &reads, 0).expect("first presented ProRes header");
+        let (probe, descriptor) = mxf_picture_color(&file, &reads, 0).expect("first presented ProRes header");
         assert_eq!(probe, ColorInfo::REC709);
+        let descriptor = descriptor.expect("the descriptor's colour labels");
         assert_eq!(descriptor.transfer, Transfer::Pq);
         assert_eq!(std::mem::take(reads.log.get_mut().unwrap()), [(sample.offset, sample.size as usize)]);
 
         reads.fail = true;
-        assert_eq!(mxf_prores_color(&file, &reads, 0), None);
+        assert_eq!(mxf_picture_color(&file, &reads, 0), None);
         assert_eq!(std::mem::take(reads.log.get_mut().unwrap()), [(sample.offset, sample.size as usize)]);
         // The source reports ample backing so only the cap can explain the skipped read.
-        file.tracks[0].samples[1].size = MAX_MXF_PRORES_COLOR_SAMPLE_BYTES + 1;
-        assert_eq!(mxf_prores_color(&file, &reads, 0), None);
+        file.tracks[0].samples[1].size = MAX_MXF_COLOR_SAMPLE_BYTES + 1;
+        assert_eq!(mxf_picture_color(&file, &reads, 0), None);
         assert!(reads.log.get_mut().unwrap().is_empty());
 
         file.tracks[0].samples[1] = sample;
         file.tracks[0].codec = mxf::Codec::Vc3;
-        assert_eq!(mxf_prores_color(&file, &reads, 0), None);
+        assert_eq!(mxf_picture_color(&file, &reads, 0), Some((descriptor, Some(descriptor))), "the descriptor alone names VC-3");
+        file.tracks[0].codec = mxf::Codec::Mpeg2;
+        assert_eq!(mxf_picture_color(&file, &reads, 0), None);
         assert!(reads.log.get_mut().unwrap().is_empty());
     }
 
@@ -4325,6 +5121,39 @@ mod tests {
         assert_eq!(picture.color_codes(), (None, None, None));
         assert_eq!(color_from_mxf(&picture), None);
         assert_eq!(resolve_color(ColorTags::UNSPECIFIED, color_from_mxf(&picture)), ColorInfo::REC709);
+    }
+
+    #[test]
+    fn edited_vfr_duration_requires_a_picture_inside_the_extension() {
+        use isobmff::{Brand, Edit, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+
+        let mut encoder = prores::Encoder::new(prores::Profile::P4444, 64, 48);
+        let frame = prores::Frame::new(64, 48, prores::ChromaFormat::Yuv444, 12, true).unwrap();
+        let packet = encoder.encode(&frame).unwrap();
+        let duration = |shown_ms, late_offset, delayed| {
+            let mut config = TrackConfig::new(SampleEntry::prores(isobmff::FourCc(*b"ap4h"), 64, 48), 2_000);
+            if delayed {
+                config.edits.push(Edit { segment_duration: 10, media_time: -1, media_rate: 0x0001_0000 });
+            }
+            config.edits.push(Edit { segment_duration: shown_ms, media_time: 20, media_rate: 0x0001_0000 });
+            let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+            let track = writer.add_track(config).unwrap();
+            // Decode span 100 ms. With offset 140 the displayed starts are
+            // 0, 100, 40 ms after the edit, with the middle packet ending at 120 ms.
+            for (duration, composition_offset) in [(80, 20), (40, late_offset), (80, -20)] {
+                writer.write_sample(track, WriteSample { data: &packet, duration, composition_offset, is_sync: true }).unwrap();
+            }
+            let bytes = writer.finish().unwrap().into_inner();
+            crate::probe_bytes("vfr.mov", bytes.into()).unwrap().duration
+        };
+        let ms = |n| effectcraft_time::Tick::from_units(n, 1_000);
+        assert_eq!(duration(120, 140, false), ms(120));
+        assert_eq!(duration(110, 140, false), ms(110), "edit ends inside the last picture");
+        assert_eq!(duration(900, 140, false), ms(120), "inflated edit");
+        assert_eq!(duration(900, 100, false), ms(100), "no later picture");
+        assert_eq!(duration(110, 160, false), ms(100), "picture at exclusive edit end");
+        assert_eq!(duration(80, 140, false), ms(80), "shorter edit still trims");
+        assert_eq!(duration(120, 140, true), ms(100), "leading empty edit");
     }
 
     #[test]
@@ -4519,8 +5348,8 @@ mod tests {
 
     #[test]
     fn mxf_rational_units() {
-        assert_eq!(tick_to_rational_units(Tick(craft_time::TICKS_PER_SECOND), 25, 1), 25);
-        assert_eq!(tick_to_rational_units(Tick(craft_time::TICKS_PER_SECOND), 30000, 1001), 29);
+        assert_eq!(tick_to_rational_units(Tick(effectcraft_time::TICKS_PER_SECOND), 25, 1), 25);
+        assert_eq!(tick_to_rational_units(Tick(effectcraft_time::TICKS_PER_SECOND), 30000, 1001), 29);
     }
 
     #[test]
@@ -4885,7 +5714,7 @@ mod tests {
 
     #[test]
     fn avi_and_mpeg_helpers_and_in_memory_route() {
-        assert_eq!(tick_to_rational_units(Tick(craft_time::TICKS_PER_SECOND), 24, 1), 24);
+        assert_eq!(tick_to_rational_units(Tick(effectcraft_time::TICKS_PER_SECOND), 24, 1), 24);
         assert_eq!(tick_to_rational_units(Tick(-1), 24, 1), 0);
         assert_eq!(estimate_mpeg_frame_rate_pts([0, 3000, 6000]), FrameRate::FPS_30);
         assert_eq!(estimate_mpeg_frame_rate(&[]), FrameRate::FPS_30);
@@ -5099,7 +5928,7 @@ mod tests {
 
         let movie = generated_h264_movie(96, 96, 2);
         assert_eq!(movie.keyframes.len(), 1, "the fixture starts with one GOP");
-        let in_flight = *movie.b_frames.iter().find(|&&i| (31..40).contains(&i)).expect("an in-flight B picture");
+        let b_frames = movie.b_frames;
         let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
         let media = open_isobmff_with_workers("draft-in-flight.mp4", source.clone(), 8).expect("shared route").expect("opens");
         source.reads[0].store(0, Ordering::Relaxed);
@@ -5107,13 +5936,22 @@ mod tests {
         let draft = media.video_frame(FrameRequest { time: Tick::from_units(30, 25), scale: 0.25 }).expect("draft frame 30");
         assert_eq!(draft.pts, Tick::from_units(30, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the draft switch re-read the keyframe");
-        // Switch back to full for a later frame that is not fed yet. The B pictures submitted
-        // while draft was on are still in flight and come out after the switch.
+        // Every picture fed so far was fed in draft. How far past frame 30 the decoder was fed
+        // depends on how fast its workers finished it; the latest B picture fed is the one most
+        // likely still in flight.
+        let in_flight = {
+            let state = media.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &*state else { panic!("expected a packet decoder") };
+            let fed = |i: &&usize| media.file.target_sample(0, Tick::from_units(**i as i64, 25)).is_some_and(|(index, _)| index < state.next_decode_idx);
+            *b_frames.iter().filter(fed).max().expect("a B picture fed in draft")
+        };
+        // Switch back to full for a later frame that is not fed yet. B pictures fed while draft
+        // was on and still in flight come out after the switch.
         let full = media.video_frame(FrameRequest::full(Tick::from_units(80, 25))).expect("full frame 80");
         assert_eq!(full.pts, Tick::from_units(80, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the full switch re-read the keyframe");
-        // A full-quality request for one of those in-flight B pictures must not accept the draft
-        // copy: it restarts at the keyframe and decodes it at full quality.
+        // A full-quality request for that B picture must not accept the draft copy: it restarts
+        // at the keyframe and decodes it at full quality.
         let full = media.video_frame(FrameRequest::full(Tick::from_units(in_flight as i64, 25))).expect("full B picture");
         assert_eq!(full.pts, Tick::from_units(in_flight as i64, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 2, "a full request accepted a cached draft picture");
@@ -5172,12 +6010,35 @@ mod tests {
         assert!(after.misses > before.misses, "the first shared read is a miss");
     }
 
-    fn generated_two_frame_ts() -> Vec<u8> {
+    /// A transport stream whose frame `i` of every stream starts 40 ms after frame `i - 1`.
+    fn generated_ts(streams: &[(mpegts::mux::Codec, &[Vec<u8>])]) -> Vec<u8> {
+        use mpegts::mux::{Config, Frame, Muxer, Stream};
+
+        let specs: Vec<Stream> = (0x100..).zip(streams).map(|(pid, (codec, _))| Stream::new(pid, *codec)).collect();
+        let mut mux = Muxer::new(Vec::new(), Config::default(), &specs).unwrap();
+        for i in 0..streams.iter().map(|(_, frames)| frames.len()).max().unwrap_or(0) {
+            for (stream, (_, frames)) in streams.iter().enumerate() {
+                if let Some(data) = frames.get(i) {
+                    mux.write_frame(stream, &Frame { data, pts: 90_000 + i as i64 * 3_600, dts: None, key: true }).unwrap();
+                }
+            }
+        }
+        mux.finish().unwrap()
+    }
+
+    fn two_h264_frames() -> Vec<Vec<u8>> {
+        two_h264_frames_tagged(craft_video::h264::ColorConfig::default(), true)
+    }
+
+    /// Two frames whose parameter sets state `color`: two intra frames when `intra_only`, else
+    /// an intra frame and a P frame after it, with no B frames.
+    fn two_h264_frames_tagged(color: craft_video::h264::ColorConfig, intra_only: bool) -> Vec<Vec<u8>> {
         use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
-        use mpegts::mux::{Codec, Config, Frame, Muxer, Stream};
 
         let mut config = EncoderConfig::new(16, 16, 25, 1);
-        config.intra_only = true;
+        config.color = color;
+        config.intra_only = intra_only;
+        config.bframes = 0;
         config.threads = 1;
         let mut encoder = Encoder::new(config).unwrap();
         let mut packets = Vec::new();
@@ -5187,13 +6048,59 @@ mod tests {
             packets.extend(encoder.encode(&YuvFrame { y: &y, u: &uv, v: &uv, y_stride: 16, uv_stride: 8 }, pts).unwrap());
         }
         packets.extend(encoder.flush());
-        assert_eq!(packets.len(), 2);
-        let mut mux = Muxer::new(Vec::new(), Config::default(), &[Stream::new(0x100, Codec::H264)]).unwrap();
-        for packet in packets {
-            assert!(packet.keyframe);
-            mux.write_frame(0, &Frame { data: &packet.data, pts: packet.pts, dts: Some(packet.dts), key: true }).unwrap();
+        assert_eq!(packets.iter().map(|p| p.keyframe).collect::<Vec<_>>(), [true, intra_only]);
+        assert!(packets.iter().all(|p| p.dts == p.pts));
+        packets.into_iter().map(|p| p.data).collect()
+    }
+
+    fn generated_two_frame_ts() -> Vec<u8> {
+        generated_ts(&[(mpegts::mux::Codec::H264, &two_h264_frames())])
+    }
+
+    #[test]
+    fn mpeg_fallback_names_the_unavailable_picture_but_not_playable_audio() {
+        use mpegts::Codec;
+        let streams = MpegOmission { name: "fallback.ts".into(), codecs: vec![Codec::Av1, Codec::Opus, Codec::AacLatm] };
+        let warning = streams.message(false, true).unwrap();
+        assert!(warning.contains("AV1") && warning.contains("Opus") && !warning.contains("AAC"), "{warning}");
+        assert!(!streams.message(true, true).unwrap().contains("AV1"));
+    }
+
+    #[test]
+    fn mpeg_streams_nothing_plays_are_left_out_and_alone_refused() {
+        use craft_audio::aac::{Encoder, EncoderConfig};
+        use mpegts::mux::Codec;
+
+        let picture = two_h264_frames();
+        let tone: Vec<f32> = (0..4096).map(|i| (f64::from(i) * 0.13).sin() as f32 * 0.4).collect();
+        let sound = Encoder::new(EncoderConfig::cbr(48_000, 1, 96_000).with_adts(true)).unwrap().encode(&[&tone]);
+        // An Opus packet of one 20 ms frame, and an MPEG-4 Part 2 visual object sequence and picture.
+        let opus = vec![vec![0xF8, 0xFF, 0xFE]; 8];
+        let part2 = vec![vec![0, 0, 1, 0xB0, 1, 0, 0, 1, 0xB6, 0x10, 0x60]; 8];
+
+        for (name, streams, video, audio, left_out) in [
+            ("Opus sound", [(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])], true, false, "Opus"),
+            ("MPEG-4 Part 2 picture", [(Codec::Mpeg4Part2, &part2[..]), (Codec::AacAdts, &sound[..])], false, true, "MPEG-4 Part 2"),
+        ] {
+            let (footage, warning) = crate::probe::probe_bytes_noting("mixed.ts", generated_ts(&streams).into()).unwrap();
+            assert_eq!((footage.has_video, footage.has_audio), (video, audio), "{name}");
+            // The import warns about the stream it left out, naming the file and the codec.
+            let warning = warning.unwrap_or_else(|| panic!("{name}: leaving a stream out must warn"));
+            assert!(warning.starts_with("mixed.ts: "), "{name}: {warning}");
+            assert!(warning.contains(left_out), "{name}: {warning}");
         }
-        mux.finish().unwrap()
+        // A file that plays whole leaves no note, nor does it take the one a source opened to play
+        // on the same thread left.
+        let to_play = generated_ts(&[(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])]);
+        let _ = crate::stream::open_bytes("x.ts", to_play.into()).unwrap();
+        let clean = generated_ts(&[(Codec::H264, &picture[..]), (Codec::AacAdts, &sound[..])]);
+        let (footage, warning) = crate::probe::probe_bytes_noting("clean.ts", clean.into()).unwrap();
+        assert!(footage.has_video && footage.has_audio, "both streams play");
+        assert_eq!(warning, None, "nothing left out");
+        for (codec, frames, name) in [(Codec::Opus { channels: 2 }, &opus[..], "Opus"), (Codec::Mpeg4Part2, &part2[..], "MPEG-4 Part 2")] {
+            let refused = crate::probe::probe_bytes("alone.ts", generated_ts(&[(codec, frames)]).into());
+            assert!(matches!(&refused, Err(crate::MediaError::Unsupported(why)) if why.contains(name)), "{name}: {refused:?}");
+        }
     }
 
     #[test]
@@ -5219,7 +6126,7 @@ mod tests {
         assert_eq!(parsed.streams.len(), 1);
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         assert_eq!(parsed.streams[0].skipped_bytes, 0);
-        assert!(clean_ts_packet_index(&parsed, bytes.as_slice()));
+        assert!(clean_ts_packet_index(&parsed, bytes.as_slice()).unwrap());
         let units = &parsed.streams[0].units;
         assert_eq!(units.iter().map(|unit| unit.pts).collect::<Vec<_>>(), [Some(90_000), Some(93_600)]);
 
@@ -5244,6 +6151,105 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_clock_detection_reports_read_failures_apart_from_indexed_timing() {
+        struct Unreadable<'a>(&'a [u8]);
+        impl ByteSource for Unreadable<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable after indexing"))
+            }
+        }
+
+        let bytes = generated_two_frame_ts();
+        let mut parsed = mpegts::open(bytes.as_slice()).unwrap();
+        assert!(matches!(clean_ts_packet_index(&parsed, &Unreadable(&bytes)), Err(MediaError::Io(_))));
+        // Indexed as eligible MPEG-2. Its pictures are not, so a readable copy is inspected and refused.
+        parsed.streams[0].codec = mpegts::Codec::Mpeg2Video;
+        assert!(matches!(mpeg2_picture_clock(&mut parsed, bytes.as_slice(), 0), Ok(None)));
+        let failed = mpeg2_picture_clock(&mut parsed, &Unreadable(&bytes), 0);
+        assert!(matches!(&failed, Err(MediaError::Io(_))), "{failed:?}");
+        // The failed read restored the indexed unit size.
+        assert_eq!(parsed.streams[0].units, mpegts::open(bytes.as_slice()).unwrap().streams[0].units);
+    }
+
+    #[test]
+    fn mpeg_open_reports_a_read_failure_instead_of_falling_back() {
+        struct Unreadable;
+        impl ByteSource for Unreadable {
+            fn len(&self) -> u64 {
+                188 * 8
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable at open"))
+            }
+        }
+
+        let fmt = mpegts::Format::Ts { packet_size: 188, sync_offset: 0 };
+        let mut timing = MpegClock::new(true);
+        let failed = open_mpeg("clip.ts", fmt, Arc::new(Unreadable), &mut timing, &mut None);
+        assert!(matches!(failed, Some(Err(MediaError::Io(_)))), "a read failure fell back instead of reporting: {:?}", failed.map(|r| r.map(|_| ())));
+        assert!(!timing.applied, "a failed read applied a clock");
+        assert!(open_mpeg("clip.ts", fmt, Arc::new(Unreadable), &mut MpegClock::new(false), &mut None).is_none());
+        // Bytes the demuxer itself refuses still fall back to the other reader.
+        let refused = open_mpeg("clip.ts", fmt, Arc::new(vec![0u8; 188 * 8]), &mut MpegClock::new(true), &mut None);
+        assert!(refused.is_none(), "a refused file no longer falls back");
+    }
+
+    #[test]
+    fn non_mpeg_open_declines_an_unreadable_first_audio_packet() {
+        for fixture in [generated_opus_mp4(0), generated_opus_matroska(0, false)] {
+            let OpusFixture { bytes, offsets, .. } = fixture;
+            let source = Arc::new(OpusPayloadReads { bytes, offsets, packets: Mutex::default(), fail_once_at: Mutex::new(Some(0)) });
+            let reader: SharedBytes = source.clone();
+            let opened = open_reader("clip", &source.bytes, &reader, &mut MpegClock::new(true), &mut None);
+            assert!(source.fail_once_at.lock().unwrap().is_none(), "the lookahead reached the first packet");
+            assert!(opened.is_none(), "the fallback reader should get a chance");
+        }
+
+        // AVI and MPEG share the last step of opening. Drop the AVI bytes
+        // after indexing so the audio chunk cannot be read by that step.
+        let stream = avi::StreamSpec::Audio(avi::AudioSpec::pcm(48_000, 1, 16));
+        let mut writer = avi::AviWriter::new(std::io::Cursor::new(Vec::new()), vec![stream], avi::MuxOptions::default()).unwrap();
+        writer.write_chunk(0, &pcm_s16le_bytes(8_192, 7), true).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let file = avi::open(bytes.as_slice()).unwrap();
+        let audio = vec![(0, 1, file.streams[0].codec_params(), 0)];
+        let opened = finish_container_source("clip.avi", "avi", Arc::new(Vec::<u8>::new()), ContainerFile::Avi(Box::new(file)), None, Tick::ZERO, audio);
+        assert!(opened.is_none(), "an unreadable AVI chunk should fall back");
+    }
+
+    #[test]
+    fn audio_lookahead_read_failures_are_carried_out_not_declined() {
+        // A lookahead read failure is `Some(Err(_))`, so the caller reports the I/O
+        // error instead of falling back as for a reader refusal (`None`): after MPEG-2
+        // clock detection that fallback would read as an indexed-clock mismatch.
+        use std::io::Cursor;
+
+        struct Unreadable<'a>(&'a [u8]);
+        impl ByteSource for Unreadable<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable after indexing"))
+            }
+        }
+
+        let mut track = matroska::TrackSpec::new(matroska::TrackKind::Audio, "A_PCM/INT/LIT");
+        track.audio = Some((48_000.0, 1, Some(16)));
+        let mut mux = matroska::MkvWriter::new(Cursor::new(Vec::new()), vec![track], matroska::MuxOptions::default()).unwrap();
+        mux.write_frame(0, 0, true, &pcm_s16le_bytes(8_000, 120), None).unwrap();
+        let bytes = mux.finish().unwrap().into_inner();
+        let mkv = matroska::open(bytes.as_slice()).unwrap();
+        let params = mkv.tracks[0].codec_params();
+        let file = ContainerFile::Matroska(Box::new(mkv));
+        let failed = open_audio_tracks(&file, &Unreadable(&bytes), [(0, 1, params, 0)]);
+        assert!(matches!(failed, Some(Err(MediaError::Io(_)))), "a lookahead read failure was declined instead of reported");
+    }
+
+    #[test]
     fn ts_damaged_or_partial_tail_keeps_the_earlier_indexed_duration() {
         let mut transport_error = [0xff; 188];
         // A dropped error-marked packet does not alter the two indexed pictures.
@@ -5254,13 +6260,33 @@ mod tests {
             let parsed = mpegts::open(bytes.as_slice()).unwrap();
             assert_eq!(parsed.warnings.iter().any(|warning| warning.contains("transport error indicator")), warned);
             assert_eq!(parsed.streams[0].units.len(), 2);
-            assert_eq!(regular_ts_picture_end(&parsed.streams[0].units, 90_000, FrameRate::FPS_25), Some(Tick(craft_time::TICKS_PER_SECOND * 2 / 25)));
-            assert!(!clean_ts_packet_index(&parsed, bytes.as_slice()));
+            assert_eq!(regular_ts_picture_end(&parsed.streams[0].units, 90_000, FrameRate::FPS_25), Some(Tick(effectcraft_time::TICKS_PER_SECOND * 2 / 25)));
+            assert!(!clean_ts_packet_index(&parsed, bytes.as_slice()).unwrap());
             // The same shared route still opens and retains its prior duration.
             let source = crate::stream::open_bytes("damaged-tail.ts", bytes.into()).unwrap();
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };
-            assert_eq!(source.info().duration, Tick(craft_time::TICKS_PER_SECOND / 25));
+            assert_eq!(source.info().duration, Tick(effectcraft_time::TICKS_PER_SECOND / 25));
         }
+    }
+
+    #[test]
+    fn ts_picture_end_counts_reordered_pictures_in_presentation_order() {
+        let bytes = generated_two_frame_ts();
+        let parsed = mpegts::open(bytes.as_slice()).unwrap();
+        let pair = &parsed.streams[0].units;
+        let mut units = [pair[0], pair[1], pair[1]];
+        let mut picture_end = |origin: i64, offsets: [i64; 3]| {
+            for (unit, offset) in units.iter_mut().zip(offsets) {
+                unit.pts = Some(origin + offset);
+            }
+            regular_ts_picture_end(&units, origin, FrameRate::FPS_25)
+        };
+        // Decode I, P, B. The last decoded picture precedes the P picture.
+        assert_eq!(picture_end(90_000, [0, 7_200, 3_600]), Some(Tick(effectcraft_time::TICKS_PER_SECOND * 3 / 25)));
+        assert_eq!(picture_end(90_000, [0, 7_200, 0]), None);
+        assert_eq!(picture_end(90_000, [0, 10_800, 3_600]), None);
+        assert_eq!(picture_end(90_000, [0, 3_600, -3_600]), None);
+        assert_eq!(picture_end(i64::MAX - 7_200, [0, 7_200, 3_600]), None);
     }
 
     #[test]
@@ -5269,7 +6295,7 @@ mod tests {
         let parsed = mpegts::open(bytes.as_slice()).unwrap();
         let units = &parsed.streams[0].units;
         let rate = FrameRate::FPS_25;
-        assert_eq!(regular_ts_picture_end(units, 90_000, rate), Some(Tick(craft_time::TICKS_PER_SECOND * 2 / 25)));
+        assert_eq!(regular_ts_picture_end(units, 90_000, rate), Some(Tick(effectcraft_time::TICKS_PER_SECOND * 2 / 25)));
         assert_eq!(regular_ts_picture_end(&units[..1], 90_000, rate), None);
         assert_eq!(regular_ts_picture_end(units, 89_999, rate), None);
         assert_eq!(regular_ts_picture_end(units, 90_000, FrameRate::FPS_30), None);
@@ -5421,7 +6447,7 @@ mod tests {
         }
         let params = mkv.tracks[0].codec_params();
         let file = ContainerFile::Matroska(Box::new(mkv));
-        let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params.clone(), 0)]).unwrap();
+        let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params.clone(), 0)]).unwrap().unwrap();
 
         let decode = |track: &mut AudioTrackEntry, start: i64, frames: usize| {
             let (preroll, state) = track.decoder_parts();
@@ -5437,7 +6463,7 @@ mod tests {
         assert!((full[0][400] - (4_000.0 / 32_768.0)).abs() < 1e-4);
 
         // Chunked sequential reads and a backward seek into the lace must match the full read.
-        let (mut chunked_tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params, 0)]).unwrap();
+        let (mut chunked_tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params, 0)]).unwrap().unwrap();
         let mut chunked = Vec::new();
         for (start, frames) in [(0, 150), (150, 200), (350, 150)] {
             chunked.extend_from_slice(&decode(&mut chunked_tracks[0], start, frames)[0]);
@@ -5463,7 +6489,7 @@ mod tests {
         let file = ContainerFile::Matroska(Box::new(mkv));
 
         let open_with_overlap = || {
-            let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 2, params.clone(), 0)]).unwrap();
+            let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 2, params.clone(), 0)]).unwrap().unwrap();
             tracks[0].decoder_parts().1.audio_starts = AudioStarts::complete(vec![0, 512]);
             tracks
         };
@@ -5663,7 +6689,7 @@ mod tests {
         assert!(!shared.info().video.as_ref().unwrap().has_alpha);
         assert_eq!(crate::probe_bytes(path, bytes).unwrap().alpha, AlphaMode::Ignore);
 
-        let later = effectcraft_time::Tick(craft_time::TICKS_PER_SECOND / 24);
+        let later = effectcraft_time::Tick(effectcraft_time::TICKS_PER_SECOND / 24);
         let DecodedFrame::Craft(frame) = opened.video_frame(later, 1.0).expect("indexed second keyframe remains playable") else {
             panic!("expected a shared frame");
         };
@@ -5702,7 +6728,7 @@ mod tests {
 
     #[test]
     fn indexless_avi_prores_seeks_independent_pictures_past_a_bad_first_chunk() {
-        const SLOT: i64 = craft_time::TICKS_PER_SECOND / 24;
+        const SLOT: i64 = effectcraft_time::TICKS_PER_SECOND / 24;
         let mut bytes = generated_avi_prores_pictures(true, true, &[512, 768]);
         let indexed = crate::stream::open_bytes("indexed-prores.avi", Arc::from(bytes.clone())).expect("open indexed control");
         let first = effectcraft_time::Tick(SLOT);

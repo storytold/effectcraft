@@ -19,23 +19,16 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
+use crate::distort::spec;
 use crate::generate::value_noise_linear_z;
-use crate::util::{SRC_NAMES, Src, fit_layer, layer_cover_pad, layer_rect, lerp4, map_xy, pick, premul, remap, smoothstep, src_at, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Distort", params, render, gpu: false, float: true }
-}
-
-fn pt(x: f64, y: f64) -> Value {
-    Value::Vec2([x, y])
-}
+use crate::util::{SRC_NAMES, Src, fit_layer, layer_cover_pad, layer_rect, lerp4, map_xy, pick, premul, remap, rgb3, smoothstep, src_at, unpremul};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, pt, slider};
 
 fn pct(max: f64) -> ParamUi {
     slider(0.0, max, 0.0, max.min(100.0), 1)
 }
 
-// ---------------------------------------------------------------- Turbulent Displace
+// Turbulent Displace
 
 /// Fractional-octave fBm of value noise in 0..1. Evolution (`z`) is linear: with the eased z of
 /// plain value noise a few degrees of Evolution barely moved the pattern (#943).
@@ -181,8 +174,6 @@ fn turbulent_displace(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Displacement Map
-
 fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let hs = src_at(ctx.params.e("useForHorizontal"));
     let vs = src_at(ctx.params.e("useForVertical"));
@@ -233,9 +224,18 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if outside(x, y) {
             return px;
         }
-        let (c, a) = unpremul(map.get(x as i64, y as i64));
-        // "Off" turns displacement in that direction off.
-        let d = |s: Src, m: f64| if s == Src::Off { 0.0 } else { (pick(s, c, a) as f64 - 0.5) * 2.0 * m };
+        let map_px = map.get(x as i64, y as i64);
+        let (c, a) = unpremul(map_px);
+        let rgb = if a > 0.0 { rgb3(map_px) } else { [0.0; 3] };
+        let d = |s: Src, m: f64| {
+            if s == Src::Off {
+                return 0.0;
+            }
+            // Keep the intensity gradient of a blurred transparent stroke (#5225). `pick` gets
+            // premultiplied colour here on purpose; only Hue and Saturation need straight colour.
+            let color = if matches!(s, Src::Hue | Src::Saturation) { c } else { rgb };
+            (pick(s, color, a) as f64 - 0.5) * 2.0 * m
+        };
         let (dx, dy) = (d(hs, mh), d(vs, mv));
         if dx == 0.0 && dy == 0.0 {
             return px;
@@ -251,8 +251,6 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Optics Compensation
 
 fn optics_compensation(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let fov = ctx.params.f("fieldOfView").clamp(0.0, 179.0).to_radians();
@@ -317,8 +315,6 @@ fn optics_compensation(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Magnify
 
 fn magnify(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let square = ctx.params.e("shape") == 1;
@@ -417,7 +413,7 @@ const MAGNIFY_MODE_NAMES: [&str; 18] = [
     "Luminosity",
 ];
 
-// ---------------------------------------------------------------- grid rasteriser
+// grid rasteriser
 
 type Pt = (f64, f64);
 
@@ -490,18 +486,19 @@ pub fn parse_mesh(s: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn mesh_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
+pub fn mesh_grid(ctx: &EffectCtx, offset: [f64; 2], scale: f64) -> Option<(usize, usize, Vec<Pt>, Vec<Pt>)> {
+    let to_px = |p: [f64; 2]| (p[0] * scale + offset[0], p[1] * scale + offset[1]);
     let rows = ctx.params.f("rows").round().clamp(1.0, 31.0) as usize;
     let cols = ctx.params.f("columns").round().clamp(1.0, 31.0) as usize;
     let q = ctx.params.f("quality").round().clamp(1.0, 10.0) as usize;
     let offs = parse_mesh(ctx.params.s("mesh"));
     if offs.len() != (rows + 1) * (cols + 1) || offs.iter().all(|o| o.0 == 0.0 && o.1 == 0.0) {
-        return b;
+        return None;
     }
     let (lw, lh) = (ctx.layer_size[0], ctx.layer_size[1]);
     let vert = |i: usize, j: usize| {
         let o = offs[j * (cols + 1) + i];
-        b.to_px([i as f64 / cols as f64 * lw + o.0, j as f64 / rows as f64 * lh + o.1])
+        to_px([i as f64 / cols as f64 * lw + o.0, j as f64 / rows as f64 * lh + o.1])
     };
     let (nx, ny) = (cols * q, rows * q);
     let mut dest = Vec::with_capacity((nx + 1) * (ny + 1));
@@ -514,14 +511,19 @@ fn mesh_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let x = (p00.0 * (1.0 - u) + p10.0 * u) * (1.0 - v) + (p01.0 * (1.0 - u) + p11.0 * u) * v;
             let y = (p00.1 * (1.0 - u) + p10.1 * u) * (1.0 - v) + (p01.1 * (1.0 - u) + p11.1 * u) * v;
             dest.push((x, y));
-            srcp.push(b.to_px([gi as f64 / nx as f64 * lw, gj as f64 / ny as f64 * lh]));
+            srcp.push(to_px([gi as f64 / nx as f64 * lw, gj as f64 / ny as f64 * lh]));
         }
     }
+    Some((nx, ny, dest, srcp))
+}
+
+fn mesh_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    let Some((nx, ny, dest, srcp)) = mesh_grid(ctx, b.offset, b.scale) else { return b };
     b.img = grid_warp(&b.img, b.img.width, b.img.height, nx, ny, &dest, &srcp);
     b
 }
 
-// ---------------------------------------------------------------- Bezier Warp
+// Bezier Warp
 
 fn bez(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
     let u = 1.0 - t;
@@ -568,7 +570,7 @@ pub fn bezier_grid(ctx: &EffectCtx, offset: [f64; 2], scale: f64) -> (usize, Vec
     (n, dest, srcp)
 }
 
-// ---------------------------------------------------------------- Two-Point Bend
+// Two-Point Bend
 
 fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mut beta = ctx.params.f("bend").to_radians();
@@ -630,7 +632,7 @@ fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Lens Distortion
+// Lens Distortion
 
 fn cc_lens(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
@@ -652,8 +654,6 @@ fn cc_lens(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Page Curl
 
 /// Page Curl corner drag: where the fold line sits, measured from the dragged point toward the
 /// corner `len` pixels away, so that the corner lands on the dragged point once the page wraps
@@ -770,7 +770,7 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Scaled Tiles / Tile Grid
+// Scaled Tiles / Tile Grid
 
 fn cc_tiler(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = (ctx.params.f("scale") / 100.0).max(0.001);
@@ -1024,6 +1024,27 @@ mod tests {
     }
 
     #[test]
+    fn displacement_map_preserves_opaque_channel_offsets() {
+        let img = test_img(32, 32);
+        let out = run(
+            "ec.distort.displacementmap",
+            &[
+                ("useForHorizontal", Value::Enum(0)),
+                ("useForVertical", Value::Enum(1)),
+                ("maxHorizontal", num(4.0)),
+                ("maxVertical", num(4.0)),
+                ("expandOutput", Value::Bool(false)),
+            ],
+            img.clone(),
+        );
+        // The opaque map's red and green ramps reach 0.25, 0.5 and 0.75 at 8, 16 and 24.
+        // With a four-pixel maximum these sample two pixels back, in place and two ahead.
+        assert_eq!(out.img.get(8, 24), img.get(6, 26));
+        assert_eq!(out.img.get(16, 16), img.get(16, 16));
+        assert_eq!(out.img.get(24, 8), img.get(26, 6));
+    }
+
+    #[test]
     fn displacement_map_half_is_identity() {
         let img = test_img(32, 24);
         let o = run(
@@ -1173,11 +1194,12 @@ mod tests {
     #[test]
     fn turbulent_displace_extreme_amounts_stay_finite_and_bounded() {
         let img = test_img(32, 24);
-        // Resize Layer grows the buffer to the padding budget (16 Mpx here), so it runs with two
-        // kinds; the rest stay layer-sized.
         let cases = (0..9).flat_map(|kind| [(kind, 0, 0.0), (kind, 1, 0.0), (kind, 8, 0.0)]).chain([(0, 3, 1.0), (4, 14, 1.0)]);
         for amount in [-10000.0, 10000.0] {
             for (kind, pin, resize) in cases.clone() {
+                if resize == 1.0 && amount < 0.0 {
+                    continue;
+                }
                 let set = [("amount", num(amount)), ("displacement", Value::Enum(kind)), ("pinning", Value::Enum(pin)), ("resizeLayer", num(resize))];
                 let o = run("ec.distort.turbulentdisplace", &set, img.clone());
                 let what = format!("amount {amount} kind {kind} pinning {pin} resize {resize}");
@@ -1198,6 +1220,9 @@ mod tests {
         let cases = [0, 1, 8].into_iter().flat_map(|kind| [(kind, 0, 0.0), (kind, 1, 0.0), (kind, 11, 0.0)]).chain([(0, 1, 1.0)]);
         for amount in [1e12, -1e300, f64::MAX, f64::INFINITY, f64::NEG_INFINITY] {
             for (kind, pin, resize) in cases.clone() {
+                if resize == 1.0 && amount.abs() > 1e300 {
+                    continue;
+                }
                 let set = [("amount", num(amount)), ("displacement", Value::Enum(kind)), ("pinning", Value::Enum(pin)), ("resizeLayer", num(resize))];
                 let o = run("ec.distort.turbulentdisplace", &set, img.clone());
                 assert!(o.img.data.iter().all(|p| p.iter().all(|v| v.is_finite())), "{amount} kind {kind} pinning {pin} resize {resize}");

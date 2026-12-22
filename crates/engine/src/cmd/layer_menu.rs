@@ -6,10 +6,10 @@ use effectcraft_project::{FrameBlend, GroupKind, ItemId, LayerId, LayerSource, M
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, time_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, time_p, unlocked};
 use crate::{EngineError, Result, Session, cmd};
 
-// ---------------------------------------------------------------- enablement
+// enablement
 
 fn has_masks(s: &Session) -> std::result::Result<(), String> {
     has_layers(s)?;
@@ -50,7 +50,7 @@ fn has_multiple_layers(s: &Session) -> std::result::Result<(), String> {
     if s.state.selected_layers.len() >= 2 { Ok(()) } else { Err("select two or more layers".into()) }
 }
 
-// ---------------------------------------------------------------- quality / sampling / blending
+// quality / sampling / blending
 
 fn quality(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -109,7 +109,7 @@ fn frame_blending(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- switches
+// switches
 
 fn hide_other_video(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -166,8 +166,6 @@ fn expressions(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(json!({"expressions": n}))
 }
-
-// ---------------------------------------------------------------- transform
 
 fn transform_member(prop: &str) -> Option<&'static str> {
     Some(match prop {
@@ -549,8 +547,6 @@ fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer
     out
 }
 
-// ---------------------------------------------------------------- masks
-
 /// Masks the command applies to: `mask` (index / uid / name) on `layer`, else selected masks,
 /// else every mask of the selected layers.
 pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(LayerId, Uid)>)> {
@@ -561,20 +557,32 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
         for lid in &ids {
             let Some(masks) = comp.layer(*lid).and_then(|l| l.masks()) else { continue };
             let g = match m {
-                Value::Number(n) => {
-                    let n = n.as_u64().unwrap_or(1);
-                    masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize))
-                }
-                Value::String(name) => masks.children.iter().find(|c| c.name() == name),
+                Value::Number(_) => match super::whole_u64(m) {
+                    Some(n) => masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize)),
+                    // A number that is not whole (`2.5`) names no mask: refused, never mask 1.
+                    None => return Err(bad("mask", format!("no mask {m} on the given layers"))),
+                },
+                Value::String(name) => match super::id_ref(m) {
+                    Some(r) => masks.children.iter().find(|c| Some(c.uid()) == r.uid()),
+                    None => masks.children.iter().find(|c| c.name() == name),
+                },
                 _ => None,
             };
             if let Some(g) = g {
                 out.push((*lid, g.uid()));
             }
         }
+        // A stale `"@uid"` is refused rather than answered with no masks.
+        if out.is_empty() && super::id_ref(m).is_some() {
+            return Err(bad("mask", format!("no mask {m} on the given layers")));
+        }
         return Ok((cid, out));
     }
+    let explicit_layers = p.get("layers").is_some_and(Value::is_array) || p.get("layer").is_some_and(|v| !v.is_null());
     for (lid, uid) in &s.state.selected_props {
+        if s.active_comp_id() != Some(cid) || (explicit_layers && !ids.contains(lid)) {
+            continue;
+        }
         let Some(masks) = comp.layer(*lid).and_then(|l| l.masks()) else { continue };
         for g in masks.groups() {
             if g.uid == *uid || g.find(*uid).is_some() {
@@ -599,13 +607,22 @@ fn edit_masks(
     label: &str,
     mut f: impl FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
 ) -> Result<Value> {
+    edit_masks_inner(s, p, label, &mut f)
+}
+
+fn edit_masks_inner(
+    s: &mut Session,
+    p: &Value,
+    label: &str,
+    f: &mut dyn FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
+) -> Result<Value> {
     let (cid, targets) = target_masks(s, p)?;
     if targets.is_empty() {
         return Err(EngineError::Other(format!(
             "{label}: no masks to change (the layer has none, or `mask` matched none): add one with layer.addMask {{layer, shape?: rect|ellipse, rect?: [x,y,w,h]}}"
         )));
     }
-    let t = s.time();
+    let t = s.time_of(cid);
     let sizes: Vec<(LayerId, (f64, f64))> = targets
         .iter()
         .filter_map(|(lid, _)| s.project.comp(cid)?.layer(*lid).map(|l| (*lid, effectcraft_render::source_size(&s.project, l))))
@@ -656,18 +673,226 @@ fn mask_set(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn mask_shape(s: &mut Session, p: &Value) -> Result<Value> {
-    let r = p.get("rect").and_then(Value::as_array).filter(|a| a.len() == 4).map(|a| [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(0.0)));
-    let r = r.ok_or_else(|| bad("layer.mask.shape", "missing `rect` [left, top, width, height] (layer px)"))?;
-    let ellipse = str_p(p, "shape") == Some("ellipse");
-    edit_masks(s, p, "Mask Shape", |g, _, lt| {
-        let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
-        let path = if ellipse { ShapePath::ellipse([cx, cy], r[2], r[3]) } else { ShapePath::rect([cx, cy], r[2], r[3]) };
-        if let Some(pr) = g.get_mut("path") {
-            pr.set_value_at(lt, KV::Path(path));
+#[derive(Clone, Copy)]
+enum MaskShape {
+    Keep,
+    Rect,
+    Ellipse,
+}
+
+fn mask_shape_box(c: &str, p: &Value) -> Result<[f64; 4]> {
+    // A key that is present must hold four entries; an absent or null key counts as not given.
+    let four = |k: &str| -> Result<Option<[f64; 4]>> {
+        match p.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let a = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| bad(c, format!("`{k}` takes four numbers")))?;
+                Ok(Some([0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(f64::NAN))))
+            }
+        }
+    };
+    let b = match (four("bounds")?, four("rect")?) {
+        (Some(b), None) => b,
+        (None, Some(r)) => {
+            if r.iter().any(|v| !v.is_finite()) {
+                return Err(bad(c, "the box needs four numbers"));
+            }
+            let b = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+            if b.iter().any(|v| !v.is_finite()) {
+                return Err(bad(c, "the box is too large: its far edge leaves the range of numbers"));
+            }
+            b
+        }
+        (Some(_), Some(_)) => return Err(bad(c, "give `bounds` or `rect`, not both")),
+        (None, None) => return Err(bad(c, "missing `bounds` [left, top, right, bottom] or `rect` [left, top, width, height] (layer px)")),
+    };
+    if b.iter().any(|v| !v.is_finite()) {
+        return Err(bad(c, "the box needs four numbers"));
+    }
+    refuse_flat_box(c, b, [false, false])?;
+    Ok(b)
+}
+
+fn refuse_flat_box(c: &str, b: [f64; 4], need_length: [bool; 2]) -> Result<()> {
+    let too_short = |k: usize| b[k + 2] < b[k] || (need_length[k] && b[k + 2] == b[k]);
+    if too_short(0) {
+        return Err(bad(c, "Right must be greater than Left"));
+    }
+    if too_short(1) {
+        return Err(bad(c, "Bottom must be greater than Top"));
+    }
+    Ok(())
+}
+
+fn path_box(sp: &ShapePath) -> Option<[f64; 4]> {
+    // One vertex makes a path with no segment, which kurbo bounds as the empty box at 0,0.
+    if let [v] = sp.vertices.as_slice() {
+        return Some([v[0], v[1], v[0], v[1]]);
+    }
+    let r = effectcraft_path::bounds(&[effectcraft_path::to_kurbo(sp)])?;
+    Some([r.x0, r.y0, r.x1, r.y1])
+}
+
+fn fit_path(sp: &ShapePath, from: [f64; 4], to: [f64; 4]) -> ShapePath {
+    let axis = |k: usize| {
+        let (a0, a1, b0, b1) = (from[k], from[k + 2], to[k], to[k + 2]);
+        if a1 > a0 {
+            let scale = (b1 - b0) / (a1 - a0);
+            (scale, b0 - a0 * scale)
+        } else {
+            (1.0, (b0 + b1) / 2.0 - a0)
+        }
+    };
+    let (x, y) = (axis(0), axis(1));
+    let mut out = sp.clone();
+    for v in &mut out.vertices {
+        *v = [v[0] * x.0 + x.1, v[1] * y.0 + y.1];
+    }
+    for t in out.in_tangents.iter_mut().chain(out.out_tangents.iter_mut()) {
+        *t = [t[0] * x.0, t[1] * y.0];
+    }
+    out
+}
+
+fn reshaped(c: &str, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<ShapePath> {
+    let (w, h, centre) = (b[2] - b[0], b[3] - b[1], [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]);
+    let mut new = match shape {
+        MaskShape::Keep => {
+            let from = path_box(old).ok_or_else(|| bad(c, "the mask has no shape to keep"))?;
+            refuse_flat_box(c, b, [from[2] > from[0], from[3] > from[1]])?;
+            // fit_path divides by the source width and height; once those overflow it would collapse the axis.
+            if !(from[2] - from[0]).is_finite() || !(from[3] - from[1]).is_finite() {
+                return Err(bad(c, "the mask is too large to keep its shape: its width or height leaves the range of numbers"));
+            }
+            return Ok(fit_path(old, from, b));
+        }
+        MaskShape::Rect => ShapePath::rect(centre, w, h),
+        MaskShape::Ellipse => ShapePath::ellipse(centre, w, h),
+    };
+    refuse_flat_box(c, b, [true, true])?;
+    if old.vertices.len() >= 3
+        && let Some(from) = path_box(old)
+    {
+        super::mask::align_like(&mut new, &fit_path(old, from, b));
+    }
+    if new.vertices.len() == old.vertices.len() {
+        new.feather = old.feather.clone();
+    }
+    Ok(new)
+}
+
+struct MaskShapePlan {
+    comp: ItemId,
+    paths: Vec<(LayerId, Uid, Tick, ShapePath)>,
+}
+
+impl MaskShapePlan {
+    fn apply(self, project: &mut effectcraft_project::Project) -> Result<()> {
+        for (layer, uid, time, path) in self.paths {
+            let l = layer_mut(project, self.comp, layer)?;
+            let pr = l.props.find_mut(uid).ok_or_else(|| bad("layer.mask.shape", "the mask has no path"))?;
+            pr.set_value_at(time, KV::Path(path));
         }
         Ok(())
-    })
+    }
+}
+
+fn mask_shape_plan(s: &Session, p: &Value) -> Result<MaskShapePlan> {
+    let c = "layer.mask.shape";
+    let (cid, targets) = target_masks(s, p)?;
+    if targets.is_empty() {
+        return Err(bad(c, "no mask: give `layer` and `mask`, or select a layer with a mask"));
+    }
+    refuse_locked_masks(s, cid, &targets, c)?;
+    let b = mask_shape_box(c, p)?;
+    let shape = match p.get("shape") {
+        None | Some(Value::Null) => MaskShape::Rect,
+        Some(v) => match v.as_str() {
+            Some("rect") => MaskShape::Rect,
+            Some("ellipse") => MaskShape::Ellipse,
+            Some("keep") => MaskShape::Keep,
+            Some(other) => return Err(bad(c, format!("shape: rect|ellipse|keep, not `{other}`"))),
+            None => return Err(bad(c, "shape: rect|ellipse|keep, as text")),
+        },
+    };
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let time = s.time_of(cid);
+    let mut paths = Vec::with_capacity(targets.len());
+    for (lid, uid) in targets {
+        let layer = comp.layer(lid).ok_or_else(|| bad(c, "the mask layer is missing"))?;
+        let pr = layer.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).ok_or_else(|| bad(c, "the mask has no path"))?;
+        let lt = layer.layer_time(time);
+        let KV::Path(old) = pr.value_at(lt) else { return Err(bad(c, "the mask has no path")) };
+        paths.push((lid, pr.uid, lt, reshape_path(c, pr, &old, b, shape)?));
+    }
+    Ok(MaskShapePlan { comp: cid, paths })
+}
+
+fn reshape_path(c: &str, pr: &effectcraft_project::Property, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<ShapePath> {
+    let new = reshaped(c, old, b, shape)?;
+    if new.vertices.iter().chain(&new.in_tangents).chain(&new.out_tangents).flatten().any(|v| !v.is_finite()) {
+        return Err(bad(c, "the box is too large: the path would leave the range of numbers"));
+    }
+    if new.vertices.len() != old.vertices.len() {
+        super::mask::refuse_count_change(c, pr, old, "the new shape")?;
+    }
+    Ok(new)
+}
+
+/// Whether `layer.mask.shape` would accept `p`, without changing anything: the error it would give.
+pub fn mask_shape_check(s: &Session, p: &Value) -> Result<()> {
+    mask_shape_plan(s, p).map(|_| ())
+}
+
+pub fn mask_shape_preview(s: &Session, p: &Value) -> Result<std::sync::Arc<effectcraft_project::Project>> {
+    let plan = mask_shape_plan(s, p)?;
+    let mut project = s.project.clone();
+    plan.apply(std::sync::Arc::make_mut(&mut project))?;
+    Ok(project)
+}
+
+fn mask_shape(s: &mut Session, p: &Value) -> Result<Value> {
+    let plan = mask_shape_plan(s, p)?;
+    let n = plan.paths.len();
+    s.edit("Mask Shape", merge_p(p), |project, _| plan.apply(project))?;
+    Ok(json!({"masks": n}))
+}
+
+/// The first mask `layer.mask.shape` would change with `p` (the given one, else the first selected
+/// mask, else the first mask of the selected layers) and its path's bounding box at the current
+/// time, [left, top, right, bottom] in layer pixels.
+pub fn mask_bounds(s: &Session, p: &Value) -> Result<(ItemId, LayerId, Uid, [f64; 4])> {
+    let c = "layer.mask.bounds";
+    let (cid, targets) = target_masks(s, p)?;
+    let (lid, uid) = *targets.first().ok_or_else(|| bad(c, "no mask: give `layer` and `mask`, or select a layer with a mask"))?;
+    let l = s.project.comp(cid).and_then(|comp| comp.layer(lid)).ok_or(EngineError::NoComp)?;
+    let path = l.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).map(|pr| pr.value_at(l.layer_time(s.time_of(cid))));
+    let b = path.as_ref().and_then(KV::as_path).and_then(path_box).ok_or_else(|| bad(c, "the mask has no path"))?;
+    Ok((cid, lid, uid, b))
+}
+
+/// [`mask_bounds`] of a mask Mask Shape may change: not on a locked layer, and not locked itself.
+pub fn mask_shape_target(s: &Session, p: &Value) -> Result<(ItemId, LayerId, Uid, [f64; 4])> {
+    let target = mask_bounds(s, p)?;
+    refuse_locked_masks(s, target.0, &[(target.1, target.2)], "layer.mask.shape")?;
+    Ok(target)
+}
+
+fn refuse_locked_masks(s: &Session, cid: ItemId, targets: &[(LayerId, Uid)], c: &str) -> Result<()> {
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    for (lid, uid) in targets {
+        unlocked(s, cid, vec![*lid], c)?;
+        let group = comp.layer(*lid).and_then(|l| l.masks()).and_then(|m| m.find_group(*uid));
+        if group.is_some_and(|g| matches!(g.kind, GroupKind::Mask { locked: true, .. })) {
+            return Err(bad(c, "the mask is locked (Layer ▸ Mask ▸ Locked)"));
+        }
+    }
+    Ok(())
+}
+
+fn mask_bounds_query(s: &mut Session, p: &Value) -> Result<Value> {
+    let (cid, lid, uid, b) = mask_bounds(s, p)?;
+    Ok(json!({"comp": cid.0, "layer": lid.0, "mask": uid, "left": b[0], "top": b[1], "right": b[2], "bottom": b[3]}))
 }
 
 fn mask_reset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -714,9 +939,12 @@ fn remove_masks(s: &mut Session, cid: ItemId, remove: Vec<(LayerId, Uid)>, label
     let n = remove.len();
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &remove {
-            if let Some(m) = layer_mut(proj, cid, *lid)?.props.sub_mut("masks") {
-                m.children.retain(|c| c.uid() != *uid);
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(m) = l.props.sub_mut("masks") {
+                    m.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         st.selected_props.retain(|(l, u)| !remove.iter().any(|(rl, ru)| rl == l && ru == u));
         Ok(())
@@ -803,11 +1031,11 @@ fn mask_lock_others(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- markers
+// markers
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let t = time_p(s, p, s.project.comp(cid));
+    let t = time_p(s, p, s.project.comp(cid))?;
     let comment = str_p(p, "comment").unwrap_or_default().to_string();
     if ids.is_empty() {
         s.edit("Add Marker", None, |proj, _| {
@@ -860,8 +1088,6 @@ fn delete_all_markers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- track matte
-
 fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = super::unlocked(s, cid, ids, "layer.trackMatte")?;
@@ -911,7 +1137,7 @@ fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- open / reveal
+// open / reveal
 
 fn source_item(s: &Session, p: &Value, cmd: &str) -> Result<ItemId> {
     let (cid, lid) = layer_p(s, p, cmd)?;
@@ -1082,7 +1308,7 @@ fn reveal_expression_errors(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"errors": errors}))
 }
 
-// ---------------------------------------------------------------- sequence layers
+// sequence layers
 
 fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -1174,9 +1400,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mask Shape...",
             ["Layer", "Mask"],
             Some("Cmd+Shift+M"),
-            "{layer?, mask?, rect: [x, y, w, h], shape?: rect|ellipse}",
+            "{comp?, layer?, mask?, bounds?: [left, top, right, bottom], rect?: [x, y, w, h], shape?: rect|ellipse|keep (default rect; keep fits the path into the box)}: give bounds or rect",
             has_masks,
             mask_shape
+        ),
+        crate::query!(
+            "layer.mask.bounds",
+            "Mask Bounds",
+            "{comp?, layer?, mask?} → {comp, layer, mask, left, top, right, bottom}: the mask path's bounding box at the current time (layer px)",
+            mask_bounds_query
         ),
         cmd!("layer.mask.set", "Mask Settings", [], None, "{layer?, mask?, field: feather|opacity|expansion, value}", has_masks, mask_set),
         cmd!("layer.mask.reset", "Reset Mask", ["Layer", "Mask"], None, "{layer?, mask?}", has_masks, mask_reset),

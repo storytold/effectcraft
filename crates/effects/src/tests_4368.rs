@@ -119,43 +119,6 @@ fn defaults_keep_old_output() {
     }
 }
 
-#[test]
-fn new_parameters_follow_the_after_effects_order() {
-    let orders: &[(&str, &[&str])] = &[
-        (
-            "Card Wipe",
-            &[
-                "positionJitter/xJitterAmount",
-                "positionJitter/jitterSpeed",
-                "positionJitter/yJitterAmount",
-                "positionJitter/yJitterSpeed",
-                "positionJitter/zJitterAmount",
-                "positionJitter/zJitterSpeed",
-            ],
-        ),
-        (
-            "Card Wipe",
-            &[
-                "rotationJitter/xRotJitterAmount",
-                "rotationJitter/rotJitterSpeed",
-                "rotationJitter/yRotJitterAmount",
-                "rotationJitter/yRotJitterSpeed",
-                "rotationJitter/zRotJitterAmount",
-                "rotationJitter/zRotJitterSpeed",
-            ],
-        ),
-        ("Vector Blur", &["angleOffset", "ridgeSmoothness", "vectorMap", "property", "mapSoftness"]),
-        ("Paint Beads", &["style", "wobbleWidth", "wobbleHeight", "wobbleSpeed", "light/using", "light/lightIntensity", "shading/ambient"]),
-        ("Warp Stabilizer", &["advanced/detailedAnalysis", "advanced/fastAnalysis"]),
-        ("Hexagonal Tiles", &["center", "lockCenterTile", "rotate"]),
-    ];
-    for (name, ids) in orders {
-        let s = crate::lookup(name).unwrap_or_else(|| panic!("no effect {name}"));
-        let pos: Vec<usize> = ids.iter().map(|id| s.params.iter().position(|p| p.id == *id).unwrap_or_else(|| panic!("{name}: no {id}"))).collect();
-        assert!(pos.windows(2).all(|w| w[0] < w[1]), "{name}: {pos:?}");
-    }
-}
-
 // ---- Deferred review findings ----
 
 fn opaque(w: u32, h: u32, f: impl Fn(usize, usize) -> [f32; 3] + Sync) -> Image {

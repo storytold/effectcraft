@@ -161,7 +161,7 @@ fn apply(s: &mut Session, cid: ItemId, lid: LayerId, mode: Mode, cuts: &[Tick]) 
             cm.layers.insert(cur, b);
         }
         proj.next_id = next;
-        st.selected_layers = ids.clone();
+        super::layer::set_layers(st, ids.clone());
         Ok(ids)
     })?;
     let mut out = pieces.clone();

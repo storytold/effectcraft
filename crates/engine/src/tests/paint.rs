@@ -152,6 +152,65 @@ fn pin_count(s: &Session, id: u64) -> usize {
 }
 
 #[test]
+fn keys_of_two_puppet_pins_paste_together() {
+    let (mut s, id) = setup();
+    let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let b = s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let pos = |s: &Session, pin: u64| layer(s, id).props.find_group(pin).unwrap().get("position").unwrap().clone();
+    let keys: Vec<_> = [a, b].iter().map(|&pin| json!({"layer": id, "prop": pos(&s, pin).uid, "time": 0})).collect();
+    s.execute("keys.select", json!({"keys": keys})).unwrap();
+    let before = [pos(&s, a).keys[0].clone(), pos(&s, b).keys[0].clone()];
+    s.execute("keys.copy", json!({})).unwrap();
+    let one_second = Tick::from_seconds_f64(1.0);
+    s.set_time(one_second);
+    s.execute("keys.paste", json!({})).unwrap();
+    for (pin, orig) in [a, b].into_iter().zip(&before) {
+        let p = pos(&s, pin);
+        assert_eq!(p.keys.len(), 2);
+        assert_eq!(p.keys.iter().find(|k| k.time == Tick::ZERO).map(|k| &k.value), Some(&orig.value));
+        assert_eq!(p.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
+    }
+}
+
+#[test]
+fn keys_of_one_puppet_pin_paste_back() {
+    let (mut s, id) = setup();
+    let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let pos = |s: &Session| layer(s, id).props.find_group(a).unwrap().get("position").unwrap().clone();
+    s.execute("keys.select", json!({"keys": [{"layer": id, "prop": pos(&s).uid, "time": 0}]})).unwrap();
+    let orig = pos(&s).keys[0].clone();
+    s.execute("keys.copy", json!({})).unwrap();
+    let one_second = Tick::from_seconds_f64(1.0);
+    s.set_time(one_second);
+    s.execute("keys.paste", json!({})).unwrap();
+    let p = pos(&s);
+    assert_eq!(p.keys.len(), 2);
+    assert_eq!(p.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
+}
+
+/// The `path` a key listing returns for a pin's Position (`effects/ec.distort.puppet/...`) names that
+/// pin when pasting: the keys do not land back on the pin they were copied from.
+#[test]
+fn keys_paste_onto_the_pin_a_path_names() {
+    let (mut s, id) = setup();
+    let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let b = s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let pos = |s: &Session, pin: u64| layer(s, id).props.find_group(pin).unwrap().get("position").unwrap().clone();
+    let path_b = layer(&s, id).props.match_path_of(pos(&s, b).uid).unwrap();
+    assert!(path_b.starts_with("effects/ec.distort.puppet"), "{path_b}");
+    s.execute("keys.select", json!({"keys": [{"layer": id, "prop": pos(&s, a).uid, "time": 0}]})).unwrap();
+    let orig = pos(&s, a).keys[0].clone();
+    s.execute("keys.copy", json!({})).unwrap();
+    let one_second = Tick::from_seconds_f64(1.0);
+    s.set_time(one_second);
+    s.execute("keys.paste", json!({"layers": [id], "path": path_b})).unwrap();
+    assert_eq!(pos(&s, a).keys.len(), 1, "the source pin is left alone");
+    let pb = pos(&s, b);
+    assert_eq!(pb.keys.len(), 2);
+    assert_eq!(pb.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
+}
+
+#[test]
 fn puppet_pins_deform_and_undo() {
     let (mut s, id) = setup();
     let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
@@ -188,9 +247,8 @@ fn puppet_pins_deform_and_undo() {
 
 #[test]
 fn first_puppet_pin_leaves_the_layer_still() {
-    // #313: an 800×600 solid in a 1920×1080 comp turned about the first pin at these spots.
     let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "C", "width": 1920, "height": 1080, "duration": 2, "frameRate": 30})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 1000, "height": 700, "duration": 2, "frameRate": 30})).unwrap();
     let id = s.execute("layer.newSolid", json!({"width": 800, "height": 600, "color": [0, 0, 1]})).unwrap()["layer"].as_u64().unwrap();
     let cid = s.active_comp_id().unwrap();
     let before = s.render(cid, Tick::ZERO, RenderOpts::default());

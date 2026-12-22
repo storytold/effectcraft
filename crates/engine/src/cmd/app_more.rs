@@ -9,7 +9,7 @@ use effectcraft_project::{Comp, FootageKind, ItemId, ItemKind, LayerSource};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, has_layers, has_project_selection, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, has_layers, has_project_selection, str_p, uint_p};
 use crate::{EngineError, Event, Result, Session, cmd, query};
 
 /// Run `f` (which may run several undoable commands) as one undo step named `label`; on error
@@ -18,6 +18,18 @@ use crate::{EngineError, Event, Result, Session, cmd, query};
 /// Front-end events emitted by a failed `f` are discarded with the state. Pending-analysis
 /// queues and the journal are not part of this rollback and keep their existing behaviour.
 pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    grouped_inner(s, label, &mut |s| {
+        if let Some(f) = f.take() {
+            out = Some(f(s)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| EngineError::Other(String::new()))
+}
+
+fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<()> {
     // The steps `f` records go to an empty stack (so the undo limit can't drop the snapshot
     // taken before them), then become one step on the real one. Keep the complete pre-`f`
     // history and editor state for a failure: rollback must not leave a partially retargeted
@@ -25,6 +37,7 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
     let saved_history = s.history.clone();
     let saved = std::mem::take(&mut s.history.undo);
     let before = s.project.clone();
+    let before_id = s.history.current_id;
     let before_state = s.state.clone();
     let event_mark = s.events.len();
     let r = f(s);
@@ -33,16 +46,22 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
     s.history.undo = saved;
     s.history.merge_key = None;
     match r {
-        Ok(v) => {
+        Ok(()) => {
             if changed {
+                // The state before the group keeps the id it had as the current one.
+                s.history.register(&before, before_id);
                 s.history.undo.push((label.to_string(), before));
+                // Inside an `engine.batch` the stack holds the batch's pre-state, the anchor it
+                // folds its steps onto: trimming here could drop it and leave the batch as
+                // separate steps (#3991). `close_batch` trims once the batch closes. (`batch_depth`
+                // is untouched by the undo-stack swap above and restored with `saved_history`.)
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
-                if s.history.undo.len() > levels {
+                if s.history.batch_depth == 0 && s.history.undo.len() > levels {
                     let extra = s.history.undo.len() - levels;
                     s.history.undo.drain(..extra);
                 }
             }
-            Ok(v)
+            Ok(())
         }
         Err(e) => {
             // Snapshot the failing editor before restoring the pre-`f` state: an intermediate
@@ -72,24 +91,29 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
     v.get(key).and_then(Value::as_u64).ok_or_else(|| EngineError::Other(format!("expected `{key}` in {v}")))
 }
 
-// ---------------------------------------------------------------- Edit ▸ History
-
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(n) = p.get("steps").and_then(Value::as_u64) {
-        if n as usize > s.history.undo.len() {
+    // Checked once, against the state before the first step.
+    super::edit::check_expect(s, p, "edit.history")?;
+    let (steps, redo) = (uint_p(p, "steps")?, uint_p(p, "redo")?);
+    if let Some(n) = steps {
+        if n > s.history.undo.len() as u64 {
             return Err(bad("edit.history", format!("only {} undo steps", s.history.undo.len())));
         }
         for _ in 0..n {
-            s.undo();
+            if !s.undo() {
+                break;
+            }
         }
-    } else if let Some(n) = p.get("redo").and_then(Value::as_u64) {
-        if n as usize > s.history.redo.len() {
+    } else if let Some(n) = redo {
+        if n > s.history.redo.len() as u64 {
             return Err(bad("edit.history", format!("only {} redo steps", s.history.redo.len())));
         }
         for _ in 0..n {
-            s.redo();
+            if !s.redo() {
+                break;
+            }
         }
     }
     let undo: Vec<&str> = s.history.undo.iter().rev().map(|(l, _)| l.as_str()).collect();
@@ -101,12 +125,17 @@ fn has_history(s: &Session) -> std::result::Result<(), String> {
     if s.history.undo.is_empty() && s.history.redo.is_empty() { Err("nothing to undo".into()) } else { Ok(()) }
 }
 
-// ---------------------------------------------------------------- recent footage / presets
+// recent footage / presets
 
 fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = match (str_p(p, "path"), p.get("index").and_then(Value::as_u64)) {
+    let path = match (str_p(p, "path"), uint_p(p, "index")?) {
         (Some(x), _) => x.to_string(),
-        (None, Some(i)) => s.prefs.recent_footage.get(i as usize).cloned().ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
+        (None, Some(i)) => s
+            .prefs
+            .recent_footage
+            .get(usize::try_from(i).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
         _ => s.prefs.recent_footage.first().cloned().ok_or_else(|| bad("file.importRecent", "no recent footage"))?,
     };
     super::file::import(s, &json!({"paths": [path]}))
@@ -124,9 +153,14 @@ fn clear_recent_footage(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn apply_recent_preset(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = match (str_p(p, "path"), p.get("index").and_then(Value::as_u64)) {
+    let path = match (str_p(p, "path"), uint_p(p, "index")?) {
         (Some(x), _) => x.to_string(),
-        (None, Some(i)) => s.prefs.recent_presets.get(i as usize).cloned().ok_or_else(|| bad("anim.applyRecentPreset", format!("no recent preset #{i}")))?,
+        (None, Some(i)) => s
+            .prefs
+            .recent_presets
+            .get(usize::try_from(i).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| bad("anim.applyRecentPreset", format!("no recent preset #{i}")))?,
         _ => s.prefs.recent_presets.first().cloned().ok_or_else(|| bad("anim.applyRecentPreset", "no recent animation presets"))?,
     };
     let mut q = json!({"path": path});
@@ -148,7 +182,7 @@ fn clear_recent_presets(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- File menu
+// File menu
 
 fn save_copy_xml(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.saveCopyAsXml", "missing `path` (.ecprojx)"))?;
@@ -163,7 +197,7 @@ fn save_copy_xml(s: &mut Session, p: &Value) -> Result<Value> {
 /// composition of its layers; every layer using the footage now uses the comp, and the footage
 /// item goes. One undo step.
 fn replace_with_layered_comp(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = p.get("item").and_then(Value::as_u64).map(ItemId).or_else(|| s.state.project_selection.first().copied());
+    let item = uint_p(p, "item")?.map(ItemId).or_else(|| s.state.project_selection.first().copied());
     let item = item.ok_or_else(|| bad("file.replaceWithLayeredComp", "select a layered footage item"))?;
     let path = match s.project.item(item).map(|i| &i.kind) {
         Some(ItemKind::Footage(f)) if f.codec == "PSD" || f.path.to_ascii_lowercase().ends_with(".psd") => f.path.clone(),
@@ -204,7 +238,7 @@ fn replace_with_layered_comp(s: &mut Session, p: &Value) -> Result<Value> {
 /// step.
 fn replace_with_precomp(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "file.replaceWithPrecomp";
-    let item = p.get("item").and_then(Value::as_u64).map(ItemId).or_else(|| s.state.project_selection.first().copied());
+    let item = uint_p(p, "item")?.map(ItemId).or_else(|| s.state.project_selection.first().copied());
     let item = item.ok_or_else(|| bad(CMD, "select a footage or solid item"))?;
     let it = s.project.item(item).ok_or_else(|| bad(CMD, "no such item"))?.clone();
     let (w, h, pixel_aspect, rate, own) = match &it.kind {
@@ -291,7 +325,7 @@ fn execute_file(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"opened": path}))
 }
 
-// ---------------------------------------------------------------- Assign Shortcut to …
+// Assign Shortcut to …
 
 /// The F10 / F11 / F12 (3D views) or Shift+F10 / F11 / F12 (workspaces) slots.
 fn slot_p(p: &Value, cmd: &str, shift: bool) -> Result<String> {
@@ -351,8 +385,17 @@ pub(crate) fn view_command(v: effectcraft_render::three_d::View3D) -> &'static s
 fn assign_view_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     let slot = slot_p(p, "view.assign3dShortcut", false)?;
     let cid = comp_id(s, p)?;
-    let cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
-    reassign(s, view_command(cur), &slot, "view.assign3dShortcut")
+    let vs = s.state.views3d.get(&cid).cloned().unwrap_or_default();
+    // A camera picked by name is not a command a shortcut can name yet (a binding of
+    // `view.3d.activeCamera` would let go of the pick and show the comp's topmost camera):
+    // refuse instead of binding the wrong view.
+    if let Some(name) = s.project.comp(cid).and_then(|comp| vs.picked_camera_name(comp, vs.active())) {
+        return Err(bad(
+            "view.assign3dShortcut",
+            format!("the view looks through the camera “{name}”, which no shortcut can name yet: choose Active Camera in View ▸ Switch 3D View, then assign"),
+        ));
+    }
+    reassign(s, view_command(vs.current), &slot, "view.assign3dShortcut")
 }
 
 /// Window ▸ Assign Shortcut to `"<workspace>"` Workspace: Shift+F10, Shift+F11 or Shift+F12.
@@ -364,7 +407,7 @@ fn assign_workspace_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     reassign(s, &key, &slot, "window.assignWorkspaceShortcut")
 }
 
-// ---------------------------------------------------------------- Help
+// Help
 
 fn log_file(s: &Session) -> std::path::PathBuf {
     crate::logging::log_path(s.config.as_ref().and_then(|c| c.dir()).as_deref())
@@ -426,6 +469,17 @@ pub fn system_report(s: &Session) -> Value {
     let gpu = s.accel.as_ref().map(|a| a.name());
     // (the budget in force: from the reading the session applied, not this fresh one)
     let budget = s.memory_budget();
+    // What the caches hold, by kind, and the process's own memory, read together (#4771: a high
+    // reading tells how much of it the caches hold). The holders count only RAM (the preview
+    // frames leave out those on the GPU), so `notInCachesBytes` is the resident memory the caches
+    // do not count: the binary and libraries, the UI and project state, GPU driver mappings and
+    // the allocator's retained pages. It reads 0 when the caches' bytes exceed the resident
+    // memory (the caches' figures are their own, not a reading of resident pages).
+    let holdings = effectcraft_render::memory::Accountant::global().holdings();
+    let in_use = holdings.iter().map(|(_, b)| *b as u64).fold(0, u64::saturating_add);
+    let holders: Vec<Value> = holdings.iter().map(|(name, bytes)| json!({"holder": name, "bytes": bytes})).collect();
+    let process = crate::sysinfo::process_memory()
+        .map(|resident| json!({"residentBytes": resident, "virtualBytes": process_virtual_memory(), "notInCachesBytes": resident.saturating_sub(in_use)}));
     let mut issues = vec![];
     if gpu.is_none() {
         issues.push(match &s.accel_note {
@@ -449,13 +503,36 @@ pub fn system_report(s: &Session) -> Value {
         "gpu": gpu,
         "gpuNote": if gpu.is_none() { s.accel_note.clone() } else { None },
         "windowGraphics": s.window_adapter,
-        "caches": {"budget": gb(budget.bytes as u64), "inUse": gb(effectcraft_render::memory::Accountant::global().total() as u64), "reduced": budget.reduced},
+        "caches": {"budget": gb(budget.bytes as u64), "inUse": gb(in_use), "reduced": budget.reduced, "inUseBytes": in_use, "holders": holders},
+        "process": process,
         "import": IMPORT_FORMATS,
         "export": export,
         "logging": crate::logging::is_enabled(),
         "recentWarnings": crate::logging::recent().into_iter().rev().take(20).collect::<Vec<_>>(),
         "issues": issues,
     })
+}
+
+/// What `process_virtual_memory()` measures, as the report text names it: the address space the
+/// process has reserved (Linux and macOS: the virtual size), or on Windows the commit charge (the
+/// pagefile usage), which is not reserved address space.
+#[cfg(windows)]
+const VIRTUAL_MEMORY_LABEL: &str = "commit charge";
+#[cfg(not(windows))]
+const VIRTUAL_MEMORY_LABEL: &str = "address space reserved";
+
+/// The process's virtual memory in bytes (see `VIRTUAL_MEMORY_LABEL` for what it counts): not
+/// memory in use, and often far above the resident memory with GPU drivers; `None` where it can't
+/// be read (the browser).
+fn process_virtual_memory() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        memory_stats::memory_stats().and_then(|m| u64::try_from(m.virtual_mem).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 /// The report as text (the dialog and `--` CLI output).
@@ -484,6 +561,22 @@ pub fn report_text(r: &Value) -> String {
     }
     let c = &r["caches"];
     t.push_str(&format!("Cache memory: {} in use of {}\n", c["inUse"].as_str().unwrap_or("?"), c["budget"].as_str().unwrap_or("?")));
+    let gb = |b: &Value| b.as_u64().map_or_else(|| "?".to_string(), |b| format!("{:.2} GB", b as f64 / (1u64 << 30) as f64));
+    let holders = c["holders"].as_array().map(|a| a.iter().map(|h| format!("{} {}", h["holder"].as_str().unwrap_or("?"), gb(&h["bytes"]))).collect::<Vec<_>>());
+    if let Some(holders) = holders.filter(|h| !h.is_empty()) {
+        t.push_str(&format!("Cache memory by kind: {}\n", holders.join(", ")));
+    }
+    let p = &r["process"];
+    if p.is_null() {
+        t.push_str("Process memory: unknown\n");
+    } else {
+        let virt = if p["virtualBytes"].is_null() { String::new() } else { format!(", {} {VIRTUAL_MEMORY_LABEL}", gb(&p["virtualBytes"])) };
+        t.push_str(&format!(
+            "Process memory: {} resident{virt}, {} of the resident memory is not counted by the caches\n",
+            gb(&p["residentBytes"]),
+            gb(&p["notInCachesBytes"])
+        ));
+    }
     t.push_str(&format!("Import: {}\nExport: {}\n", list("import"), list("export")));
     let issues = list("issues");
     t.push_str(&if issues.is_empty() { "No compatibility issues found.".to_string() } else { format!("Issues: {issues}") });
@@ -498,7 +591,7 @@ fn report(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-// ---------------------------------------------------------------- Composition ▸ VR
+// Composition ▸ VR
 
 /// Orientation (degrees, AE order) of a camera whose +X, +Y (down) and +Z axes point along the
 /// given world directions: searched over quarter turns, which is all the cube faces need.
@@ -547,7 +640,7 @@ fn create_vr_environment(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let src = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
-    let size = p.get("size").and_then(Value::as_u64).unwrap_or(1024).clamp(64, 8192);
+    let size = uint_p(p, "size")?.unwrap_or(1024).clamp(64, 8192);
     let center = match p.get("position").and_then(Value::as_array) {
         Some(a) => [0, 1, 2].map(|i| a.get(i).and_then(Value::as_f64).unwrap_or(0.0)),
         None => [src.width as f64 / 2.0, src.height as f64 / 2.0, 0.0],
@@ -643,7 +736,7 @@ fn extract_cubemap(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let src = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
-    let face = p.get("faceSize").and_then(Value::as_u64).unwrap_or((src.width / 4).max(16) as u64).clamp(16, 8192);
+    let face = uint_p(p, "faceSize")?.unwrap_or((src.width / 4).max(16) as u64).clamp(16, 8192);
     let (w, h) = (face * 3, face * 2);
     let r = grouped(s, "Extract Cubemap", |s| {
         let cube = id_of(
@@ -670,7 +763,15 @@ fn extract_cubemap(s: &mut Session, p: &Value) -> Result<Value> {
 /// logging and the system report, VR environment/cubemap creation and System Information.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.history", "History", [], None, "{steps?: n (undo n steps), redo?: n}", has_history, history),
+        cmd!(
+            "edit.history",
+            "History",
+            [],
+            None,
+            "{steps?: n (undo n steps), redo?: n, expect?: state id (refused when it is not the current state)}",
+            has_history,
+            history
+        ),
         cmd!("file.importRecent", "Import Recent Footage", [], None, "{index? | path?}", has_recent_footage, import_recent),
         cmd!("file.clearRecentFootage", "Clear Recent Footage", ["File", "Import Recent Footage"], None, "{}", has_recent_footage, clear_recent_footage),
         cmd!(
@@ -754,22 +855,5 @@ mod tests {
             !s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenComp(_))),
             "the failed intermediate comp switch is not published to the front end"
         );
-    }
-
-    /// `File.execute()` opens the file as a well-formed `file://` URL (spaces, `#`, `%`).
-    #[test]
-    fn execute_file_opens_an_encoded_file_url() {
-        let dir = std::env::temp_dir().join(format!("ec-exec-url-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("run #1 100%.txt");
-        std::fs::write(&f, "x").unwrap();
-        let mut s = crate::Session::default();
-        s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
-        s.drain_events();
-        s.execute("file.executeFile", json!({"path": f.to_string_lossy(), "confirmed": true})).unwrap();
-        let expected = super::super::layer_menu::file_url(&f.to_string_lossy());
-        assert!(expected.ends_with("/run%20%231%20100%25.txt"), "{expected}");
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == expected)));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

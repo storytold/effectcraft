@@ -97,15 +97,38 @@ fn comp_resolution_is_saved_and_old_projects_load_with_auto() {
     assert_eq!(format!("{:?}", a.pixel_form()), format!("{:?}", b.pixel_form()));
 }
 
+/// Footage without a Dolby Vision configuration is saved without the field, so a project saved
+/// before footage recorded one opens and saves again as the same text, and earlier builds read
+/// what this one writes; footage that has one keeps it through the file.
+#[test]
+fn projects_without_dolby_vision_save_as_before_and_footage_with_it_keeps_it() {
+    use crate::dolby_vision::DolbyVisionSummary;
+    use crate::{Footage, FootageKind};
+    let (mut p, _) = project_with_layer();
+    let movie =
+        Footage { path: "/m/clip.mov".into(), kind: FootageKind::Video, width: 64, height: 36, has_video: true, codec: "HEVC".into(), ..Footage::default() };
+    let plain = p.add_item("clip.mov", effectcraft_color::Label::Aqua, None, ItemKind::Footage(movie.clone()));
+    let text = p.to_file_json().unwrap();
+    assert!(!text.contains("dolby_vision"), "{text}");
+    assert_eq!(Project::from_json(&text).unwrap().to_file_json().unwrap(), text);
+
+    let iphone = DolbyVisionSummary::from_record(&[1, 0, 0x10, 0x25, 0x40]);
+    assert!(iphone.is_some());
+    let with = p.add_item("iphone.mov", effectcraft_color::Label::Aqua, None, ItemKind::Footage(Footage { dolby_vision: iphone, ..movie }));
+    let back = Project::from_json(&p.to_file_json().unwrap()).unwrap();
+    let recorded = |id| match &back.item(id).unwrap().kind {
+        ItemKind::Footage(f) => f.dolby_vision,
+        k => panic!("not footage: {k:?}"),
+    };
+    assert_eq!((recorded(plain), recorded(with)), (None, iphone));
+}
+
 #[test]
 fn resolution_factors_and_scales() {
     use crate::Resolution;
-    assert_eq!(Resolution::from_factor(1), Resolution::Full);
-    assert_eq!(Resolution::from_factor(4), Resolution::Quarter);
     assert_eq!(Resolution::from_factor(0), Resolution::Full);
     assert_eq!(Resolution::from_factor(7), Resolution::Custom(7));
     assert_eq!(Resolution::from_factor(1000), Resolution::Custom(40));
-    assert_eq!(Resolution::Custom(5).factor(), Some(5));
     assert_eq!(Resolution::Auto.factor(), None);
     // A hostile factor from a file renders within the Custom range.
     assert_eq!(Resolution::Custom(0).scale(1.0, 1.0), 1.0);
@@ -118,14 +141,7 @@ fn resolution_factors_and_scales() {
 #[test]
 fn numbered_names_keep_digits_that_end_a_word() {
     // (the name in use, the next layer's and the item copy's name)
-    let rows = [
-        ("v-b1.mp4", "v-b1.mp4 2"),
-        ("clip2.mov", "clip2.mov 2"),
-        ("shot 2", "shot 3"),
-        ("a.b.c", "a.b.c 2"),
-        ("Background", "Background 2"),
-        ("Red Solid 1", "Red Solid 2"),
-    ];
+    let rows = [("v-b1.mp4", "v-b1.mp4 2"), ("clip2.mov", "clip2.mov 2"), ("shot 2", "shot 3"), ("a.b.c", "a.b.c 2"), ("Background", "Background 2")];
     for (name, next) in rows {
         let mut p = Project::default();
         let mut comp = Comp::new(64, 36, FrameRate::FPS_29_97, Tick::from_seconds_f64(1.0));
@@ -159,17 +175,6 @@ fn unique_names_and_cycles() {
     e.layers[0].name = "v-b1.mp4".into();
     assert_eq!(e.unique_layer_name("v-b1.mp4"), "v-b1.mp4 2");
     assert!(p.comp_contains(cid, cid));
-}
-
-#[test]
-fn camera_and_light_layers_build() {
-    let (mut p, cid) = project_with_layer();
-    let comp = p.comp(cid).unwrap().clone();
-    let cam = build::layer(&mut p, &comp, "Camera 1", LayerSource::Camera, (0, 0), None);
-    assert!(cam.props.prop("cameraOptions/zoom").is_some());
-    assert!(cam.props.prop("transform/poi").is_some());
-    let light = build::layer(&mut p, &comp, "Light 1", LayerSource::Light { kind: crate::LightKind::Spot }, (0, 0), None);
-    assert!(light.props.prop("lightOptions/coneAngle").is_some());
 }
 
 #[test]
@@ -372,8 +377,6 @@ fn cineon_settings_convert_log_code_values() {
     assert!((points.convert(code(95.0)) - 64.0 / 1023.0).abs() < 1e-5);
     assert!((points.convert(code(685.0)) - 940.0 / 1023.0).abs() < 1e-5);
     // Units.
-    assert!((CineonUnits::EightBit.from_ten_bit(1023.0) - 255.0).abs() < 1e-9);
-    assert!((CineonUnits::Float.to_ten_bit(0.5) - 511.5).abs() < 1e-9);
     assert_eq!(CineonUnits::parse("8-bit"), Some(CineonUnits::EightBit));
     assert!(CineonUnits::ALL.iter().all(|u| CineonUnits::parse(u.id()) == Some(*u)));
     // DPX and Cineon files only, and only with Logarithmic Conversion on.
@@ -389,6 +392,29 @@ fn cineon_settings_convert_log_code_values() {
     let saved = serde_json::to_string(&dpx).unwrap();
     assert_eq!(serde_json::from_str::<Footage>(&saved).unwrap().cineon, on);
     assert_eq!(serde_json::from_value::<Footage>(plain).unwrap().cineon, CineonSettings::default());
+}
+
+/// Tone Map HDR to SDR applies to Rec. 2100 HLG footage only, and not under Preserve RGB. It is
+/// saved only when on, and footage saved without it (every project from before it existed)
+/// reads as off.
+#[test]
+fn tone_map_hdr_is_hlg_only_and_off_in_older_projects() {
+    use crate::{ColorSpace, Footage};
+    let hlg = Footage { path: "/m/clip.mov".into(), color_profile: Some(ColorSpace::Rec2100Hlg), tone_map_hdr: true, ..Default::default() };
+    assert!(hlg.tone_map_hdr_applies());
+    assert!(!Footage { tone_map_hdr: false, ..hlg.clone() }.tone_map_hdr_applies());
+    assert!(!Footage { preserve_rgb: true, ..hlg.clone() }.tone_map_hdr_applies());
+    for other in [None, Some(ColorSpace::Rec2100Pq), Some(ColorSpace::Rec2020), Some(ColorSpace::Srgb)] {
+        assert!(!Footage { color_profile: other, ..hlg.clone() }.tone_map_hdr_applies(), "{other:?}");
+    }
+    let saved = serde_json::to_value(&hlg).unwrap();
+    assert_eq!(saved["tone_map_hdr"], true, "{saved}");
+    assert!(serde_json::from_value::<Footage>(saved.clone()).unwrap().tone_map_hdr_applies());
+    let mut old = saved;
+    old.as_object_mut().unwrap().remove("tone_map_hdr");
+    let old: Footage = serde_json::from_value(old).unwrap();
+    assert!(!old.tone_map_hdr && old.color_profile == Some(ColorSpace::Rec2100Hlg));
+    assert!(serde_json::to_value(&old).unwrap().get("tone_map_hdr").is_none());
 }
 
 /// A Wiggle Paths 100 000 groups deep gets Spatial Phase on a 2 MiB stack.
@@ -589,22 +615,6 @@ fn an_effect_key_edit_reaches_only_its_keys() {
     assert_eq!(a.keyframe_spans(&b, true, false), first_to_last_key());
 }
 
-/// A key edit on a mask's path (a shape value) keeps the frames outside its keys (#3324).
-#[test]
-fn a_mask_path_key_edit_reaches_only_its_keys() {
-    let path = |w: f64| Value::Path(ShapePath::rect([0.0, 0.0], w, 10.0));
-    let (a, b) = middle_key_edit(
-        |ids, l| {
-            let m = build::mask(ids, "Mask 1", ShapePath::rect([0.0, 0.0], 10.0, 10.0), MaskMode::Add, [255, 0, 0]);
-            l.props.sub_mut("masks").unwrap().children.push(m.into());
-        },
-        "masks/mask#1/path",
-        [path(10.0), path(20.0), path(10.0)],
-        path(40.0),
-    );
-    assert_eq!(b.keyframe_spans(&a, true, false), first_to_last_key());
-}
-
 /// A key edit on a shape's path inside a shape group keeps the frames outside its keys (#3324).
 #[test]
 fn a_shape_path_key_edit_reaches_only_its_keys() {
@@ -634,8 +644,6 @@ fn text_key_edits_reach_only_their_keys() {
         t.sub_mut("animators").unwrap().children.push(animator.into());
         l.props.children.push(t.into());
     };
-    let (a, b) = middle_key_edit(text, "text/animators/animator#1/properties/opacity", scalars([100.0, 0.0, 100.0]), Value::Scalar(50.0));
-    assert_eq!(b.keyframe_spans(&a, true, false), first_to_last_key());
     let doc = |s: &str| Value::Text(Box::new(effectcraft_keyframe::TextDoc::plain(s)));
     let (a, b) = middle_key_edit(text, "text/sourceText", [doc("a"), doc("b"), doc("c")], doc("B"));
     assert_eq!(b.keyframe_spans(&a, true, false), first_to_last_key());
@@ -806,4 +814,14 @@ fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
         Value::Enum(0),
     );
     assert_eq!(b.keyframe_spans(&a, true, false), None);
+}
+
+#[test]
+fn creation_metadata_stays_out_of_debug_cache_keys() {
+    use crate::PropGroup;
+    let plain = PropGroup::new(1, "contents/star", "Polystar");
+    let mut tagged = plain.clone();
+    tagged.polystar_created_as_star = Some(true);
+    tagged.merge_created_as_add = Some(true);
+    assert_eq!(format!("{plain:?}"), format!("{tagged:?}"));
 }

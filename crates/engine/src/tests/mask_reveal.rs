@@ -78,3 +78,32 @@ fn mask_reveal_image_and_video_layers_keep_their_source_and_mask() {
         }
     }
 }
+
+#[test]
+fn fitted_ellipse_uses_footage_pixels_and_preserves_layer_transform() {
+    use effectcraft_keyframe::{ShapePath, Value};
+    use effectcraft_project::{Footage, FootageKind, ItemKind, LayerSource};
+
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 1920, "height": 1080})).unwrap();
+    let layer = LayerId(s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap());
+    let comp = s.active_comp_id().unwrap();
+    s.edit("Synthetic footage", None, |project, _| {
+        let footage = Footage { kind: FootageKind::Video, width: 640, height: 480, has_video: true, ..Default::default() };
+        let item = project.add_item("Clip", Default::default(), None, ItemKind::Footage(footage));
+        project.comp_mut(comp).unwrap().layer_mut(layer).unwrap().source = LayerSource::Footage { item };
+        Ok(())
+    })
+    .unwrap();
+    s.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": [200, 300, 0]})).unwrap();
+    let before = s.project.to_json();
+    let transform = s.active_comp().unwrap().layer(layer).unwrap().transform().unwrap().clone();
+
+    s.execute("layer.addMask", json!({"layer": layer.0, "shape": "ellipse", "fitToLayer": true})).unwrap();
+    let layer = s.active_comp().unwrap().layer(layer).unwrap();
+    let path = &layer.props.prop("masks/#1/path").unwrap().value;
+    assert_eq!(path, &Value::Path(ShapePath::ellipse([320.0, 240.0], 640.0, 480.0)));
+    assert_eq!(layer.transform().unwrap(), &transform);
+    assert!(s.undo());
+    assert_eq!(s.project.to_json(), before);
+}

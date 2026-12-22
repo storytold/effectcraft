@@ -271,7 +271,10 @@ impl<'a> Renderer<'a> {
                 if self.depth > MAX_FX_DEPTH || self.project.comp_contains(*item, ctx.comp_id) {
                     return None;
                 }
-                self.nested().comp_aux(*item, ctx.nested_time(layer)).map(Arc::new)
+                // The precomp follows this comp's Enable Motion Blur switch as its rendered
+                // pixels do, so its channels (Coverage) match them.
+                let sub = Renderer { inherited: self.inherited_into(ctx), ..self.nested() };
+                sub.comp_aux(*item, ctx.nested_time(layer)).map(Arc::new)
             }
             _ => None,
         }
@@ -422,11 +425,6 @@ impl<'a> Renderer<'a> {
     /// Draw one 2D layer into `canvas` on the CPU (any kind: adjustment, wireframe, styled…).
     pub fn draw_layer_cpu(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image) {
         self.draw_layer(ctx, layer, canvas, false);
-    }
-
-    /// Draw a collapsed precomp layer into `canvas` on the CPU.
-    pub fn draw_collapsed_cpu(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &crate::Collapsed, canvas: &mut Image) {
-        self.draw_collapsed(ctx, layer, collapsed, canvas, false);
     }
 
     /// The layer's finished buffers (styles included) in the blending space.

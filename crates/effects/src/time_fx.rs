@@ -157,7 +157,7 @@ pub fn specs() -> Vec<EffectSpec> {
     ]
 }
 
-// ---------------------------------------------------------------- frame access
+// frame access
 
 /// Frames of the layer at several layer times, resampled onto one common pixel grid.
 struct Frames {
@@ -175,12 +175,13 @@ fn fetch(ctx: &EffectCtx, times: &[f64]) -> Option<Frames> {
 /// [`fetch`] with the first `effects` effects of the stack only (0: source and masks).
 fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> {
     let host = ctx.env.host?;
-    // Dedupe times (sub-microsecond differences are the same frame).
-    let mut uniq: Vec<i64> = times.iter().map(|t| (t * 1e6).round() as i64).collect();
-    uniq.sort_unstable();
-    uniq.dedup();
+    // Dedupe times (sub-microsecond differences are the same frame), but ask the host for a time as given: the
+    // microsecond can round a frame's start down into the frame before (at 24 fps every third frame, #4617).
+    let mut uniq: Vec<(i64, f64)> = times.iter().map(|&t| ((t * 1e6).round() as i64, t)).collect();
+    uniq.sort_by_key(|&(k, _)| k);
+    uniq.dedup_by_key(|&mut (k, _)| k);
     // Every effect before this one (the host bounds the count to them).
-    let bufs: Vec<(i64, Option<Buf>)> = uniq.iter().map(|&k| (k, host.self_at(k as f64 / 1e6, effects))).collect();
+    let bufs: Vec<(i64, Option<Buf>)> = uniq.iter().map(|&(k, t)| (k, host.self_at(t, effects))).collect();
     let first = bufs.iter().find_map(|(_, b)| b.as_ref())?;
     let scale = first.scale;
     // Union of every frame's extent in layer pixels (offset = where layer (0,0) sits).
@@ -268,8 +269,6 @@ fn mean_of(ctx: &EffectCtx, b: Buf, times: &[f64]) -> Buf {
     with_img(fr.grid, img)
 }
 
-// ---------------------------------------------------------------- Echo
-
 /// Echo: the layer at the current time and `numberOfEchoes` earlier (or later) times
 /// `echoTime` apart, each weighted Starting Intensity × Decay^i and combined by the Echo Operator
 /// (Add, Maximum, Minimum, Screen, Composite In Back, Composite In Front, Blend).
@@ -332,8 +331,6 @@ fn echo(ctx: &EffectCtx, b: Buf) -> Buf {
     with_img(fr.grid, out)
 }
 
-// ---------------------------------------------------------------- Posterize Time
-
 /// The layer time Posterize Time holds at `t` for `rate` frames per second.
 pub fn posterized_time(t: f64, rate: f64) -> f64 {
     if rate <= 0.0 {
@@ -355,8 +352,6 @@ fn posterize_time(ctx: &EffectCtx, b: Buf) -> Buf {
         None => b,
     }
 }
-
-// ---------------------------------------------------------------- Time Difference
 
 fn time_difference(ctx: &EffectCtx, b: Buf) -> Buf {
     let Some(host) = ctx.env.host else { return b };
@@ -410,8 +405,6 @@ fn time_difference(ctx: &EffectCtx, b: Buf) -> Buf {
     Buf { img: out, ..cur }
 }
 
-// ---------------------------------------------------------------- Time Displacement
-
 fn time_displacement(ctx: &EffectCtx, b: Buf) -> Buf {
     if ctx.env.host.is_none() {
         return b;
@@ -462,8 +455,6 @@ fn time_displacement(ctx: &EffectCtx, b: Buf) -> Buf {
     });
     with_img(grid, out)
 }
-
-// ---------------------------------------------------------------- Timewarp
 
 /// Source layer time Timewarp shows at layer time `t` when Speed is the same at every time:
 /// Source Frame maps directly, Speed (a rate in %) gives `t × speed / 100`. An animated Speed
@@ -665,12 +656,44 @@ fn smooth_flow(flow: &mut Flow, pm: &PixelMotion) {
 
 /// The motion field from frame `a` to frame `b` (or from the warp layer's frames).
 pub fn timewarp_flow(a: &Image, b: &Image, pm: &PixelMotion) -> Flow {
-    timewarp_flow_search(a, b, pm, 4)
+    timewarp_flow_search(a, b, pm, timewarp_search(a.width, a.height))
 }
 
-/// [`timewarp_flow`] with an explicit coarse search radius: Timewarp's own resampling needs
-/// little (motion between adjacent source frames at near-100% speed), but Pixel Motion Blur
-/// must find fast full-frame displacements (#535).
+/// Timewarp's coarse search radius, in proportion to the frame's short side. The radius is
+/// applied at the pyramid's top level only, so a pyramid of `n` levels reaches
+/// `radius · 2^(n − 1)`. With the default Block Size and Vector Detail the pyramid has its four
+/// levels once the short side is about 288 px or more, so on a frame 640×360 or larger this
+/// searches about 128 px between adjacent source frames, where it used to search 32 (a flat
+/// radius of 4). Fast footage moves further than 32 px in a frame, and past the reach the
+/// vectors are not merely short but wrong — they collapse to a fraction of the true
+/// displacement, and the in-between frame comes out worse than a plain frame mix (#3453).
+///
+/// Measured on a 160-px textured square crossing a textured background at 640×360: the vector
+/// read at the square's centre was 15 px whatever the true displacement was above the reach,
+/// and now tracks it to within a few per cent out to 96 px. A radius of 32 or 64 finds nothing
+/// further for 3.5× and 13× the search work.
+///
+/// It is proportional rather than flat because the reach has to stay small against the frame:
+/// at a flat 16 a 96×64 frame would search two thirds of its own width and match the wrong
+/// region, which is what the old flat 4 was protecting. The short side sets it because the
+/// pyramid's depth follows the short side too: a thin strip (1920×64, 96×800) gets no deeper
+/// pyramid from its long side, so a radius taken from the long side would search most of the
+/// strip's width. Frames small on their short side keep the old radius of 4; the reach of a
+/// mid-size frame grows with it (320×240 has radius 10 and three levels, about 40 px, where it
+/// had 16).
+///
+/// Two costs, both real. One field takes 2.5× as long at 1080p (9.5 ms → 23.6 ms) and 1.2× at
+/// 640×360, since [`effectcraft_raster::flow`] only trims the radius once the frame is far
+/// larger than the search. And a wider search is slightly worse at displacements of a few
+/// pixels, where it has more room to mismatch: on the scene above, the mid-frame error against
+/// ground truth rose from 0.0062 to 0.0119 at 3 px and 0.0104 to 0.0147 at 6 px. That is the
+/// price of a vector that is right rather than wrong once the motion is fast.
+fn timewarp_search(w: u32, h: u32) -> i32 {
+    (w.min(h) / 22).clamp(4, 16) as i32
+}
+
+/// [`timewarp_flow`] with an explicit coarse search radius: Pixel Motion Blur must find fast
+/// full-frame displacements, further than Timewarp's frame-to-frame reach (#535).
 fn timewarp_flow_search(a: &Image, b: &Image, pm: &PixelMotion, radius: i32) -> Flow {
     let ga = motion_grey(&crop_edges(a, pm.crops), pm.weights, 1.0);
     let gain = if pm.correct_luminance {
@@ -879,8 +902,16 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
         frames.push(img);
         frames.len() - 1
     };
-    // Motion fields: per source frame pair (keyed), or per masked pair (unkeyed).
-    let mut flows: Vec<(Option<i64>, Flow)> = vec![];
+    // Motion fields: one per source frame pair and kind (whole frame, matte foreground, matte
+    // background).
+    #[derive(Clone, Copy, PartialEq)]
+    enum FlowKind {
+        Whole,
+        Foreground,
+        Background,
+    }
+    type FlowKey = (i64, FlowKind);
+    let mut flows: Vec<(FlowKey, Flow)> = vec![];
     let mut steps = vec![];
     for &(s, wgt) in &instants {
         let (f0, frac) = tw_split(s, fps);
@@ -917,37 +948,46 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
                 _ => TwStep::Mix(i0, i1, frac),
             }
         } else {
-            // Pixel Motion: vectors from the warp layer if any, else from the layer.
-            let key = f0 as i64;
-            let flow = match flows.iter().position(|(k, _)| *k == Some(key)) {
-                Some(k) => k,
-                None => {
-                    let f = match &warps {
-                        Some(w) => timewarp_flow(&w[i0], &w[i1], &pm),
-                        None => timewarp_flow(&frames[i0], &frames[i1], &pm),
-                    };
-                    flows.push((Some(key), f));
-                    flows.len() - 1
+            // Pixel Motion: vectors from the warp layer if any, else from the layer. The field of
+            // the whole frame pair is built only where it is used: a Matte Layer without a Warp
+            // Layer moves foreground and background on their own fields instead.
+            // Every field is cached per source frame pair and kind, so the instants of a shutter
+            // that fall between the same two frames share it.
+            let frame = f0 as i64;
+            let cached = |flows: &mut Vec<(FlowKey, Flow)>, kind: FlowKind, build: &dyn Fn() -> Flow| {
+                let key = (frame, kind);
+                match flows.iter().position(|(k, _)| *k == key) {
+                    Some(k) => k,
+                    None => {
+                        flows.push((key, build()));
+                        flows.len() - 1
+                    }
                 }
+            };
+            let keyed = |flows: &mut Vec<(FlowKey, Flow)>, frames: &[Image]| {
+                cached(flows, FlowKind::Whole, &|| {
+                    let src = warps.as_deref().unwrap_or(frames);
+                    timewarp_flow(&src[i0], &src[i1], &pm)
+                })
             };
             match (&ma, &mb) {
                 (Some(m0), Some(m1)) => {
                     // Foreground and background each move on their own vectors.
                     let (fa, fb) = (times_mask(&frames[i0], m0, false), times_mask(&frames[i1], m1, false));
                     let (ga, gb) = (times_mask(&frames[i0], m0, true), times_mask(&frames[i1], m1, true));
-                    let mut own = |a: &Image, b: &Image| {
-                        if warps.is_some() {
-                            return flow;
-                        }
-                        flows.push((None, timewarp_flow(a, b, &pm)));
-                        flows.len() - 1
+                    let (fg_flow, bg_flow) = if warps.is_some() {
+                        let flow = keyed(&mut flows, &frames);
+                        (flow, flow)
+                    } else {
+                        let fg_flow = cached(&mut flows, FlowKind::Foreground, &|| timewarp_flow(&fa, &fb, &pm));
+                        let bg_flow = cached(&mut flows, FlowKind::Background, &|| timewarp_flow(&ga, &gb, &pm));
+                        (fg_flow, bg_flow)
                     };
-                    let (fg_flow, bg_flow) = (own(&fa, &fb), own(&ga, &gb));
                     let fg = [add(&mut frames, fa), add(&mut frames, fb), fg_flow];
                     let bg = [add(&mut frames, ga), add(&mut frames, gb), bg_flow];
                     TwStep::Layered { fg, bg, w: frac, show }
                 }
-                _ => TwStep::Motion { a: i0, b: i1, w: frac, flow },
+                _ => TwStep::Motion { a: i0, b: i1, w: frac, flow: keyed(&mut flows, &frames) },
             }
         };
         steps.push((step, wgt));
@@ -996,7 +1036,7 @@ fn matte_image(m: &[f32], like: &Image) -> Image {
     out
 }
 
-// ---------------------------------------------------------------- Temporal Motion Blur / Temporal Blend / Pixel Motion Blur
+// Temporal Motion Blur / Temporal Blend / Pixel Motion Blur
 
 fn force_motion_blur(ctx: &EffectCtx, b: Buf) -> Buf {
     let n = ctx.params.f("motionBlurLevels").round().clamp(2.0, 64.0) as usize;
@@ -1136,6 +1176,37 @@ mod tests {
         let out = run_fx("ec.time.timewarp", &[("speed", num(25.0))], Image::filled(6, 4, [0.0, 1.0, 0.0, 1.0]), 1.0, env);
         assert_eq!(out.img.get(2, 2), [1.0, 0.0, 0.0, 1.0]);
         assert!(host.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().all(|&e| e == 0));
+    }
+
+    /// A 24 fps image sequence: at layer time `t` it holds frame `floor(t × 24)`, grey 0.05 per frame.
+    struct Sequence24;
+    impl EffectHost for Sequence24 {
+        fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+            None
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn self_at(&self, t: f64, _: usize) -> Option<Buf> {
+            let v = (t * 24.0).floor() as f32 * 0.05;
+            Some(Buf { img: Image::filled(6, 4, [v, v, v, 1.0]), offset: [0.0; 2], scale: 1.0 })
+        }
+    }
+
+    /// Pixel Motion Blur over a 24 fps sequence centres frame n on source frame n, every n (#4617): each output frame is
+    /// nearer to its own source frame than to the one before. The source frames
+    /// were asked for at their start time rounded to the microsecond, which for n = 3k + 2 falls just before the frame,
+    /// so every third frame showed the frame before.
+    #[test]
+    fn pixel_motion_blur_centres_every_frame_of_a_sequence() {
+        let host = Sequence24;
+        for n in 1..12 {
+            let t = f64::from(n) / 24.0;
+            let env = EffectEnv { host: Some(&host), frame_rate: 24.0, comp_time: t, ..Default::default() };
+            let out = run_fx("ec.time.pixelmotionblur", &[], Image::filled(6, 4, [0.0, 0.0, 0.0, 1.0]), t, env);
+            let shown = out.img.get(2, 2)[0] / 0.05;
+            assert!((shown - n as f32).abs() < 0.5, "frame {n} is nearest source frame {n}, not {shown}");
+        }
     }
 
     #[test]
@@ -1515,5 +1586,114 @@ mod tests {
         let h = Clock { static_layer: true };
         let out = run("ec.time.timedisplacement", &[], 0.0, &h);
         assert!((out.img.data[0][0] - 0.4).abs() < 1e-5);
+    }
+
+    /// The plan builds only the motion fields its steps read: with a Matte Layer and no Warp
+    /// Layer, foreground and background move on their own fields, and the whole frame pair's
+    /// field (the most expensive search) is not built at all (#3453 review).
+    #[test]
+    fn timewarp_plan_builds_only_the_motion_fields_it_uses() {
+        let plan = |vals: &[(&str, Value)]| {
+            let s = crate::find("ec.time.timewarp").unwrap();
+            let mut params = crate::Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [96.0, 64.0]))).collect() };
+            params.values.extend(vals.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            let env = EffectEnv { host: Some(&Moving), frame_rate: 10.0, comp_time: 1.1, ..Default::default() };
+            let ctx = EffectCtx { params: &params, time: 1.1, layer_size: [96.0, 64.0], seed: 1, adjustment: false, env };
+            timewarp_plan(&ctx).unwrap()
+        };
+        let pm = ("method", Value::Enum(2));
+        let blur = [("motionBlur/enableMotionBlur", Value::Bool(true)), ("motionBlur/shutterSamples", num(3.0))];
+        // With the fields each case builds: the instants of the blurred case all fall between the
+        // same two source frames, so they share one foreground and one background field.
+        let cases: [(Vec<(&str, Value)>, usize); 4] = [
+            (vec![pm.clone()], 1),
+            (vec![pm.clone(), ("matteLayer", Value::Layer(Some(8)))], 2),
+            (vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), blur[0].clone(), blur[1].clone()], 2),
+            (vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), ("warpLayer", Value::Layer(Some(7)))], 1),
+        ];
+        for (vals, count) in cases {
+            let p = plan(&vals);
+            assert_eq!(p.flows.len(), count, "{vals:?}: fields built");
+            let mut used = vec![false; p.flows.len()];
+            for (step, _) in &p.steps {
+                match step {
+                    TwStep::Motion { flow, .. } => used[*flow] = true,
+                    TwStep::Layered { fg, bg, .. } => {
+                        used[fg[2]] = true;
+                        used[bg[2]] = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!used.is_empty() && used.iter().all(|u| *u), "{vals:?}: fields used {used:?}");
+        }
+    }
+
+    /// Timewarp's Pixel Motion searched only about 32 px between adjacent source frames, so
+    /// faster footage got vectors that were not merely short but wrong (they collapsed to a
+    /// fraction of the true displacement), and the in-between frame came out worse than a plain
+    /// frame mix (#3453).
+    #[test]
+    fn timewarp_finds_motion_faster_than_32_px_a_frame() {
+        // Timewarp's defaults: Vector Detail 20 (a vector per 18 px), Block Size 8, smoothing on.
+        let pm = PixelMotion {
+            tile: 18,
+            window: 8,
+            global_smoothness: 0.5,
+            local_smoothness: 0.5,
+            iterations: 20,
+            build_from_one: false,
+            correct_luminance: false,
+            extreme: false,
+            error_threshold: 0.1,
+            weights: [0.3, 0.59, 0.11],
+            crops: [0; 4],
+        };
+        // 8 to 32 px passed before the fix and must keep passing; 48 and up were the bug, and
+        // came back as 13-19 px whatever the real displacement was.
+        for dx in [8.0, 24.0, 32.0, 48.0, 64.0, 96.0] {
+            let (a, b) = (moving_square(640, 360, 160, 0.0), moving_square(640, 360, 160, dx));
+            let m = timewarp_flow(&a, &b, &pm).at(320.0, 180.0);
+            // Smoothing pulls the vector a few per cent below the true displacement.
+            let tol = (dx * 0.15) as f32;
+            assert!((m[0] - dx as f32).abs() <= tol, "dx {dx}: found {m:?}");
+            assert!(m[1].abs() <= 3.0, "dx {dx}: spurious vertical motion {m:?}");
+        }
+    }
+
+    /// The reach has to stay small against the frame: a radius wide enough for HD would search
+    /// two thirds of a 96-px frame and match the wrong region, which is what the old flat 4 was
+    /// protecting. The pyramid's depth follows the short side, so the radius does too: thin
+    /// strips get the small radius whatever their long side (#3453).
+    #[test]
+    fn the_timewarp_search_radius_scales_with_the_frame() {
+        assert_eq!(timewarp_search(96, 64), 4);
+        assert_eq!(timewarp_search(96, 800), 4);
+        assert_eq!(timewarp_search(1920, 64), 4);
+        assert_eq!(timewarp_search(320, 240), 10);
+        assert_eq!(timewarp_search(640, 360), 16);
+        assert_eq!(timewarp_search(1920, 1080), 16);
+        assert_eq!(timewarp_search(7680, 4320), 16);
+    }
+
+    /// A textured square of `square` px displaced by `dx`, over a static textured background.
+    /// The square carries its own texture frame, so the texture travels with it.
+    fn moving_square(w: u32, h: u32, square: u32, dx: f64) -> Image {
+        let mut img = Image::new(w, h);
+        let (sx, sy) = (f64::from(w - square) / 2.0 + dx, f64::from(h - square) / 2.0);
+        img.rows_mut().for_each(|(y, row)| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let (xf, yf) = (x as f64, y as f64);
+                let inside = xf >= sx && xf < sx + f64::from(square) && yf >= sy && yf < sy + f64::from(square);
+                let s = (if inside {
+                    let (u, v) = (xf - sx, yf - sy);
+                    0.5 + 0.25 * (u * 0.37 + v * 0.11).sin() + 0.2 * (u * 0.09 - v * 0.31).cos()
+                } else {
+                    0.5 + 0.2 * (xf * 0.21 + yf * 0.07).sin() + 0.15 * (xf * 0.05 - yf * 0.19).cos()
+                }) as f32;
+                *p = [s, s * 0.8, 1.0 - s, 1.0];
+            }
+        });
+        img
     }
 }

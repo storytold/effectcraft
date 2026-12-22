@@ -4,13 +4,13 @@
 use effectcraft_effects::camera_tracker::{SOLVE, TRACKS, TRACKS_KEY};
 use effectcraft_effects::warp_stab::{ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{ItemId, LayerId, Project};
+use effectcraft_project::{ItemId, LayerId};
 use serde_json::json;
 
+use super::{COMP, open};
 use crate::Session;
 
 const FOOTAGE: ItemId = ItemId(1);
-const COMP: ItemId = ItemId(2);
 const CLIP: LayerId = LayerId(3);
 const WARP: u64 = 26;
 const TRACKER: u64 = 54;
@@ -32,13 +32,6 @@ fn saved(s: &Session) -> [(usize, u64, String); 2] {
         (analysis.len(), h.finish(), text(key))
     };
     [get(WARP, ANALYSIS, ANALYSIS_KEY), get(TRACKER, TRACKS, TRACKS_KEY)]
-}
-
-fn open(json: &str) -> Session {
-    let mut s = Session::default();
-    s.replace_project(Project::from_json(json).unwrap(), None);
-    s.open_comp(COMP);
-    s
 }
 
 #[test]
@@ -84,6 +77,24 @@ fn analyses_saved_by_0_22_survive_edits_that_keep_their_frames() {
     })
     .unwrap();
     assert!(cleared(&s));
+}
+
+/// A key an earlier release saved stops matching once the footage's profile is marked as read from
+/// the file, since that changes how its frames decode.
+#[test]
+fn a_detected_profile_rejects_keys_from_earlier_releases() {
+    let s = open(include_str!("fixtures/tracked-0.22.ecproj"));
+    let mut p = (*s.project).clone();
+    if let Some(effectcraft_project::ItemKind::Footage(f)) = p.item_mut(FOOTAGE).map(|i| &mut i.kind) {
+        f.color_profile = Some(effectcraft_project::ColorSpace::AcesCg);
+    }
+    let layer = p.comp(COMP).unwrap().layer(CLIP).unwrap().clone();
+    let old = crate::analysis::frames_key::legacy::signatures(&p, COMP, &layer).remove(0);
+    assert!(crate::analysis::frames_key::key_matches(&p, COMP, &layer, &old, |s, _| s), "an assigned profile still matches");
+    if let Some(effectcraft_project::ItemKind::Footage(f)) = p.item_mut(FOOTAGE).map(|i| &mut i.kind) {
+        f.color_profile_detected = true;
+    }
+    assert!(!crate::analysis::frames_key::key_matches(&p, COMP, &layer, &old, |s, _| s));
 }
 
 /// Solving again reuses the 0.22 tracks rather than tracking the (here offline) footage again.

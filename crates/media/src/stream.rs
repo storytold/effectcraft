@@ -13,6 +13,7 @@ use std::sync::Arc;
 use effectcraft_render::reads::FileStamp;
 use effectcraft_time::Tick;
 
+use crate::craft_source::MpegClock;
 use crate::{MediaError, Result};
 
 /// A decoded video frame from either `craft-media-source` or `filmcraft-media`.
@@ -48,9 +49,7 @@ pub(crate) enum MediaSource {
 impl MediaSource {
     pub(crate) fn video_frame(&self, time: Tick, scale: f32) -> Result<DecodedFrame> {
         match self {
-            MediaSource::Craft(s) => {
-                s.video_frame(craft_media_source::FrameRequest { time: craft_time::Tick(time.0), scale }).map(DecodedFrame::Craft).map_err(MediaError::from)
-            }
+            MediaSource::Craft(s) => s.video_frame(craft_media_source::FrameRequest { time, scale }).map(DecodedFrame::Craft).map_err(MediaError::from),
             MediaSource::Film(s) => {
                 s.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick(time.0), scale }).map(DecodedFrame::Film).map_err(MediaError::from)
             }
@@ -72,12 +71,86 @@ impl MediaSource {
     }
 }
 
-/// Open an in-memory movie/audio source, trying migrated `craft-media-source` routes first.
-pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Result<MediaSource> {
-    if let Some(res) = crate::craft_source::open_bytes(name, bytes.clone()) {
-        return res.map(MediaSource::Craft).map_err(MediaError::from);
+/// A source the shared route opened, or FilmCraft's reader of the same file (`film`) when the
+/// shared route would place its Vorbis sound at container times and FilmCraft's reader shows the
+/// file's picture: that reader places the packets back to back. A picture only the shared route
+/// decodes, such as FFV1, keeps the file there.
+///
+/// FilmCraft's reader is opened and tried as if the request were not cancelled: the pool keeps the
+/// source it opens for every later request, so a cancelled request opening the file must not keep
+/// it on the shared route.
+fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: impl FnOnce() -> Option<filmcraft_media::SharedSource>) -> MediaSource {
+    let shows = |f: &filmcraft_media::SharedSource| {
+        f.info().video.is_none() || f.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).is_ok()
+    };
+    let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let try_film = || craft_media_source::cancel::with_cancel(&uncancelled, || film().filter(shows));
+    match crate::craft_source::places_vorbis_by_container_time(craft.info()).then(try_film).flatten() {
+        Some(film) => MediaSource::Film(film),
+        None => MediaSource::Craft(craft),
     }
-    filmcraft_codecs::open_bytes(name, bytes).map(MediaSource::Film).map_err(MediaError::from)
+}
+
+/// FilmCraft keeps unsupported tracks as placeholders when it has no playable track of
+/// that kind. Only strip those placeholders on the MPEG fallback path.
+fn film_fallback(source: filmcraft_media::SharedSource, note: Option<crate::craft_source::MpegOmission>) -> Result<MediaSource> {
+    let Some(note) = note else { return Ok(MediaSource::Film(source)) };
+    let mut info = source.info().clone();
+    if info.video.as_ref().is_some_and(|v| v.codec.ends_with(" (unsupported)")) {
+        info.video = None;
+        info.kind = filmcraft_media::MediaKind::AudioOnly;
+    }
+    // The reader keeps only the first rejected track if no audio plays.
+    // Its codec depends on the stream order, even for the same set of tracks.
+    info.audio_streams.retain(|a| !a.codec.ends_with(" (unsupported)"));
+    if !info.has_video() && info.audio().is_none() {
+        return Err(MediaError::Unsupported(format!("{}: no playable streams", info.name)));
+    }
+    if let Some(warning) = note.message(info.has_video(), info.audio().is_some()) {
+        crate::probe::note_left_out(warning);
+    }
+    if &info == source.info() {
+        return Ok(MediaSource::Film(source));
+    }
+    Ok(MediaSource::Film(Arc::new(MpegFallback { source, info })))
+}
+
+struct MpegFallback {
+    source: filmcraft_media::SharedSource,
+    info: filmcraft_media::MediaInfo,
+}
+
+impl filmcraft_media::MediaSource for MpegFallback {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(&self, request: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+        self.source.video_frame(request)
+    }
+
+    fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        self.source.audio(start, frames, rate)
+    }
+
+    fn audio_stream(&self, stream: usize, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        self.source.audio_stream(stream, start, frames, rate)
+    }
+}
+
+/// Open an in-memory movie/audio source, trying migrated `craft-media-source` routes first.
+#[cfg(test)]
+pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Result<MediaSource> {
+    open_bytes_with_origin(name, bytes, &mut MpegClock::new(true))
+}
+
+pub(crate) fn open_bytes_with_origin(name: &str, bytes: Arc<[u8]>, timing: &mut MpegClock) -> Result<MediaSource> {
+    let film = || filmcraft_codecs::open_bytes(name, bytes.clone());
+    let mut note = None;
+    if let Some(res) = crate::craft_source::open_bytes_with_fallback(name, bytes.clone(), timing, &mut note) {
+        return res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from);
+    }
+    film().map_err(MediaError::from).and_then(|source| film_fallback(source, note))
 }
 
 /// A file on disk read in place: it stays open and only the requested ranges are read.
@@ -96,7 +169,10 @@ impl FileReader {
     pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         #[cfg(test)]
         crate::count_open(path);
-        let file = std::fs::File::open(path)?;
+        Self::from_file(path, std::fs::File::open(path)?)
+    }
+
+    fn from_file(path: &Path, file: std::fs::File) -> std::io::Result<Self> {
         let m = file.metadata()?;
         if !m.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));
@@ -163,29 +239,54 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
+/// The sniffing head of a file read in place: `Some(Err(..))` when reading it failed while a
+/// saved MPEG picture clock is requested, `None` when it failed otherwise. Without the head
+/// nothing has sniffed the file, so a fallback reader opening it on a retry would report
+/// indexed timing as a confirmed clock mismatch (kept, in the pool, until the path is
+/// forgotten) instead of the read failure it was. An indexed edit loses nothing by the
+/// fallback, which is a genuine second attempt by another reader.
+#[cfg(any(unix, windows))]
+fn checked_head(head: std::io::Result<Vec<u8>>, name: &str, timing: &MpegClock) -> Option<Result<Vec<u8>>> {
+    match head {
+        Ok(head) => Some(Ok(head)),
+        Err(e) if timing.requested() => Some(Err(MediaError::Io(format!("{name}: {e}")))),
+        Err(_) => None,
+    }
+}
+
 /// Open a movie/audio file for the media pool, reading only what its container needs; files the
 /// reader openers don't handle are read whole and opened from memory, exactly as before. `None`
 /// when the file can't be opened in place (the caller reads it whole, which reports the error).
 /// With the file's identity as opened.
-#[cfg(any(unix, windows))]
+#[cfg(test)]
 pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
+    open_source_with_origin(path, &mut MpegClock::new(true))
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn open_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<(Result<MediaSource>, FileStamp)> {
     let reader = Arc::new(FileReader::open(path).ok()?);
     let stamp = reader.stamp;
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
-    if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
-        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader)
-    {
-        return Some((res.map(MediaSource::Craft).map_err(MediaError::from), stamp));
-    }
     let fc_reader: filmcraft_media::SharedReader = reader;
-    let opened = filmcraft_media::reader::open_reader(&name, fc_reader, &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
-    Some((opened.map(MediaSource::Film).map_err(MediaError::from), stamp))
+    let mut note = None;
+    let film = || filmcraft_media::reader::open_reader(&name, fc_reader.clone(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
+    match checked_head(craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN), &name, timing) {
+        Some(Err(e)) => return Some((Err(e), stamp)),
+        Some(Ok(head)) => {
+            if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note) {
+                return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
+            }
+        }
+        None => {}
+    }
+    Some((film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp))
 }
 
 /// Without a native file system there is no in-place source: always `None`.
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_source(_path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
+pub(crate) fn open_source_with_origin(_path: &Path, _timing: &mut MpegClock) -> Option<(Result<MediaSource>, FileStamp)> {
     None
 }
 
@@ -205,9 +306,13 @@ pub(crate) fn file_reader(_path: &Path) -> Option<Box<dyn craft_media::ByteSourc
 /// reads. `None` when the file isn't ISO-BMFF or its `moov` is missing or implausibly large.
 #[cfg(any(unix, windows))]
 pub(crate) fn movie_header(path: &Path) -> Option<Vec<u8>> {
+    movie_header_file(std::fs::File::open(path).ok()?)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn movie_header_file(mut f: std::fs::File) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_MOOV: u64 = 64 << 20;
-    let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut out = Vec::new();
     let mut pos = 0u64;
@@ -251,17 +356,36 @@ pub(crate) fn movie_header(_path: &Path) -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(test)]
+pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
+    probe_source_with_origin(path, &mut MpegClock::new(true))
+}
+
 /// Probing in place: the opened container when `path` is a movie/audio container a reader opener
 /// handles and nothing probed before containers (stills, layered and vector documents, 3D models)
 /// claims it. `None`: probe the whole file's bytes as before.
 #[cfg(any(unix, windows))]
-pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
+pub(crate) fn probe_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
     let ext = crate::ext_of(path);
     if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
-    let reader = Arc::new(FileReader::open(path).ok()?);
-    let head = filmcraft_media::reader::read_range(&*reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN).ok()?;
+    probe_reader(path, FileReader::open(path).ok()?, timing)
+}
+
+/// Probe only the supplied file. The path is a format hint, never reopened.
+#[cfg(any(unix, windows))]
+pub(crate) fn probe_open_file(path: &Path, file: std::fs::File, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
+    probe_reader(path, FileReader::from_file(path, file).ok()?, timing)
+}
+
+#[cfg(any(unix, windows))]
+fn probe_reader(path: &Path, reader: FileReader, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
+    let reader = Arc::new(reader);
+    let head = match checked_head(filmcraft_media::reader::read_range(&*reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN), &name_of(path), timing)? {
+        Ok(head) => head,
+        Err(e) => return Some(Err(e)),
+    };
     let legacy_head = &head[..head.len().min(filmcraft_media::reader::HEAD_LEN)];
     let name = path.to_string_lossy();
     if crate::layered::sniff(&name, legacy_head) || image::guess_format(legacy_head).is_ok() {
@@ -269,15 +393,17 @@ pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
     }
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
-    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader) {
-        return Some(res.map(MediaSource::Craft).map_err(MediaError::from));
-    }
     let fc_reader: filmcraft_media::SharedReader = reader;
-    filmcraft_codecs::reader_openers().into_iter().find_map(|open| open(&name, legacy_head, &fc_reader)).map(|r| r.map(MediaSource::Film).map_err(Into::into))
+    let mut note = None;
+    let film = || filmcraft_codecs::reader_openers().into_iter().find_map(|open| open(&name, legacy_head, &fc_reader));
+    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note) {
+        return Some(res.map(|craft| preferring_film_for_vorbis(craft, || film().and_then(|r| r.ok()))).map_err(MediaError::from));
+    }
+    film().map(|r| r.map_err(MediaError::from).and_then(|source| film_fallback(source, note)))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn probe_source(_path: &Path) -> Option<Result<MediaSource>> {
+pub(crate) fn probe_source_with_origin(_path: &Path, _timing: &mut MpegClock) -> Option<Result<MediaSource>> {
     None
 }
 
@@ -321,6 +447,14 @@ mod tests {
         .ok_or("legacy MJPEG decodes to RGBA8")?;
         assert_eq!(rgba.len(), usize::from(WIDTH) * usize::from(HEIGHT) * 4);
         Ok(rgba.clone())
+    }
+
+    #[test]
+    fn a_failed_head_read_is_an_error_only_on_the_picture_clock() {
+        let failed = || std::io::Result::Err(std::io::Error::other("unreadable head"));
+        assert!(matches!(checked_head(failed(), "clip.ts", &MpegClock::new(true)), Some(Err(MediaError::Io(_)))));
+        assert!(checked_head(failed(), "clip.ts", &MpegClock::new(false)).is_none(), "an indexed edit keeps the fallback reader");
+        assert!(matches!(checked_head(Ok(vec![0x47]), "clip.ts", &MpegClock::new(true)), Some(Ok(head)) if head == [0x47]));
     }
 
     #[test]

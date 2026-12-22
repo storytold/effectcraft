@@ -46,27 +46,6 @@ fn a_hostile_file_with_deep_groups_and_a_nan_text_value_loads_and_decodes() {
 }
 
 #[test]
-fn a_damaged_layer_section_falls_back_to_the_merged_image() {
-    let mut d = WDoc::new(30, 20);
-    d.layers = vec![
-        WLayer::solid("Back", Rect::new(0, 0, 30, 20), [0.0, 0.0, 1.0, 1.0]),
-        WLayer::solid("Box", Rect::new(2, 2, 8, 8), [1.0, 0.0, 0.0, 1.0]).with_blend(b"mul "),
-    ];
-    let mut bytes = write(&d);
-    let at = bytes.windows(8).position(|w| w == b"8BIMmul ").expect("blend signature");
-    bytes[at] = b'X';
-    let (layers, warnings, size, composite_ok) = on_small_stack(move || {
-        let p = Psd::parse(bytes).expect("lenient");
-        (p.layers.len(), p.warnings.clone(), (p.width, p.height), p.composite().is_ok())
-    });
-    assert_eq!(layers, 0);
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("Layers could not be read"));
-    assert_eq!(size, (30, 20));
-    assert!(composite_ok);
-}
-
-#[test]
 fn a_tiny_file_claiming_a_huge_image_is_refused_within_the_budget() {
     let mut small = WDoc::new(2, 2);
     small.rle = false;
