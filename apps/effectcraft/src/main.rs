@@ -114,23 +114,31 @@ fn report_launch_profile_error(error: &str) {
 }
 
 /// Select the immutable launch profile, its data roots and its window identity before any startup
-/// service or side effect. `None` means the version query answered and the process is done.
+/// service or side effect. `None` means the version query or `--help` answered and the process is
+/// done.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     // The launch profile is decided before logging, the crash helper, fonts or prefs.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    // A bare version query is independent of profile-directory environment.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
-        return None;
+    let version = || format!("{}\n", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
+    // A bare version query or `--help` is independent of profile-directory environment.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1
+        && let [arg] = argv.as_slice()
+    {
+        if arg == "--version" || arg == "-V" {
+            tell(&version(), false);
+            return None;
+        }
+        if arg == "--help" {
+            tell(USAGE, false);
+            return None;
+        }
     }
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
     });
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
+        tell(&version(), false);
         return None;
     }
     let identity =
