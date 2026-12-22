@@ -10,7 +10,7 @@ use effectcraft_engine::Session;
 use effectcraft_engine::project::{LayerId, PropGroup};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
-use effectcraft_ui_egui::theme::ThemeKind;
+use effectcraft_ui_egui::theme::{ThemeKind, contrast_ratio};
 use egui::epaint::Shape;
 use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
@@ -201,6 +201,46 @@ fn expression_state_changes_switch_the_colour() {
             let want = if *red { t.expr_text } else { t.hot_text };
             assert_all(&h, &ids.driven, want, &format!("{theme:?} {what}"));
             assert_all(&h, &[ids.scale], t.hot_text, &format!("{theme:?} {what}: Scale"));
+        }
+    }
+}
+
+/// Whether the last frame painted a rectangle filled with `fill` that contains `at`.
+fn is_on_fill(h: &Harness<'_, EffectcraftApp>, at: Pos2, fill: Color32) -> bool {
+    fn walk(s: &Shape, at: Pos2, fill: Color32) -> bool {
+        match s {
+            Shape::Vec(v) => v.iter().any(|s| walk(s, at, fill)),
+            Shape::Rect(r) => r.fill == fill && r.rect.contains(at),
+            _ => false,
+        }
+    }
+    h.output().shapes.iter().any(|c| walk(&c.shape, at, fill))
+}
+
+/// Charcoal: the names and values the Timeline paints on a selected property's row, ordinary and
+/// expression-driven, resting and hovered, have 4.5:1 contrast on that row's fill.
+#[test]
+fn charcoal_selected_property_rows_are_readable() {
+    let (mut h, ids) = setup();
+    let driven = ids.driven[2];
+    set_expression(&mut h, &ids, driven.uid, &json!({"expression": "value"}));
+    h.state_mut().session.state.selected_props = vec![(LayerId(ids.layer), driven.uid), (LayerId(ids.layer), ids.scale.uid)];
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let selected = h.state().tokens.row_selected;
+    for c in [ids.scale, driven] {
+        let value = value_area(&h, TIMELINE, c);
+        let name = rect_of(&h, &format!("{TIMELINE}.{}.name", c.uid));
+        for at in [pos2(5.0, 5.0), value.left_center() + vec2(4.0, 0.0)] {
+            hover(&mut h, at);
+            for (what, area) in [("name", name), ("value", value)] {
+                assert!(is_on_fill(&h, area.center(), selected), "@{} {what}: on the selected row's fill", c.uid);
+                let shown = texts(&h, area);
+                assert!(!shown.is_empty(), "@{} {what}: text is shown", c.uid);
+                for (text, color) in shown {
+                    let ratio = contrast_ratio(color, selected);
+                    assert!(ratio >= 4.5, "@{} {what} {text:?}, pointer at {at:?}: {color:?} is {ratio:.2}:1 on the selected row", c.uid);
+                }
+            }
         }
     }
 }

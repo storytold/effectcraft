@@ -254,6 +254,8 @@ impl Tokens {
                 tl_graph_selected: Color32::from_rgb(0x29, 0x29, 0x29),
                 switch_well: Color32::from_rgb(0x11, 0x11, 0x11),
                 expr_bg: Color32::from_rgb(0x11, 0x11, 0x11),
+                // Lighter than Dark's: names and values with an expression show on a selected row too.
+                expr_text: Color32::from_rgb(0xf0, 0x8f, 0x72),
                 ..dark
             },
             ThemeKind::Light => Tokens {
