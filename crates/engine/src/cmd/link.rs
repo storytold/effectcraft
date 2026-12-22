@@ -113,8 +113,17 @@ pub(crate) fn reference_with(comp: &Comp, from: &Layer, target: &Layer, uid: Uid
     reference_opts(comp, from, target, uid, compact, by_index, false)
 }
 
+/// Whether an expression's `content(name)` could find `node`: as the expression host looks a
+/// child up, by its match id first (a shape group is `group`), then by its name, case and spaces
+/// aside.
+fn answers_to(node: &Node, name: &str) -> bool {
+    let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>();
+    let key = compact(name);
+    compact(node.match_id()) == key || compact(node.name()) == key
+}
+
 /// [`reference`] that reaches the same property when a shape group or item shares its name with a
-/// sibling: such a one is selected by its index, `content(2)`, where `content("Group 1")` would
+/// sibling (or a sibling's match id, as a group named `group` does): such a one is selected by its index, `content(2)`, where `content("Group 1")` would
 /// find the first of them. A uniquely named one keeps its name. For the code a command writes
 /// (Create Nulls From Paths), not the pick whip's, which follows After Effects.
 pub(crate) fn reference_distinct(comp: &Comp, from: &Layer, target: &Layer, uid: Uid) -> Option<String> {
@@ -133,7 +142,7 @@ fn reference_opts(comp: &Comp, from: &Layer, target: &Layer, uid: Uid, compact: 
     for n in &chain {
         let at = parent.children.iter().position(|c| c.uid() == n.uid()).map(|i| i + 1);
         by_number.push(at.filter(|_| by_index && depth_in_effects.is_some_and(|d| d >= 1)));
-        let twin = parent.children.iter().any(|c| c.uid() != n.uid() && c.name().eq_ignore_ascii_case(n.name()));
+        let twin = parent.children.iter().any(|c| c.uid() != n.uid() && answers_to(c, n.name()));
         shared.push(at.filter(|_| distinct && twin));
         depth_in_effects = match depth_in_effects {
             Some(d) => Some(d + 1),
