@@ -2208,10 +2208,8 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         // The renderer samples the mesh at effect point − Distortion Mesh Offset,
                         // so the stroke lands in mesh space with the offset at this time.
                         let off = val("distortionMeshOffset").map(|v| v.as_vec2()).unwrap_or([0.0; 2]);
-                        for q in &mut points {
-                            let p = inv.apply(gv2(q[0], q[1]));
-                            *q = [p.x - off[0], p.y - off[1]];
-                        }
+                        // The stroke ends where the drag reaches a tilted 3D layer's horizon.
+                        let points: Vec<_> = points.iter().map_while(|q| unproject(&inv, *q)).map(|p| [p[0] - off[0], p[1] - off[1]]).collect();
                         let tool = val("tool").map(|v| v.as_enum()).unwrap_or(0);
                         let tool = effectcraft_engine::effects::distort4::LIQUIFY_TOOLS.get(tool as usize).copied().unwrap_or("warp");
                         let mut q = json!({"layer": layer.0, "effect": effect, "tool": tool, "points": points});
@@ -2603,7 +2601,7 @@ use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
     HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, quad_intersects_box, rotate_value,
-    rotation_sign, selected_others, snap_handle, turn_delta,
+    rotation_sign, selected_others, snap_handle, turn_delta, unproject,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped, project_segment};

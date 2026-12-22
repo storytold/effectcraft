@@ -393,6 +393,45 @@ fn liquify_on_a_moved_adjustment_layer_strokes_in_comp_space() {
     assert!((first[1] - 85.0).abs() < 1.0 && (last[1] - 85.0).abs() < 1.0, "{:?}", s[0].points);
 }
 
+/// A drag past a steeply tilted 3D layer's horizon ends its stroke there: points beyond it unproject
+/// to the opposite side of the layer, and the stroke would run back across it.
+#[test]
+fn liquify_stroke_ends_at_a_tilted_layers_horizon() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"width": 1920, "height": 1080, "duration": 2})).unwrap();
+    let lid = session.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("layer.setSwitch", json!({"layers": [lid], "switch": "threeD", "value": true})).unwrap();
+    session.execute("prop.set", json!({"layer": lid, "path": "transform/rotationX", "value": 85})).unwrap();
+    session.execute("effect.apply", json!({"layers": [lid], "effect": "Liquify"})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    let at = |y: f32| super::comp_to_screen(&ctx, [1000.0, y]).unwrap();
+    h.event(egui::Event::PointerMoved(at(540.0)));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at(540.0), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for i in 1..=10 {
+        h.event(egui::Event::PointerMoved(at(540.0 + 50.0 * i as f32)));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: at(1040.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    let c = h.state().session.active_comp().unwrap();
+    let fx = c.layer(LayerId(lid)).unwrap().effects().unwrap().groups().next().unwrap();
+    let s = match &fx.get("distortionMesh").unwrap().value {
+        effectcraft_engine::keyframe::Value::Str(s) => effectcraft_engine::effects::distort4::parse_strokes(s),
+        _ => vec![],
+    };
+    assert_eq!(s.len(), 1, "one stroke");
+    let ys: Vec<f64> = s[0].points.iter().map(|p| p[1]).collect();
+    assert!(ys.last().unwrap() > &1080.0, "the drag left the layer: {ys:?}");
+    assert!(ys.is_sorted(), "the stroke never turns back across the layer: {ys:?}");
+}
+
 #[test]
 fn every_pen_edit_shows_a_cursor_unlike_drawing() {
     use pen::{PenAction, PenCursor, PenHit, PenMod, action};

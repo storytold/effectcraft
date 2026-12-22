@@ -47,6 +47,13 @@ fn homogeneous(m: &Mat3, p: [f64; 2]) -> [f64; 3] {
     [r(0), r(1), r(2)]
 }
 
+/// A comp point through `inv` (comp → layer), or None at or past the horizon of a tilted 3D
+/// layer, where the divide would put it on the opposite side of the layer.
+pub(super) fn unproject(inv: &Mat3, p: [f64; 2]) -> Option<[f64; 2]> {
+    let [x, y, w] = homogeneous(inv, p);
+    (w > 1e-12).then(|| [x / w, y / w])
+}
+
 /// A comp-space vertex step mapped to layer space at its projected position. Perspective
 /// transforms depend on the position, so both endpoints need the homogeneous divide.
 pub(crate) fn path_vertex_delta(inv: &Mat3, origin: [f64; 2], delta: [f64; 2]) -> Option<[f64; 2]> {
