@@ -187,6 +187,27 @@ fn copy_mixed_animated_and_static_properties_keeps_the_static_value() {
     assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(0.0));
 }
 
+/// A paste whose `frame` cannot be read changes nothing: the static values are not pasted first.
+#[test]
+fn paste_with_an_unreadable_frame_or_prop_changes_nothing() {
+    let (mut s, source) = setup();
+    animate(&mut s, source, "transform/position", &[(0.0, json!([10, 20, 0])), (1.0, json!([30, 40, 0]))]);
+    s.execute("prop.set", json!({"layer": source, "path": "transform/rotation", "value": 45})).unwrap();
+    select_prop_keys(&mut s, source, "transform/position");
+    s.execute("prop.select", json!({"layer": source, "path": "transform/rotation", "add": true})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    let target = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [target]})).unwrap();
+    let undo = s.history.undo.len();
+    for params in [json!({"frame": 2.5}), json!({"prop": true}), json!({"prop": 2.5})] {
+        assert!(s.execute("edit.paste", params.clone()).is_err(), "{params}");
+        assert_eq!(s.history.undo.len(), undo, "{params}");
+        assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(0.0), "{params}");
+    }
+    s.execute("edit.paste", json!({"frame": 2.0})).unwrap();
+    assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(45.0));
+}
+
 #[test]
 fn cut_removes_keys_and_paste_restores_them() {
     let (mut s, l) = setup();

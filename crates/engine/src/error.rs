@@ -25,4 +25,15 @@ pub enum EngineError {
     Refused { losses: String, advice: &'static str },
 }
 
+impl EngineError {
+    /// Names `cmd` in invalid parameters that were raised without a command (the shared parameter
+    /// readers do not know which command they serve).
+    pub(crate) fn in_command(self, cmd: &str) -> Self {
+        match self {
+            EngineError::BadParams { cmd: c, msg } if c.is_empty() => EngineError::BadParams { cmd: cmd.into(), msg },
+            e => e,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, EngineError>;
