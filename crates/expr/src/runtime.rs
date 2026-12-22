@@ -332,10 +332,18 @@ impl Runtime {
         // (#2133): the write would be dropped. An expression that may write a locked name runs
         // inside `with` an object of its own holding those names, made afresh by each run, so its
         // writes land there (#5087). Each starts as the global's value, as a `var` of an existing
-        // global keeps it, so a name listed but never written reads as it would without the object.
-        // They cannot be deleted, as a `var` cannot: a `delete` would uncover the locked global.
-        // A function called through one gets the object as `this`, as under any `with`: rewriting
-        // the calls to detach it cannot tell them from those a `with` of the user's own supplies.
+        // global keeps it, so a name listed but never written reads the same value as without the
+        // object. They cannot be deleted, as a `var` cannot: a `delete` would uncover the locked global.
+        // Known limit: a plain call through a listed name (`f()`, `` f`…` ``) gets the object as
+        // `this`, as under any `with`, where without it the function would get `undefined` (the
+        // global object, in a sloppy-mode function). That holds for a name listed but never
+        // written too. The scan (`written_names`) leaves out what it can tell is never written (a
+        // template's text, a name a destructuring pattern calls or reads a member of), but keeps a
+        // name wherever leaving it out could miss a write, with no scope analysis: a function's
+        // own `var`, a `let` or `const`, the names a destructuring default reads, everything after
+        // a template substitution whose end is not certain. Rewriting the calls to detach the object
+        // (`(0,f)()`) was tried and dropped: it cannot tell them from the calls a `with` of the
+        // user's own supplies a receiver to, and it broke private names (`this.#f()`).
         // The others run as before: `with` slows every name lookup in its body.
         let own: HashSet<String> = crate::rewrite::written_names(text).into_iter().filter(|n| self.locked.contains(n)).collect();
         let code = crate::rewrite::rewrite(text);

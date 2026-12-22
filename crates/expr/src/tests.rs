@@ -314,6 +314,42 @@ fn an_expression_keeps_a_built_in_name_however_it_writes_it() {
     assert_close!(f.num("length([3, 4]) + (typeof random === 'function' ? 1 : 0)", 0.0), 6.0);
 }
 
+/// A division after a member named like a keyword, and the unicode forms of a name that JavaScript
+/// accepts, used to hide a write from the scan, so the write was dropped (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_after_a_keyword_member_or_a_unicode_form() {
+    let f = fx();
+    // `o.default / 2` divides: the `/` is no regex running on to the end of the line.
+    assert_close!(f.num("var o={default:6}; var a=o.default/2; var length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var o={in:6}; var a=o?.in/2; length=5; a===3&&length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("class C { #default = 6; h() { return this.#default/2; } } var a=new C().h(); var ease=2; a+ease", 0.0), 5.0);
+    // A braced escape may have any number of digits (leading zeros), up to U+10FFFF.
+    assert_close!(f.num("var \\u{000006C}ength=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var l\\u{0000000065}ngth=5; length===5?1:0", 0.0), 1.0);
+    // U+FEFF is white space in JavaScript, not part of a name.
+    assert_close!(f.num("var \u{feff}length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("\u{feff}ease\u{feff}=\u{feff}2; ease*3", 0.0), 6.0);
+}
+
+/// What the `with` scope of an expression that writes a locked name must leave as it was.
+#[test]
+fn an_expression_with_its_own_built_in_name_keeps_its_other_bindings() {
+    let f = fx();
+    // A function declared under a built-in's name, and a `const` of one, are the expression's.
+    assert_close!(f.num("var ease=2; function linear(){return 43;} linear()+ease", 0.0), 45.0);
+    assert_close!(f.num("var ease=2; const length=5; length+ease", 0.0), 7.0);
+    // Each run of the same (cached) script starts from the built-in, not from the last run's value.
+    for text in [
+        "var n = typeof length === 'function' ? 1 : length + 1;\nvar length = n;\nlength",
+        "ease = typeof ease === 'function' ? 1 : ease + 1;\nease",
+        "`${random = typeof random === 'function' ? 1 : random + 1}`;\nrandom",
+    ] {
+        for _ in 0..3 {
+            assert_close!(f.num(text, 0.0), 1.0);
+        }
+    }
+}
+
 /// Which mode a write is silent in decides what the user sees, and the answer is that an expression
 /// cannot reach strict mode at all: `Runtime::script` wraps the text in `try{…}catch(__e){throw __e}`,
 /// so a `"use strict"` the user writes is an expression statement inside a block rather than a

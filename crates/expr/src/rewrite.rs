@@ -110,35 +110,63 @@ const PUNCT: &[&str] = &[
 ];
 
 fn is_ident_start(c: char) -> bool {
-    c.is_alphabetic() || c == '_' || c == '$' || (!c.is_ascii() && !c.is_whitespace())
+    c.is_alphabetic() || c == '_' || c == '$' || (!c.is_ascii() && !is_space(c))
 }
 fn is_ident_part(c: char) -> bool {
     is_ident_start(c) || c.is_ascii_digit()
 }
 
+/// JavaScript's white space and line terminators (ECMAScript, "White Space" and "Line
+/// Terminators"): tab, vertical tab, form feed, U+FEFF, the space separators (Unicode category
+/// Zs) and the line breaks. Not Rust's `char::is_whitespace`, which leaves out U+FEFF and takes
+/// in U+0085.
+fn is_space(c: char) -> bool {
+    matches!(c, '\t' | '\u{b}' | '\u{c}' | ' ' | '\u{a0}' | '\u{feff}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\r')
+        || is_line_break(c)
+}
+
 /// The length of a `\u0061` or `\u{61}` escape at `i`, which JavaScript allows in a name; 0 if
-/// there is none.
+/// there is none. A braced one may have any number of digits, leading zeros included, up to
+/// U+10FFFF.
 fn ident_escape_len(c: &[char], i: usize) -> usize {
     if c.get(i) != Some(&'\\') || c.get(i + 1) != Some(&'u') {
         return 0;
     }
     if c.get(i + 2) == Some(&'{') {
-        let digits = c[i + 3..].iter().take_while(|h| h.is_ascii_hexdigit()).count();
-        return if (1..=6).contains(&digits) && c.get(i + 3 + digits) == Some(&'}') { digits + 4 } else { 0 };
+        let hex = c.get(i + 3..).unwrap_or_default();
+        let digits = hex.iter().take_while(|h| h.is_ascii_hexdigit()).count();
+        let ok = digits > 0 && hex.get(digits) == Some(&'}') && escape_value(&hex[..digits]).is_some();
+        return if ok { digits + 4 } else { 0 };
     }
     if c.len() >= i + 6 && c[i + 2..i + 6].iter().all(char::is_ascii_hexdigit) { 6 } else { 0 }
 }
 
-/// Can a `/` after `prev` start a regular expression literal?
-fn regex_allowed(prev: Option<&Tok>) -> bool {
-    match prev {
-        None => true,
-        Some(t) => match t.kind {
-            Kind::Num | Kind::Str | Kind::Template | Kind::Regex => false,
-            Kind::Ident => t.is_kw(DELIM_KW) || t.is_kw(PREFIX_KW),
-            Kind::Punct => !matches!(t.text.as_str(), ")" | "]" | "}" | "++" | "--"),
-        },
+/// The code point an escape's hex digits give, if they give one (up to U+10FFFF).
+fn escape_value(hex: &[char]) -> Option<char> {
+    let mut v: u32 = 0;
+    for h in hex {
+        v = v.checked_mul(16)?.checked_add(h.to_digit(16)?)?;
+        if v > 0x10_FFFF {
+            return None;
+        }
     }
+    char::from_u32(v)
+}
+
+/// Can a `/` after the tokens so far start a regular expression literal?
+fn regex_allowed(prev: &[Tok]) -> bool {
+    let Some(t) = prev.last() else { return true };
+    match t.kind {
+        Kind::Num | Kind::Str | Kind::Template | Kind::Regex => false,
+        // A keyword after `.`, `?.` or `#` is a member's name (`o.default / 2`): a value.
+        Kind::Ident => (t.is_kw(DELIM_KW) || t.is_kw(PREFIX_KW)) && !is_member_name(prev, prev.len() - 1),
+        Kind::Punct => !matches!(t.text.as_str(), ")" | "]" | "}" | "++" | "--"),
+    }
+}
+
+/// Is the token at `i` a member's name (`a.x`, `a?.x`, `this.#x`)?
+fn is_member_name(toks: &[Tok], i: usize) -> bool {
+    i.checked_sub(1).is_some_and(|k| toks[k].is(".") || toks[k].is("?.") || toks[k].is("#"))
 }
 
 fn skip_string(c: &[char], mut i: usize) -> usize {
@@ -245,12 +273,20 @@ fn punct_len(c: &[char], i: usize) -> usize {
 
 fn tokenize(src: &str) -> (Vec<Tok>, String) {
     let c: Vec<char> = src.chars().collect();
+    let (toks, ws, _) = lex(&c, 0, false);
+    (toks, ws)
+}
+
+/// The tokens of `c` from `i`, and the white space after the last. With `to_close`, it stops at
+/// the first `}` that closes no `{` of its own (the end of a template's `${…}`) and gives its
+/// index too.
+fn lex(c: &[char], mut i: usize, to_close: bool) -> (Vec<Tok>, String, Option<usize>) {
     let mut out: Vec<Tok> = Vec::new();
     let mut ws = String::new();
-    let mut i = 0;
+    let mut depth = 0usize;
     while i < c.len() {
         let ch = c[i];
-        if ch.is_whitespace() {
+        if is_space(ch) {
             ws.push(ch);
             i += 1;
             continue;
@@ -276,36 +312,44 @@ fn tokenize(src: &str) -> (Vec<Tok>, String) {
         }
         let start = i;
         let kind = if ch == '"' || ch == '\'' {
-            i = skip_string(&c, i);
+            i = skip_string(c, i);
             Kind::Str
         } else if ch == '`' {
-            i = skip_template(&c, i);
+            i = skip_template(c, i);
             Kind::Template
         } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
-            i = skip_number(&c, i);
+            i = skip_number(c, i);
             Kind::Num
-        } else if is_ident_start(ch) || ident_escape_len(&c, i) > 0 {
+        } else if is_ident_start(ch) || ident_escape_len(c, i) > 0 {
             loop {
                 if i < c.len() && is_ident_part(c[i]) {
                     i += 1;
-                } else if ident_escape_len(&c, i) > 0 {
-                    i += ident_escape_len(&c, i);
+                } else if ident_escape_len(c, i) > 0 {
+                    i += ident_escape_len(c, i);
                 } else {
                     break;
                 }
             }
             Kind::Ident
-        } else if ch == '/' && regex_allowed(out.last()) {
-            i = skip_regex(&c, i);
+        } else if ch == '/' && regex_allowed(&out) {
+            i = skip_regex(c, i);
             Kind::Regex
         } else {
-            i += punct_len(&c, i);
+            if to_close && ch == '{' {
+                depth += 1;
+            } else if to_close && ch == '}' {
+                if depth == 0 {
+                    return (out, ws, Some(i));
+                }
+                depth -= 1;
+            }
+            i += punct_len(c, i);
             Kind::Punct
         };
         let nl = ws.contains(is_line_break);
         out.push(Tok { kind, text: c[start..i].iter().collect(), ws: std::mem::take(&mut ws), nl });
     }
-    (out, ws)
+    (out, ws, None)
 }
 
 fn closer(open: &str) -> &'static str {
@@ -916,7 +960,9 @@ fn is_line_break(c: char) -> bool {
 
 /// The names the expression may write: the ones its `var`s declare and the ones it assigns to by
 /// name, anywhere in it (a function's included). Lenient like [`rewrite`], and on the side of too
-/// many: a name it lists that is never written costs nothing (see `Runtime::script`).
+/// many where it cannot tell, since a write it misses is dropped. A name it lists but is never
+/// written still reads its value, but it is not free: the expression runs in a `with` scope, and
+/// a plain call through the name gets that scope as `this` (see `Runtime::script`).
 pub fn written_names(src: &str) -> Vec<String> {
     if over_rewrite_limit(src) {
         return Vec::new();
@@ -964,8 +1010,8 @@ fn decode_ident(text: &str) -> String {
             i += 1;
             continue;
         }
-        let hex: String = c[i + 2..i + n].iter().filter(|h| h.is_ascii_hexdigit()).collect();
-        out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+        let hex: Vec<char> = c[i + 2..i + n].iter().copied().filter(char::is_ascii_hexdigit).collect();
+        out.extend(escape_value(&hex));
         i += n;
     }
     out
@@ -1014,23 +1060,67 @@ fn for_target(head: &[Item], names: &mut Names) {
     }
 }
 
-/// The names a template literal's `${…}` substitutions might write: every name in the template,
-/// members and literal text included. Finding where a substitution ends would take a full parse (a `}` may sit
-/// in a string, comment or regex inside it), and a name listed but never written does no harm.
+/// The names a template literal's `${…}` substitutions may write. The tokenizer reads each
+/// substitution, so a `}` in a string, comment or template inside it ends nothing, and its code is
+/// scanned like the rest; the template's text is no code. Where a substitution's end is not
+/// certain, every name from its start to the token's end is listed instead: when it holds a `/`
+/// (which the tokenizer can take for a regex or a division wrongly), a template with substitutions
+/// of its own (whose end `skip_template` finds without reading comments or regexes) or an HTML-like
+/// comment (`<!--`, `-->`), and when the template ends before its token does.
 fn template_written(t: &Tok, names: &mut Names) {
     if !t.text.contains("${") {
         return;
     }
     let c: Vec<char> = t.text.chars().collect();
+    let mut i = 1;
+    while i < c.len() {
+        match c[i] {
+            '\\' => i += 2,
+            '`' => {
+                every_name(c.get(i + 1..).unwrap_or_default(), names);
+                return;
+            }
+            '$' if c.get(i + 1) == Some(&'{') => {
+                let start = i + 2;
+                match lex(&c, start, true) {
+                    (toks, _, Some(end)) if certain_end(&toks, &c[start..end]) => {
+                        collect_written(&build(toks), names);
+                        i = end + 1;
+                    }
+                    _ => {
+                        every_name(c.get(start..).unwrap_or_default(), names);
+                        return;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Does the tokenizer surely find where a substitution with these tokens and this code ends?
+fn certain_end(toks: &[Tok], code: &[char]) -> bool {
+    let html_comment = code.windows(4).any(|w| w == ['<', '!', '-', '-']) || code.windows(3).any(|w| w == ['-', '-', '>']);
+    !html_comment
+        && toks.iter().all(|t| match t.kind {
+            Kind::Regex => false,
+            Kind::Punct => !t.text.starts_with('/'),
+            Kind::Template => !t.text.contains("${"),
+            _ => true,
+        })
+}
+
+/// Every name in `c`, a template's text and code alike.
+fn every_name(c: &[char], names: &mut Names) {
     let mut i = 0;
     while i < c.len() {
-        if is_ident_start(c[i]) || ident_escape_len(&c, i) > 0 {
+        if is_ident_start(c[i]) || ident_escape_len(c, i) > 0 {
             let start = i;
             loop {
                 if i < c.len() && is_ident_part(c[i]) {
                     i += 1;
-                } else if ident_escape_len(&c, i) > 0 {
-                    i += ident_escape_len(&c, i);
+                } else if ident_escape_len(c, i) > 0 {
+                    i += ident_escape_len(c, i);
                 } else {
                     break;
                 }
@@ -1046,17 +1136,26 @@ fn template_written(t: &Tok, names: &mut Names) {
     }
 }
 
-/// Every name in `items` but members (`a.x`): an assignment pattern's targets, and the names its
-/// defaults and computed keys read too, which do no harm listed.
+/// The names in an assignment pattern (or a `for` head) that may be its targets: every name but a
+/// member's (`a.x`) and one the pattern calls, reads a member of, indexes or tags (`f()`, `a.b`,
+/// `a[0]`, `` t`…` ``), which no target is followed by. The other names its defaults and computed
+/// keys read are listed too: never written, they cost the expression a `with` scope (see
+/// `Runtime::script`).
 fn all_names(items: &[Item], names: &mut Names) {
     for (i, item) in items.iter().enumerate() {
         match item {
             Item::Tok(t) if t.kind == Kind::Template => template_written(t, names),
-            Item::Tok(t) if !after_dot(items, i) => names.add(t),
+            Item::Tok(t) if !after_dot(items, i) && !used_as_value(items.get(i + 1)) => names.add(t),
             Item::Tok(_) => {}
             Item::Group { inner, .. } => all_names(inner, names),
         }
     }
+}
+
+/// Does `next`, after a name, make it a value read rather than a target: a call, member access,
+/// index or tagged template?
+fn used_as_value(next: Option<&Item>) -> bool {
+    next.is_some_and(|n| n.is(".") || n.is("?.") || matches!(n.group(), Some("(" | "[")) || n.tok().is_some_and(|t| t.kind == Kind::Template))
 }
 
 fn after_dot(items: &[Item], i: usize) -> bool {
@@ -1111,7 +1210,7 @@ fn throw_too_large() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NESTING, check_nesting, rewrite};
+    use super::{MAX_NESTING, check_nesting, rewrite, written_names};
 
     /// Compare ignoring spaces (newlines are significant).
     fn n(s: &str) -> String {
@@ -1157,6 +1256,35 @@ mod tests {
         assert_eq!(rewrite("a /* + */ * b").matches("__mul").count(), 1);
         assert_eq!(rewrite("x\n\n+ 1").lines().count(), 3);
         assert_eq!(n(&rewrite("`${a+b}` + 1")), n("__add(`${a+b}`,  1)"));
+    }
+
+    #[test]
+    fn a_member_named_like_a_keyword_is_divided_not_a_regex() {
+        assert_eq!(n(&rewrite("o.default / 2")), n("__div(o.default,  2)"));
+        assert_eq!(n(&rewrite("o?.in/2 + 1")), n("__add(__div(o?.in, 2), 1)"));
+        // A keyword that is no member still starts a regex.
+        assert_eq!(n(&rewrite("return /a/.test(s)")), n("return /a/.test(s)"));
+    }
+
+    /// What `written_names` lists beyond the names written: each one costs the expression a `with`
+    /// scope, and a function called through it gets that scope as `this`.
+    #[test]
+    fn written_names_leave_out_template_text_and_what_a_pattern_only_reads() {
+        let names = |src: &str| written_names(src);
+        // A template's literal text is no code.
+        assert_eq!(names("`Math ${1} length ${2} ease`"), Vec::<String>::new());
+        assert_eq!(names("`Math ${length = 5} ease`"), ["length"]);
+        assert_eq!(names("`${x} ${`a`.length} ${ease += 1} Math`"), ["ease"]);
+        // A name a pattern calls, reads a member of, indexes or tags is none of its targets.
+        assert_eq!(names("[x = Math.max(1, 2), y = clamp(1), z = a[0], w = t`s`] = [];"), ["x", "y", "z", "w"]);
+        assert_eq!(names("[a.b, c[0], d] = [1, 2, 3];"), ["d"]);
+        assert_eq!(names("var [e = length([1])] = [];"), ["e"]);
+        assert_eq!(names("(f.g) = 1;"), Vec::<String>::new());
+        // Where a substitution's end is not certain (a `/` or a template with substitutions in
+        // it), every name from its start on.
+        for src in ["`${/}/.test(s) ? (length = 5) : 0}`", "`${`${'}'}`} ${length = 5}`", "`${a / b} ${length = 5}`"] {
+            assert!(names(src).contains(&"length".to_string()), "{src}");
+        }
     }
 
     #[test]
