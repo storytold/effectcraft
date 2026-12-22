@@ -250,6 +250,25 @@ fn cursor_preset_renames_animators_that_differ_from_its_names_only_by_case_or_sp
 }
 
 #[test]
+fn cursor_preset_applied_again_keeps_the_cursor_paint_the_user_set() {
+    let (mut s, t) = session();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/animators/#2/properties/fillColor", "value": [0, 1, 0, 1]})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/animators/#2/properties/cursorPaint", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/animators/#2/properties/cursorStrokeWidth", "value": 7})).unwrap();
+
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let value = |path: &str| layer.props.prop(path).unwrap().value.components();
+    assert_eq!(value("text/animators/#4/properties/fillColor"), [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(value("text/animators/#4/properties/cursorPaint"), [1.0]);
+    assert_eq!(value("text/animators/#4/properties/cursorStrokeWidth"), [7.0]);
+    // The stroke colour was not touched, so it keeps the preset's default.
+    assert_eq!(value("text/animators/#4/properties/strokeColor"), value("text/animators/#2/properties/strokeColor"));
+}
+
+#[test]
 fn cursor_preset_refuses_to_replace_an_edited_composed_expression() {
     let (mut s, t) = session();
     s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();

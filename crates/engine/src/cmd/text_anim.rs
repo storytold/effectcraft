@@ -3,7 +3,7 @@
 
 use effectcraft_keyframe::{Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Expression, Layer, LayerSource, Node, ParamUi, PropGroup};
+use effectcraft_project::{Expression, Layer, LayerSource, Node, ParamUi, PropGroup, Property};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -469,6 +469,26 @@ fn validate_cursor_bindings(layer: &Layer, bindings: &CursorBindings) -> std::re
     Ok(())
 }
 
+/// The paint properties of the Cursor Color animator the bindings name (none on a first application).
+fn prior_cursor_paint(layer: &Layer, bindings: Option<&CursorBindings>) -> Vec<(&'static str, Property)> {
+    let Some(animator) = bindings.and_then(|bindings| cursor_animator_by_name(layer, &bindings.paint.name).ok()) else { return Vec::new() };
+    ["properties/cursorPaint", "properties/fillColor", "properties/strokeColor", "properties/cursorStrokeWidth"]
+        .into_iter()
+        .filter_map(|path| animator.prop(path).map(|property| (path, property.clone())))
+        .collect()
+}
+
+/// Gives a new Cursor Color animator the values, keys and expressions of the paint it replaces.
+fn carry_cursor_paint(animator: &mut PropGroup, prior: &[(&str, Property)]) {
+    for (path, old) in prior {
+        if let Some(new) = animator.prop_mut(path) {
+            new.value = old.value.clone();
+            new.keys = old.keys.clone();
+            new.expr = old.expr.clone();
+        }
+    }
+}
+
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.applyTextPreset";
     let (cid, lid) = layer_p(s, p, C)?;
@@ -507,6 +527,9 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let mut cursor_bindings = prior_cursor.map(|(_, bindings)| bindings);
+    // A repeated application binds the cursor's paint to its new Cursor Color animator, which
+    // starts from the paint of the animator bound so far, so the user's cursor colour carries over.
+    let prior_paint = prior_cursor_paint(layer, cursor_bindings.as_ref());
     let preserve_disabled_source_expr = source_expr.as_ref().is_some_and(|expr| !expr.enabled);
     let now = s.time();
     let uids = s.edit(&format!("Apply Text Preset {name}"), None, |proj, _| {
@@ -555,6 +578,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                         properties.children.push(paint.into());
                         properties.children.push(width.into());
                     }
+                    carry_cursor_paint(&mut g, &prior_paint);
                 }
             }
             for (i, sj) in a.get("selectors").and_then(Value::as_array).cloned().unwrap_or_default().iter().enumerate() {

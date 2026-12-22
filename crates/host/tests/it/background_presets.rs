@@ -200,6 +200,22 @@ fn typewriter_cursor_applied_again_types_the_text_again_from_the_later_time() {
 }
 
 #[test]
+fn typewriter_cursor_applied_again_keeps_the_cursor_colour_in_every_ramp() {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "TC colour", "width": 640, "height": 360, "frameRate": 30, "duration": 6})).unwrap();
+    let layer = s.execute("layer.newText", json!({"text": "Score", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    s.execute("prop.set", json!({"layer": layer, "path": "text/animators/#2/properties/fillColor", "value": [0, 1, 0, 1]})).unwrap();
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+
+    let has_green = |img: &Frame| img.iter().any(|p| p[3] > 0.5 && p[1] > 0.7 && p[0] < 0.2 && p[2] < 0.2);
+    assert!(has_green(&frame(&s, 1.0).0), "the cursor is green during the first ramp");
+    assert!(has_green(&frame(&s, 4.0).0), "the cursor is green during the second ramp");
+}
+
+#[test]
 fn typewriter_cursor_rewrites_arithmetic_inside_the_preserved_expression() {
     let mut s = effectcraft_host::session();
     s.execute("comp.new", json!({"name": "TC rewrite", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap();
