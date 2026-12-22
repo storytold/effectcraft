@@ -450,53 +450,129 @@ fn a_plain_click_on_an_effect_header_makes_delete_remove_that_effect() {
     assert!(layer(&h.state().session, lid.0).props.find(point).is_none());
 }
 
-/// #5240: a Shift-click range on the effect headers, and Down to the next effect, replace the
-/// selection as a plain click does, so they drop the mask point and keyframe picked before them
-/// and Delete removes the effect instead of acting on them.
-#[test]
-fn a_shift_click_range_or_down_on_effect_headers_makes_delete_remove_the_effect() {
-    let (mut h, lid, [(first, _), (second, point), (third, _)]) = header_arrow_harness();
+/// The mask's point count and the keyed Point's key count, as they are now.
+type Counts = Box<dyn Fn(&Harness<'_, EffectcraftApp>) -> (usize, usize)>;
+
+/// Adds a three-point mask to the header harness's layer and a keyframe on the Point `keyed`:
+/// the mask's uid, and its [`Counts`].
+fn with_mask_and_key(h: &mut Harness<'_, EffectcraftApp>, lid: LayerId, keyed: u64) -> (u64, Counts) {
     let mask = h.state_mut().session.execute("mask.new", json!({"layer": lid.0, "vertices": [[2, 2], [20, 2], [20, 12]], "closed": true})).unwrap()["mask"]
         .as_u64()
         .unwrap();
-    let points = |h: &Harness<'_, EffectcraftApp>| match layer(&h.state().session, lid.0).props.find_group(mask).and_then(|g| g.get("path")).map(|p| &p.value) {
-        Some(KV::Path(p)) => p.vertices.len(),
-        other => panic!("no mask path: {other:?}"),
-    };
-    let keys = |h: &Harness<'_, EffectcraftApp>| layer(&h.state().session, lid.0).props.find(point).map_or(0, |p| p.keys.len());
-    h.state_mut().session.execute("prop.addKey", json!({"layer": lid.0, "prop": point, "time": 0.5, "value": [4.0, 4.0]})).unwrap();
+    h.state_mut().session.execute("prop.addKey", json!({"layer": lid.0, "prop": keyed, "time": 0.5, "value": [4.0, 4.0]})).unwrap();
     h.run_steps(3);
+    let counts = move |h: &Harness<'_, EffectcraftApp>| {
+        let l = layer(&h.state().session, lid.0);
+        let points = match l.props.find_group(mask).and_then(|g| g.get("path")).map(|p| &p.value) {
+            Some(KV::Path(p)) => p.vertices.len(),
+            other => panic!("no mask path: {other:?}"),
+        };
+        (points, l.props.find(keyed).map_or(0, |p| p.keys.len()))
+    };
+    (mask, Box::new(counts))
+}
 
-    // A loose mask point picked in the viewer (mask.new picks the last one), then a Shift-click.
-    assert!(!h.state().session.state.selected_vertices.is_empty(), "a mask point is picked");
-    let at = rect_of(&h, &format!("effectControls.effect.{first}.name")).center();
-    h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
-    click(&mut h, at);
-    h.event(egui::Event::ModifiersChanged(Default::default()));
-    h.step();
-    assert_eq!(h.state().session.state.selected_props, vec![(lid, first)]);
-    assert!(h.state().session.state.selected_vertices.is_empty(), "the Shift-click drops the mask point");
-    h.state_mut().ui.focused = PanelKind::EffectControls;
-    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
-    assert!(!has_effect(&h, lid, first), "Delete removes the Shift-clicked effect");
-    assert_eq!(points(&h), 3, "and leaves the mask's points alone");
-
-    // An effect picked additively with a mask point and a keyframe (as a Cmd/Ctrl-click leaves
-    // them), then Down to the next effect.
+/// Picks a mask point and the keyframe on `keyed` (the viewer and the Timeline would), leaving
+/// the effect selection as it is.
+fn pick_point_and_key(h: &mut Harness<'_, EffectcraftApp>, lid: LayerId, mask: u64, keyed: u64) {
+    let props = h.state().session.state.selected_props.clone();
     h.state_mut().session.execute("mask.selectVertices", json!({"vertices": [{"layer": lid.0, "mask": mask, "index": 0}]})).unwrap();
-    h.state_mut().session.execute("keys.select", json!({"keys": [{"layer": lid.0, "prop": point, "time": 0.5}]})).unwrap();
-    h.state_mut().session.state.selected_props = vec![(lid, second)];
+    h.state_mut().session.execute("keys.select", json!({"keys": [{"layer": lid.0, "prop": keyed, "time": 0.5}]})).unwrap();
+    h.state_mut().session.state.selected_props = props;
     h.state_mut().ui.focused = PanelKind::EffectControls;
     h.run_steps(2);
-    assert!(!h.state().session.state.selected_vertices.is_empty() && !h.state().session.state.selected_keys.is_empty(), "a point and a key are picked");
+    let st = &h.state().session.state;
+    assert!(!st.selected_vertices.is_empty() && !st.selected_keys.is_empty(), "a point and a key are picked");
+}
+
+/// A click on the header of `fx` with `modifiers` held.
+fn click_header(h: &mut Harness<'_, EffectcraftApp>, fx: u64, modifiers: egui::Modifiers) {
+    let at = rect_of(h, &format!("effectControls.effect.{fx}.name")).center();
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    click(h, at);
+    h.event(egui::Event::ModifiersChanged(Default::default()));
+    h.step();
+}
+
+/// #5240: Down to the next effect, and a Shift-click range on the effect headers, replace the
+/// selection as a plain click does, so they drop the mask point and keyframe picked before them
+/// and Delete removes the effects instead of acting on them.
+#[test]
+fn a_shift_click_range_or_down_on_effect_headers_makes_delete_remove_the_effect() {
+    let (mut h, lid, [(first, first_point), (second, _), (third, _)]) = header_arrow_harness();
+    let fourth = h.state_mut().session.execute("effect.apply", json!({"layers": [lid.0], "effect": "Point Control"})).unwrap()["effects"][0].as_u64().unwrap();
+    // The keyframe is on the first effect, which neither the Down nor the range below picks.
+    let (mask, counts) = with_mask_and_key(&mut h, lid, first_point);
+
+    // Down from the second effect, with a mask point and a keyframe picked.
+    h.state_mut().session.state.selected_props = vec![(lid, second)];
+    pick_point_and_key(&mut h, lid, mask, first_point);
     header_arrow_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
     assert_eq!(h.state().session.state.selected_props, vec![(lid, third)]);
     assert!(h.state().session.state.selected_vertices.is_empty(), "Down drops the mask point");
     assert!(h.state().session.state.selected_keys.is_empty(), "Down drops the keyframe");
     header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
     assert!(!has_effect(&h, lid, third), "Delete removes the effect Down moved to");
-    assert!(has_effect(&h, lid, second), "and only that one");
-    assert_eq!((points(&h), keys(&h)), (3, 1), "the mask's points and the keyframe stay");
+    assert!([first, second, fourth].iter().all(|&fx| has_effect(&h, lid, fx)), "and only that one");
+    assert_eq!(counts(&h), (3, 1), "the mask's points and the keyframe stay");
+
+    // A Shift-click on the fourth effect, anchored on the second, with a point and a key picked.
+    h.state_mut().session.state.selected_props = vec![(lid, second)];
+    pick_point_and_key(&mut h, lid, mask, first_point);
+    click_header(&mut h, fourth, egui::Modifiers::SHIFT);
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, fourth), (lid, second)], "the range from the anchor, which stays last");
+    assert!(h.state().session.state.selected_vertices.is_empty(), "the Shift-click drops the mask point");
+    assert!(h.state().session.state.selected_keys.is_empty(), "the Shift-click drops the keyframe");
+    h.state_mut().ui.focused = PanelKind::EffectControls;
+    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!has_effect(&h, lid, second) && !has_effect(&h, lid, fourth), "Delete removes the Shift-clicked range");
+    assert!(has_effect(&h, lid, first), "and only that");
+    assert_eq!(counts(&h), (3, 1), "the mask's points and the keyframe stay");
+}
+
+/// #5240: a Cmd/Ctrl-click on an effect header, adding the effect or taking it out, drops the
+/// mask point and keyframe picked before it, as a plain click and a Shift-click do, so Delete
+/// removes the selected effects instead of acting on them. The click makes no undo step, and the
+/// effects keep the order they were picked in.
+#[test]
+fn a_command_click_on_an_effect_header_makes_delete_remove_the_selected_effects() {
+    let (mut h, lid, [(first, _), (second, _), (third, third_point)]) = header_arrow_harness();
+    // The keyframe is on the third effect, which is never selected.
+    let (mask, counts) = with_mask_and_key(&mut h, lid, third_point);
+    let doc = |h: &Harness<'_, EffectcraftApp>| {
+        let s = &h.state().session;
+        (s.revision, s.history.undo.len(), s.history.redo.len())
+    };
+
+    // Taking an effect out of the selection.
+    h.state_mut().session.state.selected_props = vec![(lid, second), (lid, first)];
+    pick_point_and_key(&mut h, lid, mask, third_point);
+    let before = doc(&h);
+    click_header(&mut h, second, egui::Modifiers::COMMAND);
+    assert_eq!(doc(&h), before, "the click changes no document or history");
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, first)], "Cmd/Ctrl takes the effect out");
+    assert!(h.state().session.state.selected_vertices.is_empty(), "taking one out drops the mask point");
+    assert!(h.state().session.state.selected_keys.is_empty(), "taking one out drops the keyframe");
+
+    // Adding one. Wait out the double-click time, or the click opens the header's rename field.
+    pick_point_and_key(&mut h, lid, mask, third_point);
+    h.run_steps(30);
+    let before = doc(&h);
+    click_header(&mut h, second, egui::Modifiers::COMMAND);
+    assert_eq!(doc(&h), before, "the click changes no document or history");
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, first), (lid, second)], "Cmd/Ctrl adds the effect after the one picked before");
+    assert!(h.state().session.state.selected_vertices.is_empty(), "adding one drops the mask point");
+    assert!(h.state().session.state.selected_keys.is_empty(), "adding one drops the keyframe");
+
+    h.state_mut().ui.focused = PanelKind::EffectControls;
+    let undo = h.state().session.history.undo.len();
+    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!has_effect(&h, lid, first) && !has_effect(&h, lid, second), "Delete removes the selected effects");
+    assert!(has_effect(&h, lid, third), "and only those");
+    assert_eq!(counts(&h), (3, 1), "the mask's points and the keyframe on the other effect stay");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert!(has_effect(&h, lid, first) && has_effect(&h, lid, second), "undo brings both effects back");
 }
 
 /// The effect-selection guard follows the command a chord resolves to, not Cmd/Ctrl+Up/Down:

@@ -437,11 +437,17 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 st.selected_vertices.clear();
                 st.selected_keys.clear();
             } else if command && hresp.clicked() {
+                // In or out of the effect selection, which keeps its order; the mask points and
+                // keyframes picked before go either way, as on a plain click or a Shift-click, so
+                // Delete removes the selected effects (#5240).
+                let st = &mut app.session.state;
                 if selected {
-                    app.session.state.selected_props.retain(|(l, u)| !(*l == layer.id && *u == g.uid));
+                    st.selected_props.retain(|(l, u)| !(*l == layer.id && *u == g.uid));
                 } else {
-                    app.session.state.selected_props.push((layer.id, g.uid));
+                    st.selected_props.push((layer.id, g.uid));
                 }
+                st.selected_vertices.clear();
+                st.selected_keys.clear();
             } else if !selected || hresp.clicked() {
                 // As `prop.select` does: drop the earlier mask points and keyframes too, so
                 // Delete and the arrows act on this effect, not on them (#3828).
