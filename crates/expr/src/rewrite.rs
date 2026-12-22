@@ -754,6 +754,21 @@ fn substitutions(template: &str) -> Vec<String> {
                             j = skip_template(&c, j);
                             continue;
                         }
+                        // A brace in a comment closes nothing.
+                        '/' if c.get(j + 1) == Some(&'*') => {
+                            j += 2;
+                            while j < c.len() && !(c[j] == '*' && c.get(j + 1) == Some(&'/')) {
+                                j += 1;
+                            }
+                            j += 2;
+                            continue;
+                        }
+                        '/' if c.get(j + 1) == Some(&'/') => {
+                            while j < c.len() && !is_line_break(c[j]) {
+                                j += 1;
+                            }
+                            continue;
+                        }
                         _ => {}
                     }
                     j += 1;
