@@ -341,9 +341,12 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
 }
 
 /// Footage `path` as the source opened for it describes it, unless [`check_dolby_vision`] refuses
-/// the source.
+/// the source. Sound that nothing decodes is noted (see [`note_left_out`]).
 pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Result<Footage> {
     check_dolby_vision(src)?;
+    if let Some(note) = src.silent_sound() {
+        note_left_out(note);
+    }
     Ok(match src {
         crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
@@ -677,6 +680,30 @@ fn averaged_rate(timescale: u32, durations: impl Iterator<Item = u32>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Matroska file with a sound track of each of these codecs.
+    fn sound_tracks(codecs: &[&str]) -> Arc<[u8]> {
+        use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+        let track = |codec: &&str| {
+            let mut sound = TrackSpec::new(TrackKind::Audio, *codec);
+            sound.audio = Some((48_000.0, 2, Some(16)));
+            sound
+        };
+        let mut mkv = MkvWriter::new(std::io::Cursor::new(Vec::new()), codecs.iter().map(track).collect(), MuxOptions::default()).unwrap();
+        for track in 0..codecs.len() {
+            mkv.write_frame(track, 0, true, &[0x40; 64], None).unwrap();
+        }
+        mkv.finish().unwrap().into_inner().into()
+    }
+
+    /// #1545: such a file plays silent, and only the log said why.
+    #[test]
+    fn a_file_whose_sound_nothing_decodes_says_so() {
+        let note = |codecs: &[&str]| probe_bytes_noting("clip.mka", sound_tracks(codecs)).unwrap().1;
+        assert_eq!(note(&["A_DTS"]).as_deref(), Some("clip.mka: its sound (DTS) can't be played, so it stays silent"));
+        // (the first track is the one that plays; the second one brings the file to the same reader)
+        assert_eq!(note(&["A_PCM/INT/LIT", "A_DTS"]), None);
+    }
 
     /// #2592: an encoder-delayed H.264 track's edit list shows 75 frames at 25 fps (3 s at a
     /// 1000 timescale), though its media runs a frame longer; empty edits and no edits leave it.
