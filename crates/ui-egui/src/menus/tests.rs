@@ -862,7 +862,9 @@ fn applying_cursor_preset_again_adds_a_second_animator_pair() {
 
     run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
     let source = app.session.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
-    assert!(source.expr.as_ref().unwrap().text.contains("value + \\\"!\\\""));
+    let expression = &source.expr.as_ref().unwrap().text;
+    assert!(expression.contains("eval(\"__add(value,"), "{expression}");
+    assert!(expression.contains("source=76616c7565202b20222122"), "{expression}");
     assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 2);
 
     app.session.execute("time.set", json!({"time": 1.0})).unwrap();
