@@ -1465,6 +1465,29 @@ fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, pre
     begin_vertex_drag(app, map, h, press, mods)
 }
 
+/// A Selection-tool press on box handle `hi` of layer `lid` (at `cpt`, in comp space): scale it
+/// and the other selected layers.
+fn begin_handle_scale(app: &EffectcraftApp, ectx: &EvalCtx, comp: &Comp, lid: LayerId, hi: usize, cpt: [f64; 2]) -> Option<Gesture> {
+    let layer = comp.layer(lid).cloned()?;
+    let tr = layer.transform()?;
+    let (l2c, _) = l2c(ectx, &layer);
+    let inv = l2c.inverse()?;
+    let a = ectx.v3(&layer, tr, "anchor", [0.0; 3]);
+    let lp = inv.apply(gv2(cpt[0], cpt[1]));
+    let hp = handle_point(effectcraft_engine::render::content_bounds(ectx, &layer)?, hi);
+    Some(Gesture::Scale {
+        layer: lid,
+        start_scale: ectx.v3(&layer, tr, "scale", [100.0; 3]),
+        start_local: [lp.x - a[0], lp.y - a[1]],
+        handle: [hp[0] - a[0], hp[1] - a[1]],
+        anchor: [a[0], a[1]],
+        axes: handle_axes(hi),
+        l2c,
+        inv,
+        others: selected_others(app, comp, lid).into_iter().filter_map(|o| Some((o.id, ectx.v3(o, o.transform()?, "scale", [100.0; 3])))).collect(),
+    })
+}
+
 fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
@@ -1674,29 +1697,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         Gesture::Move { layers, start: cpt, snap_src: None, applied_path }
                     })
                 } else if let Some((lid, hi, ..)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0).cloned() {
-                    let layer = comp.layer(lid).cloned();
-                    layer.and_then(|layer| {
-                        let tr = layer.transform()?;
-                        let (l2c, _) = l2c(ectx, &layer);
-                        let inv = l2c.inverse()?;
-                        let a = ectx.v3(&layer, tr, "anchor", [0.0; 3]);
-                        let lp = inv.apply(gv2(cpt[0], cpt[1]));
-                        let hp = handle_point(effectcraft_engine::render::content_bounds(ectx, &layer)?, hi);
-                        Some(Gesture::Scale {
-                            layer: lid,
-                            start_scale: ectx.v3(&layer, tr, "scale", [100.0; 3]),
-                            start_local: [lp.x - a[0], lp.y - a[1]],
-                            handle: [hp[0] - a[0], hp[1] - a[1]],
-                            anchor: [a[0], a[1]],
-                            axes: handle_axes(hi),
-                            l2c,
-                            inv,
-                            others: selected_others(app, comp, lid)
-                                .into_iter()
-                                .filter_map(|o| Some((o.id, ectx.v3(o, o.transform()?, "scale", [100.0; 3]))))
-                                .collect(),
-                        })
-                    })
+                    begin_handle_scale(app, ectx, comp, lid, hi, cpt)
                 } else if let Some(stroke) = begin_liquify(app, ectx, cpt) {
                     Some(stroke)
                 } else if let Some(l) = pick(app, ectx, cpt, mods.shift) {
