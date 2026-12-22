@@ -239,6 +239,47 @@ fn a_prelude_function_survives_every_way_a_script_can_reach_its_binding() {
     assert_close!(g.num("typeof clamp === 'function' ? 1 : 0", 0.0), 1.0);
 }
 
+/// An expression may use a prelude or built-in name for its own variable, as in After Effects, where
+/// each expression has its own globals: the lock that keeps one expression from rebinding `length`
+/// for the next (#2133) used to drop the expression's own `var length = 5` too, with no error (#5087).
+#[test]
+fn an_expression_can_name_its_own_variable_after_a_locked_global() {
+    let f = fx();
+    // The table in #5087.
+    assert_close!(f.num("var length=5; length*2", 0.0), 10.0);
+    assert_close!(f.num("var ease=2; ease*3", 0.0), 6.0);
+    assert_close!(f.num("var random=0.5; random", 0.0), 0.5);
+    assert_close!(f.num("var add=1; add+1", 0.0), 2.0);
+    assert_close!(f.num("var linear=function(){return 42;}; linear(0.5,0,1,0,10)", 0.0), 42.0);
+    assert_close!(f.num("var Math = 2;\nMath * 3", 0.0), 6.0);
+    // A `var` of a name that exists keeps its value, as in any JavaScript: before the assignment
+    // the name is still the built-in, and a bare `var length;` changes nothing.
+    assert_close!(f.num("var t = typeof length === 'function' ? 1 : 0;\nvar length = 1;\nt + length", 0.0), 2.0);
+    assert_close!(f.num("var length;\nlength([3, 4])", 0.0), 5.0);
+    // Assigned without `var`, by name, from a function, or step by step, it is the expression's too.
+    assert_close!(f.num("length = 5;\nlength * 2", 0.0), 10.0);
+    assert_close!(f.num("function f() { clamp = 3; }\nf();\nclamp", 0.0), 3.0);
+    assert_close!(f.num("noise = 1;\nnoise++;\n++noise;\nnoise += 2;\nnoise", 0.0), 5.0);
+    // Declared in a block, a `for` header or after a comma, also on the next line, it is still the
+    // expression's.
+    assert_close!(f.num("if (time >= 0) { var clamp = 4; }\nclamp", 0.0), 4.0);
+    assert_close!(f.num("for (var ease = 0; ease < 3; ease++) {}\nease", 0.0), 3.0);
+    assert_close!(f.num("var a = [1, 2], noise = 7;\nnoise + a[1]", 0.0), 9.0);
+    assert_close!(f.num("var a = 1\n, length = 2;\nlength + a", 0.0), 3.0);
+    assert_close!(f.num("var [random, b] = [6, 1];\nrandom + b", 0.0), 7.0);
+    // A function's own `var` stays in the function: the expression still has the built-in.
+    assert_close!(f.num("function f() { var length = 2; return length; }\nlength([3, 4]) + f()", 0.0), 7.0);
+    assert_close!(f.num("var g = function () { var clamp = 1; return clamp; };\nclamp(50, 0, 10) + g()", 0.0), 11.0);
+    // And none of it reaches the next expression (#2133).
+    assert_close!(f.num("length([3, 4])", 0.0), 5.0);
+    let builtins = ["length", "ease", "random", "add", "linear", "clamp", "noise"].map(|n| format!("typeof {n} === 'function'")).join(" && ");
+    assert_close!(f.num(&format!("{builtins} && Math.round(1.6) === 2 ? 1 : 0"), 0.0), 1.0);
+    assert_close!(f.num("linear(0.5, 0, 1, 0, 10)", 0.0), 5.0);
+    // An expression that keeps such a name still has its errors on the user's lines.
+    assert_eq!(f.err("var length = 1;\nfoo.bar + length"), "Error at line 2: ReferenceError: foo is not defined");
+    assert!(f.err("var length = 1;\n5 +").starts_with("Error at line 2: SyntaxError"));
+}
+
 /// Which mode a write is silent in decides what the user sees, and the answer is that an expression
 /// cannot reach strict mode at all: `Runtime::script` wraps the text in `try{…}catch(__e){throw __e}`,
 /// so a `"use strict"` the user writes is an expression statement inside a block rather than a

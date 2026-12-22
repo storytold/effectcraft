@@ -880,6 +880,80 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\u{2028}' | '\u{2029}')
 }
 
+/// The names the expression may write: the ones its `var`s declare and the ones it assigns to by
+/// name, anywhere in it (a function's included). Lenient like [`rewrite`], and on the side of too
+/// many: a name it lists that is never written costs nothing (see `Runtime::script`).
+pub fn written_names(src: &str) -> Vec<String> {
+    if over_rewrite_limit(src) {
+        return Vec::new();
+    }
+    let (toks, _) = tokenize(&line_breaks_as_newlines(src));
+    if too_nested(&toks) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    collect_written(&build(toks), &mut names);
+    names
+}
+
+fn add_name(names: &mut Vec<String>, t: &Tok) {
+    if t.kind == Kind::Ident && !names.contains(&t.text) {
+        names.push(t.text.clone());
+    }
+}
+
+fn collect_written(items: &[Item], names: &mut Vec<String>) {
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Item::Group { inner, .. } => collect_written(inner, names),
+            Item::Tok(t) if t.is_kw(&["var"]) => declared_names(items, i + 1, names),
+            Item::Tok(t) if t.kind == Kind::Ident && is_assigned(items, i) => add_name(names, t),
+            _ => {}
+        }
+    }
+}
+
+/// Every name after `var` and after each `,` of the same level, to the next `;`: a name
+/// a line break separates from its `var` is still found, at the price of listing the names of a
+/// comma expression on a later line too. A destructuring pattern gives all of its names.
+fn declared_names(items: &[Item], mut i: usize, names: &mut Vec<String>) {
+    let mut expect_name = true;
+    while let Some(item) = items.get(i) {
+        if item.is(";") {
+            return;
+        }
+        if expect_name {
+            match item {
+                Item::Tok(t) => add_name(names, t),
+                Item::Group { inner, .. } => all_names(inner, names),
+            }
+        }
+        expect_name = item.is(",");
+        i += 1;
+    }
+}
+
+fn all_names(items: &[Item], names: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Item::Tok(t) => add_name(names, t),
+            Item::Group { inner, .. } => all_names(inner, names),
+        }
+    }
+}
+
+/// Is the name at `i` the target of an assignment (`x = …`, `x += …`, `x++`, `--x`) rather than
+/// a member of something (`a.x = …`)?
+fn is_assigned(items: &[Item], i: usize) -> bool {
+    const ASSIGN: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=", "??=", "++", "--"];
+    let prev = i.checked_sub(1).and_then(|k| items[k].tok());
+    if prev.is_some_and(|p| p.is(".") || p.is("?.")) {
+        return false;
+    }
+    let next = items.get(i + 1).and_then(Item::tok);
+    next.is_some_and(|n| n.kind == Kind::Punct && ASSIGN.contains(&n.text.as_str())) || prev.is_some_and(|p| p.is("++") || p.is("--"))
+}
+
 /// Rewrite an expression's source for array-aware arithmetic. Line breaks are preserved.
 /// An expression nested deeper than [`MAX_NESTING`] becomes a `throw` of that error.
 pub fn rewrite(src: &str) -> String {
