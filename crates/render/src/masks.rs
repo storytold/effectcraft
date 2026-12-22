@@ -321,6 +321,8 @@ pub(crate) fn masked_box(ctx: &EvalCtx, layer: &Layer, content: kurbo::Rect) -> 
             (None, _) => shape,
             (Some(r), MaskMode::Subtract) => r,
             (Some(r), MaskMode::Intersect | MaskMode::Darken) => r.intersect(shape),
+            // (nothing left so far: a union would still reach out to where the empty box is)
+            (Some(r), _) if r.is_zero_area() => shape,
             (Some(r), _) => r.union(shape),
         });
     }

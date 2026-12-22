@@ -2078,6 +2078,7 @@ fn visible_bounds_follow_the_masks() {
         (vec![(a, Add), (b, Add)], [20.0, 10.0, 120.0, 90.0]),
         (vec![(a, Add), (b, Difference)], [20.0, 10.0, 120.0, 90.0]),
         (vec![(a, Add), (b, Intersect)], [60.0, 40.0, 80.0, 60.0]),
+        (vec![(a, Add), ([100.0, 10.0, 140.0, 60.0], Intersect), ([130.0, 20.0, 150.0, 40.0], Add)], [130.0, 20.0, 150.0, 40.0]),
         (vec![(a, Add), (b, Subtract)], a),
         (vec![(a, Subtract)], FULL),
         (vec![(a, MaskMode::None)], FULL),
