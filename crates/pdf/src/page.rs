@@ -34,22 +34,37 @@ pub struct Page {
 /// levels would otherwise be walked exponentially often within the depth limit.
 const MAX_PAGE_VISITS: usize = 100_000;
 
-/// The pages in order.
-pub fn pages(file: &File) -> Vec<Page> {
-    let mut out = vec![];
+/// The pages whose indices are known. Stop at the first gap: the pages
+/// before it are still usable, but later siblings could select different art.
+#[derive(Default)]
+pub struct PageTree {
+    pub pages: Vec<Page>,
+    pub truncated: bool,
+}
+
+pub fn page_tree(file: &File) -> PageTree {
+    let mut out = PageTree::default();
     let Some(cat) = file.catalog() else { return out };
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
-    /// What the walk has spent: `Kids` entries inspected, and the `/Resources` dictionaries
+    /// What the walk has left: `Kids` entries it may still inspect, and the `/Resources` dictionaries
     /// copied so far (by address in the file), so a node reached again shares its copy.
     struct Walk {
+        /// `Kids` entries that may still be inspected.
         visits: usize,
         resources: HashMap<*const Dict, Rc<Dict>>,
     }
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
-    /// MediaBox, CropBox, /Rotate); bounded in depth, page count and `Kids` entries inspected.
-    fn walk(file: &File, node: &Dict, inherited: (Option<Rc<Dict>>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize, w: &mut Walk) {
-        if depth > 32 || out.len() > 10_000 || w.visits >= MAX_PAGE_VISITS {
-            return;
+    /// MediaBox, CropBox, /Rotate); bounded in depth, page count and total child visits.
+    fn walk(
+        file: &File,
+        node: &Dict,
+        inherited: (Option<Rc<Dict>>, Option<Vec<f64>>, Option<Vec<f64>>, i32),
+        out: &mut Vec<Page>,
+        depth: usize,
+        w: &mut Walk,
+    ) -> Option<()> {
+        if depth > 32 {
+            return None;
         }
         let res = match file.get_dict(node, "Resources") {
             Some(r) => Some(w.resources.entry(std::ptr::from_ref(r)).or_insert_with(|| Rc::new(r.clone())).clone()),
@@ -58,21 +73,40 @@ pub fn pages(file: &File) -> Vec<Page> {
         let media = file.get(node, "MediaBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.1);
         let crop = file.get(node, "CropBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.2);
         let rot = file.get_num(node, "Rotate").map(|r| r as i32).unwrap_or(inherited.3);
+        let kind = file.get(node, "Type").and_then(Obj::name);
         match file.get(node, "Kids").and_then(Obj::array) {
-            Some(kids) if file.get(node, "Type").and_then(Obj::name) != Some("Page") => {
+            Some(kids) if kind != Some("Page") => {
                 for k in kids {
-                    // Every entry is charged before it is resolved, so a node with many entries
-                    // that are not dictionaries, reached many times, still spends the allowance.
-                    if w.visits >= MAX_PAGE_VISITS {
-                        return;
-                    }
-                    w.visits += 1;
+                    // Shared, empty branches can multiply the work without adding a leaf. Every
+                    // entry is charged before it is resolved, so a node with many entries that
+                    // are not dictionaries, reached many times, still spends the allowance.
+                    w.visits = w.visits.checked_sub(1)?;
                     if let Some(d) = file.resolve(k).dict() {
-                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, w);
+                        if depth >= 32 {
+                            return None;
+                        }
+                        // Charge the visit even for an empty branch, but avoid walking
+                        // it when there can be no child page.
+                        if file.get(d, "Type").and_then(Obj::name) != Some("Page") && file.get(d, "Kids").and_then(Obj::array).is_some_and(<[Obj]>::is_empty) {
+                            continue;
+                        }
+                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, w)?;
+                    } else if matches!(k, Obj::Ref(..)) {
+                        // A broken page reference can hide a page. Keep accepting
+                        // stray numeric tokens that never referred to a page.
+                        return None;
                     }
                 }
             }
+            None if kind == Some("Pages") => return None,
+            // A missing reference resolves to null too. Inspect the original
+            // entry so only an absent or explicit null Kids can mean a leaf.
+            None if kind != Some("Page") && !matches!(node.get("Kids"), None | Some(Obj::Null)) => return None,
             _ => {
+                // Only a further leaf drops a page. An empty sibling branch is still complete.
+                if out.len() > 10_000 {
+                    return None;
+                }
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
                 // The ArtBox is the page's own (not inherited), clipped to the crop box.
@@ -86,8 +120,10 @@ pub fn pages(file: &File) -> Vec<Page> {
                 out.push(Page { dict: node.clone(), resources: res.unwrap_or_default(), bbox, art, rotate: rot.rem_euclid(360) });
             }
         }
+        Some(())
     }
-    walk(file, root, (None, None, None, 0), &mut out, 0, &mut Walk { visits: 0, resources: HashMap::new() });
+    let mut w = Walk { visits: MAX_PAGE_VISITS, resources: HashMap::new() };
+    out.truncated = walk(file, root, (None, None, None, 0), &mut out.pages, 0, &mut w).is_none();
     out
 }
 
