@@ -67,6 +67,7 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="DesktopFolder" />
+    <StandardDirectory Id="CommonDesktopFolder" />
 
     <Feature Id="Main" Title="EffectCraft" Level="1">
       <ComponentGroupRef Id="EffectcraftFiles" />
@@ -101,7 +102,7 @@
         <Shortcut Id="DesktopShortcutUser" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
         <RegistryValue Root="HKCU" Key="Software\EffectCraft" Name="DesktopShortcut" Value="1" Type="string" KeyPath="yes" />
       </Component>
-      <Component Id="DesktopShortcutMachine" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot; AND ALLUSERS = 1">
+      <Component Id="DesktopShortcutMachine" Directory="CommonDesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot; AND ALLUSERS = 1">
         <Shortcut Id="DesktopShortcutMachine" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
         <RegistryValue Root="HKLM" Key="Software\EffectCraft" Name="DesktopShortcut" Value="1" Type="string" KeyPath="yes" />
       </Component>
