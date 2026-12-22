@@ -19,7 +19,7 @@ impl Session {
         // `engine.batch` refuses these as steps; refusing them here while a batch is open also
         // stops a step that runs one internally (a tutorial's Show Me opening the demo project)
         // from replacing or rewinding the history the batch folds onto.
-        if self.history.batch_depth > 0 && commands::refused_in_batch(id) {
+        if self.history.batch_depth > 0 && commands::refused_in_batch(id, &params) {
             return Err(commands::bad(id, format!("`{id}` can't run inside a batch")));
         }
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;

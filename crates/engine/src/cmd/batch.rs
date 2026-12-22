@@ -14,13 +14,14 @@ use crate::{EngineError, Result, Session};
 ///
 /// The project-replacing commands (`file.*`, `templates.create`) reset history
 /// ([`crate::Session::replace_project`]) and with it the anchor the batch folds its steps onto.
-/// `edit.undo`, `edit.history` (its `steps`) and `edit.history.goto` walk the project across the
-/// undo line, which moves that anchor out of `History::undo` before `fold` runs.
+/// `edit.undo`, `edit.history` with `steps` and `edit.history.goto` walk the project across the
+/// undo line, which moves that anchor out of `History::undo` before `fold` runs. (`edit.history`
+/// without `steps`, which lists the stacks or redoes, keeps the anchor and is allowed: see
+/// [`refused_in_batch`].)
 const NOT_IN_BATCH: &[&str] = &[
     "engine.batch",
     "edit.purgeUndo",
     "edit.undo",
-    "edit.history",
     "edit.history.goto",
     "file.newProject",
     "file.open",
@@ -34,8 +35,11 @@ const NOT_IN_BATCH: &[&str] = &[
 /// Whether `id` can't run inside a batch: [`NOT_IN_BATCH`] or a script runner. `batch` refuses
 /// such a step directly, and [`Session::execute`] refuses it while a batch is open, so a command
 /// that runs one internally (a tutorial's Show Me opening the demo project) can't reach it either.
-pub(crate) fn refused_in_batch(id: &str) -> bool {
-    NOT_IN_BATCH.contains(&id) || super::scripts::RUNS_SCRIPTS.contains(&id)
+///
+/// `edit.history` is refused only with a `steps` parameter, the one form that undoes: listing the
+/// stacks and `redo` leave the fold anchor in `History::undo`.
+pub(crate) fn refused_in_batch(id: &str, params: &Value) -> bool {
+    NOT_IN_BATCH.contains(&id) || super::scripts::RUNS_SCRIPTS.contains(&id) || (id == "edit.history" && params.get("steps").is_some_and(|v| !v.is_null()))
 }
 
 /// Resolve a `$N` / `$N.key.0.key` reference against the results so far.
@@ -83,8 +87,9 @@ fn substitute(v: &Value, results: &[Value]) -> Result<Value> {
 ///
 /// Refused inside a batch: a nested `engine.batch`, the commands that run scripts
 /// ([`super::scripts::RUNS_SCRIPTS`]), and the commands that clear, navigate or replace the
-/// history the batch folds onto ([`NOT_IN_BATCH`]: purge, undo, history jumps, opening, closing
-/// or reverting a project, and creating one from a template). Successful
+/// history the batch folds onto ([`NOT_IN_BATCH`]: purge, undo, history jumps including
+/// `edit.history` with `steps`, opening, closing or reverting a project, and creating one from a
+/// template). Successful
 /// steps are folded into one undo step named `label` (default "Batch"). With the default
 /// `atomic: true`, a failing step restores the project, history and editor state, drops the
 /// events the batch published, sanitizes the editor against the failing intermediate state (so
@@ -112,8 +117,10 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // would merge into that pre-batch step instead of recording one, so the pre-batch state would
     // never be on the undo stack and `fold` could not make the batch one step (undo would take the
     // pre-batch edit with it). The batch starts a fresh run of merges. The atomic rollback
-    // restores the key with `history`.
-    s.history.merge_key = None;
+    // restores the key with `history`; a batch that records no step puts it back (`close_batch`).
+    let merge_before = s.history.merge_key.take();
+    // End the batch: fold what it recorded, and hand the merge key back when it recorded nothing.
+    let finish = |s: &mut Session, snap: &Arc<effectcraft_project::Project>| close_batch(s, snap, &label, &merge_before, undo_top(s) == top_before);
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
     let event_mark = s.events.len();
@@ -125,13 +132,15 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 .or_else(|| step.get("id"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("engine.batch", "each step needs `command` (a command id)"))?;
-            if refused_in_batch(id) {
+            let params = substitute(step.get("params").unwrap_or(&json!({})), results)?;
+            if refused_in_batch(id, &params) {
                 return Err(bad("engine.batch", format!("`{id}` can't run inside a batch")));
             }
-            let params = substitute(step.get("params").unwrap_or(&json!({})), results)?;
             s.execute_checked(id, params)
         };
-        match run(s, &results) {
+        // A panic in a step (or in the dispatch around it) becomes the step's error, so the
+        // rollback or `close_batch` below still ends the transaction (`batch_depth`).
+        match crate::guard::guarded("engine.batch step", || run(s, &results)) {
             Ok(r) => {
                 results.push(r);
                 if undo_top(s) == top_before {
@@ -165,14 +174,14 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.bump();
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
-                    close_batch(s, &snap, &label);
-                    format!("; steps 1–{i} were applied")
+                    finish(s, &snap);
+                    if i == 0 { "; no step was applied".to_string() } else { format!("; steps 1–{i} were applied") }
                 };
                 return Err(EngineError::Other(format!("step {} ({id}): {e}{note}", i + 1)));
             }
         }
     }
-    close_batch(s, &snap, &label);
+    finish(s, &snap);
     Ok(json!({"steps": results.len(), "results": results}))
 }
 
@@ -189,9 +198,14 @@ fn fold(s: &mut Session, snap: &Arc<effectcraft_project::Project>, label: &str) 
 /// End a batch: leave the transaction, fold its steps into one undo level named `label`, then
 /// apply the undo-level limit once. The limit was suspended while the batch ran so its pre-state
 /// stayed reachable as the fold anchor; trimming here keeps the history at `general.undoLevels`.
-fn close_batch(s: &mut Session, snap: &Arc<effectcraft_project::Project>, label: &str) {
+/// When the batch recorded no undo step (`recorded_nothing`), the merge key the edit before it
+/// left (`merge_before`) is put back, so that edit still merges with the next one as it did.
+fn close_batch(s: &mut Session, snap: &Arc<effectcraft_project::Project>, label: &str, merge_before: &Option<String>, recorded_nothing: bool) {
     s.history.batch_depth = s.history.batch_depth.saturating_sub(1);
     fold(s, snap, label);
+    if recorded_nothing {
+        s.history.merge_key = merge_before.clone();
+    }
     if s.history.batch_depth == 0 {
         let levels = s.prefs.general.undo_levels.max(1) as usize;
         s.history.trim(levels, &s.project);
@@ -289,6 +303,68 @@ mod tests {
         // Bad references are reported.
         let e = s.execute_checked("engine.batch", json!({"steps": [{"command": "layer.rename", "params": {"layer": "$3.layer", "name": "x"}}]})).unwrap_err();
         assert!(e.to_string().contains("refers to step 3"), "{e}");
+    }
+
+    /// `edit.history` only undoes with `steps`: listing the stacks and `redo` leave the fold anchor
+    /// where it is, so a batch may run them and still folds into one undo step.
+    #[test]
+    fn a_batch_may_list_the_history_but_not_undo_through_it() {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
+        let before_batch = s.project.clone();
+        let r = s
+            .execute_checked(
+                "engine.batch",
+                json!({"steps": [
+                    {"command": "layer.newNull", "params": {}},
+                    {"command": "edit.history", "params": {}},
+                    {"command": "edit.history", "params": {"redo": 0}},
+                    {"command": "edit.history", "params": {"steps": null}}
+                ]}),
+            )
+            .unwrap();
+        assert_eq!(r["steps"], 4);
+        assert_eq!(s.history.undo.last().map(|(l, _)| l.as_str()), Some("Batch"));
+        assert!(s.undo());
+        assert!(std::sync::Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+        // With `steps` it is refused, as `edit.undo` is.
+        let e = s.execute_checked("engine.batch", json!({"steps": [{"command": "edit.history", "params": {"steps": 0}}]})).unwrap_err().to_string();
+        assert!(e.contains("edit.history") && e.contains("can't run inside a batch"), "{e}");
+    }
+
+    /// A batch that records no step leaves the merge key of the edit before it, so the next edit
+    /// with that key still merges into that edit.
+    #[test]
+    fn a_batch_that_records_nothing_keeps_the_merge_key() {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
+        s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap();
+        s.execute("prop.set", json!({"layer": "Box", "path": "transform/opacity", "value": 25, "merge": "g"})).unwrap();
+        let steps_before = s.history.undo.len();
+        s.execute_checked("engine.batch", json!({"steps": []})).unwrap();
+        // A step that changes nothing records nothing either.
+        s.execute_checked("engine.batch", json!({"steps": [{"command": "prop.set", "params": {"layer": "Box", "path": "transform/opacity", "value": 25}}]}))
+            .unwrap();
+        assert_eq!(s.history.undo.len(), steps_before, "the batches recorded nothing");
+        s.execute("prop.set", json!({"layer": "Box", "path": "transform/opacity", "value": 30, "merge": "g"})).unwrap();
+        assert_eq!(s.history.undo.len(), steps_before, "the edit merged into the one before the batches");
+    }
+
+    /// When the first step fails nothing was applied, and the error says so.
+    #[test]
+    fn a_non_atomic_batch_whose_first_step_fails_says_nothing_was_applied() {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
+        let e = s.execute_checked("engine.batch", json!({"atomic": false, "steps": [{"command": "edit.undo", "params": {}}]})).unwrap_err().to_string();
+        assert!(e.starts_with("step 1 (edit.undo)") && e.contains("no step was applied") && !e.contains("1–0"), "{e}");
+        let e = s
+            .execute_checked(
+                "engine.batch",
+                json!({"atomic": false, "steps": [{"command": "layer.newNull", "params": {}}, {"command": "edit.undo", "params": {}}]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("steps 1–1 were applied"), "{e}");
     }
 
     /// A purge would clear the history the batch folds onto, so it is refused like a nested batch.
