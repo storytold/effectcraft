@@ -228,7 +228,7 @@ impl EffectcraftApp {
                         let message = crate::i18n::catalog_unavailable_message(self, &message).unwrap_or(message);
                         self.push_error_toast(crate::ErrorToast::new([message.as_str()], None));
                     } else {
-                        self.toast = Some((message, self.now));
+                        self.toast = Some((crate::i18n::tr(&message).to_owned(), self.now));
                     }
                 }
                 effectcraft_engine::Event::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
