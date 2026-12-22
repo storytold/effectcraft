@@ -457,13 +457,19 @@ fn position_expression_warnings(layer: &Layer, nested: &effectcraft_project::Com
 fn expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, added: usize) -> Vec<String> {
     let index = comp.layers.iter().position(|l| l.id == layer.id).map(|i| i.saturating_add(1));
     let quoted = [format!("\"{}\"", layer.name), format!("'{}'", layer.name)];
-    let names_it = |text: &str| quoted.iter().any(|q| text.contains(q.as_str())) || index.is_some_and(|i| indexed_layers(text).contains(&i));
-    let renumbered = |text: &str| added != 1 && index.is_some_and(|i| indexed_layers(text).iter().any(|n| *n > i));
+    let names_it = |text: &str| quoted.iter().any(|q| text.contains(q.as_str())) || index.is_some_and(|i| layer_args(text).contains(&LayerArg::Index(i)));
+    let renumbered = |text: &str| {
+        let below = |a: &LayerArg| matches!(a, LayerArg::Computed) || matches!((a, index), (LayerArg::Index(n), Some(i)) if *n > i);
+        added != 1 && layer_args(text).iter().any(below)
+    };
     let mut out = vec![];
     for o in comp.layers.iter().filter(|o| o.id != layer.id) {
         o.props.walk("", &mut |_, p| {
             if p.expr.as_ref().is_some_and(|e| !names_it(&e.text) && renumbered(&e.text)) {
-                out.push(format!("layer “{}” {} names a layer by number, and the layers below “{}” are renumbered", o.name, p.name, layer.name));
+                out.push(format!(
+                    "layer “{}” {} names a layer by number or a computed value, and the layers below “{}” are renumbered",
+                    o.name, p.name, layer.name
+                ));
             }
             if p.expr.as_ref().is_some_and(|e| names_it(&e.text)) {
                 out.push(format!("layer “{}” {} has an expression that refers to “{}” (it will no longer find it)", o.name, p.name, layer.name));
@@ -474,9 +480,9 @@ fn expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, added: u
 }
 
 /// One warning per property of `nested`'s layers whose expression names a layer beside it that has
-/// another name in the comp `after` expansion (its name was taken: “A” becomes “A 2”), or names
-/// one by a number that is another layer's there. `made` are the layers' copies. Detection is by
-/// text, as in [`expression_warnings`].
+/// another name in the comp `after` expansion (its name was taken: “A” becomes “A 2”), or one by a
+/// number or a computed value that may be another layer's there. `made` are the layers' copies.
+/// Detection is by text, as in [`expression_warnings`].
 fn inner_expression_warnings(nested: &effectcraft_project::Comp, after: &effectcraft_project::Comp, made: &[LayerId]) -> Vec<String> {
     let copies: Vec<&Layer> = made.iter().filter_map(|id| after.layer(*id)).collect();
     let renamed: Vec<(&str, &str)> =
@@ -485,23 +491,31 @@ fn inner_expression_warnings(nested: &effectcraft_project::Comp, after: &effectc
     let mut out = vec![];
     for l in nested.layers.iter() {
         l.props.walk("", &mut |_, p| {
-            let Some(e) = p.expr.as_ref() else { return };
-            for (old, new) in &renamed {
-                if e.text.contains(&format!("\"{old}\"")) || e.text.contains(&format!("'{old}'")) {
-                    out.push(format!("layer “{}” {} has an expression that refers to “{old}”, which is named “{new}” here", l.name, p.name));
-                }
+            let args = p.expr.as_ref().map(|e| layer_args(&e.text)).unwrap_or_default();
+            for (old, new) in renamed.iter().filter(|(old, _)| args.contains(&LayerArg::Name(old))) {
+                out.push(format!("layer “{}” {} has an expression that refers to “{old}”, which is named “{new}” here", l.name, p.name));
             }
-            if moved && !indexed_layers(&e.text).is_empty() {
-                out.push(format!("layer “{}” {} names a layer by number, and the layers have other numbers here", l.name, p.name));
+            let computed = args.contains(&LayerArg::Computed) && (moved || !renamed.is_empty());
+            if computed || (moved && args.iter().any(|a| matches!(a, LayerArg::Index(_)))) {
+                out.push(format!("layer “{}” {} names a layer by number or a computed value, and the layers have other numbers or names here", l.name, p.name));
             }
         });
     }
     out
 }
 
-/// The indexes expression `text` calls `layer(<index>)` with (spaces allowed) on this comp: bare,
+/// What an expression's `layer(…)` names a layer of its own comp by.
+#[derive(PartialEq)]
+enum LayerArg<'a> {
+    Index(usize),
+    Name(&'a str),
+    /// Anything worked out as it runs: `layer(index + 1)`, `layer("A" + n)`.
+    Computed,
+}
+
+/// What expression `text` calls `layer(…)` with (spaces allowed) on this comp: bare,
 /// `thisComp.layer(…)`, not `comp("Other").layer(…)` or `thisLayer(…)`.
-fn indexed_layers(text: &str) -> Vec<usize> {
+fn layer_args(text: &str) -> Vec<LayerArg<'_>> {
     text.match_indices("layer(")
         .filter_map(|(at, _)| {
             let before = text.get(..at).unwrap_or("");
@@ -510,9 +524,14 @@ fn indexed_layers(text: &str) -> Vec<usize> {
                 return None;
             }
             let rest = text.get(at + "layer(".len()..).unwrap_or("").trim_start();
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            let after = rest.get(digits.len()..).unwrap_or("").trim_start();
-            digits.parse::<usize>().ok().filter(|_| after.starts_with(')'))
+            let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');
+            if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                let name = rest.get(1..).unwrap_or("").split(quote).next().unwrap_or("");
+                let plain = !name.contains('\\') && ends(name.len() + 2);
+                return Some(if plain { LayerArg::Name(name) } else { LayerArg::Computed });
+            }
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            Some(rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits)).map_or(LayerArg::Computed, LayerArg::Index))
         })
         .collect()
 }
@@ -590,10 +609,10 @@ fn remap_layer_values(props: &mut effectcraft_project::PropGroup, map: &[(LayerI
 /// different from Position moves the unparented ones by the difference. The nested comp stays in
 /// the project. The nested comp's frame no longer clips what the layers draw outside it.
 ///
-/// A locked layer and one that is no pre-comp are left alone and listed as `skipped`; when nothing
-/// else is selected that is an error. Anything else that would change the picture or drop something
-/// (see [`unprecompose_warnings`]) is an error listing the reasons, changing nothing, unless
-/// `force` is set; with `force` the layers are expanded the same way, what a pre-comp layer itself
+/// A locked layer and one that is no pre-comp are left alone and listed as `skipped`. So is, with
+/// the reasons, one whose expansion would change the picture or drop something (see
+/// [`unprecompose_reasons`]), unless `force` is set. When no layer is left to expand that is an
+/// error listing the reasons, changing nothing. With `force` the layers are expanded the same way, what a pre-comp layer itself
 /// carried (effects, masks, styles, transform beyond Position, time remap, blending mode, switches,
 /// parent, matte) goes with it, and the other layers' parent, matte and property links to it are
 /// removed. The result lists the reasons as `warnings`; `dryRun` only lists them.
@@ -612,26 +631,35 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         let why = if skipped.is_empty() { "select a pre-comp layer".to_string() } else { skipped.join("; ") };
         return Err(bad(c, why));
     }
-    // Expanded on a copy first, for the names and numbers the layers get when all are in.
-    let mut trial = (*s.project).clone();
-    let copies = targets.iter().map(|(layer, nested)| expand_precomp(&mut trial, cid, layer, nested)).collect::<Result<Vec<_>>>()?;
-    let after = trial.comp(cid).ok_or(EngineError::NoComp)?;
-    let (mut warnings, mut warned) = (vec![], vec![]);
-    for ((layer, nested), made) in targets.iter().zip(&copies) {
-        let mut why = unprecompose_warnings(&comp, layer, nested);
-        why.extend(inner_expression_warnings(nested, after, made));
-        if !why.is_empty() {
-            warned.push(format!("“{}”", layer.name));
-        }
-        // With several layers each reason says whose it is.
-        warnings.extend(why.into_iter().map(|w| if targets.len() > 1 { format!("“{}”: {w}", layer.name) } else { w }));
-    }
+    let mut reasons = unprecompose_reasons(&s.project, cid, &targets)?;
+    // With several layers each reason says whose it is.
+    let several = targets.len() > 1;
+    let named =
+        |layer: &Layer, why: Vec<String>| -> Vec<String> { why.into_iter().map(|w| if several { format!("“{}”: {w}", layer.name) } else { w }).collect() };
     if b_p(p, "dryRun").unwrap_or(false) {
         let precomps: Vec<u64> = targets.iter().map(|(l, _)| l.id.0).collect();
+        let warnings: Vec<String> = targets.iter().zip(reasons).flat_map(|((l, _), why)| named(l, why)).collect();
         return Ok(json!({"dryRun": true, "precomps": precomps, "warnings": warnings, "skipped": skipped}));
     }
-    if !warnings.is_empty() && !b_p(p, "force").unwrap_or(false) {
-        let (names, them, why) = (warned.join(", "), if warned.len() > 1 { "them" } else { "it" }, warnings.join("; "));
+    // Without `force` the layers with a reason are left alone, which can give the others new ones
+    // (a name that stays taken).
+    let force = b_p(p, "force").unwrap_or(false);
+    let (mut held, mut held_names) = (vec![], vec![]);
+    while !force && reasons.iter().any(|why| !why.is_empty()) {
+        let (mut rest, checked) = (vec![], std::mem::take(&mut targets));
+        for (target, why) in checked.into_iter().zip(reasons) {
+            if why.is_empty() {
+                rest.push(target);
+            } else {
+                held_names.push(format!("“{}”", target.0.name));
+                held.extend(named(target.0, why));
+            }
+        }
+        targets = rest;
+        reasons = unprecompose_reasons(&s.project, cid, &targets)?;
+    }
+    if targets.is_empty() {
+        let (names, them, why) = (held_names.join(", "), if held_names.len() > 1 { "them" } else { "it" }, held.join("; "));
         return Err(bad(
             c,
             format!(
@@ -639,6 +667,8 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
+    skipped.extend(held);
+    let warnings: Vec<String> = targets.iter().zip(reasons).flat_map(|((l, _), why)| named(l, why)).collect();
     let new = s.edit("Un-precompose", None, |proj, st| {
         let mut made = vec![];
         for (layer, nested) in &targets {
@@ -648,6 +678,25 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(made)
     })?;
     Ok(json!({"layers": new.iter().map(|l| l.0).collect::<Vec<_>>(), "warnings": warnings, "skipped": skipped}))
+}
+
+/// For each of `targets` (pre-comp layers of comp `cid` and their compositions), why expanding all
+/// of them would change the picture or drop something. They are expanded on a copy, for the names
+/// and numbers the layers get when all are in.
+fn unprecompose_reasons(
+    proj: &effectcraft_project::Project,
+    cid: effectcraft_project::ItemId,
+    targets: &[(&Layer, effectcraft_project::Comp)],
+) -> Result<Vec<Vec<String>>> {
+    let mut trial = proj.clone();
+    let copies = targets.iter().map(|(layer, nested)| expand_precomp(&mut trial, cid, layer, nested)).collect::<Result<Vec<_>>>()?;
+    let (comp, after) = (proj.comp(cid).ok_or(EngineError::NoComp)?, trial.comp(cid).ok_or(EngineError::NoComp)?);
+    let reasons = targets.iter().zip(&copies).map(|((layer, nested), made)| {
+        let mut why = unprecompose_warnings(comp, layer, nested);
+        why.extend(inner_expression_warnings(nested, after, made));
+        why
+    });
+    Ok(reasons.collect())
 }
 
 /// The composition `layer` nests, or why the layer can't be un-precomposed at all.

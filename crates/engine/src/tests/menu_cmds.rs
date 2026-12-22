@@ -2828,20 +2828,28 @@ fn unprecompose_expands_every_selected_precomp_layer() {
     assert!(new.len() == 2 && new[0] != new[1] && r["skipped"] == json!([]), "{r}");
 }
 
-/// With several pre-comp layers a reason to ask names its layer, and nothing is unpacked without
-/// `force`, not even those without one. A link between two that are both unpacked goes too.
+/// With several pre-comp layers a reason names its layer. Without `force` that layer is left alone
+/// and reported, and the others are unpacked. A link between two that are both unpacked goes too.
 #[test]
-fn unprecompose_of_several_asks_for_all_at_once() {
+fn unprecompose_of_several_leaves_those_with_a_reason() {
     let mut s = precomp_scene();
     let (a, b, c) = (id_named(&s, "A"), id_named(&s, "B"), id_named(&s, "C"));
     let two = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Two"})).unwrap()["layer"].as_u64().unwrap();
     let one = s.execute("layer.precompose", json!({"layers": [c], "name": "One"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.set", json!({"layer": one, "path": "transform/opacity", "value": 50})).unwrap();
     let whole = whole_project(&s);
-    let e = s.execute("layer.unprecompose", json!({"layers": [two, one]})).unwrap_err().to_string();
-    assert!(e.contains("“One”: its Scale, Rotation or Opacity") && !e.contains("“Two”"), "{e}");
-    assert!(whole_project(&s) == whole, "nothing changed");
+    let r = s.execute("layer.unprecompose", json!({"layers": [two, one]})).unwrap();
+    let skipped = r["skipped"].as_array().unwrap();
+    assert!(skipped.len() == 1 && skipped[0].as_str().unwrap().contains("“One”: its Scale, Rotation or Opacity"), "{r}");
+    assert_eq!((r["layers"].as_array().unwrap().len(), &r["warnings"]), (2, &json!([])), "{r}");
+    assert!(layer(&s, one).name == "One" && s.active_comp().unwrap().layers.len() == 3, "One is still there");
+    s.undo();
+    assert!(whole_project(&s) == whole, "one undo step");
     s.execute("layer.setParent", json!({"layers": [one], "parent": two})).unwrap();
+    let whole = whole_project(&s);
+    let e = s.execute("layer.unprecompose", json!({"layers": [two, one]})).unwrap_err().to_string();
+    assert!(e.contains("“One”: the layer has a parent") && e.contains("“Two”: another layer uses it"), "every layer has a reason: {e}");
+    assert!(whole_project(&s) == whole, "nothing changed");
     let r = s.execute("layer.unprecompose", json!({"layers": [two, one], "force": true})).unwrap();
     assert!(r["warnings"].to_string().contains("“Two”: another layer uses it") && r["warnings"].to_string().contains("“One”: the layer has a parent"), "{r}");
     let comp = s.active_comp().unwrap();
@@ -2971,7 +2979,14 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     let copy = s.state.selected_layers[0].0;
     let w = warnings(&mut s, &[pre, copy]);
     assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “B” Opacity has an expression that refers to “A”, which is named “A 2” here"), "{w:?}");
-    assert!(s.execute("layer.unprecompose", json!({"layers": [pre, copy]})).is_err());
+    let r = s.execute("layer.unprecompose", json!({"layers": [pre, copy]})).unwrap();
+    assert!(r["skipped"].to_string().contains("which is named “A 2” here") && r["layers"].as_array().unwrap().len() == 2, "{r}");
+    s.undo();
+    // The same name in the composition the pre-comp layer shows is another matter: it stays there.
+    let (mut s, pre) = scene("comp(\"Inner\").layer(\"A\").transform.opacity + comp(\"Inner\").layer(1).transform.opacity");
+    s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
+    let copy = s.state.selected_layers[0].0;
+    assert_eq!(warnings(&mut s, &[pre, copy]), Vec::<serde_json::Value>::new());
     // A layer of the comp has the name.
     let (mut s, pre) = scene(by_name);
     let taken = solid(&mut s, "#ffffff");
@@ -2982,7 +2997,13 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     s.execute("layer.arrange", json!({"layers": [pre], "to": "front"})).unwrap();
     assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
     s.execute("layer.arrange", json!({"layers": [pre], "to": "back"})).unwrap();
-    warned_then_forced(&mut s, pre, "names a layer by number, and the layers have other numbers here");
+    let numbered = "names a layer by number or a computed value, and the layers have other numbers or names here";
+    warned_then_forced(&mut s, pre, numbered);
+    for text in ["thisComp.layer(1 + 0).transform.opacity", "thisComp.layer(\"A\" + \"\").transform.opacity"] {
+        let (mut s, pre) = scene(text);
+        s.execute("layer.arrange", json!({"layers": [pre], "to": "back"})).unwrap();
+        warned_then_forced(&mut s, pre, numbered);
+    }
 }
 
 /// Expressions of other layers that name the pre-comp layer (in quotes, or by its index) would no

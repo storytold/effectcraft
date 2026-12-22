@@ -44,7 +44,9 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     report_skipped(app, id, &r);
     let mut pinned = params.as_object().cloned().unwrap_or_default();
     pinned.remove("layer");
-    pinned.insert("layers".into(), r["precomps"].clone());
+    // (`"@id"`: a layer deleted meanwhile is an error, never another one in its place.)
+    let ids = r["precomps"].as_array().into_iter().flatten().map(|id| json!(format!("@{id}")));
+    pinned.insert("layers".into(), ids.collect());
     if let Some(comp) = app.session.active_comp_id().filter(|_| !pinned.contains_key("comp")) {
         pinned.insert("comp".into(), json!(comp.0));
     }
@@ -119,8 +121,18 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 /// The prompt's answer: Cancel (`false`) drops the unpack, Unpack Anyway runs it with `force`.
 fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
     app.dialog = None;
-    let Some((params, _)) = app.dialog_state.unprecompose.command.take() else { return };
+    let Some((params, asked)) = app.dialog_state.unprecompose.command.take() else { return };
     if go {
+        // A reason that came up since the prompt opened is asked about too.
+        let mut dry = params.clone();
+        dry["dryRun"] = json!(true);
+        if let Ok(r) = app.session.execute(COMMAND, dry)
+            && texts(&r["warnings"]).iter().any(|w| !asked.contains(w))
+        {
+            app.dialog_state.unprecompose.command = Some((params, texts(&r["warnings"])));
+            app.dialog = Some(Dialog::Unprecompose);
+            return;
+        }
         // An error is already in the status bar.
         let _ = crate::menus::run_engine(app, ctx, COMMAND, forced(&params));
     }
@@ -243,5 +255,27 @@ mod tests {
         app.session.execute("layer.setSwitch", json!({"layers": [two], "switch": "lock", "value": false})).unwrap();
         finish(&mut app, &ctx, true);
         assert_eq!(layer_count(&app.session), 3, "two solids and the other pre-comp layer");
+    }
+
+    /// The answer covers the reasons the prompt listed: a new one is asked about again. A listed
+    /// layer that is deleted meanwhile is an error, not another layer.
+    #[test]
+    fn a_reason_that_comes_up_while_the_prompt_is_open_is_asked_about() {
+        let (ctx, mut app) = fresh();
+        let one = scene(&mut app);
+        app.session.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
+        let two = app.session.state.selected_layers[0].0;
+        let opacity =
+            |app: &mut EffectcraftApp, l: u64| app.session.execute("prop.set", json!({"layer": l, "path": "transform/opacity", "value": 50})).unwrap();
+        opacity(&mut app, one);
+        crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"layers": [one, two]})).unwrap();
+        opacity(&mut app, two);
+        finish(&mut app, &ctx, true);
+        assert_eq!((app.dialog, layer_count(&app.session)), (Some(Dialog::Unprecompose), 2), "asked again, nothing changed");
+        assert_eq!(app.dialog_state.unprecompose.command.as_ref().unwrap().1.len(), 2);
+        app.session.execute("edit.clear", json!({"layers": [two]})).unwrap();
+        finish(&mut app, &ctx, true);
+        assert!(app.dialog.is_none() && app.ui.status.contains("no layer"), "{}", app.ui.status);
+        assert_eq!(layer_count(&app.session), 1);
     }
 }
