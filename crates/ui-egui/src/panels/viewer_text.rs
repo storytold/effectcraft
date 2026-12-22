@@ -17,12 +17,16 @@
 use effectcraft_engine::commands::text_edit::{ImeSurrounding, MAX_IME_TEXT_BYTES, ime_stamp_revision, ime_surrounding, layer_doc};
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::keyframe::{Kerning, TextDoc};
-use effectcraft_engine::project::{Layer, LayerId, LayerSource};
-use effectcraft_engine::render::EvalCtx;
+use effectcraft_engine::project::{ItemId, Layer, LayerId, LayerSource, Project};
+use effectcraft_engine::render::text::{TextPlacement, edited_text_placement};
+use effectcraft_engine::render::{EvalCtx, ExprHost};
 use effectcraft_engine::text::kurbo::Point;
-use effectcraft_engine::text::{TextLayout, layout_doc};
+use effectcraft_engine::text::layout_doc;
+use effectcraft_engine::time::Tick;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use super::panel_kit::exec;
 use super::viewer::ViewerMap;
@@ -47,7 +51,7 @@ fn drag_id() -> egui::Id {
 }
 /// The `egui::Id` of the invisible focusable widget that owns keyboard and IME focus while on-canvas text editing is
 /// active.
-fn focus_id() -> egui::Id {
+pub(super) fn focus_id() -> egui::Id {
     egui::Id::unique("viewer-text-focus")
 }
 
@@ -682,15 +686,14 @@ pub(crate) fn end_viewport(app: &mut EffectcraftApp, ctx: &egui::Context, viewpo
 }
 
 /// The geometry of an edited text layer.
+#[derive(Clone)]
 struct Edited {
     layer: Layer,
     doc: TextDoc,
-    lay: TextLayout,
+    placed: TextPlacement,
     /// Layer → comp.
     m: Mat3,
     inv: Mat3,
-    /// Per caret position: static layout → animated / on-path character placement.
-    carets: Vec<Mat3>,
 }
 
 impl Edited {
@@ -703,31 +706,13 @@ impl Edited {
         let q = self.inv.apply(gv2(c[0], c[1]));
         (q.x, q.y)
     }
-    /// The text's region in layer space: the box, or the laid-out lines.
-    fn region(&self) -> [f64; 4] {
-        if let Some(b) = self.doc.box_size {
-            return [self.doc.box_pos[0], self.doc.box_pos[1], self.doc.box_pos[0] + b[0], self.doc.box_pos[1] + b[1]];
-        }
-        let b = self.lay.layout.bounds;
-        let corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|(x, y)| self.lay.to_layer * Point::new(x as f64, y as f64));
-        let xs = corners.iter().map(|p| p.x);
-        let ys = corners.iter().map(|p| p.y);
-        let pad = 6.0;
-        [
-            xs.clone().fold(f64::INFINITY, f64::min) - pad,
-            ys.clone().fold(f64::INFINITY, f64::min) - pad,
-            xs.fold(f64::NEG_INFINITY, f64::max) + pad,
-            ys.fold(f64::NEG_INFINITY, f64::max) + pad,
-        ]
-    }
     fn contains(&self, map: &ViewerMap, s: Pos2) -> bool {
         let (x, y) = self.to_layer(map, s);
-        let r = self.region();
-        x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+        self.placed.contains(Point::new(x, y))
     }
     fn hit(&self, map: &ViewerMap, s: Pos2) -> usize {
         let (x, y) = self.to_layer(map, s);
-        self.lay.hit(Point::new(x, y))
+        self.placed.hit(Point::new(x, y))
     }
     /// Box handle positions (layer space): corners and edge midpoints, clockwise from top-left.
     fn handles(&self) -> Vec<(f64, f64)> {
@@ -739,25 +724,101 @@ impl Edited {
     }
 }
 
+/// The Type tool's layouts, kept for as long as their [`HoverKey`] holds: a pointer that only moves
+/// lays out no text again (see [`edited`]). Lives in [`EffectcraftApp`](crate::EffectcraftApp).
+#[derive(Default)]
+pub struct HoverLayouts {
+    key: Option<HoverKey>,
+    layers: HashMap<LayerId, Option<Edited>>,
+}
+
+/// What the layouts in [`HoverLayouts`] were made from: the project, its revision, the comp and time
+/// they were laid out at, the active comp and session time `layer_doc` reads, and the expression
+/// host. The project is held weakly: a strong `Arc` would make the next `Arc::make_mut` copy the
+/// whole project, while a weak one keeps its address from being reused by another project.
+struct HoverKey {
+    project: Weak<Project>,
+    revision: u64,
+    comp: ItemId,
+    time: Tick,
+    active: Option<ItemId>,
+    session_time: Tick,
+    expr: Option<Arc<dyn ExprHost>>,
+}
+
+impl HoverKey {
+    fn of(app: &EffectcraftApp, ectx: &EvalCtx) -> Self {
+        Self {
+            project: Arc::downgrade(&app.session.project),
+            revision: app.session.revision,
+            comp: ectx.comp_id,
+            time: ectx.time,
+            active: app.session.active_comp_id(),
+            session_time: app.session.time(),
+            expr: app.session.expr.clone(),
+        }
+    }
+
+    fn is(&self, other: &HoverKey) -> bool {
+        let expr_same = match (&self.expr, &other.expr) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        Weak::ptr_eq(&self.project, &other.project)
+            && self.revision == other.revision
+            && self.comp == other.comp
+            && self.time == other.time
+            && self.active == other.active
+            && self.session_time == other.session_time
+            && expr_same
+    }
+}
+
+/// The text layer `lid` as [`edited_laid_out`] lays it out, memoized in the app's [`HoverLayouts`]
+/// while the project, comp, time and expression host are the same. Hovering with the Type tool asks
+/// every selectable text layer each frame, so without this each one was laid out again per frame.
+/// A snapshot of some other project is never cached.
 fn edited(app: &EffectcraftApp, ectx: &EvalCtx, lid: LayerId) -> Option<Edited> {
+    if !std::ptr::eq(ectx.project, Arc::as_ptr(&app.session.project)) {
+        return edited_laid_out(app, ectx, lid);
+    }
+    let key = HoverKey::of(app, ectx);
+    let cached = {
+        let mut hover = app.text_hover.borrow_mut();
+        if !hover.key.as_ref().is_some_and(|k| k.is(&key)) {
+            hover.key = Some(key);
+            hover.layers.clear();
+        }
+        hover.layers.get(&lid).cloned()
+    };
+    if let Some(e) = cached {
+        return e;
+    }
+    let e = edited_laid_out(app, ectx, lid);
+    app.text_hover.borrow_mut().layers.insert(lid, e.clone());
+    e
+}
+
+fn edited_laid_out(app: &EffectcraftApp, ectx: &EvalCtx, lid: LayerId) -> Option<Edited> {
     let layer = ectx.comp.layer(lid)?.clone();
     if !matches!(layer.source, LayerSource::Text) {
         return None;
     }
     let doc = layer_doc(&app.session, lid)?;
-    let lay = layout_doc(&doc);
     let m = super::viewer::l2c(ectx, &layer).0;
     let inv = m.inverse()?;
-    let carets = effectcraft_engine::render::text::caret_maps(ectx, &layer, lay.chars);
-    Some(Edited { layer, doc, lay, m, inv, carets })
+    let placed = edited_text_placement(ectx, &layer, &doc);
+    Some(Edited { layer, doc, placed, m, inv })
 }
 
 /// Type-tool clicks prefer a selected text layer, as viewer dragging does (#230).
 /// Double-clicks retain topmost picking. Both use the same visibility/lock/time/solo filter.
-fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2, prefer_selected: bool) -> Option<Edited> {
+/// `missed` is a layer the caller already found away from `s`.
+fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2, prefer_selected: bool, missed: Option<LayerId>) -> Option<Edited> {
     let mut topmost = None;
     for e in super::viewer::selectable_layers(ectx.comp, ectx.time)
-        .filter(|l| matches!(l.source, LayerSource::Text))
+        .filter(|l| matches!(l.source, LayerSource::Text) && Some(l.id) != missed)
         .filter_map(|l| edited(app, ectx, l.id))
         .filter(|e| e.contains(map, s))
     {
@@ -769,6 +830,192 @@ fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2,
         }
     }
     topmost
+}
+
+/// The Type tool's pointer at `pos`: over text a click would edit, an I-beam along the caret the
+/// click would place. The system I-beam where that caret stands as laid out; otherwise the app
+/// draws one turned with the text, as on a path.
+pub fn type_tool_cursor(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, ctx: &egui::Context, pos: Pos2) -> egui::CursorIcon {
+    let editing = app.session.state.text_edit.as_ref().map(|s| s.layer);
+    let edited_here = editing.and_then(|l| edited(app, ectx, l)).filter(|e| e.contains(map, pos));
+    let Some(e) = edited_here.or_else(|| text_layer_at(app, ectx, map, pos, true, editing)) else { return egui::CursorIcon::Text };
+    let ci = e.hit(map, pos);
+    let on_screen = |(t, b): (Point, Point)| e.to_screen(map, (b.x, b.y)) - e.to_screen(map, (t.x, t.y));
+    let (drawn, laid) = (on_screen(e.placed.caret(ci)), on_screen(e.placed.layout.caret(ci)));
+    let turn = drawn.angle() - laid.angle();
+    if turn.sin().abs() < 2f32.to_radians().sin() && turn.cos() > 0.0 {
+        return egui::CursorIcon::Text;
+    }
+    let t = app.tokens;
+    paint_turned_ibeam(ctx, pos, drawn.normalized(), (t.app_bg, t.text));
+    egui::CursorIcon::None
+}
+
+/// The turned I-beam: a wide `outline` stroke with a thin `core` over it, so it reads on either theme.
+fn paint_turned_ibeam(ctx: &egui::Context, at: Pos2, along: egui::Vec2, (outline, core): (Color32, Color32)) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("viewer-type-cursor")));
+    let (half, serif) = (along * 9.0, along.rot90() * 3.0);
+    let (a, b) = (at - half, at + half);
+    for (width, colour) in [(3.0, outline), (1.0, core)] {
+        for [p, q] in [[a, b], [a - serif, a + serif], [b - serif, b + serif]] {
+            painter.line_segment([p, q], Stroke::new(width, colour));
+        }
+    }
+}
+
+/// The paragraph box that keeps point text `doc` where it is: `[x, y, w, h]` in layer space, the
+/// laid-out lines' box. A box puts the first baseline lower than point text does, so the box is
+/// moved by what the lines shift when it is applied.
+fn paragraph_box_around(doc: &TextDoc) -> [f64; 4] {
+    let region = |d: &TextDoc| {
+        let lay = layout_doc(d);
+        let b = lay.layout.bounds;
+        let corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|(x, y)| lay.to_layer * Point::new(x as f64, y as f64));
+        let xs = corners.iter().map(|p| p.x);
+        let ys = corners.iter().map(|p| p.y);
+        [
+            xs.clone().fold(f64::INFINITY, f64::min),
+            ys.clone().fold(f64::INFINITY, f64::min),
+            xs.fold(f64::NEG_INFINITY, f64::max),
+            ys.fold(f64::NEG_INFINITY, f64::max),
+        ]
+    };
+    let r = region(doc);
+    // Rounded up, so the lines still fit and do not wrap.
+    let (w, h) = ((r[2] - r[0]).ceil().max(1.0), (r[3] - r[1]).ceil().max(1.0));
+    let mut trial = doc.clone();
+    trial.box_pos = [r[0], r[1]];
+    trial.box_size = Some([w, h]);
+    let moved = region(&trial);
+    [2.0 * r[0] - moved[0], 2.0 * r[1] - moved[1], w, h]
+}
+
+/// The `prop.set` steps that keep paragraph text `doc` of layer `id` where it is when its box
+/// goes: point text lays out from the layer origin, so the first line moves by the difference and
+/// the anchor moves with it. A keyed Anchor Point moves every key by that same difference, so the
+/// animation stays as it was (each key is addressed at its own exact time, not through the
+/// selection or the frame grid, so no key is moved twice or left behind); an unkeyed one is set
+/// once. Empty when the text has no line or the anchor is not known.
+fn point_text_anchor_steps(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Vec<Value> {
+    let first_line = |d: &TextDoc| layout_doc(d).line_boxes.first().map(|b| [b[0], b[1]]);
+    let mut point = doc.clone();
+    point.box_size = None;
+    let (Some(before), Some(after)) = (first_line(doc), first_line(&point)) else { return Vec::new() };
+    let delta = [after[0] - before[0], after[1] - before[1]];
+    let Some(comp) = app.session.active_comp() else { return Vec::new() };
+    let Some(layer) = comp.layer(LayerId(id)) else { return Vec::new() };
+    let Some(anchor) = layer.props.prop("transform/anchor") else { return Vec::new() };
+    let moved = |v: [f64; 3]| [v[0] + delta[0], v[1] + delta[1], v[2]];
+    if anchor.keys.is_empty() {
+        let value = moved(anchor.value_at(layer.layer_time(app.session.time())).as_vec3());
+        return vec![json!({"command": "prop.set", "params": {"layer": id, "path": "transform/anchor", "value": value}})];
+    }
+    // `keys.set` takes the key's own layer time unsnapped and edits only that key.
+    anchor
+        .keys
+        .iter()
+        .map(|k| json!({"command": "keys.set", "params": {"layer": id, "path": "transform/anchor", "time": k.time.seconds(), "value": moved(k.value.as_vec3())}}))
+        .collect()
+}
+
+/// The Type tool's right-click menu on text layers `layers`, as After Effects shows it with the
+/// Type tool active instead of the generic layer menu. Chosen commands go to `actions`.
+pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: &[u64], actions: &mut Vec<(String, Value)>) {
+    let docs: Vec<(u64, TextDoc)> = layers.iter().filter_map(|id| layer_doc(&app.session, LayerId(*id)).map(|d| (*id, d))).collect();
+    let Some((primary, first)) = docs.first().map(|(id, d)| (*id, d.clone())) else { return };
+    let ids: Vec<u64> = docs.iter().map(|(id, _)| *id).collect();
+    let item = |app: &mut EffectcraftApp, ui: &mut egui::Ui, key: &str, label: &str, command: &str, params: Value| -> Option<(String, Value)> {
+        let r = ui.button(crate::i18n::context_item(command, &params, label));
+        app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
+        if r.clicked() {
+            ui.close();
+            return Some((command.to_owned(), params));
+        }
+        None
+    };
+    // The entries of the menu bar's tree (Edit, Animation) come with its labels and enabled state.
+    let mut chosen = None;
+    actions.extend(item(app, ui, "edit", "Edit Text...", "text.edit", json!({"layer": primary})));
+    crate::menus::entry_for(app, ui, "edit.pasteTextFormattingOnly", &mut chosen);
+    ui.separator();
+    actions.extend(item(app, ui, "shapes", "Create Shapes from Text", "layer.create", json!({"op": "shapesFromText", "layers": ids})));
+    actions.extend(item(app, ui, "masks", "Create Masks from Text", "layer.create", json!({"op": "masksFromText", "layers": ids})));
+    ui.separator();
+    crate::menus::submenu_at(app, ui, &["Animation", "Animate Text"], &mut chosen);
+    crate::menus::submenu_at(app, ui, &["Animation", "Add Text Selector"], &mut chosen);
+    crate::menus::entry_for(app, ui, "text.removeAllAnimators", &mut chosen);
+    if chosen.is_some() {
+        // The commands act on the selection: the menu's text layers, not a shape or a locked layer next to them.
+        actions.push(("layer.select".into(), json!({"layers": ids})));
+        actions.extend(chosen);
+    }
+    ui.separator();
+    // The label names the type every selected text layer becomes; those that already are it stay.
+    // Point text has no lines to box while it is empty. The entry is enabled when any layer converts.
+    let to_paragraph = first.box_size.is_none();
+    let label = if to_paragraph { "Convert to Paragraph Text" } else { "Convert to Point Text" };
+    // Taking the box away moves the Anchor Point by what one Source Text value needs, and the
+    // conversion edits only the value at the current time: with Source Text keyed, its other
+    // keys would shift, so such a layer stays as it is.
+    let keyed_text: Vec<u64> = docs
+        .iter()
+        .filter(|(id, _)| {
+            app.session.active_comp().and_then(|c| c.layer(LayerId(*id))).and_then(|l| l.props.prop("text/sourceText")).is_some_and(|p| !p.keys.is_empty())
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let converts =
+        |id: u64, d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty()) && (to_paragraph || !keyed_text.contains(&id));
+    let r = ui.add_enabled(docs.iter().any(|(id, d)| converts(*id, d)), egui::Button::new(crate::i18n::tr(label)));
+    let r = if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
+        r.on_disabled_hover_text(crate::i18n::tr("Source Text is animated: converting would move the text at its other keys."))
+    } else {
+        r
+    };
+    app.auto.add("viewer.typeMenu.convert", r.rect, label);
+    if r.clicked() {
+        // One undo step for all the layers.
+        let mut steps = Vec::new();
+        for (id, doc) in docs.iter().filter(|(id, d)| converts(*id, d)) {
+            if to_paragraph {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": paragraph_box_around(doc)}}));
+            } else {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": Value::Null}}));
+                steps.extend(point_text_anchor_steps(app, *id, doc));
+            }
+        }
+        if !steps.is_empty() {
+            actions.push(("engine.batch".into(), json!({"label": label, "steps": steps})));
+        }
+        // A partial result is said so: layers whose Source Text is keyed stay paragraph text.
+        if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
+            app.ui.status = crate::i18n::tr("Some layers stay paragraph text: their Source Text is animated.").to_string();
+        }
+        ui.close();
+    }
+    ui.separator();
+    for (key, label, vertical) in [("horizontal", "Horizontal", false), ("vertical", "Vertical", true)] {
+        let r = ui.radio(first.vertical == vertical, crate::i18n::tr(label));
+        app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
+        if r.clicked() {
+            actions.push(("layer.setText".into(), json!({"layers": ids, "vertical": vertical})));
+            ui.close();
+        }
+    }
+    ui.separator();
+    let r = ui.button(crate::i18n::tr("Show Text Panels"));
+    app.auto.add("viewer.typeMenu.panels", r.rect, "Show Text Panels");
+    if r.clicked() {
+        actions.push(("window.panel".into(), json!({"panel": "character"})));
+        actions.push(("window.panel".into(), json!({"panel": "paragraph"})));
+        ui.close();
+    }
+    let r = ui.button(crate::i18n::tr("Reveal Source Text In Timeline"));
+    app.auto.add("viewer.typeMenu.revealSourceText", r.rect, "Reveal Source Text In Timeline");
+    if r.clicked() {
+        actions.push(("timeline.reveal.sourceText".into(), json!({"layers": ids})));
+        ui.close();
+    }
 }
 
 /// The panels a text edit stays open across: the viewers, and Character, Paragraph and
@@ -822,7 +1069,7 @@ fn press_on_edited(app: &mut EffectcraftApp, ui: &egui::Ui, map: &ViewerMap, e: 
 /// A press with the Type tool that missed the edited text: edit the text layer under it, or
 /// start creating a new one.
 fn press_type_tool(app: &mut EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, pos: Pos2, tool: Tool) -> Drag {
-    if let Some(e) = text_layer_at(app, ectx, map, pos, true) {
+    if let Some(e) = text_layer_at(app, ectx, map, pos, true, None) {
         let ci = e.hit(map, pos);
         exec(app, "text.edit", json!({"layer": e.layer.id.0, "caret": ci}));
         Drag::Select { layer: e.layer.id }
@@ -1020,7 +1267,7 @@ pub fn hook(
         && let Some(e) = app.session.state.text_edit.clone().and_then(|s| edited(app, ectx, s.layer))
         && e.contains(map, p)
     {
-        let (a, b) = e.lay.line_span(e.hit(map, p));
+        let (a, b) = e.placed.layout.line_span(e.hit(map, p));
         exec(app, "text.setSelection", json!({"anchor": a, "caret": b}));
         owns = true;
     } else if resp.double_clicked()
@@ -1035,7 +1282,7 @@ pub fn hook(
             }
             // Z held is the Zoom tool's double-click, whichever tool is selected.
             _ if !matches!(super::viewer::navigate::tool_for_click(app, ui.ctx()), Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
-                if let Some(e) = text_layer_at(app, ectx, map, p, false) {
+                if let Some(e) = text_layer_at(app, ectx, map, p, false, None) {
                     exec(app, "text.edit", json!({"layer": e.layer.id.0}));
                     ui.memory_mut(|m| m.request_focus(focus_id()));
                     owns = true;
@@ -1431,20 +1678,13 @@ fn draw(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui::Painter, ma
     }
     // Selection highlight.
     if !sel.is_empty() {
-        for q in e.lay.selection_quads(sel.start, sel.end) {
+        for q in e.placed.selection_quads(sel.start, sel.end) {
             let pts: Vec<Pos2> = q.iter().map(|p| to_s(*p)).collect();
             painter.add(egui::Shape::convex_polygon(pts, t.accent.gamma_multiply(0.38), Stroke::NONE));
         }
     }
     // Caret (blinking) and IME composition.
-    // The caret follows the animated layout and text on a path.
-    let (a, b) = e.lay.caret(caret);
-    let cm = e.carets.get(caret).copied().unwrap_or(Mat3::IDENTITY);
-    let anim = |p: Point| {
-        let q = cm.apply(gv2(p.x, p.y));
-        Point::new(q.x, q.y)
-    };
-    let (a, b) = (anim(a), anim(b));
+    let (a, b) = e.placed.caret(caret);
     let (sa, sb) = (to_s(a), to_s(b));
     let now = ui.input(|i| i.time);
     let preedit = visible_preedit(ui, app);
@@ -1460,11 +1700,15 @@ fn draw(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui::Painter, ma
         painter.line_segment([sa, sb], Stroke::new(1.5, Color32::WHITE));
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-    // The text region for automation, and the IME candidate window position.
-    let r = e.region();
+    // The text's region, for automation and the IME candidate window position.
+    let r = e.placed.bounds();
     let quad = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])].map(|p| e.to_screen(map, p));
     let rect = Rect::from_points(&quad);
-    app.auto.add("viewer.textEdit", rect, &format!("Editing {}", e.layer.name));
+    // `viewer.textEdit` is a point on the text, the one a click on it lands on (the middle of path
+    // text can be off the text); the whole region is its own element.
+    let pointing = Rect::from_points(&e.placed.pointing_quad().map(to_s));
+    app.auto.add("viewer.textEdit", pointing, &format!("Editing {}", e.layer.name));
+    app.auto.add("viewer.textEdit.region", rect, &format!("Text of {}", e.layer.name));
     let cursor_rect = Rect::from_two_pos(sa, sb).expand2(vec2(1.0, 0.0));
     // The viewport IME publisher uses this actual
     // caret geometry and the edited layer's committed `TextDoc` (never the bidi or pre-edit

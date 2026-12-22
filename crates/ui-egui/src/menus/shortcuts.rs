@@ -1,3 +1,4 @@
+use super::clipboard::{PasteOffer, offer_id};
 use super::frontend::run_engine;
 use super::invoke::invoke;
 use super::{EffectcraftApp, PanelKind, Value, json};
@@ -148,17 +149,26 @@ pub fn forwardable_during_text_edit(mods: egui::Modifiers, key: egui::Key) -> bo
     mods.command || mods.ctrl || mods.alt || (egui::Key::F1..=egui::Key::F35).contains(&key)
 }
 
-/// Set (egui temp data) from a plain Spacebar press until its release while a tap would still
-/// run the Spacebar shortcut.
-/// The system clipboard's text of this frame's paste event, for the Edit ▸ Paste it runs.
-pub(super) fn system_paste_id() -> egui::Id {
-    egui::Id::unique("menus-system-paste")
-}
-
 /// The temp-data id of the flag set by a plain Space press and taken on its release, so a tap
 /// runs the Space shortcut while holding Space stays the Hand tool.
 fn space_tap_id() -> egui::Id {
     egui::Id::unique("spacebar-tap")
+}
+
+/// Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is the Hand
+/// tool (After Effects), and a drag with it must not start or stop playback. True when the event is
+/// only the tap's press, or a release that is no tap.
+fn space_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+    if key != egui::Key::Space || (pressed && mods.any()) {
+        return false;
+    }
+    if !pressed {
+        return !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false);
+    }
+    if app.dialog.is_none() {
+        ctx.data_mut(|d| d.insert_temp(space_tap_id(), true));
+    }
+    true
 }
 
 /// The temp-data id of the flag set by a plain Z press with held-key navigation and taken on its
@@ -373,6 +383,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     } else if app.dialog == Some(crate::Dialog::GradientEditor) {
         // Escape is Cancel: the preview rolls back.
         crate::panels::gradient_editor::finish(app, false, ctx);
+    } else if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
     } else if app.dialog == Some(crate::Dialog::Info) {
         crate::panels::forms::close_info(app);
     } else {
@@ -395,6 +407,10 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
 /// recording, not the editor; so does Escape in its Delete Preset prompt.
 fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if crate::panels::shortcut_editor::recording(app) || crate::panels::shortcut_editor::confirming(app) {
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
         return;
     }
     if app.dialog == Some(crate::Dialog::Info) {
@@ -420,7 +436,7 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     app.dialog = None;
 }
 
-type KeyEvent = (egui::Key, egui::Modifiers, bool, Option<egui::Key>);
+type KeyEvent = (egui::Key, egui::Modifiers, bool, Option<egui::Key>, Option<PasteOffer>);
 
 /// The frame's key presses, with clipboard events mapped back to Ctrl+C / X / V.
 fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipboard: bool, project: bool, queued: &[egui::Event]) -> Vec<KeyEvent> {
@@ -435,7 +451,16 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
         let mut at = if changed { start } else { Some(i.modifiers) };
         let held = |at: Option<egui::Modifiers>| at.filter(|m| m.command).unwrap_or(egui::Modifiers::COMMAND);
         let mut out = Vec::new();
+        let mut web_paste_press = None;
         for e in i.events.iter().chain(queued) {
+            if cfg!(target_arch = "wasm32")
+                && matches!(
+                    e,
+                    egui::Event::Key { .. } | egui::Event::PointerButton { .. } | egui::Event::Copy | egui::Event::Cut | egui::Event::WindowFocused(false)
+                )
+            {
+                web_paste_press = None;
+            }
             match e {
                 egui::Event::ModifiersChanged(m) => at = Some(*m),
                 // egui forgets the modifiers held when the window loses focus.
@@ -447,23 +472,38 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
                             egui::Key::PageUp | egui::Key::PageDown | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown
                         ) =>
                 {
-                    out.push((*key, *modifiers, true, *physical_key));
+                    if cfg!(target_arch = "wasm32") && *key == egui::Key::V && modifiers.command && !modifiers.alt && !modifiers.shift {
+                        web_paste_press = Some(out.len());
+                    }
+                    out.push((*key, *modifiers, true, *physical_key, None));
                 }
-                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => out.push((egui::Key::Space, egui::Modifiers::NONE, false, None)),
+                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
+                    out.push((egui::Key::Space, egui::Modifiers::NONE, false, None, None));
+                }
                 // (With its physical key: a Z tap runs its shortcut on the release, also one bound to
                 // the key's position.)
                 egui::Event::Key { key: egui::Key::Z, physical_key, pressed: false, .. } => {
-                    out.push((egui::Key::Z, egui::Modifiers::NONE, false, *physical_key))
+                    out.push((egui::Key::Z, egui::Modifiers::NONE, false, *physical_key, None));
                 }
-                egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None)),
+                egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None, None)),
                 // On Windows, Shift+Delete is the old Cut key and arrives as Cut too. The Project
                 // panel has no clipboard: there a Cut with only Shift held is Shift+Delete (Delete
                 // Project Items Without Confirmation). Never when the modifiers aren't known.
                 egui::Event::Cut if clipboard && project && at.is_some_and(only_shift) => {
-                    out.push((egui::Key::Delete, egui::Modifiers::SHIFT, true, None));
+                    out.push((egui::Key::Delete, egui::Modifiers::SHIFT, true, None, None));
                 }
-                egui::Event::Cut if clipboard => out.push((egui::Key::X, held(at), true, None)),
-                egui::Event::Paste(_) if clipboard => out.push((egui::Key::V, held(at), true, None)),
+                egui::Event::Cut if clipboard => out.push((egui::Key::X, held(at), true, None, None)),
+                egui::Event::Paste(text) if clipboard => {
+                    let offer = Some(PasteOffer::Text(text.clone()));
+                    if let Some(index) = web_paste_press.take() {
+                        out[index].4 = offer;
+                    } else {
+                        out.push((egui::Key::V, held(at), true, None, offer));
+                    }
+                }
+                egui::Event::PasteImage(image) if clipboard => {
+                    out.push((egui::Key::V, held(at), true, None, Some(PasteOffer::Image(image.clone()))));
+                }
                 _ => {}
             }
         }
@@ -489,6 +529,107 @@ fn numpad_star_marker(app: &mut EffectcraftApp, ctx: &egui::Context) {
 /// Marker keys mark selected layers first, or the composition with no layer selection.
 fn marker_shortcut_target<'a>(app: &EffectcraftApp, id: &'a str) -> &'a str {
     if id == "comp.addMarker" && !app.session.state.selected_layers.is_empty() { "layer.addMarker" } else { id }
+}
+
+/// Whether `key` is a main-row digit, which is what a numeric keypad digit sends as its logical
+/// key with NumLock on. With NumLock off the keypad sends Home, the arrows and so on while its
+/// physical key stays `Numpad1`…`Numpad9`: those keep their own shortcuts.
+fn is_digit_key(key: egui::Key) -> bool {
+    (egui::Key::Num0..=egui::Key::Num9).contains(&key)
+}
+
+/// Whether `key` is the physical key of a numeric keypad digit, `Numpad0`…`Numpad9`.
+fn is_keypad_digit_key(key: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(key, Numpad0 | Numpad1 | Numpad2 | Numpad3 | Numpad4 | Numpad5 | Numpad6 | Numpad7 | Numpad8 | Numpad9)
+}
+
+/// The command (and its params) that a key press runs, from the bindings of the active preset: the
+/// narrowest active scope wins a chord (an active context, the focused panel, the application), and
+/// a context's shortcut doesn't run outside it. Explicit physical bindings distinguish keys that a
+/// layout reports with the same logical name (for example AZERTY's minus and right parenthesis);
+/// they win over logical ones of the same scope rank. `Err`: the scopes whose bindings tie.
+fn effective_binding(
+    app: &EffectcraftApp,
+    binds: &[Binding],
+    key: egui::Key,
+    mods: egui::Modifiers,
+    physical_key: Option<egui::Key>,
+) -> Result<Option<(String, Value)>, Vec<String>> {
+    // The layer-number commands only act where layer numbers are typed; elsewhere their
+    // Timeline scope would still make them candidates, tying with another panel's binding of the
+    // same key or beating the logical key's own shortcut instead of letting it run.
+    // Only a keypad key reporting something other than a digit (NumLock off) is kept out; a
+    // layer-number command rebound to any other key runs there.
+    let layer_numbers = super::invoke::layer_numbers_focused(app) && !(physical_key.is_some_and(is_keypad_digit_key) && !is_digit_key(key));
+    // (Per event: a shortcut can change the tool, the selection or the focused panel.)
+    let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
+    let table = app.session.shortcuts();
+    let scope_of = |id: &str, params: &Value| {
+        let key = effectcraft_engine::shortcuts::binding_key(id, params);
+        table.find(&key).map_or(effectcraft_engine::shortcuts::APP_SCOPE, |b| b.scope.as_str())
+    };
+    let physical = table.bindings().into_iter().filter_map(|(sc, b)| {
+        let (m, k) = parse_shortcut(sc.strip_prefix("Physical+")?)?;
+        (Some(k) == physical_key && mods_match(m, mods)).then_some((b.scope.as_str(), true, (&b.command, &b.params)))
+    });
+    let logical = binds.iter().filter(|(m, k, ..)| *k == key && mods_match(*m, mods)).map(|(_, _, id, params)| (scope_of(id, params), false, (id, params)));
+    let candidates = physical.chain(logical).filter(|(.., (id, _))| layer_numbers || !id.starts_with("timeline.layerNumber"));
+    let chosen = effectcraft_engine::shortcuts::pick(candidates, &focused, &contexts)?;
+    Ok(chosen.map(|(id, params)| (id.clone(), if params.is_null() { json!({}) } else { params.clone() })))
+}
+
+/// [`effective_binding`] for a key press that runs: when bindings of several scopes tie, the status
+/// line says so and nothing runs.
+fn chosen_binding(
+    app: &mut EffectcraftApp,
+    binds: &[Binding],
+    key: egui::Key,
+    mods: egui::Modifiers,
+    physical_key: Option<egui::Key>,
+) -> Option<(String, Value)> {
+    match effective_binding(app, binds, key, mods, physical_key) {
+        Ok(c) => c,
+        Err(scopes) => {
+            let panels: Vec<String> = scopes.iter().map(|s| effectcraft_engine::shortcuts::scope_label(s)).collect();
+            app.ui.status = format!("This shortcut belongs to {}: focus one of them", panels.join(" and "));
+            None
+        }
+    }
+}
+
+/// Numpad 0 right after a numpad digit is part of the layer number (1, 0 → layer 10); otherwise
+/// it is the Preview key, or whatever the active preset binds it to: a binding of another command
+/// keeps running. `true`: the press was taken as a digit. A press where layer numbers aren't
+/// typed ends the number being typed.
+fn layer_number_zero(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    binds: &[Binding],
+    key: egui::Key,
+    mods: egui::Modifiers,
+    physical_key: Option<egui::Key>,
+) -> bool {
+    // A key pressed where layer numbers aren't typed ends the number being typed.
+    if !super::invoke::layer_numbers_focused(app) {
+        app.ui.layer_number = None;
+        return false;
+    }
+    // Only the keypad's 0 with NumLock on (keypad Insert is `physical_key == Numpad0` too).
+    if mods.any() || key != egui::Key::Num0 || physical_key != Some(egui::Key::Numpad0) || !super::invoke::continues_layer_number(app) {
+        return false;
+    }
+    // Another command on this key (a custom shortcut) keeps it: only Preview, or no binding at
+    // all, gives way to the number.
+    if let Ok(Some((id, _))) = effective_binding(app, binds, key, mods, physical_key)
+        && id != "playback.ramPreview"
+    {
+        return false;
+    }
+    if let Err(e) = invoke(app, ctx, "timeline.layerNumber0", json!({})) {
+        app.ui.status = e;
+    }
+    true
 }
 
 /// Panels that handle Enter themselves (rename, apply, open the row).
@@ -535,11 +676,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     // Text editing in the viewer takes the clipboard events itself.
     let clipboard = app.session.state.text_edit.is_none();
     let project = app.ui.focused == PanelKind::Project;
-    // The paste event's text: Edit ▸ Paste pastes SVG markup as a shape layer.
-    let pasted =
-        if clipboard { ctx.input(|i| i.events.iter().rev().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None })) } else { None };
     let mut events = collect_key_events(ctx, start, clipboard, project, &queued);
-    events.retain(|(key, _, _, _)| (*key == egui::Key::Tab) == tab_only);
+    events.retain(|(key, _, _, _, _)| (*key == egui::Key::Tab) == tab_only);
     if !tab_only && clipboard && app.dialog.is_none() {
         numpad_star_marker(app, ctx);
     }
@@ -547,23 +685,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
         return;
     }
     let binds = bindings(&app.session);
-    for (key, mods, pressed, physical_key) in events {
-        // (Per event: a shortcut can change the tool, the selection or the focused panel.)
-        let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
-        // Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is
-        // the Hand tool (After Effects), and a drag with it must not start or stop playback.
-        if key == egui::Key::Space && (!pressed || !mods.any()) {
-            if pressed {
-                if app.dialog.is_none() {
-                    ctx.data_mut(|d| d.insert_temp(space_tap_id(), true));
-                }
-                continue;
-            }
-            if !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false) {
-                continue;
-            }
-        }
-        if z_tap_swallows(app, ctx, key, mods, pressed) {
+    for (key, mods, pressed, physical_key, paste_offer) in events {
+        if space_tap_swallows(app, ctx, key, mods, pressed) || z_tap_swallows(app, ctx, key, mods, pressed) {
             continue;
         }
         if key == egui::Key::Escape && app.dialog.is_some() {
@@ -571,6 +694,9 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             continue;
         }
         if app.dialog.is_some() {
+            continue;
+        }
+        if pressed && layer_number_zero(app, ctx, &binds, key, mods, physical_key) {
             continue;
         }
         if !mods.any() && crate::panels::effect_controls::handle_arrow_key(app, ctx, key) {
@@ -597,42 +723,37 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             if app.ui.focused == PanelKind::RenderQueue {
                 continue;
             }
-            let _ = invoke(app, ctx, "edit.clear", json!({}));
+            if let Err(e) = invoke(app, ctx, "edit.clear", json!({})) {
+                app.ui.status = e;
+            }
             continue;
         }
-        // The narrowest active scope wins a chord: an active context, the focused panel, the
-        // application. A context's shortcut doesn't run outside it. Explicit physical bindings
-        // distinguish keys that a layout reports with the same logical name (for example AZERTY's
-        // minus and right parenthesis); they win over logical ones of the same scope rank.
-        let table = app.session.shortcuts();
-        let scope_of = |id: &str, params: &Value| {
-            let key = effectcraft_engine::shortcuts::binding_key(id, params);
-            table.find(&key).map_or(effectcraft_engine::shortcuts::APP_SCOPE, |b| b.scope.as_str())
-        };
-        let physical = table.bindings().into_iter().filter_map(|(sc, b)| {
-            let (m, k) = parse_shortcut(sc.strip_prefix("Physical+")?)?;
-            (Some(k) == physical_key && mods_match(m, mods)).then_some((b.scope.as_str(), true, (&b.command, &b.params)))
-        });
-        let logical = binds.iter().filter(|(m, k, ..)| *k == key && mods_match(*m, mods)).map(|(_, _, id, params)| (scope_of(id, params), false, (id, params)));
-        let chosen = match effectcraft_engine::shortcuts::pick(physical.chain(logical), &focused, &contexts) {
-            Ok(c) => c.map(|(id, params)| (id.clone(), if params.is_null() { json!({}) } else { params.clone() })),
-            Err(scopes) => {
-                let panels: Vec<String> = scopes.iter().map(|s| effectcraft_engine::shortcuts::scope_label(s)).collect();
-                app.ui.status = format!("This shortcut belongs to {}: focus one of them", panels.join(" and "));
-                None
-            }
-        };
-        if let Some((id, params)) = chosen {
-            if id == "edit.paste"
-                && let Some(t) = &pasted
+        if let Some((id, params)) = chosen_binding(app, &binds, key, mods, physical_key) {
+            // Effect Controls leaves modified arrows to their bindings. At the end of the
+            // layer stack there is no navigation, so keep the effect row selected.
+            if app.ui.focused == PanelKind::EffectControls
+                && !app.session.state.selected_props.is_empty()
+                && matches!(id.as_str(), "layer.selectNext" | "layer.selectPrevious")
+                && !app.session.has_layer_step_target(id == "layer.selectNext", params.get("add").and_then(Value::as_bool).unwrap_or(false))
             {
-                ctx.data_mut(|d| d.insert_temp(system_paste_id(), t.clone()));
+                ctx.input_mut(|i| i.consume_key(mods, key));
+                continue;
+            }
+            if matches!(paste_offer, Some(PasteOffer::Image(_)))
+                && (id != "edit.paste" || app.hooks.clipboard_svg.is_none() || app.ui.focused == PanelKind::Project)
+            {
+                continue;
+            }
+            if id == "edit.paste"
+                && let Some(offer) = paste_offer
+            {
+                ctx.data_mut(|d| d.insert_temp(offer_id(), Some(offer)));
             }
             let target = marker_shortcut_target(app, &id);
             if let Err(e) = invoke(app, ctx, target, params) {
                 app.ui.status = e;
             }
-            ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id()));
+            ctx.data_mut(|d| d.remove::<Option<PasteOffer>>(offer_id()));
         }
     }
 }
