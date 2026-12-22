@@ -7,6 +7,7 @@ mod aep_export;
 mod aep_import;
 mod analysis_inputs;
 mod analysis_signature;
+mod analysis_undo;
 mod anim_presets;
 mod anim_tools;
 mod aux_footage;

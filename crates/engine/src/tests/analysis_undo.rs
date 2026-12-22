@@ -1,0 +1,120 @@
+//! Undo, and edits, while a Warp Stabilizer or a 3D Camera Tracker is analysed anew.
+
+use effectcraft_project::LayerId;
+use serde_json::{Value, json};
+
+use super::mask_warp::shaky;
+use super::track::{frame_time, setup};
+use crate::Session;
+
+/// An effect that is analysed, and an edit that drops the analysis or the solve made from it.
+struct Case {
+    effect: &'static str,
+    edit: (&'static str, Value),
+}
+
+fn cases() -> [Case; 3] {
+    let mask = || ("mask.new", json!({"vertices": [[10, 10], [200, 10], [200, 150]]}));
+    [
+        Case { effect: "Warp Stabilizer", edit: mask() },
+        Case { effect: "3D Camera Tracker", edit: mask() },
+        Case { effect: "3D Camera Tracker", edit: ("prop.set", json!({"path": "effects/#1/advanced/solveMethod", "value": 1})) },
+    ]
+}
+
+/// A clip of three frames with the effect applied, not analysed yet.
+fn applied(case: &Case) -> (Session, LayerId) {
+    let (mut s, clip, _) = setup(shaky);
+    let comp = s.active_comp_id().unwrap();
+    s.edit("trim", None, |p, _| {
+        p.comp_mut(comp).unwrap().layer_mut(clip).unwrap().out_point = frame_time(3);
+        Ok(())
+    })
+    .unwrap();
+    s.execute_checked("effect.apply", json!({"layers": [clip.0], "effect": case.effect})).unwrap();
+    (s, clip)
+}
+
+/// What the app does in every frame: finish an analysis, start the next one that waits.
+fn poll(s: &mut Session) {
+    s.poll_warp(true);
+    s.poll_camera(true);
+}
+
+fn running(s: &Session) -> bool {
+    s.warp_job.is_some() || s.camera_job.is_some()
+}
+
+/// Let the analysis that runs come to its end, and the app take note of it.
+fn finish(s: &mut Session) {
+    if let Some(job) = &mut s.warp_job {
+        job.join_worker();
+    }
+    if let Some(job) = &mut s.camera_job {
+        job.join_worker();
+    }
+    poll(s);
+}
+
+/// [`applied`], analysed, with nothing left to do.
+fn analysed(case: &Case) -> (Session, LayerId) {
+    let (mut s, clip) = applied(case);
+    poll(&mut s);
+    finish(&mut s);
+    assert!(!running(&s), "{}: analysed once", case.effect);
+    (s, clip)
+}
+
+fn edit(s: &mut Session, clip: LayerId, case: &Case) {
+    let (command, mut args) = case.edit.clone();
+    args["layer"] = json!(clip.0);
+    s.execute_checked(command, args).unwrap();
+}
+
+#[test]
+fn undo_during_a_new_analysis_keeps_the_analysis_it_brings_back() {
+    for case in cases() {
+        let (mut s, clip) = analysed(&case);
+        let before = s.project.clone();
+        edit(&mut s, clip, &case);
+        poll(&mut s);
+        assert!(running(&s), "{}: the edit has it analysed again", case.effect);
+        assert!(s.undo());
+        finish(&mut s);
+        assert!(s.project.same_content(&before), "{}: {}", case.effect, case.edit.0);
+        assert!(!running(&s), "{}: nothing is left to analyse", case.effect);
+        assert!(s.redo(), "{}: the edit can still be redone", case.effect);
+    }
+}
+
+#[test]
+fn an_analysis_that_undo_brings_back_is_not_made_again() {
+    for case in cases() {
+        let (mut s, clip) = analysed(&case);
+        edit(&mut s, clip, &case);
+        assert!(s.undo());
+        poll(&mut s);
+        assert!(!running(&s), "{}: {}", case.effect, case.edit.0);
+    }
+}
+
+#[test]
+fn an_edit_during_the_first_analysis_ends_with_what_the_edited_layer_gets() {
+    for case in cases() {
+        let (mut s, clip) = applied(&case);
+        poll(&mut s);
+        edit(&mut s, clip, &case);
+        finish(&mut s);
+        assert!(running(&s), "{}: {}", case.effect, case.edit.0);
+        if let Some(p) = s.camera_progress() {
+            assert_eq!(p.solve_only, case.edit.0 == "prop.set", "new tracks are kept when only the solve settings changed");
+        }
+        finish(&mut s);
+
+        let (mut edited, clip) = applied(&case);
+        edit(&mut edited, clip, &case);
+        poll(&mut edited);
+        finish(&mut edited);
+        assert!(!running(&s) && s.project.same_content(&edited.project), "{}: {}", case.effect, case.edit.0);
+    }
+}

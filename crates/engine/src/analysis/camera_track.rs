@@ -7,7 +7,9 @@
 //! camera"). When only the solve settings changed (Shot Type, Angle of View, Solve Method,
 //! deleted points) the stored tracks are re-solved without re-tracking. Results are written into
 //! the effect's hidden parameters as one undo step; edits that change the layer's frames clear
-//! them and queue the effect again (`invalidate`, run after every edit), like After Effects.
+//! them and queue the effect again (`invalidate`, run after every edit). Results that an edit
+//! outdated before the job ended are dropped, and the effect queued: undo may have brought back
+//! ones that fit.
 //!
 //! Composition space: the solve's canonical frame maps to comp world by
 //! [`CameraSolve::world`] with the zoom of the first solved frame (focal length × the layer's
@@ -131,6 +133,22 @@ fn tracks_key_of(input: String, g: &PropGroup) -> String {
 /// edit from `before` to `project` ([`frames_key::analysis_key_matches`]).
 fn tracks_match(before: &Project, project: &Project, cid: ItemId, l: &Layer, g: &PropGroup) -> bool {
     frames_key::analysis_key_matches(before, project, cid, l, g.uid, &str_of(g, TRACKS_KEY), |k| tracks_key_of(k, g))
+}
+
+/// Whether the instance has tracks of its input, and their solve (or a failed one), with its
+/// settings as they are now.
+fn is_solved(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
+    let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
+    let Some(g) = l.props.find_group(effect) else { return false };
+    !str_of(g, TRACKS).is_empty() && tracks_match(p, p, comp, l, g) && str_of(g, SOLVE_KEY) == ct::solve_key(&ct::settings(&static_params(g)))
+}
+
+/// Whether the instance is there with other frames to track than the ones that `key` is for or,
+/// for a job that only solved, with other solve settings. (New tracks of the right frames are kept
+/// whatever the settings: only their solve is made again.)
+fn is_outdated(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid), key: &str, only_solved: Option<&str>) -> bool {
+    let at = p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| Some((l, l.props.find_group(effect)?)));
+    at.is_some_and(|(l, g)| tracks_key(p, comp, l, g) != key || only_solved.is_some_and(|k| ct::solve_key(&ct::settings(&static_params(g))) != k))
 }
 
 /// Parameters of an instance from static values (the tracker's settings are not animated).
@@ -376,6 +394,16 @@ impl Session {
             (Some(res), None) if !st.cancelled => {
                 let (cid, lid, uid) = (job.comp, job.layer, job.effect);
                 let (key, skey) = (job.key.clone(), job.solve_key.clone());
+                // Written, they would take the place of the tracks or the solve that undo brought back.
+                if is_outdated(&self.project, (cid, lid, uid), &key, res.tracks.is_none().then_some(&skey)) {
+                    if !self.camera_pending.contains(&(cid, lid, uid)) {
+                        self.camera_pending.push((cid, lid, uid));
+                    }
+                    let what = if st.solve_only { "the input or the settings" } else { "the input" };
+                    self.events.push(Event::Toast { message: format!("3D Camera Tracker: {what} changed while analysing"), error: false });
+                    self.bump();
+                    return true;
+                }
                 let tracks_json = res.tracks.as_ref().map(CameraTracks::to_json);
                 let (solve_json, method, avg, msg, failed) = match &res.solve {
                     Ok(s) => (
@@ -439,7 +467,8 @@ impl Session {
         if auto && self.camera_job.is_none() && self.offloaded(JobKind::Camera).is_none() {
             while let Some((c, l, e)) = self.camera_pending.first().copied() {
                 self.camera_pending.remove(0);
-                if self.start_camera(c, l, e, false).is_ok() {
+                // Undo may have brought its tracks and solve back since it was queued.
+                if !is_solved(&self.project, (c, l, e)) && self.start_camera(c, l, e, false).is_ok() {
                     return true;
                 }
             }
