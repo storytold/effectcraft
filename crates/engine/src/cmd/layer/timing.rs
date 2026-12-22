@@ -579,8 +579,6 @@ struct Code {
     /// A `/` came right after a `}`: only a parser can tell for every case what that is, a labelled
     /// block or a function's body for one.
     unsure: bool,
-    /// A name is spelled with an escape (`\u006cayer`).
-    escaped_name: bool,
     /// How often its comments say `layer`.
     in_comments: usize,
 }
@@ -629,7 +627,6 @@ impl Code {
     fn token(&mut self, rest: &str, c: char) -> usize {
         let comment = rest.starts_with("//") || rest.starts_with("/*");
         self.unsure |= c == '/' && !comment && self.text.trim_end().ends_with('}');
-        self.escaped_name |= c == '\\';
         let len = match rest.get(..2) {
             Some("//") => rest.find(LINE_ENDS).unwrap_or(rest.len()),
             Some("/*") => rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4),
@@ -647,6 +644,10 @@ impl Code {
             let len = string_len(rest, c);
             self.strings.push(self.text.len()..self.text.len() + len);
             self.text.push_str(rest.get(..len).unwrap_or(""));
+            return len;
+        }
+        if let Some((spelled, len)) = escaped_char(rest) {
+            self.text.push(spelled);
             return len;
         }
         let mut shown = c;
@@ -727,13 +728,40 @@ fn regex_len(text: &str) -> Option<usize> {
     None
 }
 
+/// The character that `rest` starts with an escape for (a name can be spelled `\u006cayer`), and the
+/// length of that escape.
+fn escaped_char(rest: &str) -> Option<(char, usize)> {
+    let hex = rest.strip_prefix("\\u")?;
+    let (hex, len) = match hex.strip_prefix('{') {
+        Some(h) => h.split_once('}').map(|(h, _)| (h, h.len() + 4))?,
+        None => (hex.get(..4)?, 6),
+    };
+    Some((char::from_u32(u32::from_str_radix(hex, 16).ok()?)?, len))
+}
+
 /// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
-    let Code { text: code, strings, unsure, escaped_name, in_comments, .. } = Code::of(text);
+    let Code { text: code, strings, unsure, in_comments, .. } = Code::of(text);
+    let quoted = |at: usize| strings.iter().any(|r| r.contains(&at));
+    // Whether the expression gives `name` a meaning of its own, or hands it on.
+    let rebound = |name: &str| {
+        code.match_indices(name).filter(|(at, _)| !quoted(*at)).any(|(at, _)| {
+            let (before, after) = (code.get(..at).unwrap_or("").trim_end(), code.get(at + name.len()..).unwrap_or(""));
+            let whole =
+                ends_in_word(code.get(..at + name.len()).unwrap_or(""), name) && !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+            let next = after.trim_start();
+            let set = next.starts_with('=') && !next.starts_with("==");
+            whole && (set || (name == "comp" && !next.starts_with('(')) || ["function", "var", "let", "const"].iter().any(|w| ends_in_word(before, w)))
+        })
+    };
+    let (own_comp, own_this) = (rebound("comp"), rebound("thisComp"));
     let on = |owner: &str| {
         // `comp("Main")?.layer(…)` is the same call too.
         let owner = owner.trim_end().trim_end_matches("?.").trim_end_matches('?').trim_end();
-        if ends_in_word(owner, "thisComp") { On::Own } else { On::Comp(called_comp(owner).map(str::to_string)) }
+        if ends_in_word(owner, "thisComp") && !own_this {
+            return On::Own;
+        }
+        On::Comp(called_comp(owner).filter(|_| !own_comp).map(str::to_string))
     };
     let call = |at: usize| {
         let end = at + "layer".len();
@@ -773,15 +801,18 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
     };
     // `thisComp[key](…)` can be one too, unless the key is a number or written out as it is.
     let by_key = |at: usize| {
+        if quoted(at) {
+            return None;
+        }
         let (rest, (owner, key)) = (code.get(at + 1..)?.trim_start(), code.get(..at)?.rsplit_once('[')?);
         let key = key.trim();
-        let quoted = key.chars().next().is_some_and(|q| matches!(q, '"' | '\'') && string_len(key, q) == key.len()) && !key.contains('\\');
-        let plain = quoted || key.chars().all(|c| c.is_ascii_digit());
+        let written = key.chars().next().is_some_and(|q| matches!(q, '"' | '\'') && string_len(key, q) == key.len()) && !key.contains('\\');
+        let plain = written || key.chars().all(|c| c.is_ascii_digit());
         let called = rest.strip_prefix("?.").unwrap_or(rest).trim_start().starts_with('(');
         (called && !plain).then(|| (on(owner), LayerArg::Computed))
     };
     let mut calls: Vec<_> = code.match_indices("layer").filter_map(|(at, _)| call(at)).collect();
-    if escaped_name || (unsure && calls.len() + in_comments < text.matches("layer").count()) {
+    if unsure && calls.len() + in_comments < text.matches("layer").count() {
         // One may have been taken for text.
         calls.push((On::Comp(None), LayerArg::Computed));
     }
