@@ -35,3 +35,15 @@ jobs:
       app-dir: EffectCraft
       install-relative-path: Programs/ArtCraft/EffectCraft
       install-scope: perUser
+
+  # The package job saves its dependency cache on main (2.4 GB) and the shared workflow has no input
+  # to stop it. Used once a day, it pushed the entries pull requests restore out of the repository's
+  # 10 GB cache budget, so it goes as soon as the call ends and the package job builds without it.
+  drop-package-cache:
+    needs: windows-arm64
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/drop-caches.yml
+    permissions:
+      actions: write
+    with:
+      key-pattern: '-rust-windows-arm64-package-'

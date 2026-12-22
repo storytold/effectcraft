@@ -13,7 +13,6 @@ use crate::{FillRule, Join};
 
 const ACC: f64 = 1e-3;
 
-// ------------------------------------------------------------------------------------------------
 // Subpath helpers
 
 /// One subpath as a list of segments.
@@ -91,7 +90,6 @@ pub fn vertex_count(p: &BezPath) -> usize {
     subs(p).iter().map(|s| s.segs.len() + usize::from(!s.closed)).sum()
 }
 
-// ------------------------------------------------------------------------------------------------
 // Trim Paths
 
 /// A path measured for trimming.
@@ -200,9 +198,6 @@ pub fn trim_individually(paths: &[BezPath], start: f64, end: f64, offset_deg: f6
         .collect()
 }
 
-// ------------------------------------------------------------------------------------------------
-// Pucker & Bloat
-
 /// Pucker & Bloat (`amount` in percent, −100..100). Positive (bloat) moves the vertices towards
 /// the path's centre (the mean of its vertices) and pushes the tangent handles away from it, so
 /// segments bulge outwards; negative (pucker) does the opposite, giving spiky shapes.
@@ -214,7 +209,23 @@ pub fn pucker_bloat(paths: &[BezPath], amount: f64) -> Vec<BezPath> {
     paths
         .iter()
         .map(|p| {
-            let verts: Vec<Point> = p.elements().iter().filter_map(|e| if matches!(e, PathEl::ClosePath) { None } else { e.end_point() }).collect();
+            // A closed subpath whose last segment ends back on its start lists that vertex twice.
+            let mut verts: Vec<Point> = Vec::new();
+            let mut first = 0;
+            for e in p.elements() {
+                match *e {
+                    PathEl::MoveTo(q) => {
+                        first = verts.len();
+                        verts.push(q);
+                    }
+                    PathEl::ClosePath => {
+                        if verts.len() > first + 1 && verts.last().is_some_and(|l| l.distance(verts[first]) <= 1e-9) {
+                            verts.pop();
+                        }
+                    }
+                    _ => verts.extend(e.end_point()),
+                }
+            }
             if verts.is_empty() {
                 return p.clone();
             }
@@ -260,9 +271,6 @@ pub fn pucker_bloat(paths: &[BezPath], amount: f64) -> Vec<BezPath> {
         })
         .collect()
 }
-
-// ------------------------------------------------------------------------------------------------
-// Round Corners
 
 /// Round Corners: every corner vertex (a tangent discontinuity, e.g. between two lines) is
 /// replaced by a circular arc that starts and ends `radius` along the adjacent segments (clamped
@@ -344,9 +352,6 @@ fn round_sub(sub: &Sub, r: f64, out: &mut BezPath) {
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// Offset Paths
-
 /// Offset Paths: grows (positive `amount`) or shrinks (negative) every path with the given line
 /// join. `copies` copies are made, copy *i* (0-based) offset by `amount · (i + 1 + copy_offset)`,
 /// all returned in the same compound path.
@@ -378,9 +383,6 @@ fn offset_within(paths: &[BezPath], amount: f64, join: Join, miter_limit: f64, c
         })
         .collect()
 }
-
-// ------------------------------------------------------------------------------------------------
-// Twist
 
 /// Twist: rotates the paths about `center` by an angle that grows linearly with the distance
 /// from the centre, from 0 at the centre to `angle_deg` at the farthest point, so the middle twists
@@ -452,7 +454,6 @@ pub fn twist(paths: &[BezPath], angle_deg: f64, center: [f64; 2]) -> Vec<BezPath
         .collect()
 }
 
-// ------------------------------------------------------------------------------------------------
 // Resampling (Zig Zag, Wiggle Paths)
 
 #[derive(Clone, Copy, Debug)]
@@ -671,9 +672,6 @@ pub fn wiggle(paths: &[BezPath], w: &WiggleParams, time_s: f64) -> Vec<BezPath> 
         })
         .collect()
 }
-
-// ------------------------------------------------------------------------------------------------
-// Merge Paths
 
 /// Merge Paths modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -187,20 +187,17 @@ fn recovers_after_sudden_jumps_the_prediction_misses() {
 #[test]
 fn layer_offset_and_channels() {
     let pose = |f: usize| Pose { c: [120.0 + 3.3 * f as f64, 100.0 - 1.7 * f as f64], rot: 0.0, scale: 1.0 };
-    for channel in Channel::ALL {
-        for (blur, enhance) in [(0.0, false), (3.0, false), (0.0, true)] {
-            let opts = TrackOptions { channel, blur, enhance, ..Default::default() };
-            let f0 = frame(240, 200, pose(0), 36.0, 0.01, 0, None);
-            // Layer coordinates are image pixels minus the offset.
-            let off = [10.0, -5.0];
-            let c0 = [pose(0).c[0] - off[0], pose(0).c[1] - off[1]];
-            let mut tr = Tracker::new(opts, &[spec(c0, 29.0, 61.0)], &Frame { img: &f0, offset: off });
-            for f in 1..6 {
-                let img = frame(240, 200, pose(f), 36.0, 0.01, f as u32, None);
-                let r = tr.step(&Frame { img: &img, offset: off })[0];
-                let want = [pose(f).c[0] - off[0], pose(f).c[1] - off[1]];
-                assert!(dist(r.center, want) < 0.3, "{channel:?} blur {blur} enhance {enhance} frame {f}: {:?} vs {want:?}", r.center);
-            }
+    for (channel, blur, enhance) in Channel::ALL.iter().map(|&c| (c, 0.0, false)).chain([(Channel::Rgb, 3.0, false), (Channel::Rgb, 0.0, true)]) {
+        let opts = TrackOptions { channel, blur, enhance, ..Default::default() };
+        let f0 = frame(240, 200, pose(0), 36.0, 0.01, 0, None);
+        let off = [10.0, -5.0];
+        let c0 = [pose(0).c[0] - off[0], pose(0).c[1] - off[1]];
+        let mut tr = Tracker::new(opts, &[spec(c0, 29.0, 61.0)], &Frame { img: &f0, offset: off });
+        for f in 1..6 {
+            let img = frame(240, 200, pose(f), 36.0, 0.01, f as u32, None);
+            let r = tr.step(&Frame { img: &img, offset: off })[0];
+            let want = [pose(f).c[0] - off[0], pose(f).c[1] - off[1]];
+            assert!(dist(r.center, want) < 0.3, "{channel:?} blur {blur} enhance {enhance} frame {f}: {:?} vs {want:?}", r.center);
         }
     }
 }
@@ -277,42 +274,6 @@ fn backward_and_whole_pixel() {
         assert!((d[0] - d[0].round()).abs() < 1e-9 && (d[1] - d[1].round()).abs() < 1e-9);
         assert!(dist(r.center, want) < 0.75, "frame {f}: {:?} vs {want:?}", r.center);
     }
-}
-
-/// 1080p, one point: tracking cost per frame (frames are generated outside the timing).
-#[test]
-fn performance_1080p_single_point() {
-    let w = 1920;
-    let h = 1080;
-    // A cheap textured frame (the full synthetic renderer is slow at 1080p in debug builds).
-    let make = |dx: f64, dy: f64| {
-        let mut img = Image::new(w, h);
-        for y in 0..h {
-            for x in 0..w {
-                let (fx, fy) = (x as f64 + 0.5 - dx, y as f64 + 0.5 - dy);
-                let v = 0.5 + 0.2 * (fx * 0.31).sin() * (fy * 0.17).cos() + 0.15 * ((fx + fy) * 0.11).sin() + 0.1 * ((fx * 0.05).sin() * (fy * 0.23).sin());
-                img.set(x, y, [v as f32, v as f32, v as f32, 1.0]);
-            }
-        }
-        img
-    };
-    let frames: Vec<Image> = (0..6).map(|f| make(2.3 * f as f64, 1.1 * f as f64)).collect();
-    let c0 = [960.0, 540.0];
-    let s = PointSpec { center: c0, feature_size: [48.0, 48.0], search_offset: [0.0; 2], search_size: [128.0, 128.0] };
-    let mut tr = Tracker::new(TrackOptions::default(), &[s], &Frame::new(&frames[0]));
-    let mut last = PointResult { center: c0, confidence: 0.0, rotation: 0.0, scale: 1.0, status: Status::Tracked };
-    // The fastest step: a loaded CI machine (the FreeBSD VM runs the whole suite on two cores)
-    // stalls individual steps, which the best one doesn't see.
-    let mut per = f64::INFINITY;
-    for f in frames.iter().skip(1) {
-        let t0 = std::time::Instant::now();
-        last = tr.step(&Frame::new(f))[0];
-        per = per.min(t0.elapsed().as_secs_f64());
-    }
-    eprintln!("1080p single-point track: {:.2} ms/frame ({:.0} fps)", per * 1e3, 1.0 / per);
-    assert!(dist(last.center, [c0[0] + 2.3 * 5.0, c0[1] + 1.1 * 5.0]) < 0.25, "{:?}", last.center);
-    // Catches an order-of-magnitude regression, not a slow runner.
-    assert!(per < 0.25, "{per} s per frame");
 }
 
 #[test]

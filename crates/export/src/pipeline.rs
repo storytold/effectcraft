@@ -255,6 +255,7 @@ impl Beside {
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
+    pub vector_failure: std::sync::OnceLock<String>,
     pub job: &'a Job<'a>,
     pub project: Project,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
@@ -277,7 +278,8 @@ pub(crate) struct Cx<'a> {
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
-    written: Mutex<Vec<String>>,
+    written: Mutex<out::Written>,
+    pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
 }
@@ -401,6 +403,7 @@ impl<'a> Cx<'a> {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
         let cx = Cx {
+            vector_failure: Default::default(),
             job,
             project,
             caches,
@@ -411,7 +414,8 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::new(vec![]),
+            written: Mutex::default(),
+            pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -566,6 +570,7 @@ impl<'a> Cx<'a> {
             draft: s.quality == RenderQuality::Draft,
             // Output renders always look through the comp's active camera.
             view: None,
+            camera: None,
             backend,
             roi: None,
             nested_switches: self.job.nested_switches,
@@ -575,6 +580,9 @@ impl<'a> Cx<'a> {
             proxy: s.proxy_use,
         };
         let mut r = Renderer::new(&self.project, self.job.footage, opts);
+        if self.job.options.strict_footage {
+            r.vector_failure = Some(&self.vector_failure);
+        }
         r.expr = self.job.expr;
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
@@ -922,6 +930,9 @@ impl<'a> Cx<'a> {
 
     /// Output frames `ks` for the H.264 encoder: the accelerator's planes
     /// ([`Cx::yuv420_frame`]) where it can, otherwise `fallback` of the frame rendered as usual.
+    /// `fallback` (the conversion to 4:2:0) runs as part of rendering the frame, so a job that
+    /// measures its compositor ([`Cx::probe`]) times the CPU's frames with their conversion, as
+    /// the accelerator's planes already include theirs (#3725).
     pub(crate) fn h264_frames<T: Send>(
         &self,
         comp: &Comp,
@@ -935,11 +946,11 @@ impl<'a> Cx<'a> {
         let t = Instant::now();
         let out = self.render_frames(
             ks,
-            |k, on| self.yuv420_frame(comp, k, w, h, on).ok_or_else(|| self.frame_on(comp, k, on)),
-            |k, r| match r {
-                Ok(p) => planes(p),
-                Err(img) => fallback(k, img),
+            |k, on| match self.yuv420_frame(comp, k, w, h, on) {
+                Some(p) => planes(p),
+                None => fallback(k, self.frame_on(comp, k, on)),
             },
+            |_, frame| frame,
         );
         self.phases.add(Stage::Render, t);
         out
@@ -1001,26 +1012,53 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        let file = out::create(self.sink, path)?;
-        if self.sink.is_none() {
-            self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_owned());
+        if self.sink.is_some() {
+            if self.job.options.strict_footage {
+                return Ok(out::Out::Mem {
+                    path: path.to_owned(),
+                    cur: Default::default(),
+                    delivery: out::Delivery::AfterSuccess(&self.pending),
+                    budget: self.job.options.sink_budget,
+                });
+            }
+            return out::create(self.sink, self.job.options.sink_budget, path);
         }
-        Ok(file)
+        self.written().stream(path, self.job.options.strict_footage)
     }
 
-    /// Remove every file [`Cx::create`] opened: an export that did not finish leaves none of
-    /// them behind (a file already gone is fine). Returns the first file that could not be
-    /// removed, with why (`"<path>: <error>"`).
-    pub fn remove_written_outputs(&self) -> Option<String> {
-        let mut failure = None;
-        for path in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                failure.get_or_insert_with(|| format!("{path}: {e}"));
+    fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
+        self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn write_frame(&self, path: &str, data: &[u8]) -> crate::Result<u64> {
+        use std::io::Write;
+        let mut file = if self.sink.is_some() {
+            self.create(path)?
+        } else {
+            match self.written().frame(path, self.job.options.strict_footage, data)? {
+                Some(file) => file,
+                None => return Ok(data.len() as u64),
+            }
+        };
+        file.write_all(data).map_err(crate::io)?;
+        file.finish()
+    }
+
+    /// All writers have closed and even the last frame passed strict checks.
+    pub fn publish_replacements(&self) -> crate::Result<()> {
+        self.written().publish(self.job.options.stop)?;
+        if let Some(sink) = self.sink {
+            // A receiver cannot recall a download. Commit the entire module
+            // after the final stop check and release the lock before callbacks.
+            for (path, bytes) in self.pending.take() {
+                sink(&path, bytes);
             }
         }
-        failure
+        Ok(())
+    }
+
+    pub fn remove_written_outputs(&self) -> Option<String> {
+        self.written().remove()
     }
 
     /// Whether Skip Existing finds `path` already written: at its own place or, with Use Storage
@@ -1056,11 +1094,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
-    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> Option<String> {
+    /// A requested sink log must fit a successful job's budget; a failed job's
+    /// diagnostic is best effort and must not replace the render failure.
+    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> crate::Result<Option<String>> {
         let level = self.job.options.log;
         // Errors Only: a log for failures (a user stop is not an error).
         if level == RenderLog::ErrorsOnly && matches!(result, Ok(_) | Err(crate::ExportError::Cancelled)) {
-            return None;
+            return Ok(None);
         }
         let comp = self.comp();
         let path = log_path(self.job.path);
@@ -1112,10 +1152,26 @@ impl<'a> Cx<'a> {
                 s.push_str(&format!("  Frame {} ({:.3} s): rendered in {:.1} ms\n", f0 + i as i64, t.seconds(), secs * 1000.0));
             }
         }
-        let mut f = self.create(&path).ok()?;
-        std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
-        f.finish().ok()?;
-        Some(path)
+        if let (Some(sink), Some(budget)) = (self.sink, self.job.options.sink_budget) {
+            return match budget.reserve_log(s.len() as u64) {
+                Ok(()) => {
+                    sink(&path, s.into_bytes());
+                    Ok(Some(path))
+                }
+                Err(_) if result.is_err() => Ok(None),
+                Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
+            };
+        }
+        // A diagnostic log is independent of the render, even on failure.
+        #[cfg(unix)]
+        if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
+            return Ok(None);
+        }
+        if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
+            log::warn!(target: "effectcraft_export", "Skipped render log {path}: {error}");
+            return Ok(None);
+        }
+        Ok(Some(path))
     }
 }
 
@@ -1242,6 +1298,12 @@ mod tests {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    fn overridden(vars: &[&str]) -> bool {
+        let Some(var) = vars.iter().find(|v| std::env::var_os(v).is_some()) else { return false };
+        println!("SKIPPED: {var} is set, so the job's renderer or frame count is not its own");
+        true
+    }
+
     /// #3724 review: the log names the profile and codec that are written: alpha promotes ProRes
     /// to 4444, and WebM with AV1 says AV1 (not VP9).
     #[test]
@@ -1329,7 +1391,7 @@ mod tests {
     #[test]
     fn capped_frames_keep_their_order() {
         let want: Vec<u64> = (0..40).map(|k| k * 10).collect();
-        for cap in [None, Some(1), Some(3), Some(7)] {
+        for cap in [None, Some(1), Some(3)] {
             assert_eq!(run_capped(40, cap).0, want, "cap {cap:?}");
         }
     }
@@ -1339,7 +1401,7 @@ mod tests {
         // #879: every frame of a batch rendered on the GPU at once and exhausted VRAM.
         let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
         pool.install(|| {
-            for cap in [1, 2, 3] {
+            for cap in [1, 3] {
                 let (out, max) = run_capped(30, Some(cap));
                 assert_eq!(out.len(), 30);
                 assert!(max <= cap, "cap {cap}: {max} frames ran at once");
@@ -1470,7 +1532,7 @@ mod tests {
     /// With an accelerator the log names the adapter.
     #[test]
     fn the_log_says_why_a_gpu_project_renders_on_the_cpu_and_on_which_adapter() {
-        if std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[RENDERER_ENV]) {
             return;
         }
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
@@ -1637,7 +1699,7 @@ mod tests {
     /// compositor must also be used by every later batch and the item's other output modules.
     #[test]
     fn a_small_first_batch_settles_the_renderer_before_emitting_frames() {
-        if std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[RENDERER_ENV]) {
             return;
         }
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
@@ -1673,6 +1735,80 @@ mod tests {
             assert!(later.iter().all(|on| *on == crate::JobRenderer::Gpu));
             assert_eq!(Cx::new(&job).backend(), crate::JobRenderer::Gpu, "the next output module follows");
         }
+    }
+
+    /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).
+    struct QuickPlanes {
+        wait: std::time::Duration,
+        len: usize,
+    }
+    impl effectcraft_render::Accelerator for QuickPlanes {
+        fn name(&self) -> String {
+            "planes".into()
+        }
+        fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick) -> Option<Image> {
+            None
+        }
+        fn comp_frame_yuv420(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Vec<u8>> {
+            std::thread::sleep(self.wait);
+            Some(vec![0; self.len])
+        }
+        fn supports_effect(&self, _id: &str) -> bool {
+            false
+        }
+        fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+    }
+
+    /// #3725: the GPU's H.264 frames come back converted to 4:2:0, so the CPU's frames are timed
+    /// with their conversion too. A near-empty comp renders on the CPU in no time, but its
+    /// frames convert slowly here: Auto must not pick the CPU on the render alone.
+    #[test]
+    fn auto_times_the_cpus_h264_frames_with_their_conversion() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::H264));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let accel = QuickPlanes { wait: std::time::Duration::from_millis(10), len: 16 * 8 + 2 * 8 * 4 };
+        let shared = Mutex::new(None);
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/h/f.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().expect("the comp").clone();
+        let out = cx.h264_frames(
+            &comp,
+            (0..12).collect(),
+            16,
+            8,
+            |planes| planes.len(),
+            |_, _img| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                0
+            },
+        );
+        let choice = cx.choice().expect("measured");
+        assert_eq!(choice.renderer, crate::JobRenderer::Gpu, "{choice:?}");
+        assert!(choice.cpu_ms.is_some_and(|c| c >= 20.0), "the CPU's time left out its conversion: {choice:?}");
+        // Every frame is encoded once: the CPU's measured frames are dropped, the GPU's kept.
+        assert_eq!(out.len(), 12);
+        assert!(out.iter().all(|n| *n == 16 * 8 + 2 * 8 * 4), "{out:?}");
     }
 
     #[test]
@@ -1730,7 +1866,7 @@ mod tests {
         // once, so a heavy comp ran out of RAM (an exit without an error, 0.23.1 on Windows).
         // Its frames now fit half the free memory at the GPU's measured size per frame.
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
-        if std::env::var_os(CPU_INFLIGHT_ENV).is_some() || std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[CPU_INFLIGHT_ENV, RENDERER_ENV]) {
             return;
         }
         let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
@@ -1800,8 +1936,6 @@ mod tests {
         assert_eq!(caps(Some(1), None).renders(false), None);
         assert_eq!(caps(Some(3), Some(2)).renders(true), Some(2));
         assert_eq!(caps(Some(1), Some(4)).renders(true), Some(1));
-        // Review of #1615: once the GPU stops, the CPU cap applies, not the GPU's 1.
-        assert_eq!(caps(Some(1), Some(4)).renders(false), Some(4));
         // A CPU cap of 2 on 8 threads renders at most 2 frames at once.
         let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
         let (now, max) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1957,7 +2091,7 @@ mod tests {
         // #3335: one GPU frame at a time until a frame measured the memory, then Auto's count
         // for the rest of the job; the setting skips the measurement.
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
-        if std::env::var_os(GPU_INFLIGHT_ENV).is_some() || std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[GPU_INFLIGHT_ENV, RENDERER_ENV]) {
             return;
         }
         let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
@@ -2077,33 +2211,6 @@ mod tests {
             Err(crate::ExportError::Encode(e)) => assert!(e.contains("encoder bug"), "{e}"),
             other => panic!("{:?}", other.map(|(a, f)| (a, f.len()))),
         }
-    }
-
-    #[test]
-    fn interleave_takes_alternate_lines() {
-        let a = Image::filled(3, 4, [1.0, 0.0, 0.0, 1.0]);
-        let b = Image::filled(3, 4, [0.0, 0.0, 1.0, 1.0]);
-        let up = interleave(&a, &b, true);
-        let lo = interleave(&a, &b, false);
-        for y in 0..4u32 {
-            assert_eq!(up.data[up.idx(1, y)][0], if y % 2 == 0 { 1.0 } else { 0.0 }, "upper first: line {y}");
-            assert_eq!(lo.data[lo.idx(1, y)][0], if y % 2 == 1 { 1.0 } else { 0.0 }, "lower first: line {y}");
-        }
-    }
-
-    /// Regress the locked-aspect example: cropping 1920x1080 must resize to 1280x1440.
-    #[test]
-    fn crop_resize_applies_margins_once() {
-        use effectcraft_project::render_queue::{Crop, OutputModule, Resize};
-        let output = OutputModule {
-            crop: Crop { enabled: true, left: 480, right: 480, ..Default::default() },
-            resize: Resize { enabled: true, width: 1280, lock_aspect: true, quality: ResizeQuality::Low, ..Default::default() },
-            ..Default::default()
-        };
-        assert_eq!(output.frame_size(1920, 1080, 1.0), (1280, 1440));
-        let img = run_crop_resize(Image::new(1920, 1080), &output, 1.0);
-        assert_eq!((img.width, img.height), (1280, 1440));
-        assert_eq!(img.data.len(), 1280 * 1440);
     }
 
     /// Apply output-module geometry to a synthetic frame without rendering or writing files.

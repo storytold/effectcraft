@@ -1,5 +1,4 @@
-//! Text animators: the animator properties and range selectors of a text layer, into
-//! EffectCraft's animators (`text/animators`).
+//! Text animator properties, selectors and grouping settings into EffectCraft's text groups.
 //!
 //! Every value is stored as After Effects shows it (579-593): positions, anchor points, stroke
 //! widths and line spacing in pixels, scales, opacity, Start / End / Offset, Amount, Smoothness and
@@ -9,9 +8,9 @@
 //! `Index Start / End / Offset` hold the range in characters; EffectCraft's Start / End / Offset are
 //! characters then too.
 //!
-//! Not imported, and reported in [`LossCategory::TextLayers`]: wiggly and expression selectors,
-//! animator properties other than the ones mapped below (Character Value, Fill / Stroke
-//! Hue, Saturation and Brightness, Fill Opacity, 3D rotations, variable font axes, ...), and a
+//! Not imported, and reported in [`LossCategory::TextLayers`]: wiggly selectors,
+//! animator properties other than the ones mapped below (Fill / Stroke Hue, Saturation and
+//! Brightness, Fill Opacity, 3D rotations, variable font axes, ...), and a
 //! Tracking Type other than the default.
 
 use crate::{PropGroup as AepGroup, PropNode, Property as AepProp};
@@ -20,6 +19,7 @@ use effectcraft_project::{Node, PropGroup, Property};
 
 use crate::import::props::{Kind, import_expression, import_keys};
 use crate::import::report::{Collector, LossCategory};
+use crate::import::text::has_stored;
 use crate::import::time::TimeMap;
 
 /// More animators or selectors than this on one layer are not imported (and reported).
@@ -41,8 +41,10 @@ const PROPS: &[(&str, &str, &str, Kind)] = &[
     ("ADBE Text Stroke Width", "strokeWidth", "strokeWidth", Kind::Number),
     ("ADBE Text Tracking Amount", "tracking", "tracking", Kind::Number),
     ("ADBE Text Line Spacing", "lineSpacing", "lineSpacing", Kind::Vec2),
+    ("ADBE Text Line Anchor", "lineAnchor", "lineAnchor", Kind::Number),
     ("ADBE Text Blur", "blur", "blur", Kind::Vec2),
     // Character Offset (728): After Effects adds Character Range and Character Alignment with it.
+    ("ADBE Text Character Replace", "characterValue", "characterValue", Kind::Number),
     ("ADBE Text Character Offset", "characterOffset", "characterOffset", Kind::Number),
     ("ADBE Text Character Range", "characterOffset", "characterRange", Kind::EffectPopup(2)),
 ];
@@ -66,6 +68,12 @@ const ADVANCED: &[(&str, &str, Kind)] = &[
     ("ADBE Text Random Seed", "randomSeed", Kind::Number),
 ];
 
+const EXPRESSION_AMOUNT: &str = "ADBE Text Expressible Amount";
+const EXPRESSION_SELECTOR: &[(&str, &str, Kind)] =
+    &[("ADBE Text Range Type2", "basedOn", Kind::EffectPopup(4)), (EXPRESSION_AMOUNT, "amount", Kind::Vec3Percent)];
+const MORE_OPTIONS: &[(&str, &str, Kind)] =
+    &[("ADBE Text Anchor Point Option", "anchorGrouping", Kind::EffectPopup(4)), ("ADBE Text Anchor Point Align", "groupingAlignment", Kind::Vec2)];
+
 struct Cx<'c, 'i> {
     what: &'c str,
     tm: &'c TimeMap,
@@ -73,10 +81,25 @@ struct Cx<'c, 'i> {
     col: &'c mut Collector,
 }
 
-/// Imports the animators of `text` (the layer's `ADBE Text Animators` group) into `target` (its
-/// `text/animators` group).
-pub(crate) fn import_animators(animators: &AepGroup<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, target: &mut PropGroup, col: &mut Collector) {
+/// Imports the text layer's animators and supported More Options properties.
+pub(crate) fn import_animation(text: &AepGroup<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, target: &mut PropGroup, col: &mut Collector) {
     let mut cx = Cx { what, tm, ids, col };
+    if let Some(PropNode::Group(options)) = text.get("ADBE Text More Options") {
+        if let Some(target) = target.sub_mut("moreOptions") {
+            let here = format!("{what}: More Options");
+            import_properties(&options, target, MORE_OPTIONS, &here, &mut cx);
+        } else if has_stored(&options, 0) {
+            cx.col.lose(LossCategory::TextLayers, format!("{what}: More Options are not imported"));
+        }
+    }
+    let Some(PropNode::Group(animators)) = text.get("ADBE Text Animators") else { return };
+    if animators.entries().is_empty() {
+        return;
+    }
+    let Some(target) = target.sub_mut("animators") else {
+        cx.col.lose(LossCategory::TextLayers, format!("{what}: the text layer has no animator group, its text animators are not imported"));
+        return;
+    };
     for (i, e) in animators.entries().iter().enumerate() {
         if i >= MAX_ITEMS {
             cx.col.lose(LossCategory::TextLayers, format!("{what}: more than {MAX_ITEMS} text animators, the rest not imported"));
@@ -104,7 +127,13 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
         _ => None,
     };
     if let Some(p) = &aep_props {
+        let replaces_characters = matches!(p.get("ADBE Text Character Replace"), Some(PropNode::Property(_)));
         for e in p.entries() {
+            // Character Range is shared by Character Value and Offset. Its record alone must
+            // not add an Offset to an animator that only sets Character Value.
+            if replaces_characters && e.match_name == "ADBE Text Character Range" {
+                continue;
+            }
             match PROPS.iter().find(|(m, ..)| *m == e.match_name) {
                 Some((_, kind, ..)) if !kinds.contains(kind) => kinds.push(kind),
                 Some(_) => {}
@@ -113,7 +142,14 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
             }
         }
     }
-    let props: Vec<Property> = kinds.iter().flat_map(|k| build::text_anim_props(cx.ids, k, false)).collect();
+    let mut props: Vec<Property> = Vec::new();
+    for kind in kinds {
+        for prop in build::text_anim_props(cx.ids, kind, false) {
+            if prop.match_id != "characterRange" || !props.iter().any(|existing| existing.match_id == prop.match_id) {
+                props.push(prop);
+            }
+        }
+    }
     let mut a = build::text_animator(cx.ids, &name, props);
     if let (Some(p), Some(target)) = (&aep_props, a.sub_mut("properties")) {
         for (m, _, id, kind) in PROPS {
@@ -145,6 +181,10 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
                 match e.node {
                     PropNode::Group(sg) if e.match_name == "ADBE Text Selector" => {
                         let r = range_selector(&sg, i, &here, cx);
+                        sels.children.push(Node::Group(r));
+                    }
+                    PropNode::Group(sg) if e.match_name == "ADBE Text Expressible Selector" => {
+                        let r = expression_selector(&sg, i, &here, cx);
                         sels.children.push(Node::Group(r));
                     }
                     _ => cx.col.lose(LossCategory::TextLayers, format!("{here}: selector {} not imported", e.match_name)),
@@ -182,6 +222,36 @@ fn range_selector(g: &AepGroup<'_, '_>, index: usize, animator: &str, cx: &mut C
     r
 }
 
+fn expression_selector(g: &AepGroup<'_, '_>, index: usize, animator: &str, cx: &mut Cx<'_, '_>) -> PropGroup {
+    let name = g.user_name().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Expression Selector {}", index.saturating_add(1)));
+    let here = format!("{animator} '{name}'");
+    let mut selector = build::expression_selector(cx.ids, &name);
+    if matches!(g.get(EXPRESSION_AMOUNT), Some(PropNode::Property(_)))
+        && let Some(amount) = selector.get_mut("amount")
+    {
+        // The builder's expression is a default for a new selector. A stored Amount specifies
+        // its own expression (or none) and must not silently get the builder default.
+        amount.expr = None;
+    }
+    import_properties(g, &mut selector, EXPRESSION_SELECTOR, &here, cx);
+    selector
+}
+
+fn import_properties(g: &AepGroup<'_, '_>, target: &mut PropGroup, specs: &[(&str, &str, Kind)], here: &str, cx: &mut Cx<'_, '_>) {
+    for e in g.entries() {
+        match (e.node, specs.iter().find(|(name, ..)| *name == e.match_name)) {
+            (PropNode::Property(p), Some((name, id, kind))) if let Some(prop) = target.get_mut(id) => set_prop(&p, prop, *kind, name, here, cx),
+            (PropNode::Property(p), _) if p.flags() == Some(1) || p.is_animated() || p.expression().is_some() => {
+                cx.col.lose(LossCategory::TextLayers, format!("{here}: property {} not imported", e.match_name));
+            }
+            (PropNode::Group(group), _) if has_stored(&group, 1) => {
+                cx.col.lose(LossCategory::TextLayers, format!("{here}: group {} not imported", e.match_name));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Sets property `id` of `target` from the stored property `match_name` of `g`: its keys, or its
 /// static value, and its expression.
 fn set(target: &mut PropGroup, id: &str, g: &AepGroup<'_, '_>, match_name: &str, kind: Kind, here: &str, cx: &mut Cx<'_, '_>) {
@@ -199,5 +269,9 @@ fn set_prop(node: &AepProp<'_, '_>, prop: &mut Property, kind: Kind, match_name:
             None => cx.col.lose(LossCategory::DamagedData, format!("{here}: {match_name} holds a value that is not valid, default used")),
         }
     }
-    import_expression(node, prop, cx.col);
+    if node.expression_enabled().is_none() && node.expression().is_some() {
+        cx.col.lose(LossCategory::TextLayers, format!("{here}: {match_name} expression is not imported"));
+    } else {
+        import_expression(node, prop, cx.col);
+    }
 }

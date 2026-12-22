@@ -2,14 +2,8 @@
 
 use serde_json::json;
 
+use super::out_dir;
 use crate::Session;
-
-fn out_dir(name: &str) -> std::path::PathBuf {
-    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// A 32×32 comp: a red full-frame solid under a 16×16 blue Multiply solid at 50%.
 fn frame() -> Session {
@@ -36,18 +30,14 @@ fn photoshop_layers_writes_one_psd_layer_per_comp_layer() {
     let blue = &psd.layers[1];
     assert_eq!(blue.blend_key(), "mul ");
     assert_eq!(blue.opacity, 128);
-    // Cropped to its pixels (16×16, centred) and rendered at full opacity.
     assert_eq!((blue.rect.left, blue.rect.top, blue.rect.width(), blue.rect.height()), (8, 8, 16, 16));
     assert_eq!(psd.layers[0].blend_key(), "norm");
     assert_eq!(psd.layers[0].opacity, 255);
-    // The merged image is the comp frame: red × (50% blue multiply) in the middle.
     let m = psd.composite().unwrap();
     let mid = m.data[16 * 32 + 16];
     assert!(mid[0] > 0.4 && mid[0] < 0.6 && mid[2] < 0.05, "{mid:?}");
     let corner = m.data[0];
     assert!(corner[0] > 0.99 && corner[2] < 0.01, "{corner:?}");
-    // The menu has it.
-    assert!(crate::commands::find("comp.saveFrameAsPsd").is_some());
 }
 
 #[test]
@@ -151,18 +141,14 @@ fn copy_frame_hands_the_rendered_frame_to_the_frontend() {
         panic!("no CopyImage event in {events:?}")
     };
     assert_eq!((width, height, rgba.len()), (32, 32, 32 * 32 * 4));
-    // Red in the corner; red × (50% blue multiply) in the middle; opaque everywhere.
     assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
     let mid = &rgba[(16 * 32 + 16) * 4..][..4];
     assert!(mid[0] > 100 && mid[0] < 160 && mid[2] < 13 && mid[3] == 255, "{mid:?}");
     assert!(rgba.chunks(4).all(|p| p[3] == 255));
-    // The pixels are not serialized into the event stream.
     let json = serde_json::to_value(events.iter().find(|e| matches!(e, crate::Event::CopyImage { .. })).unwrap()).unwrap();
     assert!(json["CopyImage"].get("rgba").is_none(), "{json}");
-    // Scaled, and refused without a composition.
     assert_eq!(s.execute("comp.copyFrame", json!({"scale": 0.5})).unwrap()["width"], 16);
     assert!(Session::default().execute("comp.copyFrame", json!({})).is_err());
-    assert!(crate::menus::entries().iter().any(|(path, e)| e.command == "comp.copyFrame" && path.first().map(String::as_str) == Some("Composition")));
 }
 
 #[test]

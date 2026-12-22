@@ -48,17 +48,6 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// sRGB-encoded → linear light.
-#[inline]
-pub fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
-/// Linear light → sRGB-encoded (over-range values continue the curve).
-#[inline]
-pub fn linear_to_srgb(c: f32) -> f32 {
-    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
-}
-
 /// GGX / Trowbridge–Reitz normal distribution, `a = roughness²`.
 #[inline]
 pub fn d_ggx(n_h: f32, a: f32) -> f32 {
@@ -329,6 +318,13 @@ pub fn shadow_factor(m: &ShadowMap, texels: &[f32], p: [f32; 3], ng: [f32; 3], n
     if !reach.is_finite() {
         reach = 1.0;
     }
+    // Every tap of a receiver more than `reach + 1` texels outside the map reads only texels
+    // outside it, where the light is unblocked. Returning here also keeps the jitter lattice
+    // below finite for map coordinates near `f32::MAX`, and catches NaN coordinates.
+    let (lo, hi) = (-(reach + 1.0), m.size as f32 + reach + 1.0);
+    if !(u >= lo && u <= hi && v >= lo && v <= hi) {
+        return 1.0;
+    }
     let n = (reach.ceil() as i32 + 1).clamp(5, PCF_MAX_TAPS);
     let step = reach / (n - 1) as f32;
     let half = (n - 1) as f32 * 0.5;
@@ -504,11 +500,15 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
     if !f.front {
         n = scale(n, -1.0);
     }
-    // Shadow lookups follow the geometric surface, not the normal map.
+    // Shadow lookups (the receiver plane and the slope bias) follow the geometric surface, not
+    // the normal map.
     let ng = n;
     if let Some(t) = tex(m.tex_normal) {
         let tn = [(t[0] * 2.0 - 1.0) * m.normal_scale, (t[1] * 2.0 - 1.0) * m.normal_scale, t[2] * 2.0 - 1.0];
+        // A back face reverses the whole tangent frame (tangent, bitangent and normal), so its
+        // mapped normal is the front one reversed.
         let tg = [f.tangent[0], f.tangent[1], f.tangent[2]];
+        let tg = if f.front { tg } else { scale(tg, -1.0) };
         // Gram-Schmidt against the shading normal.
         let tg = norm(sub(tg, scale(n, dot(n, tg))));
         let sign = if f.front { f.tangent[3] } else { -f.tangent[3] };
@@ -531,7 +531,7 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
         if n_l <= 0.0 {
             continue;
         }
-        let sh = if m.receives_shadows { light_shadow(s, l, f.pos, ng, n_l) } else { 1.0 };
+        let sh = if m.receives_shadows { light_shadow(s, l, f.pos, ng, dot(ng, to_l)) } else { 1.0 };
         let b = brdf(BrdfSurface { base: rgb, metallic, roughness: rough, specular: m.specular_k, diffuse: m.diffuse_k }, n, v, to_l);
         for c in 0..3 {
             out[c] += b[c] * l.color[c] * k * sh;
@@ -547,7 +547,7 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
         let f0 = [mix(0.04 * m.specular_k, rgb[0], metallic), mix(0.04 * m.specular_k, rgb[1], metallic), mix(0.04 * m.specular_k, rgb[2], metallic)];
         let (a, b) = env_brdf(n_v, rough);
         // The Environment light's shadow darkens its own diffuse and specular.
-        let sh = if m.receives_shadows { env_shadow(s, e, f.pos, ng, n) } else { 1.0 };
+        let sh = if m.receives_shadows { env_shadow(s, e, f.pos, ng, ng) } else { 1.0 };
         for c in 0..3 {
             let fs = f0[c] * a + b;
             out[c] += (irr[c] * rgb[c] * (1.0 - fs) * (1.0 - metallic) * m.diffuse_k + spec[c] * fs) * ao * sh;

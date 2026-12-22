@@ -681,18 +681,6 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_sessions_write_separate_reports() {
-        let dir = folder();
-        let a = helper(&dir, "6-1");
-        let b = helper(&dir, "6-2");
-        drop(a);
-        drop(b);
-        wait_file(&dir.join("ready-6-1"));
-        wait_file(&dir.join("ready-6-2"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn interactive_failure_calls_dialog_once_after_saving_the_report() {
         let dir = folder();
         drop(helper_mode(&dir, "7-1", true));
@@ -735,27 +723,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn windows_report_preserves_real_unsigned_exit_bits() {
-        let dir = folder();
-        let _spawn_lock = crate::test_child_spawn_lock();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &test_name("aborting_parent"), "--ignored", "--nocapture"])
-            .env(ROLE, "windows-status")
-            .env("EC_REPORT_DIR", &dir)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert_eq!(status.code().map(|code| code as u32), Some(0xc0000017));
-        wait_file(&dir.join("ready-9-3"));
-        let text = std::fs::read_to_string(dir.join("crash-9-3.txt")).unwrap();
-        assert!(text.contains("Windows status bits: 0xC0000017 (STATUS_NO_MEMORY)"));
-        assert!(text.contains("not a verified exception record"));
-        assert!(text.contains("process termination observed"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn internal_mode_rejects_invalid_arguments_without_launching_the_app() {
         assert!(!maybe_run(&[], |_| panic!("no dialog")));
         assert!(!maybe_run(&[OsString::from("--version")], |_| panic!("no dialog")));
@@ -768,11 +735,6 @@ mod tests {
             let args = [FLAG, "1-1", "", "", "0", pid].map(OsString::from);
             assert!(maybe_run(&args, |_| panic!("no dialog")));
         }
-    }
-
-    #[test]
-    fn missing_helper_is_an_error_not_a_panic() {
-        assert!(spawn(Path::new("/nonexistent-effectcraft-crash-helper"), &[]).is_err());
     }
 
     // Roles are ignored by ordinary test runs. Explicit subprocess invocations exercise

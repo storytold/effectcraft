@@ -6,7 +6,7 @@ use effectcraft_project::ParamUi;
 
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
 }
 
@@ -259,7 +259,7 @@ pub fn levels_channel_ids(ch: usize) -> [String; 5] {
     ["InBlack", "InWhite", "Gamma", "OutBlack", "OutWhite"].map(|s| format!("{pre}{s}"))
 }
 
-fn level(v: f32, [ib, iw, g, ob, ow]: [f32; 5], (clip_b, clip_w): (bool, bool)) -> f32 {
+fn level_f32(v: f32, [ib, iw, g, ob, ow]: [f32; 5], (clip_b, clip_w): (bool, bool)) -> f32 {
     let mut t = (v - ib) / (iw - ib).max(1e-6);
     if clip_b {
         t = t.max(0.0);
@@ -268,6 +268,37 @@ fn level(v: f32, [ib, iw, g, ob, ow]: [f32; 5], (clip_b, clip_w): (bool, bool)) 
         t = t.min(1.0);
     }
     ob + (ow - ob) * levels_gamma(t, g)
+}
+
+/// The Levels curve in `f32`, or, where `f32` overflows, in `f64` clamped to ±`f32::MAX`. With
+/// clipping off a NaN input stays NaN, except on the GPU (`levels_level` in common.wgsl), which
+/// gives Output Black for it when the output range is empty.
+fn level(v: f32, settings: [f32; 5], clip: (bool, bool)) -> f32 {
+    let mapped = level_f32(v, settings, clip);
+    if mapped.is_finite() || v.is_nan() { mapped } else { level_beyond_f32(v, settings, clip) }
+}
+
+fn level_alpha(a: f32, settings: [f32; 5], clip: (bool, bool)) -> f32 {
+    let mapped = level_f32(a, settings, clip);
+    let [_, _, _, ob, _] = settings;
+    let mapped = if mapped.is_nan() && !a.is_nan() { ob } else { mapped };
+    mapped.clamp(0.0, 1.0)
+}
+
+fn level_beyond_f32(v: f32, [ib, iw, g, ob, ow]: [f32; 5], (clip_b, clip_w): (bool, bool)) -> f32 {
+    if ow == ob {
+        return ob;
+    }
+    let mut t = (f64::from(v) - f64::from(ib)) / f64::from((iw - ib).max(1e-6));
+    if clip_b {
+        t = t.max(0.0);
+    }
+    if clip_w {
+        t = t.min(1.0);
+    }
+    let curve = t.abs().powf(1.0 / f64::from(g)).copysign(t);
+    let mapped = f64::from(ob) + (f64::from(ow) - f64::from(ob)) * curve;
+    mapped.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
 }
 
 const LEVELS_IDENTITY: [f32; 5] = [0.0, 1.0, 1.0, 0.0, 1.0];
@@ -297,7 +328,7 @@ fn levels(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 o[i] = level(c[i], chans[i].0, chans[i].1);
             }
         }
-        let na = if ident(&chans[3]) { a } else { level(a, chans[3].0, chans[3].1).clamp(0.0, 1.0) };
+        let na = if ident(&chans[3]) { a } else { level_alpha(a, chans[3].0, chans[3].1) };
         *px = crate::util::premul(o, na);
     });
     b
@@ -831,20 +862,16 @@ fn colorama(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let palette = if preset as usize == COLORAMA_PRESETS.len() - 1 { ColoramaPalette::parse(pr.s("outputCycle/palette")) } else { None }
         .unwrap_or_else(|| ColoramaPalette::preset(preset));
     let blend = 1.0 - pr.f("blend") as f32 / 100.0;
-    // Add Phase.
     let add = ctx.layer_param("inputPhase/addPhase", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true));
     let add_from = pr.e("inputPhase/addPhaseFrom");
     let add_mode = pr.e("inputPhase/addMode");
-    // Modify.
     let modify = pr.e("modify/modify");
     let modify_alpha = pr.b("modify/modifyAlpha");
     let change_empty = pr.b("modify/changeEmptyPixels");
-    // Pixel Selection.
     let match_mode = pr.e("pixelSelection/matchingMode");
     let key = pr.color("pixelSelection/matchingColor");
     let tol = (pr.f("pixelSelection/matchingTolerance") / 100.0) as f32;
     let soft = (pr.f("pixelSelection/matchingSoftness") / 100.0) as f32;
-    // Masking.
     let mask_mode = pr.e("masking/maskingMode");
     let mask = (mask_mode != 0).then(|| ctx.layer_param("masking/maskLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true))).flatten();
     let composite = pr.get("masking/compositeOverLayer").is_none_or(|v| v.as_bool());

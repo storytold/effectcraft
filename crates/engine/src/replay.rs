@@ -51,7 +51,7 @@ const PROJECT_STARTS: &[&str] = &["file.newProject", "file.open", "file.openDemo
 /// Error and value texts in reports are cut to this many characters.
 const MAX_TEXT: usize = 600;
 
-// ---------- nesting and crash capture (Session::execute) ----------
+// nesting and crash capture (Session::execute)
 
 thread_local! {
     /// Commands running on this thread: (all, journaled ones).
@@ -161,7 +161,7 @@ pub fn save_repro(s: &Session, path: Option<&str>) -> Result<(String, usize)> {
     Ok((store_path(store.as_ref(), &name), steps))
 }
 
-// ---------- export ----------
+// export
 
 /// Serialize one command without including an empty parameter object.
 fn command_line(id: &str, params: &Value) -> String {
@@ -214,7 +214,7 @@ pub fn export(s: &Session, crash: Option<Value>) -> String {
     out
 }
 
-// ---------- parsing ----------
+// parsing
 
 #[derive(Clone, Debug, PartialEq)]
 enum Start {
@@ -313,7 +313,7 @@ fn parse_expect(e: &Value) -> std::result::Result<Step, String> {
     Ok(Step::Expect { query: query.to_string(), params: params_of(e.get("params"))?, pointer, equals: e.get("equals").cloned() })
 }
 
-// ---------- running ----------
+// running
 
 /// How to run a script.
 #[derive(Clone, Debug, Default)]

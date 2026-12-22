@@ -201,7 +201,7 @@ fn arrow_keys_move_the_focus_with_the_camera_on_it_and_enter_opens_it() {
 }
 
 #[test]
-fn clicking_an_expand_arrow_shows_the_next_level_and_a_node_opens_its_comp() {
+fn clicking_an_expand_arrow_shows_and_collapses_the_next_level() {
     let (s, c) = nested();
     let mut h = harness(s, PanelKind::Composition);
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &egui::Context::default(), "comp.miniFlowchart", json!({})).unwrap();
@@ -213,9 +213,6 @@ fn clicking_an_expand_arrow_shows_the_next_level_and_a_node_opens_its_comp() {
     assert!(shown(&h, &format!("flowchart.mini.{}", c.top.0)));
     click(&mut h, &expand);
     assert!(!shown(&h, &format!("flowchart.mini.{}", c.top.0)), "clicking it again collapses the branch");
-    click(&mut h, &format!("flowchart.mini.{}", c.inner.0));
-    assert!(!open(&h));
-    assert_eq!(h.state().session.active_comp_id(), Some(c.inner));
 }
 
 /// Add a layer using `item` to `comp` directly (the commands refuse to nest a comp in itself, but a

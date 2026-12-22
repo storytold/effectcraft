@@ -502,7 +502,6 @@ impl Decoder {
         let qpe = tokens.clone();
         let mut queries = tokens;
         for b in &self.blocks {
-            // Self attention.
             queries = if b.skip_pe {
                 b.self_attn.forward(&queries, nt, &queries, &queries, nt)
             } else {

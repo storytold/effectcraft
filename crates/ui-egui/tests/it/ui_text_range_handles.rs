@@ -4,6 +4,7 @@
 //! doesn't move the layer. Uses only APIs that existed before the bars, so it runs (and fails)
 //! on the code without them.
 
+use crate::support::drag_handle;
 use effectcraft_engine::Session;
 use effectcraft_engine::commands::text_edit::layer_doc;
 use effectcraft_engine::project::{LayerId, PropGroup};
@@ -67,19 +68,6 @@ fn caret_x(h: &Harness<'_, EffectcraftApp>, ids: &Ids, ci: usize) -> f32 {
     comp_to_screen(&h.ctx, [(pos[0] + bottom.x) as f32, (pos[1] + bottom.y) as f32]).unwrap().x
 }
 
-fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
-    h.event(Event::PointerMoved(from));
-    h.step();
-    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    for k in 1..=8 {
-        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 8.0)));
-        h.step();
-    }
-    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(3);
-}
-
 /// With the Range Selector's animator selected, End is a bar at the end of the text; dragging it
 /// back to the boundary after the fourth character sets End to 50%, in one undo step, without
 /// moving Start or the layer.
@@ -93,7 +81,7 @@ fn dragging_end_sets_it_in_one_undo_step() {
     let position = h.state().session.active_comp().unwrap().layer(LayerId(ids.layer)).unwrap().props.prop("transform/position").unwrap().value.clone();
     let undo = h.state().session.history.undo.len();
     let dx = caret_x(&h, &ids, 4) - caret_x(&h, &ids, 8);
-    drag(&mut h, at, at + vec2(dx, 0.0));
+    drag_handle(&mut h, at, at + vec2(dx, 0.0));
     let end = value(&h, &ids, ids.end);
     assert!((end - 50.0).abs() < 1.0, "End at the middle of 8 characters: {end}");
     assert_eq!(value(&h, &ids, ids.start), 0.0, "Start stays");
@@ -117,7 +105,7 @@ fn dragging_an_animated_end_keys_the_current_time() {
     let at = handle(&h, ids.end).expect("an End bar (selecting Start shows the selector)");
     assert!((at.x - caret_x(&h, &ids, 4)).abs() < 12.0, "at 1 s End is 50%: the bar is after the fourth character");
     let dx = caret_x(&h, &ids, 6) - caret_x(&h, &ids, 4);
-    drag(&mut h, at, at + vec2(dx, 0.0));
+    drag_handle(&mut h, at, at + vec2(dx, 0.0));
     let layer = h.state().session.active_comp().unwrap().layer(LayerId(ids.layer)).unwrap().clone();
     let keys: Vec<(f64, f64)> = layer.props.find(ids.end).unwrap().keys.iter().map(|k| (k.time.seconds(), k.value.as_f64())).collect();
     assert_eq!(keys.len(), 3, "{keys:?}");
@@ -164,7 +152,7 @@ fn bars_include_the_offset_and_a_drag_leaves_it() {
     let at = handle(&h, ids.start).expect("a Start bar");
     assert!((at.x - caret_x(&h, &ids, 2)).abs() < 12.0, "Start 0% + Offset 25%: after the second character");
     let dx = caret_x(&h, &ids, 4) - caret_x(&h, &ids, 2);
-    drag(&mut h, at, at + vec2(dx, 0.0));
+    drag_handle(&mut h, at, at + vec2(dx, 0.0));
     assert!((value(&h, &ids, ids.start) - 25.0).abs() < 1.0, "Start {}", value(&h, &ids, ids.start));
     assert_eq!(value(&h, &ids, offset), 25.0, "Offset stays");
 }
@@ -192,7 +180,7 @@ fn a_bar_on_a_box_handle_leaves_it_the_press() {
         h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.prop("transform/scale").unwrap().value.clone()
     };
     let before = scale(&h);
-    drag(&mut h, at, at - vec2(40.0, 0.0));
+    drag_handle(&mut h, at, at - vec2(40.0, 0.0));
     let layer = h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().clone();
     assert_eq!(layer.props.find(start).unwrap().value.as_f64(), 0.0, "Start stays");
     assert_ne!(scale(&h), before, "the handle scaled the layer");

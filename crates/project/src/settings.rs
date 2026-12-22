@@ -117,9 +117,6 @@ impl BitDepth {
             BitDepth::Bpc32 => BitDepth::Bpc8,
         }
     }
-    pub fn is_float(self) -> bool {
-        self == BitDepth::Bpc32
-    }
     /// Quantisation levels per channel of the integer depths (8 bpc: 255; 16 bpc: 32768, After
     /// Effects' "15 + 1" bit range), `None` for 32 bpc float.
     pub fn levels(self) -> Option<f32> {

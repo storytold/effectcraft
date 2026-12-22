@@ -18,7 +18,7 @@ fn fxw_inside(p: vec2<i32>) -> bool {
 // util::unpremul / premul.
 fn fxw_unpremul(p: vec4<f32>) -> vec3<f32> {
     if (p.w > 1e-6) {
-        return p.xyz / p.w;
+        return unpremul_rgb(p.xyz, p.w);
     }
     return vec3<f32>(0.0);
 }

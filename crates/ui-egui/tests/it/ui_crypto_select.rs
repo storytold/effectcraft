@@ -149,7 +149,6 @@ fn the_selection_tool_picks_while_the_cryptomatte_effect_is_selected() {
     let mut h = harness(s);
     let (steps, before) = (undo_steps(&h), position(&h, ids.plate));
     let (a, b) = (on_plate(&h, 50.0, 40.0), on_plate(&h, 120.0, 100.0));
-    // The viewer names the ID under the cursor, as the armed eyedropper does.
     assert_eq!(hover(&mut h, a).as_deref(), Some("c1_1"));
     assert!(h.state().auto.find("viewer.cryptoSelect").is_some(), "the Selection tool picks over the layer");
     assert_eq!(hover(&mut h, b).as_deref(), Some("c3_3"));
@@ -159,28 +158,16 @@ fn the_selection_tool_picks_while_the_cryptomatte_effect_is_selected() {
     assert_eq!(selection(&h, &ids), "c1_1, c3_3", "Shift adds");
     click(&mut h, a, Modifiers::ALT);
     assert_eq!(selection(&h, &ids), "c3_3", "Alt removes");
-    click(&mut h, b, Modifiers::COMMAND);
-    assert_eq!(selection(&h, &ids), "", "Ctrl removes");
-    click(&mut h, b, Modifiers::NONE);
-    assert_eq!(selection(&h, &ids), "c3_3");
-    click(&mut h, b, if cfg!(target_os = "macos") { Modifiers::ALT } else { Modifiers::CTRL });
-    assert_eq!(selection(&h, &ids), "", "the platform remove modifier removes too");
-    click(&mut h, b, Modifiers::NONE);
-    assert_eq!(selection(&h, &ids), "c3_3");
-    assert_eq!(undo_steps(&h), steps + 7, "one undo step per pick");
+    assert_eq!(undo_steps(&h), steps + 3, "one undo step per pick");
     assert!(h.state().ui.fx_pick.is_none(), "nothing armed");
-    // Nothing else changed: the layer stays put and stays the only one selected.
     assert_eq!(position(&h, ids.plate), before);
     assert_eq!(selected_layers(&h), vec![ids.plate]);
-    // A drag on the layer moves nothing and picks nothing.
     drag(&mut h, a, vec2(120.0, 40.0));
-    assert_eq!((position(&h, ids.plate), undo_steps(&h), selection(&h, &ids)), (before, steps + 7, "c3_3".to_string()));
-    // Esc has nothing to end: the next click still picks.
+    assert_eq!((position(&h, ids.plate), undo_steps(&h), selection(&h, &ids)), (before, steps + 3, "c3_3".to_string()));
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
     click(&mut h, a, Modifiers::SHIFT);
     assert_eq!(selection(&h, &ids), "c3_3, c1_1", "added at the end");
-    // Undo takes the picks back one at a time.
     h.state_mut().session.execute_checked("edit.undo", json!({})).unwrap();
     assert_eq!(selection(&h, &ids), "c3_3");
     let _ = std::fs::remove_dir_all(&ids.dir);

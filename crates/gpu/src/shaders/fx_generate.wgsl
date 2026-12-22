@@ -10,7 +10,7 @@ const GEN_DEG: f32 = 57.29577951308232;
 // util::unpremul: (straight colour, alpha).
 fn gen_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }
@@ -577,7 +577,8 @@ fn gen_noise(@builtin(global_invocation_id) gid: vec3<u32>) {
         px = vec4<f32>(clamp(px.xyz + n * a, vec3<f32>(0.0), vec3<f32>(a)), a);
     } else {
         // Unclipped: values past black / white wrap around.
-        px = vec4<f32>(fract_euclid(px.x / a + n.x) * a, fract_euclid(px.y / a + n.y) * a, fract_euclid(px.z / a + n.z) * a, a);
+        let rgb = unpremul_rgb(px.xyz, a);
+        px = vec4<f32>(fract_euclid(rgb.x + n.x) * a, fract_euclid(rgb.y + n.y) * a, fract_euclid(rgb.z + n.z) * a, a);
     }
     textureStore(out, p, px);
 }

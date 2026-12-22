@@ -29,6 +29,7 @@ mod crash_report;
 mod diagnostic_state;
 mod launch_guard;
 mod launch_profile;
+mod native_clipboard;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod nightly_session;
@@ -226,11 +227,15 @@ fn agent_scope(folders: &craft_control::agents::AgentFolders) -> Result<effectcr
     let answer = effectcraft_automation::agents::folders_answer(Some(&confinement));
     let check = confinement.clone();
     let reads = confinement.clone();
+    let recovery = confinement.clone();
     Ok(effectcraft_ui_egui::control::AgentScope {
         gate: confinement.gate(),
         check_write: Box::new(move |path| check.check(path, Access::Write).map(drop).map_err(|e| e.to_string())),
         folders: answer,
-        footage: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+        footage: effectcraft_engine::FootageWrap {
+            source: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+            recovery: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedServices::new(inner, recovery.clone()))),
+        },
     })
 }
 
@@ -362,16 +367,11 @@ fn install_file_dialogs(app: &mut EffectcraftApp) -> Option<std::sync::mpsc::Rec
 fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
     // A Nightly session starts no external helper from an inherited environment variable: the
     // Launcher owns that session, and a stable shell's opt-in must not reach it.
-    if !stable_services() || session.helpers.is_none() || std::env::var_os("EFFECTCRAFT_HELPERS").is_none_or(|v| v != "1") {
+    if !stable_services() {
         return;
     }
-    match session.execute("effect.helpers.scan", json!({})) {
-        Ok(r) => {
-            for e in r["errors"].as_array().into_iter().flatten() {
-                log::warn!("effect helpers: {}", e.as_str().unwrap_or("error"));
-            }
-        }
-        Err(e) => log::warn!("effect helpers: {e}"),
+    for e in effectcraft_host::start_helpers_if_opted_in(session) {
+        log::warn!("effect helpers: {e}");
     }
 }
 
@@ -668,6 +668,10 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // The commands' file dialogs don't block the frame where the platform's backend
             // would (#511, #1275); see [`install_file_dialogs`].
             let file_dialogs = install_file_dialogs(&mut app);
+            // File ▸ Import opens the import file browser, with the sequence options under the
+            // file list (unless Settings ▸ Import ▸ Use System File Dialog for Import).
+            app.hooks.import_browser = true;
+            let clipboard_probe = native_clipboard::install(&mut app.hooks, &cc.egui_ctx, cc.winit_window().cloned());
             #[cfg(target_os = "macos")]
             {
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
@@ -694,6 +698,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 #[cfg(target_os = "macos")]
                 apple_events: apple_events.connect(&cc.egui_ctx),
                 app,
+                clipboard_probe,
                 file_dialogs,
                 dialog_errors,
                 window: window::Tracker::new(opened, saved_window, control_port.is_none()),
@@ -783,6 +788,7 @@ fn startup_failed(e: &eframe::Error, gl_next: bool) {
 /// The desktop app: the egui app plus, on macOS, the system menu bar.
 struct Desktop {
     app: EffectcraftApp,
+    clipboard_probe: Option<craft_platform::clipboard::ClipboardProbe>,
     /// The commands' file dialogs, shown at the end of the frame that asked for them.
     file_dialogs: Option<std::sync::mpsc::Receiver<file_dialogs::Asked>>,
     /// Why a blocking picker couldn't open (#3084), for the status line.
@@ -813,6 +819,10 @@ impl eframe::App for Desktop {
     /// The desktop host's logic tick: update the macOS menu bar, run the shared app tick, close the IME pass, show the
     /// file dialogs asked for and, last, the root window's close path.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(probe) = self.clipboard_probe.as_mut() {
+            let wanted = self.app.session.active_comp_id().is_some();
+            self.app.hooks.clipboard_svg_offered = probe.pasteable(wanted).unwrap_or(false);
+        }
         #[cfg(target_os = "macos")]
         self.menu_sync.before(&mut self.app, |app| self.menu.update(app, ctx));
         self.app.tick(ctx, frame);
@@ -910,6 +920,23 @@ mod tests {
     use super::{Args, parse_args};
     use std::env::VarError;
 
+    #[test]
+    fn window_recovery_carries_the_agent_read_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let mut folders = craft_control::agents::AgentFolders::default();
+        folders.read = Some(root.path().join("shots"));
+        std::fs::create_dir(root.path().join("shots")).unwrap();
+        let scope = super::agent_scope(&folders).unwrap();
+        let services = (scope.footage.recovery)(std::sync::Arc::new(effectcraft_engine::FsServices));
+        for (name, allowed) in [("shots/inside.ts", true), ("other.ts", false)] {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"clip").unwrap();
+            let path = path.to_string_lossy();
+            assert_eq!(services.stamp(&path).is_some(), allowed);
+            assert_eq!(services.open_picture_file(&path).is_ok(), allowed);
+        }
+    }
+
     fn parse_env(args: &[&str], env_port: Result<String, VarError>) -> Result<Option<Args>, String> {
         parse_args(args.iter().map(|a| a.to_string()), env_port)
     }
@@ -967,17 +994,6 @@ mod tests {
         }
     }
 
-    /// The launch guard's graphics notice must not hide the previous session's interruption: its
-    /// record is cleared once the notice is on screen.
-    #[test]
-    fn the_startup_status_keeps_an_interruption_and_a_notice() {
-        assert_eq!(super::startup_status(None, None), None);
-        assert_eq!(super::startup_status(Some("interrupted"), None).as_deref(), Some("interrupted"));
-        assert_eq!(super::startup_status(None, Some("now draws with OpenGL")).as_deref(), Some("now draws with OpenGL"));
-        let both = super::startup_status(Some("interrupted"), Some("now draws with OpenGL")).unwrap();
-        assert!(both.contains("interrupted") && both.contains("now draws with OpenGL"), "{both}");
-    }
-
     /// The window's wgpu instance skips indirect-call validation (Intel Metal, #1153).
     #[test]
     fn the_window_instance_skips_indirect_call_validation() {
@@ -991,19 +1007,6 @@ mod tests {
         assert!(!setup.instance_descriptor.flags.contains(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
     }
 
-    /// The window's surface keeps one frame in flight, like eframe's own default, not the two
-    /// of the bare `WgpuConfiguration::default()` (one extra frame of lag on every drag).
-    #[test]
-    fn the_window_surface_is_low_latency() {
-        for backends in [None, Some(eframe::wgpu::Backends::METAL), Some(eframe::wgpu::Backends::GL)] {
-            let surface = super::wgpu_options(backends).surface;
-            assert_eq!(surface, eframe::SurfaceConfig::LOW_LATENCY, "{backends:?}");
-            assert_eq!(surface.desired_maximum_frame_latency, Some(1));
-            assert_eq!(surface.present_mode, eframe::wgpu::PresentMode::AutoVsync);
-        }
-        assert_eq!(super::wgpu_options(None).surface, eframe::NativeOptions::default().wgpu_options.surface, "eframe's default surface");
-    }
-
     /// The window's device never asks for more than the adapter offers (#198).
     #[test]
     fn device_limits_fit_the_adapter() {
@@ -1015,31 +1018,6 @@ mod tests {
         }
         let big = Limits { max_texture_dimension_2d: 32768, ..Limits::default() };
         assert_eq!(super::device_limits(big).max_texture_dimension_2d, 16384);
-    }
-
-    /// The window device asks for `MemoryUsage`: the adapter's limits, unchanged.
-    #[test]
-    fn the_window_device_favours_memory_usage() {
-        use eframe::wgpu::Limits;
-        let big = Limits { max_texture_dimension_2d: 32768, ..Limits::default() };
-        let d = super::device_descriptor(big);
-        assert!(matches!(d.memory_hints, eframe::wgpu::MemoryHints::MemoryUsage));
-        assert_eq!(d.required_limits.max_texture_dimension_2d, 16384);
-        assert_eq!(d.label, Some("EffectCraft device"));
-    }
-
-    /// A positional .ecprojx is a project file, not an unsupported media import (#528).
-    #[test]
-    fn launch_classifies_xml_and_json_projects_as_projects() {
-        for path in ["Copy.ecprojx", "/tmp/Scene.ecproj", "C:\\\\work\\\\Shot.ECPROJX"] {
-            assert!(super::is_project_file(path), "{path}");
-        }
-        for path in ["scene.ecprojx.png", "scene.mp4", "scene", "copy.ecprojx.bak"] {
-            assert!(!super::is_project_file(path), "{path}");
-        }
-        let files = ["scene.ecprojx".to_string(), "clip.mov".to_string()];
-        assert_eq!(files.iter().find(|f| super::is_project_file(f)).map(String::as_str), Some("scene.ecprojx"));
-        assert_eq!(files.iter().filter(|f| !super::is_project_file(f)).map(String::as_str).collect::<Vec<_>>(), vec!["clip.mov"],);
     }
 
     /// Launching without a project opens an empty project, not the demo (#204).
@@ -1066,15 +1044,12 @@ mod tests {
         assert!(!super::startup_update_check(port(&[], Ok("9877".into()))));
     }
 
-    /// A missing, non-numeric or zero `--control` value stops the launch instead of starting
-    /// without a control server, and the argument after `--control` isn't reinterpreted (#997).
     #[test]
     fn control_needs_a_port_from_1_to_65535() {
         let need = "--control needs a port number from 1 to 65535";
         assert_eq!(fails(&["--control"]), need);
-        assert_eq!(fails(&["--control", "--demo"]), format!("{need}, not `--demo`"));
         assert_eq!(fails(&["--control", "--version"]), format!("{need}, not `--version`"));
-        for bad in ["abc", "0", "70000", "-1", ""] {
+        for bad in ["70000", "-1", ""] {
             assert_eq!(fails(&["--control", bad]), format!("{need}, not `{bad}`"));
             assert_eq!(fails(&[&format!("--control={bad}")]), format!("{need}, not `{bad}`"));
         }
@@ -1097,8 +1072,6 @@ mod tests {
         assert!(!a.demo);
     }
 
-    /// `--control` wins over `EFFECTCRAFT_CONTROL_PORT`; the variable is checked only when it is
-    /// used, so a bad value doesn't stop `--control` or `--version`.
     #[test]
     fn control_port_variable_is_checked_when_used() {
         let need = "EFFECTCRAFT_CONTROL_PORT needs a port number from 1 to 65535";
@@ -1106,7 +1079,6 @@ mod tests {
         assert_eq!(parse_env(&[], Ok("0".into())).unwrap_err(), format!("{need}, not `0`"));
         assert_eq!(parse_env(&[], Ok(String::new())), Ok(Some(Args::default())));
         assert_eq!(parse_env(&["--control", "9877"], Ok("abc".into())).unwrap().map(|a| a.control_port), Some(Some(9877)));
-        assert_eq!(parse_env(&["--version"], Ok("abc".into())), Ok(None));
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;

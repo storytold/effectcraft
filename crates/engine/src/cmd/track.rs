@@ -11,7 +11,7 @@ use effectcraft_project::{ItemId, Layer, LayerId, Node, PropGroup, Uid, Value};
 use effectcraft_time::Tick;
 use serde_json::json;
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, layer_mut, layer_p, resolve_layer, str_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, layer_mut, layer_p, resolve_layer, str_p, uint_fit};
 use crate::tracking::{Dims, Direction, Work, point_values};
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -217,7 +217,7 @@ fn create(s: &mut Session, p: &V, cmd: &str) -> Result<V> {
         l.motion_trackers_mut(&mut ids).ok_or_else(|| bad(cmd, "the layer has no Motion Trackers group"))?.children.push(g.into());
         proj.next_id = next;
         state.current_track = Some((lid, uid));
-        state.selected_layers = vec![lid];
+        super::layer::set_layers(state, vec![lid]);
         Ok(uid)
     })?;
     let _ = frontend(s, "window.panel", &json!({"panel": "tracker"}));
@@ -264,42 +264,45 @@ fn set_type(s: &mut Session, p: &V) -> Result<V> {
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let size = layer_size(s, cid, layer);
     let above = layer_above(comp, lid);
-    let n = s.edit("Track Type", None, |proj, _| {
+    let n = s.edit("Track Type", None, |proj, state| {
         let mut next = proj.next_id;
-        let g = tracker_mut(proj, cid, lid, uid)?;
-        let st = g.tracker_settings_mut().ok_or_else(|| bad("track.setType", "not a tracker"))?;
-        if let Some(k) = kind {
-            if k == TrackKind::Stabilize {
-                st.target = Some(lid);
-            } else if st.kind == TrackKind::Stabilize && st.target == Some(lid) {
-                st.target = above;
-            }
-            st.kind = k;
-        }
-        for (k, f) in [("position", &mut st.position), ("rotation", &mut st.rotation), ("scale", &mut st.scale)] {
-            if let Some(v) = b_p(p, k) {
-                *f = v;
-            }
-        }
-        let (kind, n) = (st.kind, st.point_count());
-        // Add or remove Track Points to match the type.
-        let have = g.track_points().count();
-        if have > n {
-            let mut seen = 0;
-            g.children.retain(|c| match c {
-                Node::Group(tp) if tp.match_id == tracking::TRACK_POINT => {
-                    seen += 1;
-                    seen <= n
+        let n = super::prop_groups::remove_and_deselect(state, layer_mut(proj, cid, lid)?, |l| {
+            let g = l.props.find_group_mut(uid).ok_or_else(|| EngineError::Other("tracker gone".into()))?;
+            let st = g.tracker_settings_mut().ok_or_else(|| bad("track.setType", "not a tracker"))?;
+            if let Some(k) = kind {
+                if k == TrackKind::Stabilize {
+                    st.target = Some(lid);
+                } else if st.kind == TrackKind::Stabilize && st.target == Some(lid) {
+                    st.target = above;
                 }
-                _ => true,
-            });
-        } else if have < n {
-            let defaults = tracking::default_points(kind, n, size);
-            let mut ids = Ids(&mut next);
-            for (i, d) in defaults.iter().enumerate().skip(have) {
-                g.children.push(tracking::track_point(&mut ids, &format!("Track Point {}", i + 1), d).into());
+                st.kind = k;
             }
-        }
+            for (k, f) in [("position", &mut st.position), ("rotation", &mut st.rotation), ("scale", &mut st.scale)] {
+                if let Some(v) = b_p(p, k) {
+                    *f = v;
+                }
+            }
+            let (kind, n) = (st.kind, st.point_count());
+            // Add or remove Track Points to match the type.
+            let have = g.track_points().count();
+            if have > n {
+                let mut seen = 0;
+                g.children.retain(|c| match c {
+                    Node::Group(tp) if tp.match_id == tracking::TRACK_POINT => {
+                        seen += 1;
+                        seen <= n
+                    }
+                    _ => true,
+                });
+            } else if have < n {
+                let defaults = tracking::default_points(kind, n, size);
+                let mut ids = Ids(&mut next);
+                for (i, d) in defaults.iter().enumerate().skip(have) {
+                    g.children.push(tracking::track_point(&mut ids, &format!("Track Point {}", i + 1), d).into());
+                }
+            }
+            Ok(n)
+        })?;
         proj.next_id = next;
         Ok(n)
     })?;
@@ -337,13 +340,7 @@ fn options(s: &mut Session, p: &V) -> Result<V> {
     };
     let action = match str_p(p, "action") {
         None => None,
-        Some(a) => Some(match effectcraft_track::ConfidenceAction::from_name(a) {
-            Some(effectcraft_track::ConfidenceAction::Continue) => LowConfidence::Continue,
-            Some(effectcraft_track::ConfidenceAction::Stop) => LowConfidence::Stop,
-            Some(effectcraft_track::ConfidenceAction::Extrapolate) => LowConfidence::Extrapolate,
-            Some(effectcraft_track::ConfidenceAction::Adapt) => LowConfidence::Adapt,
-            None => return Err(bad("track.options", "action: continue|stop|extrapolate|adapt")),
-        }),
+        Some(a) => Some(LowConfidence::from_name(a).ok_or_else(|| bad("track.options", "action: continue|stop|extrapolate|adapt"))?),
     };
     let r = s.edit("Motion Tracker Options", None, |proj, _| {
         let g = tracker_mut(proj, cid, lid, uid)?;
@@ -387,7 +384,7 @@ fn vec2_p(p: &V, k: &str) -> Option<[f64; 2]> {
 
 fn set_point(s: &mut Session, p: &V) -> Result<V> {
     let (cid, lid, uid) = current(s, p, "track.setPoint")?;
-    let n = p.get("point").and_then(V::as_u64).unwrap_or(1).max(1) as usize;
+    let n = uint_fit::<usize>(p, "point")?.unwrap_or(1).max(1);
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let t = f_p(p, "time").map(Tick::from_seconds_f64).map(|t| comp.frame_rate.snap_nearest(t)).unwrap_or_else(|| s.time());
@@ -595,13 +592,15 @@ fn reset(s: &mut Session, p: &V) -> Result<V> {
 fn delete(s: &mut Session, p: &V) -> Result<V> {
     let (cid, lid, uid) = current(s, p, "track.delete")?;
     s.edit("Delete Tracker", None, |proj, st| {
-        let l = layer_mut(proj, cid, lid)?;
-        if let Some(mt) = l.props.sub_mut(tracking::MOTION_TRACKERS) {
-            mt.children.retain(|c| c.uid() != uid);
-            if mt.children.is_empty() {
-                l.props.children.retain(|c| c.match_id() != tracking::MOTION_TRACKERS);
+        super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, lid)?, |l| {
+            if let Some(mt) = l.props.sub_mut(tracking::MOTION_TRACKERS) {
+                mt.children.retain(|c| c.uid() != uid);
+                if mt.children.is_empty() {
+                    l.props.children.retain(|c| c.match_id() != tracking::MOTION_TRACKERS);
+                }
             }
-        }
+            Ok(())
+        })?;
         if st.current_track == Some((lid, uid)) {
             st.current_track = None;
         }

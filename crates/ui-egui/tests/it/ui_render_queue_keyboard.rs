@@ -4,11 +4,13 @@
 //! drop-downs have names and states; a drop-down opens from the keyboard and closes with the focus
 //! back on it; the Templates dialog is named.
 
+use crate::support::click;
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, Pos2, pos2};
+use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -26,30 +28,6 @@ fn harness() -> Harness<'static, EffectcraftApp> {
     h.state_mut().show_panel(PanelKind::RenderQueue);
     h.run_steps(4);
     h
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
-}
-
-fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
-    let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
-    pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
-}
-
-fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
-    let p = center(h, id);
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 fn focused(h: &Harness<'_, EffectcraftApp>) -> Option<(Role, String)> {

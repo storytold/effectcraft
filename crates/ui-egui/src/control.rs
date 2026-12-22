@@ -137,7 +137,11 @@ fn waits(command: &str, params: &Value) -> bool {
 /// instead, and the reply waits for the job ([`Outcome::AwaitJobs`]), keeping the UI responsive.
 fn execute_engine(app: &mut EffectcraftApp, id: &str, params: Value) -> Result<Outcome, String> {
     if !(app.session.offloads() || (cfg!(not(target_arch = "wasm32")) && id == "renderQueue.render")) || !waits(id, &params) {
+        let revision = app.session.revision;
         let result = app.session.execute_checked(id, params);
+        if matches!(id, "edit.undo" | "edit.redo") && result.is_ok() && app.session.revision != revision {
+            app.pending_svg_paste = None;
+        }
         return result.map(script_outcome).map_err(|e| e.to_string());
     }
     let before: Vec<String> = app.session.jobs().into_iter().map(|j| j.id).collect();
@@ -321,7 +325,11 @@ fn handle_method(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p:
         "engine.execute" | "ui.menu.invoke" => execute_command(app, ctx, method, p),
         "engine.commands" => engine_commands(app, p),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_items(app)).unwrap_or_default()),
-        "ui.inspect" => ok(inspect(app, ctx)),
+        "ui.inspect" => {
+            // (the viewer's zoom and pan it reports are the active pane's)
+            crate::panels::viewer::sync_framing(app);
+            ok(inspect(app, ctx))
+        }
         "ui.elements" => elements(app, p),
         "ui.set" => set_ui(app, ctx, p),
         "ui.panel.show" | "ui.panel.close" => panel(app, method, p),
@@ -361,10 +369,16 @@ fn execute_command(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, 
     // `engine.execute` runs engine commands exactly as headless (never opens a dialog, e.g.
     // `comp.new {}` creates a default comp); UI-only ids (`tool.*`, `view.*`, `window.*`,
     // `playback.*` …) and `ui.menu.invoke` go through the menu dispatcher like a click.
-    let r = if (method == "engine.execute" && effectcraft_engine::find_command(id).is_some())
+    let explicit_history = matches!(id, "edit.undo" | "edit.redo") && params.as_object().is_none_or(|args| !args.is_empty());
+    let r = if ((method == "engine.execute" || explicit_history) && effectcraft_engine::find_command(id).is_some())
         || (id == "renderQueue.render" && params.get("wait").and_then(Value::as_bool) == Some(true))
     {
         execute_engine(app, id, params)
+    } else if id == "edit.paste" {
+        let clipboard = app.hooks.clipboard_svg.take();
+        let result = crate::menus::invoke(app, ctx, id, params).map(script_outcome);
+        app.hooks.clipboard_svg = clipboard;
+        result
     } else {
         crate::menus::invoke(app, ctx, id, params).map(script_outcome)
     };
@@ -403,6 +417,16 @@ fn focus(ctx: &egui::Context) -> Outcome {
 /// layout fields ([`set_ui_layout`]). An unknown tool, workspace or theme name, or an invalid
 /// viewer value, replies with an error after the earlier fields were already applied.
 fn set_ui(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
+    if let Some(name) = p.get("cpuPreview").and_then(Value::as_str) {
+        let Some(mode) = craft_preview_policy::Mode::ALL.into_iter().find(|mode| mode.label().eq_ignore_ascii_case(name)) else {
+            return err(format!("unknown CPU preview mode `{name}`"));
+        };
+        app.ui.viewer.cpu_preview = mode;
+        app.playback.adaptive = None;
+    }
+    if let Some(direct) = p.get("directGpu").and_then(Value::as_bool) {
+        app.ui.viewer.direct_gpu = direct;
+    }
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     if let Some(t) = s("tool") {
         match Tool::from_name(t) {
@@ -481,6 +505,8 @@ fn set_ui_layout(app: &mut EffectcraftApp, p: &Value) -> Outcome {
 /// `grid`, `rulers`, `safeMargins` and `transparencyGrid` toggles. An unknown resolution name
 /// is an error; a resolution change without an active comp is ignored.
 fn apply_viewer(app: &mut EffectcraftApp, v: &Value) -> Result<(), String> {
+    // (zoom and pan are the active pane's, also one activated since the viewer's last pass)
+    crate::panels::viewer::sync_framing(app);
     if let Some(z) = v.get("zoom") {
         app.ui.viewer.zoom = z.as_f64().map(|z| z as f32);
     }
@@ -926,6 +952,14 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         let automation_id = automation.map(|e| e.id.as_str());
         json!({"id": format!("{:016x}", id.value()), "rect": rect, "automationId": automation_id, "registryCandidates": candidates})
     });
+    let transfers = app.gpu.as_ref().map(|gpu| {
+        let counts = gpu.context().transfer_stats();
+        json!({
+            "uploads": counts.uploads, "uploadedBytes": counts.upload_bytes,
+            "readbacks": counts.readbacks, "readbackBytes": counts.readback_bytes,
+            "retainedPoolBytes": gpu.context().pool_retained_bytes(),
+        })
+    });
     let mut ui = json!(app.ui);
     // The viewer's Resolution is the active comp's (kept in the project).
     if let Some(v) = ui.get_mut("viewer").and_then(Value::as_object_mut) {
@@ -935,6 +969,8 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         "window": [size.x, size.y],
         "pixelsPerPoint": ctx.pixels_per_point(),
         "fps": app.fps,
+        "frameNumber": ctx.cumulative_frame_nr(),
+        "passNumber": ctx.cumulative_pass_nr(),
         "ui": ui,
         "playing": app.playback.playing,
         "time": app.session.time().seconds(),
@@ -949,6 +985,11 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         "workspaceStorageError": app.workspace_store.error,
         "dialog": app.dialog.map(|d| format!("{d:?}")),
         "renderMs": app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0),
+        "shownRenderMs": app.frame_render_ms(),
+        "gpuPreview": {
+            "adapter": app.gpu_adapter(), "note": app.session.accel_note,
+            "eligible": app.gpu_display(), "resident": app.viewer_on_gpu(), "transfers": transfers
+        },
     })
 }
 

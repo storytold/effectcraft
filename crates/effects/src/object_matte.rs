@@ -34,6 +34,7 @@ use effectcraft_track::roto::{FrameSeg, RotoData, SegOpts, Stroke, StrokeKind, r
 use rayon::prelude::*;
 
 use crate::roto::{self, Chain, FROZEN, FrozenCache, INPUT_KEY};
+use crate::util::{b, f, fnv, s};
 use crate::warp_stab::param;
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
@@ -83,30 +84,10 @@ pub fn specs() -> Vec<EffectSpec> {
     }]
 }
 
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
 fn v2(params: &Params, id: &str) -> Option<[f64; 2]> {
     let v = param(params, id)?.as_vec2();
     v.iter().all(|c| c.is_finite()).then_some(v)
 }
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
-}
-
-fn fnv(h: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
 /// A frame count parameter (finite, clamped to `lo..=hi`).
 fn frames(params: &Params, id: &str, lo: f64, hi: f64) -> i64 {
     let v = f(params, id);
@@ -341,22 +322,8 @@ pub fn frozen_alpha(params: &Params, layer_size: [f64; 2], fps: f64, f: i64, w: 
 
 /// The parsed Frozen parameter (parsed once per content).
 fn frozen_cache(j: &str) -> Option<Arc<FrozenCache>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static C: OnceLock<Mutex<HashMap<u64, Arc<FrozenCache>>>> = OnceLock::new();
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(FrozenCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    static C: crate::util::JsonCache<FrozenCache> = std::sync::OnceLock::new();
+    crate::util::parsed(&C, j, 8, FrozenCache::from_json)
 }
 
 /// Segmentation settings at `scale` (Roto Brush's defaults).

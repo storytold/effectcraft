@@ -1,3 +1,7 @@
+use std::sync::Weak;
+
+use effectcraft_engine::project::Project;
+
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
 
 /// What a drag in the viewer is doing.
@@ -9,6 +13,17 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
+        /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
+        applied_path: Option<([f64; 2], Weak<Project>)>,
+    },
+    /// A light source or its Point of Interest dragged in its camera-facing plane.
+    Light {
+        layer: LayerId,
+        path: &'static str,
+        start: [f64; 2],
+        initial: [f64; 3],
+        ax: [f64; 3],
+        ay: [f64; 3],
     },
     Camera {
         tool: Tool,
@@ -84,7 +99,8 @@ pub(super) enum Gesture {
         inv: Mat3,
         layer: LayerId,
     },
-    /// Dragging a vertex's Bezier tangent (both sides symmetric unless Alt breaks them).
+    /// Dragging a vertex's Bezier tangent (both sides symmetric unless the press was Alt: `one_side`,
+    /// fixed at press like the pointer's glyph, so Alt pressed or released mid-drag changes nothing).
     Tangent {
         layer: LayerId,
         mask: u64,
@@ -92,6 +108,7 @@ pub(super) enum Gesture {
         out: bool,
         vertex: [f64; 2],
         inv: Mat3,
+        one_side: bool,
     },
     /// Dragging a Puppet pin (comp → layer matrix inverse). `place`: a Starch or Overlap pin this
     /// drag placed, which goes on the mesh under the release point (as a click there would).
@@ -178,6 +195,20 @@ const VERTEX_GRAB: f32 = 6.0;
 /// Vertices then win in the handle's whole zone, as in After Effects.
 pub(super) fn vertex_grab_radius(pos: Pos2, handles: impl IntoIterator<Item = Pos2>) -> f32 {
     if handles.into_iter().any(|h| h.distance(pos) < HANDLE + 2.0) { HANDLE + 2.0 } else { VERTEX_GRAB }
+}
+
+impl Gesture {
+    /// Whether the drag carries on when the pointer reaches the edge of the screen (the pointer
+    /// reappears on the opposite side). True only for the listed gestures: Move, Scale, Rotate,
+    /// Anchor, Pan and Camera. Every other gesture (a drawn shape, a marquee, a vertex, a pin, the
+    /// Pen, the puppet rotate and scale, and overlay drags such as free transform) keeps stopping
+    /// at the edge.
+    pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
+        matches!(
+            self,
+            Gesture::Move { .. } | Gesture::Scale { .. } | Gesture::Rotate { .. } | Gesture::Anchor { .. } | Gesture::Pan { .. } | Gesture::Camera { .. }
+        )
+    }
 }
 
 /// Shown when a Roto Brush tool is used in the Composition panel (#753).

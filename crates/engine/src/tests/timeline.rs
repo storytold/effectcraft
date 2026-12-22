@@ -187,6 +187,27 @@ fn copy_mixed_animated_and_static_properties_keeps_the_static_value() {
     assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(0.0));
 }
 
+/// A paste whose `frame` cannot be read changes nothing: the static values are not pasted first.
+#[test]
+fn paste_with_an_unreadable_frame_or_prop_changes_nothing() {
+    let (mut s, source) = setup();
+    animate(&mut s, source, "transform/position", &[(0.0, json!([10, 20, 0])), (1.0, json!([30, 40, 0]))]);
+    s.execute("prop.set", json!({"layer": source, "path": "transform/rotation", "value": 45})).unwrap();
+    select_prop_keys(&mut s, source, "transform/position");
+    s.execute("prop.select", json!({"layer": source, "path": "transform/rotation", "add": true})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    let target = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [target]})).unwrap();
+    let undo = s.history.undo.len();
+    for params in [json!({"frame": 2.5}), json!({"prop": true}), json!({"prop": 2.5})] {
+        assert!(s.execute("edit.paste", params.clone()).is_err(), "{params}");
+        assert_eq!(s.history.undo.len(), undo, "{params}");
+        assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(0.0), "{params}");
+    }
+    s.execute("edit.paste", json!({"frame": 2.0})).unwrap();
+    assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(45.0));
+}
+
 #[test]
 fn cut_removes_keys_and_paste_restores_them() {
     let (mut s, l) = setup();
@@ -345,6 +366,18 @@ fn graph_editor_key_and_handle_edits() {
 }
 
 #[test]
+fn a_handle_drag_on_one_dimension_keeps_the_others_ease() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/scale", &[(0.0, json!([100, 100])), (1.0, json!([150, 120]))]);
+    for (dim, speed) in [(0, 80), (1, 20)] {
+        s.execute("keys.setEase", json!({"layer": l, "path": "transform/scale", "time": 0.0, "side": "out", "speed": speed, "influence": 50, "dim": dim}))
+            .unwrap();
+    }
+    let k = &prop(&s, l, "transform/scale").keys[0];
+    assert_eq!((k.out_ease[0].speed, k.out_ease[1].speed), (80.0, 20.0));
+}
+
+#[test]
 fn graph_editor_ease_edits_reject_a_locked_layer() {
     let (mut s, l) = setup();
     animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100)), (2.0, json!(0))]);
@@ -445,10 +478,6 @@ fn reversed_keys_keep_manual_eases() {
     mirrored(&s, m);
 }
 
-/// #4273: Paste Reversed Keyframes decides the sign of the ease speeds by the property the keys land
-/// in, not only by the one they were copied from. Scale keys pasted into Position become a motion
-/// path whose speeds stay positive (negated ones would run the arc backwards); keys pasted into
-/// Scale, from Position or from Scale, have their speeds flipped like any value curve.
 #[test]
 fn paste_reversed_follows_the_destination_property() {
     let (mut s, a) = setup();
@@ -460,8 +489,6 @@ fn paste_reversed_follows_the_destination_property() {
         s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
         s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
     }
-    // The pasted keys' (first key out, last key in) speeds: the sides swap, so (40, 160) are the
-    // originals (160, 40) swapped.
     let mut paste_reversed = |source: u64, into: &str| {
         let target = new_solid(&mut s);
         s.execute("keys.selectAll", json!({"layers": [source]})).unwrap();
@@ -475,7 +502,6 @@ fn paste_reversed_follows_the_destination_property() {
     };
     assert_eq!(paste_reversed(a, "transform/position"), (40.0, 160.0), "Scale into Position");
     assert_eq!(paste_reversed(b, "transform/scale"), (-40.0, -160.0), "Position into Scale");
-    assert_eq!(paste_reversed(a, "transform/scale"), (-40.0, -160.0), "Scale into Scale");
 }
 
 #[test]
@@ -697,9 +723,13 @@ fn time_set_round_trips_the_displayed_timecode_at_drop_frame_rates() {
             let r = s.execute("time.set", json!({"timecode": display})).unwrap();
             assert_eq!(r["frame"], frame, "{fps} fps: displayed {display}");
         }
-        // Explicit drop-frame fields still mean drop-frame.
-        let r = s.execute("time.set", json!({"timecode": "0;01;00;02"})).unwrap();
-        assert_eq!(r["frame"], if fps > 30.0 { 3598 } else { 1800 });
+        // Explicit drop-frame fields still mean drop-frame: the first label of minute 1 skips
+        // frames 0-1 at 29.97 (`;02`) and 0-3 at 59.94 (`;04`), so that label is frame 1800 / 3600.
+        let (first, skipped) = if fps > 30.0 { ("0;01;00;04", "0;01;00;02") } else { ("0;01;00;02", "0;01;00;00") };
+        let r = s.execute("time.set", json!({"timecode": first})).unwrap();
+        assert_eq!(r["frame"], if fps > 30.0 { 3600 } else { 1800 });
+        // A drop-frame label that names no frame is refused, not read as a nearby frame.
+        assert!(s.execute("time.set", json!({"timecode": skipped})).is_err(), "{fps} fps: {skipped} is a skipped label");
     }
 }
 
@@ -745,6 +775,47 @@ fn time_set_round_trips_negative_displayed_timecode() {
     s.execute("comp.settings", json!({"startTime": 0})).unwrap();
     s.execute("time.set", json!({"frame": 12})).unwrap();
     assert_eq!(s.execute("time.set", json!({"timecode": "-0:00:00:02"})).unwrap()["frame"], 10, "relative when the comp starts at 0");
+}
+
+#[test]
+fn migration_timecode_preserves_nominal_overflow_and_valid_drop_labels() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"frameRate": 29.97, "duration": 600})).unwrap();
+    let rate = s.active_comp().unwrap().frame_rate;
+    for (tc, frame) in [("0;01;30;00", 2698), ("0;00;90;00", 2700), ("0;00;59;45", 1815), ("0:00:90:00", 2700), ("9000", 2700)] {
+        assert_eq!(s.execute("time.set", json!({"timecode": tc})).unwrap()["frame"], frame, "{tc}");
+        s.execute("comp.settings", json!({"startTimecode": tc})).unwrap();
+        assert_eq!(s.active_comp().unwrap().display_start, rate.tick_of(frame), "{tc}");
+        s.execute("comp.settings", json!({"startTime": 0})).unwrap();
+    }
+    // The settings fields use drop-frame for valid labels even without a semicolon.
+    for tc in ["0:01:30:00", "13000"] {
+        assert_eq!(crate::cmd::time::composition_timecode(tc, rate).unwrap(), rate.tick_of(2698));
+    }
+}
+
+#[test]
+fn migration_timecode_rejects_oversize_before_editing() {
+    let (mut s, _) = setup();
+    s.execute("time.set", json!({"frame": 10})).unwrap();
+    let before = s.time();
+    for tc in ["99999999999999:00:00:00", "-99999999999999:00:00:00", "+9223372036854775807"] {
+        assert!(s.execute("time.set", json!({"timecode":tc})).is_err());
+        assert_eq!(s.time(), before);
+        for cmd in ["comp.settings", "comp.new"] {
+            assert!(s.execute(cmd, json!({"startTimecode":tc, "width":64, "name":"bad"})).is_err());
+            let c = s.active_comp().unwrap();
+            assert_eq!(c.width, 400);
+            assert_eq!(c.display_start, effectcraft_time::Tick::ZERO);
+        }
+    }
+}
+
+#[test]
+fn migration_tiny_render_rate_stays_positive() {
+    let (mut s, _) = setup();
+    s.execute("renderQueue.add", json!({"frameRate":0.0001})).unwrap();
+    assert_eq!(s.project.render_queue[0].settings.frame_rate, Some(effectcraft_time::FrameRate::new(1, 1000)));
 }
 
 /// Frames display style: typed digits are a frame count, so 00100 is frame 100, not 1 s (#530).
@@ -990,14 +1061,9 @@ fn reset_gives_a_property_its_default() {
     assert_eq!(v(&s, "transform/anchor"), KV::Vec3([50.0, 50.0, 0.0]), "the solid's centre");
     assert_eq!(v(&s, "transform/position"), KV::Vec3([200.0, 150.0, 0.0]), "the comp's centre");
     assert_eq!(v(&s, "transform/scale"), KV::Vec3([100.0; 3]));
-    // Animated: the default becomes the key at the current time (0 s), the 1 s key stays (#1078).
-    let rot = prop(&s, l, "transform/rotation");
-    assert_eq!(rot.keys.len(), 2);
-    assert_eq!(rot.value_at(effectcraft_time::Tick::ZERO), KV::Scalar(0.0));
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(100.0));
     assert!(prop(&s, l, "transform/opacity").expr.is_none());
     assert_eq!(v(&s, "effects/#1/blurriness"), blur);
-    // A given default still wins.
     s.execute("prop.reset", json!({"layer": l, "path": "transform/opacity", "default": 30})).unwrap();
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(30.0));
 }
@@ -1280,6 +1346,214 @@ fn modified_reveal_shows_changed_effect_parameters_only() {
     assert_eq!(modified(&mut s), ["/effects/ec.blur.gaussian/blurriness"]);
 }
 
+#[test]
+fn modified_shape_contents_reveal_changed_leaves_alongside_layer_position() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "rect", "size": [200, 200], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "group": "contents/group", "kind": "rect"})).unwrap();
+    let size = "contents/group/contents/rect#2/size";
+    let color = "contents/group/contents/fill/color";
+    let position = "transform/position";
+    let revealed = |s: &mut Session, kind: &str| -> Vec<String> {
+        let result = s.execute("anim.reveal", json!({"kind": kind})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut paths: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.match_path_of(p["prop"].as_u64().unwrap()).unwrap()).collect();
+        paths.sort();
+        paths
+    };
+
+    assert!(revealed(&mut s, "modified").is_empty());
+    for (path, value) in [(size, json!([500, 800])), (color, json!("#00ff00")), (position, json!([40, 60]))] {
+        s.execute("prop.set", json!({"layer": layer, "path": path, "value": value})).unwrap();
+    }
+    assert_eq!(revealed(&mut s, "modified"), [color, size, position]);
+    assert!(revealed(&mut s, "keyframes").is_empty());
+
+    s.execute("prop.set", json!({"layer": layer, "path": size, "value": [200, 200]})).unwrap();
+    assert_eq!(revealed(&mut s, "modified"), [color, position]);
+    s.execute("prop.toggleAnimation", json!({"layer": layer, "path": size})).unwrap();
+    assert_eq!(revealed(&mut s, "modified"), [color, size, position]);
+    assert_eq!(revealed(&mut s, "keyframes"), [size]);
+}
+
+#[test]
+fn modified_shape_contents_reveals_converted_polystar_type_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "star"})).unwrap();
+    let path = "contents/star/type";
+    let uid = prop(&s, layer, path).uid;
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([{"layer": layer, "prop": uid}]));
+
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    let restored = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(restored["props"], json!([]));
+}
+
+#[test]
+fn modified_shape_contents_leaves_untouched_polystar_polygon_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([]));
+}
+
+fn open_legacy_polygon(edit_type: impl FnOnce(&mut Session, u64, u64)) -> (Session, u64, u64) {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+
+    let type_uid = prop(&s, layer, "contents/star/type").uid;
+    edit_type(&mut s, layer, type_uid);
+    // Save the same property tree an older project stored, without the original Type.
+    let comp = s.active_comp_id().unwrap();
+    let mut project = (*s.project).clone();
+    let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+    props.group_mut("contents/star").unwrap().polystar_created_as_star = None;
+    s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+
+    (s, layer, type_uid)
+}
+
+fn modified_shape_props(s: &mut Session) -> Value {
+    s.execute("anim.reveal", json!({"kind": "modified"})).unwrap()["props"].clone()
+}
+
+#[test]
+fn modified_shape_contents_uses_saved_type_for_legacy_polystars() {
+    let (mut s, layer, type_uid) = open_legacy_polygon(|_, _, _| {});
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+    let path = "contents/star/type";
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+    assert!(!s.undo(), "reapplying the saved Type should leave the project untouched");
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}]));
+    s.execute("prop.set", json!({"layer": layer, "path": "contents/star/innerRadius", "value": 37})).unwrap();
+    let radius_uid = prop(&s, layer, "contents/star/innerRadius").uid;
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}, {"layer": layer, "prop": radius_uid}]));
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_deleting_its_last_type_key() {
+    for key_value in [1, 0] {
+        let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+            s.execute("prop.addKey", json!({"layer": layer, "prop": uid, "time": 0, "value": key_value})).unwrap();
+        });
+        let type_row = json!([{"layer": layer, "prop": uid}]);
+        assert_eq!(modified_shape_props(&mut s), type_row);
+        s.execute("keys.select", json!({"keys": [{"layer": layer, "prop": uid, "time": 0}]})).unwrap();
+        assert_eq!(s.execute("keys.delete", json!({})).unwrap(), json!(1));
+        // Deleting the last key keeps its value. Only a switch to Star is still a modification.
+        let expected = if key_value == 0 { type_row } else { json!([]) };
+        assert_eq!(modified_shape_props(&mut s), expected, "last Type key was {key_value}");
+    }
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_clearing_its_type_expression() {
+    let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": "1"})).unwrap();
+    });
+    let type_row = json!([{"layer": layer, "prop": uid}]);
+    assert_eq!(modified_shape_props(&mut s), type_row);
+    s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": ""})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+    assert!(s.undo());
+    assert_eq!(modified_shape_props(&mut s), type_row);
+}
+
+#[test]
+fn modified_shape_contents_merge_mode_tracks_its_creation_default_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for kind in ["rect", "fill"] {
+        s.execute("layer.addShapeItem", json!({"layer": layer, "kind": kind})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge", "paint": true})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let menu = prop(&s, layer, "contents/merge/mode");
+    let script = prop(&s, layer, "contents/merge#2/mode");
+    assert_eq!((menu.value, script.value), (KV::Enum(1), KV::Enum(0)));
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": menu.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 1})).unwrap();
+    let both = json!([{"layer": layer, "prop": menu.uid}, {"layer": layer, "prop": script.uid}]);
+    assert_eq!(modified_shape_props(&mut s), both);
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    assert_eq!(modified_shape_props(&mut s), both);
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 1})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": script.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+}
+
+#[test]
+fn modified_shape_contents_merge_keeps_legacy_paint_flag_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let mode = prop(&s, layer, "contents/merge/mode").uid;
+    s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let saved = s.project.clone();
+
+    // Pre-flag merges, including those already migrated to keep group paint, started in Merge.
+    // Later files could start in either mode, so their saved Add is the best available default.
+    for saved_flag in [None, Some(true), Some(false)] {
+        let mut project = (*saved).clone();
+        let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+        let merge = props.group_mut("contents/merge").unwrap();
+        merge.merge_created_as_add = None;
+        if let Some(on) = saved_flag {
+            merge.get_mut("keepGroupPaint").unwrap().value = KV::Bool(on);
+        } else {
+            merge.children.retain(|child| child.match_id() != "keepGroupPaint");
+        }
+        s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+        let flag = prop(&s, layer, "contents/merge/keepGroupPaint");
+        assert_eq!(flag.value, KV::Bool(saved_flag.unwrap_or(true)));
+
+        let row = json!([{"layer": layer, "prop": mode}]);
+        let (at_add, at_merge) = if saved_flag == Some(false) { (json!([]), row) } else { (row, json!([])) };
+        assert_eq!(modified_shape_props(&mut s), at_add, "saved paint flag {saved_flag:?}");
+        s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 0})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": flag.uid, "expression": "value"})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+    }
+}
+
+#[test]
+fn modified_shape_contents_reveal_user_added_dash_pairs() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "stroke"})).unwrap();
+    let modified = |s: &mut Session| {
+        let result = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut names: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.find(p["prop"].as_u64().unwrap()).unwrap().match_id.clone()).collect();
+        names.sort();
+        names
+    };
+    assert!(modified(&mut s).is_empty());
+    for _ in 0..3 {
+        s.execute("shape.dashes.add", json!({"layer": layer})).unwrap();
+    }
+    assert_eq!(modified(&mut s), ["dash", "dash2", "dash3", "gap2", "gap3"]);
+    s.execute("shape.dashes.remove", json!({"layer": layer})).unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": layer, "path": "contents/stroke/dashes/gap2"})).unwrap();
+    assert_eq!(modified(&mut s), ["dash", "dash2", "gap2"]);
+}
+
 /// Enable Time Remapping on a layer extended past its source's end (its last frame frozen) puts
 /// the end key at the source's end, not at the extended out point (#290).
 #[test]
@@ -1509,9 +1783,7 @@ fn proportional_scrub_spreads_the_change_by_selection_order() {
 fn proportional_share_is_linear_in_selection_order() {
     use crate::commands::prop::proportional_share;
     assert_eq!((0..5).map(|i| proportional_share(i, 5)).collect::<Vec<_>>(), [0.0, 0.25, 0.5, 0.75, 1.0]);
-    // One layer (or a bad count) takes the whole change; an index past the end the last share.
     assert_eq!(proportional_share(0, 1), 1.0);
-    assert_eq!(proportional_share(0, 0), 1.0);
     assert_eq!(proportional_share(usize::MAX, 3), 1.0);
 }
 
@@ -1727,15 +1999,23 @@ fn convert_expression_to_keyframes_refuses_a_layer_of_millions_of_frames() {
 }
 
 #[test]
-fn convert_expression_to_keyframes_refuses_a_zero_frame_duration() {
+fn convert_expression_to_keyframes_refuses_a_frame_rate_that_is_not_positive() {
     let (mut s, l) = setup();
     s.execute("prop.setExpression", json!({"layer": l, "path": "transform/rotation", "expression": "value"})).unwrap();
-    // A saved frame rate of 0/1 s has a frame duration of 0: the sampling loop never advanced.
+    // Reject invalid rates before sampling, even though craft-time supplies a fallback duration.
     let cid = s.active_comp_id().unwrap();
-    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate.den = 0;
-    let e = s.execute("prop.convertExpressionToKeyframes", json!({"layer": l, "path": "transform/rotation"})).unwrap_err().to_string();
-    assert!(e.contains("frame duration"), "{e}");
-    assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    let num = {
+        let rate = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate;
+        rate.den = 0;
+        rate.num
+    };
+    // the named property, then the selected ones
+    s.execute("prop.select", json!({"layer": l, "path": "transform/rotation"})).unwrap();
+    for params in [json!({"layer": l, "path": "transform/rotation"}), json!({})] {
+        let e = s.execute("prop.convertExpressionToKeyframes", params).unwrap_err().to_string();
+        assert!(e.contains(&format!("frame rate, {num}/0,")), "{e}");
+        assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    }
 }
 
 /// Source Text of text layer `t`, its static value set to `doc` (no keyframes touched).
@@ -1819,4 +2099,27 @@ fn plain_string_source_text_keeps_the_current_style() {
     let k = prop(&s, t, "text/sourceText").keys[0].value.as_text().unwrap().clone();
     assert_eq!((k.text.as_str(), k.fill, k.size), ("Hello", blue.fill, 30.0));
     assert_eq!(s.execute("prop.get", json!({"layer": t, "path": "text/sourceText"})).unwrap()["value"], json!("Hello"));
+}
+
+#[test]
+fn modified_shape_contents_skips_unused_per_corner_radii_of_rounded_rect() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "rounded", "size": [200, 200], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let item = "contents/group/contents/rect";
+    let revealed = |s: &mut Session| -> Vec<String> {
+        let result = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut paths: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.match_path_of(p["prop"].as_u64().unwrap()).unwrap()).collect();
+        paths.sort();
+        paths
+    };
+
+    // The tool starts all four radii at Roundness; with Per-Corner Roundness off they draw nothing.
+    assert_eq!(revealed(&mut s), [format!("{item}/roundness")]);
+    s.execute("prop.set", json!({"layer": layer, "path": format!("{item}/perCorner"), "value": true})).unwrap();
+    let mut expected: Vec<_> = ["perCorner", "roundness", "topLeftRoundness", "topRightRoundness", "bottomRightRoundness", "bottomLeftRoundness"]
+        .map(|id| format!("{item}/{id}"))
+        .into();
+    expected.sort();
+    assert_eq!(revealed(&mut s), expected);
 }

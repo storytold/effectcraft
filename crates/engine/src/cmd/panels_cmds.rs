@@ -7,10 +7,10 @@ use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, str_p};
+use super::{CommandSpec, always, b_p, bad, f_p, item_p, str_p};
 use crate::{EngineError, Result, Session, cmd, media_browser as mb, query};
 
-// ---------------------------------------------------------------- Progress
+// Progress
 
 fn jobs_list(s: &mut Session, _: &Value) -> Result<Value> {
     s.poll_jobs();
@@ -27,7 +27,7 @@ fn jobs_wait(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"finished": s.job_log}))
 }
 
-// ---------------------------------------------------------------- Media Browser
+// Media Browser
 
 fn browser(s: &Session) -> Result<std::sync::Arc<dyn mb::Browser>> {
     s.media_browser().ok_or_else(|| EngineError::Other("the Media Browser is not available in this build".into()))
@@ -42,6 +42,9 @@ fn browser_list(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = browser_dir(s, b.as_ref(), p);
     let only = b_p(p, "importableOnly").unwrap_or(s.state.media_browser.importable_only);
     let entries = b.list(&dir, only).map_err(EngineError::Other)?;
+    // Collapse Sequences: each run of numbered stills as one entry with its frame range.
+    let entries: Value =
+        if b_p(p, "collapseSequences").unwrap_or(false) { Value::Array(mb::collapse(entries).iter().map(mb::Row::to_json).collect()) } else { json!(entries) };
     let places: Vec<Value> = b.places().into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect();
     let actions: Vec<Value> = b.actions().into_iter().map(|(id, label)| json!({"id": id, "label": label})).collect();
     Ok(json!({
@@ -94,6 +97,9 @@ fn browser_favorite(s: &mut Session, p: &Value, add: bool) -> Result<Value> {
 
 fn browser_import(s: &mut Session, p: &Value) -> Result<Value> {
     let paths = p.get("paths").or(p.get("path")).cloned().ok_or_else(|| bad("mediaBrowser.import", "missing `paths`"))?;
+    if b_p(p, "addToComp").unwrap_or(false) {
+        super::layer::index_p(p, "mediaBrowser.import")?;
+    }
     // Files the browser still has to read (the web app's opened folders): imported when they
     // arrive.
     let list: Vec<String> = match &paths {
@@ -131,19 +137,11 @@ fn file_info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-// ---------------------------------------------------------------- Metadata
-
-fn item_ref(s: &Session, p: &Value) -> Option<ItemId> {
-    match p.get("item") {
-        Some(Value::Number(n)) => n.as_u64().map(ItemId),
-        Some(Value::String(name)) => s.project.items.values().find(|i| &i.name == name).map(|i| i.id),
-        _ => s.state.project_selection.first().copied(),
-    }
-}
+// Metadata
 
 fn metadata(s: &mut Session, p: &Value) -> Result<Value> {
     let project = mb::project_metadata(&s.project, s.path.as_deref());
-    let item = match item_ref(s, p) {
+    let item = match item_p(s, p, "item")?.or_else(|| s.state.project_selection.first().copied()) {
         Some(id) => Some(mb::item_metadata(&s.project, s.project.item(id).ok_or_else(|| bad("item.metadata", format!("no item {}", id.0)))?)),
         None => None,
     };
@@ -159,7 +157,7 @@ fn project_comment(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- Video Scopes
+// Video Scopes
 
 /// The comp frame the scopes read (the viewer's image: over the comp background), at most
 /// `max_side` pixels on the long side.
@@ -193,7 +191,7 @@ pub fn scope_opts(p: &Value) -> std::result::Result<(ScopeKind, ScopeOpts), Stri
 fn scopes_analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = super::comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = super::time_p(s, p, Some(comp));
+    let t = super::time_p(s, p, Some(comp))?;
     let (kind, o) = scope_opts(p).map_err(|e| bad("scopes.analyze", e))?;
     let img = scope_frame(s, cid, t, 512).ok_or(EngineError::NoComp)?;
     let sc = scopes::compute(&img, kind, &o);
@@ -230,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
         query!("jobs.list", "Background Jobs", "{}", jobs_list),
         cmd!("jobs.cancel", "Cancel Job", [], None, "{job?: render|track|maskTrack|warp|camera|roto|task:<n>|all}", always, jobs_cancel),
         query!("jobs.wait", "Wait for Background Jobs", "{}", jobs_wait),
-        query!("mediaBrowser.list", "List Folder", "{path?, importableOnly?}", browser_list),
+        query!("mediaBrowser.list", "List Folder", "{path?, importableOnly?, collapseSequences?: each image sequence as one entry}", browser_list),
         cmd!("mediaBrowser.go", "Go to Folder", [], None, "{path?: folder | \"..\", importableOnly?}", browser_enabled, browser_go),
         cmd!("mediaBrowser.addFavorite", "Add to Favorites", [], None, "{path?}", browser_enabled, |s, p| browser_favorite(s, p, true)),
         cmd!("mediaBrowser.removeFavorite", "Remove from Favorites", [], None, "{path?}", browser_enabled, |s, p| browser_favorite(s, p, false)),

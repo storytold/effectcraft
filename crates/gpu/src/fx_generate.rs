@@ -32,21 +32,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.blur.radial",
-    "ec.blur.cameralens",
-    "ec.blur.ccradialfast",
-    "ec.transition.venetian",
-    "ec.transition.linearwipe",
-    "ec.transition.radialwipe",
-    "ec.transition.gradientwipe",
-    "ec.generate.cellpattern",
-    "ec.generate.checkerboard",
-    "ec.generate.grid",
-    "ec.generate.fourcolor",
-    "ec.noise.noise",
-    "ec.noise.addgrain",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::GENERATE;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -90,7 +76,7 @@ pub(crate) fn gen_mode(i: u32) -> u32 {
     }
 }
 
-// ---------------------------------------------------------------- blurs
+// blurs
 
 fn radial_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: a Random Seed; the CPU effect renders it.
@@ -185,7 +171,7 @@ fn camera_lens(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- transitions
+// transitions
 
 /// Linear Wipe (`effects::misc::linear_wipe`): the hard matte at `lo + completion·(hi − lo)`
 /// blurred by Feather with the layer's edges repeated, or the legacy linear ramp.
@@ -315,7 +301,7 @@ fn gradient_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- generate
+// generate
 
 fn cell_pattern(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -341,22 +327,9 @@ fn cell_pattern(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "gen_cell_pattern", &p, b, None, None)
 }
 
-/// generate::cell_size.
-fn cell_size(ctx: &EffectCtx, b: &GBuf, anchor: (f64, f64)) -> (f64, f64) {
-    let (w, h) = match ctx.params.e("sizeFrom") {
-        0 => {
-            let c = b.to_px(ctx.params.v2("corner"));
-            ((c.0 - anchor.0).abs(), (c.1 - anchor.1).abs())
-        }
-        1 => (ctx.params.f("width") * b.scale, ctx.params.f("width") * b.scale),
-        _ => (ctx.params.f("width") * b.scale, ctx.params.f("height") * b.scale),
-    };
-    (w.max(1.0), h.max(1.0))
-}
-
 fn checkerboard(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = effectcraft_effects::cell_size(ctx, b.offset, b.scale, anchor);
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);
     let mut p = Params::default();
@@ -369,7 +342,7 @@ fn checkerboard(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 
 fn grid(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = effectcraft_effects::cell_size(ctx, b.offset, b.scale, anchor);
     let border = (ctx.params.f("border") * b.scale).max(0.0);
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);
@@ -394,8 +367,6 @@ fn four_color(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.f[8] = [k as f32, jitter, ctx.params.f("opacity") as f32 / 100.0, 0.0];
     run(e, "gen_fourcolor", &p, b, None, None)
 }
-
-// ---------------------------------------------------------------- noise
 
 fn noise(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let amt = ctx.params.f("amount") as f32 / 100.0;

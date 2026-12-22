@@ -99,6 +99,9 @@ pub struct EditorState {
     /// Paste adds them to the selected layers at the destination comp's CTI.
     #[serde(skip)]
     pub effect_clipboard: Vec<effectcraft_project::PropGroup>,
+    /// Layer inputs removed from copied effects as their project changed or reloaded.
+    #[serde(skip)]
+    pub effect_clipboard_cleared_layer_references: usize,
     /// Copied shape items (Edit ▸ Copy with groups, paths, paints or path operations selected in
     /// a shape layer's Contents); Paste adds them to the selected shape layers.
     #[serde(skip)]
@@ -193,6 +196,25 @@ pub struct EditorState {
     /// View ▸ Split with New Locked Viewer: the second viewer's comp and 3D view.
     #[serde(default)]
     pub locked_viewer: Option<commands::viewer_cmds::LockedViewer>,
+}
+
+impl EditorState {
+    pub(crate) fn clear_effect_clipboard_layer_references(&mut self, mut should_clear: impl FnMut(u64) -> bool) {
+        let mut cleared = 0;
+        for group in &mut self.effect_clipboard {
+            group.walk_mut(&mut |prop| {
+                for value in std::iter::once(&mut prop.value).chain(prop.keys.iter_mut().map(|key| &mut key.value)) {
+                    if let effectcraft_keyframe::Value::Layer(input) = value
+                        && input.is_some_and(&mut should_clear)
+                    {
+                        *input = None;
+                        cleared += 1;
+                    }
+                }
+            });
+        }
+        self.effect_clipboard_cleared_layer_references += cleared;
+    }
 }
 
 fn one_view() -> u8 {

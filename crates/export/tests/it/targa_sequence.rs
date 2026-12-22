@@ -7,9 +7,10 @@
 //! 2×2 solid in the top two rows (so a flipped picture shows), on a half pixel horizontally, so
 //! its left and right columns carry partial alpha.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use crate::support::out_dir;
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{AlphaMode, Channels, OutputFormat, OutputModule, RenderSettings, TimeSpan, sequence_path};
 use effectcraft_export::{Job, export};
@@ -22,13 +23,6 @@ use effectcraft_time::{FrameRate, Tick};
 const W: u32 = 7;
 const H: u32 = 4;
 const FRAMES: u64 = 3;
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
 
 fn project() -> (Project, ItemId) {
     let mut p = Project::default();

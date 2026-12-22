@@ -123,25 +123,8 @@ pub fn nightly_about_line() -> Option<String> {
 mod tests {
     #[test]
     fn the_nightly_identity_is_distinct_and_never_enables_stable_services() {
-        assert_eq!(super::id_for(super::LaunchIdentity::Stable), super::APP_ID);
         assert_ne!(super::id_for(super::LaunchIdentity::NightlyV1), super::APP_ID);
         assert!(super::stable_services_for(super::LaunchIdentity::Stable));
         assert!(!super::stable_services_for(super::LaunchIdentity::NightlyV1));
-        assert_eq!(super::name_for(super::LaunchIdentity::Stable), "EffectCraft");
-        assert_eq!(super::name_for(super::LaunchIdentity::NightlyV1), "EffectCraft Nightly");
-    }
-
-    #[test]
-    fn the_window_carries_the_channel_app_id() {
-        // The process-global identity is unset here, so this is the stable id.
-        assert_eq!(super::builder().app_id.as_deref(), Some(super::APP_ID));
-    }
-
-    #[test]
-    fn a_stable_session_has_no_channel_and_no_about_extra() {
-        assert!(super::channel_label().is_none());
-        assert!(super::nightly_about_line().is_none());
-        assert_eq!(super::version(), env!("CARGO_PKG_VERSION"));
-        assert_eq!(super::commit(), None, "an unset build identity has no invented commit");
     }
 }

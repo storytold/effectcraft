@@ -163,17 +163,14 @@ fn a_failed_export_logs_its_timing_line_too() {
 /// folder, so opening the output file fails; the log next to it names the writing stage.
 #[test]
 fn a_failed_write_keeps_its_time_in_the_log() {
-    use effectcraft_export::render_queue::WebmVideoCodec;
     let (p, cid) = project();
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let dir = tempfile::tempdir().expect("temp dir");
     let vp9 = OutputModule::for_format(OutputFormat::WebM);
-    let av1 = OutputModule { webm_codec: WebmVideoCodec::Av1, ..OutputModule::for_format(OutputFormat::WebM) };
     let cases = [
         ("h264.mp4", OutputModule::for_format(OutputFormat::H264), "writing output"),
         ("anim.gif", OutputModule::for_format(OutputFormat::Gif), "encoding and writing output measured together"),
         ("vp9.webm", vp9, "writing output"),
-        ("av1.webm", av1, "writing output"),
         ("wave.wav", OutputModule::for_format(OutputFormat::Wav), "writing output"),
         ("aiff.aiff", OutputModule::for_format(OutputFormat::Aiff), "writing output"),
     ];

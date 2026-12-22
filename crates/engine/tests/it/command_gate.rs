@@ -56,7 +56,7 @@ fn work_without_the_gate_opens_projects_without_the_agents_footage_wrapper() {
     let seen = Arc::new(Mutex::new(vec![]));
     let wrapped: Arc<dyn effectcraft_engine::render::FootageSource> = Arc::new(effectcraft_engine::render::NoFootage);
     let wrapper = wrapped.clone();
-    let wrap: effectcraft_engine::FootageWrap = Arc::new(move |_| wrapper.clone());
+    let wrap = effectcraft_engine::FootageWrap { source: Arc::new(move |_| wrapper.clone()), recovery: Arc::new(|services| services) };
     let mut s = Session { command_gate: Some(gate(&seen)), agent_footage: Some(wrap), ..Default::default() };
     let own = s.footage.clone();
     s.without_gate(|s| s.execute("file.newProject", json!({}))).unwrap();

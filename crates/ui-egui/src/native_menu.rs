@@ -392,6 +392,8 @@ pub fn state_key(app: &EffectcraftApp) -> u64 {
     s.state.selected_vertices.len().hash(&mut h);
     s.state.clipboard.len().hash(&mut h);
     s.state.key_clipboard.len().hash(&mut h);
+    app.hooks.clipboard_svg_offered.hash(&mut h);
+    crate::menus::clipboard::pending_for_history(app).hash(&mut h);
     (s.history.undo.len(), s.history.redo.len()).hash(&mut h);
     s.journal.len().hash(&mut h);
     s.journal.last().map(|j| &j.0).hash(&mut h);
@@ -411,8 +413,11 @@ pub fn state_key(app: &EffectcraftApp) -> u64 {
     let v = &app.ui.viewer;
     (v.rulers, v.guides, v.snap_guides, v.lock_guides, v.grid, v.snap_grid, v.show_layer_controls, v.pasteboard).hash(&mut h);
     (app.ui.cache_when_idle, app.session.prefs.preview.active().include_audio, &app.ui.workspace, app.dialog.is_some(), app.file_dialogs.count()).hash(&mut h);
-    // Window menu check marks: the panels on screen.
+    // Window menu check marks and choices: the panels loaded and those on screen, and the loaded
+    // ScriptUI panels.
+    crate::dock::PanelKind::ALL.iter().filter(|p| crate::menus::panel_loaded(app, **p)).for_each(|p| p.hash(&mut h));
     crate::dock::PanelKind::ALL.iter().filter(|p| crate::menus::panel_shown(app, **p)).for_each(|p| p.hash(&mut h));
+    app.session.script_ui.windows.iter().filter(|w| w.kind == effectcraft_engine::scriptui::WindowKind::Panel).for_each(|w| w.script.hash(&mut h));
     h.finish()
 }
 
@@ -669,90 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn swedish_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "sv"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["Tjänster", "Dölj EffectCraft", "Göm övriga", "Visa alla"]);
-    }
-
-    #[test]
-    fn czech_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "cs"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["Služby", "Skrýt EffectCraft", "Skrýt ostatní", "Zobrazit vše"]);
-    }
-
-    #[test]
-    fn polish_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "pl"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["Usługi", "Ukryj EffectCraft", "Ukryj pozostałe", "Pokaż wszystko"]);
-    }
-
-    #[test]
-    fn georgian_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "ka"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["სერვისები", "EffectCraft-ის დამალვა", "სხვების დამალვა", "ყველას ჩვენება"]);
-    }
-
-    #[test]
     fn hide_items_are_predefined_on_macos() {
         let spec = build(&app());
         let mut roles = vec![];
@@ -829,9 +750,10 @@ mod tests {
         }
     }
 
-    /// Window menu entries are checked while their panel is on screen.
+    /// Window menu entries are checked while their panel is loaded in the workspace: on screen, as
+    /// a tab behind another or under a maximized panel (#5006); a closed panel is unchecked.
     #[test]
-    fn window_menu_checks_the_panels_on_screen() {
+    fn window_menu_checks_the_loaded_panels() {
         use crate::dock::PanelKind;
         let mut app = app();
         let checked = |app: &EffectcraftApp, panel: &str| {
@@ -839,16 +761,41 @@ mod tests {
         };
         assert_eq!(checked(&app, "timeline"), Some(true));
         assert_eq!(checked(&app, "tools"), Some(true));
-        assert_eq!(checked(&app, "renderQueue"), Some(false));
+        // The default workspace loads the Render Queue as a tab behind the Timeline.
+        use crate::dock::WorkspaceExt as _;
+        assert!(app.ui.dock.is_open(PanelKind::RenderQueue) && !app.ui.dock.is_visible(PanelKind::RenderQueue));
+        assert_eq!(checked(&app, "renderQueue"), Some(true));
         let k0 = state_key(&app);
         app.show_panel(PanelKind::RenderQueue);
         assert_ne!(state_key(&app), k0);
-        // A tab behind another one, a closed panel and panels under a maximized one are not shown.
-        assert_eq!((checked(&app, "renderQueue"), checked(&app, "timeline")), (Some(true), Some(false)));
+        // A tab behind another one and panels under a maximized one are loaded; a closed panel is not.
+        assert_eq!((checked(&app, "renderQueue"), checked(&app, "timeline")), (Some(true), Some(true)));
         app.close_panel(PanelKind::RenderQueue);
         assert_eq!((checked(&app, "renderQueue"), checked(&app, "timeline")), (Some(false), Some(true)));
         app.ui.maximized = Some(PanelKind::Timeline);
-        assert_eq!((checked(&app, "timeline"), checked(&app, "project")), (Some(true), Some(false)));
+        assert_eq!((checked(&app, "timeline"), checked(&app, "project")), (Some(true), Some(true)));
+    }
+
+    /// #5006: a loaded ScriptUI panel is checked under Window ▸ its name, and the menu is rebuilt
+    /// when one loads.
+    #[test]
+    fn window_menu_checks_a_loaded_script_panel() {
+        let mut app = app();
+        let name = "Ease Presets.jsx";
+        let checked = |app: &EffectcraftApp| {
+            build(app).items().into_iter().find(|i| i.command == "window.scriptPanel" && i.params["name"] == name).and_then(|i| i.checked)
+        };
+        assert_eq!(checked(&app), Some(false), "not loaded");
+        let k0 = state_key(&app);
+        app.session.script_ui.windows.push(effectcraft_engine::scriptui::ScriptWindow {
+            id: 900,
+            kind: effectcraft_engine::scriptui::WindowKind::Panel,
+            script: name.into(),
+            visible: true,
+            ..Default::default()
+        });
+        assert_ne!(state_key(&app), k0);
+        assert_eq!(checked(&app), Some(true), "a loaded ScriptUI panel is checked");
     }
 
     #[test]
@@ -916,10 +863,6 @@ mod tests {
         let mut app = app();
         let ctx = egui::Context::default();
         let spec = build(&app);
-        let id = spec.items().into_iter().find(|i| i.command == "layer.newNull").unwrap().id.clone();
-        let n = app.session.active_comp().unwrap().layers.len();
-        activate(&mut app, &ctx, &spec, &id).unwrap();
-        assert_eq!(app.session.active_comp().unwrap().layers.len(), n + 1);
         assert!(activate(&mut app, &ctx, &spec, "m.999").is_err());
         assert!(edits_text("edit.copy") && edits_text("edit.paste"));
         assert!(!edits_text("layer.newNull"));

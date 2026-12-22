@@ -29,11 +29,12 @@
 use effectcraft_color::{BlendMode, blend_pixel, luminance};
 use effectcraft_keyframe::{ShapePath, Value};
 use effectcraft_project::build::Ids;
-use effectcraft_project::{GroupKind, Node, ParamUi, PropGroup, Property};
+use effectcraft_project::{GroupKind, Node, ParamUi, PropGroup};
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
-use crate::{Buf, EffectCtx, EffectSpec, Params, p, popup, slider};
+use crate::util::hidden;
+use crate::{Buf, EffectCtx, EffectSpec, Params, p, pct, popup, slider};
 
 /// Effect id of the Paint effect.
 pub const ID: &str = "ec.paint.paint";
@@ -237,16 +238,6 @@ impl Default for StrokeSpec {
     }
 }
 
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-fn hidden(ids: &mut Ids, m: &str, v: Value) -> Property {
-    let mut p = ids.prop(m, m, v).with_ui(ParamUi::Hidden);
-    p.static_only = true;
-    p
-}
-
 /// Build a stroke group (`Brush 3`, `Clone 1`, `Eraser 2`…) for the Paint effect.
 pub fn stroke_group(ids: &mut Ids, name: &str, s: &StrokeSpec) -> PropGroup {
     let mut g = ids.group(s.kind.match_id(), name);
@@ -342,9 +333,6 @@ pub fn cache_key(fx: &PropGroup, t: f64) -> (Vec<bool>, bool) {
 fn visible(tin: f64, tout: f64, t: f64) -> bool {
     t >= tin - 1e-6 && t < tout - 1e-6
 }
-
-// ------------------------------------------------------------------------------------------
-// Evaluated strokes.
 
 /// A stroke evaluated at the render time.
 #[derive(Clone, Debug)]

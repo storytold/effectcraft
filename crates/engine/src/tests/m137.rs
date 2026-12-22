@@ -5,15 +5,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use super::out_dir;
+use crate::Session;
 use crate::rq_tests::MockExporter;
-use crate::{Event, Session};
-
-fn out_dir(name: &str) -> std::path::PathBuf {
-    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 #[test]
 fn watch_folder_renders_queued_projects_and_writes_status() {
@@ -98,17 +92,6 @@ fn vanishing_point_import_is_disabled_with_a_reason() {
     let spec = crate::commands::find("file.importVanishingPoint").unwrap();
     assert!((spec.enabled)(&s).unwrap_err().contains("public specification"));
     assert!(s.execute("file.importVanishingPoint", json!({})).is_err());
-}
-
-#[test]
-fn help_tutorials() {
-    let mut s = Session::default();
-    s.drain_events();
-    s.execute("help.onlineTutorials", json!({})).unwrap();
-    s.execute("help.inAppTutorials", json!({})).unwrap();
-    let ev = s.drain_events();
-    assert!(ev.iter().any(|e| matches!(e, Event::OpenUrl(u) if u == crate::links::APP_PAGE)));
-    assert!(ev.iter().any(|e| matches!(e, Event::Frontend { command, .. } if command == "help.inAppTutorials")));
 }
 
 /// A comp with a 2D solid at (50, 40) carrying a square mask.
@@ -197,4 +180,65 @@ fn vr_comp_editor_turns_the_face_cameras_together() {
         let e = crate::commands::vr_editor::euler(m);
         assert!(e.iter().zip(o).all(|(a, b)| (a - b).abs() < 1e-6), "{o:?} → {e:?}");
     }
+}
+
+#[test]
+fn layer_create_null_path_menu_ops_run_the_paths_commands() {
+    let (mut s, l) = masked();
+    s.execute("layer.select", json!({"layers": [l]})).unwrap();
+    let r = s.execute("layer.create", json!({"op": "nullsFollowing"})).unwrap();
+    assert_eq!(r["nulls"].as_array().unwrap().len(), 4);
+    let comp = s.active_comp().unwrap().clone();
+    let first = comp.layer(effectcraft_project::LayerId(r["nulls"][0].as_u64().unwrap())).unwrap();
+    let e = first.props.prop("transform/position").unwrap().expr.as_ref().unwrap().text.clone();
+    assert!(e.contains("thisComp.layer(\"Plate\")") && e.contains(".points()[0]"), "{e}");
+    // The new nulls are selected now; `layers` names the layer whose path is used.
+    let r = s.execute("layer.create", json!({"op": "nullTracing", "layers": [l]})).unwrap();
+    let n = r["null"].as_u64().unwrap();
+    let comp = s.active_comp().unwrap().clone();
+    let e = comp.layer(effectcraft_project::LayerId(n)).unwrap().props.prop("transform/position").unwrap().expr.as_ref().unwrap().text.clone();
+    assert!(e.contains("pointOnPath(effect(\"Progress\")(\"Slider\") / 100)"), "{e}");
+    let r = s.execute("layer.create", json!({"op": "nullsPathPoints", "layers": [l]})).unwrap();
+    assert_eq!(r["nulls"].as_array().unwrap().len(), 4);
+    let comp = s.active_comp().unwrap().clone();
+    let plate = comp.layer(effectcraft_project::LayerId(l)).unwrap();
+    assert!(plate.props.prop("masks/#1/path").unwrap().expr.as_ref().unwrap().text.contains("createPath(pts"));
+    // A layer without a path is still an error.
+    assert!(s.execute("layer.create", json!({"op": "nullTracing", "layers": [n]})).is_err());
+}
+
+#[test]
+fn layer_create_null_path_menu_ops_use_the_named_layer_not_the_selected_path() {
+    let (mut s, a) = masked();
+    let b = s.execute("layer.newSolid", json!({"name": "Other", "color": "#808080", "width": 40, "height": 40})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("mask.new", json!({"layer": b, "vertices": [[0, 0], [40, 0], [40, 40]], "closed": true})).unwrap();
+    // A path on layer A is selected, but `layers: [B]` names layer B: B's path is used.
+    s.execute("prop.select", json!({"layer": a, "path": "masks/#1/path"})).unwrap();
+    let r = s.execute("layer.create", json!({"op": "nullsPathPoints", "layers": [b]})).unwrap();
+    assert_eq!(r["nulls"].as_array().unwrap().len(), 3);
+    let comp = s.active_comp().unwrap().clone();
+    assert!(comp.layer(effectcraft_project::LayerId(b)).unwrap().props.prop("masks/#1/path").unwrap().expr.is_some());
+    assert!(comp.layer(effectcraft_project::LayerId(a)).unwrap().props.prop("masks/#1/path").unwrap().expr.is_none());
+    // An empty `layers` array is refused rather than falling back to the selection.
+    s.execute("layer.select", json!({"layers": [a]})).unwrap();
+    assert!(s.execute("layer.create", json!({"op": "nullsFollowing", "layers": []})).is_err());
+    // `layers` beats `layer`; a `layers` that is not an array is refused.
+    s.execute("prop.select", json!({"layer": a, "path": "masks/#1/path"})).unwrap();
+    let r = s.execute("layer.create", json!({"op": "nullsFollowing", "layer": a, "layers": [b]})).unwrap();
+    assert_eq!(r["nulls"].as_array().unwrap().len(), 3);
+    assert!(s.execute("layer.create", json!({"op": "nullsFollowing", "layers": "x"})).is_err());
+    assert!(s.execute("layer.create", json!({"op": "nullsFollowing", "layers": [null]})).is_err());
+}
+
+#[test]
+fn layer_create_null_path_menu_ops_stay_on_the_path_when_a_puppet_pin_is_selected() {
+    let (mut s, l) = masked();
+    s.execute("layer.select", json!({"layers": [l]})).unwrap();
+    s.execute("puppet.addPin", json!({"layer": l, "position": [10, 10]})).unwrap();
+    assert!(!crate::cmd::puppet::selected_pins(&s).is_empty());
+    let r = s.execute("layer.create", json!({"op": "nullsPathPoints", "layers": [l]})).unwrap();
+    assert_eq!(r["nulls"].as_array().unwrap().len(), 4);
+    let comp = s.active_comp().unwrap().clone();
+    let plate = comp.layer(effectcraft_project::LayerId(l)).unwrap();
+    assert!(plate.props.prop("masks/#1/path").unwrap().expr.is_some());
 }

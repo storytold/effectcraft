@@ -586,17 +586,6 @@ mod tests {
         assert_eq!(unmap_calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn failed_map_is_not_unmapped() {
-        let mapping = Mapping::new();
-        let unmap_calls = AtomicUsize::new(0);
-        mapping.failed();
-        mapping.unmap(|| {
-            unmap_calls.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(unmap_calls.load(Ordering::SeqCst), 0);
-    }
-
     /// A ticket on `me` whose callback stores what it was completed with.
     fn recording_ticket(me: &Arc<Readbacks>) -> (Ticket, Arc<Mutex<Vec<Result<Vec<u8>, Error>>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));

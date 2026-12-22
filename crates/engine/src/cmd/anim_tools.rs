@@ -13,20 +13,14 @@
 
 use effectcraft_keyframe::{Interp, Keyframe, Value as KValue, evaluate};
 use effectcraft_project::{LayerId, Uid};
+use effectcraft_text::selectors::splitmix;
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p};
+use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p, uint_fit, uint_p};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 // ---------------------------------------------------------------- noise
-
-fn splitmix(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
 
 /// Deterministic uniform noise in [-1, 1] for (seed, stream, index).
 fn rnd(seed: u64, stream: u64, i: i64) -> f64 {
@@ -96,7 +90,9 @@ pub fn wiggle_keys(
     stream: u64,
 ) -> Vec<Keyframe> {
     let (t0, t1) = (keys[a].time, keys[b].time);
-    let (f0, f1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
+    // A time-reversed layer maps the later key to the earlier comp frame (#4962).
+    let (c0, c1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
+    let (f0, f1) = (c0.min(c1), c0.max(c1));
     let fps = fr.as_f64();
     let step = ((fps / o.frequency.max(0.01)).round() as i64).max(1);
     let orig = keys.to_vec();
@@ -160,6 +156,10 @@ fn max_error(keys: &[Keyframe], samples: &[(Tick, Vec<f64>)], spatial: bool) -> 
 /// keys at sample times that keep the curve within `tolerance` of `samples` (the original
 /// curve, usually one sample per frame). Keys outside `a..=b` are kept.
 pub fn smooth_keys(keys: &[Keyframe], a: usize, b: usize, samples: &[(Tick, Vec<f64>)], tolerance: f64, spatial: bool) -> Vec<Keyframe> {
+    // Keys with no comp frame between them leave nothing to fit: keep them as they are (#4870).
+    if samples.is_empty() {
+        return keys.to_vec();
+    }
     let template = keys[a].value.clone();
     let make = |t: Tick, c: &[f64]| {
         let mut k = Keyframe::new(t, template.with_components(c));
@@ -181,7 +181,7 @@ pub fn smooth_keys(keys: &[Keyframe], a: usize, b: usize, samples: &[(Tick, Vec<
     loop {
         let cur = build(&chosen);
         let (err, at) = max_error(&cur, samples, spatial);
-        let t = samples[at].0;
+        let Some(&(t, _)) = samples.get(at) else { return cur };
         if err <= tolerance || chosen.contains(&at) || t <= keys[a].time || t >= keys[b].time || chosen.len() >= samples.len() {
             return cur;
         }
@@ -200,13 +200,17 @@ fn sample_curve(
     to_comp: &dyn Fn(Tick) -> Tick,
     to_layer: &dyn Fn(Tick) -> Tick,
 ) -> Vec<(Tick, Vec<f64>)> {
-    let (f0, f1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
-    (f0..=f1)
+    // A time-reversed layer maps the later key to the earlier comp frame (#4870).
+    let (c0, c1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
+    let (f0, f1) = (c0.min(c1), c0.max(c1));
+    let mut samples: Vec<(Tick, Vec<f64>)> = (f0..=f1)
         .filter_map(|f| {
             let t = to_layer(fr.tick_of(f));
             (t >= t0 && t <= t1).then(|| evaluate(keys, t, spatial).map(|v| (t, v.components())))?
         })
-        .collect()
+        .collect();
+    samples.sort_by_key(|(t, _)| *t);
+    samples
 }
 
 // ---------------------------------------------------------------- commands
@@ -236,7 +240,7 @@ fn parse_wiggle(p: &Value) -> Result<WiggleOpts> {
         x => return Err(bad(c, format!("noise: smooth|jagged, got `{x}`"))),
     };
     let dims = match str_p(p, "dimensions").unwrap_or("independent") {
-        "one" => Dims::One(p.get("dimension").and_then(Value::as_u64).unwrap_or(0) as usize),
+        "one" => Dims::One(uint_fit::<usize>(p, "dimension")?.unwrap_or(0)),
         "same" | "all" => Dims::Same,
         "independent" => Dims::Independent,
         x => return Err(bad(c, format!("dimensions: one|same|independent, got `{x}`"))),
@@ -245,14 +249,7 @@ fn parse_wiggle(p: &Value) -> Result<WiggleOpts> {
     if frequency.is_nan() || frequency <= 0.0 {
         return Err(bad(c, "frequency must be > 0"));
     }
-    Ok(WiggleOpts {
-        spatial,
-        noise,
-        dims,
-        frequency,
-        magnitude: f_p(p, "magnitude").unwrap_or(1.0).abs(),
-        seed: p.get("seed").and_then(Value::as_u64).unwrap_or(0),
-    })
+    Ok(WiggleOpts { spatial, noise, dims, frequency, magnitude: f_p(p, "magnitude").unwrap_or(1.0).abs(), seed: uint_p(p, "seed")?.unwrap_or(0) })
 }
 
 /// Shared driver: for every property with ≥ `min` selected keys, replace its keys with

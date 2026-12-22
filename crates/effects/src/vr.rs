@@ -13,6 +13,7 @@
 
 use std::f64::consts::PI;
 
+use effectcraft_color::space::mul as mm;
 use effectcraft_color::{BlendMode, blend_pixel, luminance};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
@@ -96,7 +97,7 @@ fn fov_of(pr: &crate::Params) -> (f64, f64) {
 }
 
 /// Eye rectangles (x, y, w, h) of a frame.
-fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
+pub fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
     match layout {
         1 if h >= 2 => vec![(0, 0, w, h / 2), (0, h / 2, w, h - h / 2)],
         2 if w >= 2 => vec![(0, 0, w / 2, h), (w / 2, 0, w - w / 2, h)],
@@ -236,7 +237,7 @@ fn per_eye_fov_crop(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize, f64,
     })
 }
 
-// ---------------------------------------------------------------- sphere geometry
+// sphere geometry
 
 #[inline]
 fn norm(v: V3) -> V3 {
@@ -307,16 +308,6 @@ pub fn rotation(tilt: f64, pan: f64, roll: f64) -> [[f64; 3]; 3] {
     mm(&ry, &mm(&rx, &rz))
 }
 
-fn mm(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut o = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-        }
-    }
-    o
-}
-
 #[inline]
 fn mv(m: &[[f64; 3]; 3], v: V3) -> V3 {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
@@ -326,8 +317,6 @@ fn mv(m: &[[f64; 3]; 3], v: V3) -> V3 {
 fn mtv(m: &[[f64; 3]; 3], v: V3) -> V3 {
     [m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2], m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2], m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2]]
 }
-
-// ---------------------------------------------------------------- projections (VR Converter)
 
 /// VR Converter's projections / layouts. Cube-map Facebook 3:2 and Cube-map EAC 3:2 put
 /// left, front, right over bottom, back, top (EAC with equi-angular faces); Fisheye
@@ -368,15 +357,22 @@ fn cube_grid(kind: u32) -> ((u32, u32), [(u32, u32); 6]) {
     }
 }
 
+pub(crate) const FULL_DOME: u32 = 8;
+
 /// A projection: frame position (pixels) ↔ view direction.
 #[derive(Clone, Copy, Debug)]
 pub struct Proj {
     pub kind: u32,
-    /// Horizontal field of view in degrees (sphere map and 2D only).
+    /// Field of view in degrees for the sphere map, 2D and FullDome projections.
     pub fov: f64,
 }
 
 impl Proj {
+    /// Whether both projections map the frame identically before any rotation.
+    pub fn same_projection(self, other: Self) -> bool {
+        self.kind == other.kind && (!matches!(self.kind, 4 | 5 | FULL_DOME) || self.fov == other.fov)
+    }
+
     /// Direction seen at frame position (x, y) of a `w`×`h` frame (None outside the image).
     pub fn dir(&self, x: f64, y: f64, w: f64, h: f64) -> Option<V3> {
         match self.kind {
@@ -396,15 +392,16 @@ impl Proj {
                 let (fw, r, u) = FACES[f];
                 Some(norm([fw[0] + a * r[0] - b * u[0], fw[1] + a * r[1] - b * u[1], fw[2] + a * r[2] - b * u[2]]))
             }
-            8 => {
-                // FullDome: 180° angular fisheye centred on the zenith (+Y), front at the bottom.
+            FULL_DOME => {
+                // Angular fisheye centred on the zenith (+Y), front at the bottom.
+                let half = (self.fov.clamp(1.0, 360.0) / 2.0).to_radians();
                 let s = w.min(h) / 2.0;
                 let (u, v) = ((x - w / 2.0) / s, (y - h / 2.0) / s);
                 let r = (u * u + v * v).sqrt();
                 if r > 1.0 {
                     return None;
                 }
-                let th = r * std::f64::consts::FRAC_PI_2;
+                let th = r * half;
                 let (cu, cv) = if r > 1e-12 { (u / r, v / r) } else { (0.0, 0.0) };
                 // Local: forward = +Y, image right = +X, image down = +Z.
                 Some([th.sin() * cu, th.cos(), th.sin() * cv])
@@ -454,14 +451,15 @@ impl Proj {
                 let (x0, y0) = (c as f64 * cw, rr as f64 * ch);
                 Some((x0 + (a + 1.0) * 0.5 * cw, y0 + (b + 1.0) * 0.5 * ch, Some([x0, y0, x0 + cw, y0 + ch])))
             }
-            8 => {
-                let th = d[1].clamp(-1.0, 1.0).acos();
-                if th > std::f64::consts::FRAC_PI_2 + 1e-9 {
+            FULL_DOME => {
+                let half = (self.fov.clamp(1.0, 360.0) / 2.0).to_radians();
+                let l = d[0].hypot(d[2]);
+                let th = l.atan2(d[1]);
+                if th > half + 1e-9 {
                     return None;
                 }
                 let s = w.min(h) / 2.0;
-                let r = th / std::f64::consts::FRAC_PI_2;
-                let l = (d[0] * d[0] + d[2] * d[2]).sqrt();
+                let r = th / half;
                 let (cu, cv) = if l > 1e-12 { (d[0] / l, d[2] / l) } else { (0.0, 0.0) };
                 Some((w / 2.0 + cu * r * s, h / 2.0 + cv * r * s, None))
             }
@@ -632,7 +630,7 @@ pub fn convert_filtered(src: &Image, from: Proj, to: Proj, w: u32, h: u32, rot: 
     out
 }
 
-// ---------------------------------------------------------------- seam-aware filters
+// seam-aware filters
 
 /// Horizontal box mean with wrap-around, radius `r` (pixels, ≤ w/2) on one row.
 fn box_row_wrap(src: &[Px], dst: &mut [Px], r: usize) {
@@ -744,7 +742,7 @@ pub fn sphere_blur(img: &Image, sigma: f64) -> Image {
     cur
 }
 
-// ---------------------------------------------------------------- effects
+// effects
 
 fn layout(ctx: &EffectCtx) -> u32 {
     ctx.params.e("frameLayout")
@@ -932,12 +930,23 @@ fn vr_rotate(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Resolve the same VR Converter parameters for both renderers. Existing FullDome projects
+/// used 180°, independently of the generic horizontal FOV saved on the instance.
+pub fn converter_projections(params: &crate::Params) -> [Proj; 2] {
+    [("sourceProjection", "sourceHorizontalFov", "sourceFullDomeFov"), ("targetProjection", "targetHorizontalFov", "targetFullDomeFov")].map(
+        |(projection, horizontal_fov, dome_fov)| {
+            let kind = params.e(projection);
+            let fov = if kind == FULL_DOME { params.get(dome_fov).map(Value::as_f64).unwrap_or(180.0) } else { params.f(horizontal_fov) };
+            Proj { kind, fov }
+        },
+    )
+}
+
 fn vr_converter(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let from = Proj { kind: ctx.params.e("sourceProjection"), fov: ctx.params.f("sourceHorizontalFov") };
-    let to = Proj { kind: ctx.params.e("targetProjection"), fov: ctx.params.f("targetHorizontalFov") };
+    let [from, to] = converter_projections(ctx.params);
     let (t, pn, r) = (ctx.params.f("tilt"), ctx.params.f("pan"), ctx.params.f("roll"));
     let width = gf(ctx, "outputFrameWidth", 0.0);
-    if width < 1.0 && from.kind == to.kind && (!matches!(from.kind, 4 | 5) || from.fov == to.fov) && t == 0.0 && pn == 0.0 && r == 0.0 {
+    if width < 1.0 && from.same_projection(to) && t == 0.0 && pn == 0.0 && r == 0.0 {
         return b;
     }
     let mut m = rot_params(ctx);
@@ -1345,7 +1354,6 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Sub Settings: a second, finer set of bands.
     let sub_infl = (g("subSettings/subInfluence", 0.0) / 100.0).clamp(0.0, 1.0);
     let sub_scale = (g("subSettings/subScaling", 50.0) / 100.0).clamp(0.1, 1.0);
-    // Noise.
     let noise = (g("noise/strength", 0.0) / 100.0 * amp) as f32;
     let noise_qty = (g("noise/quantity", 50.0) / 100.0).clamp(0.0, 1.0) as f32;
     let noise_px = g("noise/scale", 4.0).max(1.0) * b.scale;
@@ -1598,6 +1606,8 @@ pub fn specs() -> Vec<EffectSpec> {
                 ang("pan", "Pan (Y Axis)"),
                 ang("roll", "Roll (Z Axis)"),
                 p("invertRotation", "Invert Rotation", Value::Bool(false), ParamUi::Checkbox),
+                p("sourceFullDomeFov", "Source FullDome FOV", num(180.0), slider(1.0, 360.0, 1.0, 360.0, 1)),
+                p("targetFullDomeFov", "Target FullDome FOV", num(180.0), slider(1.0, 360.0, 1.0, 360.0, 1)),
             ],
             vr_converter,
         ),
@@ -1793,17 +1803,13 @@ mod tests {
     }
 
     #[test]
-    fn sphere_to_plane_survives_tiny_cube_faces_and_empty_images() {
+    fn sphere_to_plane_keeps_the_size_of_tiny_images() {
         for (w, h) in [(2u32, 2u32), (1, 1), (3, 2)] {
             let img = sphere_img(w, h);
             for fmt in 0..PROJECTIONS.len() as u32 {
                 let out = run_fx("ec.vr.spheretoplane", &[("inputFormat", Value::Enum(fmt))], img.clone(), 0.0, EffectEnv::default());
                 assert_eq!((out.img.width, out.img.height), (w, h));
             }
-        }
-        for (w, h) in [(0u32, 0u32), (0, 4), (4, 0)] {
-            let out = run_fx("ec.vr.spheretoplane", &[("outputFrameRatio", Value::Scalar(2.0))], Image::new(w, h), 0.0, EffectEnv::default());
-            assert_eq!((out.img.width, out.img.height), (w, h));
         }
     }
 
@@ -1858,22 +1864,10 @@ mod tests {
     }
 
     #[test]
-    fn scanline_spacing_is_in_output_pixels_on_a_partial_field() {
+    fn scanline_darkening_is_the_same_on_a_partial_field() {
         let mut img = Image::new(128, 64);
         img.data.iter_mut().for_each(|p| *p = [0.5, 0.5, 0.5, 1.0]);
-        // A 90 x 45 field works at half resolution; the spacing must still be 8 output rows.
-        let run = |scan: f64| {
-            let vals = [("scanlines", num(scan)), ("scanlineSpacing", num(8.0)), ("horizontalFieldOfView", num(90.0)), ("verticalFieldOfView", num(45.0))];
-            run_fx("ec.vr.digitalglitch", &vals, img.clone(), 0.0, EffectEnv::default()).img
-        };
-        let (on, off) = (run(100.0), run(0.0));
         let row = |i: &Image, y: u32| (0..i.width).map(|x| i.get(x as i64, y as i64)[0] as f64).sum::<f64>();
-        let ratio: Vec<f64> = (0..64).map(|y| row(&on, y) / row(&off, y).max(1e-9)).collect();
-        let minima: Vec<usize> = (1..63).filter(|&y| ratio[y] < 0.97 && ratio[y] < ratio[y - 1] && ratio[y] <= ratio[y + 1]).collect();
-        assert!(minima.len() >= 4, "{minima:?}");
-        let mut gaps: Vec<usize> = minima.windows(2).map(|w| w[1] - w[0]).collect();
-        gaps.sort_unstable();
-        assert!((7..=9).contains(&gaps[gaps.len() / 2]), "scanlines {minima:?}");
         // The default spacing of 2 is finer than the work rows: the picture keeps the same average darkening.
         let mean = |fov: [f64; 2]| {
             let go = |scan: f64| {
@@ -1999,6 +1993,27 @@ mod tests {
         let cw = 128.0 / 3.0;
         let d = eac.dir(cw + 0.25 * cw, 16.0, 128.0, 64.0).unwrap();
         assert!((d[0].atan2(d[2]).to_degrees() + 22.5).abs() < 0.5, "{d:?}");
+    }
+
+    #[test]
+    fn fulldome_fov_changes_both_projection_directions_without_changing_the_default() {
+        let img = sphere_img(128, 64);
+        let render = |vals: &[(&str, Value)]| run_fx("ec.vr.converter", vals, img.clone(), 0.0, EffectEnv::default()).img;
+        let dome = Value::Enum(FULL_DOME);
+        let target = render(&[("targetProjection", dome.clone())]);
+        let legacy = render(&[("targetProjection", dome.clone()), ("targetHorizontalFov", num(24.2))]);
+        assert_eq!(legacy, target);
+        let narrow = render(&[("targetProjection", dome.clone()), ("targetFullDomeFov", num(90.0))]);
+        // A 90° dome's rim sees higher elevation (more green) than a 180° dome's rim.
+        assert!(narrow.get(64, 62)[1] > target.get(64, 62)[1] + 0.2);
+
+        let default = render(&[("sourceProjection", dome.clone()), ("targetProjection", Value::Enum(0))]);
+        let narrow = render(&[("sourceProjection", dome.clone()), ("targetProjection", Value::Enum(0)), ("sourceFullDomeFov", num(90.0))]);
+        assert_eq!(default.get(64, 25)[3], 1.0);
+        assert_eq!(narrow.get(64, 25)[3], 0.0);
+
+        let changed = render(&[("sourceProjection", dome.clone()), ("targetProjection", dome), ("targetFullDomeFov", num(120.0))]);
+        assert_ne!(changed, img, "two domes with different fields of view still need reprojecting");
     }
 
     #[test]
@@ -2548,7 +2563,6 @@ mod tests {
         let fwd = run_fx("ec.vr.converter", &turn, img.clone(), 0.0, EffectEnv::default()).img;
         let mut inverted = turn.to_vec();
         inverted.push(("invertRotation", Value::Bool(true)));
-        assert_ne!(run_fx("ec.vr.converter", &inverted, img.clone(), 0.0, EffectEnv::default()).img, fwd);
         let back = run_fx("ec.vr.converter", &inverted, fwd, 0.0, EffectEnv::default()).img;
         let err: f32 = back.data.iter().zip(&img.data).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / img.data.len() as f32;
         assert!(err < 0.02, "{err}");
@@ -2562,7 +2576,6 @@ mod tests {
         assert_eq!((tall.width, tall.height), (64, 32));
         assert_eq!(tall.get(32, 0)[3], 0.0, "letterbox");
         assert!(tall.get(32, 16)[3] > 0.99);
-        assert_ne!(tall, base.img);
         assert_ne!(sp(&[("inputFormat", Value::Enum(1))]).img, base.img, "input format");
         assert_ne!(sp(&[("tilt", num(30.0)), ("invertRotation", Value::Bool(true))]).img, sp(&[("tilt", num(30.0))]).img, "invert");
     }

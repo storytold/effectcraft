@@ -28,7 +28,7 @@ fn fxn_div4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
 // util::unpremul: (straight colour, alpha).
 fn fxn_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }
@@ -91,7 +91,13 @@ fn fxn_median_px(o: vec4<f32>, m: vec4<f32>, on_alpha: bool) -> vec4<f32> {
     if (m.w <= 1e-4) {
         return o;
     }
-    return vec4<f32>(min(fxn_div4(m, vec4<f32>(m.w)).xyz, vec3<f32>(1.0)) * o.w, o.w);
+    var straight_rgb: vec3<f32>;
+    if (unpremul_needs_scaling(m.xyz, m.w)) {
+        straight_rgb = unpremul_rgb(m.xyz, m.w);
+    } else {
+        straight_rgb = fxn_div4(m, vec4<f32>(m.w)).xyz;
+    }
+    return vec4<f32>(min(straight_rgb, vec3<f32>(1.0)) * o.w, o.w);
 }
 
 // src = the layer, aux = the median. u[0] = (mode, operate on alpha): 0 Median, 1 Dust &
@@ -174,7 +180,7 @@ fn fxn_edge(@builtin(global_invocation_id) gid: vec3<u32>) {
         o = acc / wsum;
     }
     if (P.u[1].x != 0u && o.w > 0.0) {
-        let l = luminance(o.xyz / o.w);
+        let l = luminance(unpremul_rgb(o.xyz, o.w));
         o = vec4<f32>(vec3<f32>(l * o.w), o.w);
     }
     textureStore(out, p, o);
@@ -465,10 +471,13 @@ fn fxn_slice(ix: i32, iy: i32, iz: i32, tx: f32, ty: f32, seed: u32, nt: u32) ->
 }
 
 // noise3::typed_noise.
-fn fxn_typed_noise(x: f32, y: f32, z: f32, seed: u32, nt: u32) -> f32 {
+fn fxn_typed_noise(x_in: f32, y_in: f32, z_in: f32, seed: u32, nt: u32) -> f32 {
     if (nt == 2u) {
-        return soft_linear_noise(x, y, z, seed);
+        return soft_linear_noise(x_in, y_in, z_in, seed);
     }
+    let x = lattice_coordinate(x_in);
+    let y = lattice_coordinate(y_in);
+    let z = lattice_coordinate(z_in);
     let x0 = floor(x);
     let y0 = floor(y);
     let z0 = floor(z);
@@ -550,8 +559,8 @@ fn fxn_fractal(@builtin(global_invocation_id) gid: vec3<u32>) {
             u = u2;
         }
         let f = data[o + 4u];
-        u = u * f;
-        v = v * f;
+        u = scaled_lattice_coordinate(u, f);
+        v = scaled_lattice_coordinate(v, f);
         let z = data[o + 8u];
         let seed = P.u[0].w + oi;
         if (kind >= 4u && kind <= 6u) {

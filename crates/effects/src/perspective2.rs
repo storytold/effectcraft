@@ -10,14 +10,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
+use crate::perspective::spec;
 use crate::util::{Plane, fit_layer, gauss_plane, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, LayerPixels, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
-}
-
-// ---------------------------------------------------------------- Environment Map
 
 /// Environment direction (x right, y down, z towards the viewer) → normalised map coordinates.
 fn env_uv(mapping: u32, r: [f64; 3]) -> (f64, f64) {
@@ -102,7 +97,7 @@ fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- 3D Glasses
+// 3D Glasses
 
 const VIEWS: [&str; 9] = [
     "Stereo Pair (Side by Side)",

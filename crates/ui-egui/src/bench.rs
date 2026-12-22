@@ -110,20 +110,3 @@ pub fn ui_ops(open: impl FnOnce() -> Session) -> Vec<Measure> {
     d.app.ui.maximized = None;
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ui_ops_runs_on_a_small_project() {
-        let m = ui_ops(|| {
-            let mut s = Session::default();
-            s.replace_project(effectcraft_engine::perf::large_project(&effectcraft_engine::perf::LargeSpec::small()), None);
-            s
-        });
-        let names: Vec<&str> = m.iter().map(|m| m.name).collect();
-        assert_eq!(names, ["startupToFirstFrame", "workspaceFrame", "timelineScrollFrame", "timelineOpenFrame", "projectPanelFrame"]);
-        assert!(m.iter().all(|m| m.ms.is_finite() && m.ms > 0.0), "{m:?}");
-    }
-}

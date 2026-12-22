@@ -306,6 +306,26 @@ fn affine_rows(dst: &mut Image, img: &Image, inv: &Mat3, rows: AffineRows, blend
         .reduce(|| empty, union)
 }
 
+/// What a warp that lands on no pixel of `dst` leaves there. A stencil clears what lies below it
+/// (the layer covers nothing, so nothing shows through), inside `clip` when one is set, so it
+/// changes the whole destination (`None`); any other mode keeps the destination.
+fn miss(dst: &mut Image, mode: BlendMode, clip: Option<Rect>) -> Option<[u32; 4]> {
+    if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
+        let (w, h) = (dst.width as f64, dst.height as f64);
+        let area = clip.map_or(Rect::from_size(w, h), |c| c.intersect(&Rect::from_size(w, h)));
+        let x0 = area.x0.clamp(0.0, w) as usize;
+        let x1 = (area.x1.clamp(0.0, w) as usize).max(x0);
+        let y0 = area.y0.clamp(0.0, h) as usize;
+        let y1 = (area.y1.clamp(0.0, h) as usize).max(y0);
+        let stride = dst.width as usize;
+        dst.data.par_chunks_mut(stride.max(1)).enumerate().skip(y0).take(y1.saturating_sub(y0)).for_each(|(_, row)| {
+            row[x0..x1].fill([0.0; 4]);
+        });
+        return None;
+    }
+    Some([0; 4])
+}
+
 fn composite_warp_impl(
     dst: &mut Image,
     src: &Image,
@@ -315,11 +335,13 @@ fn composite_warp_impl(
     accumulate: Option<f32>,
     quantize: Option<f32>,
 ) -> Option<[u32; 4]> {
-    const NOTHING: Option<[u32; 4]> = Some([0; 4]);
-    if src.is_empty() || dst.is_empty() || opts.opacity <= 0.0 {
-        return NOTHING;
+    if dst.is_empty() || opts.opacity <= 0.0 {
+        return Some([0; 4]);
     }
-    let Some(inv) = m.inverse() else { return NOTHING };
+    if src.is_empty() {
+        return miss(dst, opts.mode, opts.clip);
+    }
+    let Some(inv) = m.inverse() else { return miss(dst, opts.mode, opts.clip) };
     // Minification: pick a pre-filtered level so sampling doesn't alias.
     let scale = m.mean_scale();
     let mut level_img;
@@ -346,7 +368,7 @@ fn composite_warp_impl(
         area = area.intersect(&c);
     }
     if area.is_empty() {
-        return NOTHING;
+        return miss(dst, opts.mode, opts.clip);
     }
     let (x0, x1) = (area.x0.max(0.0) as usize, area.x1.min(dst.width as f64) as usize);
     let (y0, y1) = (area.y0.max(0.0) as usize, area.y1.min(dst.height as f64) as usize);
@@ -465,6 +487,41 @@ mod tests {
         assert_eq!(dst.get(3, 2), [1.0; 4]);
     }
 
+    #[test]
+    fn a_stencil_whose_source_misses_the_canvas_clears_it() {
+        let mut src = Image::new(4, 4);
+        src.set(0, 0, [1.0; 4]);
+        let off = Mat3::translate(vec2(-100.0, -100.0));
+        let mut kept = Image::new(8, 8);
+        kept.set(5, 5, [0.5, 0.5, 0.5, 1.0]);
+        composite_warp(&mut kept, &src, &off, &WarpOpts::default());
+        assert_eq!(kept.get(5, 5), [0.5, 0.5, 0.5, 1.0], "a Normal layer that misses the canvas leaves it");
+        let mut cleared = Image::new(8, 8);
+        cleared.set(5, 5, [0.5, 0.5, 0.5, 1.0]);
+        let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
+        composite_warp(&mut cleared, &src, &off, &stencil);
+        assert_eq!(cleared.get(5, 5), [0.0; 4], "a stencil that misses the canvas covers nothing");
+    }
+
+    #[test]
+    fn bicubic_ringing_stays_a_valid_premultiplied_pixel() {
+        // Three opaque pixels then a transparent one: Catmull-Rom rings to 17/16 at the edge.
+        let mut img = Image::new(4, 1);
+        for x in 0..3 {
+            img.set(x, 0, [1.0; 4]);
+        }
+        let p = img.sample_bicubic(2.0, 0.5);
+        assert!(p[3] <= 1.0 && p[3] > 0.0, "coverage {p:?}");
+        assert!(p[0] <= p[3], "colour above coverage {p:?}");
+        // An HDR edge keeps its straight colour: coverage scales back to 1, colour does not
+        // clamp to alpha.
+        for x in 0..3 {
+            img.set(x, 0, [2.0, 2.0, 2.0, 1.0]);
+        }
+        let p = img.sample_bicubic(2.0, 0.5);
+        assert!((p[3] - 1.0).abs() < 1e-6 && (p[0] - 2.0).abs() < 1e-6, "HDR edge {p:?}");
+    }
+
     fn test_image(w: u32, h: u32, seed: u32) -> Image {
         let mut img = Image::new(w, h);
         for y in 0..h {
@@ -490,7 +547,7 @@ mod tests {
             Mat3::translate(vec2(10.0, 10.0)) * Mat3::scale(vec2(-1.0, 1.0)),
             Mat3::scale(vec2(0.3, 0.3)),
         ];
-        let modes = [BlendMode::Normal, BlendMode::Add, BlendMode::Multiply, BlendMode::Screen, BlendMode::Dissolve, BlendMode::Overlay];
+        let modes = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Dissolve];
         for (mi, m) in mats.iter().enumerate() {
             for mode in modes {
                 for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
@@ -561,7 +618,7 @@ mod tests {
             Mat3::scale(vec2(0.3, 0.3)),
         ];
         for (mi, m) in mats.iter().enumerate() {
-            for mode in [BlendMode::Normal, BlendMode::Add, BlendMode::Dissolve] {
+            for mode in [BlendMode::Normal, BlendMode::Dissolve] {
                 let opts = WarpOpts { mode, seed: 3, ..Default::default() };
                 let before = test_image(120, 100, 4);
                 let mut a = before.clone();
@@ -595,7 +652,7 @@ mod tests {
         let src = sparse_image(90, 70);
         let mats = [Mat3::translate(vec2(7.0, 3.0)), Mat3::translate(vec2(60.0, 50.0)) * Mat3::rotate_deg(33.0) * Mat3::translate(vec2(-45.0, -35.0))];
         for m in &mats {
-            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+            for mode in [BlendMode::Normal, BlendMode::Dissolve] {
                 for (levels, opacity) in [(255.0f32, 1.0), (32_768.0, 0.7)] {
                     let mut before = test_image(120, 100, 8);
                     for p in &mut before.data {

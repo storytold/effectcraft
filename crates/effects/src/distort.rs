@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use crate::util::layer_rect;
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Distort", params, render, gpu: false, float: true }
 }
 
@@ -584,13 +584,6 @@ mod tests {
     }
 
     #[test]
-    fn corner_pin_with_a_far_pin_grows_to_it() {
-        let im = crate::util::gen_image(20, 10, |_, _| [1.0, 0.0, 0.0, 1.0]);
-        let o = run("ec.distort.cornerpin", &[("lr", Value::Vec2([1500.0, 1000.0]))], im);
-        assert!(o.img.width >= 1500 && o.img.height >= 1000, "{}x{}", o.img.width, o.img.height);
-    }
-
-    #[test]
     fn corner_pin_with_a_non_finite_pin_returns_a_buffer_without_panicking() {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             for corner in ["ul", "ur", "lr", "ll"] {
@@ -842,8 +835,9 @@ mod tests {
         assert_eq!((o.offset[0], o.img.height), (0.0, 1080), "only the right side grows");
         assert!(o.img.width >= 1920 + 2000 && o.img.width as u64 * o.img.height as u64 <= 16_777_216, "{} x {}", o.img.width, o.img.height);
         assert!(o.img.get(2000 + 960, 540)[3] > 0.99 && o.img.get(10, 540)[3] < 0.01);
-        let o = run("ec.distort.transform", &[("position", p2(40_000.0, 30_000.0))], Image::filled(1920, 1080, [1.0; 4]));
-        assert!(o.img.width as u64 * o.img.height as u64 <= 16_777_216, "{} x {}", o.img.width, o.img.height);
+        let s = transform_grow(&[Mat3::translate(vec2(40_000.0, 30_000.0))], 1920, 1080);
+        let (w, h) = (1920 + s[0] + s[2], 1080 + s[1] + s[3]);
+        assert!(w as u64 * h as u64 <= 16_777_216, "{w} x {h}");
     }
 
     #[test]

@@ -52,8 +52,6 @@ struct Planes {
     v: Vec<u16>,
 }
 
-// ---------------------------------------------------------------- HEVC
-
 pub(crate) struct Hevc {
     enc: craft_video::hevc::Encoder,
     w: u32,
@@ -110,8 +108,6 @@ impl VideoEncoder for Hevc {
         Ok(vec![])
     }
 }
-
-// ---------------------------------------------------------------- AV1
 
 pub(crate) struct Av1 {
     enc: craft_video::av1::Encoder,
