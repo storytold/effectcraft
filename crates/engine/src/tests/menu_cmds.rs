@@ -3036,6 +3036,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("var r = function() {} / comp(\"Main\").layer(\"Other\") / 2; r", "refers to “Other”"),
         ("function f() {} /\"/.test(0); comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
         ("var o = {if(thisComp) { return thisComp.layer(\"Other\") }}; o.if(comp(\"Main\"))", "refers to “Other”"),
+        ("var o = false ? {} : {if(thisComp) { return thisComp.layer(\"Other\") }}; o.if(comp(\"Main\"))", "refers to “Other”"),
         ("var o = {a: 1, for(thisComp) { return thisComp.layer(\"Other\") }}; o.for(comp(\"Main\"))", "refers to “Other”"),
         ("(({thisComp}, a = [1, 2]) => thisComp.layer(\"Other\"))({thisComp: comp(\"Main\")})", "refers to “Other”"),
         ("comp(\"Main\")?.layer(\"Other\")", "refers to “Other”"),

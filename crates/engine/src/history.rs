@@ -287,10 +287,11 @@ impl History {
     }
 
     /// Restore the history before a script group trimmed its starting step. Keep the equivalent
-    /// snapshots created by helper registrations inside the group.
+    /// snapshots created by helper registrations inside the group, and the count of its undos.
     pub fn restore_before_group(&mut self, prior: &Self) {
-        let upgrades = std::mem::take(&mut self.upgraded);
+        let (upgrades, moves) = (std::mem::take(&mut self.upgraded), self.moves);
         *self = prior.clone();
+        self.moves = moves;
         self.upgraded.extend(upgrades);
     }
 

@@ -600,3 +600,15 @@ fn a_wrong_expect_is_refused_even_when_there_is_nothing_to_undo_or_redo() {
     let err = s.execute("edit.redo", json!({"expect": now})).unwrap_err();
     assert!(matches!(err, EngineError::Disabled(..)), "{err}");
 }
+
+/// A script group that undoes keeps its project, so its undo counts, though the history goes back.
+#[test]
+fn an_undo_in_a_script_group_still_counts() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    let (prior, moves) = (s.history.clone(), s.history.moves);
+    assert!(s.undo());
+    s.history.restore_before_group(&prior);
+    assert_eq!((s.history.moves, s.history.undo.len()), (moves + 1, 2));
+}

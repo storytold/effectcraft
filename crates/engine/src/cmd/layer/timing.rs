@@ -721,9 +721,10 @@ impl Code {
     /// Whether a `{` that comes next opens a block or a body, and no object.
     fn at_block(&self) -> bool {
         let before = self.text.trim_end();
-        // After a label or a `case`, and no conditional's `:`.
-        let statement = before.rsplit([';', '{', '}']).next().unwrap_or("");
-        let labelled = before.ends_with(':') && self.in_statements() && !statement.contains('?');
+        // After a label or a `case`, and no conditional's `:`: nothing but its name is before that.
+        let label = before.strip_suffix(':').and_then(|b| b.rsplit([';', '{', '}']).next()).unwrap_or("").trim();
+        let named = !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+        let labelled = self.in_statements() && (named || (label.starts_with("case") && !label.contains('?')));
         let after_word = self.ends_in_any(&["do", "else", "try", "catch", "finally"]);
         before.is_empty() || before.ends_with([')', '{', '}', ';']) || before.ends_with("=>") || labelled || after_word
     }

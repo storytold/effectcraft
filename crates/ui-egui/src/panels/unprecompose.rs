@@ -21,8 +21,8 @@ const COMMAND: &str = "layer.unprecompose";
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub command: Option<(Value, Vec<String>)>,
-    /// The state of the project the reasons are about (`History::current_id`, `History::moves`): when
-    /// it has changed by the time of the answer, they are worked out again.
+    /// The project the reasons are about (`Session::revision`, `History::moves`): when it has changed
+    /// by the time of the answer, they are worked out again.
     state: (u64, u64),
     /// Whether it unpacks more than one pre-comp layer.
     pub several: bool,
@@ -54,7 +54,7 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
         pinned.insert("comp".into(), json!(comp.0));
     }
     let several = r["precomps"].as_array().is_some_and(|l| l.len() > 1);
-    let state = (app.session.history.current_id, app.session.history.moves);
+    let state = (app.session.revision, app.session.history.moves);
     app.dialog_state.unprecompose = Pending { command: Some((Value::Object(pinned), warnings)), state, several };
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
@@ -125,7 +125,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 /// The prompt's answer: Cancel (`false`) drops the unpack, Unpack Anyway runs it with `force`.
 fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
     app.dialog = None;
-    let (state, moves) = app.dialog_state.unprecompose.state;
+    let (revision, moves) = app.dialog_state.unprecompose.state;
     let Some((params, _)) = app.dialog_state.unprecompose.command.take() else { return };
     if go {
         // After an undo, other layers can have the ids of the ones that were asked about.
@@ -135,7 +135,7 @@ fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
         }
         // The answer is about the project as it was. After an edit the prompt opens again with the
         // reasons there are now.
-        if app.session.history.current_id != state && guard(app, COMMAND, &params) == Ok(true) {
+        if app.session.revision != revision && guard(app, COMMAND, &params) == Ok(true) {
             return;
         }
         // An error is already in the status bar.
@@ -310,5 +310,20 @@ mod tests {
         finish(&mut app, &ctx, true);
         assert_eq!((app.dialog, layer_count(&app.session)), (None, 2), "{}", app.ui.status);
         assert!(app.ui.status.contains("nothing was unpacked"), "{}", app.ui.status);
+    }
+
+    /// Also after a change that is no undo step (a tracker's result, a comp's Resolution).
+    #[test]
+    fn a_change_that_is_no_undo_step_asks_again() {
+        let (ctx, mut app) = fresh();
+        let pre = scene(&mut app);
+        app.session.execute("prop.set", json!({"layer": pre, "path": "transform/opacity", "value": 50})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"layers": [pre]})).unwrap();
+        let comp = app.session.active_comp_id().unwrap();
+        app.session.set_resolution(comp, effectcraft_engine::project::Resolution::Half).unwrap();
+        finish(&mut app, &ctx, true);
+        assert_eq!((app.dialog, layer_count(&app.session)), (Some(Dialog::Unprecompose), 1), "asked again");
+        finish(&mut app, &ctx, true);
+        assert_eq!((app.dialog, layer_count(&app.session)), (None, 2), "{}", app.ui.status);
     }
 }
