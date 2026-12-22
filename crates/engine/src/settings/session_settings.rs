@@ -379,7 +379,9 @@ impl Session {
     /// it. The check runs on the final [`autosave::WritePlan`], only when a write is due.
     fn autosave_write(&mut self, guard_project: bool) -> Result<Option<String>> {
         if !self.autosave_allowed() {
-            return Err(EngineError::Other("auto-save is off while file access is confined: start the server with --autosave to keep checkpoints inside the write roots".into()));
+            return Err(EngineError::Other(
+                "auto-save is off while file access is confined: start the server with --autosave to keep checkpoints inside the write roots".into(),
+            ));
         }
         // One write at a time: the previous one must land before its slot rotates.
         self.autosave_wait()?;

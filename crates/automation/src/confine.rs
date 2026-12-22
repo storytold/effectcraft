@@ -598,7 +598,9 @@ impl Confinement {
         // `user/…` id), which no automation root holds, and a template's embedded media is
         // extracted into a folder it names or, left out, one in the settings store.
         if matches!(id, "templates.saveAs" | "templates.delete") {
-            return Err(Error::BadArgs(format!("`{id}` keeps templates in the settings folder, outside the automation roots: it is not available while file access is confined")));
+            return Err(Error::BadArgs(format!(
+                "`{id}` keeps templates in the settings folder, outside the automation roots: it is not available while file access is confined"
+            )));
         }
         if id == "templates.create"
             && (params.get("path").is_some_and(|p| !p.is_null()) || params.get("id").and_then(Value::as_str).is_some_and(|i| i.starts_with("user/")))
