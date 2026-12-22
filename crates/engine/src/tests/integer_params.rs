@@ -261,10 +261,10 @@ fn a_refused_key_transform_does_not_replace_the_active_gesture() {
     assert_eq!(prop.keys[0].value.as_f64(), 55.0);
 }
 
-/// `file.import` refuses the `index` in its own reader. `index` is not a key its params doc
-/// declares, so `execute_checked` would refuse any value as unknown before the command ran.
+/// `file.import` refuses the `index` in its own reader, not in the check for unknown keys that
+/// runs before it.
 fn import_refuses_the_index(s: &mut Session, params: Value) {
-    match s.execute("file.import", params.clone()) {
+    match s.execute_checked("file.import", params.clone()) {
         Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == "file.import" && msg.starts_with("index: "), "{params}: {cmd}: {msg}"),
         other => panic!("{params} should be refused: {other:?}"),
     }

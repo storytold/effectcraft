@@ -78,6 +78,7 @@ fn add_item_at_a_stack_index_and_time() {
 
 /// Files dropped on the Timeline or the Composition viewer (`file.import {addToComp}`) become
 /// layers of the comp that was active, one under the other, where they were dropped (#85, #89).
+/// An agent or a script places them with the same keys, past the check for unknown ones (#5292).
 #[test]
 fn imported_files_go_into_the_comp_where_they_were_dropped() {
     use effectcraft_project::{Footage, FootageKind};
@@ -91,7 +92,7 @@ fn imported_files_go_into_the_comp_where_they_were_dropped() {
     s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 4})).unwrap();
     s.execute("layer.newSolid", json!({"name": "Bg"})).unwrap();
     let params = json!({"paths": ["/drop/a.png", "/drop/b.png"], "addToComp": true, "position": [40.0, 50.0], "index": 1, "time": 1.0});
-    s.execute("file.import", params).unwrap();
+    s.execute_checked("file.import", params).unwrap();
     let comp = s.active_comp().unwrap();
     assert_eq!(comp.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["a.png", "b.png", "Bg"]);
     for l in comp.layers.iter().take(2) {
