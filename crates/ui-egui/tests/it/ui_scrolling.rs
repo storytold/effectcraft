@@ -332,8 +332,11 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         assert!((end - max).abs() < 0.01, "{id}: dragged to the end: {end} of {max}");
         if let (Some(key), Some(top)) = (last, last_at_top) {
             h.run_steps(2);
-            let moved = top - rect(h, key).min.y;
+            let now = rect(h, key);
+            let moved = top - now.min.y;
             assert!((moved - end).abs() < 0.5, "{key} moves up with the rows: {moved} for a scroll of {end}");
+            let bar = rect(h, id);
+            assert!(now.min.y >= bar.min.y && now.max.y <= bar.max.y, "{key} is in view at the end: {now:?}, bar {bar:?}");
         }
     }
 }
