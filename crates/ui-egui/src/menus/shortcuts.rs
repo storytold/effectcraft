@@ -461,6 +461,12 @@ fn is_digit_key(key: egui::Key) -> bool {
     (egui::Key::Num0..=egui::Key::Num9).contains(&key)
 }
 
+/// Whether `key` is the physical key of a numeric keypad digit, `Numpad0`…`Numpad9`.
+fn is_keypad_digit_key(key: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(key, Numpad0 | Numpad1 | Numpad2 | Numpad3 | Numpad4 | Numpad5 | Numpad6 | Numpad7 | Numpad8 | Numpad9)
+}
+
 /// The command (and its params) that a key press runs, from the bindings of the active preset: the
 /// narrowest active scope wins a chord (an active context, the focused panel, the application), and
 /// a context's shortcut doesn't run outside it. Explicit physical bindings distinguish keys that a
@@ -473,10 +479,12 @@ fn effective_binding(
     mods: egui::Modifiers,
     physical_key: Option<egui::Key>,
 ) -> Result<Option<(String, Value)>, Vec<String>> {
-    // The keypad's layer-number commands only act where layer numbers are typed, on a digit key;
-    // elsewhere their Timeline scope would still make them candidates, tying with another panel's
-    // binding of the same key or beating the logical key's own shortcut instead of letting it run.
-    let layer_numbers = super::invoke::layer_numbers_focused(app) && is_digit_key(key);
+    // The layer-number commands only act where layer numbers are typed; elsewhere their
+    // Timeline scope would still make them candidates, tying with another panel's binding of the
+    // same key or beating the logical key's own shortcut instead of letting it run.
+    // Only a keypad key reporting something other than a digit (NumLock off) is kept out; a
+    // layer-number command rebound to any other key runs there.
+    let layer_numbers = super::invoke::layer_numbers_focused(app) && !(physical_key.is_some_and(is_keypad_digit_key) && !is_digit_key(key));
     // (Per event: a shortcut can change the tool, the selection or the focused panel.)
     let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
     let table = app.session.shortcuts();

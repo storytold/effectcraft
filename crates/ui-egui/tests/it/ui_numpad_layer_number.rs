@@ -147,6 +147,23 @@ fn keypad_navigation_keys_are_not_layer_numbers() {
     assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
 }
 
+/// A layer-number command rebound to a key that isn't on the keypad still runs: only a keypad key
+/// that doesn't report a digit (NumLock off) is kept out.
+#[test]
+fn a_layer_number_command_rebound_to_another_key_runs() {
+    let mut h = harness();
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "timeline.layerNumber5", "keys": "Q"})).unwrap();
+    press(&mut h, Key::Q, Key::Q);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 5)], "{}", h.state().ui.status);
+
+    // In another panel the command still does nothing.
+    h.state_mut().session.execute("layer.select", json!({"layers": ["#2"]})).unwrap();
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Project;
+    press(&mut h, Key::Q, Key::Q);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 2)]);
+}
+
 /// Another command bound to numpad 0 keeps it, also right after a digit.
 #[test]
 fn a_custom_numpad_zero_binding_is_not_taken_for_a_digit() {
