@@ -546,4 +546,29 @@ mod video_position_tests {
         app.set_app_pref("video.enableOutput", Value::Bool(true)).unwrap();
         assert!(saved().video.enable_output);
     }
+
+    /// A setting another writer (a control client, a script) saves while Settings is open stays
+    /// saved when the preview saves its position: the dialog's older copy isn't written back.
+    #[test]
+    fn saving_the_position_in_settings_keeps_what_another_writer_saved_since() {
+        use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+        use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
+
+        let store = std::sync::Arc::new(MemoryConfig::default());
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session { config: Some(store.clone()), ..Default::default() });
+        app.session.save_prefs();
+        let saved = || Prefs::from_json(&store.read(PREFS_FILE).unwrap());
+        let before = saved().general.recent_items;
+        let later = before + 3;
+
+        crate::panels::settings::open(&mut app, "Video");
+        // Saved by someone else after the dialog took its copy.
+        let mut other = saved();
+        other.set("general.recentItems", Value::from(later)).unwrap();
+        store.write(PREFS_FILE, &other.to_json()).unwrap();
+
+        app.set_app_pref("video.windowPosition", Value::Array(vec![Value::from(-1920.0), Value::from(40.0)])).unwrap();
+        assert_eq!(saved().general.recent_items, later, "the other writer's setting isn't rolled back");
+        assert_eq!(saved().video.window_position, [-1920.0, 40.0]);
+    }
 }
