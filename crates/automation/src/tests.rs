@@ -1006,6 +1006,28 @@ fn a_confined_session_keeps_its_checkpoints_inside_its_write_root() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A confined session with no auto-save folder of its own writes no auto-save: not for
+/// `file.autoSave`, and not when a render starts (the folder beside the project, or the settings
+/// folder, is outside the write roots).
+#[test]
+fn a_confined_session_without_an_autosave_folder_writes_no_autosave() {
+    let dir = autosave_test_dir("confined-no-autosave");
+    let (write_root, project_dir) = (dir.join("write-root"), dir.join("project"));
+    for d in [&write_root, &project_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut session = Session::default();
+    session.path = Some(project_dir.join("a.ecproj").to_string_lossy().into_owned());
+    let mut backend = Backend::headless(session);
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let mut s = McpServer::new(backend);
+    call_json(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"A"}}));
+    let e = error_text(&mut s, "execute_command", json!({"command":"file.autoSave"}));
+    assert!(e.contains("auto-save is off"), "{e}");
+    assert!(std::fs::read_dir(&project_dir).unwrap().next().is_none(), "nothing is written beside the project");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// CodeRabbit on #4704: an `EffectCraft Auto-Save` link in the write root that leads outside it is
 /// refused, so a confined session writes no checkpoint through it.
 #[cfg(unix)]
