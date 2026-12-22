@@ -1901,7 +1901,7 @@ fn switch_drag_id() -> egui::Id {
     egui::Id::unique("tl-switch-drag")
 }
 
-/// The press-and-drag gesture of the Timeline's switches and stopwatches (`switch`, on `row`,
+/// The press-and-drag gesture of the Timeline's switches, stopwatches and keyframe diamonds (`switch`, on `row`,
 /// now `on`, pressed through `resp`): the press gives it the opposite state, and dragging on
 /// gives every `switch` the pointer passes that same state, in one undo step, whatever its own
 /// (After Effects). The state to set and the undo step to fold it into, when it changes now.
@@ -5167,7 +5167,11 @@ fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
         {
             ui_actions.push(UiAct::SetTime(layer.comp_time(k.time)));
         }
-        if ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click()).clicked() {
+        let resp = ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click_and_drag());
+        if let Some((value, merge)) = switch_gesture(ui, &resp, rc.r, "key", at_key) {
+            actions.push(("prop.toggleKey".into(), json!({"layer": layer.id.0, "prop": uid, "value": value, "merge": merge})));
+        } else if resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
+            // Keyboard or accessibility activation.
             actions.push(("prop.toggleKey".into(), json!({"layer": layer.id.0, "prop": uid})));
         }
         app.auto.add(&format!("timeline.prop.{uid}.addKey"), mid, "Add or remove keyframe");
