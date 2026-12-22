@@ -49,8 +49,8 @@ fn every_ui_shortcut_parses() {
     }
 }
 
-/// Every Color Theme of the settings has its `view.theme.<id>` command, so Keyboard Shortcuts and
-/// the command palette offer it, and the UI knows the theme by that id.
+/// Every Color Theme of the settings has its `view.theme.<id>` command, so Keyboard Shortcuts
+/// offers it, and the UI knows the theme by that id.
 #[test]
 fn every_theme_has_a_command() {
     for (label, id) in effectcraft_engine::prefs::THEMES {

@@ -62,8 +62,8 @@ height allocation and ScriptUI close callbacks. Lower layers cannot depend on `c
 Viewer controls retain their native widgets inside a horizontal scroll area, so narrow panels
 keep dropdowns, exposure dragging and snapshot holds reachable. Keyboard focus scrolls the
 focused control into view. Active composition breadcrumbs use the selected-row theme color.
-The `viewer_geometry` tests inspect actual painted contrast, scroll geometry and pointer/keyboard
-reachability across every theme.
+The `viewer_geometry` tests inspect actual painted breadcrumb contrast and the scrollbar in every
+theme, and pointer and keyboard reachability in one theme each.
 
 ## 2. Time
 
