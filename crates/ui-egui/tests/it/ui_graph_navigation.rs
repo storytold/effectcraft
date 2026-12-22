@@ -4,6 +4,7 @@
 //! missing: before the fix, Ctrl/Cmd+wheel was delivered by egui as `zoom_delta()` (so the old
 //! `smooth_scroll_delta` check never fired) and the other gestures moved only the layer rows.
 
+use crate::ui_timeline_shapes::shared_harness;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::{Event, Modifiers, MouseWheelUnit, Pos2, Vec2, pos2, vec2};
@@ -31,7 +32,7 @@ fn harness_with(values: [f64; 2]) -> Harness<'static, EffectcraftApp> {
         s.execute("layer.newSolid", json!({"name": format!("Over {i}"), "color": "#608040"})).unwrap();
     }
     s.execute("layer.select", json!({"layers": [layer]})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = shared_harness(s);
     h.state_mut().ui.timeline.pps = Some(300.0);
     h.state_mut().ui.timeline.start = 0.0;
     h.run_steps(3);
@@ -274,7 +275,7 @@ fn auto_zoom_fits_a_sub_unit_curve() {
         s.execute("prop.addKey", json!({"layer": layer, "path": "transform/rotation", "time": t, "value": v})).unwrap();
     }
     s.execute("layer.select", json!({"layers": [layer]})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = shared_harness(s);
     h.state_mut().ui.timeline.pps = Some(300.0);
     h.state_mut().ui.timeline.start = 0.0;
     h.state_mut().ui.timeline.graph_auto_zoom = true;

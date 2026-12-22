@@ -55,6 +55,11 @@ fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
     click_at(h, p);
 }
 
+/// This module's [`harness`], for other test modules that need the app set up the same way.
+pub(crate) fn shared_harness(s: Session) -> Harness<'static, EffectcraftApp> {
+    harness(s)
+}
+
 fn open_layer(h: &mut Harness<'_, EffectcraftApp>, id: u64) {
     h.state_mut().ui.timeline.open_layers.insert(id);
     h.run_steps(2);
