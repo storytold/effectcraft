@@ -3395,6 +3395,37 @@ fn a_pin_drag_does_not_go_on_with_a_pin_added_after_an_undo() {
     assert_eq!(position(&h, pin), added);
 }
 
+/// Edits made elsewhere during a pin drag (by a script or agent), also ones that fold into each
+/// other, don't end it: only an undo does.
+#[test]
+fn a_pin_drag_goes_on_through_other_edits() {
+    let (mut h, id, bend) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(2);
+    let pin = drawn_pins(&h).into_iter().find(|p| *p != bend).unwrap();
+    let position = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+        format!("{:?}", layer.props.find_group(pin).unwrap().get("position").unwrap())
+    };
+    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    let held = position(&h);
+    for opacity in [90, 80, 70] {
+        let edit = json!({"layer": id, "path": "transform/opacity", "value": opacity, "merge": "script-opacity"});
+        h.state_mut().session.execute("prop.set", edit).unwrap();
+        h.step();
+    }
+    h.event(Event::PointerMoved(at + vec2(40.0, 0.0)));
+    h.step();
+    assert_ne!(position(&h), held, "the drag goes on");
+}
+
 /// A pin drag whose release the viewer missed keeps its undo step for itself: the next drag is
 /// another one.
 #[test]

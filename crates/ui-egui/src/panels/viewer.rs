@@ -327,8 +327,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     phase_press(app, ui, &ectx, &resp, &mut v);
     if !middle_pan(app, ui, &resp, &v) {
         phase_dragstart(app, ui, &ectx, &resp, &mut v);
+        let state = app.session.history.current_id;
         phase_drag(app, ui, &ectx, &resp, &mut v);
-        ui.data_mut(|d| d.insert_temp(v.gid, app.session.history.current_id));
+        if app.session.history.current_id != state {
+            ui.data_mut(|d| d.insert_temp(v.gid, app.session.history.current_id));
+        }
         phase_stopped(app, ui, &ectx, &resp, &mut v);
         phase_clicked(app, &ectx, &resp, &mut v);
         phase_dblclick(app, &ectx, &resp, &mut v);
