@@ -158,7 +158,9 @@ impl Backend {
 
     /// Confine the files the commands run here may read and write ([`Confinement`]). In-process,
     /// the session's own footage and file reads are confined too, so a project from a read root
-    /// can't show footage from outside it.
+    /// can't show footage from outside it. Bridged, the app's folder listing isn't confined, so
+    /// [`Self::exec`] checks what a command would take from a folder before forwarding it. That
+    /// check is a snapshot: the app lists the folder again when it runs the command.
     pub fn confine(&mut self, confinement: Confinement) {
         if let Target::Headless(s) = &mut self.target {
             s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
@@ -191,7 +193,11 @@ impl Backend {
         }
         let mut params = if params.is_null() { json!({}) } else { params };
         if let Some(c) = self.confinement.clone() {
-            for lookup in c.check_command_for_target(id, &params, matches!(self.target, Target::Bridge(_)))? {
+            let lookups = c.check_command_for_target(id, &params, matches!(self.target, Target::Bridge(_)))?;
+            if self.is_bridge() {
+                c.check_discovered(id, &params, &mut |query, p| self.run(query, p))?;
+            }
+            for lookup in lookups {
                 let found = match lookup {
                     Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
                     Lookup::RenderOutputs => self.run("renderQueue.list", json!({}))?,

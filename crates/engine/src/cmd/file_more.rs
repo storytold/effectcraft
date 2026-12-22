@@ -1141,28 +1141,59 @@ fn confirmed_non_mpeg(f: &Footage) -> bool {
     f.codec != "MPEG-2" && !(matches!(f.kind, FootageKind::Video | FootageKind::Audio) && f.codec.is_empty())
 }
 
-fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
-    use super::relink_moved::Candidate;
-    let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
-    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
-    let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
-    // Replacing a still keeps it a still; replacing a sequence keeps bringing the new file's run.
-    // `sequence`/`alphabetical` override that (#2073).
-    let existing = s.project.item(item).map(|it| &it.kind);
+/// How Replace Footage groups the new file for the item it replaces, `existing`: replacing a
+/// still keeps it a still; replacing a sequence keeps bringing the new file's run.
+/// `sequence`/`alphabetical` override that (#2073).
+fn replace_options(p: &Value, existing: Option<&ItemKind>) -> SequenceOptions {
     let previous = match existing {
         Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence => (true, true, f.alphabetical),
         _ => (false, false, false),
     };
     // Only `sequence` decides whether the item keeps its kind; `alphabetical` is a sequence
     // modifier, not a request to make one.
-    let inherited = b_p(p, "sequence").is_none();
     let mut opts = SequenceOptions::from_params(p);
-    if inherited {
+    if b_p(p, "sequence").is_none() {
         (opts.sequence, opts.folders) = (previous.0, previous.1);
         if previous.0 && b_p(p, "alphabetical").is_none() {
             opts.alphabetical = previous.2;
         }
     }
+    opts
+}
+
+/// `footage.folderReads`: the files whose folders `command` would list to find their run, taken
+/// from what the project holds (or a timeline names), and how it would group each. A confined
+/// `mcp` asks before it forwards the command over the bridge: this app doesn't know its roots.
+fn folder_reads(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "footage.folderReads";
+    let command = str_p(p, "command").ok_or_else(|| bad(C, "missing `command`"))?;
+    let params = p.get("params").unwrap_or(&Value::Null);
+    let by_default = |paths: Vec<String>| paths.into_iter().map(|path| (path, SequenceOptions::default())).collect();
+    let reads: Vec<(String, SequenceOptions)> = match command {
+        "file.reloadFootage" => by_default(crate::footage_reload::run_paths(s, &items_p(s, params)?)),
+        "footage.reloadChanged" => by_default(crate::footage_reload::changed_run_paths(s)),
+        "footage.check" => by_default(crate::footage_check::run_paths(s, crate::footage_check::requested(params))),
+        "file.importTimeline" => by_default(super::timeline::media_paths(s, params)?),
+        "file.replaceFootage" => str_p(params, "path")
+            .zip(items_p(s, params)?.first())
+            .map(|(path, item)| (path.to_string(), replace_options(params, s.project.item(*item).map(|it| &it.kind))))
+            .into_iter()
+            .collect(),
+        other => return Err(bad(C, format!("`{other}` is not a command that reads footage folders"))),
+    };
+    let reads: Vec<Value> = reads.into_iter().map(|(path, o)| json!({"path": path, "sequence": o.sequence, "alphabetical": o.alphabetical})).collect();
+    Ok(json!({"reads": reads}))
+}
+
+fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::relink_moved::Candidate;
+    let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
+    let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
+    let was_sequence = matches!(s.project.item(item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence);
+    let existing = s.project.item(item).map(|it| &it.kind);
+    let inherited = b_p(p, "sequence").is_none();
+    let opts = replace_options(p, existing);
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
     // Companion checks may take long enough for the selected file to
     // change. Metadata is only valid for the version we probed.
@@ -1263,7 +1294,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
     // A single-file source comes back as a still; an inherited sequence kind keeps it a
     // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
-    if inherited && previous.0 && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
+    if inherited && was_sequence && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
         f.kind = FootageKind::Sequence;
         f.sequence = vec![f.path.clone()];
         f.alphabetical = opts.alphabetical;
@@ -1486,6 +1517,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} — reload the footage whose file changed on disk since it was last seen (size or modification time; Settings ▸ Import ▸ Automatically Reload Footage runs this in the background; image sequences only with All Footage); files seen for the first time are only remembered. Returns {files, reloaded}",
             has_items,
             crate::footage_reload::command
+        ),
+        query!(
+            "footage.folderReads",
+            "Footage Folder Reads",
+            "{command, params?} → {reads: [{path, sequence, alphabetical}]}: the files whose folders file.reloadFootage, footage.reloadChanged, footage.check, file.importTimeline or file.replaceFootage would list with those params, and how it would group each",
+            folder_reads
         ),
         cmd!(
             "file.runScript",
