@@ -714,3 +714,84 @@ fn the_gizmo_switches_fold_into_a_menu_where_the_tools_bar_is_narrow() {
     h.run_steps(3);
     assert_eq!(h.state().session.prefs.three_d.gizmo_mode, "rotate");
 }
+
+/// [`harness`] with a second 3D solid and a 2D one beside it, all three selected; the Rotation tool
+/// is picked. Returns the two 3D solids and the 2D one.
+fn three_selected() -> (Harness<'static, EffectcraftApp>, [u64; 3]) {
+    let (mut h, a) = harness("move");
+    let s = &mut h.state_mut().session;
+    let mut add = |x: f64, three_d: bool| {
+        let id = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 60, "height": 60})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": three_d})).unwrap();
+        let at = if three_d { json!([x, 180.0, 0.0]) } else { json!([x, 180.0]) };
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": at})).unwrap();
+        id
+    };
+    let (b, flat) = (add(80.0, true), add(560.0, false));
+    for (layer, r) in [(b, 10.0), (flat, 20.0)] {
+        s.execute("prop.set", json!({"layer": layer, "path": "transform/rotation", "value": r})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": [a, b, flat]})).unwrap();
+    h.state_mut().ui.tool = Tool::Rotate;
+    settle(&mut h);
+    (h, [a, b, flat])
+}
+
+/// With several layers selected a Rotation tool drag that starts on one's Z ring turns them all by the
+/// same angle, as one that starts beside the ring does, in one undo step. The X ring turns the 3D
+/// layers; a 2D layer has no X Rotation. Breaks if a ring drag turns the grabbed layer only.
+#[test]
+fn a_ring_turns_every_selected_layer_by_the_same_angle() {
+    let (mut h, [a, b, flat]) = three_selected();
+    let undo = h.state().session.history.undo.len();
+    turn_ring(&mut h, a, "z", Modifiers::NONE);
+    let r = rot(&mut h, a, "rotation");
+    assert!(r.abs() > 20.0, "the grabbed layer turned: {r}");
+    assert!((rot(&mut h, b, "rotation") - 10.0 - r).abs() < 1e-6, "the other 3D layer turned as far");
+    assert!((rot(&mut h, flat, "rotation") - 20.0 - r).abs() < 1e-6, "and so did the 2D layer");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!([a, b, flat].map(|l| rot(&mut h, l, "rotation")), [0.0, 10.0, 20.0], "one undo puts all back");
+
+    run(&mut h, "view.3d.custom1");
+    turn_ring(&mut h, a, "x", Modifiers::NONE);
+    let [x, y, z] = rotations(&mut h, a);
+    assert!(x.abs() > 20.0 && y == 0.0 && z == 0.0, "X Rotation turned: {x} {y} {z}");
+    let other = rotations(&mut h, b);
+    assert!((other[0] - x).abs() < 1e-6 && other[1..] == [0.0, 10.0], "the other 3D layer's X Rotation too: {other:?}");
+    assert_eq!(rot(&mut h, flat, "rotation"), 20.0, "the 2D layer stays");
+}
+
+/// Under a parent mirrored left to right a layer's Rotation runs the other way on screen: the ring of
+/// another selected layer turns it the same way on screen, so its value goes the other way.
+#[test]
+fn a_ring_turns_a_selected_layer_under_a_mirrored_parent_the_same_way_on_screen() {
+    let (mut h, [a, b, _]) = three_selected();
+    let s = &mut h.state_mut().session;
+    let mirror = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setParent", json!({"layers": [b], "parent": mirror})).unwrap();
+    s.execute("prop.set", json!({"layer": mirror, "path": "transform/scale", "value": [-100.0, 100.0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    settle(&mut h);
+    let b0 = rot(&mut h, b, "rotation");
+    turn_ring(&mut h, a, "z", Modifiers::NONE);
+    let r = rot(&mut h, a, "rotation");
+    assert!(r.abs() > 20.0, "the grabbed layer turned: {r}");
+    assert!((rot(&mut h, b, "rotation") - b0 + r).abs() < 1e-6, "the mirrored layer's value goes the other way");
+}
+
+/// Option + drag on a ring with several layers selected copies them all and turns the copies.
+#[test]
+fn option_drag_on_a_ring_turns_a_copy_of_every_selected_layer() {
+    let (mut h, [a, b, flat]) = three_selected();
+    let (n, undo) = (layer_count(&h), h.state().session.history.undo.len());
+    turn_ring(&mut h, a, "z", Modifiers::ALT);
+    assert_eq!(layer_count(&h), n + 3, "every selected layer was copied");
+    assert_eq!([a, b, flat].map(|l| rot(&mut h, l, "rotation")), [0.0, 10.0, 20.0], "the originals stay");
+    let copies: Vec<u64> = h.state().session.state.selected_layers.iter().map(|l| l.0).collect();
+    let mut turned: Vec<f64> = copies.iter().map(|l| rot(&mut h, *l, "rotation")).collect();
+    turned.sort_by(f64::total_cmp);
+    assert!(turned.len() == 3 && turned[0].abs() > 20.0, "the copies turned: {turned:?}");
+    assert!((turned[1] - turned[0] - 10.0).abs() < 1e-6 && (turned[2] - turned[0] - 20.0).abs() < 1e-6, "all by the same angle: {turned:?}");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "copies and turn are one undo step");
+}

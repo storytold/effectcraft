@@ -13,7 +13,10 @@ use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2, vec2};
 use serde_json::json;
 
 use super::tools::{AXIS_COLORS, Arrow, axis_arrows};
-use super::{EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, cam_state, project_segment, resize_cursor, rotate_value, three_d, turn_delta};
+use super::{
+    EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, anchor_in_comp, cam_state, project_segment, resize_cursor, rotate_value, rotation_sign,
+    selected_others, three_d, turn_delta,
+};
 
 const NAMES: [&str; 3] = ["x", "y", "z"];
 /// The property each ring turns: X Rotation, Y Rotation and Rotation (Z). Rings set Rotation, not
@@ -502,16 +505,27 @@ pub(super) fn register(
 }
 
 /// The drag a press at `press` on `part` starts: a ring turns its Rotation about the anchor point,
-/// a scale handle scales. With `alt` (Option) the layer is copied first and the copy turns or
-/// scales, as an Option-drag on the layer or an arrow moves a copy (`alt_copies`); when the copy
-/// fails the layer itself turns or scales.
+/// a scale handle scales. A ring of one selected layer turns the others with it ([`ring_others`]).
+/// With `alt` (Option) the layers are copied first and the copies turn or scale, as an Option-drag
+/// on the layer or an arrow moves copies (`alt_copies`); when the copy fails the layers themselves
+/// turn or scale.
 pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map: &ViewerMap, part: &Part, press: Pos2, alt: bool) -> Option<Gesture> {
     let l = ectx.comp.layer(part.layer)?;
     let tr = l.transform()?;
     let rotation = ROTATIONS.get(part.axis)?;
-    // (read off the layer as the press found it: its copy starts out the same)
-    let copy = if alt { alt_copies(app, ui, &[l.id.0]).and_then(|c| c.first().copied()) } else { None };
-    let layer = copy.map_or(l.id, LayerId);
+    // (read off the layers as the press found them: their copies start out the same)
+    let mut others = match part.kind {
+        PartKind::Ring { .. } => ring_others(app, ectx, l, part.axis, rotation),
+        PartKind::Scale { .. } => vec![],
+    };
+    let mut layer = l.id;
+    if alt {
+        let ids: Vec<u64> = std::iter::once(l.id.0).chain(others.iter().map(|o| o.0.0)).collect();
+        let copies = alt_copies(app, ui, &ids).unwrap_or_default();
+        for (id, copy) in std::iter::once(&mut layer).chain(others.iter_mut().map(|o| &mut o.0)).zip(copies) {
+            *id = LayerId(copy);
+        }
+    }
     Some(match &part.kind {
         // (the pivot in comp pixels, not screen points, as the Rotation tool keeps it, so zooming
         // mid-drag doesn't turn the layer)
@@ -526,6 +540,7 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
                 last_angle: plane_angle(plane, last),
                 turned: 0.0,
                 start: ectx.f(l, tr, rotation, 0.0),
+                others,
                 plane: *plane,
                 free: (*free / map.zoom.max(1e-6)) as f64,
             }
@@ -536,28 +551,52 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
     })
 }
 
+/// What ring `axis` of `l`, which turns `rotation`, turns besides `l`: per other selected, unlocked
+/// layer its value of `rotation` and its direction relative to `l`. The Z ring takes the layers a
+/// Rotation tool drag beside the ring takes, 2D ones too, each turning the same way on screen
+/// ([`rotation_sign`]). The X and Y rings take 3D layers, by the same change of value, and not one
+/// whose anchor point is at or behind the camera: it has no rings itself, and turning the camera the
+/// view looks through would swing the whole view.
+fn ring_others(app: &EffectcraftApp, ectx: &EvalCtx, l: &Layer, axis: usize, rotation: &str) -> Vec<(LayerId, f64, f64)> {
+    let z = axis == 2;
+    let sign = rotation_sign(ectx, l);
+    selected_others(app, ectx.comp, l.id)
+        .into_iter()
+        .filter(|o| z || (o.is_3d() && anchor_in_comp(ectx, o).is_some()))
+        .filter_map(|o| Some((o.id, ectx.f(o, o.transform()?, rotation, 0.0), if z { rotation_sign(ectx, o) * sign } else { 1.0 })))
+        .collect()
+}
+
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `at` (comp pixels):
 /// the turn round the anchor point in the ring's plane since the last frame is added, as the
 /// Rotation tool counts it (on past a full turn), the gesture is stored back under `gid`, and the
-/// Rotation is set (Shift snaps it to 45° steps, as with the Rotation tool). In the ring's middle
-/// the pointer's angle round the anchor point means nothing (it swings half a turn as the pointer
-/// passes the anchor point): a step that goes into or through the middle adds nothing, even when a
-/// fast drag carries the pointer across it between two frames, so the turn waits and goes on from
-/// where the pointer comes out. A step from or to where no point of the ring's plane in front of
-/// the camera shows adds nothing either ([`turn_delta`] of an angle that is not a number).
+/// Rotation is set (Shift snaps it to 45° steps, as with the Rotation tool); the other selected
+/// layers of the drag turn by the same change. In the ring's middle the pointer's angle round the
+/// anchor point means nothing (it swings half a turn as the pointer passes the anchor point): a step
+/// that goes into or through the middle adds nothing, even when a fast drag carries the pointer
+/// across it between two frames, so the turn waits and goes on from where the pointer comes out. A
+/// step from or to where no point of the ring's plane in front of the camera shows adds nothing
+/// either ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, at: [f64; 2], shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, pivot, last, last_angle, turned, start, plane, free } = g else { return };
+    let Gesture::RotateAxis { layer, axis, pivot, last, last_angle, turned, start, others, plane, free } = g else { return };
     let angle = plane_angle(&plane, at);
     let p = |q: [f64; 2]| Pos2::new(q[0] as f32, q[1] as f32);
     let middle = f64::from(segment_distance(p(pivot), [p(last), p(at)])) < free;
     let turned = if middle { turned } else { turned + turn_delta(last_angle, angle) };
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last: at, last_angle: angle, turned, start, plane, free }));
+    ui.data_mut(|d| {
+        d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last: at, last_angle: angle, turned, start, others: others.clone(), plane, free })
+    });
     if middle {
         return;
     }
     let Some(rotation) = ROTATIONS.get(axis) else { return };
     let value = rotate_value(start, turned, shift);
-    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge}));
+    let path = format!("transform/{rotation}");
+    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": path, "value": value, "merge": merge}));
+    for (lid, r0, other) in others {
+        let v = r0 + other * (value - start);
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": path, "value": v, "merge": merge}));
+    }
 }
 
 /// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`) with the pointer at `at` (screen

@@ -269,7 +269,7 @@ Commands (CLI, MCP, control channel):
 - `threeD.gizmoMode` (3D Gizmo): what a selected 3D layer's gizmo offers with the Selection
   tool, `move` (axis arrows), `rotate` (rotation rings), `scale` (scale handles) or `all`; the
   Selection tool's options switch it (`view.gizmoMode`), and the Rotation tool always offers the
-  rings.
+  rings. A ring turns every selected layer by the same angle (the X and Y rings the 3D ones).
 - `threeD.axisSpace` (Axes): the axes the gizmo's move arrows and the X, Y and Z keys of a layer
   drag follow, `object` (the layer's own, the default) or `world`; scale handles and rotation
   rings always follow the layer's own. The Selection tool's options switch it (`view.axisSpace`).

@@ -78,7 +78,7 @@ pub(super) enum Gesture {
     },
     /// A rotation ring of the 3D gizmo (`gizmo3d`): turns X Rotation (`axis` 0), Y Rotation (1)
     /// or Rotation (2, Z) of `layer` by the angle the pointer goes round the anchor point in the
-    /// ring's own plane.
+    /// ring's own plane, and the same property of `others` with it.
     RotateAxis {
         layer: LayerId,
         axis: usize,
@@ -92,6 +92,9 @@ pub(super) enum Gesture {
         turned: f64,
         /// The Rotation as the drag began.
         start: f64,
+        /// The other selected layers that turn too, their value of the same property as the drag
+        /// began and their turn direction relative to this layer, as for [`Gesture::Rotate`].
+        others: Vec<(LayerId, f64, f64)>,
         /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a comp pixel to
         /// the point of the plane it shows.
         plane: [[f64; 3]; 3],
