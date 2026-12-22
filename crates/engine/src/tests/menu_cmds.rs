@@ -3021,6 +3021,8 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("Number(`it's ${comp(\"Main\")[\"layer\"](\"Other\")} \\` ${ {a: `}`}.a }`)", "refers to “Other”"),
         ("`${ {a: `}`}.a }`; comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
         ("var quote = /[/\"]/; comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
+        ("if (true) /\"/.test(name); comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
+        ("(4) / comp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
         ("var half = 4 / 2; // \"\rcomp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(1 + 0)", "picks a layer by a computed value"),

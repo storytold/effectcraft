@@ -575,11 +575,14 @@ struct Code {
     /// For each `${` that is open, how many `{` are open in it.
     substitutions: Vec<usize>,
     in_template: bool,
+    /// Whether a `/` after a `)` or `}` starts a regular expression (`if (a) /b/.test(c)`) and
+    /// divides nothing: only a parser can tell, so the calls of both readings count.
+    regex_after_bracket: bool,
 }
 
 impl Code {
-    fn of(mut rest: &str) -> Self {
-        let mut code = Self::default();
+    fn of(mut rest: &str, regex_after_bracket: bool) -> Self {
+        let mut code = Self { regex_after_bracket, ..Self::default() };
         while let Some(c) = rest.chars().next() {
             let len = if code.in_template { code.template_text(rest, c) } else { code.token(rest, c) };
             rest = rest.get(len..).unwrap_or("");
@@ -641,14 +644,13 @@ impl Code {
     }
 
     /// Whether a value comes next, so that a `/` starts a regular expression and divides nothing.
-    /// shortcut: one after a `)` or `}` (`if (a) /b/.test(c)`) is taken for a division; use the
-    /// expression engine's own tokens if that is ever met.
     fn at_operand(&self) -> bool {
         let before = self.text.trim_end();
         let word = before.rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).next().unwrap_or("");
         match before.chars().next_back() {
             _ if !word.is_empty() => matches!(word, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "do" | "else" | "yield" | "await"),
-            last => !matches!(last, Some(')' | ']' | '}' | '"' | '\'' | '`')),
+            Some(')' | '}') => self.regex_after_bracket,
+            last => !matches!(last, Some(']' | '"' | '\'' | '`')),
         }
     }
 }
@@ -689,7 +691,10 @@ fn regex_len(text: &str) -> Option<usize> {
 
 /// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
-    let Code { text: code, strings, .. } = Code::of(text);
+    [false, true].into_iter().flat_map(|regex_after_bracket| calls_in(&Code::of(text, regex_after_bracket))).collect()
+}
+
+fn calls_in(Code { text: code, strings, .. }: &Code) -> Vec<(On, LayerArg)> {
     let call = |at: usize| {
         let end = at + "layer".len();
         let (owner, rest) = match strings.iter().find(|r| r.contains(&at)) {
