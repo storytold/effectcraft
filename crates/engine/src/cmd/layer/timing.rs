@@ -557,89 +557,126 @@ fn remap_layer_values(props: &mut effectcraft_project::PropGroup, map: &[(LayerI
     }
 }
 
-/// Layer ▸ Un-precompose: expand a selected pre-comp layer back into its composition. The nested
-/// comp's layers become copies in this comp at the pre-comp layer's place, in their order and
+/// Layer ▸ Un-precompose: expand the selected pre-comp layers back into their composition. Each
+/// nested comp's layers become copies in this comp at the pre-comp layer's place, in their order and
 /// with their keyframes, effects, masks, parenting, mattes, markers and audio; their timing is
 /// moved by the pre-comp layer's Start and trimmed to the span it showed, and an Anchor Point
 /// different from Position moves the unparented ones by the difference. The nested comp stays in
 /// the project. The nested comp's frame no longer clips what the layers draw outside it.
 ///
-/// A locked pre-comp layer is refused, changing nothing. Anything else that would change the
-/// picture or drop something (see [`unprecompose_warnings`]) is an error listing the reasons unless
-/// `force` is set; with `force` the layer is expanded the same way, what the pre-comp layer itself
+/// A locked layer and one that is no pre-comp are left alone and listed as `skipped`; when nothing
+/// else is selected that is an error. Anything else that would change the picture or drop something
+/// (see [`unprecompose_warnings`]) is an error listing the reasons, changing nothing, unless
+/// `force` is set; with `force` the layers are expanded the same way, what a pre-comp layer itself
 /// carried (effects, masks, styles, transform beyond Position, time remap, blending mode, switches,
 /// parent, matte) goes with it, and the other layers' parent, matte and property links to it are
 /// removed. The result lists the reasons as `warnings`; `dryRun` only lists them.
 pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "layer.unprecompose";
     let (cid, ids) = layers_p(s, p)?;
-    let [lid] = ids[..] else { return Err(bad(c, "select exactly one pre-comp layer")) };
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let layer = comp.layer(lid).ok_or(EngineError::NoComp)?.clone();
-    let LayerSource::Comp { item } = layer.source else { return Err(bad(c, format!("“{}” is not a pre-comp layer", layer.name))) };
-    if layer.switches.locked {
-        return Err(bad(c, format!("can't un-precompose “{}”: the layer is locked (unlock it first)", layer.name)));
+    let (mut targets, mut skipped) = (vec![], vec![]);
+    for layer in comp.layers.iter().filter(|l| ids.contains(&l.id)) {
+        match unprecompose_source(&s.project, layer) {
+            Ok(nested) => targets.push((layer, nested)),
+            Err(why) => skipped.push(why),
+        }
     }
-    let nested = s.project.comp(item).ok_or_else(|| bad(c, "the layer's composition is missing"))?.clone();
-    let warnings = unprecompose_warnings(&comp, &layer, &nested);
+    if targets.is_empty() {
+        let why = if skipped.is_empty() { "select a pre-comp layer".to_string() } else { skipped.join("; ") };
+        return Err(bad(c, why));
+    }
+    let (mut warnings, mut warned) = (vec![], vec![]);
+    for (layer, nested) in &targets {
+        let why = unprecompose_warnings(&comp, layer, nested);
+        if !why.is_empty() {
+            warned.push(format!("“{}”", layer.name));
+        }
+        // With several layers each reason says whose it is.
+        warnings.extend(why.into_iter().map(|w| if targets.len() > 1 { format!("“{}”: {w}", layer.name) } else { w }));
+    }
     if b_p(p, "dryRun").unwrap_or(false) {
-        return Ok(json!({"dryRun": true, "warnings": warnings}));
+        let precomps: Vec<u64> = targets.iter().map(|(l, _)| l.id.0).collect();
+        return Ok(json!({"dryRun": true, "precomps": precomps, "warnings": warnings, "skipped": skipped}));
     }
     if !warnings.is_empty() && !b_p(p, "force").unwrap_or(false) {
-        let why = warnings.join("; ");
+        let (names, them, why) = (warned.join(", "), if warned.len() > 1 { "them" } else { "it" }, warnings.join("; "));
         return Err(bad(
             c,
             format!(
-                "can't un-precompose “{}” without changing it: {why} (nothing changed: pass `force` to unpack anyway, or `dryRun` to list the reasons)",
-                layer.name
+                "can't un-precompose {names} without changing {them}: {why} (nothing changed: pass `force` to unpack anyway, or `dryRun` to list the reasons)"
             ),
         ));
     }
-    let (dx, dy) = placement_offset(&layer);
-    let shown = (layer.in_point.max(layer.start_time), layer.out_point.min(layer.start_time + nested.duration));
     let new = s.edit("Un-precompose", None, |proj, st| {
-        let mut next = proj.next_id;
-        let mut copies: Vec<Layer> = nested.layers.iter().cloned().collect();
-        let mut map = vec![];
-        for l in &mut copies {
-            let old = l.id;
-            crate::cmd::edit::reid(l, &mut next);
-            map.push((old, l.id));
-        }
-        let link = |id: LayerId| map.iter().find(|(o, _)| *o == id).map(|(_, n)| *n);
-        for l in &mut copies {
-            l.parent = l.parent.and_then(link);
-            l.track_matte = l.track_matte.and_then(|m| link(m.layer).map(|layer| TrackMatte { layer, ..m }));
-            remap_layer_values(&mut l.props, &map);
-            l.start_time += layer.start_time;
-            l.in_point = (l.in_point + layer.start_time).clamp(shown.0, shown.1.max(shown.0));
-            l.out_point = (l.out_point + layer.start_time).clamp(l.in_point, shown.1.max(l.in_point));
-            if l.parent.is_none()
-                && let Some(tr) = l.transform_mut()
-            {
-                super::offset_position(tr, [dx, dy, 0.0]);
-            }
-        }
-        proj.next_id = next;
-        let target = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        detach_from(target, lid);
-        let at = target.layers.iter().position(|l| l.id == lid).unwrap_or(0);
-        target.layers.retain(|l| l.id != lid);
         let mut made = vec![];
-        for (k, mut l) in copies.into_iter().enumerate() {
-            l.name = target.unique_layer_name(&l.name);
-            made.push(l.id);
-            target.layers.insert((at + k).min(target.layers.len()), l);
+        for (layer, nested) in &targets {
+            made.extend(expand_precomp(proj, cid, layer, nested)?);
         }
-        for m in &nested.markers {
-            let mut m = m.clone();
-            m.time += layer.start_time;
-            target.markers.push(m);
-        }
-        // Comp markers are kept in time order (`thisComp.marker.key(n)`, next/previous marker).
-        target.markers.sort_by_key(|m| m.time);
         super::set_layers(st, made.clone());
         Ok(made)
     })?;
-    Ok(json!({"layers": new.iter().map(|l| l.0).collect::<Vec<_>>(), "warnings": warnings}))
+    Ok(json!({"layers": new.iter().map(|l| l.0).collect::<Vec<_>>(), "warnings": warnings, "skipped": skipped}))
+}
+
+/// The composition `layer` nests, or why the layer can't be un-precomposed at all.
+fn unprecompose_source(proj: &effectcraft_project::Project, layer: &Layer) -> std::result::Result<effectcraft_project::Comp, String> {
+    let LayerSource::Comp { item } = layer.source else { return Err(format!("“{}” is not a pre-comp layer", layer.name)) };
+    if layer.switches.locked {
+        return Err(format!("can't un-precompose “{}”: the layer is locked (unlock it first)", layer.name));
+    }
+    proj.comp(item).cloned().ok_or_else(|| format!("the composition of “{}” is missing", layer.name))
+}
+
+/// Put copies of `nested`'s layers in the place of its pre-comp layer `layer` in comp `cid`; their
+/// ids, top one first.
+fn expand_precomp(
+    proj: &mut effectcraft_project::Project,
+    cid: effectcraft_project::ItemId,
+    layer: &Layer,
+    nested: &effectcraft_project::Comp,
+) -> Result<Vec<LayerId>> {
+    let (dx, dy) = placement_offset(layer);
+    let shown = (layer.in_point.max(layer.start_time), layer.out_point.min(layer.start_time + nested.duration));
+    let mut next = proj.next_id;
+    let mut copies: Vec<Layer> = nested.layers.iter().cloned().collect();
+    let mut map = vec![];
+    for l in &mut copies {
+        let old = l.id;
+        crate::cmd::edit::reid(l, &mut next);
+        map.push((old, l.id));
+    }
+    let link = |id: LayerId| map.iter().find(|(o, _)| *o == id).map(|(_, n)| *n);
+    for l in &mut copies {
+        l.parent = l.parent.and_then(link);
+        l.track_matte = l.track_matte.and_then(|m| link(m.layer).map(|layer| TrackMatte { layer, ..m }));
+        remap_layer_values(&mut l.props, &map);
+        l.start_time += layer.start_time;
+        l.in_point = (l.in_point + layer.start_time).clamp(shown.0, shown.1.max(shown.0));
+        l.out_point = (l.out_point + layer.start_time).clamp(l.in_point, shown.1.max(l.in_point));
+        if l.parent.is_none()
+            && let Some(tr) = l.transform_mut()
+        {
+            super::offset_position(tr, [dx, dy, 0.0]);
+        }
+    }
+    proj.next_id = next;
+    let target = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+    detach_from(target, layer.id);
+    let at = target.layers.iter().position(|l| l.id == layer.id).unwrap_or(0);
+    target.layers.retain(|l| l.id != layer.id);
+    let mut made = vec![];
+    for (k, mut l) in copies.into_iter().enumerate() {
+        l.name = target.unique_layer_name(&l.name);
+        made.push(l.id);
+        target.layers.insert((at + k).min(target.layers.len()), l);
+    }
+    for m in &nested.markers {
+        let mut m = m.clone();
+        m.time += layer.start_time;
+        target.markers.push(m);
+    }
+    // Comp markers are kept in time order (`thisComp.marker.key(n)`, next/previous marker).
+    target.markers.sort_by_key(|m| m.time);
+    Ok(made)
 }

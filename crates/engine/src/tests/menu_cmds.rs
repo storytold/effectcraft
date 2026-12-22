@@ -2771,11 +2771,82 @@ fn unprecompose_warns_about_what_the_precomp_layer_itself_adds() {
     let (mut s, _, _, pre) = fresh();
     s.execute("layer.enableTimeRemap", json!({"layers": [pre], "value": true})).unwrap();
     warned_then_forced(&mut s, pre, "time-remapped");
-    // A layer that is not a pre-comp, and a selection of several, are refused, even forced.
-    let (mut s, _, _, pre) = fresh();
+    // A layer that is not a pre-comp is refused, even forced.
+    let (mut s, ..) = fresh();
     let c = id_named(&s, "C");
     assert!(s.execute("layer.unprecompose", json!({"layers": [c], "force": true})).is_err());
-    assert!(s.execute("layer.unprecompose", json!({"layers": [pre, c], "force": true})).is_err());
+}
+
+/// Un-precompose on several layers (#3519): each pre-comp layer becomes its layers in its own
+/// place, in one undo step, also when two show the same composition. A layer that is no pre-comp
+/// and a locked one are left alone and reported.
+#[test]
+fn unprecompose_expands_every_selected_precomp_layer() {
+    let mut s = precomp_scene();
+    let (a, b, c) = (id_named(&s, "A"), id_named(&s, "B"), id_named(&s, "C"));
+    let before = scene_look(&mut s);
+    let order = |s: &Session| -> Vec<String> { s.active_comp().unwrap().layers.iter().map(|l| l.name.clone()).collect() };
+    let names = order(&s);
+    let plain = solid(&mut s, "#ffffff");
+    s.execute("layer.rename", json!({"layers": [plain], "name": "Plain"})).unwrap();
+    let two = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Two"})).unwrap()["layer"].as_u64().unwrap();
+    let one = s.execute("layer.precompose", json!({"layers": [c], "name": "One"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
+    let locked = s.state.selected_layers[0].0;
+    s.execute("layer.rename", json!({"layers": [locked], "name": "Locked"})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [locked], "switch": "lock", "value": true})).unwrap();
+    let (undo, whole) = (s.history.undo.len(), whole_project(&s));
+
+    let p = json!({"layers": [two, plain, locked, one]});
+    let mut dry = p.clone();
+    dry["dryRun"] = json!(true);
+    let dry = s.execute("layer.unprecompose", dry).unwrap();
+    let of_two = |v: &serde_json::Value| v.as_array().unwrap().iter().filter(|x| [json!(two), json!(one)].contains(x)).count();
+    assert_eq!((of_two(&dry["precomps"]), dry["precomps"].as_array().unwrap().len(), &dry["warnings"]), (2, 2, &json!([])), "{dry}");
+    assert!(whole_project(&s) == whole, "the dry run changed nothing");
+
+    let r = s.execute("layer.unprecompose", p).unwrap();
+    assert_eq!(r["layers"].as_array().unwrap().len(), 3, "{r}");
+    let skipped = r["skipped"].to_string();
+    assert!(r["skipped"].as_array().unwrap().len() == 2 && skipped.contains("“Plain” is not a pre-comp layer") && skipped.contains("“Locked”"), "{skipped}");
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    let kept: Vec<String> = order(&s).into_iter().filter(|n| names.contains(n)).collect();
+    assert_eq!(kept, names, "every layer is back in its place");
+    assert_eq!(order(&s).len(), 5, "and Plain and Locked stay");
+    let selected: Vec<u64> = s.state.selected_layers.iter().map(|l| l.0).collect();
+    assert_eq!(json!(selected), r["layers"], "the new layers are selected");
+    for (w, g) in before.iter().zip(scene_look(&mut s)) {
+        assert!(w.iter().zip(g).all(|(x, y)| (x - y).abs() < 1e-6), "a layer moved: {w:?} → {g:?}");
+    }
+    s.undo();
+    assert!(whole_project(&s) == whole, "undo brings both back");
+
+    // Two layers of one composition each get their own copies.
+    s.execute("layer.setSwitch", json!({"layers": [locked], "switch": "lock", "value": false})).unwrap();
+    let r = s.execute("layer.unprecompose", json!({"layers": [one, locked]})).unwrap();
+    let new = r["layers"].as_array().unwrap();
+    assert!(new.len() == 2 && new[0] != new[1] && r["skipped"] == json!([]), "{r}");
+}
+
+/// With several pre-comp layers a reason to ask names its layer, and nothing is unpacked without
+/// `force`, not even those without one. A link between two that are both unpacked goes too.
+#[test]
+fn unprecompose_of_several_asks_for_all_at_once() {
+    let mut s = precomp_scene();
+    let (a, b, c) = (id_named(&s, "A"), id_named(&s, "B"), id_named(&s, "C"));
+    let two = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Two"})).unwrap()["layer"].as_u64().unwrap();
+    let one = s.execute("layer.precompose", json!({"layers": [c], "name": "One"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": one, "path": "transform/opacity", "value": 50})).unwrap();
+    let whole = whole_project(&s);
+    let e = s.execute("layer.unprecompose", json!({"layers": [two, one]})).unwrap_err().to_string();
+    assert!(e.contains("“One”: its Scale, Rotation or Opacity") && !e.contains("“Two”"), "{e}");
+    assert!(whole_project(&s) == whole, "nothing changed");
+    s.execute("layer.setParent", json!({"layers": [one], "parent": two})).unwrap();
+    let r = s.execute("layer.unprecompose", json!({"layers": [two, one], "force": true})).unwrap();
+    assert!(r["warnings"].to_string().contains("“Two”: another layer uses it") && r["warnings"].to_string().contains("“One”: the layer has a parent"), "{r}");
+    let comp = s.active_comp().unwrap();
+    assert_eq!(comp.layers.len(), 3);
+    assert!(comp.layers.iter().all(|l| l.parent.is_none_or(|p| comp.layer(p).is_some())), "no dangling parent");
 }
 
 /// What only holds inside the nested comp (a camera or light, a soloed, 3D, adjustment or

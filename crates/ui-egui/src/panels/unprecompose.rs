@@ -1,8 +1,9 @@
-//! Layer ▸ Un-precompose from the menu: when expanding the pre-comp layer would change the picture
-//! or drop something (the command's dry run lists why), the reasons are shown first and the user
-//! chooses to cancel or to unpack anyway (`force`). Cancel changes nothing; a pre-comp layer
-//! without reasons is unpacked at once, and one that cannot be unpacked at all (locked, not a
-//! pre-comp) reports its error without the prompt. Agents running `layer.unprecompose` with
+//! Layer ▸ Un-precompose from the menu: when expanding a selected pre-comp layer would change the
+//! picture or drop something (the command's dry run lists why), the reasons are shown first and the
+//! user chooses to cancel or to unpack anyway (`force`), once for all selected layers. Cancel
+//! changes nothing; pre-comp layers without reasons are unpacked at once. Selected layers that
+//! cannot be unpacked at all (locked, not a pre-comp) are left alone and named in the status line;
+//! with nothing else selected that is the command's error, without the prompt. Agents running `layer.unprecompose` with
 //! `engine.execute` are never asked: they pass `force` or get the error listing the reasons.
 //!
 //! Automation ids: `dialog.unprecompose.force`, `dialog.unprecompose.cancel`.
@@ -20,11 +21,13 @@ const COMMAND: &str = "layer.unprecompose";
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub command: Option<(Value, Vec<String>)>,
+    /// Whether it unpacks more than one pre-comp layer.
+    pub several: bool,
 }
 
 /// Whether command `id` with `params` needs the prompt first. When it does, the prompt opens
 /// holding the command and the caller must not run it. `Err` when the dry run fails (a locked
-/// layer, a layer that is not a pre-comp, several layers), with the message.
+/// layer, a layer that is not a pre-comp, and no other), with the message.
 pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool, String> {
     if id != COMMAND || params.get("force") == Some(&Value::Bool(true)) || params.get("dryRun") == Some(&Value::Bool(true)) {
         return Ok(false);
@@ -32,11 +35,11 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     let mut dry = params.as_object().cloned().unwrap_or_default();
     dry.insert("dryRun".into(), Value::Bool(true));
     let r = app.session.execute(COMMAND, Value::Object(dry)).map_err(|e| e.to_string())?;
-    let warnings: Vec<String> = r["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let warnings = texts(&r["warnings"]);
     if warnings.is_empty() {
         return Ok(false);
     }
-    // The layer the warnings are about, whatever is selected by the time the prompt is answered.
+    // The layers the warnings are about, whatever is selected by the time the prompt is answered.
     let mut pinned = params.as_object().cloned().unwrap_or_default();
     if !pinned.contains_key("layer") && !pinned.contains_key("layers") {
         pinned.insert("layers".into(), json!(app.session.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>()));
@@ -44,9 +47,22 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     if let Some(comp) = app.session.active_comp_id().filter(|_| !pinned.contains_key("comp")) {
         pinned.insert("comp".into(), json!(comp.0));
     }
-    app.dialog_state.unprecompose.command = Some((Value::Object(pinned), warnings));
+    app.dialog_state.unprecompose =
+        Pending { command: Some((Value::Object(pinned), warnings)), several: r["precomps"].as_array().is_some_and(|l| l.len() > 1) };
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
+}
+
+/// Name the selected layers the command left alone in the status line, from its `result`.
+pub(crate) fn report_skipped(app: &mut EffectcraftApp, id: &str, result: &Value) {
+    let skipped = texts(&result["skipped"]);
+    if id == COMMAND && !skipped.is_empty() {
+        app.ui.status = skipped.join("; ");
+    }
+}
+
+fn texts(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
@@ -54,9 +70,20 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         app.dialog = None;
         return;
     };
+    let (heading, dropped) = if app.dialog_state.unprecompose.several {
+        (
+            tr("Unpacking these pre-comp layers changes the picture or drops something:"),
+            tr("What the pre-comp layers themselves carry is dropped. You can undo this."),
+        )
+    } else {
+        (
+            tr("Unpacking this pre-comp layer changes the picture or drops something:"),
+            tr("What the pre-comp layer itself carries is dropped. You can undo this."),
+        )
+    };
     let mut answer: Option<bool> = None;
     super::dialogs::modal_vertical(ctx, "Un-precompose", vec2(520.0, 300.0), t, |ui| {
-        ui.label(egui::RichText::new(tr("Unpacking this pre-comp layer changes the picture or drops something:")).color(t.tab_text_active));
+        ui.label(egui::RichText::new(heading).color(t.tab_text_active));
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
             for w in &warnings {
@@ -64,7 +91,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             }
         });
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(tr("What the pre-comp layer itself carries is dropped. You can undo this.")).color(t.text_dim).size(11.0));
+        ui.label(egui::RichText::new(dropped).color(t.text_dim).size(11.0));
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = tr("Unpack Anyway");
@@ -177,5 +204,26 @@ mod tests {
         assert_eq!(guard(&mut app, COMMAND, &json!({"layers": [pre], "force": true})), Ok(false));
         assert_eq!(guard(&mut app, COMMAND, &json!({"layers": [pre], "dryRun": true})), Ok(false));
         assert_eq!(guard(&mut app, "layer.precompose", &json!({})), Ok(false));
+    }
+
+    /// Several selected pre-comp layers (#3519): one question for all, whose reasons name their
+    /// layers, and a selected layer that is no pre-comp is named in the status line.
+    #[test]
+    fn several_precomp_layers_are_asked_about_once_and_others_are_named() {
+        let (ctx, mut app) = fresh();
+        let one = scene(&mut app);
+        app.session.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
+        let two = app.session.state.selected_layers[0].0;
+        let plain = app.session.execute("layer.newSolid", json!({"color": "#0000ff", "name": "Plain"})).unwrap()["layer"].as_u64().unwrap();
+        app.session.execute("prop.set", json!({"layer": two, "path": "transform/opacity", "value": 50})).unwrap();
+        app.session.execute("layer.select", json!({"layers": [one, two, plain]})).unwrap();
+        let r = crate::menus::invoke(&mut app, &ctx, COMMAND, json!({})).unwrap();
+        assert_eq!(r, json!({"dialog": "unprecompose"}));
+        assert!(app.dialog_state.unprecompose.several);
+        let (_, warnings) = app.dialog_state.unprecompose.command.clone().unwrap();
+        assert!(warnings.len() == 1 && warnings[0].starts_with('“') && warnings[0].contains("Opacity"), "{warnings:?}");
+        finish(&mut app, &ctx, true);
+        assert_eq!(layer_count(&app.session), 5, "two solids each, and Plain");
+        assert_eq!(app.ui.status, "“Plain” is not a pre-comp layer");
     }
 }
