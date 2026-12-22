@@ -2,7 +2,7 @@
 //! not-allowed cursor over a marker of a layer whose markers are locked.
 
 use effectcraft_engine::Session;
-use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::{EffectcraftApp, panels::timeline, theme};
 use egui::{CursorIcon, Event, Modifiers, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -17,7 +17,17 @@ fn harness(lock: bool) -> (Harness<'static, EffectcraftApp>, u64) {
     if lock {
         s.execute("layer.markersLock", json!({"layers": [layer], "value": true})).unwrap();
     }
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    // The Timeline panel on its own, with the app's fonts in place before the first pass.
+    let app = EffectcraftApp::new(s);
+    let tokens = app.tokens;
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(move |ctx| theme::install(ctx, &tokens, "en")).build_ui_state(
+        |ui, app: &mut EffectcraftApp| {
+            app.auto.begin_frame();
+            let rect = ui.max_rect();
+            timeline::show(app, ui, rect);
+        },
+        app,
+    );
     h.run_steps(4);
     (h, layer)
 }
