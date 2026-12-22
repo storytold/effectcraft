@@ -341,9 +341,11 @@ impl Runtime {
         // template's text, a name a destructuring pattern calls or reads a member of), but keeps a
         // name wherever leaving it out could miss a write, with no scope analysis: a function's
         // own `var`, a `let` or `const`, the names a destructuring default reads, everything after
-        // a template substitution whose end is not certain. Rewriting the calls to detach the object
-        // (`(0,f)()`) was tried and dropped: it cannot tell them from the calls a `with` of the
-        // user's own supplies a receiver to, and it broke private names (`this.#f()`).
+        // a template substitution whose end is not certain (a regex in it, or a `/` after a `)` that
+        // may close a control header, a `}` that may end a block, `++`, `--` or `of`; a division
+        // after a value, `${Math.round(time / 2)}`, is certain). Rewriting the calls to detach the
+        // object (`(0,f)()`) was tried and dropped: it cannot tell them from the calls a `with` of
+        // the user's own supplies a receiver to, and it broke private names (`this.#f()`).
         // The others run as before: `with` slows every name lookup in its body.
         let own: HashSet<String> = crate::rewrite::written_names(text).into_iter().filter(|n| self.locked.contains(n)).collect();
         let code = crate::rewrite::rewrite(text);

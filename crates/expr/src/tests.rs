@@ -359,6 +359,19 @@ fn array_maths_works_after_a_template_with_a_regex_after_a_control_header() {
     assert_close!(f.num("`${(()=>{if(1)/[/*]/;})()}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
 }
 
+/// A regex statement after a block: whatever it holds (`//`, a backtick, `}`), it is a regex, not a
+/// division, so the array sum after the template is still elementwise.
+#[test]
+fn array_maths_works_after_a_template_with_a_regex_after_a_block() {
+    let f = fx();
+    for re in ["/[//]/", "/[`]/", "/}/", "/\\//", "/[/*]/"] {
+        assert_close!(f.num(&format!("`${{(()=>{{if(1){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("`${{(()=>{{try{{}}catch(e){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+    }
+    // An object or a function body is followed by a division.
+    assert_close!(f.num("`${({}).x / 2}${({a: 1}).a / 2}${(function(){}).length / 2}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
+}
+
 /// A loop whose target is a member named like a keyword is followed by a regex, not a division.
 #[test]
 fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {

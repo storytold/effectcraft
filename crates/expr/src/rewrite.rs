@@ -208,6 +208,11 @@ struct Code {
     /// closed did: a statement follows that `)`, not an operator.
     parens: Vec<bool>,
     header_closed: bool,
+    /// For each open `{`, whether it opens a block (after a control header's `)`, `;`, `{`, `}`,
+    /// `else`, `do`, `try`, `finally`, `catch`) and not an object literal or a function body, and
+    /// whether the last one closed did: a statement follows that `}`, not an operator.
+    braces: Vec<bool>,
+    block_closed: bool,
 }
 
 impl Code {
@@ -222,6 +227,18 @@ impl Code {
                 self.parens.push(header);
             }
             ')' => self.header_closed = self.parens.pop().unwrap_or(false),
+            '{' => {
+                let block = self.last.is_some_and(|(p, at)| match p {
+                    ')' => self.header_closed,
+                    ';' | '{' | '}' => true,
+                    _ => self.word.is_some_and(|(start, member)| {
+                        let word = &c[start..=at];
+                        !member && ["else", "do", "try", "finally", "catch"].iter().any(|k| word.iter().copied().eq(k.chars()))
+                    }),
+                });
+                self.braces.push(block);
+            }
+            '}' => self.block_closed = self.braces.pop().unwrap_or(false),
             _ => {}
         }
         if is_ident_part(ch) {
@@ -244,8 +261,8 @@ impl Code {
 
     /// Can a `/` here start a regular expression? The same question as [`regex_allowed`], read
     /// from characters: after an operator or a keyword that takes an operand (`typeof /[/*]/`),
-    /// or a control header (`if (a) /[/*]/.test(b)`), yes; after a value or a member's name,
-    /// however commented (`o./*c*/typeof / 2`), no.
+    /// a control header (`if (a) /[/*]/.test(b)`) or a block (`if (a) {} /[/*]/.test(b)`), yes;
+    /// after a value or a member's name, however commented (`o./*c*/typeof / 2`), no.
     fn regex_may_start(&self, c: &[char]) -> bool {
         let Some((p, at)) = self.last else { return true };
         if "(,=:[!&|?{;<>~^%*/".contains(p) {
@@ -257,6 +274,9 @@ impl Code {
         }
         if p == ')' {
             return self.header_closed;
+        }
+        if p == '}' {
+            return self.block_closed;
         }
         let Some((start, member)) = self.word else { return false };
         if member {
@@ -290,8 +310,9 @@ fn last_comment_close(c: &[char]) -> usize {
 /// cannot is the start of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
 ///
 /// `last_close` is [`last_comment_close`]'s: a `/*` that nothing closes is no comment, which would
-/// be a syntax error, but part of a regex whose start was not recognized (after a block, `/[/*]/`
-/// looks the same as after an object). Its characters are read one by one, so it hides no code.
+/// be a syntax error, but part of a regex whose start was not recognized (after a function or
+/// class declaration's `}`, `/[/*]/` looks the same as after an object). Its characters are read
+/// one by one, so it hides no code.
 fn skip_slash(c: &[char], i: usize, code: &Code, last_close: usize) -> Option<usize> {
     match c.get(i + 1) {
         Some('*') if last_close < i + 2 => None,
@@ -336,7 +357,8 @@ fn skip_template(c: &[char], mut i: usize, last_close: usize) -> usize {
             '`' => stack.push((0, Code::default())),
             '$' if depth == 0 && c.get(i + 1) == Some(&'{') => {
                 stack[top] = (1, Code::default());
-                i += 1;
+                i += 2;
+                continue;
             }
             '{' if depth > 0 => stack[top].0 += 1,
             '}' if depth > 0 => stack[top].0 -= 1,
@@ -1238,11 +1260,12 @@ fn for_target(head: &[Item], names: &mut Names) {
 /// The names a template literal's `${…}` substitutions may write. The tokenizer reads each
 /// substitution, so a `}` in a string, comment or template inside it ends nothing, and its code is
 /// scanned like the rest; the template's text is no code. Where a substitution's end is not
-/// certain, every name from its start to the token's end is listed instead: when it holds a `/`
-/// (which the tokenizer can take for a regex or a division wrongly), a template with substitutions
-/// of its own (whose end `skip_template` finds from the characters alone, taking a `/` for a regex
-/// or a division by the character before it) or an HTML-like
-/// comment (`<!--`, `-->`), and when the template ends before its token does.
+/// certain, every name from its start to the token's end is listed instead: when it holds a regex
+/// or a `/` after something a regex could follow instead (see [`certain_end`]; a division after a
+/// value, `Math.round(time / 2)`, is certain), a template with substitutions of its own (whose end
+/// `skip_template` finds from the characters alone, taking a `/` for a regex or a division by what
+/// came before it) or an HTML-like comment (`<!--`, `-->`), and when the template ends before its
+/// token does.
 fn template_written(t: &Tok, names: &mut Names) {
     if !t.text.contains("${") {
         return;
@@ -1276,15 +1299,47 @@ fn template_written(t: &Tok, names: &mut Names) {
 }
 
 /// Does the tokenizer surely find where a substitution with these tokens and this code ends?
+/// A `/` it read as a division is certain when it follows a value that no statement can end in
+/// (a number, a string, a template without substitutions, a name that is no keyword, `]`, a `)`
+/// that closes a call or a group); not when it follows what a regex could follow instead (the `)`
+/// of an `if`, `while`, `for` or `with` header, a `}` that may end a block, `++`, `--`, or an `of`
+/// that may be a loop's).
 fn certain_end(toks: &[Tok], code: &[char]) -> bool {
     let html_comment = code.windows(4).any(|w| w == ['<', '!', '-', '-']) || code.windows(3).any(|w| w == ['-', '-', '>']);
-    !html_comment
-        && toks.iter().all(|t| match t.kind {
-            Kind::Regex => false,
-            Kind::Punct => !t.text.starts_with('/'),
-            Kind::Template => !t.text.contains("${"),
-            _ => true,
-        })
+    if html_comment {
+        return false;
+    }
+    // For each open `(`, whether it opens a control header, and whether the last `)` closed one.
+    let (mut parens, mut header_closed): (Vec<bool>, bool) = (vec![], false);
+    for (k, t) in toks.iter().enumerate() {
+        let prev = k.checked_sub(1).map(|p| &toks[p]);
+        match t.kind {
+            Kind::Regex => return false,
+            Kind::Template if t.text.contains("${") => return false,
+            Kind::Punct if t.is("(") => {
+                let header = prev.zip(k.checked_sub(1)).is_some_and(|(p, pk)| {
+                    p.kind == Kind::Ident
+                        && !is_member_name(toks, pk)
+                        && (p.is_kw(HEADER_KW) || (p.is_kw(&["await"]) && pk.checked_sub(1).is_some_and(|f| toks[f].is_kw(&["for"]))))
+                });
+                parens.push(header);
+            }
+            Kind::Punct if t.is(")") => header_closed = parens.pop().unwrap_or(true),
+            Kind::Punct if t.text.starts_with('/') => {
+                let value = prev.is_some_and(|p| match p.kind {
+                    Kind::Num | Kind::Str | Kind::Template => true,
+                    Kind::Ident => !p.is_kw(&["of"]),
+                    Kind::Punct => p.is("]") || (p.is(")") && !header_closed),
+                    Kind::Regex => false,
+                });
+                if !value {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Every name in `c`, a template's text and code alike.
@@ -1457,9 +1512,9 @@ mod tests {
         assert_eq!(names("[a.b, c[0], d] = [1, 2, 3];"), ["d"]);
         assert_eq!(names("var [e = length([1])] = [];"), ["e"]);
         assert_eq!(names("(f.g) = 1;"), Vec::<String>::new());
-        // Where a substitution's end is not certain (a `/` or a template with substitutions in
-        // it), every name from its start on.
-        for src in ["`${/}/.test(s) ? (length = 5) : 0}`", "`${`${'}'}`} ${length = 5}`", "`${a / b} ${length = 5}`"] {
+        // Where a substitution's end is not certain (a regex, a `/` after a control header, or a
+        // template with substitutions in it), every name from its start on.
+        for src in ["`${/}/.test(s) ? (length = 5) : 0}`", "`${`${'}'}`} ${length = 5}`", "`${if (a) /}/.test(s) ? 0 : (length = 5)}`"] {
             assert!(names(src).contains(&"length".to_string()), "{src}");
         }
     }
@@ -1522,16 +1577,54 @@ mod tests {
             "8 / /[/*]/.test(s)",
             "a+++/[/*]/.source",
             "typeof\u{feff}/[/*]/",
-            // Nothing tells the end of a block from an object's: the `/*` that nothing closes does.
             "(() => { if (a) {} /[/*]/; })()",
+            "(() => { if (a) {} /[//]/.test(s); })()",
+            "(() => { if (a) {} /[`]/.test(s); })()",
+            "(() => { if (a) { } else { } /}/.test(s); })()",
+            "(() => { try { } catch (e) { } /[//]/; })()",
+            "(() => { try { } finally { } /[//]/; })()",
+            "(() => { a; { } /[//]/; })()",
+            "(() => { do { } while (a) /[//]/; })()",
+            // Nothing tells the end of a function's body from an object's: the `/*` that nothing closes does.
+            "(() => { function f() {} /[/*]/; })()",
         ] {
             let t = format!("`${{{code}}}`");
             assert_eq!(n(&rewrite(&format!("{t}; a + b"))), n(&format!("{t}; __add(a,  b)")), "{t}");
             assert_eq!(substitutions(&t), [code], "{t}");
         }
-        for value in ["/a/", "/a/g", "a++", "a--", "({})"] {
+        for value in ["/a/", "/a/g", "a++", "a--", "({})", "{}", "{a: 1}", "function () {}", "(function () {})", "x = {}"] {
             let t = format!("`${{{value} / b}} ${{c / d}}`");
             assert_eq!(substitutions(&t), [format!("{value} / b"), "c / d".to_string()], "{t}");
+        }
+    }
+
+    /// A division after a value keeps a substitution's end certain, so its template lists no name
+    /// (and its expression gets no `with` scope); a `/` after what a regex could follow instead
+    /// lists every name from the substitution's start.
+    #[test]
+    fn a_division_after_a_value_in_a_substitution_lists_no_name() {
+        for src in [
+            "`${Math.round(time / 2)}`",
+            "`${Math.round(time / 2)} ${a / b} ${c[0] / d}`",
+            "`${f(a) / 2} ${'s' / 2} ${8 / 2} ${(a) / 2} ${o.if / 2} ${a /* c */ / b}`",
+            "`${`x` / 2}`",
+        ] {
+            assert_eq!(written_names(src), Vec::<String>::new(), "{src}");
+        }
+        // A write after a certain division is found, in the template and after it.
+        assert_eq!(written_names("`${Math.round(time / 2)}`; length = 5"), ["length"]);
+        assert_eq!(written_names("`${Math.round(time / 2)} ${length = 5}`"), ["length"]);
+        for src in [
+            "`${Math.round(i++ / 2)}`",
+            "`${Math.round(i-- / 2)}`",
+            "`${(() => { if (a) /}}/.test(s); Math.round(1) })()}`",
+            "`${(() => { for await (x of y) /}}/.test(s); Math.round(1) })()}`",
+            "`${(() => { if (a) {} /}}/.test(s); Math.round(1) })()}`",
+            "`${(() => { var of = 1; Math.round(of / 2) })()}`",
+            "`${Math.round(/a/.test(s))}`",
+            "`${Math.round(`${a}` / 2)}`",
+        ] {
+            assert!(written_names(src).contains(&"Math".to_string()), "{src}");
         }
     }
 
