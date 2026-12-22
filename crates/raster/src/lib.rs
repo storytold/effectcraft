@@ -82,9 +82,9 @@ pub struct Image {
     pub data: Vec<Px>,
 }
 
-/// Most samples [`Image::sample_area`] takes along one axis of a destination pixel: bounds the
-/// cost where a layer is squeezed to a sliver or meets its horizon. A step of more source pixels
-/// than this misses some.
+/// Most samples [`Image::sample_area`] takes along each axis of a destination pixel: bounds the
+/// cost where a layer is squeezed to a sliver or meets its horizon. An axis gets more where the
+/// other one needs fewer, so only a pixel that covers more of the source than all of them misses some.
 pub const MAX_AREA_TAPS: f64 = 32.0;
 
 /// What a source step may have over a whole number of pixels without one more sample, so that
@@ -100,10 +100,14 @@ struct AreaTaps {
 }
 
 impl AreaTaps {
+    /// Along the source steps right and down.
     #[inline]
-    fn new(step: Vec2) -> AreaTaps {
-        let span = step.length().clamp(1.0, MAX_AREA_TAPS);
-        AreaTaps { count: ((span - TAP_SLACK).ceil() as u32).max(1), span }
+    fn both(right: Vec2, down: Vec2) -> [AreaTaps; 2] {
+        let steps = [right, down].map(|step| step.length().max(1.0));
+        [0, 1].map(|axis| {
+            let span = steps[axis].min(MAX_AREA_TAPS * MAX_AREA_TAPS / steps[1 - axis].min(MAX_AREA_TAPS));
+            AreaTaps { count: ((span - TAP_SLACK).ceil() as u32).max(1), span }
+        })
     }
 
     /// Sample `i`: where it lies, and the middle and the width of what it stands for, all as parts
@@ -130,7 +134,7 @@ impl AreaTaps {
 /// Whether [`Image::sample_area`] averages at these steps, or takes one bilinear sample.
 #[inline]
 pub fn averages_area(right: Vec2, down: Vec2) -> bool {
-    AreaTaps::new(right).count > 1 || AreaTaps::new(down).count > 1
+    AreaTaps::both(right, down).iter().any(|taps| taps.count > 1)
 }
 
 /// One sample of a destination pixel, in parts of the source steps right (`x`) and down (`y`).
@@ -146,7 +150,7 @@ pub struct AreaSample {
 /// The mean of `sample` over a destination pixel with these source steps, in source pixels.
 #[inline]
 pub fn mean_over_area(right: Vec2, down: Vec2, sample: impl Fn(AreaSample) -> Px) -> Px {
-    let (across, along) = (AreaTaps::new(right), AreaTaps::new(down));
+    let [across, along] = AreaTaps::both(right, down);
     let (mut sum, mut total) = ([0.0; 4], 0.0);
     for j in 0..along.count {
         let (y, middle_y, height) = along.get(j);

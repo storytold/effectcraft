@@ -237,9 +237,10 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 // 13 Corner Pin (distort::corner_pin): u[0].y = the horizon runs through the buffer;
 //    f[0..3] = inverse matrix (rows); f[3] = bounds (x0, y0, x1, y1)
 
-// raster::AreaTaps::new for the steps right (x) and down (y): the spans, then the samples taken.
+// raster::AreaTaps::both for the steps right (x) and down (y): the spans, then the samples taken.
 fn fxs_area_taps(right: vec2<f32>, down: vec2<f32>) -> vec4<f32> {
-    let span = clamp(vec2<f32>(length(right), length(down)), vec2<f32>(1.0), vec2<f32>(32.0));
+    let steps = max(vec2<f32>(length(right), length(down)), vec2<f32>(1.0));
+    let span = min(steps, 32.0 * 32.0 / min(steps.yx, vec2<f32>(32.0)));
     return vec4<f32>(span, max(ceil(span - 1.0 / 256.0), vec2<f32>(1.0)));
 }
 

@@ -632,10 +632,12 @@ mod tests {
 
     #[test]
     fn a_shrinking_corner_pin_averages_a_fine_pattern() {
-        // The second quad is 1/64 of the layer, and its pixels' centres lie on pixels of one colour.
+        // The other quads are 1/64 of the layer, and 1/64 of its width only. Their pixels' centres lie
+        // on pixels of one colour.
         let (left, top) = (1.0 / 128.0, 1.0 / 128.0);
         let dot = [[left, top], [left + 5.0, top], [left + 5.0, top + 3.0], [left, top + 3.0]];
-        for (size, quad) in [([320, 180], SMALL_QUAD), ([320, 192], dot)] {
+        let strip = [[left, 0.0], [left + 5.0, 0.0], [left + 5.0, 192.0], [left, 192.0]];
+        for (size, quad) in [([320, 180], SMALL_QUAD), ([320, 192], dot), ([320, 192], strip)] {
             let checkerboard = crate::util::gen_image(size[0], size[1], |x, y| if (x + y) % 2 == 0 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
             let o = pinned(checkerboard, quad);
             let inside: Vec<f32> = o.img.data.iter().filter(|p| p[3] > 0.999).map(|p| p[0]).collect();
