@@ -215,7 +215,8 @@ fn keep_work_area_ordered(c: &mut Comp) {
 
 fn trim_to_wa(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    s.edit("Trim Comp to Work Area", None, |proj, _| {
+    let time = s.time_of(cid);
+    let start = s.edit("Trim Comp to Work Area", None, |proj, _| {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let (a, b) = c.work_area;
         let fd = c.frame_duration();
@@ -225,13 +226,24 @@ fn trim_to_wa(s: &mut Session, p: &Value) -> Result<Value> {
         }
         for l in &mut c.layers {
             l.start_time -= a;
-            l.in_point = (l.in_point - a).max(Tick::ZERO);
-            l.out_point = (l.out_point - a).min(b - a);
+            l.in_point -= a;
+            l.out_point -= a;
+            // A layer outside the work area stays whole: a cut would leave nothing of it.
+            if l.in_point < b - a && l.out_point > Tick::ZERO {
+                l.in_point = l.in_point.max(Tick::ZERO);
+                l.out_point = l.out_point.min(b - a);
+            }
+        }
+        for m in &mut c.markers {
+            m.time -= a;
         }
         c.duration = b - a;
         c.work_area = (Tick::ZERO, b - a);
-        Ok(())
+        c.poster_time = (c.poster_time - a).max(Tick::ZERO).min(c.last_frame_time());
+        Ok(a)
     })?;
+    // The current time keeps to its frame too, held inside the trimmed composition.
+    s.set_time_of(cid, time - start);
     Ok(Value::Null)
 }
 
