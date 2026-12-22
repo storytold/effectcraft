@@ -1421,7 +1421,8 @@ pub fn fill_sequence_with(
         }
     };
     let known = |k: usize, x: i64, y: i64| !holes[k].get(y as usize * w + x as usize);
-    let trace_context = TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h, max: n.min(MAX_TRACE_FRAMES) };
+    let trace_context =
+        TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h, max: n.min(MAX_TRACE_FRAMES) };
     let ring_r = 2usize;
     let propagated_left: Vec<HoleMask> = (0..n)
         .into_par_iter()
