@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use effectcraft_color::Label;
-use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Solid, limits};
+use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerSource, Project, Solid, limits};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
@@ -1292,9 +1292,10 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut selected = selected.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
-    // A single-file source comes back as a still; an inherited sequence kind keeps it a
-    // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
-    if inherited && was_sequence && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
+    // A single-file source comes back as a still; an inherited sequence kind, or asking for a
+    // sequence whose run has collapsed to this file, keeps it a one-frame sequence, so a later
+    // default replacement still brings numbered runs (#2073).
+    if (inherited && was_sequence || b_p(p, "sequence") == Some(true)) && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
         f.kind = FootageKind::Sequence;
         f.sequence = vec![f.path.clone()];
         f.alphabetical = opts.alphabetical;
@@ -1347,20 +1348,52 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
         std::iter::once(selected.committed_candidate()).chain(moved.iter().map(|(_, _, committed)| committed.clone())).collect();
     let replaced: Vec<effectcraft_project::Footage> = std::iter::once(f.clone()).chain(moved.iter().map(|(_, nf, _)| nf.clone())).collect();
-    // Model footage uses the 3D source path, even in projects saved with the old Footage link.
-    let replacing_model = f.kind == FootageKind::Model && matches!(existing, Some(ItemKind::Footage(previous)) if previous.kind == FootageKind::Model);
-    s.edit("Replace Footage", None, |proj, _| {
+    // Model footage uses the 3D source path whatever the item was before, even in projects saved
+    // with the old Footage link; footage that is no longer a model leaves it (#5202).
+    let model = f.kind == FootageKind::Model;
+    let has_audio = f.has_audio;
+    // Default anchors are source centres; reshaping moves only an anchor still at the old one.
+    let centres = (
+        match existing {
+            Some(ItemKind::Footage(old)) => Some([old.width as f64 / 2.0, old.height as f64 / 2.0, 0.0]),
+            _ => None,
+        },
+        [f.width as f64 / 2.0, f.height as f64 / 2.0, 0.0],
+    );
+    // A layer that becomes a model layer is fitted like a new one (`layer.newModel`): its
+    // largest extent at half the comp height, with the file's animation clips listed.
+    if model {
+        // The file may have changed since it was last decoded; fit the one just probed.
+        s.forget_decoded(&f);
+    }
+    let fit = model.then(|| {
+        s.footage.model(item, &f).map(|m| {
+            let ext = m.bounds().map_or(1.0, |(lo, hi)| (0..3).map(|k| hi[k] - lo[k]).fold(0.0f64, f64::max));
+            let clips = m
+                .animations
+                .iter()
+                .enumerate()
+                .map(|(i, a)| if a.name.is_empty() { format!("Animation {}", i + 1) } else { a.name.clone() })
+                .collect::<Vec<_>>();
+            (ext, clips)
+        })
+    });
+    let switched = s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
         it.kind = ItemKind::Footage(f);
-        retarget_layers(proj, item, |_| if replacing_model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
+        retarget_layers(proj, item, |_| if model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
+        let switched = reshape_layers(proj, item, model, has_audio, fit.as_ref().and_then(|f| f.as_ref()), centres);
         for (id, nf, _) in moved {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
             }
         }
-        Ok(())
+        Ok(switched)
     })?;
+    for cid in switched {
+        super::model3d::report_switch(s, cid, true, "which draws 3D models");
+    }
     super::relink_moved::notify_committed(Some(importer.as_ref()), committed);
     // Identical metadata adds no revision, so forget decoded frames and purge
     // explicitly or the viewer keeps showing the previous revision's pixels.
@@ -1387,6 +1420,104 @@ fn retarget_layers(proj: &mut Project, item: ItemId, src: impl Fn(&LayerSource) 
             }
         }
     }
+}
+
+/// Give every layer using `item` the property groups of its new source, as `build::layer` makes
+/// them (#5202). A model layer has Geometry and model Material Options and no masks, effects or
+/// audio; a footage layer has masks, effects and the 2D Material Options instead. Groups already
+/// in the right shape keep their values, so replacing a model with a placeholder and back (which
+/// only changes the source) keeps the model's settings. A comp that gains a model layer switches
+/// to the Advanced 3D renderer, as adding a model layer does; the comps that switched come back
+/// for the toast.
+fn reshape_layers(
+    proj: &mut Project,
+    item: ItemId,
+    model: bool,
+    has_audio: bool,
+    fit: Option<&(f64, Vec<String>)>,
+    centres: (Option<[f64; 3]>, [f64; 3]),
+) -> Vec<ItemId> {
+    use effectcraft_project::build::{self, Ids};
+    fn model_materials(l: &Layer) -> bool {
+        l.props.sub("materialOptions").is_some_and(|g| g.get("appearsInReflections").is_some())
+    }
+    fn model_geometry(l: &Layer) -> bool {
+        l.props.sub("geometryOptions").is_some_and(|g| g.get("unitScale").is_some())
+    }
+    fn after(l: &Layer, id: &str) -> Option<usize> {
+        l.props.children.iter().position(|c| c.match_id() == id).map(|i| i + 1)
+    }
+    let comps: Vec<ItemId> = proj.comps().map(|(id, _)| *id).collect();
+    let mut next = proj.next_id;
+    let mut switched = vec![];
+    for cid in comps.iter().copied() {
+        let Some(c) = proj.comp_mut(cid) else { continue };
+        let height = c.height as f64;
+        let mut gains_model = false;
+        for l in c.layers.iter_mut().filter(|l| l.source.item() == Some(item)) {
+            gains_model = model;
+            let mut ids = Ids(&mut next);
+            if model {
+                l.props.children.retain(|c| !matches!(c.match_id(), "masks" | "effects" | "audio"));
+                if !model_geometry(l) {
+                    // A footage layer's default anchor is its source centre; a model's is its
+                    // origin, so keeping the centre anchor would push the model off the comp.
+                    // A custom, animated or expressed anchor is the user's, and stays.
+                    if let Some(anchor) = l.props.prop_mut("transform/anchor")
+                        && anchor.keys.is_empty()
+                        && anchor.expr.is_none()
+                        && centres.0.is_some_and(|c| anchor.value == effectcraft_keyframe::Value::Vec3(c))
+                    {
+                        anchor.value = effectcraft_keyframe::Value::Vec3([0.0; 3]);
+                    }
+                    let (scale, clips) = match fit {
+                        Some((ext, clips)) if *ext > 1e-9 => (height * 0.5 / ext, clips.as_slice()),
+                        Some((_, clips)) => (100.0, clips.as_slice()),
+                        None => (100.0, &[][..]),
+                    };
+                    l.props.children.retain(|c| c.match_id() != "geometryOptions");
+                    let at = after(l, "transform").unwrap_or(l.props.children.len());
+                    l.props.children.insert(at, build::model_geometry_options(&mut ids, scale, clips).into());
+                }
+                if !model_materials(l) {
+                    l.props.children.retain(|c| c.match_id() != "materialOptions");
+                    let at = after(l, "geometryOptions").unwrap_or(l.props.children.len());
+                    l.props.children.insert(at, build::model_material_options(&mut ids, false).into());
+                }
+                l.switches.three_d = true;
+            } else if l.props.sub("masks").is_none() || model_geometry(l) || model_materials(l) {
+                // A layer that was a model; a footage layer keeps its own 3D switch. Its
+                // default origin anchor becomes the new source's centre.
+                if let Some(anchor) = l.props.prop_mut("transform/anchor")
+                    && anchor.keys.is_empty()
+                    && anchor.expr.is_none()
+                    && anchor.value == effectcraft_keyframe::Value::Vec3([0.0; 3])
+                {
+                    anchor.value = effectcraft_keyframe::Value::Vec3(centres.1);
+                }
+                l.props.children.retain(|c| !matches!(c.match_id(), "geometryOptions" | "materialOptions"));
+                // Masks then Effects, above Transform.
+                let at = l.props.children.iter().position(|c| c.match_id() == "transform").unwrap_or(0);
+                if l.props.sub("effects").is_none() {
+                    l.props.children.insert(at, build::effects(&mut ids).into());
+                }
+                if l.props.sub("masks").is_none() {
+                    l.props.children.insert(at, build::masks(&mut ids).into());
+                }
+                let at = after(l, "transform").unwrap_or(l.props.children.len());
+                l.props.children.insert(at, build::material_options(&mut ids).into());
+            }
+            if !model && has_audio && l.props.sub("audio").is_none() {
+                l.props.children.push(build::audio(&mut ids).into());
+            }
+        }
+        if gains_model {
+            switched.push(cid);
+        }
+    }
+    proj.next_id = next;
+    switched.retain(|cid| super::model3d::use_advanced_3d(proj, *cid).unwrap_or(false));
+    switched
 }
 
 fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {

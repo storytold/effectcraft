@@ -316,3 +316,62 @@ fn importing_a_model_does_not_ask_about_alpha() {
     assert_eq!(r["unlabeledAlpha"], json!([]));
     assert!(!s.drain_events().iter().any(|e| matches!(e, crate::Event::Frontend { command, .. } if command == "file.interpretFootage")));
 }
+
+/// #5202: Replace Footage with a model makes every layer of the item a model layer, whatever the
+/// item was before, and replacing a model with a picture makes them footage layers again. A
+/// model swapped for a placeholder and back keeps its Geometry and Material Options.
+#[test]
+fn replace_footage_moves_layers_between_model_and_footage() {
+    struct StillsAndModels;
+    impl Importer for StillsAndModels {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            if path.ends_with(".png") {
+                return Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() });
+            }
+            ModelImporter.probe(path)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("plate.png").to_string_lossy().to_string();
+    std::fs::write(&png, b"").unwrap();
+    let mut s = session();
+    s.importer = Some(Arc::new(StillsAndModels));
+    let item = s.execute("file.import", json!({"paths": [png]})).unwrap()["items"][0].as_u64().unwrap();
+    let id = s.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap();
+    let is_model = |l: &effectcraft_project::Layer| {
+        l.source == LayerSource::Model { item: ItemId(item) }
+            && l.switches.three_d
+            && l.props.prop("geometryOptions/unitScale").is_some()
+            && l.props.prop("materialOptions/appearsInReflections").is_some()
+            && l.props.sub("masks").is_none()
+            && l.props.sub("effects").is_none()
+    };
+    let uids = |l: &effectcraft_project::Layer| ["geometryOptions", "materialOptions"].map(|g| l.props.sub(g).map(|g| g.uid));
+
+    // A still replaced with a model; its Classic 3D comp switches to the renderer that draws it.
+    s.execute("file.replaceFootage", json!({"item": item, "path": fixture("quad.glb")})).unwrap();
+    let l = layer(&s, id);
+    assert!(is_model(&l), "{l:?}");
+    assert_eq!(s.active_comp().unwrap().renderer, Renderer::Advanced3D);
+    // Fitted like a new model layer, at its origin rather than the still's centre anchor.
+    assert_eq!(l.props.prop("transform/anchor").unwrap().value, KV::Vec3([0.0; 3]));
+    let scale = l.props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
+    assert!(scale > 1.0, "{scale}");
+    let model_groups = uids(&l);
+
+    // Placeholder and back: the model layer comes back with the same groups.
+    s.execute("file.replaceWithPlaceholder", json!({"item": item, "width": 64, "height": 32, "duration": 2})).unwrap();
+    assert_eq!(layer(&s, id).source, LayerSource::Footage { item: ItemId(item) });
+    s.execute("file.replaceFootage", json!({"item": item, "path": fixture("quad.glb")})).unwrap();
+    let l = layer(&s, id);
+    assert!(is_model(&l), "{l:?}");
+    assert_eq!(uids(&l), model_groups);
+
+    // A model replaced with a still.
+    s.execute("file.replaceFootage", json!({"item": item, "path": png})).unwrap();
+    let l = layer(&s, id);
+    assert_eq!(l.source, LayerSource::Footage { item: ItemId(item) });
+    assert!(l.props.sub("masks").is_some() && l.props.sub("effects").is_some() && l.props.sub("geometryOptions").is_none());
+    assert!(l.props.prop("materialOptions/appearsInReflections").is_none() && l.props.prop("materialOptions/ambient").is_some());
+    assert_eq!(l.props.prop("transform/anchor").unwrap().value, KV::Vec3([32.0, 16.0, 0.0]));
+}
