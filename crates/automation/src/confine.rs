@@ -595,8 +595,9 @@ impl Confinement {
             .chain(params.get("values").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
             .collect();
             for (key, value) in pairs {
-                let lower = key.to_ascii_lowercase();
-                if let Some(path) = value.as_str().filter(|p| !p.is_empty() && ["path", "folder", "dir"].iter().any(|w| lower.contains(w))) {
+                // The setting's own name (after the last separator) ends in what it holds.
+                let name = key.rsplit(['.', '/']).next().unwrap_or(key).to_ascii_lowercase();
+                if let Some(path) = value.as_str().filter(|p| !p.is_empty() && ["path", "folder", "dir", "directory"].iter().any(|w| name.ends_with(w))) {
                     self.check(path, Access::Write)?;
                 }
             }
