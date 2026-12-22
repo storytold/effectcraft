@@ -63,6 +63,14 @@ impl MediaSource {
         }
     }
 
+    /// The length the container reports (zero when it reports none).
+    pub(crate) fn duration(&self) -> Tick {
+        match self {
+            MediaSource::Craft(s) => s.info().duration,
+            MediaSource::Film(s) => Tick(s.info().duration.0),
+        }
+    }
+
     pub(crate) fn primary_audio(&self) -> Option<(u32, u32, String)> {
         match self {
             MediaSource::Craft(s) => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
