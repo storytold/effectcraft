@@ -774,7 +774,7 @@ fn checkbox_hit(ui: &mut Ui, rect: Rect, hit: Rect, on: bool, t: &Tokens, id: eg
 /// (see [`scroll_percent`]), named by its orientation ("Vertical scroll bar" / "Horizontal scroll
 /// bar"). Where a screen holds several bars of one orientation, use [`scroll_bar_named`].
 pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
-    bar(ui, auto, Spec { key, name: None, vertical: None }, track, scroll, max, t)
+    bar(ui, auto, Spec { key, name: None, vertical: None }, track, scroll.into(), max.into(), t) as f32
 }
 
 /// What a caller says about a [`scroll_bar_named`], beyond where it is.
@@ -790,8 +790,9 @@ pub struct BarLabel<'a> {
 }
 
 /// [`scroll_bar`] with the accessible name and the axis said by the caller, for a bar that its
-/// orientation alone does not tell from another, or whose track may be squeezed.
-pub fn scroll_bar_named(ui: &mut Ui, auto: &mut Registry, label: BarLabel, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+/// orientation alone does not tell from another, or whose track may be squeezed. In `f64`: a graph
+/// zoomed far in has billions of points to scroll, where an `f32` cannot hold one key step.
+pub fn scroll_bar_named(ui: &mut Ui, auto: &mut Registry, label: BarLabel, track: Rect, scroll: f64, max: f64, t: &Tokens) -> f64 {
     bar(ui, auto, Spec { key: label.key, name: Some(label.name), vertical: Some(label.vertical) }, track, scroll, max, t)
 }
 
@@ -807,7 +808,7 @@ fn bar_axis(track: Rect, vertical: Option<bool>) -> bool {
     vertical.unwrap_or_else(|| track.height() >= track.width())
 }
 
-fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, track: Rect, scroll: f64, max: f64, t: &Tokens) -> f64 {
     if !track.is_positive() {
         // (A panel too short for its bar.)
         return scroll.clamp(0.0, max.max(0.0));
@@ -815,9 +816,9 @@ fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, tra
     let vertical = bar_axis(track, vertical);
     let a = usize::from(vertical);
     let len = track.size()[a];
-    let thumb_len = (len * len / (len + max.max(0.0)).max(1.0)).max(16.0).min(len).max(0.0);
-    let travel = (len - thumb_len).max(1.0);
-    let thumb_at = |s: f32| track.min[a] + (len - thumb_len) * if max > 0.0 { (s / max).clamp(0.0, 1.0) } else { 0.0 };
+    let thumb_len = (len * len / (len + max.max(0.0) as f32).max(1.0)).max(16.0).min(len).max(0.0);
+    let travel = f64::from((len - thumb_len).max(1.0));
+    let thumb_at = |s: f64| track.min[a] + (len - thumb_len) * if max > 0.0 { (s / max).clamp(0.0, 1.0) as f32 } else { 0.0 };
     // A Tab stop, so the keys below can move it; with nothing to scroll it stays drawn but is not
     // interactive, as a stop no key could move would be a trap.
     let hit = track.expand2(if vertical { vec2(3.0, 0.0) } else { vec2(0.0, 3.0) });
@@ -825,15 +826,15 @@ fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, tra
     let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.any_pressed());
     let mut s = scroll;
     if let Some(p) = resp.interact_pointer_pos().filter(|p| pressed && !(thumb_at(scroll)..=thumb_at(scroll) + thumb_len).contains(&p[a])) {
-        s = (p[a] - thumb_len / 2.0 - track.min[a]) * max / travel;
+        s = f64::from(p[a] - thumb_len / 2.0 - track.min[a]) * max / travel;
     } else if resp.dragged() {
-        s += resp.drag_delta()[a] * max / travel;
+        s += f64::from(resp.drag_delta()[a]) * max / travel;
     }
     if resp.has_focus() {
         // Keep the focus on the bar while its own arrows scroll it: egui would otherwise also move
         // it to a control lying in the arrow's direction. Tab still leaves.
         ui.ctx().memory_mut(|m| m.set_focus_lock_filter(resp.id, bar_event_filter(vertical)));
-        s = ui.input_mut(|i| apply_key_events(&mut i.events, vertical, s, max, len));
+        s = ui.input_mut(|i| apply_key_events(&mut i.events, vertical, s, max, len.into()));
     }
     if max > 0.0 {
         let (steps, set) = ui.input(|i| accesskit_range_requests(i, resp.id));
@@ -849,10 +850,10 @@ fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, tra
     // and the actions that move it, which `accessibility_scroll` answers.
     ui.ctx().accesskit_node_builder(resp.id, |node| {
         use egui::accesskit::Action;
-        node.set_numeric_value(f64::from(s));
+        node.set_numeric_value(s);
         node.set_min_numeric_value(0.0);
-        node.set_max_numeric_value(f64::from(max.max(0.0)));
-        node.set_numeric_value_step(f64::from(SCROLL_KEY_STEP));
+        node.set_max_numeric_value(max.max(0.0));
+        node.set_numeric_value_step(SCROLL_KEY_STEP);
         node.set_numeric_value_jump(f64::from(len));
         if max > 0.0 {
             node.add_action(Action::Increment);
@@ -891,16 +892,16 @@ pub(crate) fn accesskit_range_requests(input: &egui::InputState, id: egui::Id) -
 
 /// Where the assistive technology's requests take a [`scroll_bar`] from `scroll` of `max`: to the
 /// value it set (if it gave a finite one), then one step per net Increment, within the range.
-fn accessibility_scroll(scroll: f32, max: f32, steps: i32, set: Option<f64>) -> f32 {
-    let from = set.filter(|value| value.is_finite()).map_or(scroll, |value| value as f32);
-    (from + steps as f32 * SCROLL_KEY_STEP).clamp(0.0, max.max(0.0))
+fn accessibility_scroll(scroll: f64, max: f64, steps: i32, set: Option<f64>) -> f64 {
+    let from = set.filter(|value| value.is_finite()).unwrap_or(scroll);
+    (from + f64::from(steps) * SCROLL_KEY_STEP).clamp(0.0, max.max(0.0))
 }
 
 /// What a [`scroll_bar`] senses: the mouse and the keyboard focus while there is something to
 /// scroll, and only hovering when there is not. `Sense::drag()` is a Tab stop that starts a drag
 /// on press; `Sense::click_and_drag()` would not start one until egui rules out a click, and the
 /// movement before that would be lost.
-fn bar_sense(max: f32) -> Sense {
+fn bar_sense(max: f64) -> Sense {
     if max > 0.0 { Sense::drag() } else { Sense::hover() }
 }
 
@@ -912,7 +913,7 @@ fn bar_event_filter(vertical: bool) -> egui::EventFilter {
 
 /// Take the key presses that move a [`scroll_bar`] out of `events`, in the order they arrived and
 /// every repeat of them, and return where they leave `scroll`. The other events stay.
-fn apply_key_events(events: &mut Vec<egui::Event>, vertical: bool, scroll: f32, max: f32, page: f32) -> f32 {
+fn apply_key_events(events: &mut Vec<egui::Event>, vertical: bool, scroll: f64, max: f64, page: f64) -> f64 {
     let mut s = scroll;
     events.retain(|event| {
         if let egui::Event::Key { key, pressed: true, modifiers, .. } = event
@@ -929,13 +930,13 @@ fn apply_key_events(events: &mut Vec<egui::Event>, vertical: bool, scroll: f32, 
 }
 
 /// How far one arrow key press moves a [`scroll_bar`], in points.
-const SCROLL_KEY_STEP: f32 = 40.0;
+const SCROLL_KEY_STEP: f64 = 40.0;
 
 /// Where `key` takes a [`scroll_bar`] from `scroll` of `max`, whose track is `page` points long:
 /// the arrows along its own axis step, Page Up / Page Down move a page, Home / End go to either end.
 /// `None` for a key that does not move it, such as a Left arrow on a vertical bar, and for every
 /// key when there is nothing to scroll.
-fn key_scroll(key: egui::Key, vertical: bool, scroll: f32, max: f32, page: f32) -> Option<f32> {
+fn key_scroll(key: egui::Key, vertical: bool, scroll: f64, max: f64, page: f64) -> Option<f64> {
     use egui::Key::*;
     if max <= 0.0 {
         return None;
@@ -954,7 +955,7 @@ fn key_scroll(key: egui::Key, vertical: bool, scroll: f32, max: f32, page: f32) 
 
 /// How far a [`scroll_bar`] is scrolled, as a whole percentage of `max` (0 when there is nothing
 /// to scroll), for its accessible value.
-fn scroll_percent(scroll: f32, max: f32) -> u32 {
+fn scroll_percent(scroll: f64, max: f64) -> u32 {
     if max > 0.0 && scroll.is_finite() { (scroll / max * 100.0).round().clamp(0.0, 100.0) as u32 } else { 0 }
 }
 
@@ -2024,7 +2025,7 @@ mod tests {
         assert_eq!(scroll_percent(5000.0, 900.0), 100);
         assert_eq!(scroll_percent(-5.0, 900.0), 0);
         assert_eq!(scroll_percent(10.0, 0.0), 0);
-        assert_eq!(scroll_percent(f32::NAN, 100.0), 0);
+        assert_eq!(scroll_percent(f64::NAN, 100.0), 0);
     }
 
     /// A focused scroll bar steps with the arrows on its own axis, pages, and jumps to either end,
@@ -2132,7 +2133,7 @@ mod tests {
         let label = BarLabel { key: "test.squeezed", name: "Squeezed", vertical: false };
         let mut s = scroll;
         let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            s = scroll_bar_named(ui, &mut auto, label, track, scroll, 900.0, &t);
+            s = scroll_bar_named(ui, &mut auto, label, track, scroll.into(), 900.0, &t) as f32;
         });
         output.textures_delta.clear();
         s

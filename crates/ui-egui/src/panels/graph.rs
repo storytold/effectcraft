@@ -634,13 +634,13 @@ fn value_scroll_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, track: Rect, au
     let (bottom, top) = ((auto.0 - span / 2.0).min(lo), (auto.1 + span / 2.0).max(hi));
     // Pixels at the graph's own scale keep the thumb's length at the visible part of the track.
     let px = f64::from(track.height().max(1.0)) / span;
-    let (offset, max) = (((top - hi) * px) as f32, ((top - bottom - span) * px) as f32);
+    let (offset, max) = ((top - hi) * px, (top - bottom - span) * px);
     let name = crate::i18n::tr("Graph scroll bar").to_string();
     let label = crate::widgets::BarLabel { key: "timeline.graphScroll", name: &name, vertical: true };
     let t = app.tokens;
     let new = crate::widgets::scroll_bar_named(ui, &mut app.auto, label, track, offset, max, &t);
     if (new - offset).abs() > 0.01
-        && let Some(range) = pan_range((lo, hi), f64::from(offset - new) / px)
+        && let Some(range) = pan_range((lo, hi), (offset - new) / px)
     {
         app.ui.timeline.graph_auto_zoom = false;
         app.ui.timeline.graph_range = Some(range);

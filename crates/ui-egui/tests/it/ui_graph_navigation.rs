@@ -164,6 +164,13 @@ fn the_scroll_bar_beside_the_graph_pans_the_value_axis() {
     h.run_steps(2);
     assert!(range(&h).0 < up.0, "the down arrow shows lower values: {up:?} -> {:?}", range(&h));
     assert_eq!(h.state().ui.timeline.scroll_y, scroll, "the layer outline did not scroll");
+    // Zoomed far in, one key step is a tiny share of the whole track and must not round away.
+    let zoomed = (499.999995, 500.000005);
+    h.state_mut().ui.timeline.graph_range = Some(zoomed);
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert!(range(&h).0 < zoomed.0, "the down arrow still pans zoomed far in: {:?}", range(&h));
     h.state_mut().ui.timeline.graph_editor = false;
     h.run_steps(2);
     assert!(h.state().auto.find("timeline.scroll").is_some(), "the layers bar is back with the layer bars");

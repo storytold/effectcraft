@@ -6137,7 +6137,8 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
         let track = Rect::from_min_max(pos2(rect.min.x + 2.0, bar_y0), pos2(graph_x0 - 3.0, bar_y1));
         let name = crate::i18n::tr("Outline scroll bar").to_string();
         let label = widgets::BarLabel { key: "timeline.outlineScroll", name: &name, vertical: false };
-        app.ui.timeline.outline_scroll = widgets::scroll_bar_named(ui, &mut app.auto, label, track, app.ui.timeline.outline_scroll, overflow, &t);
+        app.ui.timeline.outline_scroll =
+            widgets::scroll_bar_named(ui, &mut app.auto, label, track, app.ui.timeline.outline_scroll.into(), overflow.into(), &t) as f32;
     }
     {
         // Time scroll bar in the strip's right half, exactly as wide as the ruler's visible span.
@@ -6150,7 +6151,7 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
             // With nothing to scroll the thumb fills the track, as in a browser.
             let name = crate::i18n::tr("Time scroll bar").to_string();
             let label = widgets::BarLabel { key: "timeline.hScroll", name: &name, vertical: false };
-            let new = widgets::scroll_bar_named(ui, &mut app.auto, label, track, offset, max, &t);
+            let new = widgets::scroll_bar_named(ui, &mut app.auto, label, track, offset.into(), max.into(), &t) as f32;
             if (new - offset).abs() > 0.01 {
                 app.ui.timeline.start = hscroll_start(new, visible_secs, comp.duration.seconds(), tm.pps);
             }
@@ -6162,7 +6163,7 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
         let name = crate::i18n::tr("Layers scroll bar").to_string();
         let label = widgets::BarLabel { key: "timeline.scroll", name: &name, vertical: true };
         let track = rows_scroll_track(rect, rows_rect);
-        app.ui.timeline.scroll_y = widgets::scroll_bar_named(ui, &mut app.auto, label, track, app.ui.timeline.scroll_y, max_scroll, &t);
+        app.ui.timeline.scroll_y = widgets::scroll_bar_named(ui, &mut app.auto, label, track, app.ui.timeline.scroll_y.into(), max_scroll.into(), &t) as f32;
     }
     let tgl = Rect::from_min_size(pos2(row.min.x + 10.0, row.center().y - 9.0), vec2(150.0, 18.0));
     let tresp = ui.interact(tgl, egui::Id::unique("tl-toggle-modes"), Sense::click());
