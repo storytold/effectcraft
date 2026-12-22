@@ -49,13 +49,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         // host to read neighbouring frames) it averages the shutter's frames, as the CPU effect does.
         "ec.time.pixelmotionblur" => match effectcraft_effects::pmb_plan(ctx) {
             Some(plan) => render_plan(e, &plan),
-            None => {
-                let angle = if ctx.params.e("shutterControl") == 1 { ctx.params.f("shutterAngle") } else { 180.0 };
-                let n = ctx.params.f("shutterSamples").round().clamp(1.0, 64.0) as usize;
-                let span = angle.clamp(0.0, 720.0) / 360.0 / ctx.fps();
-                let times: Vec<f64> = (0..n).map(|i| ctx.time - span * 0.5 + if n > 1 { span * i as f64 / (n - 1) as f64 } else { span * 0.5 }).collect();
-                mean_of(e, ctx, b, &times)
-            }
+            None => mean_of(e, ctx, b, &effectcraft_effects::shutter_times(ctx)),
         },
         "ec.time.timewarp" => timewarp(e, ctx, b),
         _ => None,
