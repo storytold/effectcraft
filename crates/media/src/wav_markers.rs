@@ -105,6 +105,18 @@ mod tests {
         assert_eq!(markers[0].comment, "Same");
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn checked_handle_preserves_wav_markers_without_reopening_the_path() {
+        let bytes = wav(&[fmt(8000), chunk(b"data", &[0; 1600]), cue(&[(1, 400)]), adtl(&[labl(b"labl", 1, "Hit")])]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &bytes).unwrap();
+        let footage = crate::probe_relink_file("other.WAV", file.reopen().unwrap()).unwrap();
+        assert_eq!(footage.markers.len(), 1);
+        assert_eq!(footage.markers[0].comment, "Hit");
+        assert_eq!(footage.markers, read(&bytes));
+    }
+
     #[test]
     fn cue_points_are_timed_in_samples() {
         let file = wav(&[

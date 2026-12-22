@@ -184,9 +184,23 @@ exact path, first on `HEAD` and then on that tree, and prints how each did. `HEA
 tree build in separate target directories, the base in `<target>/red-check-base`: Cargo names a
 workspace crate's build by its path in the workspace, which the worktree shares, so in one directory
 the next build of the checkout would take the base tree's as up to date. `--share-target` builds
-the base tree in the same one, reusing the dependencies' builds; use it only where nothing builds
-there afterwards (a CI job). The checkout
-must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
+the base tree in the same one. Use it only where nothing builds there afterwards (a CI job).
+When the selected tests span packages and include an integration test, red-check can build
+the workspace once per tree and run the selected test executables from their package directories.
+This matches the affected gate's feature selection when it uses nextest. Without nextest, the
+affected gate builds only the selected packages, so Cargo can enable different features.
+On a partial build, an integration test needs its package's current application binaries.
+An independent target can still prove the fix if another target fails to compile.
+
+Red-check uses per-package `cargo test` on both trees when a target runner might apply,
+application binary names collide, a binary requires specific features, or a change could alter
+binary target discovery. This includes manifest edits and Cargo configuration changes.
+The runner check is conservative. Includes, escapes and unreadable configuration files
+also keep Cargo in charge of launching the tests, including retries.
+Single-package checks, checks without integration tests and runs without
+`--share-target` also use per-package builds to avoid linking the entire base workspace.
+
+The checkout must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
 arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
 pruned and replaced by the next run.
 

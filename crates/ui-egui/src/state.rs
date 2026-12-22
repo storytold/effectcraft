@@ -306,6 +306,8 @@ pub struct ViewerState {
     pub channel: String,
     pub show_layer_controls: bool,
     pub fast_preview: bool,
+    pub cpu_preview: craft_preview_policy::Mode,
+    pub direct_gpu: bool,
     /// View ▸ Show Guides / Snap to Guides / Lock Guides / Snap to Grid.
     pub guides: bool,
     pub snap_guides: bool,
@@ -332,6 +334,29 @@ pub struct ViewerState {
     /// View ▸ Panel Background Color (`None` = theme default).
     pub pasteboard: Option<[u8; 3]>,
     pub custom_pasteboard: [u8; 3],
+    /// The picture's magnification and pan of each layout position of a 2- or 4-view layout
+    /// while another position is active; the active one's are `zoom` and `pan`.
+    pub pane_frames: [PaneFrame; 4],
+    /// The comp id and layout position whose framing `zoom` and `pan` hold.
+    #[serde(skip)]
+    pub(crate) framed: Option<(u64, usize)>,
+    /// The comp id and layout position the frame on screen was shown for (a pane that became
+    /// active shows its own frame only once that has come).
+    #[serde(skip)]
+    pub(crate) shown_for: Option<(u64, usize)>,
+    /// The key of the frame on screen and the comp region it was rendered for (the region of
+    /// interest or the Extended Viewer's area; None: the whole comp), as the viewer showed it.
+    #[serde(skip)]
+    pub(crate) shown_region: Option<(crate::frames::FrameKey, Option<[f64; 4]>)>,
+}
+
+/// One layout position's picture framing: magnification (None = fit) and pan, as in
+/// [`ViewerState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneFrame {
+    pub zoom: Option<f32>,
+    pub pan: [f32; 2],
 }
 
 impl Default for ViewerState {
@@ -348,6 +373,8 @@ impl Default for ViewerState {
             channel: "RGB".into(),
             show_layer_controls: true,
             fast_preview: false,
+            cpu_preview: Default::default(),
+            direct_gpu: false,
             guides: true,
             snap_guides: false,
             lock_guides: false,
@@ -360,6 +387,10 @@ impl Default for ViewerState {
             extended: None,
             pasteboard: None,
             custom_pasteboard: [0x80, 0x80, 0x80],
+            pane_frames: Default::default(),
+            framed: None,
+            shown_for: None,
+            shown_region: None,
         }
     }
 }
@@ -513,6 +544,15 @@ pub struct TimelineState {
     /// The name column shows Source Name instead of Layer Name (click its header).
     #[serde(default)]
     pub source_name: bool,
+    /// Widths dragged at a column header's right edge, by column id (`name`, `comment`, `in`,
+    /// `out`, `duration`, `stretch`); a column without one has its default width. A double-click
+    /// on the edge removes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_widths: BTreeMap<String, f32>,
+    /// The column order dragged in the column headers, left to right (column ids); empty for
+    /// After Effects' order. Columns it does not list follow in After Effects' order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_order: Vec<String>,
     /// A pending scroll, applied when the Timeline is next drawn.
     #[serde(skip)]
     pub scroll_to: Option<ScrollTo>,
@@ -575,6 +615,8 @@ impl Default for TimelineState {
             link_epoch: 0,
             columns: default_tl_columns(),
             source_name: false,
+            column_widths: BTreeMap::new(),
+            column_order: vec![],
             scroll_to: None,
             marquee_preview: None,
         }
@@ -772,8 +814,9 @@ pub struct UiState {
     pub project_sort: String,
     #[serde(default)]
     pub project_sort_desc: bool,
-    /// Visible Project panel columns after Name and Label, in order (`type`, `size`, `fps`,
-    /// `duration`, `path`, `comment`); toggled from the column header's context menu.
+    /// Visible Project panel columns after Name and Label, left to right: the keys of
+    /// `panels::project::COLUMNS` in the order the user dragged them to (else that list's order);
+    /// toggled from the column header's context menu, moved by dragging their headers.
     #[serde(default = "default_project_columns")]
     pub project_columns: Vec<String>,
     /// Horizontal scroll of the Project panel's optional columns (Name and Label stay put).
@@ -783,6 +826,10 @@ pub struct UiState {
     /// `None` fits the longest name shown (double-clicking the edge goes back to that).
     #[serde(default)]
     pub project_name_w: Option<f32>,
+    /// Widths of the Project panel's optional columns dragged at their header's right edge, by
+    /// column key; a column without one has its default width (double-clicking the edge).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_col_widths: BTreeMap<String, f32>,
     /// Vertical scroll of the Project panel's item list (points); only visible rows are drawn.
     #[serde(default)]
     pub project_scroll: f32,
@@ -825,6 +872,10 @@ pub struct UiState {
     pub align_to_selection: bool,
     /// Composition ▸ Preview ▸ Cache Frames When Idle.
     pub cache_when_idle: bool,
+    /// Settings ▸ Previews ▸ Only Cache Active Composition: non-urgent frames of inactive comps
+    /// are dropped and called off when switching tabs or playing; switching tabs keeps what is
+    /// already cached.
+    pub only_cache_active_comp: bool,
     /// Tracker panel ▸ Motion Source chosen without a tracker yet (layer id).
     #[serde(default)]
     pub tracker_source: Option<u64>,
@@ -890,6 +941,7 @@ impl Default for UiState {
             project_sort_desc: false,
             project_hscroll: 0.0,
             project_name_w: None,
+            project_col_widths: BTreeMap::new(),
             project_scroll: 0.0,
             project_columns: default_project_columns(),
             fx_closed: BTreeSet::new(),
@@ -907,6 +959,7 @@ impl Default for UiState {
             home_templates: false,
             align_to_selection: false,
             cache_when_idle: true,
+            only_cache_active_comp: true,
             tracker_source: None,
             layer_panel: None,
             layer_view: None,
