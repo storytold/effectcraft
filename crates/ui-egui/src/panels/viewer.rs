@@ -2300,7 +2300,8 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     let comp_rect = v.comp_rect;
     let map = v.map;
     let time = v.time;
-    let mods = v.mods;
+    // (the drag's own, as [`phase_drag`] showed it)
+    let mods = drag_keys(&v.ctx).modifiers;
     let gid = v.gid;
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let pin_hits = std::mem::take(&mut v.pin_hits);

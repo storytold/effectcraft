@@ -921,3 +921,31 @@ fn a_click_on_a_ring_or_a_scale_handle_keeps_the_selection() {
         assert_eq!(selected(&h), [precomp], "{mode} {tool:?}: a click beside the gizmo picks the layer there");
     }
 }
+
+/// A shape is made with the keys as they were when the button came up, as the drag showed it: Shift let
+/// go after the button in the same input still squares it.
+#[test]
+fn a_shape_drag_keeps_the_shift_let_go_after_the_button() {
+    let (mut h, solid) = harness("move");
+    h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
+    h.state_mut().ui.tool = Tool::Rectangle;
+    settle(&mut h);
+    let from = h.state().auto.find("viewer.comp").map(|e| egui::pos2(e.rect[0] + 40.0, e.rect[1] + 40.0)).expect("the comp is on screen");
+    let to = from + vec2(120.0, 60.0);
+    h.event(Event::PointerMoved(from));
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT });
+    h.step();
+    h.event(Event::PointerMoved(from + (to - from) * 0.5));
+    h.event(Event::PointerMoved(to));
+    h.run_steps(2);
+    // (the harness gives every queued event a frame of its own: these two share one)
+    let up = Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT };
+    h.input_mut().events.extend([up, Event::ModifiersChanged(Modifiers::NONE)]);
+    h.run_steps(3);
+    let comp = h.state().session.active_comp().unwrap().clone();
+    let shape = comp.layers.iter().find(|l| l.id.0 != solid).expect("a shape layer");
+    let group = shape.props.sub("contents").unwrap().groups().next().unwrap();
+    let size = group.sub("contents").unwrap().sub("rect").unwrap().get("size").unwrap().value.components();
+    assert!(size[0] > 20.0 && (size[0] - size[1]).abs() < 1e-6, "a square: {size:?}");
+}
