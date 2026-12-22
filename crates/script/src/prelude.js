@@ -930,7 +930,7 @@ Property.prototype.property = function () { return null; };
 
   // Essential Graphics: expose this property in `comp` (its own composition).
   P.canAddToMotionGraphicsTemplate = function (comp) {
-    if (!comp || comp.__id !== this.__layer.__comp) return false;
+    if (!(comp instanceof CompItem) || comp.__id !== this.__layer.__comp) return false;
     return __call("essential.canAdd", this.__ref()).ok === true;
   };
   P.addToMotionGraphicsTemplateAs = function (comp, name) {
@@ -1348,7 +1348,10 @@ AVLayer.prototype.constructor = AVLayer;
 (function () {
   var P = AVLayer.prototype;
   function def(name, get, set) { Object.defineProperty(P, name, { get: get, set: set }); }
-  def("source", function () { return __item(this.__info().source); });
+  def("source", function () {
+    var i = this.__info();
+    return i.nullLayer ? __nullSource(this) : __item(i.source);
+  });
   // After Effects exposes the most common Transform properties directly on AVLayer.
   // Return the original Property object, not its current value: scripts can keyframe it.
   ["anchorPoint", "position", "scale", "rotation", "opacity"].forEach(function (name) {
@@ -1484,8 +1487,8 @@ LayerCollection.prototype = {
     return layer;
   },
   add: function (item, duration) {
-    if (item?.id === undefined) throw __err("add(): expected an item");
-    var l = this.__new(__call("layer.addItem", { comp: this.__comp, item: item.id, time: 0 }));
+    if (item?.__id === undefined) throw __err("add(): expected an item");
+    var l = this.__new(__call("layer.addItem", { comp: this.__comp, item: item.__id, time: 0 }));
     return this.__dur(l, duration);
   },
   addSolid: function (color, name, width, height, pixelAspect, duration) {
@@ -1823,6 +1826,39 @@ Object.defineProperty(FootageItem.prototype, "mainSource", {
     return this.__mainSource;
   },
 });
+// A null layer's source. The After Effects Scripting Guide gives every AV layer one except text
+// layers (AVLayer.source), so scripts name a null's source along with the null: Google Earth
+// Studio's do for each track point (#1674). EffectCraft's nulls have no item in the Project panel.
+// This stands in for one: a solid of the null's size, which keeps the name a script gives it while
+// that script runs. What needs an item of the panel (moving it, deleting it, adding it to a comp)
+// fails and says so.
+function NullSource(layer) {
+  this.__layer = layer;
+  this.__kind = "FootageItem";
+}
+NullSource.prototype = Object.create(FootageItem.prototype, {
+  constructor: { value: NullSource },
+  __id: { get: function () { throw __err("a null layer's source is not an item of the Project panel"); } },
+  // Not the id of any item: scripts compare the ids of the sources of all layers.
+  id: { get: function () { return -this.__layer.id; } },
+  // The null's own name until a script gives it another.
+  name: {
+    get: function () { return this.__name === undefined ? this.__layer.name : this.__name; },
+    set: function (v) { this.__name = String(v); },
+  },
+});
+NullSource.prototype.__info = function () {
+  var l = this.__layer.__info();
+  return {
+    kind: "solid", typeName: "Solid", parent: 0, comment: "", label: l.label, selected: false, usedIn: [this.__layer.__comp], proxy: null,
+    width: l.width, height: l.height, pixelAspect: 1, color: [1, 1, 1], duration: 0, frameRate: 0, hasVideo: true, hasAudio: false, isStill: true,
+  };
+};
+// One live object per layer, as mainSource is per item.
+function __nullSource(layer) {
+  if (!layer.__source) layer.__source = new NullSource(layer);
+  return layer.__source;
+}
 // replace() swaps in one file, even a numbered still (replaceWithSequence brings a run), as in After Effects.
 FootageItem.prototype.replace = function (f) { __call("file.replaceFootage", { item: this.__id, path: __str(f), sequence: false }); };
 FootageItem.prototype.replaceWithSequence = function (f, forceAlphabetical) {
