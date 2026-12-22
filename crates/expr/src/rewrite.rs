@@ -362,9 +362,8 @@ enum Inside {
     Members,
 }
 
-/// What the bracket at `i` holds, itself in an `inside`; `class_body` is where the next class's
-/// `{ … }` is.
-fn holds(items: &[Item], i: usize, inside: Inside, class_body: Option<usize>) -> Inside {
+/// What the bracket at `i` holds, itself in an `inside`; `class_body`: it is a class's `{ … }`.
+fn holds(items: &[Item], i: usize, inside: Inside, class_body: bool) -> Inside {
     if items[i].group() != Some("{") {
         return Inside::Brackets;
     }
@@ -374,10 +373,12 @@ fn holds(items: &[Item], i: usize, inside: Inside, class_body: Option<usize>) ->
         Some((k, Item::Tok(t))) => match t.kind {
             Kind::Punct if t.is(":") => inside == Inside::Members || ends_a_conditional(items, k),
             Kind::Punct => !matches!(t.text.as_str(), ";" | "=>" | "++" | "--"),
-            _ => t.is_kw(PREFIX_KW) || t.is_kw(&["return", "throw", "yield", "case", "in", "instanceof", "of", "extends"]),
+            // Neither goes on over a line break.
+            _ if t.is_kw(&["return", "yield"]) => !items[i].nl(),
+            _ => t.is_kw(PREFIX_KW) || t.is_kw(&["throw", "case", "in", "instanceof", "of", "extends"]),
         },
     };
-    if object || class_body == Some(i) { Inside::Members } else { Inside::Statements }
+    if object || class_body { Inside::Members } else { Inside::Statements }
 }
 
 /// Is the `:` at `colon` a conditional's?
@@ -423,13 +424,34 @@ fn body_is_async(items: &[Item], i: usize, inside: Inside) -> Option<bool> {
     Some(modifier.is_some_and(|k| is_async_modifier(items, k)))
 }
 
+/// Which of `items` is the body of a class. What a class extends can have a body of its own
+/// (`class extends class {} {}`).
+fn class_bodies(items: &[Item]) -> Vec<bool> {
+    // The functions and classes whose body is still to come: whether each is a class.
+    let mut open = Vec::new();
+    let is_class_body = |j: usize| {
+        if starts_body(items, j) {
+            open.push(is_class(items, j));
+        }
+        is_body(items, j) && open.pop() == Some(true)
+    };
+    (0..items.len()).map(is_class_body).collect()
+}
+
+/// Whether the function whose parameters are the `( … )` at `i`, in an `inside`, is async; `None`
+/// when they are no function's or method's.
+fn parameters_are_async(items: &[Item], i: usize, inside: Inside, class_bodies: &[bool]) -> Option<bool> {
+    let body = items.get(i + 1).filter(|b| b.group() == Some("{") && !class_bodies[i + 1]);
+    body.and_then(|_| body_is_async(items, i + 1, inside))
+}
+
 /// Mark each `let` in `items` that declares nothing, and each `await` outside async functions, as a
 /// name. `in_async`: the function around `items` is async.
 fn mark_names(items: &mut [Item], in_async: bool, inside: Inside) {
     // The arrow functions item `i` is in the expression of (`async () => await f()`): whether each
     // is async, and its open `? :`.
     let mut arrows: Vec<(bool, usize)> = Vec::new();
-    let mut class_body = None;
+    let class_bodies = class_bodies(items);
     for i in 0..items.len() {
         if items[i].is(";") || items[i].is(",") || starts_new_line_statement(items, i) {
             arrows.clear();
@@ -444,18 +466,19 @@ fn mark_names(items: &mut [Item], in_async: bool, inside: Inside) {
         {
             *conditionals += 1;
         }
-        if is_class(items, i) && !names_a_member(items, i) {
-            class_body = class_end(items, i).checked_sub(1);
-        }
         let within = arrows.last().map_or(in_async, |(is_async, _)| *is_async);
         if items[i].is("=>") {
             arrows.push((arrow_is_async(items, i), 0));
         }
-        let held = holds(items, i, inside, class_body);
-        let body = body_is_async(items, i, inside).unwrap_or(within);
+        let held = holds(items, i, inside, class_bodies[i]);
+        let own = match items[i].group() {
+            Some("{") if !class_bodies[i] => body_is_async(items, i, inside),
+            Some("(") => parameters_are_async(items, i, inside, &class_bodies),
+            _ => None,
+        };
         let let_name = let_is_a_name(items, i);
         match &mut items[i] {
-            Item::Group { open, inner, .. } => mark_names(inner, if open.text == "{" { body } else { within }, held),
+            Item::Group { inner, .. } => mark_names(inner, own.unwrap_or(within), held),
             Item::Tok(t) => t.is_name = (!within && t.text == "await") || (let_name && t.text == "let"),
         }
     }
@@ -1411,6 +1434,9 @@ mod tests {
             "f({ async m()\n{",
             "async function g() { if (a)\n{",
             "async function g() { o = c ? {} : 1; l: {",
+            "async function g() { return\n{ if (a) {",
+            "o = class extends class {} { async m()\n{",
+            "o = class extends class { m() {} } { async m()\n{",
         ] {
             assert_eq!(n(&rewrite(&format!("{head} x += await\nf() }}"))), n(&format!("{head} x = __add(x, (await\nf())) }}")), "{head}");
         }
@@ -1433,11 +1459,21 @@ mod tests {
             "o = { m: async => {",
             "function async() {",
             "o.async(y);{",
+            "async function g() { o = class extends class {} { m()\n{",
         ] {
             assert_eq!(n(&rewrite(&format!("{head} x += await\nx }}"))), n(&format!("{head} x = __add(x, (await))\nx }}")), "{head}");
         }
         assert_eq!(n(&rewrite("c ? async () => 0 : x += await\nx")), n("c ? async () => 0 : x = __add(x, (await))\nx"));
         assert_eq!(n(&rewrite("c ? async () => d ? 1 : x += await\nf() : 2")), n("c ? async () => d ? 1 : x = __add(x, (await\nf())) : 2"));
+        // A class's computed names belong to the function around it, a function's parameters to it.
+        assert_eq!(
+            n(&rewrite("async function g() { o = { C: class extends (Object) { [x += await\nf()]() {} } } }")),
+            n("async function g() { o = { C: class extends (Object) { [x = __add(x, (await\nf()))]() {} } } }")
+        );
+        assert_eq!(
+            n(&rewrite("async function f() { function g(a = (x += await\n* 2)) {} }")),
+            n("async function f() { function g(a = (x = __add(x, (__mul(await,\n2))))) {} }")
+        );
         assert_eq!(n(&rewrite("h = async () => x += await\nf()")), n("h = async () => x = __add(x, (await\nf()))"));
     }
 
