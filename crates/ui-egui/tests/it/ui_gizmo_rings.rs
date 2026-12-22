@@ -9,6 +9,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Modifiers, PointerButton, Pos2, Vec2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
 
 /// A selected 200 x 200 3D solid in an empty 640 x 360 comp, the gizmo offering `mode`.
@@ -624,4 +625,42 @@ fn a_scale_handle_s_id_is_off_a_guide_that_crosses_it() {
     let s1 = vec3(&mut h, solid, "scale");
     assert!(s1[0] > s0[0] + 10.0 && s1[1..] == s0[1..], "X Scale grew alone: {s0:?} -> {s1:?}");
     assert_eq!(guides(&h), before, "the guide stayed");
+}
+
+/// The gizmo and axes switches never reach the Tools bar's right-hand controls or Snapping: where the
+/// window has no room for them (down to its smallest width) one button's menu offers the same choices.
+#[test]
+fn the_gizmo_switches_fold_into_a_menu_where_the_tools_bar_is_narrow() {
+    let (mut h, _) = harness("move");
+    let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| {
+        h.state().auto.find(id).map(|e| egui::Rect::from_min_size(egui::pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])))
+    };
+    let switches = ["viewer.gizmoMode.move", "viewer.gizmoMode.rotate", "viewer.gizmoMode.scale", "viewer.axisSpace.object", "viewer.axisSpace.world"];
+    let others = ["header.snapping", "header.snappingOptions", "header.workspaces", "header.appearance", "header.web", "header.github", "header.discord"];
+    for width in [960.0, 1024.0, 1100.0, 1200.0, 1240.0, 1280.0, 1400.0, 1600.0] {
+        h.set_size(vec2(width, 800.0));
+        h.run_steps(4);
+        let mut shown: Vec<(&str, egui::Rect)> = switches.iter().chain(&["viewer.gizmoMenu"]).filter_map(|id| Some((*id, rect(&h, id)?))).collect();
+        assert!(!shown.is_empty(), "{width}: the choices are offered");
+        shown.extend(others.iter().map(|id| (*id, rect(&h, id).unwrap_or_else(|| panic!("{width}: {id} is registered")))));
+        for (i, (a, ra)) in shown.iter().enumerate() {
+            for (b, rb) in &shown[i + 1..] {
+                assert!(!ra.shrink(0.5).intersects(rb.shrink(0.5)), "{width}: {a} {ra:?} is on {b} {rb:?}");
+            }
+        }
+    }
+    assert!(switches.iter().all(|id| has(&h, id)), "a wide window shows the switches");
+
+    h.set_size(vec2(1024.0, 800.0));
+    h.run_steps(4);
+    for (label, space) in [("Axes: the world's", "world"), ("Axes: the layer's own", "object")] {
+        click_id(&mut h, "viewer.gizmoMenu");
+        h.get_by_label_contains(label).click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.prefs.three_d.axis_space, space, "the menu picks {label}");
+    }
+    click_id(&mut h, "viewer.gizmoMenu");
+    h.get_by_label_contains("3D Gizmo: Rotate").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.prefs.three_d.gizmo_mode, "rotate");
 }

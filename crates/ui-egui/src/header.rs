@@ -29,7 +29,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let x = rect.min.x + if app.integrated_titlebar && !app.ui.show_menu_bar { 80.0 } else { 10.0 };
     let x = brand_and_home(app, ui, &p, x, cy);
     let x = tool_slots(app, ui, &p, x, cy);
-    let x = tool_options_bar(app, ui, &p, x + 10.0, cy);
+    let x = tool_options_bar(app, ui, &p, x + 10.0, cy, rect.max.x - right_side_width(&p));
     let x = snapping_toggle(app, ui, &p, x, cy);
     right_side(app, ui, &p, rect, x, cy);
 }
@@ -224,8 +224,9 @@ fn sync_layer_paint(app: &mut EffectcraftApp, shape_layers: &[u64]) {
     app.session.state.shape_tool = tool;
 }
 
-/// Options for the active tool (shape creation, fill and stroke, puppet, roto); returns the x after them.
-fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, mut x: f32, cy: f32) -> f32 {
+/// Options for the active tool (3D gizmo, shape creation, fill and stroke, puppet, roto); returns the x
+/// after them. The bar's right-hand controls start at `right`.
+fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, mut x: f32, cy: f32, right: f32) -> f32 {
     // Selected shape layers: the options show their paint and edit it (as in After Effects).
     let shape_layers = selected_shape_layers(app);
     sync_layer_paint(app, &shape_layers);
@@ -236,8 +237,15 @@ fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
     }
     // Move | Rotate | Scale: what the gizmo of a selected 3D layer offers, a Selection tool option.
     if app.ui.tool == Tool::Selection && app.session.active_comp().is_some_and(|c| c.has_3d()) {
-        x = gizmo_mode_switch(app, ui, x, cy);
-        x = axes_switch(app, ui, x, cy);
+        // One button with a menu where the switches would push what follows them (the shape options,
+        // Snapping) onto the bar's right-hand controls.
+        let after = snapping_width(p) + if shape_layers.is_empty() { 0.0 } else { FILL_STROKE_WIDTH };
+        if x + switches_width(p) + after <= right {
+            x = gizmo_mode_switch(app, ui, x, cy);
+            x = axes_switch(app, ui, x, cy);
+        } else {
+            x = gizmo_menu(app, ui, x, cy);
+        }
     }
     let drawing = app.ui.tool.is_shape() || app.ui.tool == Tool::Pen;
     // Tool Creates Shape / Tool Creates Mask, with a shape layer selected (as in After Effects).
@@ -258,15 +266,85 @@ fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
     x
 }
 
+/// The 3D gizmo's modes (`view.gizmoMode`): value, button text and description.
+const GIZMO_MODES: [(&str, &str, &str); 3] =
+    [("move", "Move", "3D Gizmo: Move"), ("rotate", "Rotate", "3D Gizmo: Rotate"), ("scale", "Scale", "3D Gizmo: Scale")];
+/// The axes its arrows follow (`view.axisSpace`): value, button text and description.
+const AXIS_SPACES: [(&str, &str, &str); 2] = [("object", "Object", "Axes: the layer's own"), ("world", "World", "Axes: the world's")];
+/// The room Fill, Stroke and the Stroke Width take ([`fill_stroke_options`]), about.
+const FILL_STROKE_WIDTH: f32 = 200.0;
+
+/// Whether the 3D gizmo offers `id` alone (none does while the setting is All together).
+fn gizmo_mode_on(app: &EffectcraftApp, id: &str) -> bool {
+    let mode = app.session.prefs.three_d.gizmo_mode.as_str();
+    mode == id || (id == "move" && !["rotate", "scale", "all"].contains(&mode))
+}
+
+/// Whether the gizmo's arrows follow the axes `id`.
+fn axis_space_on(app: &EffectcraftApp, id: &str) -> bool {
+    (id == "world") == (app.session.prefs.three_d.axis_space == "world")
+}
+
+/// The width of a label of the bar in font `font`.
+fn label_width(p: &egui::Painter, text: &str, font: egui::FontId) -> f32 {
+    p.layout_no_wrap(tr(text).to_string(), font, Color32::WHITE).size().x
+}
+
+/// The room [`gizmo_mode_switch`] and [`axes_switch`] take side by side.
+fn switches_width(p: &egui::Painter) -> f32 {
+    let buttons: f32 = GIZMO_MODES.iter().chain(&AXIS_SPACES).map(|(_, text, _)| label_width(p, text, Tokens::medium(12.0)) + 16.0).sum();
+    buttons + 10.0 + label_width(p, "Axes", Tokens::ui(12.0)) + 6.0 + 10.0
+}
+
+/// The room [`snapping_toggle`] takes, with a gap after it.
+fn snapping_width(p: &egui::Painter) -> f32 {
+    20.0 + 4.0 + label_width(p, "Snapping", Tokens::ui(12.0)) + 2.0 + 18.0 + 6.0
+}
+
+/// The room [`right_side`] takes up to its workspaces button.
+fn right_side_width(p: &egui::Painter) -> f32 {
+    let community = 10.0 + discord_width(p) + 6.0 + 2.0 * 30.0;
+    let (appearance, separator, workspaces) = (30.0, 20.0, 20.0);
+    community + appearance + separator + workspaces
+}
+
+/// The choices of [`gizmo_mode_switch`] and [`axes_switch`] in one button's menu, for a bar with no
+/// room for them; returns the x after it.
+fn gizmo_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32) -> f32 {
+    let t = app.tokens;
+    let pop = egui::Id::unique("hdr-gizmo-menu");
+    let r = Rect::from_min_size(pos2(x, cy - 13.0), vec2(26.0, 26.0));
+    let resp = widgets::icon_button(ui, r, Icon::Cube, false, &t, egui::Id::unique("hdr-gizmo-menu-button")).on_hover_text(tr("3D Gizmo"));
+    app.auto.add_response("viewer.gizmoMenu", &resp, "3D Gizmo");
+    if resp.clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    if widgets::popup_is_open(ui, pop) {
+        let mut items: Vec<String> = GIZMO_MODES.iter().map(|(id, _, tip)| widgets::check_label(gizmo_mode_on(app, id), tr(tip))).collect();
+        items.push("-".into());
+        items.extend(AXIS_SPACES.iter().map(|(id, _, tip)| widgets::check_label(axis_space_on(app, id), tr(tip))));
+        if let Some(i) = widgets::popup_menu(ui, pop, r.left_bottom(), &items, None) {
+            let mode = GIZMO_MODES.get(i).map(|m| ("view.gizmoMode", m.0));
+            // (after the modes and the separator)
+            let space = i.checked_sub(GIZMO_MODES.len() + 1).and_then(|i| AXIS_SPACES.get(i)).map(|s| ("view.axisSpace", s.0));
+            if let Some((command, value)) = mode.or(space)
+                && let Err(e) = app.session.execute(command, json!({"value": value}))
+            {
+                app.ui.status = e.to_string();
+            }
+        }
+    }
+    r.max.x + 10.0
+}
+
 /// The Move | Rotate | Scale switch (`view.gizmoMode`, Settings ▸ 3D ▸ 3D Gizmo): what the gizmo
 /// of a selected 3D layer offers, the current choice highlighted and reported as pressed (none
 /// while the setting is All together); returns the x after it.
 fn gizmo_mode_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32) -> f32 {
     let t = app.tokens;
-    let mode = app.session.prefs.three_d.gizmo_mode.clone();
     let group = tr("3D Gizmo");
-    for (id, text, tip) in [("move", "Move", "3D Gizmo: Move"), ("rotate", "Rotate", "3D Gizmo: Rotate"), ("scale", "Scale", "3D Gizmo: Scale")] {
-        let on = mode == id || (id == "move" && !["rotate", "scale", "all"].contains(&mode.as_str()));
+    for (id, text, tip) in GIZMO_MODES {
+        let on = gizmo_mode_on(app, id);
         let shown = tr(text);
         let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(12.0), t.text).size().x + 14.0;
         let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(w, 20.0));
@@ -290,12 +368,12 @@ fn gizmo_mode_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy
 /// after its name, the current choice highlighted and reported as pressed; returns the x after it.
 fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32) -> f32 {
     let t = app.tokens;
-    let world = app.session.prefs.three_d.axis_space == "world";
     let group = tr("Axes");
     // The group's name before its two choices, as the Snapping checkbox has its label.
     let label = ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, group, Tokens::ui(12.0), t.text_dim);
     x = label.max.x + 6.0;
-    for (id, text, tip, on) in [("object", "Object", "Axes: the layer's own", !world), ("world", "World", "Axes: the world's", world)] {
+    for (id, text, tip) in AXIS_SPACES {
+        let on = axis_space_on(app, id);
         let shown = tr(text);
         let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(12.0), t.text).size().x + 14.0;
         let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(w, 20.0));
@@ -344,13 +422,17 @@ fn right_side(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, re
     workspace_tabs(app, ui, p, rx, left, cy);
 }
 
+/// The width of the Discord pill: it fits its label (icon, gap, text) with even padding. It was a fixed
+/// 104 px with the text at its left, which left a wide gap on the right (#581).
+fn discord_width(p: &egui::Painter) -> f32 {
+    10.0 + 14.0 + 6.0 + label_width(p, "Discord", Tokens::semibold(12.0)) + 12.0
+}
+
 /// The Discord pill and the GitHub and website buttons, right to left from `rx`; returns the new `rx`.
 fn community_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, mut rx: f32, cy: f32) -> f32 {
     let t = app.tokens;
-    // The pill fits its label (icon, gap, text) with even padding: it was a fixed 104 px with the
-    // text at its left, which left a wide gap on the right (#581).
     let label = p.layout_no_wrap(tr("Discord").to_string(), Tokens::semibold(12.0), Color32::WHITE);
-    let discord = Rect::from_min_max(pos2(rx - (10.0 + 14.0 + 6.0 + label.size().x + 12.0), cy - 13.0), pos2(rx, cy + 13.0));
+    let discord = Rect::from_min_max(pos2(rx - discord_width(p), cy - 13.0), pos2(rx, cy + 13.0));
     let dresp = ui.interact(discord, egui::Id::unique("hdr-discord"), Sense::click());
     let dc = Color32::from_rgb(0x58, 0x65, 0xf2);
     p.rect_filled(discord, 13.0, if dresp.hovered() { dc.gamma_multiply(1.2) } else { dc });
