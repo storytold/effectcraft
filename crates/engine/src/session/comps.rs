@@ -310,7 +310,7 @@ impl Session {
     /// cameras apply too, so a session's cameras come back as they were saved), as values past
     /// the limits are corrected on opening (#788). One that can't be drawn at all (a zoom of 0 or
     /// less, a number that isn't finite) is dropped, so that view opens at its default camera.
-    /// A list of extra panes is cut to the three a session can set. With no comp left the project
+    /// A list of extra panes is cut to the ones a session can set (`Views3D::DEFAULT_PANES`). With no comp left the project
     /// stays on the comp [`Session::replace_project`] opened (its first), as files from before the
     /// view was saved do. Returns what it corrected or dropped among the view cameras, one line
     /// each, for `file.open` to list with the other corrections (`repaired`).

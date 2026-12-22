@@ -1179,10 +1179,10 @@ fn restored_editor_state_gives_a_comp_made_later_the_default_views() {
 
 /// What opening corrects among the view cameras is listed in the answer's `repaired` with the
 /// other corrections: a camera brought to the limits, and one that can't be drawn. A list of extra
-/// panes longer than the three a session can set is cut to three.
+/// panes longer than the `Views3D::DEFAULT_PANES` a session can set is cut to that many.
 #[test]
 fn opening_lists_the_view_cameras_it_corrects() {
-    use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
+    use effectcraft_render::three_d::{View3D, ViewCam, Views3D, default_view_cam};
     let (mut s, cid, dir, path) = comp_with_3d_layer("repaired");
     s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
     s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
@@ -1197,7 +1197,8 @@ fn opening_lists_the_view_cameras_it_corrects() {
         let view = serde_json::to_value(view).unwrap();
         file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = serde_json::to_value(cam).unwrap();
     }
-    let panes = [View3D::Top, View3D::Front, View3D::Right, View3D::Left, View3D::Back];
+    let panes = [View3D::Top, View3D::Front, View3D::Right, View3D::Left, View3D::Back, View3D::Bottom];
+    assert!(panes.len() > Views3D::DEFAULT_PANES.len());
     file["views3d"][cid.0.to_string()]["panes"] = serde_json::to_value(panes).unwrap();
     std::fs::write(&path, file.to_string()).unwrap();
 
@@ -1209,7 +1210,7 @@ fn opening_lists_the_view_cameras_it_corrects() {
         assert_eq!(lines, 1, "{view:?} is listed once: {repaired:?}");
     }
     assert!(!repaired.iter().any(|line| line.contains(View3D::Custom1.label())), "the camera that was fine is not listed: {repaired:?}");
-    assert_eq!(s2.state.views3d[&cid].panes.len(), 3, "the extra panes are cut to three");
+    assert_eq!(s2.state.views3d[&cid].panes.len(), Views3D::DEFAULT_PANES.len(), "the extra panes are cut to the ones a session can set");
     let _ = std::fs::remove_dir_all(dir);
 }
 
