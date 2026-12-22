@@ -509,6 +509,7 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 /// media folder, Collect Files' footage folder). `base` is the folder the caller chose and
 /// authorised; each folder below it is created here or must already be a plain folder: a link
 /// there could lead the writes out of `base` to wherever the link points, so it is an error.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn make_plain_dirs(base: &Path, parts: &[&str]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(base)?;
     let mut dir = base.to_path_buf();
