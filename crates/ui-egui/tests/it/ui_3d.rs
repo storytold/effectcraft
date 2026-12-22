@@ -1212,6 +1212,32 @@ fn shift_leaves_an_axis_key_an_axis_key() {
     assert!(d[0] > 5.0 && (d[0] - d[1]).abs() < 1e-3 * d[0] && d[2] == 0.0, "along the layer's own X: {d:?}");
 }
 
+/// A 2D layer dragged with Z held, a 3D layer and the camera the view looks through selected too: the
+/// 3D layer goes as far in depth whichever of the two was selected first. Breaks if the camera, whose
+/// own anchor point is the eye, sets the measure of the drag.
+#[test]
+fn the_z_key_moves_a_3d_layer_the_same_with_the_view_s_camera_selected_first() {
+    let (mut h, ids) = selected_3d_solids(&[[420.0, 180.0, 0.0], [120.0, 90.0, 0.0]], &[]);
+    let (solid, flat) = (ids[0], ids[1]);
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setSwitch", json!({"layer": flat, "switch": "threeD", "value": false})).unwrap();
+    let cam = s.execute("layer.newCamera", json!({"position": [320, 180, -900], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let p0 = transform(&mut h, solid, "position");
+    let [first, last, without] = [vec![cam, flat, solid], vec![solid, flat, cam], vec![flat, solid]].map(|layers| {
+        h.state_mut().session.execute("layer.select", json!({"layers": layers})).unwrap();
+        settle(&mut h);
+        let from = anchor(&h, flat) + egui::vec2(-20.0, -15.0);
+        drag_with_keys(&mut h, from, from + egui::vec2(30.0, -30.0), &[(4, egui::Key::Z, true)]);
+        let d = moved_from(&mut h, solid, &p0);
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        d
+    });
+    assert!(without[2] > 10.0 && without[2] < 500.0, "in depth, by about the pointer's way: {without:?}");
+    for (order, d) in [("first", first), ("last", last)] {
+        assert!((0..3).all(|k| (d[k] - without[k]).abs() < 1e-6), "the camera selected {order}: {d:?}, without it {without:?}");
+    }
+}
+
 /// Starts a drag of `layer` (the button stays down) and returns where the pointer is.
 fn start_layer_drag(h: &mut Harness<'_, EffectcraftApp>, layer: u64) -> egui::Pos2 {
     let from = anchor(h, layer) + egui::vec2(-50.0, -50.0);

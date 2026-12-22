@@ -1,4 +1,4 @@
-use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
+use super::geometry::{anchor_in_comp, cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
 use super::gizmo3d::{ARROW_GRAB, own_axes, segment_distance, size_for_distance};
 use super::{
@@ -246,9 +246,11 @@ fn is_above(comp: &Comp, up: LayerId, id: LayerId) -> bool {
 /// `layers`, the layers a drag moves that began on layer `grabbed`, with the weights that keep each on
 /// axis `axis` (0 X, 1 Y, 2 Z) while that key is held. The 3D layers move as by the arrow of `grabbed`
 /// ([`axis_follow`]), which may itself ride on one of them; where that layer has no such arrow, by the
-/// first of `layers` that has. One whose own arrow the camera's near plane clips away shows no direction
-/// to keep to and keeps its free drag. A 2D layer has no depth: X and Y keep the drag's horizontal or
-/// vertical part and Z holds it still. `None` while a layer is not in the comp yet.
+/// first of `layers` that has. An arrow counts for this only with its anchor point in front of the camera,
+/// unless no layer has such a one: the camera the view looks through shows a Z axis too, but at no depth
+/// that the others' travel could be measured by. A layer whose own arrow the camera's near plane clips away
+/// shows no direction to keep to and keeps its free drag. A 2D layer has no depth: X and Y keep
+/// the drag's horizontal or vertical part and Z holds it still. `None` while a layer is not in the comp yet.
 ///
 /// A drag of the arrow itself leaves two kinds of layer where they are that this moves: a 2D layer, also
 /// one that carries a 3D layer parented to it, which then has no travel of its own; and a selected camera
@@ -257,9 +259,16 @@ pub(super) fn axis_key_weights(ectx: &EvalCtx, grabbed: LayerId, layers: &[MoveL
     const STILL: [f64; 3] = [0.0; 3];
     let grabbed = ectx.comp.layer(grabbed)?;
     let moved: Vec<&Layer> = layers.iter().map(|m| ectx.comp.layer(m.0)).collect::<Option<_>>()?;
-    let leads = || std::iter::once(grabbed).chain(moved.iter().copied()).filter_map(|l| axis_lead(ectx, l, axis, map, object));
+    let candidates = || std::iter::once(grabbed).chain(moved.iter().copied());
+    let lead_of = |l: &Layer| axis_lead(ectx, l, axis, map, object);
     // (an own axis the parents flatten has no direction to lead in, unless there is no other)
-    let lead = leads().find(|l| l.world.length() > 0.0).or_else(|| leads().next());
+    let points = |l: &AxisLead| l.world.length() > 0.0;
+    let lead = candidates()
+        .filter(|l| anchor_in_comp(ectx, l).is_some())
+        .filter_map(lead_of)
+        .find(points)
+        .or_else(|| candidates().filter_map(lead_of).find(points))
+        .or_else(|| candidates().find_map(lead_of));
     let weights = |l: &Layer, free: ([f64; 3], [f64; 3])| {
         if l.is_3d() {
             return lead.as_ref().and_then(|lead| axis_follow(ectx, lead, l, axis, map, object)).unwrap_or(free);
