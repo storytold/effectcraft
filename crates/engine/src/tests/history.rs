@@ -373,9 +373,8 @@ fn a_grouped_command_inside_a_batch_keeps_it_one_step() {
     s.execute("layer.select", json!({"layers": ["A", "B"]})).unwrap();
     let before_batch = s.project.clone();
     let undo_before = s.history.undo.len();
-    let mut steps: Vec<Value> = (0..5)
-        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}}))
-        .collect();
+    let mut steps: Vec<Value> =
+        (0..5).map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}})).collect();
     steps.push(json!({"command": "prop.set", "params": {"layer": "A", "path": "transform/opacity", "value": 40, "selected": true}}));
     assert!(steps.len() > s.prefs.general.undo_levels as usize);
     s.execute_checked("engine.batch", json!({"label": "keys and opacity", "steps": steps})).unwrap();
