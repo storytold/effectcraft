@@ -1033,7 +1033,8 @@ pub fn hook(
                 exec(app, "text.setSelection", json!({"anchor": r.start, "caret": r.end}));
                 owns = true;
             }
-            _ if !matches!(tool, Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
+            // Z held is the Zoom tool's double-click, whichever tool is selected.
+            _ if !matches!(super::viewer::navigate::tool_for_click(app, ui.ctx()), Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
                 if let Some(e) = text_layer_at(app, ectx, map, p, false) {
                     exec(app, "text.edit", json!({"layer": e.layer.id.0}));
                     ui.memory_mut(|m| m.request_focus(focus_id()));

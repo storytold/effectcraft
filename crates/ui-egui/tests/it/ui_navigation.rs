@@ -529,6 +529,48 @@ fn a_double_click_with_z_held_opens_a_precomp_with_both_settings() {
     }
 }
 
+/// Z held is the Zoom tool held for a double-click on a text layer: it magnifies the picture and starts no text
+/// editing, as with the default setting, while the Selection tool's own double-click edits the text. Breaks if the
+/// text's double-click goes by the selected tool.
+#[test]
+fn a_double_click_with_z_held_edits_no_text_with_both_settings() {
+    for nav in [HELD, "effectcraft"] {
+        let (mut h, _) = on_custom1(nav);
+        h.state_mut().session.execute("layer.newText", json!({"text": "MMMM", "size": 120})).unwrap();
+        settle(&mut h);
+        let at = centre(&h, "viewer.comp");
+        let double_click = |h: &mut Harness<'_, EffectcraftApp>, keys: &[Key]| {
+            h.state_mut().ui.viewer.zoom = Some(0.5);
+            h.state_mut().ui.tool = Tool::Selection;
+            h.run_steps(2);
+            h.event(Event::PointerMoved(at));
+            h.step();
+            for k in keys {
+                key(h, *k, true, Modifiers::NONE);
+            }
+            h.step();
+            // Two clicks a frame apart: the second double-clicks.
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                }
+                h.step();
+            }
+            // The second release arrives a frame after its press: the keys are still down then.
+            h.step();
+            for k in keys {
+                key(h, *k, false, Modifiers::NONE);
+            }
+            h.run_steps(3);
+        };
+        double_click(&mut h, &[Key::Z]);
+        assert!(h.state().session.state.text_edit.is_none(), "{nav}: with Z held no text editing starts");
+        assert!(h.state().ui.viewer.zoom.is_some_and(|z| z > 0.5), "{nav}: the picture is magnified");
+        double_click(&mut h, &[]);
+        assert!(h.state().session.state.text_edit.is_some(), "{nav}: the Selection tool's double-click edits the text");
+    }
+}
+
 /// Z held with Cmd (an Undo chord not yet let go) is no Zoom tool held: the press is the selected
 /// tool's and so is its drag, which must not turn into a dolly once it starts moving. Breaks if
 /// the press-time Z latch (`navigate::note_press`) stops excluding Cmd / Ctrl while
