@@ -10,6 +10,8 @@ default-run = "effectcraft"
 workspace = true
 
 [dependencies]
+craft-host = { workspace = true }
+craft-platform = { workspace = true, features = ["clipboard-system"] }
 craft-nightly = { workspace = true }
 effectcraft-engine = { workspace = true }
 effectcraft-host = { workspace = true }
