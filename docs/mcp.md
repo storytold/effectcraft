@@ -24,7 +24,14 @@ refused: an import, a timeline's import, Replace Footage, setting a proxy, File 
 commands that read footage again (`file.reloadFootage`, `footage.reloadChanged`,
 `footage.check`). The timeline import and those three also run on their own, not in a batch.
 `prefs.set` can't turn on Automatically Reload Footage ▸ All Footage there. The app's own
-automatic reload and its check after opening a project are not checked. Scripts
+automatic reload and its check after opening a project are not checked. Those refusals rest on
+a listing `mcp` makes just before it forwards the command; the app lists the folder again when it
+runs it, and nothing ties the two together, so a link another process adds or points elsewhere in
+between is not caught. A Post-Render Action (import, Import & Replace Usage, Set Proxy: queued by
+`render.preRender`, `file.createProxy` or `renderQueue.setOutputModule`) imports the rendered
+file's run from the output folder when the render ends. Starting the render
+(`renderQueue.render`) is refused while that folder holds a link that leads outside the write
+roots, but a link added during the render is not caught either. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.

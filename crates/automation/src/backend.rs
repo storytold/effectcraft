@@ -42,7 +42,8 @@ impl Backend {
     /// Confine the files the commands run here may read and write ([`Confinement`]). In-process,
     /// the session's own footage and file reads are confined too, so a project from a read root
     /// can't show footage from outside it. Bridged, the app's folder listing isn't confined, so
-    /// [`Self::exec`] checks what a command would take from a folder before forwarding it.
+    /// [`Self::exec`] checks what a command would take from a folder before forwarding it. That
+    /// check is a snapshot: the app lists the folder again when it runs the command.
     pub fn confine(&mut self, confinement: Confinement) {
         if let Target::Headless(s) = &mut self.target {
             s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));

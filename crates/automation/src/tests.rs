@@ -1947,6 +1947,67 @@ fn bridged_automation_roots_refuse_an_import_that_would_take_a_link_leading_outs
     }
 }
 
+/// A render whose Post-Render Action imports the rendered file's run is refused over the bridge
+/// while its output folder holds a link leading outside the roots: the app would list the folder
+/// itself when the render ends.
+#[test]
+fn bridged_automation_roots_refuse_a_render_that_would_import_a_link_leading_outside() {
+    #[cfg(unix)]
+    {
+        use crate::confine::Confinement;
+        let base = std::env::temp_dir().join(format!("ec-mcp-bridge-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, write, outside) = (base.join("in"), base.join("out"), base.join("elsewhere"));
+        for d in [&read, &write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(write.join("comp_00001.png"), b"inside").unwrap();
+        std::fs::write(outside.join("secret.png"), b"outside").unwrap();
+        let template = write.join("comp_[#####].png").to_string_lossy().into_owned();
+        // An app with one queued item that imports its output, and a project that has a file.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (sent, reached) = std::sync::mpsc::channel();
+        let queued = template.clone();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let command = msg["params"]["command"].as_str().unwrap().to_string();
+                let result = match command.as_str() {
+                    "renderQueue.list" => json!({"items": [{"outputPath": queued, "postRenderAction": "Import"}]}),
+                    "project.summary" => json!({"path": "/p/x.ecproj"}),
+                    _ => json!({}),
+                };
+                sent.send(command).unwrap();
+                writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": result})).unwrap();
+            }
+        });
+        let mut b = Backend::bridge(&addr).unwrap();
+        b.confine(Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
+        let link = write.join("comp_00010.png");
+        let renders = [("renderQueue.render", json!({})), ("render.preRender", json!({"output": template}))];
+        // A link to a file outside every root, then one that can't be resolved.
+        for target in [outside.join("secret.png"), outside.join("missing.png")] {
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            for (id, params) in &renders {
+                let e = b.exec(id, params.clone()).unwrap_err().to_string();
+                assert!(e.contains("comp_00010.png") && e.contains("leads outside the automation write roots"), "{id}: {e}");
+                assert!(!reached.try_iter().any(|c| c == *id), "{id} reached the app");
+            }
+            std::fs::remove_file(&link).unwrap();
+        }
+        // A link to a file inside a write root is taken like the file itself.
+        std::os::unix::fs::symlink(write.join("comp_00001.png"), &link).unwrap();
+        for (id, params) in &renders {
+            b.exec(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!(reached.try_iter().any(|c| c == *id), "{id} did not reach the app");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 /// Over the bridge, a command that reads folders its parameters don't name (the project's footage
 /// again, or a timeline's media) is refused when a link leading outside the roots would come with
 /// a run: exactly the runs the app would read, as it says them.

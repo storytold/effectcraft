@@ -12,7 +12,13 @@
 //! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). The desktop app
 //! lists folders itself, so over the bridge a command that would take a file outside the read
 //! roots from a folder (an import, Replace Footage, a proxy, Reload Footage) is refused, as is
-//! turning on the app's own reloading of sequences ([`Confinement::check_discovered`]). A link in
+//! turning on the app's own reloading of sequences ([`Confinement::check_discovered`]). That
+//! check is of a listing of its own, made just before the command is forwarded: the app lists the
+//! folder again when it runs, so a link another process adds or points elsewhere in between is
+//! not caught. The same goes for the import after a render (Post-Render Action): a render's output
+//! folder is checked for links that lead outside the write roots when the render starts
+//! ([`Confinement::check_command`], [`Lookup::RenderOutputs`]), and the app imports from the
+//! folder as it is when the render ends. A link in
 //! a listed folder is followed only while it stays inside a root or on the way to one. Commands that run
 //! code or open other applications (scripts, ScriptUI panels and the events that reach them,
 //! Execute File, effect helpers, Reveal in Finder…) are refused while confined, as is granting scripts the file
@@ -270,7 +276,11 @@ impl Confinement {
     /// resolved, and each frame file is created through whatever link already sits at its name,
     /// truncating the file it points to. A link that can't be resolved counts as outside: the
     /// render would create its target. When the frame number is in a folder name, the same goes for
-    /// each existing numbered folder and the folder it holds the frames in.
+    /// each existing numbered folder and the folder it holds the frames in. This is also what
+    /// keeps a Post-Render Action (import, Import & Replace Usage, Set Proxy) from taking such a
+    /// link into the project: the app finds the rendered file's run in this folder when the
+    /// render ends, and a render is refused while the folder holds a link leading outside. The
+    /// check is made when the render starts; a link added during the render is not caught.
     fn check_render_folder(&self, output: &str) -> Result<()> {
         let real = self.check(output, Access::Write)?;
         if let Some(dir) = real.parent() {
@@ -461,7 +471,10 @@ impl Confinement {
     /// folders itself and doesn't know the roots, so every file it would take from one (a picked
     /// folder's files, a sequence's run) is checked here, grouped as the command groups it, and
     /// one outside the read roots refuses the command. What only the app knows is asked of it
-    /// (`ask`). Headless, [`ConfinedServices`] leaves such files out.
+    /// (`ask`). Headless, [`ConfinedServices`] leaves such files out. Only a listing made here
+    /// is checked: the app lists the folder again when it runs the command, and nothing ties
+    /// that second listing to this one, so a link that appears or changes between the two is not
+    /// caught.
     pub fn check_discovered(&self, id: &str, params: &Value, ask: &mut Ask) -> Result<()> {
         if id == "engine.batch" {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
