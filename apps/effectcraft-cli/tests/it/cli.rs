@@ -924,6 +924,10 @@ fn mcp_autosave_is_opt_in_and_rejects_invalid_combinations() {
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains("--autosave"));
     }
+    // Read roots alone leave the checkpoints nowhere to go inside the roots (#4364).
+    let out = bin().args(["mcp", "--autosave", "--automation-read-root"]).arg(&config).env("EFFECTCRAFT_CONFIG_DIR", &config).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--automation-write-root"));
     let blocked = config.join("file-not-directory");
     std::fs::write(&blocked, "file").unwrap();
     let out = bin().args(["mcp", "--autosave"]).env("EFFECTCRAFT_CONFIG_DIR", blocked).output().unwrap();
@@ -1392,13 +1396,16 @@ mod gpu_adapter {
 }
 
 fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
-    let out = tmp(name);
+    // Strict renders reserve the destination folder, even for distinct files.
+    let dir = tmp(name).with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join(name);
     let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", end, "--resolution", "quarter", "--out", out.to_str().unwrap()];
     args.extend_from_slice(extra);
     let o = bin().args(&args).output().unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(o.status.success(), "{args:?}: {stderr}");
-    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_dir_all(&dir);
     stderr
 }
 

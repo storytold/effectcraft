@@ -421,6 +421,15 @@ struct Queue {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     job_bytes: usize,
     busy: bool,
+    /// Unfinished purges being deleted at open ([`DiskCache::open`]); [`DiskCache::flush`] waits
+    /// for them.
+    sweeps: usize,
+    /// [`DiskCache::clear`] calls under way: the writer takes no job, and an eviction or a
+    /// Reload Footage sweep in progress stops early (what it would delete goes with the purge).
+    purges: usize,
+    /// The paths of Reload Footage sweeps a purge stopped: [`DiskCache::clear`] ends their drops
+    /// once the index is empty.
+    interrupted_drops: Vec<Vec<Arc<str>>>,
     /// Keys of frames queued or being written.
     pending_frames: std::collections::HashSet<u128>,
     /// The drops so far (under the queue's lock: a write is queued either before a drop, which
@@ -562,6 +571,401 @@ pub struct DiskCache {
     /// Bytes [`DiskCache::entry_files`] read (tests).
     #[cfg(test)]
     head_bytes: AtomicU64,
+    /// Called at the points [`At`] names (tests: what happens meanwhile).
+    #[cfg(test)]
+    hook: Mutex<Option<Arc<dyn Fn(At) + Send + Sync>>>,
+    /// Setting a folder aside fails, as on a file system that refuses the rename (tests).
+    #[cfg(test)]
+    refuse_renames: AtomicBool,
+    #[cfg(test)]
+    refuse_records: AtomicBool,
+    /// No thread can be started for an unfinished purge (tests).
+    #[cfg(test)]
+    refuse_threads: AtomicBool,
+}
+
+/// The points where a test's [`DiskCache::hook`] runs.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    /// The writer thread wrote an entry's temporary file and is about to publish it.
+    WriteBeforePublish,
+    /// [`DiskCache::clear`] waits for the write in progress.
+    PurgeWaitsForWrite,
+    /// A Reload Footage sweep is about to look at an entry.
+    SweepEntry,
+    /// A purge stopped a Reload Footage sweep, which handed its drop to the purge.
+    SweepStopped,
+    /// [`DiskCache::clear`] could not set an entry folder aside and is about to delete it where
+    /// it is, holding the queue.
+    PurgeDeletesInPlace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PurgeName {
+    pid: u32,
+    n: u64,
+    kind: Kind,
+}
+
+impl PurgeName {
+    const PREFIX: &'static str = "purged-";
+    const KINDS: [Kind; 4] = [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane];
+
+    const OWNER: &'static str = ".owner";
+
+    fn folder_name(self) -> String {
+        format!("{}{}-{}-{}", Self::PREFIX, self.pid, self.n, self.kind.dir())
+    }
+
+    fn owner_name(self) -> String {
+        format!("{}{}", self.folder_name(), Self::OWNER)
+    }
+
+    fn parse_owner(name: &str) -> Option<PurgeName> {
+        name.strip_suffix(Self::OWNER).and_then(Self::parse)
+    }
+
+    /// The set-aside folder `name` names, `None` for any other name (one this code would not
+    /// have written, character for character).
+    fn parse(name: &str) -> Option<PurgeName> {
+        let mut parts = name.strip_prefix(Self::PREFIX)?.splitn(3, '-');
+        let (pid, n, kind) = (parts.next()?, parts.next()?, parts.next()?);
+        let kind = Self::KINDS.into_iter().find(|k| k.dir() == kind)?;
+        let parsed = PurgeName { pid: pid.parse().ok()?, n: n.parse().ok()?, kind };
+        (parsed.folder_name() == name).then_some(parsed)
+    }
+}
+
+/// What [`DiskCache::clear`] set aside: the cache's entry folders, moved out of the cache, and the
+/// entries they held. [`Purged::delete`] deletes them, off the interface thread.
+#[must_use = "the entries set aside stay on disk until `delete` runs or the cache opens again"]
+pub struct Purged {
+    folders: Vec<PathBuf>,
+    entries: u64,
+    /// Files [`DiskCache::clear`] could not delete where they were (a folder it could not set
+    /// aside), plus 1 when it could not list the folders an earlier purge left.
+    left: u64,
+}
+
+impl Purged {
+    /// The entries the cache held.
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    /// Nothing set aside to delete.
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+    }
+
+    /// The folders [`Purged::delete`] deletes: the ones set aside now and any an earlier purge
+    /// left (the entries they hold are [`Purged::entries`]).
+    pub fn folder_count(&self) -> u64 {
+        self.folders.len() as u64
+    }
+
+    /// Delete the set-aside folders one by one, calling `progress(done, total)` (in folders)
+    /// before each and once at the end; it stops when `progress` returns `false` (the rest is
+    /// deleted by the next purge or when a cache opens on the folder). The number of files that
+    /// could not be deleted, `None` when stopped.
+    pub fn delete(self, progress: impl FnMut(u64, u64) -> bool) -> Option<u64> {
+        self.delete_counted(progress).ok()
+    }
+
+    /// [`Purged::delete`] with the files that could not be deleted when it is stopped too:
+    /// `Err(left)` when `progress` stopped it (`left` is `0` for a plain cancellation, otherwise
+    /// the files known to be left by then, also when no folder was left to stop at), `Ok(left)`
+    /// when every folder was processed.
+    pub fn delete_counted(self, mut progress: impl FnMut(u64, u64) -> bool) -> Result<u64, u64> {
+        let total = self.folders.len() as u64;
+        let mut left = self.left;
+        for (done, folder) in (0u64..).zip(&self.folders) {
+            if !progress(done, total) {
+                return Err(left);
+            }
+            left += remove_owned_folder(folder);
+        }
+        // A stop after the last folder is only reported when files are known to be left: the
+        // purge finished, and a record left from an earlier purge still counts.
+        if !progress(total, total) && left > 0 {
+            return Err(left);
+        }
+        Ok(left)
+    }
+}
+
+/// Delete `path` with [`std::fs::remove_dir_all`], which removes a link as a link and is safe
+/// against a folder being swapped for a link meanwhile. What is gone already is fine, also when
+/// another deletion of the same folder runs at the same time. The files left, at least 1 when
+/// anything is left.
+fn remove_folder(path: &Path) -> u64 {
+    for _ in 0..2 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(_) => {}
+        }
+    }
+    files_left(path)
+}
+
+fn remove_owned_folder(folder: &Path) -> u64 {
+    match remove_folder(folder) {
+        0 => match std::fs::remove_file(owner_record(folder)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => 1,
+            _ => 0,
+        },
+        left => left,
+    }
+}
+
+fn owner_record(folder: &Path) -> PathBuf {
+    let mut record = folder.as_os_str().to_owned();
+    record.push(PurgeName::OWNER);
+    PathBuf::from(record)
+}
+
+fn write_owner_record(dir: &Path, name: PurgeName) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    let path = dir.join(name.owner_name());
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let written = file
+        .try_lock()
+        .map_err(std::io::Error::from)
+        .and_then(|()| file.write_all(name.folder_name().as_bytes()))
+        // The record must be readable by the purge that recovers it (a umask can leave a
+        // write-only file): otherwise the folder is deleted in place instead of set aside.
+        .and_then(|()| std::fs::File::open(&path).map(drop));
+    if let Err(e) = written {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(file)
+}
+
+fn owns(path: &Path, name: PurgeName) -> std::io::Result<bool> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let expected = name.folder_name();
+    let record = std::fs::File::open(path)?;
+    if record.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    match record.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let mut held = Vec::with_capacity(expected.len() + 1);
+    use std::io::Read;
+    record.take(expected.len() as u64 + 1).read_to_end(&mut held)?;
+    Ok(held == expected.as_bytes())
+}
+
+/// The files under `path`, read without following links; at least 1 when `path` is still there
+/// or can't be read.
+fn files_left(path: &Path) -> u64 {
+    fn count(path: &Path) -> u64 {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Ok(meta) if meta.is_dir() => match std::fs::read_dir(path) {
+                // (an entry that can't be read counts as a file left)
+                Ok(entries) => entries.map(|e| e.map_or(1, |e| count(&e.path()))).sum(),
+                Err(_) => 1,
+            },
+            _ => 1,
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        _ => count(path).max(1),
+    }
+}
+
+struct Unfinished {
+    folders: Vec<PathBuf>,
+    unreadable: u64,
+}
+
+/// How old an ownership record that is still empty must be before it is taken for one a crash
+/// left behind: a writer fills its record at once, under its lock.
+const ABANDONED_RECORD_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn unfinished_purges(dir: &Path) -> std::io::Result<Unfinished> {
+    let mut found = Unfinished { folders: vec![], unreadable: 0 };
+    // (a cache folder removed from outside while the app runs has no earlier purge's folders)
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        // (an entry that can't be read is counted, the others are still listed)
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                found.unreadable += 1;
+                continue;
+            }
+        };
+        let Some(name) = entry.file_name().to_str().and_then(PurgeName::parse_owner) else { continue };
+        match owns(&entry.path(), name) {
+            Ok(true) => found.folders.push(dir.join(name.folder_name())),
+            Ok(false) => remove_abandoned_record(&entry.path()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => found.unreadable += 1,
+        }
+    }
+    Ok(found)
+}
+
+/// Remove an ownership record a crash left empty, between its creation and its write, once it is
+/// old enough to be no writer's (a record that is still being written stays).
+fn remove_abandoned_record(path: &Path) {
+    let abandoned =
+        std::fs::metadata(path).is_ok_and(|m| m.len() == 0 && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ABANDONED_RECORD_AGE));
+    if abandoned {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The name of a pending record: a file in the cache's version folder, present while `kind`'s live
+/// folder is being deleted where it is (its rename was refused) and until every file of it is
+/// gone. While it stands the kind takes no writes and its entries are not indexed, so an
+/// interrupted deletion never leaves an entry that is served; the next open finishes the deletion.
+fn pending_name(kind: Kind) -> String {
+    format!("pending-{}", kind.dir())
+}
+
+/// Whether `kind`'s live folder has a pending record. Any record counts, whatever it holds, and one
+/// that can't be inspected too: the entries of a folder that may be half deleted are never served.
+/// The browser build keeps no disk cache folder, so nothing is pending there.
+#[cfg(not(target_arch = "wasm32"))]
+fn pending(dir: &Path, kind: Kind) -> bool {
+    match std::fs::symlink_metadata(dir.join(pending_name(kind))) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pending(_: &Path, _: Kind) -> bool {
+    false
+}
+
+/// A pending record, held: its file stays locked while the deletion it records runs, which tells
+/// another instance on the folder that it is not over.
+struct Pending {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Pending {
+    /// The folder is gone: the record goes too. `1` when it can't be removed (it would keep the
+    /// folder pending), else `0`.
+    fn finish(self) -> u64 {
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Flush a directory's entries to disk, so that a file created in it survives a crash (best effort).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Write `kind`'s pending record, synced, and hold its lock, before any file of the folder is
+/// deleted.
+fn write_pending(dir: &Path, kind: Kind) -> std::io::Result<Pending> {
+    let path = dir.join(pending_name(kind));
+    // An existing record stands as it is: its content is never read, so it is not truncated.
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+    file.try_lock().map_err(std::io::Error::from)?;
+    file.sync_all()?;
+    sync_dir(dir);
+    Ok(Pending { path, _lock: file })
+}
+
+/// `kind`'s pending record, held by the caller: `None` when there is none, or when another instance
+/// holds it (it is finishing that deletion, which is left to it).
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_pending(dir: &Path, kind: Kind) -> std::io::Result<Option<Pending>> {
+    let path = dir.join(pending_name(kind));
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Pending { path, _lock: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Finish the deletion `kind`'s pending record stands for: delete what is left of its live folder,
+/// and remove the record once nothing is. The files left (`1` when the record can't be read, so the
+/// folder stays pending).
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_pending(dir: &Path, kind: Kind) -> u64 {
+    match lock_pending(dir, kind) {
+        Ok(Some(record)) => match remove_folder(&dir.join(kind.dir())) {
+            0 => record.finish(),
+            left => left,
+        },
+        // (none, or another instance is finishing it)
+        Ok(None) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `kind`'s live folder is gone or set aside: its pending record, if any, describes nothing.
+fn forget_pending(dir: &Path, kind: Kind) {
+    let _ = std::fs::remove_file(dir.join(pending_name(kind)));
+}
+
+/// One sweep of unfinished purges counted in [`Queue::sweeps`] (which [`DiskCache::flush`] waits
+/// for) until it is dropped, however the sweep ends: done, panicked, or never started.
+#[cfg(not(target_arch = "wasm32"))]
+struct Sweeping(Arc<(Mutex<Queue>, Condvar)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Sweeping {
+    fn start(queue: &Arc<(Mutex<Queue>, Condvar)>) -> Sweeping {
+        queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps += 1;
+        Sweeping(queue.clone())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Sweeping {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.0;
+        m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps -= 1;
+        cv.notify_all();
+    }
+}
+
+/// What became of an entry folder in [`DiskCache::set_aside`].
+enum SetAside {
+    Moved(PathBuf),
+    Absent,
+    Refused,
 }
 
 /// FNV-1a 128-bit (content keys).
@@ -724,6 +1128,9 @@ impl DiskCache {
                     jobs: Default::default(),
                     job_bytes: 0,
                     busy: cfg!(not(target_arch = "wasm32")),
+                    sweeps: 0,
+                    purges: 0,
+                    interrupted_drops: vec![],
                     pending_frames: Default::default(),
                     drops: Drops::default(),
                 }),
@@ -734,6 +1141,14 @@ impl DiskCache {
             dropping: Mutex::new(HashMap::new()),
             #[cfg(test)]
             head_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            hook: Mutex::new(None),
+            #[cfg(test)]
+            refuse_renames: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_records: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_threads: AtomicBool::new(false),
         });
         dc.rescan();
         // Shrinking a large cache deletes many files: the writer thread does it.
@@ -744,6 +1159,7 @@ impl DiskCache {
             let weak = Arc::downgrade(&dc);
             let q = dc.queue.clone();
             std::thread::Builder::new().name("ec-disk-cache".into()).spawn(move || writer(weak, q))?;
+            dc.delete_unfinished_purges();
         }
         Ok(dc)
     }
@@ -752,10 +1168,14 @@ impl DiskCache {
         self.dir.parent().unwrap_or(&self.dir)
     }
 
-    /// Rebuild the index from the folder (oldest files first).
+    /// Rebuild the index from the folder (oldest files first). A kind whose folder has a pending
+    /// record is left out: its files are never served, and the open deletes them.
     pub fn rescan(&self) {
         let mut found: Vec<(std::time::SystemTime, Kind, u128, u64)> = vec![];
         for kind in [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane] {
+            if pending(&self.dir, kind) {
+                continue;
+            }
             let Ok(shards) = std::fs::read_dir(self.dir.join(kind.dir())) else { continue };
             for shard in shards.flatten() {
                 let Ok(files) = std::fs::read_dir(shard.path()) else { continue };
@@ -928,15 +1348,197 @@ impl DiskCache {
         }
     }
 
-    /// Delete every entry (Edit ▸ Purge ▸ All Disk Cache / Empty Disk Cache).
-    pub fn clear(&self) {
-        self.flush();
-        if let Ok(mut g) = self.index.lock() {
+    /// Empty the cache at once (Edit ▸ Purge ▸ All Disk Cache / Empty Disk Cache): queued writes
+    /// are dropped, the write in progress is waited for (an eviction or a Reload Footage sweep
+    /// stops early), the index is emptied and the entry folders are set aside, to be deleted by
+    /// [`Purged::delete`]. A folder that can't be set aside is deleted here, before any other
+    /// write or purge can reach it: slow, but only where renames are refused. A pending record
+    /// of it is written first, so a deletion stopped half-way is finished by the next open and
+    /// never served from; nothing is written to the folder meanwhile. Pending
+    /// [`DiskCache::drop_files`] are done: nothing is left to sweep.
+    pub fn clear(&self) -> Purged {
+        let (m, cv) = &*self.queue;
+        let mut q = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.purges += 1;
+        let mut drained_drops = vec![];
+        loop {
+            q.frames.clear();
+            q.frame_bytes = 0;
+            q.job_bytes = 0;
+            for job in std::mem::take(&mut q.jobs) {
+                if let Job::Drop(paths) = job {
+                    drained_drops.push(paths);
+                }
+            }
+            if !q.busy {
+                break;
+            }
+            #[cfg(test)]
+            self.at(At::PurgeWaitsForWrite);
+            q = cv.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        q.pending_frames.clear();
+        let entries = self.index.lock().map(|mut g| {
+            let n = g.len() as u64;
             g.clear();
+            n
+        });
+        let entries = entries.unwrap_or_default();
+        drained_drops.append(&mut q.interrupted_drops);
+        for paths in drained_drops {
+            self.end_drop(&paths);
         }
-        for kind in [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane] {
-            let _ = std::fs::remove_dir_all(self.dir.join(kind.dir()));
+        let (mut folders, mut left) = (vec![], 0);
+        for kind in PurgeName::KINDS {
+            match self.set_aside(kind) {
+                SetAside::Moved(aside) => {
+                    folders.push(aside);
+                    forget_pending(&self.dir, kind);
+                }
+                SetAside::Absent => forget_pending(&self.dir, kind),
+                SetAside::Refused => {
+                    // The record goes down before anything is deleted: a deletion stopped half-way
+                    // leaves entries that the next open leaves out of the index (see `pending`).
+                    let live = self.dir.join(kind.dir());
+                    match write_pending(&self.dir, kind) {
+                        Ok(record) => {
+                            #[cfg(test)]
+                            self.at(At::PurgeDeletesInPlace);
+                            // (files left: the record stands, and the next open finishes them)
+                            left += match remove_folder(&live) {
+                                0 => record.finish(),
+                                n => n,
+                            };
+                        }
+                        // Not deleted without a record: the folder stays, counted as left.
+                        Err(e) => {
+                            log::warn!("disk cache at {}: could not record that {} is being deleted: {e}", self.folder().display(), kind.dir());
+                            left += files_left(&live);
+                        }
+                    }
+                }
+            }
         }
+        match unfinished_purges(&self.dir) {
+            Ok(unfinished) => {
+                folders.extend(unfinished.folders);
+                left += unfinished.unreadable;
+            }
+            Err(e) => {
+                log::warn!("disk cache at {}: an earlier purge's folders could not be listed: {e}", self.folder().display());
+                left += 1;
+            }
+        }
+        folders.sort();
+        folders.dedup();
+        q.purges -= 1;
+        drop(q);
+        cv.notify_all();
+        Purged { folders, entries, left }
+    }
+
+    /// Whether a [`DiskCache::clear`] is under way.
+    fn purging(&self) -> bool {
+        self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).purges > 0
+    }
+
+    fn set_aside(&self, kind: Kind) -> SetAside {
+        static PURGES: AtomicU64 = AtomicU64::new(0);
+        let live = self.dir.join(kind.dir());
+        match std::fs::symlink_metadata(&live) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SetAside::Absent,
+            Err(_) => return SetAside::Refused,
+            Ok(_) => {}
+        }
+        for _ in 0..4 {
+            let name = PurgeName { pid: std::process::id(), n: PURGES.fetch_add(1, Ordering::Relaxed), kind };
+            let aside = self.dir.join(name.folder_name());
+            if std::fs::symlink_metadata(&aside).is_ok() {
+                continue;
+            }
+            let record = match self.write_owner_record(name) {
+                Ok(record) => record,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            };
+            let moved = self.rename(&live, &aside);
+            drop(record);
+            match moved {
+                Ok(()) => return SetAside::Moved(aside),
+                Err(e) => {
+                    let _ = std::fs::remove_file(owner_record(&aside));
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return SetAside::Absent;
+                    }
+                    break;
+                }
+            }
+        }
+        SetAside::Refused
+    }
+
+    fn write_owner_record(&self, name: PurgeName) -> std::io::Result<std::fs::File> {
+        #[cfg(test)]
+        if self.refuse_records.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("records refused (test)"));
+        }
+        write_owner_record(&self.dir, name)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.refuse_renames.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("renames refused (test)"));
+        }
+        std::fs::rename(from, to)
+    }
+
+    /// Delete, on a thread of their own, the folders a purge left unfinished (the app closed
+    /// while they were deleted), and finish the folders a pending record stands for (a purge
+    /// deleting in place was stopped: see [`pending_name`]). The live entries of other kinds stay.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn delete_unfinished_purges(&self) {
+        let folders = match unfinished_purges(&self.dir) {
+            Ok(unfinished) => {
+                if unfinished.unreadable > 0 {
+                    log::warn!("disk cache at {}: {} purge ownership records could not be read", self.folder().display(), unfinished.unreadable);
+                }
+                unfinished.folders
+            }
+            Err(e) => {
+                log::warn!("disk cache at {}: an unfinished purge could not be looked for: {e}", self.folder().display());
+                return;
+            }
+        };
+        let records: Vec<Kind> = PurgeName::KINDS.into_iter().filter(|kind| pending(&self.dir, *kind)).collect();
+        if folders.is_empty() && records.is_empty() {
+            return;
+        }
+        let sweeping = Sweeping::start(&self.queue);
+        let folder = self.folder().to_path_buf();
+        let dir = self.dir.clone();
+        let sweep = move || {
+            let mut left: u64 = folders.iter().map(|f| remove_owned_folder(f)).sum();
+            for kind in records {
+                left += finish_pending(&dir, kind);
+            }
+            if left > 0 {
+                log::warn!("disk cache at {}: {left} files of an unfinished purge could not be deleted", folder.display());
+            }
+            drop(sweeping);
+        };
+        if let Err(e) = self.spawn_sweep(sweep) {
+            log::warn!("disk cache at {}: an unfinished purge stays until the next start: {e}", self.folder().display());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_sweep(&self, sweep: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.refuse_threads.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("threads refused (test)"));
+        }
+        std::thread::Builder::new().name("ec-disk-cache-purge".into()).spawn(sweep).map(drop)
     }
 
     /// Wait until queued writes are on disk.
@@ -950,7 +1552,7 @@ impl DiskCache {
             q.frames.clear();
             q.pending_frames.clear();
         }
-        while !q.is_empty() || q.busy {
+        while !q.is_empty() || q.busy || q.sweeps > 0 {
             q = match cv.wait(q) {
                 Ok(q) => q,
                 Err(_) => return,
@@ -1120,7 +1722,8 @@ impl DiskCache {
 
     /// Write an entry now (atomic rename), then evict down to the limit.
     fn write_format(&self, kind: Kind, key: u128, format: u8, payload: &[u8]) {
-        if self.contains(kind, key) {
+        // (a folder being deleted takes nothing new: see `pending_name`)
+        if self.contains(kind, key) || pending(&self.dir, kind) {
             return;
         }
         let path = self.path(kind, key);
@@ -1140,7 +1743,10 @@ impl DiskCache {
         self.evict_to(self.limit_bytes().saturating_sub(data.len() as u64));
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!("{key:032x}.tmp.{}.{n}", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, &data).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let written = std::fs::write(&tmp, &data);
+        #[cfg(test)]
+        self.at(At::WriteBeforePublish);
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
             let _ = std::fs::remove_file(&tmp);
             self.write_failed(&e);
             return;
@@ -1170,6 +1776,9 @@ impl DiskCache {
             Err(_) => return,
         };
         for (kind, key) in victims {
+            if self.purging() {
+                break;
+            }
             let _ = std::fs::remove_file(self.path(kind, key));
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }
@@ -1255,16 +1864,33 @@ impl DiskCache {
     }
 
     /// The writer's part of [`DiskCache::drop_files`]: delete the entries made of `paths`, then
-    /// end their drop.
+    /// end their drop. A purge under way stops it, and the purge ends the drop
+    /// ([`DiskCache::clear`]).
     fn sweep(&self, paths: &[Arc<str>]) {
         let set: std::collections::HashSet<&str> = paths.iter().map(|p| &**p).collect();
         for kind in [Kind::Frame, Kind::Layer, Kind::Plane] {
             for key in self.keys(kind) {
+                #[cfg(test)]
+                self.at(At::SweepEntry);
+                let mut q = self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if q.purges > 0 {
+                    q.interrupted_drops.push(paths.to_vec());
+                    drop(q);
+                    #[cfg(test)]
+                    self.at(At::SweepStopped);
+                    return;
+                }
+                drop(q);
                 if self.entry_files(kind, key).is_some_and(|f| f.files().iter().any(|f| set.contains(&*f.path))) {
                     self.discard(kind, key);
                 }
             }
         }
+        self.end_drop(paths);
+    }
+
+    /// One drop of each of `paths` is done.
+    fn end_drop(&self, paths: &[Arc<str>]) {
         let mut d = self.dropping.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for p in paths {
             if let Some(n) = d.get_mut(p) {
@@ -1273,6 +1899,14 @@ impl DiskCache {
                     d.remove(p);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn at(&self, at: At) {
+        let hook = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(at);
         }
     }
 
@@ -1506,7 +2140,7 @@ impl DiskCache {
         // (taken before the pending drops are looked at, as `drops_now` does)
         let since = self.drop_generation();
         // (while files are being dropped, `from` may be made of one: it renders again instead)
-        if !self.contains(Kind::Frame, from) || self.contains(Kind::Frame, to) || self.is_dropping() {
+        if !self.contains(Kind::Frame, from) || self.contains(Kind::Frame, to) || self.is_dropping() || pending(&self.dir, Kind::Frame) {
             return false;
         }
         let (src, dst) = (self.path(Kind::Frame, from), self.path(Kind::Frame, to));
@@ -1536,7 +2170,9 @@ impl DiskCache {
         // the link is refused; one recorded after this queues its sweep behind it, and the sweep
         // then finds `to` in the index.
         let q = self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let published = q.drops.generation == since && std::fs::rename(&tmp, &dst).is_ok();
+        // (a purge that is deleting the folder in place holds this lock, and its record stands
+        // until the folder is gone: nothing is linked into it meanwhile)
+        let published = q.drops.generation == since && !pending(&self.dir, Kind::Frame) && std::fs::rename(&tmp, &dst).is_ok();
         if published && let Ok(mut g) = self.index.lock() {
             g.insert(Kind::Frame, to, bytes);
         }
@@ -1580,7 +2216,9 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
         let job = {
             let Ok(mut g) = m.lock() else { return };
             loop {
-                if let Some(j) = g.pop() {
+                if g.purges == 0
+                    && let Some(j) = g.pop()
+                {
                     g.busy = true;
                     break j;
                 }
@@ -1659,18 +2297,37 @@ pub fn frame_entry(width: u32, height: u32, rgba: &[u8], files: &ReadFiles, virt
     Some(seal_format(Kind::Frame, FORMAT_RGBA8_FILES, &with_files(&files, encode_frame(width, height, rgba))))
 }
 
+/// [`frame_entry`] for a half-float frame (a 32 bpc frame rendered without the HDR step).
+pub fn frame_entry_f16(width: u32, height: u32, rgba: &[u16], files: &ReadFiles, virtual_id: Option<VirtualFileId<'_>>) -> Option<Vec<u8>> {
+    if rgba.len() as u64 != width as u64 * height as u64 * 4 || !frame_f16_fits(rgba.len() / 4) {
+        return None;
+    }
+    let files = EntryFiles::of(files, virtual_id)?;
+    Some(seal_format(Kind::Frame, FORMAT_F16_FILES, &with_files(&files, encode_frame_f16(width, height, rgba))))
+}
+
 /// The frame of a sealed entry's bytes, if its source files are unchanged. `None` when damaged,
 /// of another format, or made of files that changed since: a miss, to be rendered again.
 pub fn read_frame_entry(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<Frame8> {
-    let payload = verify(data, Kind::Frame)?;
-    if data.get(5) != Some(&FORMAT_RGBA8_FILES) {
+    read_entry_of(data, FORMAT_RGBA8_FILES, virtual_id, decode_frame)
+}
+
+/// [`read_frame_entry`] for an entry of [`frame_entry_f16`].
+pub fn read_frame_entry_f16(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<FrameF16> {
+    read_entry_of(data, FORMAT_F16_FILES, virtual_id, decode_frame_f16)
+}
+
+fn read_entry_of<T>(data: &[u8], format: u8, virtual_id: Option<VirtualFileId<'_>>, decode: fn(&[u8]) -> Option<T>) -> Option<T> {
+    // (the format first: an entry of the other format is not checksummed for nothing)
+    if data.get(5) != Some(&format) {
         return None;
     }
+    let payload = verify(data, Kind::Frame)?;
     let (files, pixels) = EntryFiles::decode(payload)?;
     if !files.unchanged(virtual_id) {
         return None;
     }
-    decode_frame(pixels)
+    decode(pixels)
 }
 
 /// A sealed layer-buffer entry with the source files it was made of: what the browser's frame
@@ -1836,6 +2493,12 @@ fn decode_frame(p: &[u8]) -> Option<Frame8> {
 /// may hold: a larger one could never be read back, so it is not compressed or written.
 fn layer_fits(pixels: usize) -> bool {
     pixels.checked_mul(16).is_some_and(|b| b <= MAX_ENTRY_BYTES)
+}
+
+/// Whether a half-float frame of `pixels` pixels (8 bytes each, as planes) is within what a cache
+/// entry may hold: a larger one could never be read back, so it is not compressed or written.
+fn frame_f16_fits(pixels: usize) -> bool {
+    pixels.checked_mul(8).is_some_and(|b| b <= MAX_ENTRY_BYTES)
 }
 
 /// Half floats with their low and high bytes in planes (per channel), then LZ4: the high bytes
@@ -2044,7 +2707,7 @@ fn decode_layer(p: &[u8]) -> Option<Buf> {
 // ---------------------------------------------------------------- content keys
 
 /// Bump when rendering changes in a way that makes old disk entries wrong.
-const RENDER_VERSION: &str = "effectcraft-render-8";
+const RENDER_VERSION: &str = "effectcraft-render-11";
 
 /// Feeds the `Debug` form of `v` into the hash, followed by a separator byte.
 fn hash_debug(h: &mut Hash128, v: &impl std::fmt::Debug) {
@@ -2220,6 +2883,26 @@ mod tests {
         assert!(!layer_fits(MAX_ENTRY_BYTES / 16 + 1));
         assert!(!layer_fits(10_000 * 10_000));
         assert!(!layer_fits(usize::MAX));
+    }
+
+    #[test]
+    fn half_float_frames_too_big_to_read_back_are_not_written() {
+        assert!(frame_f16_fits(MAX_ENTRY_BYTES / 8));
+        assert!(!frame_f16_fits(MAX_ENTRY_BYTES / 8 + 1));
+        assert!(!frame_f16_fits(usize::MAX));
+    }
+
+    #[test]
+    fn an_entry_of_the_other_frame_format_is_a_miss() {
+        let files = ReadFiles::default();
+        let px = [0x3c00u16; 4 * 4];
+        let f16 = frame_entry_f16(2, 2, &px, &files, None).unwrap();
+        assert!(read_frame_entry(&f16, None).is_none());
+        assert_eq!(read_frame_entry_f16(&f16, None).unwrap().rgba, px);
+        let rgba = [7u8; 16];
+        let b = frame_entry(2, 2, &rgba, &files, None).unwrap();
+        assert!(read_frame_entry_f16(&b, None).is_none());
+        assert_eq!(read_frame_entry(&b, None).unwrap().rgba, rgba);
     }
 
     #[test]
@@ -2787,6 +3470,9 @@ mod tests {
             jobs: Default::default(),
             job_bytes: 0,
             busy: true,
+            sweeps: 0,
+            purges: 0,
+            interrupted_drops: vec![],
             pending_frames: Default::default(),
             drops: Drops::default(),
         };
@@ -2824,6 +3510,26 @@ mod tests {
         assert!((0..300).all(|k| dc.contains(Kind::Frame, k)), "every frame written");
     }
 
+    // Renderer 7 could store a blend of the wrong pictures for a sparse MPEG
+    // program stream. The file stamp and the requested indices have not changed.
+    #[test]
+    fn old_mpeg_blends_are_not_reused_after_restart() {
+        let blend = 42;
+        let mut old = Hash128::default();
+        old.write(LAYER_ENTRY_VERSION);
+        old.write(b"effectcraft-render-7");
+        old.write_u64(blend);
+        let previous_key = old.finish();
+        let dir = tmpdir("previous-mpeg-blend");
+        {
+            let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+            cache.put_layer_now(previous_key, &buf(1, 8, 8), &ReadFiles::default());
+        }
+        let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+        assert!(cache.get_layer(previous_key, None).is_some());
+        assert!(cache.get_layer(layer_disk_key(blend), None).is_none());
+    }
+
     #[test]
     fn previous_renderer_frames_are_not_reused() {
         use effectcraft_project::{Comp, ItemKind, Project};
@@ -2833,7 +3539,7 @@ mod tests {
         let comp = Comp::new(2, 2, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
         let id = project.add_item("Cached composition", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
         let key = frame_key(comp_content_key(&project, id), 0, 1000, 0);
-        let previous_key = frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-5"), 0, 1000, 0);
+        let previous_key = frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-10"), 0, 1000, 0);
         let dir = tmpdir("previous-renderer");
         {
             let cache = DiskCache::open(&dir, 1 << 30).unwrap();
@@ -2858,7 +3564,7 @@ mod tests {
         assert_eq!(dc.stats().entries, 2);
         assert!(dc.contains(Kind::Layer, 1) && dc.contains(Kind::Frame, 2));
         assert_eq!(dc.get_frame(2, None).map(|f| f.0).unwrap().rgba, vec![9; 16]);
-        dc.clear();
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
         assert_eq!(dc.stats().entries, 0);
         assert!(dc.get_frame(2, None).map(|f| f.0).is_none());
         let again = DiskCache::open(&dir, 1 << 30).unwrap();
@@ -3456,5 +4162,721 @@ mod tests {
         assert!(dc.pays_off(eight_mb, 20_000));
         drop(dc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files in the cache's version folder: the live entry folders' and the set-aside ones'.
+    fn files_in(dc: &DiskCache) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(meta) = std::fs::symlink_metadata(p) else { return };
+            if !meta.is_dir() {
+                out.push(p.to_path_buf());
+                return;
+            }
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                walk(&e.path(), out);
+            }
+        }
+        let (mut live, mut aside) = (vec![], vec![]);
+        for e in std::fs::read_dir(&dc.dir).unwrap().flatten() {
+            if e.file_name().to_str().and_then(PurgeName::parse_owner).is_some() || e.file_name().to_str().is_some_and(|n| n.starts_with("pending-")) {
+                continue;
+            }
+            let purged = e.file_name().to_str().and_then(PurgeName::parse).is_some();
+            walk(&e.path(), if purged { &mut aside } else { &mut live });
+        }
+        (live, aside)
+    }
+
+    fn records_in(dc: &DiskCache) -> Vec<String> {
+        let mut records: Vec<String> = std::fs::read_dir(&dc.dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().filter(|n| PurgeName::parse_owner(n).is_some()).map(str::to_owned))
+            .collect();
+        records.sort();
+        records
+    }
+
+    fn put_frames(dc: &DiskCache, keys: std::ops::Range<u128>) {
+        for key in keys {
+            dc.put_frame_now(key, 1, 1, &[key as u8; 4], &ReadFiles::default());
+            dc.put_layer_now(key, &buf(key as u32, 2, 2), &ReadFiles::default());
+        }
+    }
+
+    /// Purging sets the entries aside at once (an empty index, no entry left in the live
+    /// folders) and `delete` removes them folder by folder, reporting progress in folders (the
+    /// frames and layers folders, two here, for the ten entries the cache held), with nothing left
+    /// behind.
+    #[test]
+    fn clear_sets_the_entries_aside_and_delete_removes_them() {
+        let dc = DiskCache::open(tmpdir("purge"), 1 << 30).unwrap();
+        put_frames(&dc, 0..5);
+        let purged = dc.clear();
+        assert_eq!((dc.stats().entries, purged.entries()), (0, 10));
+        let (live, aside) = files_in(&dc);
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(aside.len(), 10);
+        let mut seen = vec![];
+        assert_eq!(
+            purged.delete(|done, total| {
+                seen.push((done, total));
+                true
+            }),
+            Some(0)
+        );
+        assert_eq!(seen.last(), Some(&(2, 2)), "the frames and layers folders");
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(std::fs::read_dir(&dc.dir).unwrap().next().is_none(), "the set-aside folders are gone too");
+        put_frames(&dc, 7..8);
+        assert_eq!(dc.get_frame(7, None).map(|f| f.0.rgba), Some(vec![7; 4]), "the cache keeps working");
+    }
+
+    /// A purge while the writer is publishing an entry and more writes and a Reload Footage drop
+    /// are queued: the queued writes are dropped, never written after it, the drop is done
+    /// (nothing is left to sweep), and the purge waits for the entry in progress, then sets it
+    /// aside with the rest: it neither survives the purge nor stays in the index without its file.
+    #[test]
+    fn a_purge_drops_queued_writes_and_waits_for_the_one_in_progress() {
+        let dc = DiskCache::open(tmpdir("purge-writing"), 1 << 30).unwrap();
+        put_frames(&dc, 10..12);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (reached, at) = std::sync::mpsc::channel();
+        *dc.hook.lock().unwrap() = Some(Arc::new(move |point| {
+            reached.send(point).unwrap();
+            if point == At::WriteBeforePublish {
+                wait.lock().unwrap().recv().unwrap();
+            }
+        }));
+        let since = dc.drop_generation();
+        assert!(dc.put_frame(1, 1, 1, &[1; 4], &ReadFiles::default(), None, since));
+        assert_eq!(at.recv().unwrap(), At::WriteBeforePublish);
+        for key in 2..6 {
+            assert!(dc.put_frame(key, 1, 1, &[1; 4], &ReadFiles::default(), None, since));
+        }
+        dc.drop_files(["/footage/a.png"]);
+        assert!(dc.is_dropping());
+        let purge = {
+            let dc = dc.clone();
+            std::thread::spawn(move || dc.clear())
+        };
+        assert_eq!(at.recv().unwrap(), At::PurgeWaitsForWrite, "the purge waits for the write");
+        assert!(dc.is_dropping(), "the drop stays pending until the index is emptied");
+        go.send(()).unwrap();
+        let purged = purge.join().unwrap();
+        *dc.hook.lock().unwrap() = None;
+        dc.flush();
+        assert!(!dc.is_dropping(), "the drop is done");
+        assert_eq!((dc.stats().entries, purged.entries()), (0, 5), "the write in progress went with the purge");
+        assert!(!dc.contains(Kind::Frame, 1) && dc.get_frame(1, None).is_none());
+        assert!((2..6).all(|key| !dc.frame_pending(key) && !dc.contains(Kind::Frame, key)));
+        assert!(files_in(&dc).0.is_empty(), "no queued write landed after the purge");
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// A file system that refuses the rename: the entries are deleted where they are before
+    /// `clear` returns, so nothing hands a live folder to a later deletion. A write queued while
+    /// the purge deletes lands after it and reads back, a second purge empties the cache again,
+    /// and a reopened cache finds only what was written since, its index matching its files.
+    #[test]
+    fn a_purge_whose_rename_fails_deletes_in_place_before_it_returns() {
+        let dir = tmpdir("purge-no-rename");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.refuse_renames.store(true, Ordering::Relaxed);
+        put_frames(&dc, 0..3);
+        let queued: Arc<Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
+        let since = dc.drop_generation();
+        *dc.hook.lock().unwrap() = Some(Arc::new({
+            let (dc, queued) = (Arc::downgrade(&dc), queued.clone());
+            move |point| {
+                if point == At::PurgeDeletesInPlace
+                    && let Some(dc) = dc.upgrade()
+                {
+                    queued
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(|| std::thread::spawn(move || dc.put_frame(7, 1, 1, &[7; 4], &ReadFiles::default(), None, since)));
+                }
+            }
+        }));
+        let purged = dc.clear();
+        assert!(purged.is_empty(), "nothing is left to delete later");
+        let (live, aside) = files_in(&dc);
+        // The write queued meanwhile may already be publishing when clear returns: its
+        // temporary file beside the final path is that write landing, not a purged entry
+        // left behind (#5161).
+        let queued_path = dc.path(Kind::Frame, 7);
+        let publishing =
+            |f: &PathBuf| f.parent() == queued_path.parent() && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{:032x}.tmp.", 7)));
+        assert!(
+            aside.is_empty() && live.iter().all(|f| *f == queued_path || publishing(f)),
+            "{live:?}: deleted before clear returned, but for the write queued meanwhile"
+        );
+        assert_eq!(purged.delete(|_, _| false), Some(0));
+        *dc.hook.lock().unwrap() = None;
+        assert!(queued.lock().unwrap().take().unwrap().join().unwrap());
+        dc.flush();
+        assert_eq!(dc.get_frame(7, None).map(|f| f.0.rgba), Some(vec![7; 4]), "the write queued meanwhile landed after the purge");
+        assert_eq!(files_in(&dc).0.len(), dc.stats().entries);
+        let second = dc.clear();
+        assert_eq!((second.entries(), second.is_empty()), (1, true));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        put_frames(&dc, 20..21);
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert_eq!((dc.stats().entries, files_in(&dc).0.len()), (2, 2), "only what was written since the purges");
+        assert_eq!(dc.get_frame(20, None).map(|f| f.0.rgba), Some(vec![20; 4]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A purge deleting in place (its rename refused) is stopped before it deletes anything, as
+    /// when the app quits: the frames stay on disk. The next open serves none of them, finishes
+    /// deleting them, and removes their record with them; what is written afterwards is kept
+    /// across a further reopen.
+    #[test]
+    fn a_purge_stopped_while_deleting_in_place_serves_nothing_after_a_reopen() {
+        let dir = tmpdir("purge-stopped-in-place");
+        {
+            let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+            dc.refuse_renames.store(true, Ordering::Relaxed);
+            put_frames(&dc, 0..3);
+            *dc.hook.lock().unwrap() = Some(Arc::new(|point| {
+                if point == At::PurgeDeletesInPlace {
+                    // (stopped here: unwinds without a panic message)
+                    std::panic::resume_unwind(Box::new("stopped"));
+                }
+            }));
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dc.clear()));
+            assert!(stopped.is_err());
+            assert!(!files_in(&dc).0.is_empty(), "the entries it was deleting stay on disk");
+            assert!(dc.dir.join(pending_name(Kind::Frame)).exists(), "its record is on disk");
+        }
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert!((0..3).all(|key| !dc.contains(Kind::Frame, key) && dc.get_frame(key, None).is_none()), "no stale frame is served");
+        assert!(!dc.dir.join(Kind::Frame.dir()).exists(), "the open finished the deletion");
+        assert!(!dc.dir.join(pending_name(Kind::Frame)).exists(), "the record went with the folder");
+        put_frames(&dc, 9..10);
+        assert_eq!(dc.get_frame(9, None).map(|f| f.0.rgba), Some(vec![9; 4]), "the cache takes writes again");
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert_eq!(dc.get_frame(9, None).map(|f| f.0.rgba), Some(vec![9; 4]), "a later open keeps what was written after");
+        assert!(!dc.dir.join(pending_name(Kind::Frame)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a kind's record stands, nothing is written to that kind and nothing it holds is
+    /// served; the other kinds work as usual. Once the open that finds the record deletes the
+    /// folder, writes to the kind come back.
+    #[test]
+    fn a_pending_kind_takes_no_writes_until_its_folder_is_gone() {
+        let dir = tmpdir("pending-no-writes");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let record = write_pending(&dc.dir, Kind::Frame).unwrap();
+        dc.put_frame_now(5, 1, 1, &[5; 4], &ReadFiles::default());
+        dc.put_layer_now(5, &buf(5, 2, 2), &ReadFiles::default());
+        assert!(!dc.contains(Kind::Frame, 5) && dc.get_frame(5, None).is_none(), "no frame is written while pending");
+        assert!(!dc.path(Kind::Frame, 5).exists());
+        assert!(dc.get_layer(5, None).is_some(), "the other kinds are unaffected");
+        drop(record);
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert!(!dc.dir.join(pending_name(Kind::Frame)).exists(), "the open found the folder gone and removed the record");
+        dc.put_frame_now(5, 1, 1, &[5; 4], &ReadFiles::default());
+        assert_eq!(dc.get_frame(5, None).map(|f| f.0.rgba), Some(vec![5; 4]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two purges at once: a second one while the first is deleting gets folders of its own, and
+    /// both finish whichever ends first.
+    #[test]
+    fn two_purges_at_once_each_delete_their_own_folders() {
+        let dc = DiskCache::open(tmpdir("purge-twice"), 1 << 30).unwrap();
+        put_frames(&dc, 0..3);
+        let first = dc.clear();
+        let mut second = None;
+        assert_eq!(
+            first.delete(|done, _| {
+                if done == 1 {
+                    put_frames(&dc, 3..6);
+                    let purged = dc.clear();
+                    assert_eq!(purged.entries(), 6);
+                    assert_eq!(purged.delete(|_, _| true), Some(0));
+                    second = Some(());
+                }
+                true
+            }),
+            Some(0)
+        );
+        assert!(second.is_some());
+        assert_eq!(dc.stats().entries, 0);
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// The app closing half-way through a purge: what is left is deleted when a cache next opens
+    /// on the folder, and only that: entries written since stay.
+    #[test]
+    fn a_purge_left_unfinished_is_deleted_at_the_next_open() {
+        let dir = tmpdir("purge-unfinished");
+        {
+            let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+            put_frames(&dc, 0..4);
+            let purged = dc.clear();
+            assert_eq!(purged.delete(|done, _| done < 1), None, "stopped half-way");
+            assert!(!files_in(&dc).1.is_empty());
+            put_frames(&dc, 9..10);
+        }
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        assert!(files_in(&dc).1.is_empty(), "the unfinished purge is gone");
+        assert_eq!(dc.stats().entries, 2, "the entries written since stay");
+        assert_eq!(dc.get_frame(9, None).map(|f| f.0.rgba), Some(vec![9; 4]));
+    }
+
+    /// Another instance on the same folder: one opening while this one deletes a purge deletes
+    /// what is left of it too (both finish), and keeps the live entries; one purging empties this
+    /// one's entries, which then miss.
+    #[test]
+    fn another_instance_on_the_folder_shares_the_purge() {
+        let dir = tmpdir("purge-shared");
+        let a = DiskCache::open(&dir, 1 << 30).unwrap();
+        put_frames(&a, 0..4);
+        let purged = a.clear();
+        put_frames(&a, 9..10);
+        let mut b = None;
+        assert_eq!(
+            purged.delete(|done, _| {
+                if done == 1 {
+                    let other = DiskCache::open(&dir, 1 << 30).unwrap();
+                    other.flush();
+                    b = Some(other);
+                }
+                true
+            }),
+            Some(0)
+        );
+        let b = b.unwrap();
+        assert!(files_in(&a).1.is_empty());
+        assert_eq!(b.stats().entries, 2, "the live entries stay");
+        assert_eq!(b.clear().delete(|_, _| true), Some(0));
+        assert!(a.get_frame(9, None).is_none() && !a.contains(Kind::Frame, 9), "a's entry misses once b purged it");
+        assert_eq!(files_in(&a), (vec![], vec![]));
+    }
+
+    /// A purge deletes only the cache's own files: a link inside an entry folder, an entry folder
+    /// that is a link, and a set-aside folder that is a link are removed, never followed, and
+    /// other files in the cache's folder stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_never_follows_a_link_out_of_the_cache() {
+        use std::os::unix::fs::symlink;
+        let root = tmpdir("purge-links");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        for f in ["keep.ecc", "sub/keep.ecc"] {
+            std::fs::write(outside.join(f), b"mine").unwrap();
+        }
+        let dc = DiskCache::open(root.join("cache"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        let shard = dc.path(Kind::Frame, 0).parent().unwrap().to_path_buf();
+        symlink(&outside, shard.join("linked-folder")).unwrap();
+        symlink(outside.join("keep.ecc"), shard.join(format!("{:032x}.ecc", 0xabcu128))).unwrap();
+        symlink(&outside, dc.dir.join(Kind::Matte.dir())).unwrap();
+        let planted = PurgeName { pid: 0, n: 0, kind: Kind::Frame };
+        symlink(&outside, dc.dir.join(planted.folder_name())).unwrap();
+        write_owner_record(&dc.dir, planted).unwrap();
+        std::fs::write(dc.dir.join("notes.txt"), b"mine").unwrap();
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        drop(dc);
+        let dc = DiskCache::open(root.join("cache"), 1 << 30).unwrap();
+        dc.flush();
+        for f in ["keep.ecc", "sub/keep.ecc"] {
+            assert_eq!(std::fs::read(outside.join(f)).unwrap(), b"mine", "{f}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&dc.dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["notes.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A purge while a Reload Footage sweep over many entries is under way: the sweep stops at
+    /// the next entry (what it would delete goes with the purge), the purge returns without
+    /// waiting for the rest, a write queued while it waits is never taken, and the drop ends.
+    #[test]
+    fn a_purge_stops_a_reload_footage_sweep_and_ends_its_drop() {
+        let dc = DiskCache::open(tmpdir("purge-sweeping"), 1 << 30).unwrap();
+        put_frames(&dc, 0..50);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (reached, at) = std::sync::mpsc::channel();
+        let first = AtomicBool::new(true);
+        let pending_when_stopped = Arc::new(AtomicBool::new(false));
+        *dc.hook.lock().unwrap() = Some(Arc::new({
+            let (dc, pending) = (Arc::downgrade(&dc), pending_when_stopped.clone());
+            move |point| {
+                let _ = reached.send(point);
+                if point == At::SweepEntry && first.swap(false, Ordering::Relaxed) {
+                    wait.lock().unwrap().recv().unwrap();
+                }
+                if point == At::SweepStopped
+                    && let Some(dc) = dc.upgrade()
+                {
+                    pending.store(dc.is_dropping(), Ordering::Relaxed);
+                }
+            }
+        }));
+        dc.drop_files(["/footage/a.png"]);
+        assert_eq!(at.recv().unwrap(), At::SweepEntry);
+        let purge = {
+            let dc = dc.clone();
+            std::thread::spawn(move || dc.clear())
+        };
+        assert_eq!(at.recv().unwrap(), At::PurgeWaitsForWrite);
+        let since = dc.drop_generation();
+        assert!(dc.put_frame(99, 1, 1, &[1; 4], &ReadFiles::default(), None, since));
+        go.send(()).unwrap();
+        let purged = purge.join().unwrap();
+        *dc.hook.lock().unwrap() = None;
+        assert_eq!(at.try_iter().filter(|p| *p == At::SweepEntry).count(), 0, "the sweep stopped at the next entry");
+        dc.flush();
+        assert!(pending_when_stopped.load(Ordering::Relaxed), "the stopped sweep's drop stays pending until the index is empty");
+        assert!(!dc.is_dropping(), "the drop is done");
+        assert_eq!((purged.entries(), dc.stats().entries), (100, 0));
+        assert!(!dc.contains(Kind::Frame, 99) && files_in(&dc).0.is_empty(), "the write queued during the purge was never taken");
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+    }
+
+    #[test]
+    fn only_folders_a_purge_owns_are_deleted_at_open_or_by_a_purge() {
+        let dir = tmpdir("purge-names");
+        let version = dir.join(VERSION);
+        let leftover = {
+            let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+            put_frames(&dc, 0..2);
+            assert_eq!(dc.clear().delete(|_, _| false), None);
+            records_in(&dc)
+        };
+        assert_eq!(leftover.len(), 2, "a cancelled purge leaves the frames and layers folders");
+        let ours = PurgeName { pid: 12, n: 3, kind: Kind::Frame };
+        let forged = PurgeName { pid: 13, n: 3, kind: Kind::Layer };
+        for name in PurgeName::KINDS.map(|kind| PurgeName { pid: u32::MAX, n: u64::MAX, kind }).into_iter().chain([ours]) {
+            assert_eq!(PurgeName::parse(&name.folder_name()), Some(name));
+        }
+        let near_misses = [
+            "purged-project-backup",
+            "purged-12-3-frames-old",
+            "purged-12-3-frames.bak",
+            "purged-012-3-frames",
+            "purged-+12-3-frames",
+            "purged-15-3-Frames",
+            "purged-12-3-segs",
+            "purged--3-frames",
+            "purged-12-3-",
+            "purged-12-frames",
+            "Purged-16-3-frames",
+            "purged-4294967296-3-frames",
+        ];
+        for name in near_misses {
+            assert!(PurgeName::parse(name).is_none(), "{name}");
+        }
+        let (ours, forged) = (ours.folder_name(), forged.folder_name());
+        let users: Vec<&str> = near_misses.into_iter().chain([ours.as_str(), forged.as_str()]).collect();
+        for name in &users {
+            std::fs::create_dir_all(version.join(name).join("inner")).unwrap();
+            std::fs::write(version.join(name).join("inner").join("keep.txt"), b"mine").unwrap();
+        }
+        std::fs::write(version.join(format!("{forged}.owner")), b"purged-13-3-frames").unwrap();
+        let keeps = |when: &str| {
+            for name in &users {
+                assert_eq!(std::fs::read(version.join(name).join("inner").join("keep.txt")).unwrap(), b"mine", "{name} {when}");
+            }
+        };
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        keeps("after the cache opened");
+        for record in &leftover {
+            let folder = record.strip_suffix(".owner").unwrap();
+            assert!(!version.join(folder).exists() && !version.join(record).exists(), "the cancelled purge's {folder} is deleted");
+        }
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        keeps("after a purge");
+        assert_eq!(records_in(&dc), [format!("{forged}.owner")], "only the forged record, which owns nothing, stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No thread can be started to delete an unfinished purge: it stays for the next start, and
+    /// `flush` still returns.
+    #[test]
+    fn flush_returns_when_no_thread_can_delete_an_unfinished_purge() {
+        let dc = DiskCache::open(tmpdir("purge-no-thread"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        let aside = dc.dir.join(name.folder_name());
+        std::fs::create_dir_all(&aside).unwrap();
+        write_owner_record(&dc.dir, name).unwrap();
+        assert_eq!(unfinished_purges(&dc.dir).unwrap().folders, std::slice::from_ref(&aside));
+        dc.refuse_threads.store(true, Ordering::Relaxed);
+        dc.delete_unfinished_purges();
+        let (done, flushed) = std::sync::mpsc::channel();
+        let flushing = dc.clone();
+        std::thread::spawn(move || {
+            flushing.flush();
+            let _ = done.send(());
+        });
+        flushed.recv_timeout(std::time::Duration::from_secs(30)).expect("flush returns");
+        assert!(aside.exists(), "left for the next start");
+    }
+
+    /// Files a purge can't delete are counted, not reported as deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_counts_the_files_it_could_not_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-locked"), 1 << 30).unwrap();
+        put_frames(&dc, 0..1);
+        let shard = dc.path(Kind::Frame, 0).parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(shard.join("probe"), b"").is_ok() {
+            return;
+        }
+        let purged = dc.clear();
+        let aside = files_in(&dc).1;
+        assert_eq!(purged.delete(|_, _| true), Some(1), "the frame in the read-only folder is left");
+        assert_eq!(files_in(&dc).1.len(), 1);
+        for f in aside {
+            if let Some(p) = f.parent() {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A purge cancelled before it deletes the folders it set aside still reports the files it
+    /// already could not delete (an ownership record it could not read, counted by `clear`).
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_purge_keeps_the_count_of_files_it_could_not_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-cancel-count"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        drop(write_owner_record(&dc.dir, name).unwrap());
+        let record = dc.dir.join(name.owner_name());
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&record).is_ok() {
+            return;
+        }
+        let purged = dc.clear();
+        assert_eq!(purged.delete_counted(|_, _| false), Err(1), "stopped before any folder: the record is still counted");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A cache folder removed from outside while the app runs: nothing is set aside, and a purge
+    /// has no file to report (it is not a failure).
+    #[test]
+    fn a_purge_of_a_cache_folder_removed_from_outside_leaves_nothing() {
+        let dc = DiskCache::open(tmpdir("purge-folder-gone"), 1 << 30).unwrap();
+        std::fs::remove_dir_all(&dc.dir).unwrap();
+        let purged = dc.clear();
+        assert!(purged.is_empty());
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+    }
+
+    /// A record a crash left empty is removed once it is old; one just created, which a writer
+    /// may still be filling, stays.
+    #[test]
+    fn an_empty_record_left_by_a_crash_is_removed_once_old() {
+        let dc = DiskCache::open(tmpdir("purge-empty-record"), 1 << 30).unwrap();
+        let old = dc.dir.join(PurgeName { pid: 1, n: 1, kind: Kind::Frame }.owner_name());
+        let fresh = dc.dir.join(PurgeName { pid: 1, n: 2, kind: Kind::Frame }.owner_name());
+        std::fs::File::create(&old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        std::fs::File::create(&fresh).unwrap();
+        let _ = unfinished_purges(&dc.dir).unwrap();
+        assert!(!old.exists(), "an old empty record is removed");
+        assert!(fresh.exists(), "a new empty record may still be written");
+    }
+
+    /// An entry folder that can't even be looked at (its parent can't be searched) is not
+    /// reported as purged: it counts as left.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_counts_an_entry_folder_it_cannot_reach() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-unreachable"), 1 << 30).unwrap();
+        put_frames(&dc, 0..1);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if std::fs::symlink_metadata(dc.dir.join(Kind::Frame.dir())).is_ok() {
+            std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let purged = dc.clear();
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(purged.delete(|_, _| true), Some(PurgeName::KINDS.len() as u64), "every entry folder is unreachable");
+        assert_eq!(files_in(&dc).0.len(), 2, "the frame and the layer are still there");
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A purge that was cancelled is finished by the next purge, which picks up its set-aside
+    /// folders.
+    #[test]
+    fn the_next_purge_finishes_a_cancelled_one() {
+        let dc = DiskCache::open(tmpdir("purge-retry"), 1 << 30).unwrap();
+        put_frames(&dc, 0..3);
+        assert_eq!(dc.clear().delete(|_, _| false), None, "cancelled before the first folder");
+        assert_eq!(files_in(&dc).1.len(), 6);
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// Two deletions of the same set-aside folders at the same time (two purges, or a purge and
+    /// the sweep at open) both finish, with nothing reported left.
+    #[test]
+    fn two_deletions_of_one_folder_meet_harmlessly() {
+        let dc = DiskCache::open(tmpdir("purge-meet"), 1 << 30).unwrap();
+        put_frames(&dc, 0..200);
+        let (first, second) = (dc.clear(), dc.clear());
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let run = |purged: Purged| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                purged.delete(|_, _| true)
+            })
+        };
+        let (a, b) = (run(first), run(second));
+        assert_eq!((a.join().unwrap(), b.join().unwrap()), (Some(0), Some(0)));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_purge_whose_ownership_record_fails_deletes_in_place_before_it_returns() {
+        let dc = DiskCache::open(tmpdir("purge-no-record"), 1 << 30).unwrap();
+        put_frames(&dc, 0..3);
+        dc.refuse_records.store(true, Ordering::Relaxed);
+        let purged = dc.clear();
+        assert!(purged.is_empty(), "nothing is set aside without its record");
+        assert_eq!(files_in(&dc), (vec![], vec![]), "the files are gone when clear returns");
+        assert!(records_in(&dc).is_empty());
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        dc.refuse_records.store(false, Ordering::Relaxed);
+        put_frames(&dc, 4..5);
+        assert_eq!(dc.get_frame(4, None).map(|f| f.0.rgba), Some(vec![4; 4]), "the cache keeps working");
+    }
+
+    #[test]
+    fn a_recovery_sweep_cannot_remove_an_ownership_record_before_rename() {
+        let dc = DiskCache::open(tmpdir("purge-publishing"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        let record = write_owner_record(&dc.dir, name).unwrap();
+        dc.delete_unfinished_purges();
+        dc.flush();
+        assert!(dc.dir.join(name.owner_name()).exists());
+        let live = dc.dir.join(Kind::Frame.dir());
+        std::fs::create_dir_all(&live).unwrap();
+        let aside = dc.dir.join(name.folder_name());
+        std::fs::rename(live, &aside).unwrap();
+        drop(record);
+        assert_eq!(unfinished_purges(&dc.dir).unwrap().folders, std::slice::from_ref(&aside));
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert!(!aside.exists());
+        assert!(records_in(&dc).is_empty());
+    }
+
+    #[test]
+    fn a_record_whose_folder_is_gone_is_removed_by_the_next_purge() {
+        let dc = DiskCache::open(tmpdir("purge-orphan-record"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        for record in records_in(&dc) {
+            std::fs::remove_dir_all(dc.dir.join(record.strip_suffix(".owner").unwrap())).unwrap();
+        }
+        assert_eq!(records_in(&dc).len(), 2, "the app closed after deleting the folders, before their records");
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert!(records_in(&dc).is_empty());
+        assert!(std::fs::read_dir(&dc.dir).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_keeps_and_counts_a_folder_whose_record_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("purge-unreadable-record");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        let records = records_in(&dc);
+        let (locked, open) = (dc.dir.join(&records[0]), dc.dir.join(&records[1]));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            return;
+        }
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        let kept = dc.dir.join(records[0].strip_suffix(".owner").unwrap());
+        assert!(kept.exists(), "a folder whose record can't be read stays");
+        assert!(!open.exists() && !dc.dir.join(records[1].strip_suffix(".owner").unwrap()).exists(), "the other is deleted");
+        assert_eq!(dc.clear().delete(|_, _| true), Some(1), "the purge says it could not check one");
+        assert!(kept.exists());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(records_in(&dc).is_empty());
+    }
+
+    #[test]
+    fn a_purge_lists_each_folder_once() {
+        let dc = DiskCache::open(tmpdir("purge-once"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        put_frames(&dc, 2..3);
+        let purged = dc.clear();
+        let mut folders = purged.folders.clone();
+        folders.sort();
+        folders.dedup();
+        assert_eq!((purged.folders.len(), folders.len()), (4, 4), "two left unfinished, two moved now");
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(records_in(&dc).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_in_a_folder_it_cannot_list_deletes_what_it_moved_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-unlisted"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        let earlier = files_in(&dc).1;
+        assert_eq!(earlier.len(), 4);
+        put_frames(&dc, 2..5);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&dc.dir).is_ok() {
+            std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let purged = dc.clear();
+        let left = purged.delete(|_, _| true);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (live, mut aside) = files_in(&dc);
+        aside.sort();
+        assert_eq!(left, Some(1), "the folder that could not be listed counts as left");
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(
+            aside,
+            {
+                let mut e = earlier;
+                e.sort();
+                e
+            },
+            "only the earlier purge's files are left"
+        );
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0), "the next purge in a listable folder finishes it");
+        assert_eq!(files_in(&dc), (vec![], vec![]));
     }
 }

@@ -1198,3 +1198,70 @@ fn svg_scene_mapping_render_parity() {
     let d3 = mean_diff(&big, &direct3);
     assert!(d3 < 0.03, "shapes x3 vs SVG x3 mean diff {d3}");
 }
+
+/// Preflight cannot predict an animated scale. The export must notice a
+/// failed draw and failed fallback even on a frame that passed preflight.
+#[test]
+fn strict_export_checks_the_actual_vector_draw_and_movie_fallback() {
+    use effectcraft_engine::render::FootageSource;
+    use effectcraft_project::{Footage, FootageKind, Proxy, render_queue::RenderStatus};
+    use effectcraft_time::Tick;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("original.svg");
+    let movie = tmp.path().join("proxy.mp4");
+    std::fs::write(&file, br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"><rect width="30000" height="30000" fill="red"/></svg>"#)
+        .unwrap();
+    std::fs::write(&movie, b"invalid movie").unwrap();
+    let mut s = effectcraft_host::session();
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    s.footage = pool.clone();
+    let id = s.execute("file.import", json!({"paths":[file],"sequence":false})).unwrap()["items"][0].as_u64().unwrap();
+    let art = effectcraft_media::probe(&file).unwrap();
+    let proxy = Footage {
+        path: movie.to_str().unwrap().into(),
+        kind: FootageKind::Video,
+        width: 64,
+        height: 36,
+        has_video: true,
+        duration: Tick::from_seconds_f64(1.0),
+        ..Default::default()
+    };
+    s.execute("comp.new", json!({"name":"Main","width":32,"height":32,"frameRate":10,"duration":0.1})).unwrap();
+    s.execute("layer.addItem", json!({"comp":"Main","item":id})).unwrap();
+    s.execute("renderQueue.add", json!({"comp":"Main","format":"png","output":tmp.path().join("Main_[#####].png")})).unwrap();
+    let gif = tmp.path().join("Main.gif");
+    s.execute("renderQueue.add", json!({"comp":"Main","format":"gif","output":gif})).unwrap();
+    let comp = s.project.render_queue[0].comp;
+    let queued = s.project.render_queue[0].id;
+    let project = Arc::make_mut(&mut s.project);
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    layer.switches.collapse = true;
+    layer.props.prop_mut("transform/scale").unwrap().set_animated(true, Tick::ZERO);
+    project.item_mut(ItemId(id)).unwrap().proxy = Some(Box::new(Proxy { footage: proxy.clone(), enabled: true }));
+    for item in [queued, s.project.render_queue[1].id] {
+        s.execute("renderQueue.setRenderSettings", json!({"item":item,"proxyUse":"all"})).unwrap();
+    }
+    assert!(pool.vector_frame(ItemId(id), &art, 1.0).is_none());
+    assert!(pool.frame_at(&proxy, Tick::ZERO).is_err());
+    let pngs = || std::fs::read_dir(tmp.path()).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|s| s == "png")).count();
+    s.execute("renderQueue.render", json!({"wait":true,"allowMissing":false})).unwrap();
+    for item in &s.project.render_queue {
+        assert!(matches!(&item.status, RenderStatus::Failed(why) if why.contains("proxy.mp4")), "{:?}", item.status);
+    }
+    assert!(!gif.exists(), "the failed movie must be removed");
+    assert_eq!(pngs(), 0);
+
+    // A second strict attempt must leave a previous deliverable intact.
+    std::fs::write(&gif, b"prior deliverable").unwrap();
+    let movie_item = s.project.render_queue[1].id;
+    s.execute("renderQueue.setRender", json!({"item":movie_item,"render":true})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":true,"allowMissing":false})).unwrap();
+    assert!(matches!(s.project.render_queue[1].status, RenderStatus::Failed(_)));
+    assert_eq!(std::fs::read(&gif).unwrap(), b"prior deliverable");
+    s.execute("renderQueue.setRender", json!({"item":queued,"render":true})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":true,"allowMissing":true})).unwrap();
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Done);
+    assert_eq!(pngs(), 1);
+}

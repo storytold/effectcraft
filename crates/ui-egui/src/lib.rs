@@ -75,7 +75,7 @@ pub use app::{GPU_PREPARING, GpuBuild};
 #[cfg(test)]
 use app::{MAX_PENDING_SHOTS, SCREENSHOT_SETTLE_PASSES, SCREENSHOT_SETTLE_S, SCREENSHOT_TIMEOUT_S};
 pub use clock::AppClock;
-pub use hooks::{DialogDone, FileDialog, Hooks, SystemThemeFn};
+pub use hooks::{ClipboardSvgOffer, ClipboardSvgRead, DialogDone, FileDialog, Hooks, SystemThemeFn};
 pub use state::ShotTarget;
 
 /// The root surface geometry of the last completed (non-discarded) UI pass.
@@ -127,6 +127,8 @@ pub enum Dialog {
     CommandPalette,
     /// Settings (Preferences) on `dialog_state.settings_page`.
     Settings,
+    /// Empty the caches? (`panels::purge_confirm`).
+    PurgeCaches,
     /// Edit ▸ Keyboard Shortcuts.
     Shortcuts,
     /// A generic parameter form for a command (`dialog_state.form`).
@@ -274,6 +276,19 @@ impl Playback {
         let frame = step / self.fps.max(1.0);
         let (Some(a), Some(b)) = (self.shown_at.front(), self.shown_at.back()) else { return false };
         self.shown_at.len() >= 3 && b - a >= (2.0 * frame).max(0.25) && now - b <= 2.0 * frame && self.real_time() == Some(true)
+    }
+}
+
+pub(crate) struct ViewerTexture {
+    pub(crate) handle: egui::TextureHandle,
+    pub(crate) key: FrameKey,
+    pub(crate) minify: usize,
+    pub(crate) render_time: Option<std::time::Duration>,
+}
+
+impl ViewerTexture {
+    pub(crate) fn shown_render_time(&self) -> Option<(FrameKey, std::time::Duration)> {
+        self.render_time.map(|took| (self.key, took))
     }
 }
 
@@ -434,6 +449,8 @@ pub struct EffectcraftApp {
     pub(crate) synthetic: Vec<egui::Event>,
     /// Input from floating panels' own OS windows for the main window's next frame.
     pub(crate) forwarded: ForwardedInput,
+    clipboard_copy_frame: Option<u64>,
+    pending_svg_paste: Option<menus::clipboard::PendingSvgPaste>,
     input_waiters: Vec<InputWaiter>,
     /// Control requests waiting for an offloaded job (`wait: true` in the browser).
     pub(crate) job_waiters: Vec<(control::JobWaiter, Sender<serde_json::Value>)>,
@@ -449,9 +466,8 @@ pub struct EffectcraftApp {
     pub(crate) toast: Option<(String, f64)>,
     /// Error details survive routine notifications and wait for a foreground status to clear.
     pub(crate) error_toasts: std::collections::VecDeque<ErrorToast>,
-    /// Texture of the last CPU frame shown in the viewer, the key it came from and the factor it
-    /// was averaged down by for the magnification (`panels::viewer::minify_factor`).
-    pub(crate) viewer_tex: Option<(egui::TextureHandle, FrameKey, usize)>,
+    /// Texture of the last CPU frame shown in the viewer.
+    pub(crate) viewer_tex: Option<ViewerTexture>,
     /// The frames the other (passive) Composition viewers show, by viewer id.
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.
@@ -461,6 +477,9 @@ pub struct EffectcraftApp {
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
+    /// The measured render time of the frame on screen, taken when it was shown: it stays while
+    /// that frame is on screen, also after the RAM cache drops the frame.
+    pub(crate) viewer_shown_render_time: Option<(FrameKey, std::time::Duration)>,
     /// A Cryptomatte eyedropper probe is being built (one at a time, re-arming included).
     pub(crate) crypto_probe_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Last displayed image (Info panel colour, eyedroppers, histograms). GPU frames and
@@ -520,6 +539,8 @@ pub struct EffectcraftApp {
     pub command_inbox: Option<Receiver<String>>,
     /// Pointer position in comp pixels (Info panel).
     pub(crate) pointer_comp: Option<[f32; 2]>,
+    /// The Type tool's text layouts while the pointer moves ([`panels::viewer_text`]).
+    pub(crate) text_hover: std::cell::RefCell<panels::viewer_text::HoverLayouts>,
     pub(crate) dialog_state: panels::dialogs::DialogState,
     pub integrated_titlebar: bool,
     /// Audio preview while playing (audio clock drives playback).

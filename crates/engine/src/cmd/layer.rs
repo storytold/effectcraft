@@ -10,7 +10,10 @@ use effectcraft_project::{
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut, layer_p, layers_or, layers_p, merge_p, resolve_layer, str_p, unlocked};
+use super::{
+    CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, int_p, item_p, layer_mut, layer_p, layers_or, layers_p, merge_p, resolve_layer, str_p, uint_p,
+    unlocked, whole_u64,
+};
 use crate::{EngineError, Result, Session, cmd};
 
 mod contents;
@@ -97,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Layers",
             [],
             None,
-            "{layers: [id|@id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
+            "{layers: [id|@id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?, keepProperties? (selected property rows stay, except on a layer toggled off)}",
             has_comp,
             select
         ),

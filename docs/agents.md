@@ -139,7 +139,10 @@ A failed checkpoint adds a warning to the tool reply; the edit remains in memory
 call retries. Use `save_project {path}` to a writable location before disconnecting if warned.
 
 Each server has its own folder under `<config directory>/EffectCraft Auto-Save/MCP/` (or
-`<custom Auto-Save folder>/MCP/`). The maximum-version setting applies within that folder.
+`<custom Auto-Save folder>/MCP/`). A session given `--automation-write-root` keeps it under
+`<first write root>/EffectCraft Auto-Save/MCP/` instead, so it writes nothing outside its roots;
+with only `--automation-read-root`, `--autosave` is refused. The maximum-version setting applies
+within that folder.
 `--autosave` enables these checkpoints regardless of the desktop's Auto-Save toggle and interval;
 it reads settings without writing desktop preferences, shortcuts or crash-recovery state.
 `EFFECTCRAFT_CONFIG_DIR` overrides the platform config directory. Session folders are retained
@@ -236,8 +239,16 @@ timeBase: "comp", value: 0}` writes a key at comp 15.3 s (layer 4.8 s), matching
 `prop.get {layer: "A", path: "transform/opacity", time: 15.3}`.
 
 Command params are checked against each command's `params` doc. An unknown key, such as
-`layer.select {"index": 2}`, returns an error that lists the accepted keys (here `layers, add, toggle`)
+`layer.select {"index": 2}`, returns an error that lists the accepted keys (here `layers, add, toggle, keepProperties`)
 instead of being ignored.
+
+A key a command reads as a whole number (a count, an index, a frame or a uid such as `prop`) takes `2` and `2.0`
+alike, so a client that writes every number as a double works. A number written with a decimal point is accepted
+up to 9007199254740991 (2^53 - 1); a larger id, such as a uid, must be written as an integer (without `.0`), because a
+double can no longer tell it from its neighbours. A value the key cannot read, such as
+`2.5` for a count, `-1` for a count that cannot be negative, `"2"` or `true`, is refused with an
+error that names the command and the key, and nothing changes. Layer, comp and other references keep their own rules. `merge` takes text; a number is
+refused the same way.
 
 ### A typical session
 
@@ -264,7 +275,7 @@ Short recipes; every step is one tool call.
 | Inspect a layer | `get_layer {"layer":2,"flat":true}` (every property with its `path`, value, key count) |
 | Check the result | `render_frame {"time":1.5,"max_side":640}`; in bridge mode `screenshot {"panel":"Timeline"}` |
 | Undo a mistake | `undo {}`, or `history {}` then `history {"goto": n}` |
-| Missing media after opening | `execute_command footage.check {"wait":true}` → `{checked, missing, probed}`; then `file.findMissing {"what":"footage"}` |
+| Missing media after opening | `execute_command footage.check {"wait":true}` → `{checked, missing, probed}` (and `errors`: files that are there but can't be read); then `file.findMissing {"what":"footage"}` |
 | Save | `save_project {"path":"out.ecproj"}` |
 
 The desktop app checks footage in the background after every open (a "Checking footage" job in
@@ -420,7 +431,9 @@ build real projects through these interfaces; they are worked examples of everyt
   length). See [footage.md](footage.md).
 * **Colour of footage**: `file.interpretFootage {"items":[id], "preserveRgb":true}` is Interpret
   Footage ▸ Preserve RGB: the file's values unconverted (float EXRs stay linear), for a
-  per-layer OCIO conversion or data passes.
+  per-layer OCIO conversion or data passes. `"toneMapHdr"` is Tone Map HDR to SDR: Rec. 2100 HLG
+  footage (phone HDR video; on when it imports, and when `colorProfile` moves other footage to
+  `rec2100hlg` without it) shown as an SDR display shows it.
 * **OCIO effects**: with Configuration ▸ Custom, `configFile` is a `.ocio` path or the config's
   text; `effect.warning {layer, effect}` says what Effect Controls warns about (a config it
   can't read, a colour space it lacks, transforms that pass colours through) or `null`.
@@ -998,9 +1011,50 @@ effectcraft-cli exec file.exportTimeline '{"comp":"Main","path":"Main.otio","pre
 (`missing` lists media imported as placeholders). `file.exportTimeline` writes Final Cut Pro XML
 (`.xml`, which Premiere Pro opens with File ▸ Import) unless `format` or the extension says
 `fcpxml`, `otio`, `edl`, `aaf` or `omf`; `prerender` (`unsupported` by default, `all`, `none`) controls which
-layers are rendered to ProRes 4444 movies next to the document. It returns `{path, format,
-sequences, videoTracks, audioTracks, clips, prerendered, warnings}`. Native `.prproj` files are
-not read or written.
+layers are rendered to ProRes 4444 movies next to the document. OMF is audio-only and
+skips all picture pre-renders. For video formats, by default a nested composition
+with Essential Properties overrides needs its own movie if video is enabled and it
+overlaps the exported interval through at least one visible instance. If every parent clip
+trims it out or has video off, its sound can still export without a movie.
+A nested composition that preserves its frame rate shows only its own frame samples.
+Each editable movie covers the layer’s in–out span within its composition, including
+frames outside the parent trims. Extending the clip cannot recover frames beyond the
+composition bounds. When `hasTrimmedMedia` is true, check the entire movie before
+sharing it. The completion message also flags those extra frames.
+If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
+On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
+timeline. Move those folders with the document. Older exports can also have loose movies
+beside the timeline. Formats with absolute paths may require you to relink the movies.
+On success, `prerendered` lists the movies for this export. A failed or cancelled
+export can leave unpublished movies in these folders because other projects may
+already refer to them. Check references before deleting any files. A parent movie
+that replaces nested layers must capture every overridden instance visible at
+the exported timeline’s frame times. If its frame rate misses even one of those
+instances, export stops before creating any movies. The check follows trims,
+solo switches and time remapping. The timeline scan and all movie scans
+share a budget of one million frame and candidate layer checks per export.
+Export stops if their combined count exceeds that budget.
+Automation needs write access to the document and its containing folder.
+
+In the browser, a timeline with pre-renders downloads as one ZIP after all required
+movies succeed. Extract the files together. Keep the original source media separately.
+The ZIP includes the timeline and its pre-rendered movies only. Keep the ZIP as
+the saved copy. The command returns the offered download name in `archive`.
+The browser reports `installedInTab: false` and explains why in `warnings`.
+A tab cannot see every save made in another tab, so the export leaves the file
+table untouched. `effectcraft.readFile` at an export path may return an older
+file or no file. Read the extracted ZIP for the exported bytes. An existing timeline
+at the same path stays intact when you download a new ZIP.
+To use a movie in a saved project, import the extracted file.
+The document and movies together can contain up to 256 MiB before packaging.
+Each movie can use only the space left by earlier movies. If a write would
+exceed that limit, encoding stops and the browser offers no partial ZIP.
+For larger exports use the desktop app.
+
+The completed export returns `{path, format, bytes, sequences, videoTracks,
+audioTracks, clips, prerendered, hasTrimmedMedia, warnings, toast}`. Browser
+exports with pre-renders also return `archive` and `installedInTab`. A background
+export initially returns `{job, started}`. Native `.prproj` files are not read or written.
 
 `<comp>` is an id or name, or `-` for the active comp. `<value>` is JSON (`50`, `[960,540]`,
 `"#ff0000"`) or a bare string.

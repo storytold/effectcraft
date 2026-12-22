@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, b_p, has_comp, has_layers, int_p, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p, uint_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -68,7 +68,7 @@ pub(crate) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
 fn steps_param(p: &Value, cmd: &str) -> Result<u64> {
     match p.get("steps").filter(|v| !v.is_null()) {
         None => Ok(1),
-        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
+        Some(v) => super::whole_u64(v).filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
     }
 }
 
@@ -502,6 +502,12 @@ fn paste_properties(s: &mut Session, p: &Value) -> Result<Value> {
     let values = s.state.value_clipboard.clone();
     let keys = s.state.clip_is_keys && !s.state.key_clipboard.is_empty();
     let t = s.time();
+    // The keys' integer parameters are read after the values are pasted: refuse an unreadable one
+    // first, so a refused paste changes nothing.
+    if keys {
+        int_p(p, "frame")?;
+        uint_p(p, "prop")?;
+    }
     // The values and the keys are one step: the keys' paste merges into the values' step.
     let merge = "edit.paste.properties";
     s.history.merge_key = None;
@@ -966,16 +972,6 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory {
         s.layer_cache.clear();
         s.footage.purge();
-    }
-    let mut disk_entries = 0;
-    if disk && let Some(dc) = &s.disk_cache {
-        disk_entries = dc.stats().entries;
-        dc.clear();
-    } else if disk && let Some(h) = &s.storage {
-        // The browser's disk cache (Origin Private File System).
-        disk_entries = h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) as usize;
-    }
-    if matches!(what.as_str(), "all" | "image" | "memory" | "memoryAndDisk") {
         effectcraft_effects::roto::purge();
     }
     // The viewers' RAM preview goes with the memory purges (and the 3D one, whose renders it
@@ -983,8 +979,41 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory || what == "3d" {
         s.events.push(crate::Event::PurgeCaches);
     }
+    if disk && let Some(dc) = &s.disk_cache {
+        let purged = dc.clear();
+        if memory {
+            s.toast("Cleared the memory cache");
+        }
+        let entries = purged.entries();
+        let wait = purged.is_empty() || b_p(p, "wait").unwrap_or(false);
+        let report = s.spawn_cache_task("diskPurge", "Emptying the disk cache", wait, move |ctl| {
+            ctl.message(format!("Deleting {} folders", purged.folder_count()));
+            match purged.delete_counted(|done, total| ctl.progress(done, total)) {
+                // Cancelled with nothing known to be left: a plain cancellation. Otherwise the
+                // files already known to be left are reported as an error, not dropped.
+                Err(0) => Err(crate::render_queue::CANCELLED.to_string()),
+                Ok(left) | Err(left) => Ok(disk_purge_report(left, memory)),
+            }
+        })?;
+        return Ok(match report.get("job") {
+            Some(job) => json!({"purged": what, "diskEntries": entries, "job": job}),
+            None => json!({"purged": what, "diskEntries": entries, "left": report["left"]}),
+        });
+    }
+    let disk_entries = if disk && let Some(h) = &s.storage { h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) } else { 0 };
     s.toast(format!("Purged {what} cache"));
     Ok(json!({"purged": what, "diskEntries": disk_entries}))
+}
+
+/// How emptying the disk cache's files went: the toast and `left`, the files that could not be
+/// deleted (also an error, so the toast shows as one).
+fn disk_purge_report(left: u64, memory_cleared: bool) -> Value {
+    if left == 0 {
+        let toast = if memory_cleared { "Cleared the memory and disk caches" } else { "Emptied the disk cache" };
+        return json!({"toast": toast, "left": 0});
+    }
+    let message = format!("{left} disk cache {} could not be deleted", if left == 1 { "file" } else { "files" });
+    json!({"toast": message, "left": left, "errors": [message]})
 }
 
 /// `cache.diskStats`: the disk cache's folder, limit and contents.
@@ -1160,7 +1189,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
         cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
-        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always, purge_caches),
+        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot, wait?: bool (until deleted)}", always, purge_caches),
         crate::query!("cache.diskStats", "Disk Cache Statistics", "{}", disk_stats),
         cmd!("edit.editOriginal", "Edit Original...", ["Edit"], Some("Cmd+E"), "{}", has_selected_footage, edit_original),
         crate::query!(
@@ -1196,7 +1225,8 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
     check_expect(s, p, c)?;
-    if let Some(n) = p.get("steps").and_then(Value::as_i64) {
+    let index = uint_p(p, "index")?;
+    if let Some(n) = int_p(p, "steps")? {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };
             if !moved {
@@ -1205,9 +1235,12 @@ fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         let nodes = s.history_tree();
-        let id = match (p.get("id").and_then(Value::as_str), p.get("index").and_then(Value::as_u64)) {
+        let id = match (p.get("id").and_then(Value::as_str), index) {
             (Some(id), _) => id.to_string(),
-            (None, Some(i)) => nodes.get(i as usize).map(|n| n.id.clone()).ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
+            (None, Some(i)) => nodes
+                .get(usize::try_from(i).unwrap_or(usize::MAX))
+                .map(|n| n.id.clone())
+                .ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
             _ => return Err(super::bad(c, "give `index`, `id` or `steps`")),
         };
         if !s.goto_history(&id) {

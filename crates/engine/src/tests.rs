@@ -33,6 +33,7 @@ mod id_refs;
 mod import_photocraft;
 mod import_project;
 mod instance3d;
+mod integer_params;
 mod key_edit_comp;
 mod key_metadata_order;
 mod key_time;
@@ -52,6 +53,7 @@ mod model3d;
 mod models;
 mod motion_blur_depth;
 mod ocio_project;
+mod offload;
 mod paint;
 mod panels;
 mod project_items;
@@ -61,6 +63,7 @@ mod quick_offset;
 mod render_footage;
 mod render_overwrite;
 mod render_queue_bulk;
+mod render_thread_stack;
 mod replace_source;
 mod rig3d;
 pub(crate) mod roto;
@@ -93,6 +96,20 @@ pub(super) fn out_dir(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// The largest difference between matching values of `a` and `b`, which hold as many. A value
+/// that isn't finite fails the test: `f32::max` would drop a NaN difference and let it pass.
+pub(super) fn worst_gap(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "different numbers of values");
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .map(|(i, (x, y))| {
+            assert!(x.is_finite() && y.is_finite(), "value {i} isn't finite: {x} against {y}");
+            (x - y).abs()
+        })
+        .fold(0.0, f32::max)
 }
 
 /// A path `name` in a folder of its own that is removed with the returned guard.

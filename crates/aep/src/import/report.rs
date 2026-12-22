@@ -371,12 +371,13 @@ impl Collector {
             });
             loss.details.splice(0..0, lines);
         }
+        let limitations: Vec<String> = LIMITATIONS.iter().map(|s| (*s).to_string()).collect();
         ImportReport {
             imported: self.imported,
             losses: self.losses.into_values().collect(),
             missing_footage: self.missing_footage,
             missing_fonts: self.missing_fonts,
-            limitations: LIMITATIONS.iter().map(|s| (*s).to_string()).collect(),
+            limitations,
             ae_version: AeVersionInfo::default(),
         }
     }
@@ -475,6 +476,30 @@ mod tests {
         assert_eq!(effects.unlisted, 10);
         // The most used effect comes first.
         assert!(effects.details[0].contains("(CC Cylinder)"), "{:?}", effects.details);
+    }
+
+    /// A pseudo effect kept flat is grouped like an effect with no counterpart, under a key of its
+    /// own: with 20 or more other effect losses first, exactly one "kept flat" line is listed, with
+    /// the number of instances, and the missing plug-in with the same match name keeps its line.
+    #[test]
+    fn a_pseudo_effect_kept_flat_is_named_once_however_many_other_losses_there_are() {
+        let mut col = Collector::default();
+        for i in 0..MAX_DETAILS + 5 {
+            col.lose(LossCategory::Effects, format!("C: 'L{i}': parameter P not imported"));
+        }
+        for i in 0..30 {
+            col.lose_unmapped_effect("Pseudo/0.25-0001 (kept flat)", || format!("C: 'L{i}' pseudo effect 'Settings' (Pseudo/0.25-0001) kept flat: x"));
+        }
+        col.lose_unmapped_effect("Pseudo/0.25-0001", || "C: 'M' has the effect 'Settings' (Pseudo/0.25-0001), kept without rendering".to_string());
+        let report = col.finish();
+        let effects = report.losses.iter().find(|l| l.category == LossCategory::Effects).unwrap();
+        assert_eq!(effects.count, MAX_DETAILS + 5 + 30 + 1);
+        let flat: Vec<_> = effects.details.iter().filter(|d| d.contains("kept flat")).collect();
+        assert_eq!(flat.len(), 1, "{:?}", effects.details);
+        assert!(flat[0].contains("and 29 more like it"), "{flat:?}");
+        assert_eq!(effects.details.iter().filter(|d| d.contains("kept without rendering")).count(), 1, "{:?}", effects.details);
+        // 31 instances are described by their two lines; the 25 parameters fill 20 lines.
+        assert_eq!(effects.unlisted, 5);
     }
 
     /// #3365: each category says how many of its occurrences have no example line.

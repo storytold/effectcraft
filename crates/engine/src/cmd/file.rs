@@ -4,7 +4,7 @@ use effectcraft_color::Label;
 use effectcraft_project::{FootageKind, ItemId, ItemKind, LayerSource, Project};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, str_p};
+use super::{CommandSpec, always, b_p, bad, inexact_decimal_hint, str_p, uint_p, whole_u64};
 use crate::sequence::{SequenceOptions, Source};
 use crate::{EngineError, Result, Session, cmd};
 
@@ -188,6 +188,11 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
 /// the file being read and how many are left (Window ▸ Progress, `jobs.list`), then adds them in
 /// one undo step, selects them and reports how many arrived ("Imported 3 items").
 fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    // A position that cannot be read is refused before anything is imported. `newComp` comes
+    // first and never reads it ([`finish_import`]).
+    if b_p(p, "addToComp").unwrap_or(false) && !b_p(p, "newComp").unwrap_or(false) {
+        super::layer::index_p(p, "file.import")?;
+    }
     let target = s.active_comp_id();
     let mut pending = prepare_import(s, p)?;
     if b_p(p, "background").unwrap_or(false) && !pending.sources.is_empty() {
@@ -280,8 +285,9 @@ pub(crate) fn add_to_comp(s: &mut Session, r: &Value, target: Option<ItemId>, p:
     let mut errors = vec![];
     for (k, item) in add.into_iter().enumerate() {
         let mut params = json!({"comp": cid.0, "item": item, "time": p.get("time"), "position": p.get("position")});
-        if let Some(i) = p.get("index").and_then(Value::as_u64) {
-            params["index"] = json!(i.saturating_add(k as u64));
+        // A value that is not a whole number goes on as written, for `layer.addItem` to refuse.
+        if let Some(v) = p.get("index").filter(|v| !v.is_null()) {
+            params["index"] = whole_u64(v).map_or_else(|| v.clone(), |i| json!(i.saturating_add(k as u64)));
         }
         if let Err(e) = s.execute("layer.addItem", params) {
             errors.push(e.to_string());
@@ -497,9 +503,9 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     // PDF / Illustrator: which page (1-based, as in the Import dialog).
     let page = match p.get("page") {
         None | Some(Value::Null) => 0,
-        Some(v) => match v.as_u64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && *x >= 1.0).map(|x| x as u64)) {
-            Some(n) if n >= 1 => (n - 1) as u32,
-            _ => return Err(bad("file.import", "page: a page number from 1")),
+        Some(v) => match whole_u64(v) {
+            Some(n) if n >= 1 => u32::try_from(n - 1).map_err(|_| bad("file.import", format!("page: too large: {n}")))?,
+            _ => return Err(bad("file.import", format!("page: a page number from 1{}", inexact_decimal_hint(v, false)))),
         },
     };
     let mut comps = vec![];
@@ -601,7 +607,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         report_missing_frames: s.prefs.import.report_missing_frames,
         still_alpha: s.prefs.unlabeled_alpha(false),
         movie_alpha: s.prefs.unlabeled_alpha(true),
-        sequence_rate: effectcraft_time::FrameRate::from_f64(fps),
+        sequence_rate: effectcraft_project::limits::decimal_rate(fps),
         page,
         psd_layer: p.get("layer").cloned(),
     };
@@ -917,7 +923,7 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
                 "32" | "32bpc" | "32 bpc" => effectcraft_project::BitDepth::Bpc32,
                 _ => return Err(bad("file.projectSettings", "bitDepth must be 8, 16 or 32")),
             };
-        } else if let Some(n) = p.get("bitDepth").and_then(Value::as_u64) {
+        } else if let Some(n) = uint_p(p, "bitDepth")? {
             proj.settings.bit_depth = match n {
                 16 => effectcraft_project::BitDepth::Bpc16,
                 32 => effectcraft_project::BitDepth::Bpc32,
