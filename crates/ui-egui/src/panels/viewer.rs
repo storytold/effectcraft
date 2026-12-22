@@ -1357,7 +1357,7 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     app.ui.viewer.interacting = resp.dragged();
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
-    note_axis_keys(ui);
+    note_drag_keys(ui);
     // Pen tool: each press places a vertex (dragging pulls Bezier tangents); pressing on the
     // first vertex closes the path, pressing an open path's last vertex resumes it.
     if app.ui.tool == Tool::Pen
@@ -1843,42 +1843,89 @@ fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Op
     }
 }
 
-/// The egui data key of which axis keys have been held without a break since the left button went
-/// down.
-fn axis_keys_held_since_press_id() -> egui::Id {
-    egui::Id::unique("viewer-axis-keys-held-since-press")
+/// X, Y and Z and the modifiers, as they matter to the drag the left button runs.
+#[derive(Clone, Copy, Default)]
+struct DragKeys {
+    /// Which of X, Y and Z are down.
+    down: [bool; 3],
+    /// Which of those have been held since before the left button went down. Such a key may be held for
+    /// something else, so it is no axis key of the drag until it is let go and pressed again.
+    before_press: [bool; 3],
+    modifiers: egui::Modifiers,
 }
 
-/// Every frame, keep track of which of X, Y and Z have been held since the left button went down:
-/// a key held since before the press may be held for something else, so it is no axis key for
-/// the drag the press starts until it is let go and pressed again. A key counts as let go when
-/// the frame has its release, so letting go and pressing again within one frame counts too.
-/// Another button pressed during the drag changes nothing. A key pressed after the button's release in
-/// the same frame ([`pressed_after_release`]) is no axis key of the drag that release ends either.
-fn note_axis_keys(ui: &egui::Ui) {
-    let id = axis_keys_held_since_press_id();
-    let (pressed, down, released) = ui.input(|i| (i.pointer.primary_pressed(), AXIS_KEYS.map(|k| i.key_down(k)), AXIS_KEYS.map(|k| i.key_released(k))));
-    let was: [bool; 3] = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    let late = ui.input(|i| AXIS_KEYS.map(|k| pressed_after_release(i, k)));
-    let held = if pressed { down } else { std::array::from_fn(|n| down[n] && (late[n] || was[n] && !released[n])) };
-    if held != was {
-        ui.data_mut(|d| d.insert_temp(id, held));
+impl DragKeys {
+    /// Take in one input event. Letting a key go and pressing it again within one frame counts;
+    /// another button pressed during the drag changes nothing.
+    fn take(&mut self, event: &egui::Event) {
+        match event {
+            egui::Event::Key { key, pressed, repeat: false, .. } => {
+                for ((k, down), before) in AXIS_KEYS.iter().zip(&mut self.down).zip(&mut self.before_press) {
+                    if k == key {
+                        (*down, *before) = (*pressed, false);
+                    }
+                }
+            }
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. } => self.before_press = self.down,
+            egui::Event::ModifiersChanged(m) => self.modifiers = *m,
+            // (egui lets go of every key here)
+            egui::Event::WindowFocused(false) => *self = Self::default(),
+            _ => {}
+        }
+    }
+
+    /// The axis (0 X, 1 Y, 2 Z) the keys keep the drag on: the first of X, Y and Z that is down and was
+    /// pressed since the drag's press, while no Cmd, Ctrl or Alt makes the key a shortcut.
+    fn axis(&self) -> Option<usize> {
+        let held = self.down.iter().zip(self.before_press).position(|(now, before)| *now && !before);
+        held.filter(|_| axis_key_mods(self.modifiers))
     }
 }
 
-/// The axis (0 X, 1 Y, 2 Z) the running layer drag is kept on: the first of X, Y and Z that is
-/// down and was pressed since the drag's press ([`note_axis_keys`]), while [`axis_keys_live`] and
-/// no Cmd, Ctrl or Alt makes the key a shortcut.
+fn drag_keys_id() -> egui::Id {
+    egui::Id::unique("viewer-drag-keys")
+}
+
+/// The keys of the left button's drag in this frame ([`note_drag_keys`]).
+fn drag_keys(ctx: &egui::Context) -> DragKeys {
+    ctx.data(|d| d.get_temp::<[DragKeys; 2]>(drag_keys_id())).unwrap_or_default()[1]
+}
+
+/// Every frame, follow the keys through the frame's input in the order it came: kept are the keys as
+/// they are after it, for the next frame, and as the left button's drag has them. The drag takes its last
+/// step in the frame of the button's release, with the keys as they were at that release: a key let go or
+/// pressed after it in the same input is not the drag's, nor is the loss of all keys with the window's
+/// focus, which ends the drag too.
+fn note_drag_keys(ui: &egui::Ui) {
+    let id = drag_keys_id();
+    let [mut keys, _] = ui.data(|d| d.get_temp::<[DragKeys; 2]>(id)).unwrap_or_default();
+    let of_drag = ui.input(|i| {
+        let released = i.pointer.primary_released();
+        let mut at_end = None;
+        for e in &i.events {
+            let ends = match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => !pressed,
+                egui::Event::WindowFocused(false) => released,
+                _ => false,
+            };
+            if ends && at_end.is_none() {
+                at_end = Some(keys);
+            }
+            keys.take(e);
+        }
+        // (a key event another part of the app took out of the input still counts for what is down)
+        keys.down = AXIS_KEYS.map(|k| i.key_down(k));
+        keys.before_press = std::array::from_fn(|n| keys.before_press[n] && keys.down[n]);
+        keys.modifiers = i.modifiers;
+        at_end.unwrap_or(keys)
+    });
+    ui.data_mut(|d| d.insert_temp(id, [keys, of_drag]));
+}
+
+/// The axis (0 X, 1 Y, 2 Z) the running layer drag is kept on ([`DragKeys::axis`]), while
+/// [`axis_keys_live`].
 fn held_axis(app: &EffectcraftApp, ctx: &egui::Context) -> Option<usize> {
-    if !axis_keys_live(app, ctx) {
-        return None;
-    }
-    let (down, plain) = ctx.input(|i| (AXIS_KEYS.map(|k| i.key_down(k)), axis_key_mods(i.modifiers)));
-    if !plain {
-        return None;
-    }
-    let since_press = ctx.data(|d| d.get_temp::<[bool; 3]>(axis_keys_held_since_press_id())).unwrap_or_default();
-    down.iter().zip(since_press).position(|(now, before)| *now && !before)
+    if axis_keys_live(app, ctx) { drag_keys(ctx).axis() } else { None }
 }
 
 /// The layers of a drag kept on one axis: the axis, the drag's start (comp px), whether the axes
@@ -1982,7 +2029,8 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     let t = v.t;
     let zoom = v.zoom;
     let map = v.map;
-    let mods = v.mods;
+    // (the drag's own: on the frame of the release not those that changed after it)
+    let mods = drag_keys(&v.ctx).modifiers;
     let gid = v.gid;
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();

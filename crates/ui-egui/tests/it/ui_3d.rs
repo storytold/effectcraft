@@ -1032,6 +1032,60 @@ fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
     egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
 }
 
+/// Primary drags of `layer`'s body by `by` with X pressed on the way; the drag ends in the input
+/// `end`, given the point the pointer is at. Returns how far the layer moved, and takes it back.
+fn x_drag_ended_by(h: &mut Harness<'_, EffectcraftApp>, layer: u64, by: egui::Vec2, end: impl Fn(egui::Pos2) -> Vec<egui::Event>) -> [f64; 3] {
+    settle(h);
+    let p0 = transform(h, layer, "position");
+    let from = anchor(h, layer) + egui::vec2(-50.0, -50.0);
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + by * (k as f32 / 4.0)));
+        h.step();
+        if k == 2 {
+            h.event(key_event(egui::Key::X, true));
+            h.step();
+        }
+    }
+    h.input_mut().events.extend(end(from + by));
+    h.step();
+    h.input_mut().events.extend([
+        egui::Event::WindowFocused(true),
+        key_event(egui::Key::X, false),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        egui::Event::PointerButton { pos: from + by, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.run_steps(3);
+    let d = moved_from(h, layer, &p0);
+    set(h, layer, "position", json!(p0));
+    d
+}
+
+/// What ends a drag kept on an axis finds the layer on that axis and leaves it there: the key (or a Cmd
+/// pressed for a shortcut) that comes after the button's release in the same input is not the drag's any
+/// more, nor is the clearing of all keys when the window loses focus. A key let go before the button in
+/// that input frees the drag. Breaks if the keys are read as they are at the end of the input.
+#[test]
+fn a_drag_kept_on_an_axis_ends_on_it_whatever_follows_the_release_in_its_input() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
+    let up = |pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    for whole_path in [false, true] {
+        h.state_mut().session.execute("prefs.set", json!({"key": "composition.moveEntireMotionPath", "value": whole_path})).unwrap();
+        let mut drag = |end: &dyn Fn(egui::Pos2) -> Vec<egui::Event>| x_drag_ended_by(&mut h, solid, egui::vec2(40.0, 25.0), end);
+        let kept = drag(&|p| vec![up(p)]);
+        assert!(kept[0] > 10.0 && kept[1..] == [0.0; 2], "kept on X: {kept:?}");
+        assert_eq!(drag(&|p| vec![up(p), key_event(egui::Key::X, false)]), kept, "X let go after the button, whole path {whole_path}");
+        assert_eq!(drag(&|p| vec![up(p), egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]), kept, "Cmd after the button, whole path {whole_path}");
+        assert_eq!(drag(&|_| vec![egui::Event::WindowFocused(false)]), kept, "focus lost, whole path {whole_path}");
+        let freed = drag(&|p| vec![key_event(egui::Key::X, false), up(p)]);
+        assert!(freed[0] > 10.0 && freed[1] > 10.0, "X let go before the button, whole path {whole_path}: {freed:?}");
+    }
+}
+
 /// With a 3D parent selected too, the arrow of its turned child is still what decides: the parent moves
 /// along that arrow, by as much as the pointer, and carries the child, whose own Position stays. A drag
 /// of the child with X held does the same. Breaks if the parent takes its own X axis instead.

@@ -288,6 +288,30 @@ fn a_ring_turns_a_child_with_the_pointer_under_a_parent_with_wide_pixels() {
     assert!((z - 30.0).abs() < 1.0, "the pointer went 30° round the ring, the layer {z}°");
 }
 
+/// With Shift a ring turns the layer in steps of 45°, as the Rotation tool does, and the drag ends on
+/// its step when Shift comes up right after the button, in the same input.
+#[test]
+fn shift_turns_a_ring_in_steps_of_45_degrees() {
+    let (mut h, solid) = harness("rotate");
+    run(&mut h, "view.3d.default");
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let q = centre(&h, &format!("viewer.gizmo.{solid}.ring.z")) - a;
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+    h.event(Event::PointerMoved(a + q));
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    h.event(button(a + q, true));
+    h.step();
+    for deg in [15.0, 35.0, 52.0] {
+        h.event(Event::PointerMoved(a + turned(q, deg)));
+        h.step();
+    }
+    assert!((rot(&mut h, solid, "rotation") - 45.0).abs() < 1e-6, "52° round the ring with Shift");
+    h.input_mut().events.extend([button(a + turned(q, 52.0), false), Event::ModifiersChanged(Modifiers::NONE)]);
+    h.run_steps(3);
+    let z = rot(&mut h, solid, "rotation");
+    assert!((z - 45.0).abs() < 1e-6, "the release leaves it there: {z}");
+}
+
 /// A ring dragged straight through the anchor point does not flip the layer: there the pointer's
 /// angle round the anchor point swings half a turn, and the turn waits until the pointer is out
 /// of the ring's middle again.
