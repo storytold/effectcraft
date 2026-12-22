@@ -133,6 +133,17 @@ fn turbulent_noise() {
     effect_case("ec.noise.turbulent", &[("fractalType", e(7)), ("noiseType", e(0)), ("transform/perspectiveOffset", on()), ("opacity", n(70.0))]);
 }
 
+/// #3485: Sub Influence above 100 % on both GPU paths, up to After Effects' 10000 at the highest
+/// Complexity; Max (type 7) shows the strongest octave itself.
+#[test]
+fn fractal_noise_sub_influence_above_100() {
+    for influence in [200.0, 10000.0] {
+        let set = [("subSettings/subInfluence", n(influence)), ("complexity", n(20.0))];
+        effect_case("ec.noise.fractal", &set);
+        effect_case("ec.noise.fractal", &[set.as_slice(), &[("fractalType", e(7))]].concat());
+    }
+}
+
 /// #3486: Sub Scaling above 100 % on both GPU paths (the `pointwise` kernel for the plain
 /// settings, `fxn_fractal` for Perspective Offset and Turbulent Noise), up to After Effects'
 /// 10000 at the highest Complexity.
