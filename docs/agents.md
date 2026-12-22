@@ -620,8 +620,10 @@ then "Stabilizing..."; `warp.status` reports `progress`, `banner`, whether the e
 `analyzed`, and the current frame's `warp` matrix, `autoScale` and `crop`); `warp.cancel` stops it
 without writing anything. The analysis is stored in the effect (saved with the project) and is
 one undo step; trimming, slipping, time-remapping or replacing the layer's source, editing its
-masks, the effects above the Warp Stabilizer or, on a precomp layer, the precomp's contents
-clears it and the app re-analyses automatically (headless: run `warp.analyze` again). Settings are ordinary
+masks, the effects above the Warp Stabilizer or, on a precomp layer, the precomp's contents, and
+changing Detailed Analysis or, while that is off, Fast Analysis (`…/advanced/detailedAnalysis`,
+`…/fastAnalysis`) clears it and the app re-analyses automatically (headless: run `warp.analyze`
+again). Settings are ordinary
 properties under the instance's groups, e.g. `effects/#1/stabilization/result` (0 Smooth Motion,
 1 No Motion), `effects/#1/stabilization/smoothness`, `effects/#1/stabilization/method`,
 `effects/#1/borders/framing` (0 Stabilize Only … 3 Stabilize, Synthesize Edges),

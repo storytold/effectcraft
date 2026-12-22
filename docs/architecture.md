@@ -620,7 +620,8 @@ classical steps, and chin and jaw still come from the outline so the measurement
 input to the effect (`Renderer::layer_input`: source, masks and the effects above it) for every
 frame on a background thread and stores `effectcraft-track`'s `WarpAnalysis` (per-frame
 translation / similarity / homography fits) as JSON in the effect's hidden Analysis parameter,
-with a key of the layer's source, In/Out, start, stretch and Time Remap. `Session::edit` clears
+with a key of the layer's source, In/Out, start, stretch and Time Remap, its masks, the effects above,
+a precomp's contents, and Detailed and Fast Analysis. `Session::edit` clears
 analyses whose key no longer matches and queues them; the desktop app re-analyses them in the
 background. Rendering derives the stabilization plan (smoothed camera path or No Motion, framing,
 auto-scale; cached per analysis and settings) and warps each frame. Subspace Warp also stores long

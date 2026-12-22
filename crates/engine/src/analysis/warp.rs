@@ -8,7 +8,8 @@
 //! written into the effect's hidden Analysis parameter as one undo step, together with a key of
 //! what it was made from (the layer's source, In/Out, start, stretch and Time Remap, its masks, the
 //! effects above the Warp Stabilizer and a precomp's contents: `analysis::frames_key::analysis_key`,
-//! shared with the 3D Camera Tracker). Edits that change those clear the analysis (`invalidate`, run after every edit) and queue the effect for
+//! shared with the 3D Camera Tracker) and how (Detailed Analysis and Fast Analysis). Edits that change
+//! those clear the analysis (`invalidate`, run after every edit) and queue the effect for
 //! re-analysis, which frontends start with [`Session::poll_warp`] (After Effects re-analyses
 //! automatically too). Footage going offline is not such a change.
 
@@ -73,7 +74,7 @@ pub type WarpJob = Job<WarpProgress, Mutex<Option<WarpAnalysis>>, WarpInfo>;
 /// The effect a [`WarpJob`] analyses for.
 pub struct WarpInfo {
     pub effect: Uid,
-    /// What the analysis is made from (`frames_key::analysis_key`).
+    /// What the analysis is made from, and how ([`key_of`]).
     key: String,
 }
 
@@ -99,6 +100,40 @@ fn is_warp(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == warp_stab::ID)
 }
 
+/// How Warp Stabilizer `g` analyses: its Detailed Analysis and Fast Analysis.
+fn analyze_opts(g: &PropGroup) -> AnalyzeOpts {
+    let on = |id: &str| g.prop(id).is_some_and(|p| p.value.as_bool());
+    AnalyzeOpts { detailed: on("advanced/detailedAnalysis"), fast: on("advanced/fastAnalysis") }
+}
+
+/// How Warp Stabilizer `g` analyses, as the end of a saved key: with Detailed Analysis on, Fast Analysis changes nothing.
+fn how(g: &PropGroup) -> &'static str {
+    let AnalyzeOpts { detailed, fast } = analyze_opts(g);
+    match (detailed, fast) {
+        (true, _) => "+detailed",
+        (false, true) => "+fast",
+        (false, false) => "",
+    }
+}
+
+/// The key saved with an analysis of Warp Stabilizer `g`: its input (`frames_key::analysis_key`) and [`how`] it is made.
+fn key_of(input: String, g: &PropGroup) -> String {
+    input + how(g)
+}
+
+/// Whether the analysis saved in Warp Stabilizer `g` of `layer` in `after` still holds; `old` is `g` in `before`.
+///
+/// Keys were saved without [`how`] before #3568. Such a key is taken to be for the settings `g` had when it was opened,
+/// as an old key of the frames is ([`frames_key::analysis_key_matches`]), and holds until an edit changes them.
+fn holds(before: &Project, after: &Project, comp: ItemId, layer: &Layer, g: &PropGroup, old: Option<&PropGroup>) -> bool {
+    if old.is_some_and(|old| how(old) != how(g)) {
+        return false;
+    }
+    let saved = str_of(g, ANALYSIS_KEY);
+    let matches = |how: &str| frames_key::analysis_key_matches(before, after, comp, layer, g.uid, &saved, |input| input + how);
+    matches(how(g)) || (!how(g).is_empty() && old.is_none_or(|old| str_of(old, ANALYSIS_KEY) == saved) && matches(""))
+}
+
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp
 /// Stabilizers that need (re-)analysis: cleared ones and newly applied, unanalysed ones.
 pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
@@ -113,11 +148,12 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
             }
             let old_layer = before.comp(*cid).and_then(|bc| bc.layer(l.id));
             for g in fx.groups().filter(|g| is_warp(g)) {
+                let old = old_layer.and_then(|ol| ol.props.find_group(g.uid));
                 let analysed = !str_of(g, ANALYSIS).is_empty();
-                if analysed && !frames_key::analysis_key_matches(before, after, *cid, l, g.uid, &str_of(g, ANALYSIS_KEY), |k| k) {
+                if analysed && !holds(before, after, *cid, l, g, old) {
                     clear.push((*cid, l.id, g.uid));
                     todo.push((*cid, l.id, g.uid));
-                } else if !analysed && old_layer.and_then(|ol| ol.props.find_group(g.uid)).is_none() {
+                } else if !analysed && old.is_none() {
                     todo.push((*cid, l.id, g.uid));
                 }
             }
@@ -267,8 +303,7 @@ impl Session {
             return Err("the layer must be at least two frames long".into());
         }
         let size = effectcraft_render::effect_bounds(&self.project, c, l).0;
-        let detailed = g.prop("advanced/detailedAnalysis").is_some_and(|p| p.value.as_bool());
-        let fast = g.prop("advanced/fastAnalysis").is_some_and(|p| p.value.as_bool());
+        let AnalyzeOpts { detailed, fast } = analyze_opts(g);
         let n = times.len();
         let work = WarpWork {
             project: self.project.clone(),
@@ -283,7 +318,7 @@ impl Session {
             fast,
             times,
         };
-        let key = frames_key::analysis_key(&self.project, comp, l, effect);
+        let key = key_of(frames_key::analysis_key(&self.project, comp, l, effect), g);
         if !wait && self.offloads() {
             drop(work);
             self.offload_analysis(crate::offload::WorkerJob::Warp { comp, layer, effect })?;
