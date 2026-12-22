@@ -28,6 +28,8 @@ struct Tok {
     ws: String,
     /// A line break precedes the token.
     nl: bool,
+    /// A word that reads as a keyword but is a name here.
+    is_name: bool,
 }
 
 impl Tok {
@@ -35,7 +37,7 @@ impl Tok {
         self.kind == Kind::Punct && self.text == p
     }
     fn is_kw(&self, k: &[&str]) -> bool {
-        self.kind == Kind::Ident && k.contains(&self.text.as_str())
+        self.kind == Kind::Ident && !self.is_name && k.contains(&self.text.as_str())
     }
 }
 
@@ -284,7 +286,7 @@ fn tokenize(src: &str) -> (Vec<Tok>, String) {
             Kind::Punct
         };
         let nl = ws.contains(is_line_break);
-        out.push(Tok { kind, text: c[start..i].iter().collect(), ws: std::mem::take(&mut ws), nl });
+        out.push(Tok { kind, text: c[start..i].iter().collect(), ws: std::mem::take(&mut ws), nl, is_name: false });
     }
     (out, ws)
 }
@@ -322,6 +324,143 @@ fn build(toks: Vec<Tok>) -> Vec<Item> {
     cur
 }
 
+/// The bracket tree of a script, with each `let` and `await` that is a name there marked as one.
+fn tree(toks: Vec<Tok>) -> Vec<Item> {
+    let mut items = build(toks);
+    mark_names(&mut items, false, Inside::Statements);
+    items
+}
+
+/// Is the `let` at `i` a name (`var let = 2; x = let - 1`), and not a declaration's?
+fn let_is_a_name(items: &[Item], i: usize) -> bool {
+    let declares = items.get(i + 1).is_some_and(|x| matches!(x.group(), Some("[" | "{")) || x.tok().is_some_and(|t| t.kind == Kind::Ident));
+    let operand = i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|t| match t.kind {
+        Kind::Punct => !matches!(t.text.as_str(), ";" | ":" | "++" | "--"),
+        _ => t.is_kw(PREFIX_KW),
+    });
+    operand || !declares
+}
+
+/// Is the item at `i` the `async` before a function's, method's or arrow function's header?
+fn is_async_modifier(items: &[Item], i: usize) -> bool {
+    items[i].tok().is_some_and(|t| t.is_kw(&["async"])) && !names_a_member(items, i) && items.get(i + 1).is_some_and(|x| !x.nl())
+}
+
+/// Whether the arrow function whose `=>` is at `i` is async (`async x =>`, `async (…) =>`).
+fn arrow_is_async(items: &[Item], i: usize) -> bool {
+    i.checked_sub(2).is_some_and(|k| is_async_modifier(items, k))
+}
+
+/// What a bracket holds, as far as a name's meaning needs it.
+#[derive(Clone, Copy, PartialEq)]
+enum Inside {
+    /// `( … )` or `[ … ]`.
+    Brackets,
+    /// A block, a function's body or the whole script.
+    Statements,
+    /// An object literal or a class body: a `{ … }` after a `( … )` is a method's.
+    Members,
+}
+
+/// What the bracket at `i` holds, itself in an `inside`; `class_body` is where the next class's
+/// `{ … }` is.
+fn holds(items: &[Item], i: usize, inside: Inside, class_body: Option<usize>) -> Inside {
+    if items[i].group() != Some("{") {
+        return Inside::Brackets;
+    }
+    let object = match i.checked_sub(1).map(|k| (k, &items[k])) {
+        None => inside == Inside::Brackets,
+        Some((_, Item::Group { .. })) => false,
+        Some((k, Item::Tok(t))) => match t.kind {
+            Kind::Punct if t.is(":") => inside == Inside::Members || ends_a_conditional(items, k),
+            Kind::Punct => !matches!(t.text.as_str(), ";" | "=>" | "++" | "--"),
+            _ => t.is_kw(PREFIX_KW) || t.is_kw(&["return", "throw", "yield", "case", "in", "instanceof", "of", "extends"]),
+        },
+    };
+    if object || class_body == Some(i) { Inside::Members } else { Inside::Statements }
+}
+
+/// Is the `:` at `colon` a conditional's?
+fn ends_a_conditional(items: &[Item], colon: usize) -> bool {
+    let mut colons = 0usize;
+    for it in items[..colon].iter().rev() {
+        if it.is(";") {
+            return false;
+        } else if it.is(":") {
+            colons += 1;
+        } else if it.is("?") {
+            let Some(rest) = colons.checked_sub(1) else { return true };
+            colons = rest;
+        }
+    }
+    false
+}
+
+/// Whether the function whose body is the `{ … }` at `i`, in an `inside`, is async; `None` when it
+/// is no function's.
+fn body_is_async(items: &[Item], i: usize, inside: Inside) -> Option<bool> {
+    let before = i.checked_sub(1)?;
+    if items[before].is("=>") {
+        return Some(arrow_is_async(items, before));
+    }
+    if items[before].group() != Some("(") {
+        return None;
+    }
+    // Backwards from the `(`: a name or a key, `#` or `*`, `function`, `async`.
+    let is_function_at = |k: &usize| is_function(&items[*k]);
+    let mut at = before.checked_sub(1);
+    if at.is_some_and(|k| !items[k].is("*") && (inside == Inside::Members || !is_function(&items[k]))) {
+        at = at?.checked_sub(1);
+    }
+    while let Some(sign) = at.filter(|k| items[*k].is("#") || items[*k].is("*")) {
+        at = sign.checked_sub(1);
+    }
+    let function = at.filter(is_function_at);
+    if function.is_none() && inside != Inside::Members {
+        return None;
+    }
+    let modifier = if function.is_some() { at?.checked_sub(1) } else { at };
+    Some(modifier.is_some_and(|k| is_async_modifier(items, k)))
+}
+
+/// Mark each `let` in `items` that declares nothing, and each `await` outside async functions, as a
+/// name. `in_async`: the function around `items` is async.
+fn mark_names(items: &mut [Item], in_async: bool, inside: Inside) {
+    // The arrow functions item `i` is in the expression of (`async () => await f()`): whether each
+    // is async, and its open `? :`.
+    let mut arrows: Vec<(bool, usize)> = Vec::new();
+    let mut class_body = None;
+    for i in 0..items.len() {
+        if items[i].is(";") || items[i].is(",") || starts_new_line_statement(items, i) {
+            arrows.clear();
+        } else if items[i].is(":") {
+            // The `:` of a conditional around an arrow function ends it.
+            while arrows.pop_if(|(_, conditionals)| *conditionals == 0).is_some() {}
+            if let Some((_, conditionals)) = arrows.last_mut() {
+                *conditionals -= 1;
+            }
+        } else if items[i].is("?")
+            && let Some((_, conditionals)) = arrows.last_mut()
+        {
+            *conditionals += 1;
+        }
+        if is_class(items, i) && !names_a_member(items, i) {
+            class_body = class_end(items, i).checked_sub(1);
+        }
+        let within = arrows.last().map_or(in_async, |(is_async, _)| *is_async);
+        if items[i].is("=>") {
+            arrows.push((arrow_is_async(items, i), 0));
+        }
+        let held = holds(items, i, inside, class_body);
+        let body = body_is_async(items, i, inside).unwrap_or(within);
+        let let_name = let_is_a_name(items, i);
+        match &mut items[i] {
+            Item::Group { open, inner, .. } => mark_names(inner, if open.text == "{" { body } else { within }, held),
+            Item::Tok(t) => t.is_name = (!within && t.text == "await") || (let_name && t.text == "let"),
+        }
+    }
+}
+
 /// A rewritten operand or expression: leading whitespace kept apart so helper calls start where
 /// the expression did (keeps automatic semicolon insertion unchanged).
 struct Piece {
@@ -329,12 +468,38 @@ struct Piece {
     body: String,
 }
 
+/// What a sequence of items is the inside of.
+#[derive(Clone, Copy, PartialEq)]
+enum Seq {
+    /// `( … )` or `[ … ]`, or a part of an expression.
+    Brackets,
+    /// `{ … }`, or the whole expression: statements, unless it is an object literal.
+    Braces,
+    /// The `{ … }` of a `switch`.
+    Switch,
+}
+
+impl Seq {
+    fn of(open: &Tok) -> Seq {
+        if open.text == "{" { Seq::Braces } else { Seq::Brackets }
+    }
+}
+
 fn raw(item: &Item) -> Piece {
+    let seq = match item {
+        Item::Group { open, .. } => Seq::of(open),
+        Item::Tok(_) => Seq::Brackets,
+    };
+    raw_as(item, seq)
+}
+
+/// [`raw`] of a group whose inside is a `seq`.
+fn raw_as(item: &Item, seq: Seq) -> Piece {
     match item {
         Item::Tok(t) => Piece { ws: t.ws.clone(), body: t.text.clone() },
         Item::Group { open, inner, close } => {
             let mut body = open.text.clone();
-            body.push_str(&rewrite_seq(inner, open.text == "{"));
+            body.push_str(&rewrite_seq(inner, seq));
             if let Some(c) = close {
                 body.push_str(&c.ws);
                 body.push_str(&c.text);
@@ -349,7 +514,7 @@ fn starts_operand(items: &[Item], i: usize) -> bool {
         Item::Group { open, .. } => open.text != "{",
         Item::Tok(t) => match t.kind {
             Kind::Num | Kind::Str | Kind::Template | Kind::Regex => true,
-            Kind::Ident => !t.is_kw(DELIM_KW),
+            Kind::Ident => !t.is_kw(DELIM_KW) || is_class(items, i),
             Kind::Punct => matches!(t.text.as_str(), "-" | "+" | "!" | "~" | "++" | "--"),
         },
     }
@@ -378,7 +543,19 @@ fn operand(items: &[Item], i: usize) -> Option<(Piece, usize)> {
         };
         return Some((Piece { ws: t.ws.clone(), body }, j));
     }
-    let (mut p, mut j) = if is_function(first) { function_atom(items, i) } else { (raw(first), i + 1) };
+    let (mut p, mut j) = if is_async_function(items, i) {
+        let (function, end) = function_atom(items, i + 1);
+        let mut p = raw(first);
+        p.body.push_str(&function.ws);
+        p.body.push_str(&function.body);
+        (p, end)
+    } else if is_function(first) {
+        function_atom(items, i)
+    } else if is_class(items, i) {
+        class_atom(items, i)
+    } else {
+        (raw(first), i + 1)
+    };
     // Postfix: member access, calls, indexing, tagged templates, `x++`.
     while let Some(it) = items.get(j) {
         let member = it.is(".") || it.is("?.");
@@ -414,6 +591,52 @@ fn is_function(item: &Item) -> bool {
     item.tok().is_some_and(|t| t.is_kw(&["function"]))
 }
 
+/// Is the item at `i` the `async` of an `async function` (no line break may come between them)?
+fn is_async_function(items: &[Item], i: usize) -> bool {
+    items[i].tok().is_some_and(|t| t.is_kw(&["async"])) && items.get(i + 1).is_some_and(|f| is_function(f) && !f.nl())
+}
+
+/// Is the item at `i` the `class` of a class, and not a key or a method of that name (`{class: 1}`)?
+fn is_class(items: &[Item], i: usize) -> bool {
+    items[i].tok().is_some_and(|t| t.is_kw(&["class"]))
+        && items.get(i + 1).is_some_and(|x| x.group() == Some("{") || x.tok().is_some_and(|t| t.kind == Kind::Ident))
+}
+
+/// `class [name] [extends …] { body }` from the `class` keyword at `i`, as one atom.
+fn class_atom(items: &[Item], i: usize) -> (Piece, usize) {
+    let end = class_end(items, i);
+    let mut p = raw(&items[i]);
+    items[i + 1..end].iter().for_each(|it| push(&mut p, it));
+    (p, end)
+}
+
+/// Where the class whose `class` keyword is at `i` ends, after its body. What it extends may have a
+/// body of its own (`class extends class {} {}`).
+fn class_end(items: &[Item], i: usize) -> usize {
+    let (mut j, mut bodies) = (i + 1, 1usize);
+    while bodies > 0 && j < items.len() {
+        if is_body(items, j) {
+            bodies -= 1;
+        } else if starts_body(items, j) {
+            bodies += 1;
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Is the item at `j` a `{ … }` that can be a function's or class's body, and not the object a
+/// class extends (`class extends {}.constructor {}`)?
+fn is_body(items: &[Item], j: usize) -> bool {
+    let extended = j.checked_sub(1).is_some_and(|k| items[k].tok().is_some_and(|t| t.is_kw(&["extends"])) && !names_a_member(items, k));
+    items[j].group() == Some("{") && !extended
+}
+
+/// Is the item at `j` the keyword of a function or class, whose `{ … }` comes later?
+fn starts_body(items: &[Item], j: usize) -> bool {
+    items[j].tok().is_some_and(|t| t.is_kw(&["function", "class"])) && !names_a_member(items, j)
+}
+
 /// `function [*] [name] (args) { body }` from the `function` keyword at `i`, as one atom.
 fn function_atom(items: &[Item], i: usize) -> (Piece, usize) {
     let Some(first) = items.get(i) else {
@@ -441,26 +664,39 @@ fn function_atom(items: &[Item], i: usize) -> (Piece, usize) {
 
 /// Is the `function` keyword at `i` at the start of a statement, so a function declaration
 /// (ECMAScript: an expression statement cannot start with `function`)? A declaration ends at its
-/// `}`: whatever follows is a new statement, never an operand of it. `stmts` says whether
-/// `items` is a statement list (the whole expression or a `{ … }` block) rather than the inside
-/// of `( … )` or `[ … ]`.
-fn at_statement_start(items: &[Item], i: usize, stmts: bool) -> bool {
-    // `async function`: the statement starts at `async` (no line break may come between them).
-    let is_async = |k: usize| items.get(k).and_then(Item::tok).is_some_and(|a| a.is_kw(&["async"]));
-    let at = match i.checked_sub(1) {
-        Some(k) if is_async(k) && !items.get(i).is_some_and(Item::nl) => k,
-        _ => i,
+/// `}`: whatever follows is a new statement, never an operand of it.
+fn at_statement_start(items: &[Item], i: usize, seq: Seq) -> bool {
+    // `async function`: the statement starts at `async`.
+    let at = i.checked_sub(1).filter(|k| is_async_function(items, *k)).unwrap_or(i);
+    let Some(before) = at.checked_sub(1) else {
+        return seq != Seq::Brackets;
     };
-    let Some(prev) = at.checked_sub(1).and_then(|k| items.get(k)) else {
-        return stmts;
-    };
-    match prev {
+    match &items[before] {
         // A block, an `if (…)`/`while (…)` header or a value the line break ends.
         Item::Group { .. } => true,
-        // Known limit: after a label, `case …:` or `default:` a declaration is still read as an
-        // expression (that `:` cannot be told from an object literal's or a conditional's here).
+        // Known limit: after a label a function declaration is still read as an expression (that
+        // `:` cannot be told from an object literal's here).
+        Item::Tok(t) if t.is(":") => seq == Seq::Switch && ends_a_case(items, before),
         Item::Tok(t) => t.is(";") || t.is_kw(&["else", "do"]) || ends_value(t),
     }
+}
+
+/// Is the `:` at `colon` in a `switch` body the end of `case …:` or `default:`, and not a
+/// conditional's?
+fn ends_a_case(items: &[Item], colon: usize) -> bool {
+    let mut colons = 0usize;
+    for k in (0..colon).rev() {
+        let key = |word: &str| items[k].tok().is_some_and(|t| t.is_kw(&[word])) && !names_a_member(items, k);
+        if key("case") || key("default") {
+            return colons == 0;
+        } else if items[k].is(":") {
+            colons += 1;
+        } else if items[k].is("?") {
+            let Some(rest) = colons.checked_sub(1) else { return false };
+            colons = rest;
+        }
+    }
+    false
 }
 
 fn push(p: &mut Piece, item: &Item) {
@@ -529,25 +765,79 @@ fn chain(items: &[Item], i: usize) -> Option<(Piece, usize)> {
     Some((fold(operands, ops), j))
 }
 
-/// End of the right-hand side of an assignment starting at `i`.
+/// End of the right-hand side of an assignment starting at `i`: a `;`, a `,`, the `:` of a
+/// conditional around it (`a ? x += 1 : y`) or a line on which a new statement starts.
 fn assignment_end(items: &[Item], i: usize) -> usize {
     let mut j = i;
-    while j < items.len() {
-        let it = &items[j];
-        if it.is(";") || it.is(",") {
+    // The open `? :`, and the functions and classes whose `{ … }` comes yet.
+    let (mut conditionals, mut bodies) = (0usize, 0usize);
+    while let Some(it) = items.get(j) {
+        let outer_colon = it.is(":") && conditionals == 0;
+        let brace = it.group() == Some("{");
+        if it.is(";") || it.is(",") || outer_colon || (j > i && !(brace && bodies > 0) && starts_new_line_statement(items, j)) {
             break;
         }
-        if j > i && it.nl() && !items.get(j - 1).is_some_and(|p| p.tok().is_some_and(|t| t.kind == Kind::Punct && !t.is(")") && !t.is("]"))) {
-            break;
+        if it.is("?") {
+            conditionals += 1;
+        } else if it.is(":") {
+            conditionals -= 1;
+        } else if is_body(items, j) {
+            bodies = bodies.saturating_sub(1);
+        } else if starts_body(items, j) {
+            bodies += 1;
         }
         j += 1;
     }
     j
 }
 
-/// Rewrite a sequence of items. `stmts`: the sequence is a statement list (the whole expression
-/// or the inside of `{ … }`), not the inside of `( … )` or `[ … ]`.
-fn rewrite_seq(items: &[Item], stmts: bool) -> String {
+/// Does the item at `j` of a right-hand side start a statement because it is on a new line
+/// (automatic semicolon insertion)? Only when a value ends before the line break and the item
+/// cannot continue it: an operator, a `.`, a `(`, a `[` or a template does, but none of the last
+/// three continues `i++`, and only a conditional's `:` a `yield`.
+fn starts_new_line_statement(items: &[Item], j: usize) -> bool {
+    let (Some(it), Some(k)) = (items.get(j), j.checked_sub(1)) else { return false };
+    if !it.nl() {
+        return false;
+    }
+    // Nothing but a conditional's `:` continues an arrow function after its `{ … }`.
+    if items[k].group() == Some("{") && k.checked_sub(1).is_some_and(|a| items[a].is("=>")) {
+        return !it.is(":");
+    }
+    let is_update = |k: usize| items[k].is("++") || items[k].is("--");
+    let postfix = is_update(k) && !items[k].nl() && k.checked_sub(1).is_some_and(|b| !is_update(b) && ends_operand(items, b));
+    if postfix {
+        return starts_afresh(it) || matches!(it.group(), Some("(" | "[")) || it.tok().is_some_and(|t| t.kind == Kind::Template);
+    }
+    let yields = items[k].tok().is_some_and(|t| t.is_kw(&["yield"])) && !names_a_member(items, k);
+    (yields && !it.is(":")) || (!is_update(k) && ends_operand(items, k) && starts_afresh(it))
+}
+
+/// Does the item at `k` (no `++` or `--`) end a value? (`of` is a name here: a loop's comes in no
+/// assignment.)
+fn ends_operand(items: &[Item], k: usize) -> bool {
+    match items[k].tok() {
+        Some(t) if t.kind == Kind::Ident && names_a_member(items, k) => true,
+        Some(t) => (ends_value(t) && !t.is_kw(&["function"])) || t.is_kw(&["of"]),
+        None => true,
+    }
+}
+
+/// Can an item after a value and a line break only start a new statement?
+fn starts_afresh(it: &Item) -> bool {
+    match it {
+        Item::Tok(t) => starts_statement(t) || t.is_kw(&["of"]),
+        Item::Group { open, .. } => open.is("{"),
+    }
+}
+
+/// Is the item at `j` a member's name (`a.x`, `a?.x`, `this.#x`)?
+fn names_a_member(items: &[Item], j: usize) -> bool {
+    j.checked_sub(1).is_some_and(|k| items[k].is(".") || items[k].is("?.") || items[k].is("#"))
+}
+
+/// Rewrite a sequence of items, the inside of a `seq`.
+fn rewrite_seq(items: &[Item], seq: Seq) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < items.len() {
@@ -556,12 +846,27 @@ fn rewrite_seq(items: &[Item], stmts: bool) -> String {
             push_piece(&mut out, raw(it));
             push_piece(&mut out, raw(&items[i + 1]));
             i += 2;
+            if it.tok().is_some_and(|t| t.is_kw(&["switch"])) && items.get(i).and_then(Item::group) == Some("{") {
+                push_piece(&mut out, raw_as(&items[i], Seq::Switch));
+                i += 1;
+            }
             continue;
         }
         // A function declaration ends at its `}` (#3212): `function f() {}\n-1` is two statements,
         // so the next line must not become an operand (`__sub(function f() {}, 1)` is NaN).
-        if is_function(it) && at_statement_start(items, i, stmts) {
+        if is_async_function(items, i) && at_statement_start(items, i, seq) {
+            push_piece(&mut out, raw(it));
+            i += 1;
+            continue;
+        }
+        if is_function(it) && at_statement_start(items, i, seq) {
             let (p, j) = function_atom(items, i);
+            push_piece(&mut out, p);
+            i = j;
+            continue;
+        }
+        if is_class(items, i) && at_statement_start(items, i, seq) {
+            let (p, j) = class_atom(items, i);
             push_piece(&mut out, p);
             i = j;
             continue;
@@ -571,11 +876,15 @@ fn rewrite_seq(items: &[Item], stmts: bool) -> String {
             // which only matters for targets with side effects).
             if let Some(op) = items.get(j).and_then(Item::tok).filter(|t| t.kind == Kind::Punct && matches!(t.text.as_str(), "+=" | "-=" | "*=" | "/=")) {
                 let end = assignment_end(items, j + 1);
-                let rhs = rewrite_seq(&items[j + 1..end], false);
+                let rhs = rewrite_seq(&items[j + 1..end], Seq::Brackets);
                 let h = helper(&op.text[..1]).unwrap_or("__add");
                 let target = compound_assignment_target(items, i, j);
                 out.push_str(&p.ws);
                 out.push_str(&format!("{target} ={}{h}({target}, ({rhs}))", op.ws));
+                // The call must not take the next line as its own (`x += i++⏎(2)`).
+                if items.get(end).is_some_and(|it| !(it.is(";") || it.is(",") || it.is(":") || starts_afresh(it))) {
+                    out.push(';');
+                }
                 i = end;
                 continue;
             }
@@ -600,7 +909,7 @@ fn raw_ref(item: &Item) -> String {
                     out.push_str(&raw_ref(item));
                 }
             } else {
-                out.push_str(&rewrite_seq(inner, open.text == "{"));
+                out.push_str(&rewrite_seq(inner, Seq::of(open)));
             }
             if let Some(close) = close {
                 out.push_str(&close.text);
@@ -691,7 +1000,7 @@ fn ends_value(t: &Tok) -> bool {
 fn starts_statement(t: &Tok) -> bool {
     match t.kind {
         Kind::Num | Kind::Str => true,
-        Kind::Ident => !t.is_kw(&["in", "instanceof", "of"]),
+        Kind::Ident => !t.is_kw(&["in", "instanceof", "of", "extends"]),
         Kind::Punct => matches!(t.text.as_str(), "{" | "!" | "~" | "++" | "--"),
         Kind::Template | Kind::Regex => false,
     }
@@ -840,7 +1149,7 @@ pub fn check_nesting(src: &str) -> Result<(), String> {
     if too_nested(&toks) {
         return Err(too_deep());
     }
-    let mut out = rewrite_seq(&build(toks), true);
+    let mut out = rewrite_seq(&tree(toks), Seq::Braces);
     out.push_str(&tail);
     if over_rewrite_limit(&out) {
         return Err(too_large());
@@ -891,7 +1200,7 @@ pub fn rewrite(src: &str) -> String {
     if too_nested(&toks) {
         return throw_too_deep();
     }
-    let mut out = rewrite_seq(&build(toks), true);
+    let mut out = rewrite_seq(&tree(toks), Seq::Braces);
     out.push_str(&tail);
     if over_rewrite_limit(&out) {
         return throw_too_large();
@@ -974,6 +1283,162 @@ mod tests {
         assert_eq!(n(&rewrite("typeof a + 'x'")), n("__add(typeof a,  'x')"));
         assert_eq!(n(&rewrite("i++ + 1")), n("__add(i++,  1)"));
         assert_eq!(n(&rewrite("2 ** 3 * 2")), n("__mul(2 ** 3,  2)"));
+    }
+
+    /// The right side of a compound assignment ends where JavaScript ends it, not at every line
+    /// break: a line that starts with an operator, a `.`, a `(` or a `[` continues it.
+    #[test]
+    fn a_compound_assignment_goes_on_over_a_line_break() {
+        assert_eq!(n(&rewrite("x += a\n  * 2;")), n("x = __add(x, (__mul(a,\n 2)));"));
+        assert_eq!(n(&rewrite("x -= a\n  + b\ny")), n("x = __sub(x, (__add(a,\n b)))\ny"));
+        assert_eq!(n(&rewrite("x += o\n  .f(5)\n  .v")), n("x = __add(x, (o\n.f(5)\n.v))"));
+        assert_eq!(n(&rewrite("x += c\n ? a\n : b\ny")), n("x = __add(x, (c\n? a\n: b))\ny"));
+        assert_eq!(n(&rewrite("x += typeof\n a")), n("x = __add(x, (typeof\n a))"));
+        assert_eq!(n(&rewrite("x += function f(a)\n{ return a }(4)")), n("x = __add(x, (function f(a)\n{ return a }(4)))"));
+        assert_eq!(n(&rewrite("x += class C extends B\n{ m() {} }\ny")), n("x = __add(x, (class C extends B\n{ m() {} }))\ny"));
+        // A conditional's `:` ends it, but not that of one inside.
+        assert_eq!(n(&rewrite("c ? x += 5 : x -= 5")), n("c ? x = __add(x, (5)) : x = __sub(x, (5))"));
+        assert_eq!(n(&rewrite("c ? x += d ? 1 : 2 : y")), n("c ? x = __add(x, (d ? 1 : 2)) : y"));
+        // A new statement on the next line.
+        for next in ["y = 2", "of = 2", "++y", "if (a) y = 2", "else y = 2", "{ y = 2 }", "'s'", "!y"] {
+            assert_eq!(n(&rewrite(&format!("x += a\n{next}"))), n(&format!("x = __add(x, (a))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += i++\n{next}"))), n(&format!("x = __add(x, (i++))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += of\n{next}"))), n(&format!("x = __add(x, (of))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += o.function()\n{next}"))), n(&format!("x = __add(x, (o.function()))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += class {{}}\n{next}"))), n(&format!("x = __add(x, (class {{}}))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += o.in\n{next}"))), n(&format!("x = __add(x, (o.in))\n{next}")), "{next}");
+        }
+        // Every line break ends a `yield`.
+        assert_eq!(n(&rewrite("function* g() { x += yield\n(2) }")), n("function* g() { x = __add(x, (yield));\n(2) }"));
+        assert_eq!(n(&rewrite("function* g() { x += yield\n- y }")), n("function* g() { x = __add(x, (yield));\n__neg(y) }"));
+        // A `(` or `[` does not continue `i++`, but it does continue a name; a `++` may come before one.
+        assert_eq!(n(&rewrite("x += i++\n(2)")), n("x = __add(x, (i++));\n(2)"));
+        assert_eq!(n(&rewrite("x += i--\n[0]")), n("x = __add(x, (i--));\n[0]"));
+        assert_eq!(n(&rewrite("x += i++\n`a`")), n("x = __add(x, (i++));\n`a`"));
+        assert_eq!(n(&rewrite("x += a\n`b`")), n("x = __add(x, (a\n`b`))"));
+        assert_eq!(n(&rewrite("c ? x += d ? yield\n: 1 : 2")), n("c ? x = __add(x, (d ? yield\n: 1)) : 2"));
+        assert_eq!(n(&rewrite("c ? x += yield\n: y")), n("c ? x = __add(x, (yield))\n: y"));
+        assert_eq!(n(&rewrite("x += class {}\n-y; 7")), n("x = __add(x, (__sub(class {},\ny))); 7"));
+        assert_eq!(n(&rewrite("x += a\n(2)")), n("x = __add(x, (a\n(2)))"));
+        assert_eq!(n(&rewrite("x += ++\ni")), n("x = __add(x, (++\ni))"));
+        // Nor does a function's or a class's header end at a line break.
+        assert_eq!(n(&rewrite("x += function\nf(a){ return a }(4)")), n("x = __add(x, (function\nf(a){ return a }(4)))"));
+        assert_eq!(n(&rewrite("x += class C\nextends B\n{ m() {} }")), n("x = __add(x, (class C\nextends B\n{ m() {} }))"));
+    }
+
+    #[test]
+    fn a_class_expression_is_an_operand_and_a_declaration_is_not() {
+        assert_eq!(n(&rewrite("a = class {}.length - c")), n("a = __sub(class {}.length, c)"));
+        assert_eq!(
+            n(&rewrite("a = 1 + class C extends f(b - 1) { m() { return b - 1 } }")),
+            n("a = __add(1, class C extends f(__sub(b, 1)) { m() { return __sub(b, 1) } })")
+        );
+        assert_eq!(n(&rewrite("a = class extends class {} {} - c")), n("a = __sub(class extends class {} {}, c)"));
+        assert_eq!(n(&rewrite("C = 1 + class extends {}.constructor {}; 7")), n("C = __add(1, class extends {}.constructor {}); 7"));
+        assert_eq!(n(&rewrite("x += class extends {}.constructor\n{}\ny")), n("x = __add(x, (class extends {}.constructor\n{}))\ny"));
+        assert_eq!(
+            n(&rewrite("switch (1) { case 1: class C {}\n-x; default: class D {}\n-x }")),
+            n("switch (1) { case 1: class C {}\n__neg(x); default: class D {}\n__neg(x) }")
+        );
+        assert_eq!(n(&rewrite("x += c ? 1 : class {}\n-y")), n("x = __add(x, (c ? 1 : __sub(class {},\ny)))"));
+        assert_eq!(n(&rewrite("new class { v = 2 }().v * 3")), n("__mul(new class { v = 2 }().v, 3)"));
+        assert_eq!(n(&rewrite("class C {}\n-b")), n("class C {}\n__neg(b)"));
+        assert_eq!(n(&rewrite("class C extends B {}\n[1, 2] - [1, 1]")), n("class C extends B {}\n__sub([1, 2], [1, 1])"));
+        assert_eq!(n(&rewrite("o = {class: 1 - b, a: 2}")), n("o = {class: __sub(1, b), a: 2}"));
+        assert_eq!(n(&rewrite("o = {class(a) { return a - b }}")), n("o = {class(a) { return __sub(a, b) }}"));
+        assert_eq!(n(&rewrite("o.class - b")), n("__sub(o.class, b)"));
+    }
+
+    #[test]
+    fn a_class_or_function_after_a_colon_is_a_declaration_only_after_a_case() {
+        for f in ["class C {}", "function f() {}", "async function f() {}"] {
+            for case in ["case 1:", "default:", "case 1: default:", "case a ? b : c:", "case 1: y = a ? b : c; case 2:"] {
+                assert_eq!(n(&rewrite(&format!("switch (1) {{ {case} {f}\n-x }}"))), n(&format!("switch (1) {{ {case} {f}\n__neg(x) }}")), "{case} {f}");
+            }
+            assert_eq!(
+                n(&rewrite(&format!("switch (1) {{ case 1: y = a ? b : {f}\n-x }}"))),
+                n(&format!("switch (1) {{ case 1: y = a ? b : __sub({f},\nx) }}"))
+            );
+            for key in ["k", "case", "default"] {
+                assert_eq!(n(&rewrite(&format!("o = {{{key}: {f} - 1}}"))), n(&format!("o = {{{key}: __sub({f}, 1)}}")), "{key} {f}");
+            }
+            assert_eq!(n(&rewrite(&format!("a ? b : {f} - c"))), n(&format!("a ? b : __sub({f}, c)")));
+            assert_eq!(n(&rewrite(&format!("x += {f}\n+2;7"))), n(&format!("x = __add(x, (__add({f},\n2)));7")));
+        }
+        // A property named `extends` is not the keyword.
+        assert_eq!(n(&rewrite("C = 1 + class extends o.extends {};7")), n("C = __add(1, class extends o.extends {});7"));
+        assert_eq!(n(&rewrite("x += class extends o.extends {}\n{y=2}")), n("x = __add(x, (class extends o.extends {}))\n{y=2}"));
+    }
+
+    #[test]
+    fn a_compound_assignment_ends_after_an_arrow_function_with_a_body() {
+        for next in ["+2", "-2", "(2)", "[2]", "`2`"] {
+            assert_eq!(n(&rewrite(&format!("x *= () => {{}}\n{next};7"))), n(&format!("x = __mul(x, (() => {{}}));\n{next};7")), "{next}");
+        }
+        assert_eq!(n(&rewrite("x *= () => {}\ny")), n("x = __mul(x, (() => {}))\ny"));
+        assert_eq!(n(&rewrite("x *= c ? () => {}\n: 1\n+ 2")), n("x = __mul(x, (c ? () => {}\n: __add(1,\n2)))"));
+        assert_eq!(n(&rewrite("x *= (() => {})\n+2")), n("x = __mul(x, (__add((() => {}),\n2)))"));
+        assert_eq!(n(&rewrite("x *= () => y\n+2")), n("x = __mul(x, (() => __add(y,\n2)))"));
+    }
+
+    #[test]
+    fn let_and_await_can_be_names() {
+        for name in ["let", "await"] {
+            assert_eq!(n(&rewrite(&format!("x += {name}\nx"))), n(&format!("x = __add(x, ({name}))\nx")), "{name}");
+        }
+        assert_eq!(n(&rewrite("async function g() {}\nx += await\nx")), n("async function g() {}\n\nx = __add(\nx, (await))\nx"));
+        assert_eq!(n(&rewrite("h = async () => await a;x += await\nx")), n("h = async () => await a;x = __add(x, (await))\nx"));
+        assert_eq!(n(&rewrite("x = 2 - let\n- a; let y = let * 3; let [z] = q")), n("x = __sub(__sub(2, let),\na); let y = __mul(let, 3); let [z] = q"));
+        assert_eq!(n(&rewrite("i++\nlet y = 1 - a")), n("i++\nlet y = __sub(1, a)"));
+        assert_eq!(n(&rewrite("async\ny => { x += await\nx }")), n("async\ny => { x = __add(x, (await))\nx }"));
+        // In an async function `await` is the operator, which a line break does not end.
+        for head in
+            ["async function g() {", "async function* g() {", "h = async () => {", "h = async y => {", "o = { async m() {", "async function g() { if (a) {"]
+        {
+            assert_eq!(n(&rewrite(&format!("{head} x += await\nf() }}"))), n(&format!("{head} x = __add(x, (await\nf())) }}")), "{head}");
+        }
+        for head in [
+            "async function g() { for await (y of z) {",
+            "async function g() { f()\n{",
+            "function f() { h = async () => {",
+            "async function g() { h = c ? async () => 0 : 1;",
+            "o = { async 'm'() {",
+            "o = { async async() {",
+            "class C { async #m() {",
+            "class C { static async *#m() {",
+            "o = { async [k]() {",
+            "o = { async if() {",
+            "f({ async m()\n{",
+            "async function g() { if (a)\n{",
+            "async function g() { o = c ? {} : 1; l: {",
+        ] {
+            assert_eq!(n(&rewrite(&format!("{head} x += await\nf() }}"))), n(&format!("{head} x = __add(x, (await\nf())) }}")), "{head}");
+        }
+        // The nearest function decides, and `async` can be a name.
+        for head in [
+            "async function g() { function f() {",
+            "async function g() { h = () => {",
+            "async function g() { o = { m() {",
+            "async function g() { o = { get m() {",
+            "async function g() { o = { m()\n{",
+            "async function g() { o = { while() {",
+            "async function g() { o = { k: { m()\n{",
+            "async function g() { o = c ? 1 : { m()\n{",
+            "async function g() { return { m()\n{",
+            "async function g() { f([{ m()\n{",
+            "async function g() { class C { m()\n{",
+            "async function g() { class C extends f({}) { static m()\n{",
+            "async function g() { o = { function() {",
+            "o = { async() {",
+            "o = { m: async => {",
+            "function async() {",
+            "o.async(y);{",
+        ] {
+            assert_eq!(n(&rewrite(&format!("{head} x += await\nx }}"))), n(&format!("{head} x = __add(x, (await))\nx }}")), "{head}");
+        }
+        assert_eq!(n(&rewrite("c ? async () => 0 : x += await\nx")), n("c ? async () => 0 : x = __add(x, (await))\nx"));
+        assert_eq!(n(&rewrite("c ? async () => d ? 1 : x += await\nf() : 2")), n("c ? async () => d ? 1 : x = __add(x, (await\nf())) : 2"));
+        assert_eq!(n(&rewrite("h = async () => x += await\nf()")), n("h = async () => x = __add(x, (await\nf()))"));
     }
 
     #[test]
