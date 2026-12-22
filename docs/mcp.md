@@ -17,12 +17,14 @@ project, since an unsaved one's default output would go to the home folder (#247
 session the footage a project names, and what an imported file pulls in, is read only inside the
 roots too: footage outside them shows as missing (#2131). Importing a folder, or a still's
 sequence, takes only the files that are inside the roots with symbolic links resolved. A headless
-session leaves the others out, and doesn't follow a link once it leads away from the roots. Over
-the bridge, where the desktop app lists the folder, a command that would take such a file is
-refused: an import, Replace Footage, setting a proxy, File Info, and the commands that read
-footage again (`file.reloadFootage`, `footage.reloadChanged`, `footage.check`), which also run on
-their own, not in a batch. The app's automatic reload and its check after opening a project are
-its own and are not checked. Scripts
+session leaves the others out, and doesn't follow a link once it leads away from the roots (a
+link may spell its target through a root as it was given or as it resolves, in the same case).
+Over the bridge, where the desktop app lists the folder, a command that would take such a file is
+refused: an import, a timeline's import, Replace Footage, setting a proxy, File Info, and the
+commands that read footage again (`file.reloadFootage`, `footage.reloadChanged`,
+`footage.check`). The timeline import and those three also run on their own, not in a batch.
+`prefs.set` can't turn on Automatically Reload Footage ▸ All Footage there. The app's own
+automatic reload and its check after opening a project are not checked. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.

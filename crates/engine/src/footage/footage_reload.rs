@@ -249,6 +249,26 @@ pub fn reload_items(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize> {
     Ok(reload(s, ids, true)?.0)
 }
 
+/// The files of items `ids` whose run a reload finds again in their folder: the sequences whose
+/// stored path is followed (`reload`).
+pub(crate) fn run_paths(s: &Session, ids: &[ItemId]) -> Vec<String> {
+    ids.iter()
+        .filter_map(|i| match s.project.item(*i).map(|x| &x.kind) {
+            Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence && s.stored_paths.check(f).is_ok() => Some(f.path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`run_paths`] of the items `footage.reloadChanged` would reload now: a watched file of theirs
+/// no longer has the stamp last seen ([`apply_stamps`]).
+pub(crate) fn changed_run_paths(s: &Session) -> Vec<String> {
+    let changed: BTreeSet<String> =
+        reload_paths(s).into_iter().filter(|p| s.footage_stamps.get(p).is_some_and(|seen| s.services.stamp(p).is_some_and(|now| now != *seen))).collect();
+    let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if changed.contains(&f.path))).map(|i| i.id).collect();
+    run_paths(s, &ids)
+}
+
 /// Reload items `ids`. `undoable` makes it an edit; otherwise it records the disk without
 /// modifying the project, and an item whose file can't be read now (another app is still
 /// writing it) is left as it was. Returns the number reloaded and the files that couldn't be read

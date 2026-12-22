@@ -25,7 +25,8 @@ fn format_p(p: &Value, cmd: &str) -> Result<Option<TimelineFormat>> {
     }
 }
 
-fn import_timeline(s: &mut Session, p: &Value) -> Result<Value> {
+/// What `file.importTimeline` reads: the document at `path`, its format and how to read it.
+fn timeline_document(s: &Session, p: &Value) -> Result<(Vec<u8>, Option<TimelineFormat>, ImportOptions)> {
     const CMD: &str = "file.importTimeline";
     let path = str_p(p, "path").ok_or_else(|| bad(CMD, "missing `path`"))?.to_string();
     if path.to_ascii_lowercase().ends_with(".prproj") {
@@ -42,6 +43,27 @@ fn import_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         name: fp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Timeline".into()),
         edl_frame_rate: f_p(p, "edlFrameRate"),
     };
+    Ok((bytes, format, opts))
+}
+
+/// The media files that are there among those `file.importTimeline` with these params names: it
+/// probes each the way it imports, with its run.
+pub(super) fn media_paths(s: &Session, p: &Value) -> Result<Vec<String>> {
+    let (bytes, format, opts) = timeline_document(s, p)?;
+    let mut paths = vec![];
+    let mut note = |m: &str| {
+        if s.services.exists(m) {
+            // A relative one is read against this app's working folder.
+            paths.push(std::path::absolute(m).map_or_else(|_| m.to_string(), |a| a.to_string_lossy().into_owned()));
+        }
+        None
+    };
+    effectcraft_interchange::import(&mut Project::default(), &bytes, format, &opts, &mut note).map_err(|e| EngineError::Other(e.to_string()))?;
+    Ok(paths)
+}
+
+fn import_timeline(s: &mut Session, p: &Value) -> Result<Value> {
+    let (bytes, format, opts) = timeline_document(s, p)?;
     let importer = s.importer.clone();
     let services = s.services.clone();
     let rate = s.sequence_rate();

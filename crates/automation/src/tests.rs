@@ -1913,7 +1913,9 @@ fn bridged_automation_roots_refuse_an_import_that_would_take_a_link_leading_outs
             ("file.importRecent", json!({"path": mixed})),
             ("mediaBrowser.import", json!({"paths": [picked]})),
             ("mediaBrowser.fileInfo", json!({"path": picked})),
-            ("file.replaceFootage", json!({"path": picked})),
+            ("file.replaceFootage", json!({"path": picked, "sequence": true})),
+            // In a batch the replaced item counts as a sequence.
+            ("engine.batch", json!({"steps": [{"command": "file.replaceFootage", "params": {"path": picked}}]})),
             ("file.setProxy", json!({"path": picked})),
             ("layer.newModel", json!({"path": mixed})),
             ("engine.batch", json!({"steps": [{"command": "file.import", "params": import}]})),
@@ -1945,30 +1947,40 @@ fn bridged_automation_roots_refuse_an_import_that_would_take_a_link_leading_outs
     }
 }
 
-/// Over the bridge, a command that reads the project's footage again finds a sequence's run anew:
-/// a link leading outside the roots that turned up beside it must not join it.
+/// Over the bridge, a command that reads folders its parameters don't name (the project's footage
+/// again, or a timeline's media) is refused when a link leading outside the roots would come with
+/// a run: exactly the runs the app would read, as it says them.
 #[test]
 fn bridged_automation_roots_refuse_a_reload_that_would_take_a_link_leading_outside() {
     #[cfg(unix)]
     {
         use crate::confine::Confinement;
+        use effectcraft_engine::project::{Footage, ItemKind, Proxy};
         let base = std::env::temp_dir().join(format!("ec-mcp-bridge-reload-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (read, outside) = (base.join("in"), base.join("elsewhere"));
-        for d in [&read, &outside] {
+        for d in [&read.join("sub"), &outside] {
             std::fs::create_dir_all(d).unwrap();
         }
         let red = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
-        for f in [read.join("x_0001.png"), read.join("x_0002.png"), read.join("still_0001.png"), outside.join("secret.png")] {
+        let files = ["x_0001.png", "x_0002.png", "still_0001.png", "bare_0001.png", "proxy_0001.png", "solo_0001.png"];
+        for f in files.map(|f| read.join(f)).into_iter().chain([outside.join("secret.png")]) {
             red.save(f).unwrap();
         }
-        // A desktop app.
+        // A desktop app with All Footage on and footage whose proxy was saved without metadata.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let file = |name: &str| read.join(name).to_string_lossy().into_owned();
+        let original = Footage { path: file("bare_0001.png"), width: 8, height: 8, has_video: true, ..Default::default() };
+        let proxy = Footage { path: file("proxy_0001.png"), has_video: true, ..Default::default() };
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut out = stream.try_clone().unwrap();
             let mut session = effectcraft_host::session();
+            session.prefs.import.auto_reload_footage = "all".into();
+            let project = std::sync::Arc::make_mut(&mut session.project);
+            let id = project.add_item("bare", Default::default(), None, ItemKind::Footage(original));
+            project.item_mut(id).unwrap().proxy = Some(Box::new(Proxy { footage: proxy, enabled: true }));
             for line in BufReader::new(stream).lines() {
                 let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 let p = &msg["params"];
@@ -1983,41 +1995,86 @@ fn bridged_automation_roots_refuse_a_reload_that_would_take_a_link_leading_outsi
         let mut b = Backend::bridge(&addr).unwrap();
         b.confine(Confinement::new(std::slice::from_ref(&read), &[]).unwrap());
         let import = |b: &mut Backend, name: &str, sequence: bool| {
-            b.exec("file.import", json!({"paths": [read.join(name)], "sequence": sequence})).unwrap()["items"][0].as_u64().unwrap()
+            b.exec("file.import", json!({"paths": [file(name)], "sequence": sequence})).unwrap()["items"][0].as_u64().unwrap()
         };
         let sequence = import(&mut b, "x_0001.png", true);
         let still = import(&mut b, "still_0001.png", false);
         let frames = |b: &mut Backend| b.exec("item.metadata", json!({"item": sequence})).unwrap()["item"]["sequenceFiles"].as_u64().unwrap();
-        b.exec("file.reloadFootage", json!({"items": [sequence]})).unwrap();
-        b.exec("footage.reloadChanged", json!({})).unwrap();
-        // Added after the import, along with a link in the still's run.
-        for name in ["x_0003.png", "still_0002.png"] {
+        let allowed = |b: &mut Backend, id: &str, params: Value| {
+            b.exec(id, params.clone()).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+        };
+        let refused = |b: &mut Backend, id: &str, params: Value, link: &str| {
+            let e = b.exec(id, params.clone()).unwrap_err().to_string();
+            assert!(e.contains(link) && e.contains("outside the automation roots"), "{id} {params}: {e}");
+            assert_eq!(frames(b), 2, "{id} {params}");
+        };
+        allowed(&mut b, "file.reloadFootage", json!({"items": [sequence]}));
+        allowed(&mut b, "footage.reloadChanged", json!({}));
+        // Added after the import: links in the runs of the sequence, the still and the proxy.
+        for name in ["x_0003.png", "still_0002.png", "proxy_0002.png"] {
             std::os::unix::fs::symlink(outside.join("secret.png"), read.join(name)).unwrap();
         }
-        b.exec("prefs.set", json!({"key": "import.autoReloadFootage", "value": "all"})).unwrap();
+        // Nothing changed on disk, so nothing is read again; then a frame changes.
+        allowed(&mut b, "footage.reloadChanged", json!({}));
+        assert_eq!(frames(&mut b), 2);
+        let mut bytes = std::fs::read(read.join("x_0001.png")).unwrap();
+        bytes.extend_from_slice(b"changed");
+        std::fs::write(read.join("x_0001.png"), bytes).unwrap();
+        refused(&mut b, "footage.reloadChanged", json!({}), "x_0003.png");
+        allowed(&mut b, "project.select", json!({"items": [sequence]}));
         for (id, params) in [
             ("file.reloadFootage", json!({"items": [sequence]})),
             ("file.reloadFootage", json!({"item": sequence})),
             ("file.reloadFootage", json!({})),
-            ("footage.reloadChanged", json!({})),
             // Without `sequence` it brings the new file's run, as the item is a sequence.
-            ("file.replaceFootage", json!({"item": sequence, "path": read.join("x_0001.png")})),
+            ("file.replaceFootage", json!({"item": sequence, "path": file("x_0001.png")})),
+            ("file.replaceFootage", json!({"path": file("x_0001.png")})),
         ] {
-            let e = b.exec(id, params.clone()).unwrap_err().to_string();
-            assert!(e.contains("x_0003.png") && e.contains("outside the automation roots"), "{id} {params}: {e}");
-            assert_eq!(frames(&mut b), 2, "{id} {params}");
+            refused(&mut b, id, params, "x_0003.png");
         }
-        for id in ["file.reloadFootage", "footage.reloadChanged", "footage.check"] {
+        // With the still selected, only it is read: one file, not its run.
+        allowed(&mut b, "project.select", json!({"items": [still]}));
+        allowed(&mut b, "file.reloadFootage", json!({}));
+        allowed(&mut b, "file.replaceFootage", json!({"path": file("still_0001.png")}));
+        // A still takes only its own file when it is named, too.
+        allowed(&mut b, "file.reloadFootage", json!({"items": [still]}));
+        allowed(&mut b, "file.replaceFootage", json!({"item": still, "path": file("still_0001.png")}));
+        // The check finds runs only for what was saved without metadata: here a proxy.
+        allowed(&mut b, "footage.check", json!({"items": [sequence, still], "wait": true}));
+        refused(&mut b, "footage.check", json!({"wait": true}), "proxy_0002.png");
+        // A timeline's media bring their runs too, however it spells them.
+        for (media, link) in [("x_0001.png", "x_0003.png"), ("sub/../x_0001.png", "x_0003.png")] {
+            let edl = format!(
+                "TITLE: CUT\nFCM: NON-DROP FRAME\n\n001  A001     V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n* FROM CLIP NAME: x_0001.png\n* SOURCE FILE: {}\n",
+                file(media)
+            );
+            std::fs::write(read.join("cut.edl"), edl).unwrap();
+            refused(&mut b, "file.importTimeline", json!({"path": file("cut.edl")}), link);
+        }
+        let edl = std::fs::read_to_string(read.join("cut.edl")).unwrap().replace("sub/../x_0001.png", "solo_0001.png");
+        std::fs::write(read.join("cut.edl"), edl).unwrap();
+        allowed(&mut b, "file.importTimeline", json!({"path": file("cut.edl")}));
+        for id in ["file.reloadFootage", "footage.reloadChanged", "footage.check", "file.importTimeline"] {
             let e = b.exec("engine.batch", json!({"steps": [{"command": id}]})).unwrap_err().to_string();
             assert!(e.contains("on its own"), "{id}: {e}");
         }
-        // A still takes only its own file, and every sequence already has its size.
-        b.exec("file.reloadFootage", json!({"items": [still]})).unwrap();
-        b.exec("file.replaceFootage", json!({"item": still, "path": read.join("still_0001.png")})).unwrap();
-        b.exec("footage.check", json!({"wait": true})).unwrap();
+        // The query is held to the rules of the command it asks about.
+        let e = b.exec("footage.folderReads", json!({"command": "file.importTimeline", "params": {"path": "cut.edl"}})).unwrap_err().to_string();
+        assert!(e.contains("give an absolute path"), "{e}");
+        // The app's own reloading of sequences can't be turned on.
+        for params in [
+            json!({"key": "import.autoReloadFootage", "value": "all"}),
+            json!({"values": {"import/autoReloadFootage": "all"}}),
+            json!({"key": "import", "value": {"autoReloadFootage": "all"}}),
+        ] {
+            for (id, params) in [("prefs.set", params.clone()), ("engine.batch", json!({"steps": [{"command": "prefs.set", "params": params}]}))] {
+                let e = b.exec(id, params.clone()).unwrap_err().to_string();
+                assert!(e.contains("All Footage"), "{id} {params}: {e}");
+            }
+        }
         // Sequences are not reloaded on a change unless All Footage is on.
-        b.exec("prefs.set", json!({"key": "import.autoReloadFootage", "value": "nonSequence"})).unwrap();
-        b.exec("footage.reloadChanged", json!({})).unwrap();
+        allowed(&mut b, "prefs.set", json!({"key": "import.autoReloadFootage", "value": "nonSequence"}));
+        allowed(&mut b, "footage.reloadChanged", json!({}));
         assert_eq!(frames(&mut b), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2031,23 +2088,33 @@ fn automation_roots_do_not_follow_a_link_that_leads_away_from_them() {
     {
         use crate::confine::{ConfinedServices, Confinement};
         use effectcraft_engine::{FsServices, Services};
-        let base = std::env::temp_dir().join(format!("ec-mcp-follow-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let top = std::env::temp_dir().join(format!("ec-mcp-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(top.join("real")).unwrap();
+        let link = |target: std::path::PathBuf, at: std::path::PathBuf| std::os::unix::fs::symlink(target, at).unwrap();
+        // Everything sits below a link, as a temp folder below macOS's `/var` does.
+        let base = top.join("linked");
+        link(top.join("real"), base.clone());
         let (read, alias, outside) = (base.join("in"), base.join("alias"), base.join("elsewhere"));
         let shots = read.join("shots");
-        for d in [&shots, &outside] {
+        // Another folder than `in` where case counts.
+        let other_case = base.join("IN");
+        for d in [&shots, &outside, &other_case] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(read.join("own.png"), b"inside").unwrap();
-        let link = |target: std::path::PathBuf, at: std::path::PathBuf| std::os::unix::fs::symlink(target, at).unwrap();
         link(read.clone(), alias.clone());
         link(read.join("own.png"), outside.join("back.png"));
+        link(read.join("own.png"), other_case.join("back.png"));
         link("../own.png".into(), shots.join("relative.png"));
         link(shots.join("relative.png"), shots.join("chain.png"));
         // Spelled through the root as it was given.
         link(alias.join("own.png"), shots.join("aliased.png"));
         link(outside.join("back.png"), shots.join("away.png"));
         link("../../elsewhere/back.png".into(), shots.join("away-relative.png"));
+        link(other_case.join("back.png"), shots.join("away-case.png"));
+        // A target spelled as a folder is no file.
+        link("../own.png/".into(), shots.join("slash.png"));
         link("loop.png".into(), shots.join("loop.png"));
         let confined = ConfinedServices::new(std::sync::Arc::new(FsServices), Confinement::new(&[alias], &[]).unwrap());
         let mut names: Vec<String> = confined
@@ -2057,7 +2124,7 @@ fn automation_roots_do_not_follow_a_link_that_leads_away_from_them() {
             .collect();
         names.sort();
         assert_eq!(names, ["aliased.png", "chain.png", "relative.png"]);
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&top);
     }
 }
 
