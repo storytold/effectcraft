@@ -111,13 +111,15 @@ pub fn effects(layer: &Layer) -> impl Iterator<Item = &PropGroup> {
 }
 
 /// The pins a recording of `pin` takes along when it is one of several `selected`: the other
-/// selected pins of its layer. Read from the project, since an effect's overlay may not have been
+/// selected pins of its layer that record motion (`puppet.recordPin` refuses the rest, and the
+/// whole recording with them). Read from the project, since an effect's overlay may not have been
 /// evaluated yet, and its pins not drawn.
 pub fn recorded_with(layer: &Layer, pin: u64, selected: &[(LayerId, u64)]) -> Vec<u64> {
     if !selected.contains(&(layer.id, pin)) {
         return vec![];
     }
-    let pins = effects(layer).flat_map(puppet::meshes).flat_map(puppet::pins).map(|g| g.uid);
+    let moves = |g: &&PropGroup| PinKind::from_index(g.get("kind").map_or(0, |k| k.value.as_enum())).moves();
+    let pins = effects(layer).flat_map(puppet::meshes).flat_map(puppet::pins).filter(moves).map(|g| g.uid);
     pins.filter(|p| *p != pin && selected.contains(&(layer.id, *p))).collect()
 }
 

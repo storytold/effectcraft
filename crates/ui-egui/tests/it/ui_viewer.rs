@@ -3086,8 +3086,15 @@ fn every_puppet_effect_shows_its_pins_and_a_clicked_pin_picks_its_effect() {
     click(&mut h, at);
     assert_eq!(h.state().session.state.selected_props, [(LayerId(id), second)]);
     assert_eq!(pin_count(&h, id), before, "no pin stacked on it");
+    let was = puppets(&h);
     drag(&mut h, at, at + vec2(12.0, 0.0));
     assert_eq!(pin_count(&h, id), before, "dragged, not placed");
+    let now = puppets(&h);
+    assert_eq!(now[0], was[0], "the first effect's pins stay");
+    let x = |fx: &effectcraft_engine::project::PropGroup| {
+        fx.find_group(second).unwrap().get("position").unwrap().value_at(effectcraft_engine::time::Tick::ZERO).as_vec2()[0]
+    };
+    assert!(x(&now[1]) > x(&was[1]) + 5.0, "the clicked pin moved: {} to {}", x(&was[1]), x(&now[1]));
     let added = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [20, 60]})).unwrap()["pin"].as_u64().unwrap();
     assert!(puppets(&h)[1].find_group(added).is_some(), "the next pin joins the clicked pin's effect");
 }
@@ -3126,6 +3133,44 @@ fn hiding_the_pins_ends_a_puppet_drag_or_recording() {
     }
 }
 
+/// Another comp opened as the pins are hidden (a script may do both between two frames): the
+/// recording's own comp goes back to where it began, and the one opened keeps its time.
+#[test]
+fn a_recording_dropped_in_another_comp_leaves_that_comps_time() {
+    use effectcraft_engine::time::Tick;
+    let (mut h, _, _) = puppet_harness();
+    let s = &mut h.state_mut().session;
+    let main = s.state.active_comp.unwrap();
+    s.execute("comp.new", json!({"name": "Other", "width": 640, "height": 360, "duration": 4})).unwrap();
+    let other = s.state.active_comp.unwrap();
+    assert_ne!(main, other);
+    s.set_time(Tick::from_seconds_f64(2.0));
+    s.open_comp(main);
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(3);
+    let began = h.state().session.time_of(main);
+    let pin = drawn_pins(&h)[0];
+    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    let modifiers = egui::Modifiers::COMMAND;
+    h.event(Event::ModifiersChanged(modifiers));
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+    h.step();
+    for i in 1..=8 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    assert_ne!(h.state().session.time_of(main), began, "recording");
+    let s = &mut h.state_mut().session;
+    let kept = s.time_of(other);
+    s.execute("puppet.mesh", json!({"showPins": false})).unwrap();
+    s.open_comp(other);
+    h.event(Event::PointerMoved(at + vec2(60.0, 0.0)));
+    h.step();
+    assert_eq!(h.state().session.time_of(other), kept, "the comp opened keeps its time");
+    assert_eq!(h.state().session.time_of(main), began, "the recorded comp goes back");
+}
+
 /// With several Puppet effects a press is judged by the mesh of the one it edits. Where only
 /// another effect's mesh reaches, off the art, there is nothing to pin: a drag is a marquee, as on
 /// any empty part of the comp (#2865).
@@ -3162,7 +3207,8 @@ fn a_drag_from_another_puppet_effects_mesh_is_a_marquee() {
 }
 
 /// A recording takes the selected pins from the project: one of an effect whose overlay is not
-/// drawn yet is recorded with the rest.
+/// drawn yet is recorded with the rest. Pins that record no motion stay out of it, since the
+/// engine would refuse the whole recording.
 #[test]
 fn a_puppet_recording_takes_every_selected_pin_of_the_layer() {
     let (mut h, id, _) = puppet_harness();
@@ -3172,11 +3218,13 @@ fn a_puppet_recording_takes_every_selected_pin_of_the_layer() {
     let fx = c.layer(LayerId(id)).unwrap().effects().unwrap().groups().filter(|g| effectcraft_engine::effects::puppet::is_puppet(g)).last().unwrap().uid;
     s.state.selected_props = vec![(LayerId(id), fx)];
     let other = s.execute("puppet.addPin", json!({"layer": id, "position": [40, 15]})).unwrap()["pin"].as_u64().unwrap();
+    let [bend, starch] =
+        ["bend", "starch"].map(|kind| s.execute("puppet.addPin", json!({"layer": id, "kind": kind, "position": [20, 60]})).unwrap()["pin"].as_u64().unwrap());
     let app = h.state();
     let layer = app.session.active_comp().unwrap().layer(LayerId(id)).unwrap();
     let first = drawn_pins(&h)[0];
-    let selected = [(LayerId(id), first), (LayerId(id), other), (LayerId(id), fx), (LayerId(id + 1000), other)];
-    assert_eq!(effectcraft_ui_egui::panels::puppet_tool::recorded_with(layer, first, &selected), [other], "pins of this layer only");
+    let selected = [first, other, fx, bend, starch].map(|u| (LayerId(id), u)).into_iter().chain([(LayerId(id + 1000), other)]).collect::<Vec<_>>();
+    assert_eq!(effectcraft_ui_egui::panels::puppet_tool::recorded_with(layer, first, &selected), [other], "pins of this layer that move, only");
     assert!(effectcraft_ui_egui::panels::puppet_tool::recorded_with(layer, first, &selected[1..]).is_empty(), "an unselected pin records alone");
 }
 

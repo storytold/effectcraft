@@ -118,6 +118,14 @@ pub fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
     puppets().find(selected).or_else(|| puppets().next()).map(|g| g.uid)
 }
 
+/// The Puppet effect a command works on: the one holding the mesh it names (`mesh`), whatever is
+/// selected, else [`find_puppet`]'s.
+fn puppet_of(s: &Session, cid: ItemId, lid: LayerId, mesh: Option<Uid>) -> Option<Uid> {
+    let holds = |g: &&PropGroup| puppet::is_puppet(g) && mesh.is_some_and(|m| puppet::meshes(g).any(|x| x.uid == m));
+    let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
+    fx.groups().find(holds).map(|g| g.uid).or_else(|| find_puppet(s, cid, lid))
+}
+
 fn snapped(s: &Session, cid: ItemId, p: &Value) -> Result<Tick> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     Ok(comp.frame_rate.snap_nearest(super::time_p(s, p, Some(comp))?))
@@ -171,8 +179,8 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Which mesh: the one under the click (through the current deformation), else a new one.
-    let fx_uid = find_puppet(s, cid, lid);
     let want_mesh = uint_p(p, "mesh")?;
+    let fx_uid = puppet_of(s, cid, lid, want_mesh);
     let new_mesh = p.get("newMesh").and_then(Value::as_bool).unwrap_or(false);
     // (mesh, the pin's rest point, where it is now)
     let mut target: Option<(Uid, [f64; 2], [f64; 2])> = None;
@@ -599,7 +607,7 @@ fn mesh_opts(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(e) => return Err(e),
     };
-    let fx = find_puppet(s, cid, lid).ok_or_else(|| bad(cmd, "the layer has no Puppet effect (add a pin first)"))?;
+    let fx = puppet_of(s, cid, lid, want).ok_or_else(|| bad(cmd, "the layer has no Puppet effect (add a pin first)"))?;
     let t = snapped(s, cid, p)?;
     let lt = layer_time(s, cid, lid, t)?;
     s.edit("Puppet Mesh", merge_p(p), |proj, st| {

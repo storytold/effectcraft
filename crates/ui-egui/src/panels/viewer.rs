@@ -1628,7 +1628,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     let began = ui.input(|i| i.time);
                     // Dragging one of several selected pins records them all.
                     let others = super::puppet_tool::recorded_with(l, h.pin, &app.session.state.selected_props);
-                    return Some(Gesture::PuppetRecord { layer: h.layer, pin: h.pin, others, inv, began, cti: time, samples: vec![(0.0, [lp.x, lp.y])] });
+                    let samples = vec![(0.0, [lp.x, lp.y])];
+                    return Some(Gesture::PuppetRecord { comp: ectx.comp_id, layer: h.layer, pin: h.pin, others, inv, began, cti: time, samples });
                 }
                 Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false, made_mesh: None })
             }),
@@ -1824,8 +1825,8 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
 }
 
 /// Show Pins was turned off during a Puppet drag: end it, since it would go on editing pins that
-/// can't be seen. What it did until then stays (one undo step); a recording is dropped, and the
-/// current time goes back to where it began.
+/// can't be seen. What it did until then stays (one undo step); a recording is dropped, and its
+/// comp's current time goes back to where it began, even if another comp has been opened since.
 fn drop_hidden_pins(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
     use Gesture::{PinMarquee, PuppetPin, PuppetRecord, PuppetRotate, PuppetScale};
     if app.session.state.puppet.show_pins
@@ -1833,8 +1834,8 @@ fn drop_hidden_pins(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, 
     {
         return false;
     }
-    if let Some(PuppetRecord { cti, .. }) = gesture {
-        app.session.set_time(*cti);
+    if let Some(PuppetRecord { comp, cti, .. }) = gesture {
+        app.session.set_time_of(*comp, *cti);
     }
     ui.data_mut(|d| d.remove::<Gesture>(gid));
     app.ui.status = crate::i18n::tr(super::puppet_tool::PINS_HIDDEN).to_string();
@@ -2043,7 +2044,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 }
                 let _ = app.session.execute("mask.setVertex", params);
             }
-            Gesture::PuppetRecord { layer, pin, others, inv, began, cti, mut samples } => {
+            Gesture::PuppetRecord { comp, layer, pin, others, inv, began, cti, mut samples } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
                 let now = ui.input(|i| i.time) - began;
                 if samples.last().is_none_or(|s| now > s.0) {
@@ -2054,7 +2055,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 app.session.set_time(cti + Tick::from_seconds_f64(now / speed));
                 painter.circle_filled(pos, 6.0, Color32::from_rgb(0xe0, 0x30, 0x30));
                 painter.text(pos + vec2(10.0, -10.0), Align2::LEFT_BOTTOM, crate::i18n::tr("Recording"), Tokens::ui(11.0), Color32::from_rgb(0xff, 0x60, 0x60));
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::PuppetRecord { layer, pin, others, inv, began, cti, samples }));
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::PuppetRecord { comp, layer, pin, others, inv, began, cti, samples }));
                 ui.ctx().request_repaint();
             }
             Gesture::PuppetRotate { layer, pin, center, last, rotation } => {
