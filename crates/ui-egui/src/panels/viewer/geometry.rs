@@ -97,9 +97,8 @@ pub(super) fn gizmo_axis_lengths(
     use effectcraft_engine::geom::vec3;
     let base = 60.0 / zoom;
     let units = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)];
-    let shown = |u: effectcraft_engine::geom::Vec3, len: f64| {
-        project_segment(pc, origin, origin + u * len).map_or(0.0, |[a, b]| (b[0] - a[0]).hypot(b[1] - a[1]))
-    };
+    let shown =
+        |u: effectcraft_engine::geom::Vec3, len: f64| project_segment(pc, origin, origin + u * len).map_or(0.0, |[a, b]| (b[0] - a[0]).hypot(b[1] - a[1]));
     let world = units.map(|u| {
         let k = w.apply_vec(u).length();
         let len = if k.is_finite() && k > 1e-9 { base / k } else { base };
