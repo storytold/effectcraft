@@ -1289,6 +1289,43 @@ fn a_collapsed_precomp_layers_switch_blurs_only_its_own_motion() {
     assert!(smear > 10, "the precomp layer's motion carries its contents: {smear} px");
 }
 
+/// A shape is rasterised for the size it is drawn at. Here that is a tenth of its own at the
+/// frame, and several times its own at the ends of the shutter.
+#[test]
+fn a_shape_in_a_growing_precomp_layer_is_as_sharp_as_one_that_grows_itself() {
+    let picture = |nested: bool| {
+        let (mut p, cid) = project(80, 80);
+        p.comp_mut(cid).unwrap().motion_blur_samples = 4;
+        let grow = |l: &mut effectcraft_project::Layer| {
+            l.switches.motion_blur = true;
+            l.props.prop_mut("transform/scale").unwrap().keys =
+                [-1.0, 1.0].map(|s| effectcraft_keyframe::Keyframe::new(Tick::from_seconds_f64(s), Value::Vec3([10.0 + s * 30.0 * 1500.0; 3]))).to_vec();
+        };
+        let inner = if nested { p.add_item("N", Default::default(), None, ItemKind::Comp(p.comp(cid).unwrap().clone().into())) } else { cid };
+        add(&mut p, inner, LayerSource::Shape, |l| {
+            l.switches.three_d = true;
+            let mut next = 10_000u64;
+            let ids = &mut build::Ids(&mut next);
+            let shapes = vec![build::shape_rect(ids, [12.0, 12.0], [0.0, 0.0], 0.0), build::shape_fill(ids, [1.0; 4])];
+            l.props.sub_mut("contents").unwrap().children.push(build::shape_group(ids, "Square", shapes).into());
+            if !nested {
+                grow(l);
+            }
+        });
+        if nested {
+            add(&mut p, cid, LayerSource::Comp { item: inner }, |l| {
+                (l.switches.three_d, l.switches.collapse) = (true, true);
+                grow(l);
+            });
+        }
+        render(&p, cid)
+    };
+    let (own, nested) = (picture(false), picture(true));
+    assert!(partial(&own, 40) > 10, "the growth is blurred");
+    let off = own.data.iter().zip(&nested.data).map(|(a, b)| (a[3] - b[3]).abs()).fold(0.0, f32::max);
+    assert!(off < 1e-3, "the opacity differs by up to {off}");
+}
+
 #[test]
 fn extruded_strokes_render_as_bevelled_meshes() {
     let (mut p, cid) = project(200, 120);

@@ -1063,6 +1063,9 @@ fn collapsed_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, sub: Option<&EvalCtx
     let own = own_time(r, ctx, sub, layer);
     let op = own.opacity(layer) as f32 * r.opacity_mul();
     let Some((nested, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return };
+    // Text and shapes are rasterised for the size they have at the sub-sample.
+    let l2c = own.layer_to_comp(layer).0;
+    let nested = Renderer { outer: Some(r.outer.map_or(l2c, |o| o * l2c)), ..nested };
     // Essential Properties overrides are nested layers' values: a blurred one takes them at the
     // sub-sample too. Whether the precomp is collapsed and which layers show is decided at the frame
     // time, as for the run itself, so a shutter that opens before the nested comp starts drops none.
