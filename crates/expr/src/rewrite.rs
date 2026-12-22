@@ -159,7 +159,14 @@ fn regex_allowed(prev: &[Tok]) -> bool {
     match t.kind {
         Kind::Num | Kind::Str | Kind::Template | Kind::Regex => false,
         // A keyword after `.`, `?.` or `#` is a member's name (`o.default / 2`): a value.
-        Kind::Ident => (t.is_kw(DELIM_KW) || t.is_kw(PREFIX_KW)) && !is_member_name(prev, prev.len() - 1),
+        Kind::Ident if is_member_name(prev, prev.len() - 1) => false,
+        // `of` is a keyword only between a loop's target and its iterable (`for (x of /a/.exec(s))`);
+        // anywhere else it is a name (`var of = 6; of / 2`). `let` cannot be followed by a regex, so
+        // it is a name wherever a `/` follows it. (`yield` and `await` can be either, which only a
+        // parse could tell apart: they stay keywords.)
+        Kind::Ident if t.is_kw(&["of"]) => prev.len().checked_sub(2).is_some_and(|k| ends_value(&prev[k])),
+        Kind::Ident if t.is_kw(&["let"]) => false,
+        Kind::Ident => t.is_kw(DELIM_KW) || t.is_kw(PREFIX_KW),
         Kind::Punct => !matches!(t.text.as_str(), ")" | "]" | "}" | "++" | "--"),
     }
 }
@@ -181,9 +188,36 @@ fn skip_string(c: &[char], mut i: usize) -> usize {
     (i + 1).min(c.len())
 }
 
+/// For a `/` at `i` in the code of a template's `${…}`: the index after the comment or the regular
+/// expression literal that starts there, or `None` when it is a division. `prev` is the last
+/// character of code before it (not white space, not a comment), `None` at the start of the code.
+/// A `/` after a character that ends a value is a division; after one that cannot is the start
+/// of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
+fn skip_slash(c: &[char], i: usize, prev: Option<char>) -> Option<usize> {
+    match c.get(i + 1) {
+        Some('*') => {
+            let mut k = i + 2;
+            while k < c.len() && !(c[k] == '*' && c.get(k + 1) == Some(&'/')) {
+                k += 1;
+            }
+            Some((k + 2).min(c.len()))
+        }
+        Some('/') => {
+            let mut k = i;
+            while k < c.len() && !is_line_break(c[k]) {
+                k += 1;
+            }
+            Some(k)
+        }
+        _ if prev.is_none_or(|p| "(,=:[!&|?{;".contains(p)) => Some(skip_regex(c, i)),
+        _ => None,
+    }
+}
+
 fn skip_template(c: &[char], mut i: usize) -> usize {
     i += 1;
     let mut depth = 0usize;
+    let mut prev: Option<char> = None;
     while i < c.len() {
         match c[i] {
             '\\' => i += 1,
@@ -196,9 +230,25 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
             '}' if depth > 0 => depth -= 1,
             '\'' | '"' if depth > 0 => {
                 i = skip_string(c, i);
+                prev = Some('"');
                 continue;
             }
+            // A brace in a comment or a regex closes nothing.
+            '/' if depth > 0 => {
+                if let Some(end) = skip_slash(c, i, prev) {
+                    if !matches!(c.get(i + 1), Some('*' | '/')) {
+                        prev = Some('/');
+                    }
+                    i = end;
+                    continue;
+                }
+            }
             _ => {}
+        }
+        if let Some(&ch) = c.get(i)
+            && !ch.is_whitespace()
+        {
+            prev = Some(ch);
         }
         i += 1;
     }
@@ -785,6 +835,7 @@ fn substitutions(template: &str) -> Vec<String> {
             '$' if c.get(i + 1) == Some(&'{') => {
                 let start = i + 2;
                 let (mut j, mut depth) = (start, 0usize);
+                let mut prev: Option<char> = None;
                 while j < c.len() {
                     match c[j] {
                         '{' => depth += 1,
@@ -792,28 +843,34 @@ fn substitutions(template: &str) -> Vec<String> {
                         '}' => depth -= 1,
                         '\'' | '"' => {
                             j = skip_string(&c, j);
+                            prev = Some('"');
                             continue;
                         }
                         '`' => {
                             j = skip_template(&c, j);
+                            prev = Some('`');
                             continue;
                         }
-                        // A brace in a comment closes nothing.
-                        '/' if c.get(j + 1) == Some(&'*') => {
-                            j += 2;
-                            while j < c.len() && !(c[j] == '*' && c.get(j + 1) == Some(&'/')) {
-                                j += 1;
+                        // A brace in a comment or a regex closes nothing.
+                        '/' => {
+                            if let Some(end) = skip_slash(&c, j, prev) {
+                                if !matches!(c.get(j + 1), Some('*' | '/')) {
+                                    prev = Some('/');
+                                }
+                                j = end;
+                                continue;
                             }
-                            j += 2;
-                            continue;
                         }
-                        '/' if c.get(j + 1) == Some(&'/') => {
-                            while j < c.len() && !is_line_break(c[j]) {
-                                j += 1;
-                            }
+                        // An escaped character (in a name, a regex) is no comment or brace.
+                        '\\' => {
+                            prev = Some('\\');
+                            j += 2;
                             continue;
                         }
                         _ => {}
+                    }
+                    if !c[j].is_whitespace() {
+                        prev = Some(c[j]);
                     }
                     j += 1;
                 }
@@ -1065,7 +1122,8 @@ fn for_target(head: &[Item], names: &mut Names) {
 /// scanned like the rest; the template's text is no code. Where a substitution's end is not
 /// certain, every name from its start to the token's end is listed instead: when it holds a `/`
 /// (which the tokenizer can take for a regex or a division wrongly), a template with substitutions
-/// of its own (whose end `skip_template` finds without reading comments or regexes) or an HTML-like
+/// of its own (whose end `skip_template` finds from the characters alone, taking a `/` for a regex
+/// or a division by the character before it) or an HTML-like
 /// comment (`<!--`, `-->`), and when the template ends before its token does.
 fn template_written(t: &Tok, names: &mut Names) {
     if !t.text.contains("${") {
@@ -1210,7 +1268,7 @@ fn throw_too_large() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NESTING, check_nesting, rewrite, written_names};
+    use super::{MAX_NESTING, check_nesting, rewrite, substitutions, written_names};
 
     /// Compare ignoring spaces (newlines are significant).
     fn n(s: &str) -> String {
@@ -1285,6 +1343,51 @@ mod tests {
         for src in ["`${/}/.test(s) ? (length = 5) : 0}`", "`${`${'}'}`} ${length = 5}`", "`${a / b} ${length = 5}`"] {
             assert!(names(src).contains(&"length".to_string()), "{src}");
         }
+    }
+
+    /// A `/` or `*` inside a regex in a substitution starts no comment (`/\//`, `/[/*]/`), so its
+    /// `}` is found, and the nesting estimate is taken over the code of each substitution.
+    #[test]
+    fn a_regex_in_a_substitution_hides_no_brace_and_starts_no_comment() {
+        for re in ["/\\//g", "/[/*]/g", "/[//]/g", "/a\\/*b/g", "/}/g"] {
+            let t = format!("`${{s.replace({re}, '-')}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("s.replace({re}, '-')"), "b".to_string()], "{re}");
+            // The same template with the regex swapped for a string has the same verdict at every
+            // depth, the one where the estimate tips over included.
+            for n in 1..=40 {
+                let deep = |first: &str| format!("`${{s.replace({first}, '-')}}${{{}0{}}}`", "(".repeat(n), ")".repeat(n));
+                assert_eq!(check_nesting(&deep(re)).is_ok(), check_nesting(&deep("\"a\"")).is_ok(), "{re} at {n}");
+            }
+        }
+        // A division is not a regex: the `/` after a value starts neither, and the braces count.
+        assert_eq!(substitutions("`${a / b} ${c /* } */ / d}`"), ["a / b", "c /* } */ / d"]);
+        // A comment's brace closes nothing in a nested template, in the code or in its text.
+        assert_eq!(substitutions("`${`${/* } */ 1}`} ${b}`"), ["`${/* } */ 1}`", "b"]);
+    }
+
+    /// `skip_template` skips the comments of its substitutions, so the token ends at the template's
+    /// backtick and the code after it is code.
+    #[test]
+    fn a_brace_in_a_comment_in_a_substitution_leaves_the_template_where_it_ends() {
+        let names = |src: &str| written_names(src);
+        assert_eq!(names("`${/* { */ 0}`; length = 5"), ["length"]);
+        assert_eq!(names("`${// {\n0}`; length = 5"), ["length"]);
+        assert_eq!(names("`${/* } */ '`', length = 5}`; ease = 1"), ["length", "ease"]);
+        // A regex makes the end of a substitution uncertain, so the names before it are listed too.
+        for src in ["`${/[/*]/.test(s) ? 1 : 2}`; length = 5", "`${/\\//.test(s) ? 1 : 2}`; length = 5"] {
+            assert!(names(src).contains(&"length".to_string()), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_a_contextual_keyword_is_divided_not_a_regex() {
+        // `of` and `let` are names unless a loop's `of` follows its target (`for (x of /a+b/.exec(s))`).
+        // The `/ 2` is no regex running to the end of the line, so the sum after it is rewritten.
+        assert_eq!(n(&rewrite("var of = 6; of / 2; x + 1")), n("var of = 6; of / 2; __add(x,  1)"));
+        assert_eq!(n(&rewrite("var a = let / 2; x + 1")), n("var a = let / 2; __add(x,  1)"));
+        assert_eq!(n(&rewrite("for (x of /a+b/.exec(s)) {}")), n("for (x of /a+b/.exec(s)) {}"));
+        assert_eq!(n(&rewrite("for (var [k] of /a+b/g[0]) {}")), n("for (var [k] of /a+b/g[0]) {}"));
+        assert_eq!(written_names("var of = 6; var a = of / 2; length = 5"), ["of", "a", "length"]);
     }
 
     #[test]

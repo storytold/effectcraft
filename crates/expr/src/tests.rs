@@ -329,6 +329,22 @@ fn an_expression_keeps_a_built_in_name_after_a_keyword_member_or_a_unicode_form(
     // U+FEFF is white space in JavaScript, not part of a name.
     assert_close!(f.num("var \u{feff}length=5; length===5?1:0", 0.0), 1.0);
     assert_close!(f.num("\u{feff}ease\u{feff}=\u{feff}2; ease*3", 0.0), 6.0);
+    // `of` is a name unless it follows a loop's target; a regex after that one still is a regex.
+    assert_close!(f.num("var of=6; of/2; length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var a=0; for (var x of /b/.test('b') ? [1, 2] : []) a += x;\nvar length=5; a+length", 0.0), 8.0);
+    assert_close!(f.num("var let=6; var a=let/2; length=5; a===3&&length===5?1:0", 0.0), 1.0);
+}
+
+/// A `}` in a comment or a regex in a template's substitution ends neither the substitution nor
+/// the template, so the writes after them are found (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_after_a_comment_or_a_regex_in_a_template() {
+    let f = fx();
+    assert_close!(f.num("`${/* { */ 0}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// {\n0}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/* } */ '`', length=5}`; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/[/*]/.test('*') ? 'a' : 'b'}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'a/b'.replace(/\\//g, '-')}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
 }
 
 /// What the `with` scope of an expression that writes a locked name must leave as it was.
