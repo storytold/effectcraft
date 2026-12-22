@@ -149,6 +149,8 @@ fn mirror_offset_polar_spherize_corner_pin() {
     effect_case("ec.distort.cornerpin", &[("ul", pt(5.0, 3.0)), ("ur", pt(60.0, 8.0)), ("lr", pt(66.0, 40.0)), ("ll", pt(2.0, 44.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(-8.0, 6.0)), ("ur", pt(75.0, -4.0)), ("lr", pt(50.0, 30.0)), ("ll", pt(12.0, 50.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(70.0, 55.0)), ("ur", pt(120.0, 55.0)), ("lr", pt(120.0, 90.0)), ("ll", pt(70.0, 90.0))]);
+    // The horizon runs through the buffer.
+    effect_case("ec.distort.cornerpin", &[("ul", pt(25.0, 4.0)), ("ur", pt(45.0, 4.0)), ("lr", pt(80.0, 74.0)), ("ll", pt(-10.0, 74.0))]);
 }
 
 #[test]
@@ -217,6 +219,23 @@ fn power_pin_negative_expansion_matches_cpu() {
             );
         }
     }
+}
+
+/// An earlier effect drew around the layer: behind the pin's horizon a plain divide by w would show
+/// that mirrored.
+#[test]
+fn a_corner_pins_horizon_hides_what_lies_behind_it() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.cornerpin").unwrap();
+    let pins = [("ul", pt(25.0, 4.0)), ("ur", pt(45.0, 4.0)), ("lr", pt(80.0, 74.0)), ("ll", pt(-10.0, 74.0))];
+    let params = effectcraft_effects::Params { values: pins.into_iter().map(|(k, v)| (k.to_string(), v)).collect() };
+    let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [70.0, 44.0], seed: 1, adjustment: false, env: Default::default() };
+    let img = effectcraft_raster::Image::filled(70 + 160, 44 + 160, [0.8, 0.2, 0.1, 1.0]);
+    let buf = effectcraft_effects::Buf { img, offset: [80.0; 2], scale: 1.0 };
+    let cpu = (spec.render)(&ctx(), buf.clone());
+    let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("GPU pin kernel");
+    let d = diff(&cpu.img, &out.img, 1e-3);
+    assert_eq!(d.over, 0, "max {} at {:?}", d.max, d.worst);
 }
 
 #[test]
