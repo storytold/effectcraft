@@ -55,6 +55,37 @@ fn middle_owner_id() -> egui::Id {
     egui::Id::unique("layer-panel-middle-owner")
 }
 
+/// A middle-drag pans with any tool for as long as the button is held, even once the pointer has
+/// left the canvas. The press decides once whether this canvas owns the drag (the pointer is over it
+/// and not under another window); the shared `press_origin()` is not used, as other buttons overwrite
+/// it. `true` while a middle-drag is in progress or ending: painting and Roto Brush strokes don't run
+/// then (they would otherwise start a stroke from the middle-press point, #2896).
+fn middle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, hovered: bool, pan: egui::Vec2, zoom: f32) -> bool {
+    let (middle, pressed, released, delta) = ui.input(|i| {
+        let p = &i.pointer;
+        (p.middle_down(), p.button_pressed(egui::PointerButton::Middle), p.button_released(egui::PointerButton::Middle), p.delta())
+    });
+    if pressed {
+        ui.data_mut(|d| d.insert_temp(middle_owner_id(), hovered));
+    }
+    if !middle && !released {
+        return false;
+    }
+    let owns = ui.data(|d| d.get_temp::<bool>(middle_owner_id())).unwrap_or(false);
+    // The release frame's movement counts too: `middle_down()` is already false in it.
+    if let Some(d) = middle_pan_delta(owns, pressed, delta) {
+        app.ui.layer_zoom.get_or_insert(zoom);
+        app.ui.layer_pan = [pan.x + d.x, pan.y + d.y];
+    }
+    if released {
+        ui.data_mut(|d| d.remove::<bool>(middle_owner_id()));
+    }
+    if middle {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    true
+}
+
 /// What a render is for: (revision, project epoch, comp, layer, time, view, scale).
 type TexKey = (u64, u64, u64, u64, i64, usize, u32);
 
@@ -454,31 +485,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             app.ui.layer_pan = [pan.x + scroll.pan.x, pan.y + scroll.pan.y];
         }
     }
-    // A middle-drag pans with any tool for as long as the button is held, even once the pointer has
-    // left the canvas; painting and Roto Brush strokes don't run meanwhile (they would otherwise
-    // start a stroke from the middle-press point, #2896).
-    // The press decides once whether this canvas owns the drag (the pointer is over it and not under
-    // another window); the shared `press_origin()` is not used, as other buttons overwrite it.
-    let (middle, pressed, released, delta) = ui.input(|i| {
-        let p = &i.pointer;
-        (p.middle_down(), p.button_pressed(egui::PointerButton::Middle), p.button_released(egui::PointerButton::Middle), p.delta())
-    });
-    if pressed {
-        ui.data_mut(|d| d.insert_temp(middle_owner_id(), hovered));
-    }
-    if middle || released {
-        let owns = ui.data(|d| d.get_temp::<bool>(middle_owner_id())).unwrap_or(false);
-        // The release frame's movement counts too: `middle_down()` is already false in it.
-        if let Some(d) = middle_pan_delta(owns, pressed, delta) {
-            app.ui.layer_zoom.get_or_insert(zoom as f32);
-            app.ui.layer_pan = [pan.x + d.x, pan.y + d.y];
-        }
-        if released {
-            ui.data_mut(|d| d.remove::<bool>(middle_owner_id()));
-        }
-        if middle {
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        }
+    if middle_drag(app, ui, hovered, pan, zoom as f32) {
         return;
     }
     let space = super::space_hand(&ctx);
