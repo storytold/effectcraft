@@ -3357,6 +3357,75 @@ fn a_pin_drag_does_not_go_on_in_another_project() {
     assert_eq!(position(&h), opened);
 }
 
+/// A drag of a pin ends when the pin is undone under it, also when a new pin with its id takes its
+/// place in between: that one stays where it was put.
+#[test]
+fn a_pin_drag_does_not_go_on_with_a_pin_added_after_an_undo() {
+    let (mut h, id, _) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    let add = |h: &mut Harness<'_, EffectcraftApp>, x: f64| {
+        let added = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [x, 30]})).unwrap();
+        added["pin"].as_u64().unwrap()
+    };
+    let position = |h: &Harness<'_, EffectcraftApp>, pin: u64| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+        format!("{:?}", layer.props.find_group(pin).unwrap().get("position").unwrap())
+    };
+    let pin = add(&mut h, 30.0);
+    h.run_steps(2);
+    let before = position(&h, pin);
+    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    assert_ne!(position(&h, pin), before, "the drag had begun");
+    assert!(h.state_mut().session.undo() && h.state_mut().session.undo());
+    assert_eq!(add(&mut h, 60.0), pin, "the new pin has the id of the undone one");
+    let added = position(&h, pin);
+    for i in 5..=8 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    h.event(Event::PointerButton { pos: at + vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    assert_eq!(position(&h, pin), added);
+}
+
+/// A pin drag whose release the viewer missed keeps its undo step for itself: the next drag is
+/// another one.
+#[test]
+fn the_pin_drag_after_a_missed_release_is_an_undo_step_of_its_own() {
+    let (mut h, id, bend) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(2);
+    let pin = drawn_pins(&h).into_iter().find(|p| *p != bend).unwrap();
+    let steps = h.state().session.history.undo.len();
+    for missed in [true, false] {
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        for i in 1..=4 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        if missed {
+            let ctx = h.ctx.clone();
+            effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id})).unwrap();
+            h.step();
+        }
+        h.event(Event::PointerButton { pos: at + vec2(20.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.run_steps(2);
+        h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
+        h.run_steps(3);
+    }
+    assert_eq!(h.state().session.history.undo.len(), steps + 2);
+}
+
 /// With several Puppet effects a press is judged by the mesh of the one it edits. Where only
 /// another effect's mesh reaches, off the art, there is nothing to pin: a drag is a marquee, as on
 /// any empty part of the comp (#2865).

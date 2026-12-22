@@ -702,6 +702,8 @@ fn puppet_pin_recording_makes_keys_at_the_frame_rate() {
 
     // A start past the end (the comp was made shorter during the recording): the current time stays
     // inside the comp.
+    let cid = s.state.active_comp.unwrap();
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(2.01);
     s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": samples, "start": 1e4})).unwrap();
     assert_eq!(s.time(), s.active_comp().unwrap().last_frame_time());
 }

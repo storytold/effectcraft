@@ -328,6 +328,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if !middle_pan(app, ui, &resp, &v) {
         phase_dragstart(app, ui, &ectx, &resp, &mut v);
         phase_drag(app, ui, &ectx, &resp, &mut v);
+        ui.data_mut(|d| d.insert_temp(v.gid, app.session.history.current_id));
         phase_stopped(app, ui, &ectx, &resp, &mut v);
         phase_clicked(app, &ectx, &resp, &mut v);
         phase_dblclick(app, &ectx, &resp, &mut v);
@@ -1360,6 +1361,15 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
 /// project, or another comp of this one, can have layers and pins with the same ids.
 type GestureOrigin = (u64, Option<effectcraft_project::ItemId>);
 
+/// Whether the history state the last step of the gesture in progress left (`History::current_id`)
+/// is still the current one or before it, and was not undone: a pin added after that can have the
+/// id of the one that is dragged.
+fn gesture_state_stands(app: &EffectcraftApp, ui: &egui::Ui, gid: egui::Id) -> bool {
+    let history = &app.session.history;
+    let left: Option<u64> = ui.data(|d| d.get_temp(gid));
+    left.is_none_or(|id| id == history.current_id || history.undo.iter().rev().any(|(_, state)| history.id_of(state) == id))
+}
+
 /// Forget the gesture in progress. The current times a recording ran along with go back, whether it
 /// was recorded, refused or dropped, but not in another project opened since.
 fn end_gesture(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id) {
@@ -1636,6 +1646,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             }
             t if t.puppet_kind().is_some() => super::puppet_tool::hit(&pin_hits, press).and_then(|(h, part)| {
                 use super::puppet_tool::PinPart;
+                // Left over from a drag that was dropped, it would fold this one into that undo step.
+                app.session.history.merge_key = None;
                 let angle = (press - h.pos).angle();
                 // The drawn overlay may be one a worker rendered for an earlier revision or time,
                 // so the pin's turn and scale are read from the project, not from the hit: both
@@ -1771,6 +1783,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             ui.data_mut(|d| {
                 d.insert_temp(gid, g);
                 d.insert_temp(gid, origin);
+                d.insert_temp(gid, app.session.history.current_id);
             });
             pen::rearm(ui.ctx(), &app.session);
         }
@@ -1861,8 +1874,8 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
 }
 
 /// End a Puppet drag that can't go on: Show Pins was turned off, so it would edit pins that can't
-/// be seen, or the comp it began in is no longer the one open: it would write to another one's
-/// layers. What a drag did until then stays (one undo step). A recording is dropped, and the current
+/// be seen, the comp it began in is no longer the one open, or the state it moved a pin in was
+/// undone: it would write to other layers and pins. What a drag did until then stays (one undo step). A recording is dropped, and the current
 /// times it moved go back to where they were.
 fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
     use Gesture::{PinMarquee, PuppetPin, PuppetRecord, PuppetRotate, PuppetScale};
@@ -1870,7 +1883,9 @@ fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::I
         return false;
     }
     let here: GestureOrigin = (app.session.script_ui.project_epoch, app.session.state.active_comp);
-    let left = ui.data(|d| d.get_temp(gid)) != Some(here);
+    // A recording and a marquee edit nothing before the release.
+    let moves = matches!(gesture, Some(PuppetPin { .. } | PuppetRotate { .. } | PuppetScale { .. }));
+    let left = ui.data(|d| d.get_temp(gid)) != Some(here) || (moves && !gesture_state_stands(app, ui, gid));
     let hidden = !app.session.state.puppet.show_pins;
     if !left && !hidden {
         return false;
