@@ -320,15 +320,14 @@ fn dst_turbulent(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- Displacement Map (distort2)
 
-// util::pick for a colour that is straight or premultiplied, depending on the caller (source
-// index in util::SRC_ORDER).
+// Displacement uses straight, bounded colour and Rec. 601 luminance (util::SRC_ORDER).
 fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
     switch s {
         case 0u: { return c.x; }
         case 1u: { return c.y; }
         case 2u: { return c.z; }
         case 3u: { return a; }
-        case 4u: { return luminance(c); }
+        case 4u: { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
         case 5u: { return rgb_to_hsl(c).x; }
         case 6u: { return rgb_to_hsl(c).z; }
         case 7u: { return rgb_to_hsl(c).y; }
@@ -338,9 +337,16 @@ fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
     }
 }
 
-// Preserve intensity gradients in premultiplied maps. Hue and saturation use straight colour.
-fn dst_displace_pick(s: u32, rgb: vec3<f32>, c: vec3<f32>, a: f32) -> f32 {
-    return dst_pick(s, select(rgb, c, s == 5u || s == 7u), a);
+// Match the CPU's channel-specific alpha handling of the signed offset.
+fn dst_displace_factor(s: u32, c: vec3<f32>, a: f32) -> f32 {
+    let v = dst_pick(s, c, a);
+    if (s <= 2u || s == 4u || s == 6u) {
+        return (2.0 * v - 1.0) * a;
+    }
+    if (s == 7u) {
+        return 2.0 * v * a - 1.0;
+    }
+    return 2.0 * v - 1.0;
 }
 
 // u[0] = (horizontal source, vertical source, map mode: 0 self, 1 fitted layer (transparent
@@ -373,19 +379,13 @@ fn dst_displace(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var c = vec3<f32>(0.0);
     let a = m.w;
-    if (a > 1e-6) {
+    if (a > 0.0) {
         c = unpremul_rgb(m.xyz, a);
     }
-    let al = max(a, 0.0);
-    let rgb = select(vec3<f32>(0.0), m.xyz, al > 0.0);
-    var dx = 0.0;
-    var dy = 0.0;
-    if (P.u[0].x != 10u) {
-        dx = (dst_displace_pick(P.u[0].x, rgb, c, al) - 0.5) * 2.0 * P.f[0].x;
-    }
-    if (P.u[0].y != 10u) {
-        dy = (dst_displace_pick(P.u[0].y, rgb, c, al) - 0.5) * 2.0 * P.f[0].y;
-    }
+    let al = clamp(finite3(vec3<f32>(a)).x, 0.0, 1.0);
+    c = clamp(finite3(c), vec3<f32>(0.0), vec3<f32>(1.0));
+    let dx = dst_displace_factor(P.u[0].x, c, al) * P.f[0].x;
+    let dy = dst_displace_factor(P.u[0].y, c, al) * P.f[0].y;
     if (dx == 0.0 && dy == 0.0) {
         textureStore(out, p, px);
         return;
