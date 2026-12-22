@@ -1973,7 +1973,10 @@ fn loading_a_plugin_folder_does_not_follow_links_in_it() {
     std::fs::write(outside.path().join("secret.wasm"), b"private").unwrap();
     std::os::unix::fs::symlink(outside.path().join("secret.wasm"), dir.path().join("linked.wasm")).unwrap();
     let mut s = Session::default();
-    s.plugin_loader = Some(|bytes, name| if bytes == b"module" { Ok(json!({"name": name})) } else { Err("read it".into()) });
+    fn fake_loader(bytes: &[u8], name: &str) -> Result<serde_json::Value, String> {
+        if bytes == b"module" { Ok(json!({"name": name})) } else { Err("read it".into()) }
+    }
+    s.plugin_loader = Some(fake_loader);
     let r = s.execute("effect.plugins.load", json!({"folder": dir.path().to_string_lossy()})).unwrap();
     assert_eq!(r["loaded"].as_array().unwrap().len(), 1, "{r}");
     let errors = r["errors"].as_array().unwrap();
