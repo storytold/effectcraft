@@ -1419,6 +1419,33 @@ fn hidden_masked_layer_keeps_its_mask_path_editable() {
     assert_eq!(after.vertices[1..], before.vertices[1..]);
 }
 
+/// #4344: a masked layer's handles sit on the area its mask leaves visible and scale from there,
+/// and a click beside that area picks what shows there instead.
+#[test]
+fn a_masked_layers_handles_follow_the_mask() {
+    let mut h = harness();
+    let plate = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    // Plate in front of Box, and cut to its top left.
+    s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    s.execute("layer.arrange", json!({"to": "front"})).unwrap();
+    s.execute("mask.new", json!({"layer": plate, "vertices": [[100.0, 60.0], [200.0, 60.0], [200.0, 120.0], [100.0, 120.0]], "closed": true})).unwrap();
+    s.state.selected_vertices.clear();
+    h.run_steps(2);
+    // The right edge's handle (a rectangular mask's own points sit on the corners, and win there).
+    let edge = rect(&h, &format!("viewer.handle.{plate}.5")).center();
+    assert!(edge.distance(screen(&h, [200.0, 90.0])) < 1.0, "the right handle is at {edge:?}");
+    let to = screen(&h, [170.0, 90.0]);
+    drag(&mut h, edge, to);
+    let moved = rect(&h, &format!("viewer.handle.{plate}.5")).center();
+    assert!(moved.distance(to) < edge.distance(to) / 2.0, "the handle went to {moved:?}, not {to:?}");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    let middle = screen(&h, [320.0, 180.0]);
+    click(&mut h, middle);
+    assert_eq!(h.state().session.state.selected_layers, vec![LayerId(layer_id(&h, "Box"))]);
+}
+
 #[test]
 fn path_tools_keep_bounds_on_layers_without_visible_paths() {
     let mut h = harness();

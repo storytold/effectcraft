@@ -237,8 +237,8 @@ pub fn render_frame(project: &Project, comp: ItemId, t: Tick, scale: f64) -> Ima
 }
 
 /// Layer-space bounds `[x0, y0, x1, y1]` of a layer's content at the context time (source size
-/// for solids/footage/precomps, glyph bounds for text, painted bounds for shapes). Used for viewer
-/// handles and hit testing.
+/// for solids/footage/precomps, glyph bounds for text, painted bounds for shapes), masks aside
+/// (see [`visible_bounds`]).
 pub fn content_bounds(ctx: &EvalCtx, layer: &effectcraft_project::Layer) -> Option<[f64; 4]> {
     match &layer.source {
         LayerSource::Text => {
@@ -253,6 +253,14 @@ pub fn content_bounds(ctx: &EvalCtx, layer: &effectcraft_project::Layer) -> Opti
             (w > 0 && h > 0).then_some([0.0, 0.0, w as f64, h as f64])
         }
     }
+}
+
+/// [`content_bounds`] narrowed to the area the layer's masks leave visible: the box the viewer
+/// draws, picks, snaps and scales a layer by.
+pub fn visible_bounds(ctx: &EvalCtx, layer: &effectcraft_project::Layer) -> Option<[f64; 4]> {
+    let [x0, y0, x1, y1] = content_bounds(ctx, layer)?;
+    let r = super::masks::masked_box(ctx, layer, kurbo::Rect::new(x0, y0, x1, y1));
+    Some([r.x0, r.y0, r.x1, r.y1])
 }
 
 /// A mask/shape path as a kurbo path (for drawing overlays).
