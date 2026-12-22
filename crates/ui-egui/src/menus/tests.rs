@@ -810,8 +810,6 @@ fn importing_without_a_form_shows_immediate_file_errors() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// Cmd+W with the Render Queue focused closes the queue; the composition next to it stays
-/// open (it used to be closed, and the queue stayed).
 /// The rig's warning shows wherever the command was picked, not only in its panel (#5261).
 #[test]
 fn points_follow_nulls_shows_its_warning() {
@@ -838,6 +836,8 @@ fn points_follow_nulls_shows_its_warning() {
     }
 }
 
+/// Cmd+W with the Render Queue focused closes the queue; the composition next to it stays
+/// open (it used to be closed, and the queue stayed).
 #[test]
 fn cmd_w_in_the_render_queue_closes_the_queue_not_the_comp() {
     let ctx = egui::Context::default();
