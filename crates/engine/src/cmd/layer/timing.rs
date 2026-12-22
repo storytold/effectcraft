@@ -576,6 +576,10 @@ struct Code {
     /// The brackets that are open, with where they are, and the last one closed.
     open: Vec<(Bracket, usize)>,
     closed: Option<(Bracket, usize)>,
+    /// The `?` of conditionals whose `:` is still to come: how many brackets were open at each.
+    conditions: Vec<usize>,
+    /// The last `:` belongs to no conditional.
+    labelled: bool,
     /// The parameter lists of its functions.
     parameters: Vec<std::ops::Range<usize>>,
     /// A `/` came right after a `}`: only a parser can tell for every case what that is, a labelled
@@ -657,6 +661,7 @@ impl Code {
         }
         let mut shown = c;
         let at = self.text.len();
+        self.conditional(rest, c);
         // `(…) {` and `(…) =>`, unless the brackets are those of a statement.
         let before = if c == '>' { self.text.strip_suffix('=').unwrap_or("") } else { &self.text };
         if matches!(c, '{' | '>') && before.trim_end().ends_with(')') && self.closed_a(Bracket::Value) {
@@ -681,6 +686,18 @@ impl Code {
         }
         self.text.push(shown);
         c.len_utf8()
+    }
+
+    /// Matches the `:` of each conditional with its `?`; `rest` starts with `c`.
+    fn conditional(&mut self, rest: &str, c: char) {
+        let depth = self.open.len();
+        while self.conditions.pop_if(|d| *d > depth || (*d == depth && c == ';')).is_some() {}
+        let chained = rest.strip_prefix("?.").is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()));
+        if c == '?' && !chained && !rest.starts_with("??") && !self.text.ends_with('?') {
+            self.conditions.push(depth);
+        } else if c == ':' {
+            self.labelled = self.conditions.pop_if(|d| *d == depth).is_none();
+        }
     }
 
     /// Whether the last bracket closed is a `kind`.
@@ -721,10 +738,8 @@ impl Code {
     /// Whether a `{` that comes next opens a block or a body, and no object.
     fn at_block(&self) -> bool {
         let before = self.text.trim_end();
-        // After a label or a `case`, and no conditional's `:`: nothing but its name is before that.
-        let label = before.strip_suffix(':').and_then(|b| b.rsplit([';', '{', '}']).next()).unwrap_or("").trim();
-        let named = !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
-        let labelled = self.in_statements() && (named || (label.starts_with("case") && !label.contains('?')));
+        // After a label or a `case`.
+        let labelled = before.ends_with(':') && self.labelled && self.in_statements();
         let after_word = self.ends_in_any(&["do", "else", "try", "catch", "finally"]);
         before.is_empty() || before.ends_with([')', '{', '}', ';']) || before.ends_with("=>") || labelled || after_word
     }
@@ -885,9 +900,12 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
         let index = rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits));
         Some((on, index.map_or(LayerArg::Computed, LayerArg::Index)))
     };
-    // `thisComp[key](…)` can be one too, unless the key is a number or written out as it is.
+    // `thisComp[key](…)` can be one too, unless the key is a number or written out as it is, or the
+    // expression names nothing that leads to a composition (`waves[i](time)`).
+    let lower = code.to_lowercase();
+    let leads_to_comp = ["comp", "source", "this", "layer", "parent", "group", "eval"].iter().any(|w| lower.contains(w));
     let by_key = |at: usize| {
-        if quoted(at) {
+        if !leads_to_comp || quoted(at) {
             return None;
         }
         let (rest, (owner, key)) = (code.get(at + 1..)?.trim_start(), code.get(..at)?.rsplit_once('[')?);
