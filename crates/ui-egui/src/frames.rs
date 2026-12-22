@@ -2636,7 +2636,12 @@ impl Worker {
         if let Some(comp) = job.src.project.comp(job.comp)
             && preview_canvas_too_large(comp.width, comp.height, job.opts.scale, job.opts.roi.is_some())
         {
-            log::error!("the preview of {} x {} px at scale {} needs more memory than a preview may take; lower the resolution", comp.width, comp.height, job.opts.scale);
+            log::error!(
+                "the preview of {} x {} px at scale {} needs more memory than a preview may take; lower the resolution",
+                comp.width,
+                comp.height,
+                job.opts.scale
+            );
             return cpu_frame(&effectcraft_engine::render::Image::new(1, 1), &job.src.project, &job.opts);
         }
         let footage = job.footage();
