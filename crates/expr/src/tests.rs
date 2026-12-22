@@ -380,6 +380,12 @@ fn array_maths_works_after_a_template_with_a_regex_after_a_block() {
         // Its own write of a locked name is found too.
         assert_close!(f.num(&format!("`${{{code}}}`; '*/'; length = 5; length === 5 ? 1 : 0"), 0.0), 1.0);
     }
+    assert_close!(f.num("`${(()=>{switch(1){case 1:{} /[//]/.test('');}})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    // `await` and `yield` in and out of their functions.
+    assert_close!(f.num("(async()=>{})(); var await = 10; await / (length = 5) / 2; length === 5 ? 1 : 0", 0.0), 1.0);
+    for g in ["function /*c*/ *g", "function* /*c*/ g", "function* \\u0067"] {
+        assert_close!(f.num(&format!("{g}(){{yield /a+b/.test('ab')}} g().next().value ? 1 : 0"), 0.0), 1.0);
+    }
     assert_close!(f.num("var of, n = 0; for (of of /a+b/.exec('ab') || []) n++; n", 0.0), 1.0);
     // An object or a function body is followed by a division.
     assert_close!(f.num("`${({}).x / 2}${({a: 1}).a / 2}${(function(){}).length / 2}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
