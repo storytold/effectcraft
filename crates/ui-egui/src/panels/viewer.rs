@@ -2189,9 +2189,19 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         points.push(p);
                     }
                     if let Some(l) = comp.layer(layer) {
-                        let tool = l.props.find_group(effect).and_then(|g| g.get("tool")).map(|p| ectx.value(l, p).as_enum()).unwrap_or(0);
+                        // The brush controls as evaluated now, so animated ones apply as seen.
+                        let val = |id: &str| l.props.find_group(effect).and_then(|g| g.get(id)).map(|p| ectx.value(l, p));
+                        let tool = val("tool").map(|v| v.as_enum()).unwrap_or(0);
                         let tool = effectcraft_engine::effects::distort4::LIQUIFY_TOOLS.get(tool as usize).copied().unwrap_or("warp");
-                        let q = json!({"layer": layer.0, "effect": effect, "tool": tool, "points": points});
+                        let mut q = json!({"layer": layer.0, "effect": effect, "tool": tool, "points": points});
+                        for (key, id) in [("size", "brushSize"), ("pressure", "brushPressure"), ("jitter", "turbulentJitter")] {
+                            if let Some(v) = val(id) {
+                                q[key] = json!(v.as_f64());
+                            }
+                        }
+                        if let Some(v) = val("cloneOffset") {
+                            q["cloneOffset"] = json!(v.as_vec2());
+                        }
                         if let Err(e) = app.session.execute("liquify.stroke", q) {
                             app.ui.status = e.to_string();
                         }
