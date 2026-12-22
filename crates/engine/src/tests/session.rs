@@ -573,6 +573,10 @@ fn time_navigation() {
     assert!(r["time"].as_f64().unwrap() > 0.0);
     s.execute("time.set", json!({"frame": 45})).unwrap();
     assert_eq!(s.execute("time.step", json!({"frames": 5})).unwrap()["frame"], 50);
+    // A step past the largest frame number lands on the last frame instead of overflowing.
+    let last = s.execute("time.end", json!({})).unwrap()["frame"].clone();
+    s.execute("time.set", json!({"frame": 10})).unwrap();
+    assert_eq!(s.execute("time.step", json!({"frames": i64::MAX})).unwrap()["frame"], last);
 }
 
 #[test]

@@ -512,7 +512,8 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 /// `__evalFile(path)`: ExtendScript's `$.evalFile`. Evaluates a script file in the global scope
 /// and returns its last value. Relative paths resolve against the folder of the file being
-/// evaluated (the running script's for the outermost call, else the project's); reads follow the
+/// evaluated (the running script's for the outermost call, else the project's), then the
+/// project's folder when the name is not there; reads follow the
 /// file gate `#include` uses ([`crate::scriptfile`]) and calls nest at most
 /// [`MAX_DEPTH`](crate::scriptfile::MAX_DEPTH) deep.
 fn native_eval_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -527,13 +528,10 @@ fn native_eval_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
         }
         let s = &a.session;
         let root = scriptfile::script_dir(s, &a.name);
-        let dir = a
-            .loading
-            .last()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-            .or_else(|| root.clone())
-            .or_else(|| project_dir(s).map(|d| normalize(&d)));
-        let path = scriptfile::resolve(s, &name, dir.as_deref(), &[]).map_err(|e| format!("$.evalFile {e}"))?;
+        let project = project_dir(s).map(|d| normalize(&d));
+        let dir = a.loading.last().and_then(|p| p.parent().map(std::path::Path::to_path_buf)).or_else(|| root.clone()).or_else(|| project.clone());
+        let fallback: Vec<std::path::PathBuf> = project.into_iter().collect();
+        let path = scriptfile::resolve(s, &name, dir.as_deref(), &fallback).map_err(|e| format!("$.evalFile {e}"))?;
         scriptfile::check_read(s, &path, root.as_deref())?;
         let text = scriptfile::read(s, &path)?;
         check_nesting(&text)?;

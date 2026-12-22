@@ -124,9 +124,12 @@ impl ShapePath {
             feather: Vec::new(),
         }
     }
-    fn lerp(&self, o: &ShapePath, t: f64) -> ShapePath {
+    /// Interpolate at progress `t`. The discrete parts (closure, vertex count, feather segments)
+    /// stay the source's until `at_end`, then are the destination's; eased progress may pass 1
+    /// before the destination keyframe, so `at_end` is separate from `t`.
+    fn lerp(&self, o: &ShapePath, t: f64, at_end: bool) -> ShapePath {
         if self.len() != o.len() {
-            return if t < 1.0 { self.clone() } else { o.clone() };
+            return if at_end { o.clone() } else { self.clone() };
         }
         let interpolate = |p: [f64; 2], q: [f64; 2]| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
         let handles = |a: &[[f64; 2]], b: &[[f64; 2]]| {
@@ -136,29 +139,29 @@ impl ShapePath {
             vertices: self.vertices.iter().zip(&o.vertices).map(|(&p, &q)| interpolate(p, q)).collect(),
             in_tangents: handles(&self.in_tangents, &o.in_tangents),
             out_tangents: handles(&self.out_tangents, &o.out_tangents),
-            closed: self.closed,
+            closed: if at_end { o.closed } else { self.closed },
             // Feather points interpolate when both keys have the same points.
             feather: if self.feather.len() == o.feather.len() {
                 self.feather
                     .iter()
                     .zip(&o.feather)
                     .map(|(a, b)| FeatherPoint {
-                        segment: if t < 1.0 { a.segment } else { b.segment },
+                        segment: if at_end { b.segment } else { a.segment },
                         t: if a.segment == b.segment {
                             a.t + (b.t - a.t) * t
-                        } else if t < 1.0 {
-                            a.t
-                        } else {
+                        } else if at_end {
                             b.t
+                        } else {
+                            a.t
                         },
                         radius: a.radius + (b.radius - a.radius) * t,
                         tension: a.tension + (b.tension - a.tension) * t,
                     })
                     .collect()
-            } else if t < 1.0 {
-                self.feather.clone()
-            } else {
+            } else if at_end {
                 o.feather.clone()
+            } else {
+                self.feather.clone()
             },
         }
     }
@@ -357,8 +360,13 @@ impl Value {
         matches!(self, Value::Scalar(_) | Value::Vec2(_) | Value::Vec3(_) | Value::Color(_) | Value::Path(_) | Value::Gradient(_))
     }
     pub fn lerp(&self, o: &Value, t: f64) -> Value {
+        self.lerp_at(o, t, t >= 1.0)
+    }
+    /// [`Value::lerp`] at eased progress `t`, which may leave 0..1 before the destination keyframe:
+    /// values that cannot be interpolated switch to the destination only when `at_end`.
+    pub(crate) fn lerp_at(&self, o: &Value, t: f64, at_end: bool) -> Value {
         match (self, o) {
-            (Value::Path(a), Value::Path(b)) => Value::Path(a.lerp(b, t)),
+            (Value::Path(a), Value::Path(b)) => Value::Path(a.lerp(b, t, at_end)),
             (Value::Gradient(a), Value::Gradient(b)) if a.colors.len() == b.colors.len() && a.opacities.len() == b.opacities.len() => {
                 let colors = a
                     .colors
@@ -381,10 +389,10 @@ impl Value {
                 self.with_components(&a.iter().zip(&b).map(|(x, y)| x + (y - x) * t).collect::<Vec<_>>())
             }
             _ => {
-                if t < 1.0 {
-                    self.clone()
-                } else {
+                if at_end {
                     o.clone()
+                } else {
+                    self.clone()
                 }
             }
         }

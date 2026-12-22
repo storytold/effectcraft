@@ -1,5 +1,4 @@
 use super::frontend::{file_dialog, frontend, run_engine};
-use super::shortcuts::system_paste_id;
 use super::*;
 
 pub fn panel_command_id(p: PanelKind) -> String {
@@ -49,7 +48,7 @@ pub fn reveal(app: &mut EffectcraftApp, kind: &str, now: f64, add: bool) {
         if present {
             kinds.retain(|k| k != kind);
         } else {
-            kinds.retain(|k| k != "props" || !tl.reveal_props.is_empty());
+            kinds.retain(|k| !matches!(k.as_str(), "props" | "shapeContents") || !tl.reveal_props.is_empty());
             kinds.push(kind.to_string());
         }
     } else if present && kinds.len() == 1 {
@@ -233,6 +232,18 @@ fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>,
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
+    if matches!(id, "edit.undo" | "edit.redo")
+        && no_params(&params)
+        && app.session.command_gate.is_none()
+        && app.pending_svg_paste.as_ref().is_some_and(|paste| paste.matches_context(app, ctx))
+    {
+        if id == "edit.undo" {
+            app.pending_svg_paste = None;
+            app.ui.status = crate::i18n::tr("Clipboard paste canceled").into();
+            return Ok(Value::Null);
+        }
+        return Err(crate::i18n::tr(super::clipboard::PASTE_PENDING).into());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if id == crate::agents::SETTINGS_COMMAND {
         return agent_settings(app, &params);
@@ -305,14 +316,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         app.show_panel(next);
         return Ok(Value::Null);
     }
-    // Edit ▸ Paste with SVG markup on the system clipboard pastes it as a shape layer (After
-    // Effects 26.3). Copying in the app replaces the system clipboard with a note naming what
-    // was copied, so SVG there was copied after anything copied in the app.
+    // System clipboard artwork is pasted as a shape layer.
     if id == "edit.paste" && no_params(&params) && app.session.state.text_edit.is_none() {
-        let text = ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id())).or_else(|| app.hooks.clipboard_text.as_ref().and_then(|f| f()));
-        if let Some(svg) = text.filter(|t| effectcraft_engine::vector::is_svg_text(t)) {
-            return run_engine(app, ctx, "edit.pasteSvg", json!({"svg": svg}));
-        }
+        return super::clipboard::paste(app, ctx);
     }
     // Clear follows panel focus, including the Edit menu and keyboard shortcut. An open text
     // edit stands down: the user is working in a composition, and the Project-panel redirect
@@ -516,7 +522,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             Some((k, t)) if k == "keyframes" && now - t < 0.6 => {
                 return run_engine(app, ctx, "anim.reveal", json!({"kind": "modified"}));
             }
-            Some((k, _)) if k == "keyframes" && app.ui.timeline.reveal == ["props"] => {
+            Some((k, _)) if k == "keyframes" && (app.ui.timeline.reveal == ["props"] || app.ui.timeline.reveal == ["props", "shapeContents"]) => {
                 let targets = reveal_targets(app);
                 app.ui.timeline.apply_reveal(&targets, vec![]);
                 return Ok(json!({"revealed": 0}));

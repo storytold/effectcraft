@@ -83,6 +83,27 @@ fn controls_are_listed_typed_and_editable() {
 }
 
 #[test]
+fn reverting_or_pushing_one_essential_control_never_acts_on_all_overrides() {
+    let (mut s, card, _, ids) = card();
+    s.execute("comp.new", json!({"name": "Main"})).unwrap();
+    let layer = s.execute("layer.addItem", json!({"item": card.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.set", json!({"layer": layer, "control": ids["color"], "value": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    s.execute("essential.set", json!({"layer": layer, "control": ids["opacity"], "value": 55})).unwrap();
+    let query = |s: &mut Session| s.execute("essential.instance", json!({"layer": layer})).unwrap();
+    let before = query(&mut s);
+    for command in ["essential.revert", "essential.pushToComp"] {
+        assert!(s.execute_checked(command, json!({"layer": layer, "control": 1.5})).is_err());
+        assert_eq!(query(&mut s), before, "{command} leaves both overrides intact");
+    }
+
+    let color = ids["color"].as_u64().unwrap() as f64;
+    s.execute_checked("essential.revert", json!({"layer": layer, "control": color})).unwrap();
+    let after = query(&mut s);
+    assert_eq!(after["controls"][0]["overridden"], false);
+    assert_eq!(after["controls"][1]["overridden"], true);
+}
+
+#[test]
 fn master_properties_override_per_instance_push_and_revert() {
     let (mut s, card, solid, ids) = card();
     s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();

@@ -137,7 +137,11 @@ fn waits(command: &str, params: &Value) -> bool {
 /// instead, and the reply waits for the job ([`Outcome::AwaitJobs`]), keeping the UI responsive.
 fn execute_engine(app: &mut EffectcraftApp, id: &str, params: Value) -> Result<Outcome, String> {
     if !(app.session.offloads() || (cfg!(not(target_arch = "wasm32")) && id == "renderQueue.render")) || !waits(id, &params) {
+        let revision = app.session.revision;
         let result = app.session.execute_checked(id, params);
+        if matches!(id, "edit.undo" | "edit.redo") && result.is_ok() && app.session.revision != revision {
+            app.pending_svg_paste = None;
+        }
         return result.map(script_outcome).map_err(|e| e.to_string());
     }
     let before: Vec<String> = app.session.jobs().into_iter().map(|j| j.id).collect();
@@ -365,10 +369,16 @@ fn execute_command(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, 
     // `engine.execute` runs engine commands exactly as headless (never opens a dialog, e.g.
     // `comp.new {}` creates a default comp); UI-only ids (`tool.*`, `view.*`, `window.*`,
     // `playback.*` …) and `ui.menu.invoke` go through the menu dispatcher like a click.
-    let r = if (method == "engine.execute" && effectcraft_engine::find_command(id).is_some())
+    let explicit_history = matches!(id, "edit.undo" | "edit.redo") && params.as_object().is_none_or(|args| !args.is_empty());
+    let r = if ((method == "engine.execute" || explicit_history) && effectcraft_engine::find_command(id).is_some())
         || (id == "renderQueue.render" && params.get("wait").and_then(Value::as_bool) == Some(true))
     {
         execute_engine(app, id, params)
+    } else if id == "edit.paste" {
+        let clipboard = app.hooks.clipboard_svg.take();
+        let result = crate::menus::invoke(app, ctx, id, params).map(script_outcome);
+        app.hooks.clipboard_svg = clipboard;
+        result
     } else {
         crate::menus::invoke(app, ctx, id, params).map(script_outcome)
     };

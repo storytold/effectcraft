@@ -16,10 +16,14 @@ impl EffectcraftApp {
         self.sync_active_comp();
         let Some(c) = self.session.active_comp_arc() else { return };
         let preset = self.session.prefs.preview.get(sc).clone();
-        let plan = effectcraft_engine::preview::plan(&preset, &c, self.session.time());
+        let before = self.session.time();
+        let plan = effectcraft_engine::preview::plan(&preset, &c, before);
         let fr = c.frame_rate;
         if plan.video {
             self.session.set_time(fr.tick_of(plan.first));
+            if let Some(pending) = &mut self.pending_svg_paste {
+                pending.advance_preview_time(before, self.session.time());
+            }
         }
         let restore_max = preset.full_screen.then_some(self.ui.maximized);
         let viewer = panels::viewers::active_panel(self);
@@ -141,6 +145,7 @@ impl EffectcraftApp {
             self.ui.maximized = m;
         }
         let (Some(pl), Some(cid)) = (self.playback.plan, comp) else { return };
+        let before = self.session.time();
         let move_time = self.session.prefs.preview.get(self.playback.shortcut).move_time_to_preview_time;
         if !move_time {
             self.session.set_time_of(cid, pl.origin);
@@ -149,6 +154,9 @@ impl EffectcraftApp {
         {
             let t = c.frame_rate.tick_of(f);
             self.session.set_time_of(cid, t);
+        }
+        if let Some(pending) = &mut self.pending_svg_paste {
+            pending.advance_preview_time(before, self.session.time());
         }
     }
 

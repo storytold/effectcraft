@@ -404,6 +404,52 @@ fn command_arrows_with_nowhere_to_go_keep_the_effect_for_delete_and_cut() {
     assert!(h.state().session.active_comp().unwrap().layer(lid).is_some(), "the layer stays");
 }
 
+/// #3828: a plain click on an effect header drops the mask point and keyframes picked before it,
+/// as selecting a property does, so Delete removes the effect instead of acting on them.
+#[test]
+fn a_plain_click_on_an_effect_header_makes_delete_remove_that_effect() {
+    let (mut h, lid, [(first, _), (second, point), _]) = header_arrow_harness();
+    let mask = h.state_mut().session.execute("mask.new", json!({"layer": lid.0, "vertices": [[2, 2], [20, 2], [20, 12]], "closed": true})).unwrap()["mask"]
+        .as_u64()
+        .unwrap();
+    let points = |h: &Harness<'_, EffectcraftApp>| match layer(&h.state().session, lid.0).props.find_group(mask).and_then(|g| g.get("path")).map(|p| &p.value) {
+        Some(KV::Path(p)) => p.vertices.len(),
+        other => panic!("no mask path: {other:?}"),
+    };
+    h.state_mut().session.execute("prop.addKey", json!({"layer": lid.0, "prop": point, "time": 0.5, "value": [4.0, 4.0]})).unwrap();
+    let header = |h: &Harness<'_, EffectcraftApp>, fx: u64| rect_of(h, &format!("effectControls.effect.{fx}.name")).center();
+    h.run_steps(3);
+
+    // A loose mask point picked in the viewer (mask.new picks the last one), then a header.
+    assert!(!h.state().session.state.selected_vertices.is_empty(), "a mask point is picked");
+    let doc = |h: &Harness<'_, EffectcraftApp>| {
+        let s = &h.state().session;
+        (s.revision, s.history.undo.len(), s.history.redo.len(), s.time())
+    };
+    let before = doc(&h);
+    let at = header(&h, first);
+    click(&mut h, at);
+    assert_eq!(doc(&h), before, "the click changes no document, history or time");
+    assert_eq!(h.state().session.state.selected_props, vec![(lid, first)]);
+    assert!(h.state().session.state.selected_vertices.is_empty(), "the click drops the mask point");
+    h.state_mut().ui.focused = PanelKind::EffectControls;
+    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!has_effect(&h, lid, first), "Delete removes the clicked effect");
+    assert_eq!(points(&h), 3, "and leaves the mask's points alone");
+
+    // A keyframe picked, then a header. The next header now sits where the first one was: wait
+    // out the double-click time, or the click opens its rename field.
+    h.state_mut().session.execute("keys.select", json!({"keys": [{"layer": lid.0, "prop": point, "time": 0.5}]})).unwrap();
+    h.run_steps(30);
+    assert_eq!(h.state().session.state.selected_keys.len(), 1, "a keyframe is picked");
+    let at = header(&h, second);
+    click(&mut h, at);
+    assert!(h.state().session.state.selected_keys.is_empty(), "the click drops the keyframe");
+    header_arrow_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!has_effect(&h, lid, second), "Delete removes the clicked effect, keyframe and all");
+    assert!(layer(&h.state().session, lid.0).props.find(point).is_none());
+}
+
 /// The effect-selection guard follows the command a chord resolves to, not Cmd/Ctrl+Up/Down:
 /// rebound, Select Previous Layer still moves to an unlocked layer above, and its old chord no
 /// longer does anything.

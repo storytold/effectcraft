@@ -953,3 +953,41 @@ fn text_and_layer_values_reject_tagged_values_of_another_kind() {
     assert_eq!(layer.coerce_json(&serde_json::json!(null)), Some(Value::Layer(None)));
     assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
 }
+
+#[test]
+fn path_lerp_uses_destination_closure_at_endpoint() {
+    let points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let open = Value::Path(ShapePath::polygon(&points, false));
+    let closed = Value::Path(ShapePath::polygon(&points, true));
+
+    for (from, to, start_segments, end_segments) in [(&open, &closed, 2, 3), (&closed, &open, 3, 2)] {
+        let mid = from.lerp(to, 0.5);
+        assert_eq!(mid.as_path().unwrap().segment_count(), start_segments);
+        let end = from.lerp(to, 1.0);
+        assert_eq!(end.as_path().unwrap().segment_count(), end_segments);
+    }
+}
+
+#[test]
+fn path_discrete_parts_wait_for_the_destination_key_when_eased_progress_overshoots() {
+    let points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let open = Value::Path(ShapePath::polygon(&points, false));
+    let closed = Value::Path(ShapePath::polygon(&points, true));
+    let shorter = Value::Path(ShapePath::polygon(&points[..2], false));
+    for (from, to) in [(&open, &closed), (&closed, &open), (&open, &shorter)] {
+        let mut a = Keyframe::new(s(0.0), from.clone());
+        let mut b = Keyframe::new(s(1.0), to.clone());
+        a.out_interp = Interp::Bezier;
+        b.in_interp = Interp::Bezier;
+        a.out_ease = vec![Ease { speed: 8.0, influence: 0.5 }];
+        b.in_ease = vec![Ease { speed: 8.0, influence: 0.5 }];
+        // Eased progress is 1.28125 at 0.296875 s (above 1) and 0.5 at 0.5 s.
+        for time in [0.25, 0.296875, 0.4, 0.5] {
+            let value = evaluate(&[a.clone(), b.clone()], s(time), false).unwrap();
+            let (got, src) = (value.as_path().unwrap(), from.as_path().unwrap());
+            assert_eq!((got.closed, got.len()), (src.closed, src.len()), "{time}");
+        }
+    }
+    // Direct calls keep the endpoint behaviour.
+    assert_eq!(open.lerp(&closed, 1.0).as_path().unwrap().segment_count(), 3);
+}

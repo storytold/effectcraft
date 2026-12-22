@@ -56,6 +56,16 @@ fn eval_and_function_constructors_check_nesting() {
     }
 }
 
+/// A `// comment` ended by a lone `\r` (or `\r\n`) must not hide the code after it from the guard (#4936).
+#[test]
+fn eval_nesting_check_sees_code_after_a_cr_line_comment() {
+    for eol in ["\\r", "\\r\\n", "\\n"] {
+        let call = format!("eval('// a{eol}' + '('.repeat(3000) + '1' + ')'.repeat(3000))");
+        let e = eval_small_stack(&call).expect_err(&call);
+        assert!(e.contains("nested too deeply"), "{call}: {e}");
+    }
+}
+
 #[test]
 fn eval_and_function_still_work() {
     let f = fx();

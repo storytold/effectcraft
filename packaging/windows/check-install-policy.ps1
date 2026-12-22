@@ -369,6 +369,15 @@ try {
   }
   $installDir = @($registry | Where-Object { $_[0] -eq '-1' -and $_[1] -eq "Software\$($policy.name)" -and $_[2] -eq 'InstallDir' -and $_[3] -eq '[INSTALLFOLDER]' })
   if ($installDir.Count -ne 1) { throw 'A context-sensitive installation-folder record is required.' }
+  if ($policy.id -eq 'effectcraft') {
+    # An advertised shortcut's Target is a feature id, which Windows 11 showed as the icon file (effectcraft#5227).
+    $startMenu = @(Read-Rows $database 'SELECT `Shortcut`, `Directory_`, `Component_`, `Target`, `WkDir` FROM `Shortcut`' 5 |
+      Where-Object { $_[0] -eq 'StartMenuShortcut' })
+    if ($startMenu.Count -ne 1 -or $startMenu[0][1] -ne 'ProgramMenuFolder' -or $startMenu[0][2] -ne 'StartMenuShortcut' -or
+        $startMenu[0][3] -ne '[#EffectcraftExe]' -or $startMenu[0][4] -ne 'INSTALLFOLDER') {
+      throw "The Start Menu shortcut must be a plain shortcut to [#EffectcraftExe] in its own ProgramMenuFolder component, not advertised (got: $(@($startMenu | ForEach-Object { $_ -join '|' }) -join '; '))."
+    }
+  }
   Write-Output "PASS $($policy.name): $cases scope cases, folder preservation, action sequencing and registry contract. No installation performed."
 } finally {
   foreach ($com in @($session, $database, $installer)) {

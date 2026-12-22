@@ -668,9 +668,8 @@ fn popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, it
     if !widgets::popup_is_open(ui, pid) {
         return None;
     }
-    let h: f32 = items.iter().map(|(l, _)| if l == "-" { 9.0 } else { 21.0 }).sum::<f32>() + 14.0;
     let seps = items.iter().filter(|(l, _)| l == "-").count();
-    widgets::popup_list(ui, pid, anchor.left_top() - vec2(0.0, h + 4.0), anchor, items.len().saturating_sub(seps), seps, |ui| {
+    widgets::popup_list_above(ui, pid, anchor, items.len().saturating_sub(seps), seps, |ui| {
         ui.set_min_width(170.0);
         let mut chosen = None;
         for (i, (label, on)) in items.iter().enumerate() {
@@ -705,8 +704,7 @@ fn view3d_popup(
     if !widgets::popup_is_open(ui, pid) {
         return None;
     }
-    let h = choices.len() as f32 * 21.0 + 14.0;
-    widgets::popup_list(ui, pid, anchor.left_top() - vec2(0.0, h + 4.0), anchor, choices.len(), 0, |ui| {
+    widgets::popup_list_above(ui, pid, anchor, choices.len(), 0, |ui| {
         ui.set_min_width(170.0);
         let mut chosen = None;
         for (i, c) in choices.iter().enumerate() {

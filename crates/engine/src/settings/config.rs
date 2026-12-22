@@ -39,6 +39,12 @@ pub trait ConfigStore: Send + Sync {
         let _ = dir;
         vec![]
     }
+    /// The file on disk that holds entry `name`, for stores whose entries are files a script can
+    /// be run as; `None` (the default) for stores that keep entries elsewhere.
+    fn file_path(&self, name: &str) -> Option<PathBuf> {
+        let _ = name;
+        None
+    }
     /// The folder next to the configuration (default Auto-Save folder for untitled projects),
     /// in the namespace of [`ConfigStore::files`]; `None` when there is none.
     fn dir(&self) -> Option<PathBuf> {
@@ -139,6 +145,9 @@ impl DirConfig {
 impl ConfigStore for DirConfig {
     fn read(&self, name: &str) -> Option<String> {
         std::fs::read_to_string(self.dir.join(name)).ok()
+    }
+    fn file_path(&self, name: &str) -> Option<PathBuf> {
+        Some(self.dir.join(name))
     }
     fn read_bounded(&self, name: &str, max_bytes: usize) -> std::io::Result<Option<String>> {
         use std::io::Read;

@@ -158,6 +158,22 @@ fn smoother_reduces_keys_within_tolerance() {
     assert_eq!(prop(&s, l, "transform/opacity").keys.len(), 61);
 }
 
+/// #4962: on a time-reversed layer the later key sits at the earlier comp frame. The Wiggler used to
+/// remove the keys between the ends and add none.
+#[test]
+fn wiggle_adds_keys_on_a_reversed_layer() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/position", &[(0.0, json!([100, 100])), (1.0, json!([200, 100])), (2.0, json!([300, 100]))]);
+    s.execute("layer.timeStretch", json!({"layers": [l], "op": "reverse"})).unwrap();
+    let orig = prop(&s, l, "transform/position");
+    select(&mut s, l, "transform/position");
+    s.execute("keys.wiggle", json!({"frequency": 5, "magnitude": 20, "seed": 7})).unwrap();
+    let p = prop(&s, l, "transform/position");
+    assert!(p.keys.len() > orig.keys.len(), "keys added between the ends: {} of {}", p.keys.len(), orig.keys.len());
+    let (first, last) = (orig.keys[0].time, orig.keys[orig.keys.len() - 1].time);
+    assert!(p.keys.iter().all(|k| k.time >= first && k.time <= last), "new keys stay between the ends");
+}
+
 /// #4870: on a time-reversed layer the later key sits at the earlier comp frame, and keys inside
 /// one comp frame have no frame between them. The Smoother used to index an empty sample list.
 #[test]

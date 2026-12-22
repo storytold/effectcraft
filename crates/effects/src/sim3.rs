@@ -774,6 +774,61 @@ fn particle_playground(ctx: &EffectCtx, b: Buf) -> Buf {
     playground_plan(ctx, &b).finish(b)
 }
 
+/// Most live particles the grid may create, as for the cannon and the exploder.
+const MAX_PG_PARTICLES: usize = 60_000;
+/// Most grid points per axis; a saved project value can lie far outside the slider's 0..100.
+const MAX_GRID_AXIS: f64 = 1000.0;
+
+/// A grid axis count from a project parameter, kept in `0..=MAX_GRID_AXIS`.
+fn grid_axis(v: f64) -> u32 {
+    if v.is_nan() { 0 } else { v.round().clamp(0.0, MAX_GRID_AXIS) as u32 }
+}
+
+/// The grid counts `(across, down)` reduced together, keeping their ratio, until
+/// `across * down <= MAX_PG_PARTICLES`: the grid keeps its full extent with a coarser spacing.
+fn fit_grid(across: u32, down: u32) -> (u32, u32) {
+    let budget = MAX_PG_PARTICLES as u64;
+    if u64::from(across) * u64::from(down) <= budget {
+        return (across, down);
+    }
+    let f = (budget as f64 / (f64::from(across) * f64::from(down))).sqrt();
+    let mut a = ((f64::from(across) * f).floor() as u32).max(1);
+    let mut d = ((f64::from(down) * f).floor() as u32).max(1);
+    while u64::from(a) * u64::from(d) > budget {
+        if a >= d {
+            a -= 1;
+        } else {
+            d -= 1;
+        }
+    }
+    (a, d)
+}
+
+/// Effect Controls' warning for Particle Playground: its grid is drawn coarser than the Particles
+/// Across / Down set when those counts are over [`MAX_GRID_AXIS`] per side or their product is
+/// over [`MAX_PG_PARTICLES`]. `None` when the grid is off or drawn as set.
+pub(crate) fn grid_warning(pr: &crate::Params) -> Option<String> {
+    if !pr.b("gridEnabled") {
+        return None;
+    }
+    let (set_a, set_d) = (pr.f("grid/particlesAcross"), pr.f("grid/particlesDown"));
+    let (a, d) = (grid_axis(set_a), grid_axis(set_d));
+    let (fa, fd) = fit_grid(a, d);
+    // No grid at all (a count of 0, negative or NaN): nothing is drawn, nothing is reduced.
+    if fa == 0 || fd == 0 {
+        return None;
+    }
+    // Drawn as set unless the clamp or the fit changed a count.
+    if (fa, fd) == (a, d) && f64::from(a) == set_a.round() && f64::from(d) == set_d.round() {
+        return None;
+    }
+    Some(format!(
+        "The grid is limited to {MAX_GRID_AXIS:.0} points per side and {MAX_PG_PARTICLES} particles: it is drawn as {fa} × {fd} points instead of {:.0} × {:.0}, with the same extent and wider spacing.",
+        set_a.round(),
+        set_d.round()
+    ))
+}
+
 /// Particle Playground's [`PgPlan`] for buffer geometry `b` (its pixels are not read).
 pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let pr = ctx.params;
@@ -781,8 +836,7 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let pg = pg_of(ctx);
     // Initial particles: Grid and Layer Exploder.
     let grid_on = pr.b("gridEnabled");
-    let across = pr.f("grid/particlesAcross").max(0.0).round() as u32;
-    let down = pr.f("grid/particlesDown").max(0.0).round() as u32;
+    let (across, down) = fit_grid(grid_axis(pr.f("grid/particlesAcross")), grid_axis(pr.f("grid/particlesDown")));
     let gpos = pr.v2("grid/gridPosition");
     let (gw, gh) = (pr.f("grid/gridWidth"), pr.f("grid/gridHeight"));
     let gcol = pr.color("grid/gridColor");

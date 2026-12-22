@@ -17,7 +17,7 @@ use effectcraft_text::selectors::splitmix;
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p};
+use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p, uint_fit, uint_p};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 // ---------------------------------------------------------------- noise
@@ -90,7 +90,9 @@ pub fn wiggle_keys(
     stream: u64,
 ) -> Vec<Keyframe> {
     let (t0, t1) = (keys[a].time, keys[b].time);
-    let (f0, f1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
+    // A time-reversed layer maps the later key to the earlier comp frame (#4962).
+    let (c0, c1) = (fr.frame_at(to_comp(t0)), fr.frame_at(to_comp(t1)));
+    let (f0, f1) = (c0.min(c1), c0.max(c1));
     let fps = fr.as_f64();
     let step = ((fps / o.frequency.max(0.01)).round() as i64).max(1);
     let orig = keys.to_vec();
@@ -238,7 +240,7 @@ fn parse_wiggle(p: &Value) -> Result<WiggleOpts> {
         x => return Err(bad(c, format!("noise: smooth|jagged, got `{x}`"))),
     };
     let dims = match str_p(p, "dimensions").unwrap_or("independent") {
-        "one" => Dims::One(p.get("dimension").and_then(Value::as_u64).unwrap_or(0) as usize),
+        "one" => Dims::One(uint_fit::<usize>(p, "dimension")?.unwrap_or(0)),
         "same" | "all" => Dims::Same,
         "independent" => Dims::Independent,
         x => return Err(bad(c, format!("dimensions: one|same|independent, got `{x}`"))),
@@ -247,14 +249,7 @@ fn parse_wiggle(p: &Value) -> Result<WiggleOpts> {
     if frequency.is_nan() || frequency <= 0.0 {
         return Err(bad(c, "frequency must be > 0"));
     }
-    Ok(WiggleOpts {
-        spatial,
-        noise,
-        dims,
-        frequency,
-        magnitude: f_p(p, "magnitude").unwrap_or(1.0).abs(),
-        seed: p.get("seed").and_then(Value::as_u64).unwrap_or(0),
-    })
+    Ok(WiggleOpts { spatial, noise, dims, frequency, magnitude: f_p(p, "magnitude").unwrap_or(1.0).abs(), seed: uint_p(p, "seed")?.unwrap_or(0) })
 }
 
 /// Shared driver: for every property with ≥ `min` selected keys, replace its keys with

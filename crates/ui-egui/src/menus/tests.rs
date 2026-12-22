@@ -1,4 +1,156 @@
 use super::*;
+use crate::ClipboardSvgOffer;
+
+#[test]
+fn paste_turns_the_native_svg_offer_into_a_shape_layer() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    let disabled_menu_key = crate::native_menu::state_key(&app);
+    app.hooks.clipboard_svg_offered = true;
+    assert!(menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert_ne!(crate::native_menu::state_key(&app), disabled_menu_key);
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |text, _| {
+        assert!(text.is_none());
+        receive.take()
+    }));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(String::new()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let undo = menu_items(&app).into_iter().find(|item| item.id == "edit.undo").unwrap();
+    assert!(undo.enabled);
+    assert_eq!(undo.label, "Cancel Paste");
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert!(invoke(&mut app, &ctx, "edit.paste", json!({})).is_err());
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    app.session.execute("edit.copy", json!({})).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { changed: true, ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    assert!(app.ui.status.contains("system clipboard changed"));
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    invoke(&mut app, &ctx, "edit.undo", json!({})).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_distinguishes_seek_from_preview_playback() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.5));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let before = app.session.time();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.75));
+    app.pending_svg_paste.as_mut().unwrap().advance_preview_time(before, app.session.time());
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_tries_svg_text_and_respects_a_copy_in_the_same_frame() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    let native_reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = native_reads.clone();
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| {
+        seen.set(seen.get() + 1);
+        None
+    }));
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let ctx = ui.ctx();
+        invoke(&mut app, ctx, "edit.copy", json!({})).unwrap();
+        ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+        invoke(&mut app, ctx, "edit.paste", json!({})).unwrap();
+    });
+    output.textures_delta.clear();
+    assert_eq!(native_reads.get(), 0);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 2);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+}
+
+#[test]
+fn image_paste_can_find_native_svg_without_pasting_the_internal_clipboard() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    app.ui.start_screen = false;
+    assert!(chord_matches(&app.session, "edit.paste", egui::Key::V, egui::Modifiers::COMMAND));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    for native_offer in [
+        ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() },
+        ClipboardSvgOffer::default(),
+        ClipboardSvgOffer { error: Some("SVG exceeds the clipboard limit".into()), ..Default::default() },
+    ] {
+        let image = std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE));
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut receive = Some(receive);
+        app.hooks.clipboard_svg = Some(Box::new(move |_, bitmap| {
+            assert!(bitmap.is_some());
+            receive.take()
+        }));
+        app.forwarded.clips.push(egui::Event::PasteImage(image));
+        ctx.run_ui(Default::default(), |ui| handle_shortcuts(&mut app, ui.ctx())).textures_delta.clear();
+        assert!(app.pending_svg_paste.is_some(), "bitmap paste should request SVG: {}", app.ui.status);
+        send.send(native_offer).unwrap();
+        clipboard::poll(&mut app, &ctx);
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+        app.session.execute("edit.copy", json!({})).unwrap();
+    }
+    assert_eq!(app.ui.status, "SVG exceeds the clipboard limit");
+}
 
 /// #882: at 125 % / 150 % display scaling Zoom In reaches 100 % (one comp pixel per screen
 /// pixel), not 100 % in points (125 % / 150 % on screen).
@@ -978,6 +1130,71 @@ fn effect_plugin_install_dialog_router() {
     assert!(pending.lock().unwrap().is_empty(), "no dialog for an inline folder");
 }
 
+/// #3347: Save Animation Preset's dialog starts in the presets folder, which is created when it
+/// is missing; without a usable folder it gets only the file name, as before.
+#[test]
+fn save_preset_dialog_starts_in_the_presets_folder_and_creates_it() {
+    use super::frontend::preset_save_default;
+    let root = tempfile::tempdir().unwrap();
+    // Two levels missing, as on a first run without Documents/EffectCraft.
+    let dir = root.path().join("EffectCraft").join("Presets");
+    let default = preset_save_default(Some(&dir));
+    assert!(dir.is_dir(), "the presets folder was not created");
+    assert_eq!(std::path::Path::new(default.as_ref()), dir.join("Preset.ecpreset"));
+    // An existing folder is used as it is, and the presets in it are left alone.
+    std::fs::write(dir.join("Mine.ecpreset"), "{\"mine\": 1}").unwrap();
+    assert_eq!(std::path::Path::new(preset_save_default(Some(&dir)).as_ref()), dir.join("Preset.ecpreset"));
+    assert_eq!(std::fs::read_to_string(dir.join("Mine.ecpreset")).unwrap(), "{\"mine\": 1}", "an existing preset was touched");
+    // A relative `EC_PRESETS_DIR` is the folder under the current one: the dialog gets it whole.
+    // (`.` exists already, so the test creates nothing in the working directory.)
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(std::path::Path::new(preset_save_default(Some(std::path::Path::new("."))).as_ref()), here.join("Preset.ecpreset"));
+    // A file in the way, no folder configured, or an empty one: just the name.
+    let blocked = root.path().join("file");
+    std::fs::write(&blocked, "x").unwrap();
+    assert_eq!(preset_save_default(Some(&blocked.join("Presets"))), "Preset.ecpreset");
+    assert_eq!(preset_save_default(None), "Preset.ecpreset");
+    assert_eq!(preset_save_default(Some(std::path::Path::new(""))), "Preset.ecpreset");
+}
+
+/// #3347: the command's dialog, blocking or not, starts in the presets folder and creates it; a
+/// command that already names its file (a script, the CLI, MCP) asks nothing and creates nothing.
+#[test]
+fn save_preset_command_asks_in_the_presets_folder_unless_given_a_path() {
+    use super::frontend::file_dialog_with_presets;
+    use std::sync::{Arc, Mutex};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("EffectCraft").join("Presets");
+    let presets = || Some(dir.clone());
+    let default = dir.join("Preset.ecpreset").to_string_lossy().into_owned();
+    // A path given: no dialog, and no folder made for it.
+    let given = json!({"path": root.path().join("Elsewhere.ecpreset").to_string_lossy()});
+    assert!(file_dialog_with_presets(&mut app, "anim.savePreset", &given, presets).is_none(), "a dialog for a given path");
+    assert!(!dir.exists(), "the presets folder was created for a given path");
+    // A host without a save dialog fails, and no folder is made for a dialog that is never shown.
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Err("no file dialog available (pass `path`)".to_string())));
+    assert!(!dir.exists(), "the presets folder was created without a dialog to show");
+    // The blocking dialog gets the folder's default path.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    app.hooks.pick_save_file = Some(Box::new(move |name: &str, ext: &str| {
+        log.lock().unwrap().push(format!("{name} [{ext}]"));
+        None
+    }));
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Ok(Value::Null)));
+    assert_eq!(*asked.lock().unwrap(), [format!("{default} [ecpreset]")]);
+    assert!(dir.is_dir(), "the presets folder was not created");
+    // So does the non-blocking one.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let queue = pending.clone();
+    app.hooks.file_dialog_async = Some(Box::new(move |dialog, _done| queue.lock().unwrap().push(dialog)));
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Ok(json!({"dialog": "anim.savePreset"}))));
+    assert_eq!(*pending.lock().unwrap(), [crate::FileDialog::Save { default, ext: "ecpreset".into(), project: false }]);
+    assert!(dir.is_dir(), "the presets folder was not created");
+}
+
 /// File ▸ Import ▸ File… in the non-blocking dialog (macOS, Linux) offers After Effects projects
 /// next to footage, and a picked one imports as File ▸ Import ▸ Adobe After Effects Project… does: its
 /// folder, its composition open.
@@ -1143,4 +1360,28 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert_eq!(app.dialog_state.aep_losses.queue, [intro]);
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5006: Window ▸ `<panel>` is checked while the panel is loaded, also as a tab behind another
+/// in its group; choosing it then brings it to the front instead of closing it.
+#[test]
+fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.show_panel(PanelKind::Project);
+    app.show_panel(PanelKind::EffectControls);
+    assert!(app.ui.dock.is_open(PanelKind::Project) && !app.ui.dock.is_visible(PanelKind::Project), "Project is a background tab");
+    let checked = |app: &EffectcraftApp, command: &str, key: &str, value: &str| {
+        menu_items(app).into_iter().find(|i| i.id == command && i.params[key] == value).and_then(|i| i.checked)
+    };
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(true), "a loaded background tab is checked");
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.panel", "a background tab is brought forward, not closed");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert!(app.ui.dock.is_visible(PanelKind::Project), "it is the front tab now");
+    // On screen, choosing it closes it, as before (#1630).
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.closePanel");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
 }

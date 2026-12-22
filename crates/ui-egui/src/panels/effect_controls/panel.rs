@@ -434,7 +434,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     app.session.state.selected_props.push((layer.id, g.uid));
                 }
             } else if !selected || hresp.clicked() {
-                app.session.state.selected_props = vec![(layer.id, g.uid)];
+                // As `prop.select` does: drop the earlier mask points and keyframes too, so
+                // Delete and the arrows act on this effect, not on them (#3828).
+                actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": g.uid})));
             }
         }
         if hresp.drag_started() {
@@ -477,7 +479,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         });
         // What the effect can't render as asked (an OCIO config it can't read, transforms it
-        // passes through), under its name.
+        // passes through, a Particle Playground grid drawn coarser), under its name.
         if let Some(w) = effectcraft_engine::effects::warning(g, &mut |pr| ectx.value(&layer, pr)) {
             let galley = bp.layout(format!("⚠ {w}"), Tokens::ui(11.0), t.warning, (body.width() - 20.0).max(60.0));
             let wr = Rect::from_min_size(pos2(body.min.x + 10.0, y + 3.0), galley.size());

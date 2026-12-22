@@ -33,6 +33,7 @@ mod id_refs;
 mod import_photocraft;
 mod import_project;
 mod instance3d;
+mod integer_params;
 mod key_edit_comp;
 mod key_metadata_order;
 mod key_time;

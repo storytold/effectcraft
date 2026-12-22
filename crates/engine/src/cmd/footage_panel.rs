@@ -9,7 +9,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, comp_id, f_p};
+use super::{CommandSpec, always, bad, comp_id, f_p, int_p, item_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// What the Footage panel shows (source time).
@@ -25,12 +25,10 @@ pub struct FootageView {
 }
 
 fn footage_item(s: &Session, p: &Value, cmd: &str) -> Result<ItemId> {
-    let id = match p.get("item") {
-        Some(Value::Number(n)) => n.as_u64().map(ItemId),
-        Some(Value::String(name)) => s.project.find_by_name(name).map(|i| i.id),
-        _ => s.state.footage_panel.as_ref().map(|f| f.item).or_else(|| s.state.project_selection.first().copied()),
-    }
-    .ok_or_else(|| bad(cmd, "no footage: pass `item` or open one in the Footage panel"))?;
+    let id = item_p(s, p, "item")?
+        .or_else(|| s.state.footage_panel.as_ref().map(|f| f.item))
+        .or_else(|| s.state.project_selection.first().copied())
+        .ok_or_else(|| bad(cmd, "no footage: pass `item` or open one in the Footage panel"))?;
     match s.project.item(id).map(|i| &i.kind) {
         Some(ItemKind::Footage(f)) if f.kind != effectcraft_project::FootageKind::Data => Ok(id),
         Some(ItemKind::Solid(_)) => Ok(id),
@@ -66,12 +64,13 @@ pub fn frame(s: &Session, item: ItemId, f: &effectcraft_project::Footage, t: Tic
     }
 }
 
-fn source_time(s: &Session, p: &Value, item: ItemId) -> Option<Tick> {
+fn source_time(s: &Session, p: &Value, item: ItemId) -> Result<Option<Tick>> {
     let (_, fr) = source_timing(s, item);
+    let frame = int_p(p, "frame")?;
     if let Some(t) = f_p(p, "time") {
-        return Some(fr.snap_nearest(Tick::from_seconds_f64(t.max(0.0))));
+        return Ok(Some(fr.snap_nearest(Tick::from_seconds_f64(t.max(0.0)))));
     }
-    p.get("frame").and_then(Value::as_i64).map(|f| fr.tick_of(f.max(0)))
+    Ok(frame.map(|f| fr.tick_of(f.max(0))))
 }
 
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
@@ -97,7 +96,7 @@ fn clamp_time(s: &Session, item: ItemId, t: Tick) -> Tick {
 
 fn set_time(s: &mut Session, p: &Value) -> Result<Value> {
     let item = view_mut(s, "footage.setTime")?.item;
-    let t = source_time(s, p, item).ok_or_else(|| bad("footage.setTime", "missing `time` or `frame`"))?;
+    let t = source_time(s, p, item)?.ok_or_else(|| bad("footage.setTime", "missing `time` or `frame`"))?;
     let t = clamp_time(s, item, t);
     view_mut(s, "footage.setTime")?.time = t;
     Ok(json!(t.seconds()))
@@ -106,7 +105,7 @@ fn set_time(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_mark(s: &mut Session, p: &Value, out: bool) -> Result<Value> {
     let c = if out { "footage.setOut" } else { "footage.setIn" };
     let v = view_mut(s, c)?.clone();
-    let t = source_time(s, p, v.item).unwrap_or(v.time);
+    let t = source_time(s, p, v.item)?.unwrap_or(v.time);
     let t = clamp_time(s, v.item, t);
     let (_, fr) = source_timing(s, v.item);
     let view = view_mut(s, c)?;
