@@ -559,15 +559,31 @@ fn points_follow_nulls_says_when_it_did_not_check_every_frame() {
 }
 
 /// A group's expression that stops with an error at some time leaves open whether it reads the
-/// path then: the rig says so. One that read the path before its error did read it.
+/// path then: the rig says so, also when the error is that of an expression it reads. A read on
+/// another frame, before the error or by another property is found all the same.
 #[test]
 fn points_follow_nulls_says_when_a_group_could_not_be_checked() {
-    let (mut s, l, path) = group_driven_by("time > 0.5 ? missing.x : [50, 10]");
-    let r = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
-    assert!(r["warnings"][0].as_str().unwrap().contains("not every frame"), "{r}");
-    let (mut s, l, path) = group_driven_by("time > 0.5 ? content(1).content(1).path.points().missing.x : [50, 10]");
-    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
-    assert!(e.contains("reads the path"), "{e}");
+    let read = "content(1).content(1).path.points()";
+    let fine = "100".to_string();
+    for (position, opacity, rotation, found) in [
+        ("time > 0.5 ? missing.x : [50, 10]".to_string(), fine.clone(), "0".to_string(), false),
+        ("[50, content(1).transform.opacity]".into(), "time > 0.5 ? missing.x : 100".into(), "0".into(), false),
+        (format!("time > 0.5 ? {read}.missing.x : [50, 10]"), fine.clone(), "0".into(), true),
+        (format!("time < 0.05 ? missing.x : [{read}[0][0], 0]"), fine.clone(), "0".into(), true),
+        ("missing.x".into(), fine, format!("{read}[0][0]"), true),
+    ] {
+        let (mut s, l, path) = group_driven_by("[50, 10]");
+        let transform = format!("{}/transform", path.rsplit_once("/contents/").unwrap().0);
+        for (id, text) in [("position", &position), ("opacity", &opacity), ("rotation", &rotation)] {
+            s.execute("prop.setExpression", json!({"layer": l, "path": format!("{transform}/{id}"), "expression": text})).unwrap();
+        }
+        let r = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path}));
+        if found {
+            assert!(r.unwrap_err().to_string().contains("reads the path"), "{position}");
+        } else {
+            assert!(r.unwrap()["warnings"][0].as_str().unwrap().contains("not every frame"), "{position}");
+        }
+    }
 }
 
 /// A group that an expression scales to 0 once the nulls are there would leave them without effect:

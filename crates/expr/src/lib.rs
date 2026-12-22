@@ -91,11 +91,11 @@ impl ExprHost for Expressions {
     }
 
     fn reads(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
-        let watch = Watch { watched, read: AtomicBool::new(false) };
+        let watch = Watch { watched, read: AtomicBool::new(false), failed: AtomicBool::new(false) };
         // Its own value doesn't matter, only what it asks for on the way.
-        let done = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
+        let _ = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
         let read = watch.read.into_inner();
-        (read || done.is_ok()).then_some(read)
+        (read || !watch.failed.into_inner()).then_some(read)
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
@@ -130,10 +130,19 @@ fn text_selector(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Prope
     }
 }
 
-/// [`Expressions`] that notes when the expression of the property `watched` is evaluated.
+/// [`Expressions`] that notes when the expression of the property `watched` is evaluated, and when
+/// one stops with an error: who asked for that one gets its keyframed value and goes on.
 struct Watch {
     watched: Uid,
     read: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl Watch {
+    fn note<T>(&self, done: Result<T, String>) -> Result<T, String> {
+        self.failed.fetch_or(done.is_err(), Ordering::Relaxed);
+        done
+    }
 }
 
 impl ExprHost for Watch {
@@ -142,13 +151,13 @@ impl ExprHost for Watch {
             self.read.store(true, Ordering::Relaxed);
         }
         match &prop.expr {
-            Some(e) => evaluate(self, ctx, layer, prop, value, &e.text),
+            Some(e) => self.note(evaluate(self, ctx, layer, prop, value, &e.text)),
             None => Ok(value.clone()),
         }
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
-        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector)
+        self.note(text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector))
     }
 }
 

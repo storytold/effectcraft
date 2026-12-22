@@ -190,6 +190,9 @@ const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "sk
 /// frame: a number and not a time, so that a project gives the same answer on every computer and
 /// when its journal is replayed.
 const EVALUATIONS: usize = 300;
+/// On how many frames an expression may stop with an error before the rest is left: each can have
+/// run up to the expression engine's time limit.
+const FAILED_FRAMES: usize = 3;
 
 /// Whether a transform of the shape groups the rigged path `uid` lies in reads the path itself. The
 /// path reads those transforms, so such a transform and the path would read each other: the runtime
@@ -199,8 +202,8 @@ const EVALUATIONS: usize = 300;
 /// path, whatever they make of it. Without an expression engine nothing reads anything.
 ///
 /// A read can depend on the time, so the frames of the layer are looked at, up to [`EVALUATIONS`].
-/// `None` when that did not reach every frame, or an expression stopped with an error, and no read
-/// was found until then. A read that depends on a value changed later is found no more than an
+/// `None` when that did not reach every frame, or an expression stopped with an error on one, and no
+/// read was found. A read that depends on a value changed later is found no more than an
 /// expression written later.
 fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Option<bool> {
     let Some(expr) = s.expr.as_deref() else { return Some(false) };
@@ -224,7 +227,15 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
             media_overrides: &[],
             reads: None,
         };
-        driven.iter().map(|pr| expr.reads(&ctx, layer, pr, uid)).find(|read| *read != Some(false)).unwrap_or(Some(false))
+        let mut read = Some(false);
+        for pr in &driven {
+            match expr.reads(&ctx, layer, pr, uid) {
+                Some(false) => {}
+                Some(true) => return Some(true),
+                None => read = None,
+            }
+        }
+        read
     };
     // The comp's frames that show the layer, whose ends can lie between two.
     let step = comp.frame_duration().0.max(1);
@@ -238,16 +249,18 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
     let mut seen = std::collections::HashSet::new();
     let shown = last.into_iter().chain(steps.flat_map(|step| (0..frames).step_by(step as usize))).filter(|n| seen.insert(*n));
     let times = std::iter::once(s.time_of(cid)).chain(shown.map(|n| Tick((first + n) * step)));
+    let mut failed = 0;
     for (n, time) in times.enumerate() {
-        if n > EVALUATIONS / driven.len() {
+        if n > EVALUATIONS / driven.len() || failed == FAILED_FRAMES {
             return None;
         }
         match read_at(time) {
             Some(false) => {}
-            done => return done,
+            Some(true) => return Some(true),
+            None => failed += 1,
         }
     }
-    Some(false)
+    (failed == 0).then_some(false)
 }
 
 /// The shape groups `uid` lies in, outermost first: their transforms carry it into layer space, as

@@ -15,8 +15,8 @@ pub trait ExprHost: Send + Sync {
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
     /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) evaluates the one of
-    /// the property `watched`, by itself or through other expressions. `None` when it stopped with an
-    /// error (out of time, for one) before it did.
+    /// the property `watched`, by itself or through other expressions. `None` when it did not, but one
+    /// of them stopped with an error (out of time, for one).
     fn reads(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> Option<bool> {
         Some(false)
     }
