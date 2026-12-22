@@ -347,6 +347,16 @@ fn an_expression_keeps_a_built_in_name_after_a_comment_or_a_regex_in_a_template(
     assert_close!(f.num("`${'a/b'.replace(/\\//g, '-')}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
 }
 
+/// The text of a template inside a `${…}` is text: a `//` in a URL there must not end the outer
+/// template's token at the end of the source, which left the code after it without array maths.
+#[test]
+fn array_maths_works_after_a_template_that_nests_one_with_a_slash_in_its_text() {
+    let f = fx();
+    assert_close!(f.num("var s = `${`http://x`}`;\n([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    assert_close!(f.num("var s = `${`a /* b`}`;\n([1, 2] * 2)[1]", 0.0), 4.0);
+    assert_close!(f.num("var s = `${`it's`}`;\nvar length = 5;\n([1, 2] + [3, 4])[1] + length", 0.0), 11.0);
+}
+
 /// What the `with` scope of an expression that writes a locked name must leave as it was.
 #[test]
 fn an_expression_with_its_own_built_in_name_keeps_its_other_bindings() {

@@ -214,30 +214,42 @@ fn skip_slash(c: &[char], i: usize, prev: Option<char>) -> Option<usize> {
     }
 }
 
+/// The index after the template literal that starts at `i`. A template inside a `${…}` is
+/// followed on a stack, not by recursion (this runs on up to 4 MiB of text before any nesting
+/// check): one entry per open template with the brace depth of its current substitution (0 while
+/// in its text, where nothing is code: `` `${`http://x`}` `` has no comment) and the last
+/// character of code in that substitution.
 fn skip_template(c: &[char], mut i: usize) -> usize {
     i += 1;
-    let mut depth = 0usize;
-    let mut prev: Option<char> = None;
+    let mut stack: Vec<(usize, Option<char>)> = vec![(0, None)];
     while i < c.len() {
+        let Some(&(depth, prev)) = stack.last() else { break };
+        let top = stack.len() - 1;
         match c[i] {
             '\\' => i += 1,
-            '`' if depth == 0 => return i + 1,
-            '$' if c.get(i + 1) == Some(&'{') => {
-                depth += 1;
+            '`' if depth == 0 => {
+                stack.pop();
+                if stack.is_empty() {
+                    return i + 1;
+                }
+            }
+            '`' => stack.push((0, None)),
+            '$' if depth == 0 && c.get(i + 1) == Some(&'{') => {
+                stack[top].0 = 1;
                 i += 1;
             }
-            '{' if depth > 0 => depth += 1,
-            '}' if depth > 0 => depth -= 1,
+            '{' if depth > 0 => stack[top].0 += 1,
+            '}' if depth > 0 => stack[top].0 -= 1,
             '\'' | '"' if depth > 0 => {
                 i = skip_string(c, i);
-                prev = Some('"');
+                stack[top].1 = Some('"');
                 continue;
             }
             // A brace in a comment or a regex closes nothing.
             '/' if depth > 0 => {
                 if let Some(end) = skip_slash(c, i, prev) {
                     if !matches!(c.get(i + 1), Some('*' | '/')) {
-                        prev = Some('/');
+                        stack[top].1 = Some('/');
                     }
                     i = end;
                     continue;
@@ -245,10 +257,12 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
             }
             _ => {}
         }
+        // What the code of the template now open (after a nested one closed, the outer one) last held.
         if let Some(&ch) = c.get(i)
             && !ch.is_whitespace()
+            && let Some(t) = stack.last_mut()
         {
-            prev = Some(ch);
+            t.1 = Some(ch);
         }
         i += 1;
     }
@@ -1268,7 +1282,7 @@ fn throw_too_large() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NESTING, check_nesting, rewrite, substitutions, written_names};
+    use super::{Kind, MAX_NESTING, check_nesting, rewrite, substitutions, tokenize, written_names};
 
     /// Compare ignoring spaces (newlines are significant).
     fn n(s: &str) -> String {
@@ -1377,6 +1391,26 @@ mod tests {
         for src in ["`${/[/*]/.test(s) ? 1 : 2}`; length = 5", "`${/\\//.test(s) ? 1 : 2}`; length = 5"] {
             assert!(names(src).contains(&"length".to_string()), "{src}");
         }
+    }
+
+    /// The text of a template inside a `${…}` is text, not code: a `//`, a `/*` or a quote in it
+    /// starts no comment or string, so the template's token ends where the template does and the
+    /// code after it is rewritten.
+    #[test]
+    fn the_text_of_a_nested_template_is_not_code() {
+        for text in ["http://x", "a /* b", "it's", "say \"hi\"", "a } b", "{ b", "// }`"] {
+            let text = text.replace("`", "\\`");
+            for t in [format!("`${{`{text}`}}`"), format!("`${{`${{`{text}`}}`}}`"), format!("`a ${{b + `{text}`}} c`")] {
+                assert_eq!(n(&rewrite(&format!("{t}; a + b"))), n(&format!("{t}; __add(a,  b)")), "{t}");
+                assert_eq!(n(&rewrite(&format!("{t};\n[1, 2] + [3, 4]"))), n(&format!("{t};\n__add([1, 2],  [3, 4])")), "{t}");
+                assert_eq!(tokenize(&format!("{t}; a")).0.iter().filter(|k| k.kind == Kind::Template).count(), 1, "{t}");
+            }
+        }
+        // Braces and comments in the code of each template still count, at every depth.
+        let t = "`${`${/* } */ 1}`/* } */}`; a + b";
+        assert_eq!(n(&rewrite(t)), n("`${`${/* } */ 1}`/* } */}`; __add(a,  b)"));
+        // An unterminated template ends at the end of the text, as before.
+        assert_eq!(tokenize("`${`x`}").0.len(), 1);
     }
 
     #[test]
