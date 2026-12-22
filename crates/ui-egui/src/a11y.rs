@@ -129,14 +129,21 @@ pub(crate) fn choice_button(r: &Response, label: &str, description: &str, presse
     });
 }
 
-/// A drop-down: `label` says what it sets and `value` is what it is set to.
+/// Whether a control's list is open.
+pub(crate) fn expanded(r: &Response, open: bool) {
+    node(r, |n| n.set_expanded(open));
+}
+
+/// A drop-down: `label` says what it sets and `value` is what it is set to. It is expanded while
+/// its [`crate::widgets::popup_menu`] is open.
 pub(crate) fn combo_box(r: &Response, label: &str, value: &str, enabled: bool) {
+    let open = crate::widgets::popup_is_open(&r.ctx, r.id);
     node(r, |n| {
         n.set_role(Role::ComboBox);
         n.set_label(label);
         n.set_value(value);
         n.set_has_popup(HasPopup::Menu);
-        n.set_expanded(false);
+        n.set_expanded(open);
         if !enabled {
             n.set_disabled();
         }

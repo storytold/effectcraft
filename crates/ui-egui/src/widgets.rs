@@ -481,6 +481,7 @@ pub fn dropdown_tip(ui: &mut Ui, rect: Rect, text: &str, tip: Option<&str>, t: &
         _ => crate::i18n::tr("Options").to_string(),
     };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), &name));
+    crate::a11y::expanded(&resp, popup_is_open(ui, id));
     ui.painter().rect_filled(rect, 3.0, if resp.hovered() { t.hover } else { t.field_bg });
     ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     // Text that doesn't fit before the arrow is elided (narrow panels).
@@ -1609,8 +1610,8 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, add_cont
 }
 
 /// Whether a [`popup_menu`] is open (build its options only then: they can be long).
-pub fn popup_is_open(ui: &Ui, id: egui::Id) -> bool {
-    ui.data(|d| d.get_temp(id.with("open")).unwrap_or(false))
+pub fn popup_is_open(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp(id.with("open")).unwrap_or(false))
 }
 
 pub fn open_popup(ui: &Ui, id: egui::Id) {
