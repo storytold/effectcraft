@@ -656,6 +656,31 @@ fn motion_blur_accumulates_like_the_cpu() {
     }
 }
 
+/// The sub-samples are summed in an image of the area they cover: here beyond two edges of the comp.
+#[test]
+fn motion_blur_at_the_edge_of_the_comp_matches_the_cpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+            let mut s = Scene::new(depth);
+            s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+            s.comp.enable_motion_blur = true;
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.footage(26, 18);
+            l.switches.motion_blur = true;
+            l.blend_mode = mode;
+            set(&mut l, "transform/opacity", Value::Scalar(70.0));
+            let pos = l.props.prop_mut("transform/position").unwrap();
+            pos.keys = vec![Keyframe::new(Tick::ZERO, v3(70.0, 40.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(110.0, 75.0))];
+            let rot = l.props.prop_mut("transform/rotation").unwrap();
+            rot.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(180.0))];
+            s.push(l);
+            let allow = if discontinuous(mode) { 0.005 } else { 0.0 };
+            check(&format!("motion blur at the edge {mode:?} {depth:?}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), allow);
+        }
+    }
+}
+
 #[test]
 fn colour_management_and_linear_blending() {
     for (ws, linearize, blend_linear) in
