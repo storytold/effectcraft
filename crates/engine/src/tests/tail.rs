@@ -155,6 +155,18 @@ fn variable_mask_feather_points() {
     assert!(s.execute("mask.featherPoint.set", json!({"layer": l, "mask": m, "index": 0, "radius": 1})).is_err());
 }
 
+/// Dragged inside the mask, a feather point feathers inwards, also in a mask thinner than a pixel.
+#[test]
+fn a_feather_point_inside_a_thin_mask_feathers_inwards() {
+    let mut s = comp(200, 200);
+    let l = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+    let vertices = json!([[50, 100], [150, 100], [150, 100.2], [50, 100.2]]);
+    let m = s.execute("mask.new", json!({"layer": l, "vertices": vertices, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("mask.featherPoint.add", json!({"layer": l, "mask": m, "point": [100, 100.1]})).unwrap();
+    let pts = s.execute("mask.featherPoint.list", json!({"layer": l, "mask": m})).unwrap();
+    assert!((pts["points"][0]["radius"].as_f64().unwrap() + 0.1).abs() < 1e-3, "{pts}");
+}
+
 #[test]
 fn mask_motion_blur_ramps_across_the_motion() {
     let mut s = comp(200, 200);

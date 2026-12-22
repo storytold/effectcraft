@@ -13,6 +13,7 @@ mod fit;
 pub mod interp;
 pub mod offset;
 pub mod ops;
+mod thin;
 pub mod trace;
 pub mod varstroke;
 
@@ -308,7 +309,6 @@ pub enum FillRule {
 /// Anti-aliased coverage of `paths` (in local space) transformed by `m` into a `w × h` mask.
 pub fn fill_coverage(paths: &[BezPath], m: &Mat3, w: u32, h: u32, rule: FillRule) -> Mask {
     let mut out = Mask::new(w, h, 0.0);
-    let Some(mut mask) = tiny_skia::Mask::new(w.max(1), h.max(1)) else { return out };
     let mut all = BezPath::new();
     for p in paths {
         all.extend(p.elements().iter().copied());
@@ -318,9 +318,18 @@ pub fn fill_coverage(paths: &[BezPath], m: &Mat3, w: u32, h: u32, rule: FillRule
         FillRule::NonZero => tiny_skia::FillRule::Winding,
         FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
     };
-    mask.fill_path(&sp, fr, true, skia_transform(m));
-    for (o, &v) in out.data.iter_mut().zip(mask.data()) {
-        *o = v as f32 / 255.0;
+    let thin = thin::find(&all, affine(m), rule);
+    if !thin.as_ref().is_some_and(|t| t.whole) {
+        let Some(mut mask) = tiny_skia::Mask::new(w.max(1), h.max(1)) else { return out };
+        mask.fill_path(&sp, fr, true, skia_transform(m));
+        for (o, &v) in out.data.iter_mut().zip(mask.data()) {
+            *o = v as f32 / 255.0;
+        }
+    }
+    if let Some(thin) = thin
+        && let Some(large) = sp.transform(skia_transform(m).post_scale(thin.scale as f32, thin.scale as f32))
+    {
+        thin.draw(&mut out, &large, fr);
     }
     out
 }
@@ -432,9 +441,13 @@ pub fn bounds(paths: &[BezPath]) -> Option<kurbo::Rect> {
 
 /// Transform paths by an affine Mat3.
 pub fn transform(paths: &[BezPath], m: &Mat3) -> Vec<BezPath> {
-    let a = &m.0;
-    let k = kurbo::Affine::new([a[0][0], a[1][0], a[0][1], a[1][1], a[0][2], a[1][2]]);
+    let k = affine(m);
     paths.iter().map(|p| k * p.clone()).collect()
+}
+
+fn affine(m: &Mat3) -> kurbo::Affine {
+    let a = &m.0;
+    kurbo::Affine::new([a[0][0], a[1][0], a[0][1], a[1][1], a[0][2], a[1][2]])
 }
 
 #[cfg(test)]
