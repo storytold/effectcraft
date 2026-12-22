@@ -1699,7 +1699,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     let p0 = comp.layer(lid).and_then(|l| Some(ectx.v3(l, l.transform()?, "position", [0.0; 3])));
                     p0.map(|p0| {
                         // The arrow of one selected layer moves every selected 3D layer along that
-                        // axis by the same travel ([`axis_follow`]), as a held X, Y or Z key does.
+                        // axis by the same travel ([`axis_follow`]); a held X, Y or Z key gives them the
+                        // same travel, though it does not leave out the same layers.
                         // One whose arrow the camera's near plane clips away has no such axis on
                         // screen and stays, and so does one whose anchor point is at or behind the
                         // camera, whichever way its axis points: the camera the view looks through,
@@ -1977,7 +1978,8 @@ fn axis_weights_id() -> egui::Id {
 
 /// What a drag of `layers` that began on layer `grabbed` moves now, and what it snaps. X, Y or Z pressed
 /// during the drag keeps it on that axis, as dragging that layer's gizmo arrow of that colour does (so
-/// with no snapping); let go, it is free again.
+/// with no snapping), but it also moves selected 2D layers and a selected camera the view looks through,
+/// which that arrow leaves where they are ([`axis_key_weights`]); let go, it is free again.
 fn axis_key_move(
     app: &EffectcraftApp,
     ui: &egui::Ui,

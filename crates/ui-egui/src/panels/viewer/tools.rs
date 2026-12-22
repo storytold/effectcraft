@@ -249,6 +249,10 @@ fn is_above(comp: &Comp, up: LayerId, id: LayerId) -> bool {
 /// first of `layers` that has. One whose own arrow the camera's near plane clips away shows no direction
 /// to keep to and keeps its free drag. A 2D layer has no depth: X and Y keep the drag's horizontal or
 /// vertical part and Z holds it still. `None` while a layer is not in the comp yet.
+///
+/// A drag of the arrow itself leaves two kinds of layer where they are that this moves: a 2D layer, also
+/// one that carries a 3D layer parented to it, which then has no travel of its own; and a selected camera
+/// the view looks through, whose Z axis shows in front of it (its X and Y are clipped away, as above).
 pub(super) fn axis_key_weights(ectx: &EvalCtx, grabbed: LayerId, layers: &[MoveLayer], axis: usize, map: &ViewerMap, object: bool) -> Option<Vec<MoveLayer>> {
     const STILL: [f64; 3] = [0.0; 3];
     let grabbed = ectx.comp.layer(grabbed)?;
