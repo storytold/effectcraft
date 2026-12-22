@@ -1347,7 +1347,7 @@ __global('thisComp', function () { return __S.comp || (__S.comp = new Comp(__S.c
 __global('thisLayer', function () { return __S.layer || (__S.layer = __layer(__S.c, __S.l)); });
 __global('thisProperty', function () { return __S.prop || (__S.prop = __mkProp(__S.c, __S.l, __S.path)); });
 ['name', 'index', 'inPoint', 'outPoint', 'startTime', 'width', 'height', 'hasParent', 'parent', 'hasVideo', 'enabled', 'active', 'source',
-  'transform', 'position', 'scale', 'rotation', 'opacity', 'anchorPoint', 'text', 'marker',
+  'transform', 'position', 'scale', 'rotation', 'opacity', 'anchorPoint', 'text', 'marker', 'cameraOption', 'lightOption',
   'orientation', 'rotationX', 'rotationY', 'rotationZ', 'materialOption', 'acceptsLights', 'acceptsShadows', 'ambient',
   'castsShadows', 'diffuse', 'lightTransmission', 'metal', 'shininess', 'specular', 'specularIntensity', 'specularShininess'].forEach(function (k) {
   __global(k, function () { return thisLayer[k]; });
@@ -1368,10 +1368,12 @@ function fromCompVec(p, t) { return thisLayer.fromCompVec(p, t); }
 function toWorldVec(p, t) { return thisLayer.toWorldVec(p, t); }
 function fromWorldVec(p, t) { return thisLayer.fromWorldVec(p, t); }
 function sourceRectAtTime(t, e) { return thisLayer.sourceRectAtTime(t, e); }
-// Through `__global`, not a function declaration: an expression may use `sourceTime` as its own
-// variable (`var sourceTime = …`), which a locked global function would drop.
+// Through `__global`, not function declarations: an expression may use these names as its own
+// variables (`var sourceTime = …`), which a locked global function would drop.
 function __sourceTime(t) { return thisLayer.sourceTime(t); }
+function __sampleImage(point, radius, postEffect, t) { return thisLayer.sampleImage(point, radius, postEffect, t); }
 __global('sourceTime', function () { return __sourceTime; });
+__global('sampleImage', function () { return __sampleImage; });
 
 function wiggle(f, a, o, m, t) { return thisProperty.wiggle(f, a, o, m, t); }
 function temporalWiggle(f, a, o, m, t) { return thisProperty.temporalWiggle(f, a, o, m, t); }
