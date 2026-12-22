@@ -1474,13 +1474,13 @@ mod tests {
         st.color_engine = effectcraft_engine::project::ColorEngine::Ocio;
         let (title, fields) = project_settings_form(&s);
         assert!(fields.iter().any(|f| f.key == "ocioConfig"), "the row is shown");
-        let form = Form { title, command: "file.projectSettings".into(), base: json!({}), fields };
+        let form = Form { title, command: "file.projectSettings".into(), base: json!({}), fields, preview: None, check: None, error: None };
         let mut p = form.params();
         assert_eq!(p["ocioConfig"], "/studio/a.ocio");
         s.execute("file.projectSettings", p).expect("the displayed form is accepted");
         // Opened again, as the dialog builds it from the settings now.
         let (title, fields) = project_settings_form(&s);
-        p = Form { title, command: "file.projectSettings".into(), base: json!({}), fields }.params();
+        p = Form { title, command: "file.projectSettings".into(), base: json!({}), fields, preview: None, check: None, error: None }.params();
         p["ocioConfig"] = json!("");
         s.execute("file.projectSettings", p).expect("clearing the displayed field is accepted");
         assert!(s.project.settings.ocio_config.is_none());
@@ -1497,6 +1497,9 @@ mod tests {
             command: "file.projectSettings".into(),
             base: json!({}),
             fields: vec![Field::clearable_path("ocioConfig", "OCIO config", "/studio/config.ocio", &["ocio"])],
+            preview: None,
+            check: None,
+            error: None,
         };
         app.dialog = Some(Dialog::Form);
         let key = |key: egui::Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
