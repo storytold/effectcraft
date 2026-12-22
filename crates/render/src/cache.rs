@@ -857,7 +857,9 @@ fn cached_footage(ctx: &EvalCtx, item: effectcraft_project::ItemId) -> bool {
 }
 
 /// Does the layer have an animated mask that motion blur may draw at other times (Layer ▸ Mask ▸
-/// Motion Blur On, or Same As Layer with the layer blurred)?
+/// Motion Blur On, or Same As Layer with the layer blurred)? Not gated by the comp's own Enable
+/// Motion Blur switch: a nested comp may follow the switch of the comp it is rendered in
+/// (`Renderer::comp_motion_blur`), which this key does not see, so it stays conservative.
 fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
     use effectcraft_project::{GroupKind, MaskMotionBlur};
     fn animated(g: &PropGroup) -> bool {
@@ -866,15 +868,12 @@ fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
             Node::Group(sub) => animated(sub),
         })
     }
-    ctx.comp.enable_motion_blur
-        && layer.masks().is_some_and(|m| {
-            m.groups().any(|g| match g.kind {
-                GroupKind::Mask { motion_blur, .. } => {
-                    (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g)
-                }
-                _ => false,
-            })
+    layer.masks().is_some_and(|m| {
+        m.groups().any(|g| match g.kind {
+            GroupKind::Mask { motion_blur, .. } => (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g),
+            _ => false,
         })
+    })
 }
 
 fn has_expression(g: &PropGroup) -> bool {

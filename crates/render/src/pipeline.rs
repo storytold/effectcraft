@@ -375,8 +375,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// What this renderer passes down to the layers it draws beyond their own switches
-    /// ([`RenderOpts::nested_switches`], the switches inherited from the precomp layers above,
-    /// motion blur on): part of the cache key of a buffer that reads other layers.
+    /// ([`RenderOpts::nested_switches`], the quality inherited from the precomp layers above and
+    /// the containing comp's Enable Motion Blur switch, motion blur on): part of the cache key of
+    /// a buffer that reads other layers.
     pub(crate) fn nested_look(&self) -> u64 {
         let inherited = match self.inherited {
             None => 0,
@@ -392,17 +393,24 @@ impl<'a> Renderer<'a> {
         0x6e65_7374_0000_0000 | inherited << 2 | u64::from(self.opts.nested_switches) << 1 | u64::from(self.opts.motion_blur)
     }
 
-    /// A layer's Motion Blur switch, limited by the precomp layers above it.
-    pub(crate) fn layer_motion_blur(&self, layer: &Layer) -> bool {
-        layer.switches.motion_blur && self.inherited.is_none_or(|(_, mb)| mb)
+    /// The Enable Motion Blur switch in effect for `ctx`'s comp: with
+    /// [`RenderOpts::nested_switches`] on, a nested comp follows the comp it is rendered in (that
+    /// comp's effective switch, all the way up); otherwise, and at the top level, its own.
+    pub(crate) fn comp_motion_blur(&self, ctx: &EvalCtx) -> bool {
+        match self.inherited {
+            Some((_, mb)) if self.opts.nested_switches => mb,
+            _ => ctx.comp.enable_motion_blur,
+        }
     }
 
-    /// The renderer for the nested comp of precomp layer `layer`: its switches pass down when
-    /// [`RenderOpts::nested_switches`] is on.
-    fn nested_through(&self, layer: &Layer) -> Renderer<'a> {
+    /// The renderer for the nested comp of precomp layer `layer` in `ctx`'s comp: with
+    /// [`RenderOpts::nested_switches`] on, the precomp layer's Quality limits the nested layers
+    /// and the nested comp follows this comp's Enable Motion Blur switch. The precomp layer's
+    /// own Motion Blur switch blurs only its own motion here, not the nested layers.
+    fn nested_through(&self, ctx: &EvalCtx, layer: &Layer) -> Renderer<'a> {
         let mut sub = self.nested();
         if self.opts.nested_switches {
-            sub.inherited = Some((self.quality(layer), self.layer_motion_blur(layer)));
+            sub.inherited = Some((self.quality(layer), self.comp_motion_blur(ctx)));
         }
         sub
     }
@@ -452,7 +460,7 @@ impl<'a> Renderer<'a> {
         }
         let s = self.opts.scale;
         let bs = if s < 1.0 && nc.preserve_resolution { 1.0 } else { s };
-        let base = self.nested_through(layer);
+        let base = self.nested_through(ctx, layer);
         Some((Renderer { opts: RenderOpts { scale: bs, ..base.opts }, ..base }, item, lt, bs))
     }
 
@@ -525,10 +533,15 @@ impl<'a> Renderer<'a> {
         if let Some(slot) = slot {
             *slot = Some(link);
         }
-        Some((
-            Renderer { opts: self.nested_opts(), depth: self.depth + 1, outer, opacity_mul: opacity, collapse3d: Some(c3), through, through_lost, ..*self },
-            nctx,
-        ))
+        // The nested comp follows this comp's Enable Motion Blur switch as a flattened one does
+        // (`nested_through`); the quality the layers inherit stays this comp's (Best: no limit).
+        let inherited = if self.opts.nested_switches {
+            Some((self.inherited.map_or(Quality::Best, |(q, _)| q), self.comp_motion_blur(ctx)))
+        } else {
+            self.inherited
+        };
+        let sub = Renderer { opts: self.nested_opts(), depth: self.depth + 1, outer, opacity_mul: opacity, collapse3d: Some(c3), through, through_lost, ..*self };
+        Some((Renderer { inherited, ..sub }, nctx))
     }
 
     pub(crate) fn opacity_mul(&self) -> f32 {
@@ -1147,7 +1160,7 @@ impl<'a> Renderer<'a> {
                 // smaller (the buffer's scale places it).
                 let full = s < 1.0 && self.project.comp(*item).is_some_and(|nc| nc.preserve_resolution);
                 let bs = if full { 1.0 } else { s };
-                let base = self.nested_through(layer);
+                let base = self.nested_through(ctx, layer);
                 let base = Renderer { opts: RenderOpts { scale: bs, ..base.opts }, ..base };
                 let sub = match &tmp {
                     Some(p) => Renderer { project: p, ..base },
