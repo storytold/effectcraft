@@ -83,6 +83,27 @@ fn controls_are_listed_typed_and_editable() {
 }
 
 #[test]
+fn reverting_or_pushing_one_essential_control_never_acts_on_all_overrides() {
+    let (mut s, card, _, ids) = card();
+    s.execute("comp.new", json!({"name": "Main"})).unwrap();
+    let layer = s.execute("layer.addItem", json!({"item": card.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.set", json!({"layer": layer, "control": ids["color"], "value": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    s.execute("essential.set", json!({"layer": layer, "control": ids["opacity"], "value": 55})).unwrap();
+    let query = |s: &mut Session| s.execute("essential.instance", json!({"layer": layer})).unwrap();
+    let before = query(&mut s);
+    for command in ["essential.revert", "essential.pushToComp"] {
+        assert!(s.execute_checked(command, json!({"layer": layer, "control": 1.5})).is_err());
+        assert_eq!(query(&mut s), before, "{command} leaves both overrides intact");
+    }
+
+    let color = ids["color"].as_u64().unwrap() as f64;
+    s.execute_checked("essential.revert", json!({"layer": layer, "control": color})).unwrap();
+    let after = query(&mut s);
+    assert_eq!(after["controls"][0]["overridden"], false);
+    assert_eq!(after["controls"][1]["overridden"], true);
+}
+
+#[test]
 fn master_properties_override_per_instance_push_and_revert() {
     let (mut s, card, solid, ids) = card();
     s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
@@ -266,6 +287,89 @@ fn template_export_import_round_trip_with_overrides() {
     // Not a template.
     std::fs::write(dir.join("bad.ectemplate"), b"nope").unwrap();
     assert!(t.execute("essential.importTemplate", json!({"path": dir.join("bad.ectemplate").to_string_lossy()})).is_err());
+}
+
+#[test]
+fn template_import_checks_the_combined_id_counter() {
+    use effectcraft_project::limits::MAX_NEXT_ID;
+    let dir = out_dir("ectemplate-counter");
+    let (mut s, card, _solid, _ids) = card();
+    let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    // The card has no footage, so add a media entry: an accepted import writes it, which shows
+    // that the refusal below comes before the media is written.
+    let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&path).unwrap());
+    entries.push(("media/4/clip.png".to_string(), b"data".to_vec()));
+    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+    let (_, sub, _) = crate::cmd::essential::read_template(&std::fs::read(&path).unwrap()).unwrap();
+    let n = sub.next_id;
+
+    let mut t = Session::default();
+    t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let items = t.project.items.len();
+    // One over the bound: refused, and the open project is as it was.
+    let over = MAX_NEXT_ID - n + 1;
+    std::sync::Arc::make_mut(&mut t.project).next_id = over;
+    let e = t.execute("essential.importTemplate", json!({"path": path})).unwrap_err();
+    assert!(e.to_string().contains("out of range") && e.to_string().contains("open project"), "{e}");
+    assert_eq!((t.project.next_id, t.project.items.len()), (over, items));
+    assert!(!dir.join("Card Media").exists(), "nothing was written");
+    // Exactly at the bound: imported.
+    std::sync::Arc::make_mut(&mut t.project).next_id = over - 1;
+    t.execute("essential.importTemplate", json!({"path": path})).unwrap();
+    assert!(t.project.items.len() > items);
+    assert!(dir.join("Card Media").join("4").join("clip.png").is_file(), "the accepted import extracts the media");
+}
+
+#[test]
+fn template_export_refuses_a_counter_past_the_limit() {
+    use effectcraft_project::limits::MAX_NEXT_ID;
+    let dir = out_dir("ectemplate-export-counter");
+    let (mut s, card, _solid, _ids) = card();
+    let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    // One below the limit: exported, and it imports into a fresh project (whose counter is 1, so
+    // the shifted counter is exactly the limit).
+    std::sync::Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID - 1;
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    let mut t = Session::default();
+    assert_eq!(t.project.next_id, 1);
+    t.execute("essential.importTemplate", json!({"path": path})).unwrap();
+    assert_eq!(t.project.next_id, MAX_NEXT_ID);
+    std::fs::remove_file(&path).unwrap();
+    // At the limit no project could import it, and past it the file would not open: refused,
+    // and nothing is written.
+    for next_id in [MAX_NEXT_ID, MAX_NEXT_ID + 1] {
+        std::sync::Arc::make_mut(&mut s.project).next_id = next_id;
+        let e = s.execute("essential.exportTemplate", json!({"path": path, "comp": card.0})).unwrap_err();
+        assert!(e.to_string().contains("can't be exported"), "{e}");
+        assert!(!std::path::Path::new(&path).exists());
+    }
+}
+
+#[test]
+fn template_import_refuses_a_manifest_comp_that_would_overflow_before_writing_media() {
+    let dir = out_dir("ectemplate-comp-overflow");
+    let (mut s, card, _solid, _ids) = card();
+    let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&path).unwrap());
+    for (k, v) in &mut entries {
+        if k == "manifest.json" {
+            let mut m: serde_json::Value = serde_json::from_slice(v).unwrap();
+            m["comp"] = json!(u64::MAX);
+            *v = serde_json::to_vec(&m).unwrap();
+        }
+    }
+    entries.push(("media/4/clip.png".to_string(), b"data".to_vec()));
+    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+    let mut t = Session::default();
+    t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let (next_id, items) = (t.project.next_id, t.project.items.len());
+    let e = t.execute("essential.importTemplate", json!({"path": path})).unwrap_err();
+    assert!(e.to_string().contains("out of range"), "{e}");
+    assert_eq!((t.project.next_id, t.project.items.len()), (next_id, items));
+    assert!(!dir.join("Card Media").exists(), "nothing was written");
 }
 
 #[test]

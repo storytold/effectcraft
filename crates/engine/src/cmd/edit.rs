@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, b_p, has_comp, has_layers, int_p, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p, uint_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -68,7 +68,7 @@ pub(crate) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
 fn steps_param(p: &Value, cmd: &str) -> Result<u64> {
     match p.get("steps").filter(|v| !v.is_null()) {
         None => Ok(1),
-        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
+        Some(v) => super::whole_u64(v).filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
     }
 }
 
@@ -502,6 +502,12 @@ fn paste_properties(s: &mut Session, p: &Value) -> Result<Value> {
     let values = s.state.value_clipboard.clone();
     let keys = s.state.clip_is_keys && !s.state.key_clipboard.is_empty();
     let t = s.time();
+    // The keys' integer parameters are read after the values are pasted: refuse an unreadable one
+    // first, so a refused paste changes nothing.
+    if keys {
+        int_p(p, "frame")?;
+        uint_p(p, "prop")?;
+    }
     // The values and the keys are one step: the keys' paste merges into the values' step.
     let merge = "edit.paste.properties";
     s.history.merge_key = None;
@@ -1219,7 +1225,8 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
     check_expect(s, p, c)?;
-    if let Some(n) = p.get("steps").and_then(Value::as_i64) {
+    let index = uint_p(p, "index")?;
+    if let Some(n) = int_p(p, "steps")? {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };
             if !moved {
@@ -1228,9 +1235,12 @@ fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         let nodes = s.history_tree();
-        let id = match (p.get("id").and_then(Value::as_str), p.get("index").and_then(Value::as_u64)) {
+        let id = match (p.get("id").and_then(Value::as_str), index) {
             (Some(id), _) => id.to_string(),
-            (None, Some(i)) => nodes.get(i as usize).map(|n| n.id.clone()).ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
+            (None, Some(i)) => nodes
+                .get(usize::try_from(i).unwrap_or(usize::MAX))
+                .map(|n| n.id.clone())
+                .ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
             _ => return Err(super::bad(c, "give `index`, `id` or `steps`")),
         };
         if !s.goto_history(&id) {

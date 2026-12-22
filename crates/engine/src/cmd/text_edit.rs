@@ -60,7 +60,7 @@ fn ime_revision_allocation_stops_at_exhaustion_without_reusing_a_stamp() {
 }
 
 use super::layer::create::text_range_p;
-use super::{CommandSpec, always, b_p, bad, comp_id, layer_mut, resolve_layer, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, layer_mut, resolve_layer, str_p, uint_of, uint_p};
 use crate::{EditorState, EngineError, Result, Session, cmd};
 
 /// An on-canvas text editing session.
@@ -357,14 +357,18 @@ fn state_json(s: &Session) -> Value {
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let lid = target(s, p, "text.edit")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
+    let caret = uint_p(p, "caret")?;
     let (anchor, caret) = match p.get("select") {
         Some(Value::Array(a)) => {
-            let g = |i: usize| a.get(i).and_then(Value::as_u64).map_or(n, |x| (x as usize).min(n));
-            (g(0), g(1))
+            let g = |i: usize| -> Result<usize> { Ok(uint_of(a.get(i), "select")?.map_or(n, |x| x.min(n as u64) as usize)) };
+            (g(0)?, g(1)?)
         }
         Some(Value::String(x)) if x == "none" => (n, n),
-        _ => match p.get("caret").and_then(Value::as_u64) {
-            Some(c) => ((c as usize).min(n), (c as usize).min(n)),
+        _ => match caret {
+            Some(c) => {
+                let c = c.min(n as u64) as usize;
+                (c, c)
+            }
             None => (0, n),
         },
     };
@@ -391,9 +395,8 @@ pub(crate) fn end_edit(s: &mut Session, _: &Value) -> Result<Value> {
 fn set_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let lid = target(s, p, "text.setSelection")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
-    let mut e = session_on(s, lid);
-    let g = |k: &str| p.get(k).and_then(Value::as_u64).map(|x| (x as usize).min(n));
-    let (a, c) = match (g("start").or(g("anchor")), g("end").or(g("caret"))) {
+    let g = |k: &str| -> Result<Option<usize>> { Ok(uint_p(p, k)?.map(|x| x.min(n as u64) as usize)) };
+    let (a, c) = match (g("start")?.or(g("anchor")?), g("end")?.or(g("caret")?)) {
         (Some(a), Some(c)) => (a, c),
         (Some(a), None) | (None, Some(a)) => (a, a),
         (None, None) => match str_p(p, "select") {
@@ -401,6 +404,7 @@ fn set_selection(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad("text.setSelection", "give start/end (or anchor/caret), or select: \"all\"")),
         },
     };
+    let mut e = session_on(s, lid);
     if (e.anchor, e.caret) != (a, c) {
         e.pending = None;
     }
@@ -560,8 +564,8 @@ fn delete_surrounding(s: &mut Session, p: &Value) -> Result<Value> {
         Some(e) if e.layer == lid => e.clone(),
         _ => return Err(bad("text.deleteSurrounding", "not editing this text layer")),
     };
-    let count = |k: &str| p.get(k).and_then(Value::as_u64).map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
-    let (before_count, after_count) = (count("before"), count("after"));
+    let count = |k: &str| -> Result<usize> { Ok(uint_p(p, k)?.map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX))) };
+    let (before_count, after_count) = (count("before")?, count("after")?);
     let bytes = b_p(p, "bytes").unwrap_or(false);
     let merge = str_p(p, "merge").map(str::to_string);
     edit_doc(s, "Edit Text", merge.as_deref(), lid, |doc, st| {

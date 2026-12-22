@@ -126,14 +126,14 @@ struct Entry {
 /// version 1 files of sources longer than about 12:36 at 48 kHz were silent from there on (#172);
 /// version 2 files were written silent where the source failed to decode, and kept the footage
 /// silent from then on (#324); version 3 files were written from movies the pool now refuses when
-/// they open (Dolby Vision profile 5), whose sound they went on playing, or hold a Vorbis sound as
-/// the reader that had taken the file placed it, before the route chose the reader that really
-/// plays it: at the container's own times beside a picture only the shared route decodes, or on a
-/// rate or channel count the header did not state; version 4 files were written by builds that
-/// made only one of those two changes, and may hold the other's fault. A file is written only from
-/// a source the pool opened, and so admitted, from the file it is named after: a build that refuses
-/// more sources bumps this again.
-const CONFORM_VERSION: u32 = 5;
+/// they open (Dolby Vision profile 5), whose sound they went on playing. A file is written only
+/// from a source the pool opened, and so admitted, from the file it is named after: a build that
+/// refuses more sources bumps this again. Version 4 files downmixed AAC configuration 7’s
+/// outside front pair at the surround gain. Version 5 files may hold a Vorbis sound as the reader
+/// that had taken the file placed it, before the route chose the reader that really plays it: at
+/// the container's own times beside a picture only the shared route decodes, or on a rate or
+/// channel count the header did not state.
+const CONFORM_VERSION: u32 = 6;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
@@ -3091,7 +3091,7 @@ mod tests {
         let conformed = dir.path().join("conformed");
         let (rate, frames) = (48_000, 1024);
 
-        // An earlier session admits the movie and conforms its sound (version 4).
+        // An earlier session admits the movie and conforms its sound (current version).
         let earlier = MediaPool::new();
         earlier.set_conform_folder(Some(conformed.clone()));
         assert!(earlier.audio_samples(&footage, Tick::ZERO, frames, rate).iter().any(|v| *v != 0.0), "the movie plays");

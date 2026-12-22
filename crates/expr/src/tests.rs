@@ -61,7 +61,10 @@ fn fx() -> Fx {
     a.markers.push(Marker { time: secs(2.0), comment: "beat".into(), ..Default::default() });
     a.markers.push(Marker { time: secs(4.0), comment: "drop".into(), ..Default::default() });
 
-    let b = solid(&mut p, &comp, "B", [0.0, 0.0, 1.0], 40, 40);
+    let mut b = solid(&mut p, &comp, "B", [0.0, 0.0, 1.0], 40, 40);
+    b.switches.three_d = true;
+    b.props.prop_mut("transform/rotationX").unwrap().value = Value::Scalar(30.0);
+    b.props.prop_mut("transform/orientation").unwrap().value = Value::Vec3([1.0, 2.0, 3.0]);
 
     let mut title = build::layer(&mut p, &comp, "Title", LayerSource::Text, (200, 100), None);
     title.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(TextDoc { text: "Hello".into(), size: 40.0, ..Default::default() }));
@@ -1121,6 +1124,169 @@ fn seed_random_timeless() {
     let b = f.num("seedRandom(5, true); random(100)", 3.7);
     assert_eq!(a, b);
     assert_ne!(a, f.num("seedRandom(6, true); random(100)", 0.1));
+}
+
+/// A 3D layer's rotation, Orientation and Material Options by their After Effects attribute names, with
+/// or without `thisLayer.`. All are properties; Accepts Lights is 1 or 0 and the shadow options are
+/// 0 Off, 1 On, 2 Only.
+#[test]
+fn layer_3d_attributes() {
+    let mut f = fx();
+    let on_b = |code: &str| match f.ev(f.b, ROT, code, 0.0) {
+        Ok(v) => v.as_f64(),
+        Err(e) => panic!("{code}: {e}"),
+    };
+    assert_eq!(on_b("thisLayer.rotationX"), 30.0);
+    assert_eq!(on_b("thisLayer.rotationY"), 0.0);
+    assert_eq!(on_b("thisLayer.rotationZ"), 0.0);
+    assert_eq!(on_b("thisLayer.orientation[2]"), 3.0);
+    assert_eq!(on_b("thisLayer.ambient"), 100.0);
+    assert_eq!(on_b("thisLayer.diffuse"), 50.0);
+    assert_eq!(on_b("thisLayer.specular"), 50.0);
+    assert_eq!(on_b("thisLayer.shininess"), 5.0);
+    assert_eq!(on_b("thisLayer.specularIntensity"), 50.0);
+    assert_eq!(on_b("thisLayer.specularShininess"), 5.0);
+    assert_eq!(on_b("thisLayer.metal"), 100.0);
+    assert_eq!(on_b("thisLayer.lightTransmission"), 0.0);
+    assert_eq!(on_b("thisLayer.acceptsShadows"), 1.0);
+    assert_eq!(on_b("thisLayer.castsShadows"), 0.0);
+    assert_eq!(on_b("thisLayer.acceptsLights"), 1.0);
+    assert_eq!(on_b("thisLayer.materialOption.ambient.value"), 100.0);
+    assert_eq!(on_b("rotationX"), 30.0);
+    // They are properties: a keyed one can be sampled at another time.
+    f.layer_mut(f.b).props.prop_mut("materialOptions/ambient").unwrap().keys =
+        vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(80.0))];
+    f.layer_mut(f.b).props.prop_mut("transform/rotationX").unwrap().keys =
+        vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(100.0))];
+    let at = |code: &str, t: f64| f.ev(f.b, ROT, code, t).unwrap().as_f64();
+    assert_eq!(at("thisLayer.rotationX.valueAtTime(time - 0.25)", 0.75), 50.0);
+    assert_eq!(at("thisLayer.rotationX.valueAtTime(0.5)", 0.0), 50.0);
+    assert_eq!(at("thisLayer.rotationX", 0.5), 50.0);
+    assert_eq!(at("thisLayer.rotationX + 1", 0.5), 51.0);
+    assert_eq!(at("thisLayer.orientation.valueAtTime(0)[1]", 0.0), 2.0);
+    assert_eq!(at("thisLayer.ambient.valueAtTime(time - 0.25)", 0.75), 40.0);
+}
+
+/// Accepts Lights and the two shadow options are properties too: their values, current, sampled and
+/// keyed, are 1 or 0 for the checkbox and 0 Off, 1 On, 2 Only for the popups.
+#[test]
+fn layer_3d_option_attributes() {
+    let mut f = fx();
+    // Off then On for Accepts Lights, and Off then Only for the shadow popups, keyed at 0 s and 1 s. for Accepts Lights, and Off then Only for the shadow popups, keyed at 0 s and 1 s.
+    for (name, first, last, want) in [
+        ("acceptsLights", Value::Bool(false), Value::Bool(true), 1.0),
+        ("acceptsShadows", Value::Enum(0), Value::Enum(2), 2.0),
+        ("castsShadows", Value::Enum(0), Value::Enum(2), 2.0),
+    ] {
+        f.layer_mut(f.b).props.prop_mut(&format!("materialOptions/{name}")).unwrap().keys =
+            vec![Keyframe::new(secs(0.0), first), Keyframe::new(secs(1.0), last)];
+        let at = |code: String, t: f64| match f.ev(f.b, ROT, &code, t) {
+            Ok(v) => v.as_f64(),
+            Err(e) => panic!("{code}: {e}"),
+        };
+        assert_eq!(at(format!("thisLayer.{name}"), 1.0), want, "{name}");
+        assert_eq!(at(format!("{name}.value"), 1.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.valueAtTime(time - 1)"), 1.0), 0.0, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.valueAtTime(1)"), 0.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.numKeys"), 0.0), 2.0, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.key(2).value"), 0.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.nearestKey(0).value"), 1.0), 0.0, "{name}");
+    }
+    // On the shadow popup's own expression the attribute is still 0-based: Only reads as 2, and the
+    // popup takes a 1-based result, so `+ 1` keeps it at Only.
+    for name in ["acceptsShadows", "castsShadows"] {
+        for code in [format!("thisLayer.{name} + 1"), format!("thisLayer.{name}.valueAtTime(time) + 1")] {
+            assert_eq!(f.ev(f.b, &format!("materialOptions/{name}"), &code, 1.0).unwrap(), Value::Enum(2), "{code}");
+        }
+    }
+}
+
+/// The text names that follow the document: point or paragraph text, vertical text, auto leading,
+/// the margins and the line join.
+#[test]
+fn text_layout_attributes() {
+    let f = fx();
+    let n = |code: &str| f.num(&format!("thisComp.layer('Title').text.sourceText.{code}"), 0.0);
+    assert_eq!(n("isPointText ? 1 : 0"), 1.0, "no text box");
+    assert_eq!(n("isParagraphText ? 1 : 0"), 0.0);
+    assert_eq!(n("isHorizontalText ? 1 : 0"), 1.0);
+    assert_eq!(n("isVerticalText ? 1 : 0"), 0.0);
+    assert_eq!(n("style.isAutoLeading ? 1 : 0"), 1.0);
+    assert_eq!(n("style.leftMargin"), 0.0);
+    assert_eq!(n("style.rightMargin"), 0.0);
+    assert_eq!(n("style.lineJoin == 'miter' ? 1 : 0"), 1.0, "a new document's stroke join");
+    // A box, vertical type, a margin and a different join.
+    let mut f = fx();
+    let title = f.title;
+    let l = f.layer_mut(title);
+    let p = l.props.prop_mut("text/sourceText").unwrap();
+    let Value::Text(d) = &mut p.value else { panic!() };
+    d.box_size = Some([100.0, 50.0]);
+    d.vertical = true;
+    d.indent_left = 6.0;
+    d.indent_right = 9.0;
+    d.line_join = effectcraft_keyframe::LineJoin::Bevel;
+    let n = |code: &str| f.num(&format!("thisComp.layer('Title').text.sourceText.{code}"), 0.0);
+    assert_eq!(n("isParagraphText ? 1 : 0"), 1.0);
+    assert_eq!(n("isPointText ? 1 : 0"), 0.0);
+    assert_eq!(n("isVerticalText ? 1 : 0"), 1.0);
+    assert_eq!(n("isHorizontalText ? 1 : 0"), 0.0);
+    assert_eq!(n("style.leftMargin"), 6.0);
+    assert_eq!(n("style.rightMargin"), 9.0);
+    assert_eq!(n("style.lineJoin == 'bevel' ? 1 : 0"), 1.0);
+}
+
+/// The layout flags follow the document sampled at the current time when Source Text is keyframed:
+/// point text, then a vertical text box.
+#[test]
+fn text_layout_attributes_follow_keyframed_documents() {
+    let mut f = fx();
+    let title = f.title;
+    let l = f.layer_mut(title);
+    let p = l.props.prop_mut("text/sourceText").unwrap();
+    let Value::Text(base) = &p.value else { panic!() };
+    let point = (**base).clone();
+    let boxed = TextDoc { box_size: Some([100.0, 50.0]), vertical: true, ..point.clone() };
+    let mut first = Keyframe::new(secs(0.0), Value::Text(Box::new(point)));
+    first.out_interp = effectcraft_keyframe::Interp::Hold;
+    p.keys = vec![first, Keyframe::new(secs(1.0), Value::Text(Box::new(boxed)))];
+    let at = |code: &str, t: f64| f.num(&format!("thisComp.layer('Title').text.sourceText.{code}"), t);
+    for (t, boxed) in [(0.0, 0.0), (0.5, 0.0), (1.0, 1.0), (1.5, 1.0)] {
+        assert_eq!(at("isParagraphText ? 1 : 0", t), boxed, "paragraph at {t}");
+        assert_eq!(at("isPointText ? 1 : 0", t), 1.0 - boxed, "point at {t}");
+        assert_eq!(at("isVerticalText ? 1 : 0", t), boxed, "vertical at {t}");
+        assert_eq!(at("isHorizontalText ? 1 : 0", t), 1.0 - boxed, "horizontal at {t}");
+        // Both flags in one expression, as a caption rig reads them each frame.
+        let src = "var s = thisComp.layer('Title').text.sourceText; (s.isParagraphText ? 1 : 0) + (s.isVerticalText ? 10 : 0)";
+        assert_eq!(f.num(src, t), boxed * 11.0, "both at {t}");
+    }
+}
+
+/// Each `seedRandom` call restarts the sequence: the same seed gives the same numbers again, in
+/// one evaluation, as in After Effects.
+#[test]
+fn seed_random_restarts_the_sequence() {
+    let f = fx();
+    assert_eq!(f.num("seedRandom(7, true); var a = random(); seedRandom(7, true); var b = random(); a - b", 0.0), 0.0);
+    assert_eq!(f.num("seedRandom(7, true); random(); var a = random(); seedRandom(7, true); random(); var b = random(); a - b", 0.0), 0.0);
+    assert_eq!(f.num("seedRandom(7, true); var a = gaussRandom(); seedRandom(7, true); var b = gaussRandom(); a - b", 0.0), 0.0);
+    assert_ne!(f.num("seedRandom(7, true); var a = random(); seedRandom(8, true); var b = random(); a - b", 0.0), 0.0);
+    // Without a restart the draws still differ.
+    assert_ne!(f.num("seedRandom(7, true); random() - random()", 0.0), 0.0);
+}
+
+/// `thisComp.shutterAngle` / `shutterPhase` read the composition's motion blur settings (they were
+/// undefined, so the expression result was not a number).
+#[test]
+fn comp_shutter_attributes() {
+    let mut f = fx();
+    {
+        let c = f.p.comp_mut(f.cid).unwrap();
+        c.shutter_angle = 90.0;
+        c.shutter_phase = -45.0;
+    }
+    assert_eq!(f.num("thisComp.shutterAngle", 0.0), 90.0);
+    assert_eq!(f.num("thisComp.shutterPhase", 0.0), -45.0);
 }
 
 /// `mask("Mask 1").invert` and `maskPath.createPath()`.
@@ -2213,6 +2379,7 @@ fn an_expression_cant_change_the_prelude_for_the_next() {
 }
 
 mod ae_layer_order;
+mod ae_match_names;
 mod layer_param_call;
 mod line_endings;
 mod property_group;

@@ -22,6 +22,7 @@ impl Session {
         if matches!(id, "edit.undo" | "edit.redo" | "edit.history") {
             commands::check_expect(self, &params, id)?;
         }
+        commands::check_merge(id, &params)?;
         if let Err(why) = (spec.enabled)(self) {
             // Explicit targets (agents, scripts) don't need a UI selection.
             // An `instance` identity names its target; a stale one is refused by the command.
@@ -44,7 +45,8 @@ impl Session {
             // parameters.
             self.upgrade_new_plugin_effects();
             r
-        });
+        })
+        .map_err(|e| e.in_command(id));
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {

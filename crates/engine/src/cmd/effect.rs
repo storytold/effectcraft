@@ -5,7 +5,7 @@ use effectcraft_project::{GroupKind, Layer, LayerId, PropGroup, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, f_p, has_layers, layer_mut, layers_p, str_p};
+use super::{CommandSpec, b_p, bad, f_p, has_layers, layer_mut, layers_p, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// `effect.plugins.list`: the registered plug-in effects (WebAssembly or Rust).
@@ -316,10 +316,9 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
     let fx = layer.effects().ok_or_else(|| bad(cmd, "no effects"))?;
     let g = match p.get("effect") {
-        Some(Value::Number(n)) => {
-            let n = n.as_u64().unwrap_or(0);
-            fx.groups().find(|g| g.uid == n).or_else(|| usize::try_from(n.saturating_sub(1)).ok().and_then(|i| fx.groups().nth(i)))
-        }
+        // A number that is not whole (`2.5`) names no effect: refused, never the first one.
+        Some(v @ Value::Number(_)) => super::whole_u64(v)
+            .and_then(|n| fx.groups().find(|g| g.uid == n).or_else(|| usize::try_from(n.saturating_sub(1)).ok().and_then(|i| fx.groups().nth(i)))),
         // `"@uid"`: the effect with that uid and no other, never a place or a name.
         Some(v @ Value::String(name)) => match super::id_ref(v) {
             Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),
@@ -343,7 +342,7 @@ fn warning(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let g = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
-    let t = super::time_p(s, p, Some(comp));
+    let t = super::time_p(s, p, Some(comp))?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -370,14 +369,14 @@ fn pick_color(s: &mut Session, p: &Value) -> Result<Value> {
     let fx = layer.effects().ok_or_else(|| bad(cmd, "no effects"))?;
     let index = fx.groups().position(|g| g.uid == fx_uid).ok_or_else(|| bad(cmd, "no such effect"))?;
     let g = fx.groups().nth(index).ok_or_else(|| bad(cmd, "no such effect"))?;
-    let prop = match (p.get("prop").and_then(Value::as_u64), str_p(p, "param")) {
+    let prop = match (uint_p(p, "prop")?, str_p(p, "param")) {
         (Some(uid), _) => g.find(uid),
         (None, Some(path)) => g.prop(path),
         _ => return Err(bad(cmd, "missing `param` (e.g. `screenColour`) or `prop` (uid)")),
     }
     .filter(|pr| pr.ui == effectcraft_project::ParamUi::Color)
     .ok_or_else(|| bad(cmd, "not a colour parameter of this effect"))?;
-    let t = super::time_p(s, p, Some(comp));
+    let t = super::time_p(s, p, Some(comp))?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -593,7 +592,7 @@ fn probe_key<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<(ProbeKey, Tick
     let pos = fx.groups().position(|g| g.uid == fx_uid).ok_or_else(|| bad(cmd, "no such effect"))?;
     let g = fx.groups().nth(pos).ok_or_else(|| bad(cmd, "no such effect"))?;
     let prop = g.prop("selection").filter(|_| g.match_id == "ec.3d.cryptomatte").ok_or_else(|| bad(cmd, "not a Cryptomatte effect"))?;
-    let time = super::time_p(s, p, Some(comp));
+    let time = super::time_p(s, p, Some(comp))?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -913,7 +912,7 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "effect.setLabel";
     let (cid, lid, uid) = find_fx(s, p, c)?;
     let lab = match p.get("label") {
-        Some(Value::Number(n)) => n.as_u64().and_then(|i| effectcraft_color::Label::ALL.get(usize::try_from(i).ok()?).copied()),
+        Some(v @ Value::Number(_)) => super::whole_u64(v).and_then(|i| effectcraft_color::Label::ALL.get(usize::try_from(i).ok()?).copied()),
         Some(Value::String(name)) => s.prefs.label_from_name(name),
         _ => None,
     }
@@ -929,7 +928,7 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = find_fx(s, p, "effect.reorder")?;
-    let to = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad("effect.reorder", "missing `index` (1-based)"))? as usize;
+    let to = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad("effect.reorder", "missing `index` (1-based)"))?;
     s.edit("Reorder Effect", None, |proj, _| {
         let fx = layer_mut(proj, cid, lid)?.props.sub_mut("effects").ok_or_else(|| bad("effect.reorder", "no effects"))?;
         let Some(i) = fx.children.iter().position(|c| c.uid() == uid) else { return Ok(()) };
