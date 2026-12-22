@@ -525,7 +525,8 @@ pub(super) fn register(
 }
 
 /// The drag a press at `press` on `part` starts: a ring turns its Rotation about the anchor point,
-/// a scale handle scales. A ring of one selected layer turns the others with it ([`ring_others`]).
+/// a scale handle scales. A ring of one selected layer turns the others with it ([`ring_others`]), a scale
+/// handle scales the other 3D ones ([`scale_others`]).
 /// With `alt` (Option) the layers are copied first and the copies turn or scale, as an Option-drag
 /// on the layer or an arrow moves copies (`alt_copies`); when the copy fails the layers themselves
 /// turn or scale.
@@ -534,15 +535,17 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
     let tr = l.transform()?;
     let rotation = ROTATIONS.get(part.axis)?;
     // (read off the layers as the press found them: their copies start out the same)
-    let mut others = match part.kind {
-        PartKind::Ring { .. } => ring_others(app, ectx, l, part.axis, rotation),
-        PartKind::Scale { .. } => vec![],
+    let (mut turning, mut scaling) = match part.kind {
+        PartKind::Ring { .. } => (ring_others(app, ectx, l, part.axis, rotation), vec![]),
+        PartKind::Scale { .. } => (vec![], scale_others(app, ectx, l)),
     };
     let mut layer = l.id;
     if alt {
-        let ids: Vec<u64> = std::iter::once(l.id.0).chain(others.iter().map(|o| o.0.0)).collect();
+        let moved: Vec<&mut LayerId> =
+            std::iter::once(&mut layer).chain(turning.iter_mut().map(|o| &mut o.0)).chain(scaling.iter_mut().map(|o| &mut o.0)).collect();
+        let ids: Vec<u64> = moved.iter().map(|id| id.0).collect();
         let copies = alt_copies(app, ui, &ids).unwrap_or_default();
-        for (id, copy) in std::iter::once(&mut layer).chain(others.iter_mut().map(|o| &mut o.0)).zip(copies) {
+        for (id, copy) in moved.into_iter().zip(copies) {
             *id = LayerId(copy);
         }
     }
@@ -560,15 +563,28 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
                 last_angle: plane_angle(plane, last),
                 turned: 0.0,
                 start: ectx.f(l, tr, rotation, 0.0),
-                others,
+                others: turning,
                 plane: *plane,
                 free: (*free / map.zoom.max(1e-6)) as f64,
             }
         }
         PartKind::Scale { dir, .. } => {
-            Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y], press }
+            Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y], press, others: scaling }
         }
     })
+}
+
+/// What a scale handle of `l` scales besides `l`: the other selected, unlocked 3D layers that have a Scale
+/// (cameras and lights have none) and whose anchor point is in front of the camera, with their Scale.
+fn scale_others(app: &EffectcraftApp, ectx: &EvalCtx, l: &Layer) -> Vec<(LayerId, [f64; 3])> {
+    selected_others(app, ectx.comp, l.id)
+        .into_iter()
+        .filter(|o| o.is_3d() && anchor_in_comp(ectx, o).is_some())
+        .filter_map(|o| {
+            let tr = o.transform().filter(|tr| tr.get("scale").is_some())?;
+            Some((o.id, ectx.v3(o, tr, "scale", [100.0; 3])))
+        })
+        .collect()
 }
 
 /// What ring `axis` of `l`, which turns `rotation`, turns besides `l`: per other selected, unlocked
@@ -641,11 +657,13 @@ pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Ge
 
 /// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`) with the pointer at `at` (screen
 /// points), the frame of the release included: the Scale [`scaled`] gives for the way from where
-/// the button went down.
+/// the button went down, for every layer of the drag from its own Scale.
 pub(super) fn scale(app: &mut EffectcraftApp, g: Gesture, at: Pos2, all: bool, merge: &str) {
-    let Gesture::ScaleAxis { layer, axis, start_scale, dir, press } = g else { return };
-    let value = scaled(start_scale, axis, at - press, dir, all);
-    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/scale", "value": value, "merge": merge}));
+    let Gesture::ScaleAxis { layer, axis, start_scale, dir, press, others } = g else { return };
+    for (lid, start) in std::iter::once((layer, start_scale)).chain(others) {
+        let value = scaled(start, axis, at - press, dir, all);
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": value, "merge": merge}));
+    }
 }
 
 /// The Scale for a scale handle dragged `d` points: `start` with axis `axis` (every axis with

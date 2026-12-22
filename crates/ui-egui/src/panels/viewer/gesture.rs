@@ -114,6 +114,8 @@ pub(super) enum Gesture {
         /// Where the button went down (screen points): the travel is counted from here, so the
         /// frame of the release, which has the pointer's place but no total drag, counts too.
         press: Pos2,
+        /// The other selected layers that scale too, and their Scale as the drag began.
+        others: Vec<(LayerId, [f64; 3])>,
     },
     Anchor {
         layer: LayerId,

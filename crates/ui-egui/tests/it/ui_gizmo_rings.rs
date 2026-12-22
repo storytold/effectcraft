@@ -840,3 +840,37 @@ fn a_z_ring_turns_layers_seen_from_the_front_and_the_back_the_same_way_on_screen
         assert!((two_d - went).abs() < 1e-6, "backs {a_back} {b_back}: the 2D layer turned {two_d}, the grabbed one {went}");
     }
 }
+
+/// A scale handle scales every selected 3D layer by the same factor on the same axis, as a box handle
+/// scales every selected layer; a 2D layer stays, and so does a light, which has no Scale. With Option
+/// the copies are scaled, and only layers that scale are copied. Breaks if it scales the grabbed one only.
+#[test]
+fn a_scale_handle_scales_every_selected_3d_layer() {
+    let (mut h, [a, b, flat]) = three_selected();
+    h.state_mut().ui.tool = Tool::Selection;
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Point", "position": [200, 100, -120]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": b, "path": "transform/scale", "value": [50.0, 80.0, 100.0]})).unwrap();
+    s.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    s.execute("layer.select", json!({"layers": [a, b, flat, light]})).unwrap();
+    run(&mut h, "view.3d.custom1");
+    let (n, undo) = (layer_count(&h), h.state().session.history.undo.len());
+    let flat0 = vec3(&mut h, flat, "scale");
+
+    pull_handle(&mut h, a, "x", Modifiers::NONE);
+    let (sa, sb) = (vec3(&mut h, a, "scale"), vec3(&mut h, b, "scale"));
+    assert!(sa[0] > 120.0 && sa[1..] == [100.0; 2], "the grabbed layer's X: {sa:?}");
+    assert!((sb[0] / 50.0 - sa[0] / 100.0).abs() < 1e-6 && sb[1..] == [80.0, 100.0], "the other 3D layer's X by the same factor: {sb:?}");
+    assert_eq!(vec3(&mut h, flat, "scale"), flat0, "the 2D layer stays");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+
+    pull_handle(&mut h, a, "x", Modifiers::ALT);
+    assert_eq!(layer_count(&h), n + 2, "the two layers that scale were copied");
+    assert_eq!((vec3(&mut h, a, "scale"), vec3(&mut h, b, "scale")), (vec![100.0; 3], vec![50.0, 80.0, 100.0]), "the originals stay");
+    let copies: Vec<u64> = h.state().session.state.selected_layers.iter().map(|l| l.0).collect();
+    let mut x: Vec<f64> = copies.iter().map(|l| vec3(&mut h, *l, "scale")[0]).collect();
+    x.sort_by(f64::total_cmp);
+    assert!(x.len() == 2 && x[1] > 120.0 && (x[0] * 2.0 - x[1]).abs() < 1e-6, "both copies grew by the same factor: {x:?}");
+}
