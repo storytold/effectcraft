@@ -26,9 +26,12 @@ pub struct RenderOpts {
     pub roi: Option<[f64; 4]>,
     /// Which proxies stand in for footage and compositions (Render Settings ▸ Proxy Use).
     pub proxy: effectcraft_project::render_queue::ProxyUse,
-    /// Switches Affect Nested Comps (Settings ▸ General): a precomp layer's Quality and Motion
-    /// Blur switches also limit the layers of the nested comp (Draft/Wireframe or motion blur off
-    /// propagate down; they never raise a nested layer's own setting).
+    /// Switches Affect Nested Comps (Settings ▸ General): a precomp layer's Quality switch also
+    /// limits the layers of the nested comp (Draft/Wireframe propagate down; they never raise a
+    /// nested layer's own setting), and a nested comp follows the Enable Motion Blur switch of
+    /// the comp it is rendered in instead of its own. Off, a nested comp uses its own switches.
+    /// A precomp layer's Motion Blur switch blurs only its own motion either way; each nested
+    /// layer's Motion Blur switch decides for that layer.
     pub nested_switches: bool,
     /// Realtime Shadows in Draft (Settings ▸ 3D): draft renders (`draft`) still cast shadows.
     pub draft_shadows: bool,

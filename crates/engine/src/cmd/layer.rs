@@ -10,7 +10,10 @@ use effectcraft_project::{
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut, layer_p, layers_or, layers_p, merge_p, resolve_layer, str_p, unlocked};
+use super::{
+    CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, int_p, item_p, layer_mut, layer_p, layers_or, layers_p, merge_p, resolve_layer, str_p, uint_p,
+    unlocked, whole_u64,
+};
 use crate::{EngineError, Result, Session, cmd};
 
 mod contents;
@@ -22,6 +25,7 @@ mod switches;
 mod timing;
 mod transform;
 
+pub(super) use contents::default_shape_item;
 use contents::{add_mask, add_shape_item, mask_props, set_text};
 use create::{add_item, new_adjustment, new_null, new_shape, new_solid, new_text};
 pub(crate) use create::{color_p, fit_span, index_p, insert_layer, insert_layer_at, new_layer_span, place, position_p, show_span};

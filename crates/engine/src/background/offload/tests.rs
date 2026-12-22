@@ -208,6 +208,22 @@ fn render_runs_through_the_offload() {
     assert!(s.render_job.is_none() || s.render_job.as_ref().unwrap().remote.is_none());
 }
 
+#[test]
+fn render_runs_through_the_offload_for_a_project_past_the_file_id_limit() {
+    // The open project allocated past the file-open limit after it opened: the worker still
+    // takes its copy and renders.
+    let mut s =
+        Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), offload: Some(Arc::new(Inline)), ..Default::default() };
+    s.execute("file.openDemoProject", serde_json::json!({})).unwrap();
+    s.execute("renderQueue.add", serde_json::json!({"output": "/x.gif"})).unwrap();
+    Arc::make_mut(&mut s.project).next_id = effectcraft_project::limits::MAX_NEXT_ID + 1;
+    let ids = s.start_render(false).unwrap();
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    let it = s.project.render_queue.iter().find(|i| i.id == ids[0]).unwrap();
+    assert_eq!(it.status, RenderStatus::Done, "{:?}", it.status);
+}
+
 /// Runs jobs in a session sharing `footage` (the synthetic clip of the tracking tests).
 struct InlineWith(Arc<dyn effectcraft_render::FootageSource>);
 impl Offload for InlineWith {

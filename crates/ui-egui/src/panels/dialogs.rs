@@ -93,8 +93,9 @@ pub struct DialogState {
 pub fn open_new_comp(app: &mut EffectcraftApp) {
     let n = app.session.project.comps().count() + 1;
     let last = app.dialog_state.last_new_comp.clone().unwrap_or_default();
+    let frames = app.session.project.settings.time_display == effectcraft_engine::project::TimeDisplayStyle::Frames;
     app.dialog_state.comp =
-        CompDraft { name: format!("Comp {n}"), tab: super::comp_settings::Tab::Basic, start_tc: None, dur_tc: None, preset_name: None, ..last };
+        CompDraft { name: format!("Comp {n}"), tab: super::comp_settings::Tab::Basic, start_tc: None, dur_tc: None, frames, preset_name: None, ..last };
     app.dialog_state.editing_existing = false;
     app.dialog_state.live = Default::default();
     app.dialog = Some(Dialog::NewComp);
@@ -125,6 +126,7 @@ pub fn open_comp_settings_for(app: &mut EffectcraftApp, cid: ItemId) -> Result<(
         preserve_resolution: c.preserve_resolution,
         advanced_3d: c.renderer == effectcraft_engine::project::Renderer::Advanced3D,
         resolution: c.resolution,
+        frames: app.session.project.settings.time_display == effectcraft_engine::project::TimeDisplayStyle::Frames,
         ..Default::default()
     };
     app.dialog_state.editing_existing = true;

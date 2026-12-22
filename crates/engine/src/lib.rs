@@ -144,6 +144,11 @@ pub struct Session {
     /// A save whose post-write check failed: the first observation of this path must be reported
     /// as an external change, never adopted as the baseline.
     pub project_stamp_unverified: bool,
+    /// `path` as last opened or saved, with the file it led to then (as the footage paths are
+    /// resolved against): itself, or the file at the end of its symbolic links. Save refuses to write that path
+    /// when it now leads to another file (#2873): the project would replace a file it never
+    /// came from. `None` for a project that has no file yet.
+    pub project_document: Option<(String, String)>,
     pub state: EditorState,
     pub services: Arc<dyn Services>,
     pub footage: Arc<dyn FootageSource>,
@@ -473,6 +478,7 @@ impl Default for Session {
             path: None,
             project_stamp: None,
             project_stamp_unverified: false,
+            project_document: None,
             state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),

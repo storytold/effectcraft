@@ -75,7 +75,7 @@ pub use app::{GPU_PREPARING, GpuBuild};
 #[cfg(test)]
 use app::{MAX_PENDING_SHOTS, SCREENSHOT_SETTLE_PASSES, SCREENSHOT_SETTLE_S, SCREENSHOT_TIMEOUT_S};
 pub use clock::AppClock;
-pub use hooks::{DialogDone, FileDialog, Hooks, SystemThemeFn};
+pub use hooks::{ClipboardSvgOffer, ClipboardSvgRead, DialogDone, FileDialog, Hooks, SystemThemeFn};
 pub use state::ShotTarget;
 
 /// The root surface geometry of the last completed (non-discarded) UI pass.
@@ -455,6 +455,8 @@ pub struct EffectcraftApp {
     pub(crate) synthetic: Vec<egui::Event>,
     /// Input from floating panels' own OS windows for the main window's next frame.
     pub(crate) forwarded: ForwardedInput,
+    clipboard_copy_frame: Option<u64>,
+    pending_svg_paste: Option<menus::clipboard::PendingSvgPaste>,
     input_waiters: Vec<InputWaiter>,
     /// Control requests waiting for an offloaded job (`wait: true` in the browser).
     pub(crate) job_waiters: Vec<(control::JobWaiter, Sender<serde_json::Value>)>,

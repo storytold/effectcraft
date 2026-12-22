@@ -49,7 +49,15 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     let importer = s.importer.clone();
     let rate = s.sequence_rate();
     let stored = s.stored_paths.clone();
-    let project_dir = s.path.as_deref().and_then(crate::commands::relink_moved::project_dir);
+    // for a linked project, the folder of the file it led to when the project was opened or last
+    // saved, as for its relative footage: a link pointed elsewhere since must not move the search
+    // for moved footage into another project's folder
+    let document = s.path.as_deref().and_then(|path| match s.project_document.as_ref() {
+        Some((at, document)) if at == path => Some(document.clone()),
+        // no record for this path: where it leads now
+        _ => crate::doc_path::document_of(path).ok(),
+    });
+    let project_dir = document.as_deref().and_then(crate::commands::relink_moved::project_dir);
     let n = jobs.len();
     s.spawn_task("footageCheck", format!("Checking footage ({n} items)"), wait, move |ctl| {
         let mut found: Vec<(super::availability::Source, Found)> = Vec::with_capacity(jobs.len());
@@ -377,9 +385,27 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
 }
 
 pub(crate) fn command(s: &mut Session, p: &Value) -> crate::Result<Value> {
-    let items = p.get("items").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(ItemId).collect());
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
-    start(s, items, wait)
+    start(s, requested(p), wait)
+}
+
+/// The items `footage.check` is given; `None` checks all of them.
+pub(crate) fn requested(p: &Value) -> Option<Vec<ItemId>> {
+    p.get("items").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(ItemId).collect())
+}
+
+/// The files whose run the check of `items` finds in their folder: originals and proxies saved
+/// without metadata (and not as a sequence that lists its frames), which it probes the way they
+/// import ([`start`]).
+pub(crate) fn run_paths(s: &Session, items: Option<Vec<ItemId>>) -> Vec<String> {
+    super::availability::sources(s)
+        .into_iter()
+        .filter(|j| items.as_ref().is_none_or(|v| v.contains(&j.id)))
+        .map(|j| j.footage)
+        .filter(|f| f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && !(f.kind == FootageKind::Sequence && !f.sequence.is_empty()))
+        .filter(|f| s.stored_paths.check(f).is_ok() && s.stored_paths.exists(s.services.as_ref(), &f.path))
+        .map(|f| f.path)
+        .collect()
 }
 
 #[cfg(test)]
