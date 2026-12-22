@@ -1061,6 +1061,30 @@ fn simple_mp4_apv_profile(file: &Mp4File, track: &isobmff::Track) -> Option<craf
     (u64::try_from(pos).ok()? == track.duration).then_some(profile)
 }
 
+/// Starts a movie at the first of its pictures and sounds (`tracks`), unless one of them has an
+/// edit list, which says itself where it starts. With B-frames the first picture's time is the
+/// delay that reordering needs. With no edit list to take it out, the movie stood on that picture
+/// and then ran late (#1940). Pictures and sound move together: where the sound starts first, the
+/// pictures keep their distance from it.
+fn start_at_first_picture(file: &mut Mp4File, tracks: &[usize]) {
+    let start = |&i: &usize| {
+        let track = file.tracks.get(i).filter(|t| t.edits.is_empty() && t.timescale > 0)?;
+        let first = track.samples.get(track.sample_at_pts(i64::MIN)?)?;
+        Some((i128::from(first.pts), i128::from(track.timescale)))
+    };
+    let starts: Option<Vec<_>> = tracks.iter().map(start).collect();
+    // (fractions of a second)
+    let earliest = starts.and_then(|s| s.into_iter().min_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))));
+    let Some((first, unit)) = earliest.filter(|&(first, _)| first > 0) else { return };
+    for &i in tracks {
+        if let Some(track) = file.tracks.get_mut(i) {
+            // (rounded up: a picture a fraction late is not there yet at the time of its frame)
+            let lead = (first * i128::from(track.timescale) + unit - 1) / unit;
+            track.edit_offset = track.edit_offset.saturating_sub(i64::try_from(lead).unwrap_or(0));
+        }
+    }
+}
+
 fn open_isobmff(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     open_isobmff_with_workers(name, source, worker_cap()).map(|result| result.map(|source| source as SharedSource))
 }
@@ -1094,7 +1118,7 @@ fn leaves_color_to_dolby_vision(record: Option<DolbyVisionSummary>, codes: Optio
 /// [`open_isobmff`] with an explicit decoder worker cap. Tests select worker counts
 /// for threaded playback or deterministic reordering; production passes [`worker_cap`].
 fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) -> Option<Result<Arc<CraftMediaSource>>> {
-    let file = isobmff::open(source.clone()).ok()?;
+    let mut file = isobmff::open(source.clone()).ok()?;
     let video_idx = file.tracks.iter().position(|t| t.kind == isobmff::TrackKind::Video && !t.samples.is_empty() && !t.entries.is_empty() && t.timescale > 0);
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> = file
         .tracks
@@ -1208,6 +1232,11 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
     };
 
     let start_timecode = video_idx.zip(video_info.as_ref()).and_then(|(idx, info)| isobmff_timecode_origin(&file, idx, info.frame_rate));
+    if let Some(idx) = video_idx {
+        // (after the timecode, which goes by the tracks as the file states them)
+        let sound = audio_candidates.iter().map(|&(idx, ..)| idx);
+        start_at_first_picture(&mut file, &std::iter::once(idx).chain(sound).collect::<Vec<_>>());
+    }
     // The cache routes frames through the APV decode path, so it follows the sample description
     // the decoder is handed, not the first the track lists: frames of another description must
     // not be decoded as APV because an unused description at the front says so.
@@ -5154,6 +5183,60 @@ mod tests {
         assert_eq!(duration(110, 160, false), ms(100), "picture at exclusive edit end");
         assert_eq!(duration(80, 140, false), ms(80), "shorter edit still trims");
         assert_eq!(duration(120, 140, true), ms(100), "leading empty edit");
+    }
+
+    /// #1940: the pictures come two frames late, as with B-frames.
+    #[test]
+    fn a_movie_without_an_edit_list_starts_at_its_first_picture() {
+        use isobmff::{Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+
+        let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+        let track = writer.add_track(TrackConfig::new(SampleEntry::prores(isobmff::FourCc(*b"apch"), 64, 48), 25)).unwrap();
+        let mut picture = prores::Frame::new(64, 48, prores::ChromaFormat::Yuv422, 10, false).unwrap();
+        for luma in [200, 400, 600, 800] {
+            picture.y.fill(luma);
+            let data = prores::Encoder::new(prores::Profile::Hq, 64, 48).encode(&picture).unwrap();
+            writer.write_sample(track, WriteSample { data: &data, duration: 1, composition_offset: 2, is_sync: true }).unwrap();
+        }
+        let source = open_bytes("delay.mov", writer.finish().unwrap().into_inner().into()).unwrap().unwrap();
+        let shown = [0, 1, 2, 3].map(|frame| {
+            let picture = source.video_frame(FrameRequest::full(Tick::from_units(frame, 25))).unwrap();
+            let PixelData::Yuv16 { planes, .. } = &picture.data else { panic!("10-bit ProRes") };
+            (planes[0][0] + 100) / 200 * 200
+        });
+        assert_eq!(shown, [200, 400, 600, 800]);
+    }
+
+    #[test]
+    fn pictures_and_sound_move_together_until_the_first_of_them_is_at_zero() {
+        use isobmff::{Brand, Edit, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+
+        let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+        let pcm = PcmConfig { bits: 16, float: false, big_endian: false, signed: true, channels: 1, sample_rate: 48_000.0 };
+        for (entry, units) in [(SampleEntry::prores(isobmff::FourCc(*b"apch"), 64, 48), 25), (SampleEntry::pcm(pcm), 48_000)] {
+            let track = writer.add_track(TrackConfig::new(entry, units)).unwrap();
+            writer.write_sample(track, WriteSample { data: &[0; 2], duration: 1, composition_offset: 0, is_sync: true }).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let moved_at = |units: [u32; 2], starts: [i64; 2], edited: bool| {
+            let mut file = isobmff::open(bytes.as_slice()).unwrap();
+            for (track, (units, start)) in file.tracks.iter_mut().zip(units.into_iter().zip(starts)) {
+                track.timescale = units;
+                track.samples[0].pts = start;
+            }
+            if edited {
+                file.tracks[1].edits.push(Edit { segment_duration: 1_000, media_time: 0, media_rate: 0x0001_0000 });
+            }
+            start_at_first_picture(&mut file, &[0, 1]);
+            [0, 1].map(|i| file.tracks[i].presentation_pts(0).unwrap())
+        };
+        let moved = |starts, edited| moved_at([25, 48_000], starts, edited);
+        assert_eq!(moved([2, 0], false), [2, 0], "the sound is at zero already");
+        assert_eq!(moved([252, 479_999], false), [2, 0], "the sound comes first, by whole pictures");
+        assert_eq!(moved([250, 483_840], false), [0, 3_840], "the pictures come first");
+        assert_eq!(moved([252, 480_000], true), [252, 480_000], "an edit list says where the sound starts");
+        assert_eq!(moved([-2, 0], false), [-2, 0], "pictures before zero stay hidden");
+        assert_eq!(moved_at([30_000, 44_100], [2_002, 2_942], false), [0, 0], "the sound comes first by less than a unit of the pictures");
     }
 
     #[test]
