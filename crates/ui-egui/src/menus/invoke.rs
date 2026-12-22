@@ -156,11 +156,11 @@ fn type_layer_number(app: &mut EffectcraftApp, ctx: &egui::Context, digit: &str,
     if digit.len() != 1 || !digit.as_bytes()[0].is_ascii_digit() {
         return Err(format!("unknown layer number digit `{digit}`"));
     }
-    // The Timeline scope only ranks the keypad bindings: with another panel focused, a digit
-    // nothing else claims still lands here, and must not select layers.
+    // The keyboard dispatcher doesn't send these commands from another panel, but automation and
+    // the control channel can: they get an error instead of a success that selected nothing.
     if !layer_numbers_focused(app) {
         app.ui.layer_number = None;
-        return Ok(Value::Null);
+        return Err(crate::i18n::tr("Layer numbers are typed in the Timeline or Composition panel").to_string());
     }
     let digits = match app.ui.layer_number.take() {
         Some((d, at)) if now - at <= crate::state::LAYER_NUMBER_WINDOW && d.len() < LAYER_NUMBER_DIGITS => d + digit,

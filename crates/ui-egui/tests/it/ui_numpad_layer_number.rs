@@ -32,7 +32,16 @@ fn harness() -> Harness<'static, EffectcraftApp> {
     let app = EffectcraftApp::new(s);
     let mut h = Harness::builder().with_size(vec2(1200.0, 800.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(3);
+    // The typing window is measured on the app clock: tests move it by hand.
+    h.state_mut().use_manual_clock();
+    h.step();
     h
+}
+
+/// Let the typing window of a layer number pass.
+fn let_window_pass(h: &mut Harness<'_, EffectcraftApp>) {
+    h.state_mut().clock_mut().advance(effectcraft_ui_egui::state::LAYER_NUMBER_WINDOW + 0.2);
+    h.step();
 }
 
 #[test]
@@ -47,14 +56,14 @@ fn keypad_digits_select_layers_by_number() {
     assert_eq!(selected(h.state()), [layer_id(h.state(), 12)]);
 
     // A new number: 1 then 0 is layer 10, and numpad 0 doesn't start a preview.
-    h.state_mut().ui.layer_number = None;
+    let_window_pass(&mut h);
     press(&mut h, Key::Num1, Key::Numpad1);
     press(&mut h, Key::Num0, Key::Numpad0);
     assert_eq!(selected(h.state()), [layer_id(h.state(), 10)]);
     assert!(!h.state().playback.playing, "numpad 0 continued the number");
 
     // A number with no layer keeps the selection and says so.
-    h.state_mut().ui.layer_number = None;
+    let_window_pass(&mut h);
     h.state_mut().ui.status.clear();
     press(&mut h, Key::Num9, Key::Numpad9);
     press(&mut h, Key::Num9, Key::Numpad9);
@@ -62,7 +71,7 @@ fn keypad_digits_select_layers_by_number() {
     assert!(!h.state().ui.status.is_empty());
 
     // Main-row digits don't select layers.
-    h.state_mut().ui.layer_number = None;
+    let_window_pass(&mut h);
     press(&mut h, Key::Num2, Key::Num2);
     assert_eq!(selected(h.state()), [layer_id(h.state(), 9)]);
 
@@ -73,7 +82,7 @@ fn keypad_digits_select_layers_by_number() {
 
     // A number at its longest takes no more digits: numpad 0 after it is Preview again.
     h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
-    h.state_mut().ui.layer_number = None;
+    let_window_pass(&mut h);
     for k in [(Key::Num1, Key::Numpad1), (Key::Num2, Key::Numpad2), (Key::Num3, Key::Numpad3), (Key::Num4, Key::Numpad4)] {
         press(&mut h, k.0, k.1);
     }
@@ -81,6 +90,80 @@ fn keypad_digits_select_layers_by_number() {
     press(&mut h, Key::Num0, Key::Numpad0);
     assert!(!h.state().ui.status.contains("No layer 0"), "{}", h.state().ui.status);
     assert!(h.state().playback.playing, "numpad 0 previews");
+}
+
+/// A digit typed after the window of the one before it starts a new number, and numpad 0 after the
+/// window is Preview.
+#[test]
+fn a_number_ends_when_its_window_passes() {
+    let mut h = harness();
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
+
+    // Inside the window: 1 then 2 is layer 12.
+    press(&mut h, Key::Num1, Key::Numpad1);
+    h.state_mut().clock_mut().advance(effectcraft_ui_egui::state::LAYER_NUMBER_WINDOW / 2.0);
+    press(&mut h, Key::Num2, Key::Numpad2);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 12)]);
+
+    // After it: 2 is layer 2, not 122.
+    let_window_pass(&mut h);
+    press(&mut h, Key::Num2, Key::Numpad2);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 2)]);
+
+    // After it, numpad 0 doesn't continue the number: it is Preview.
+    let_window_pass(&mut h);
+    press(&mut h, Key::Num0, Key::Numpad0);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 2)]);
+    assert!(h.state().playback.playing, "numpad 0 previews");
+}
+
+/// With NumLock off the keypad's physical key is still `Numpad1`…`Numpad9`, but it sends the
+/// navigation keys: those keep their own shortcuts and don't type a layer number.
+#[test]
+fn keypad_navigation_keys_are_not_layer_numbers() {
+    let mut h = harness();
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
+    h.state_mut().session.execute("layer.select", json!({"layers": ["#2"]})).unwrap();
+    let layer = selected(h.state());
+    let time = h.state().session.time();
+
+    // Keypad 1 with NumLock off is End: Go to End.
+    press(&mut h, Key::End, Key::Numpad1);
+    assert_eq!(selected(h.state()), layer);
+    assert!(h.state().session.time() > time, "End ran: Go to End");
+
+    // Keypad Insert (0) right after a digit isn't part of the number.
+    let_window_pass(&mut h);
+    press(&mut h, Key::Num1, Key::Numpad1);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 1)]);
+    press(&mut h, Key::Insert, Key::Numpad0);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 1)], "not layer 10");
+    assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+}
+
+/// Another command bound to numpad 0 keeps it, also right after a digit.
+#[test]
+fn a_custom_numpad_zero_binding_is_not_taken_for_a_digit() {
+    let mut h = harness();
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Composition;
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "view.transparencyGrid", "keys": "Physical+Numpad0"})).unwrap();
+    let grid = h.state().ui.viewer.transparency_grid;
+
+    press(&mut h, Key::Num1, Key::Numpad1);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 1)]);
+    press(&mut h, Key::Num0, Key::Numpad0);
+    assert_ne!(h.state().ui.viewer.transparency_grid, grid, "the bound command ran");
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 1)], "not layer 10");
+}
+
+/// A layer number typed from automation in another panel is refused, not reported as done.
+#[test]
+fn typing_a_layer_number_outside_the_timeline_is_an_error() {
+    let mut h = harness();
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Project;
+    let r = effectcraft_ui_egui::menus::invoke(h.state_mut(), &egui::Context::default(), "timeline.layerNumber3", json!({}));
+    assert!(r.is_err(), "{r:?}");
+    assert!(selected(h.state()).is_empty());
 }
 
 /// Outside the Timeline and Composition panels the keypad digits aren't layer numbers, so they
