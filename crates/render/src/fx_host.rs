@@ -55,10 +55,13 @@ impl FxHost<'_, '_, '_> {
             let fit = stretched.then(|| if own[0] > 0.0 && own[1] > 0.0 { [size[0] / own[0], size[1] / own[1]] } else { [1.0; 2] });
             let effect_to_comp = if self.layer.switches.adjustment || stretched { Mat3::IDENTITY } else { ctx.effect_to_comp(self.layer) };
             let source_to_effect = effect_to_comp.inverse().map(|comp_to_effect| comp_to_effect * source_to_comp);
+            // Finer where a stretch enlarges the canvas into the receiver.
+            let enlarged = fit.map_or(1.0, |[sx, sy]| 1.0 / sx.min(sy).min(1.0));
             // A placement that only shifts the source needs no resample: its offset moves.
-            // (Equal matrices are one too, even when they can't be inverted.)
+            // (Equal matrices are one too, even when they can't be inverted.) An enlarging
+            // stretch still resamples, so the source is as fine as the receiver reads it.
             let shift = if effect_to_comp == source_to_comp { Some(vec2(0.0, 0.0)) } else { source_to_effect.and_then(translation) };
-            if let Some(shift) = shift {
+            if let Some(shift) = shift.filter(|_| enlarged == 1.0) {
                 buf.offset = [buf.offset[0] - shift.x * buf.scale, buf.offset[1] - shift.y * buf.scale];
                 return LayerPixels { buf, size };
             }
@@ -77,8 +80,7 @@ impl FxHost<'_, '_, '_> {
                 (source_to_comp.0[2], keep)
             });
             // As fine as the buffer that reads it (`self.r`: the nested renderer drops the
-            // scale of a collapsed parent precomp), and finer where a stretch enlarges the canvas.
-            let enlarged = fit.map_or(1.0, |[sx, sy]| 1.0 / sx.min(sy).min(1.0));
+            // scale of a collapsed parent precomp).
             let to = Placement { scale: self.r.effect_buffer_scale(self.ctx, self.layer) * enlarged, cover: None, perspective };
             let placed = renderer.warp_effect_source(other, &buf, source_to_effect.as_slice(), &to);
             return LayerPixels { buf: placed, size };
