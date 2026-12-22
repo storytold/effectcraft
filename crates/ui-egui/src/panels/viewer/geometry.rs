@@ -39,7 +39,7 @@ pub(super) fn selected_others<'a>(app: &EffectcraftApp, comp: &'a Comp, layer: L
 /// The least homogeneous depth (`w`: the distance in front of a perspective camera in pixels, 1
 /// for 2D layers and orthographic views) a viewer outline is drawn at: points at or behind the
 /// camera would flip through infinity and draw long lines across the viewer (#572).
-const NEAR_W: f64 = 0.5;
+pub(super) const NEAR_W: f64 = 0.5;
 
 /// `p` through the homography `m` before the perspective divide: (x, y, w).
 fn homogeneous(m: &Mat3, p: [f64; 2]) -> [f64; 3] {
