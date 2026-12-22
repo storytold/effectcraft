@@ -181,6 +181,25 @@ fn typewriter_cursor_composes_and_animates_existing_source_text_expression() {
 }
 
 #[test]
+fn typewriter_cursor_applied_again_types_the_text_again_from_the_later_time() {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "TC retype", "width": 640, "height": 360, "frameRate": 30, "duration": 6})).unwrap();
+    let layer = s.execute("layer.newText", json!({"text": "Score", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    let mut text_at = |secs: f64| s.execute("prop.get", json!({"layer": layer, "path": "text/sourceText", "time": secs})).unwrap()["evaluated"].clone();
+
+    // The first ramp runs 0 s to 2 s and the second 3 s to 5 s, each from 0 % to 100 %: half of
+    // the five characters (rounded down) are typed halfway through a ramp.
+    assert_eq!(text_at(1.0), "Sc|");
+    assert_eq!(text_at(2.6), "Score");
+    assert_eq!(text_at(4.0), "Sc|", "the second application types the text again");
+    assert_eq!(text_at(5.6), "Score");
+}
+
+#[test]
 fn typewriter_cursor_rewrites_arithmetic_inside_the_preserved_expression() {
     let mut s = effectcraft_host::session();
     s.execute("comp.new", json!({"name": "TC rewrite", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap();
