@@ -43,7 +43,8 @@ pub(super) struct Arrow {
 /// the default front view) projects to a dot and gets a short diagonal stub instead, so it can
 /// still be grabbed. `object` (Axes: Object) points the arrows along the layer's own axes;
 /// otherwise (Axes: World) along the world's X, Y and Z, as long as the layer's own, so a scaled
-/// layer's gizmo keeps its size either way. `size` scales the arrows ([`size_for_distance`]).
+/// layer's gizmo keeps its size either way. `size` scales the arrows ([`size_for_distance`]). An arrow
+/// along which the parent leaves the layer no way to move ([`parent_space_dir`]) drags nothing.
 pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, size: f64) -> Vec<Arrow> {
     use effectcraft_engine::geom::vec3;
     let zoom = map.zoom as f64;
@@ -52,7 +53,7 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
     let a3 = vec3(a[0], a[1], a[2]);
     let wp = w.apply(a3);
     let len = 60.0 / zoom * size;
-    let pinv = parent_world_inverse(ectx, l).unwrap_or_default();
+    let pinv = parent_world_inverse(ectx, l);
     let [x, y, z] = AXIS_COLORS;
     let axes = [(vec3(len, 0.0, 0.0), x, "x"), (vec3(0.0, len, 0.0), y, "y"), (vec3(0.0, 0.0, len), z, "z")];
     axes.into_iter()
@@ -68,7 +69,7 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
                 let k = 24.0 / zoom;
                 s = [k, -k];
             }
-            let dir = pinv.apply_vec(world_dir);
+            let dir = pinv.map_or_else(|| parent_space_dir(ectx, l, world_dir), |inv| inv.apply_vec(world_dir));
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
             Some(Arrow { axis: i, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
         })
@@ -81,6 +82,25 @@ pub(super) fn parent_world_inverse(ctx: &EvalCtx, l: &Layer) -> Option<effectcra
         Some(p) => ctx.world_matrix(p).inverse(),
         None => Some(effectcraft_engine::geom::Mat4::IDENTITY),
     }
+}
+
+/// The parent-space vector that moves 3D layer `l` by `dir` in the world when its parent's world matrix
+/// `M` has no inverse (a Scale of 0 flattens it): the shortest `v` with `M v = dir`, zero when there is
+/// none, as along the flattened axis. (Least squares with a tiny damping, which keeps it solvable.)
+fn parent_space_dir(ctx: &EvalCtx, l: &Layer, dir: effectcraft_engine::geom::Vec3) -> effectcraft_engine::geom::Vec3 {
+    use effectcraft_engine::geom::{Mat4, Vec3};
+    let Some(parent) = l.parent.and_then(|p| ctx.comp.layer(p)) else { return dir };
+    let mut m = ctx.world_matrix(parent);
+    for (k, row) in m.0.iter_mut().enumerate() {
+        row[3] = if k == 3 { 1.0 } else { 0.0 };
+    }
+    let mut normal = m.transpose() * m;
+    let damping = 1e-9 * (0..3).map(|k| normal.0[k][k]).sum::<f64>();
+    for k in 0..3 {
+        normal.0[k][k] += damping;
+    }
+    let v = normal.inverse().map(|n: Mat4| n.apply_vec(m.transpose().apply_vec(dir))).unwrap_or(Vec3::ZERO);
+    if (m.apply_vec(v) - dir).length() < 1e-3 * dir.length() { v } else { Vec3::ZERO }
 }
 
 /// Parent-space position change per comp pixel of drag (x and y) for a layer: 2D layers map

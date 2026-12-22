@@ -822,3 +822,41 @@ fn a_key_pressed_after_the_release_in_the_same_input_runs_its_shortcut() {
     let p1 = transform(&mut h, solid, "position");
     assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() > 1.0, "the drag stayed free to its end: {p0:?} -> {p1:?}");
 }
+
+/// Under a parent turned a quarter turn whose Z Scale is 0 (its world matrix has no inverse) World
+/// axes are still the world's: the X arrow and the X key move the child along the world's X, which
+/// is the parent's -Y. The parent has no depth to move the child in, so its Z arrow leaves it.
+#[test]
+fn world_axes_stay_the_world_s_under_a_parent_with_a_scale_of_zero() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    let parent = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": parent, "switch": "threeD", "value": true})).unwrap();
+    for (path, value) in
+        [("anchor", json!([0.0, 0.0, 0.0])), ("position", json!([320.0, 180.0, 0.0])), ("rotation", json!(90.0)), ("scale", json!([100.0, 100.0, 0.0]))]
+    {
+        s.execute("prop.set", json!({"layer": parent, "path": format!("transform/{path}"), "value": value})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [solid], "parent": parent, "compensate": false})).unwrap();
+    s.execute("prop.set", json!({"layer": solid, "path": "transform/position", "value": [0.0, 0.0, 0.0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    for by_key in [false, true] {
+        settle(&mut h);
+        let p0 = transform(&mut h, solid, "position");
+        if by_key {
+            let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+            drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, egui::Key::X, true)]);
+        } else {
+            let x = centre(&h, &format!("viewer.gizmo.{solid}.x"));
+            drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+        }
+        let p1 = transform(&mut h, solid, "position");
+        assert!(p1[1] < p0[1] - 10.0 && (p1[0] - p0[0]).abs() < 1e-3, "X (key: {by_key}) moves the child right on screen: {p0:?} -> {p1:?}");
+    }
+    settle(&mut h);
+    let p0 = transform(&mut h, solid, "position");
+    let z = centre(&h, &format!("viewer.gizmo.{solid}.z"));
+    drag(&mut h, z, z + egui::vec2(30.0, -30.0));
+    assert_eq!(transform(&mut h, solid, "position"), p0, "no depth to move in");
+}
