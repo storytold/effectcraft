@@ -130,13 +130,25 @@ fn bridge(pts: &[P], ring: &mut Vec<usize>, h: &[usize]) {
     *ring = out;
 }
 
-fn ear_clip(pts: &[P], mut ring: Vec<usize>) -> Vec<[usize; 3]> {
+/// Ring vertices looked at (an ear's test against each other vertex, a vertex passed over) before
+/// ear clipping stops looking for true ears and clips the rest the way it does degenerate input.
+/// A contour of a few thousand points, however crooked, is far inside it; a contour of a million
+/// points would otherwise take hours.
+const EAR_WORK: usize = 400_000_000;
+
+fn ear_clip(pts: &[P], ring: Vec<usize>) -> Vec<[usize; 3]> {
+    ear_clip_within(pts, ring, EAR_WORK)
+}
+
+fn ear_clip_within(pts: &[P], mut ring: Vec<usize>, budget: usize) -> Vec<[usize; 3]> {
     let mut tris = vec![];
     let mut guard = 0usize;
     let mut i = 0usize;
+    let mut work = 0usize;
     while ring.len() > 3 {
         let n = ring.len();
-        if guard > 2 * n {
+        work = work.saturating_add(1);
+        if guard > 2 * n || work > budget {
             // No ear found (degenerate/self-intersecting input): clip anyway to finish.
             let (a, b, c) = (ring[(i + n - 1) % n], ring[i % n], ring[(i + 1) % n]);
             tris.push([a, b, c]);
@@ -155,6 +167,7 @@ fn ear_clip(pts: &[P], mut ring: Vec<usize>) -> Vec<[usize; 3]> {
         let convex = cr > 0.0 && !straight;
         let mut ear = convex || straight;
         if convex {
+            work = work.saturating_add(n);
             for &v in &ring {
                 if v == a || v == b || v == c {
                     continue;
@@ -184,4 +197,35 @@ fn ear_clip(pts: &[P], mut ring: Vec<usize>) -> Vec<[usize; 3]> {
         tris.push([ring[0], ring[1], ring[2]]);
     }
     tris
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// A comb of `teeth` thin teeth: every tooth tip is reflex-adjacent, so true ears are scarce.
+    fn comb(teeth: usize) -> Vec<P> {
+        let mut c = vec![[0.0, 0.0]];
+        for t in 0..teeth {
+            let x = t as f64 * 2.0;
+            c.extend([[x, 10.0], [x + 1.0, 10.0], [x + 1.0, 1.0], [x + 2.0, 1.0]]);
+        }
+        c.push([teeth as f64 * 2.0, 0.0]);
+        // Counter-clockwise.
+        c.reverse();
+        c
+    }
+
+    /// Past its work budget ear clipping still finishes with a triangle per ring vertex less two,
+    /// and within it nothing changes.
+    #[test]
+    fn a_spent_budget_still_triangulates_the_whole_contour() {
+        let pts = comb(200);
+        let ring: Vec<usize> = (0..pts.len()).collect();
+        let full = ear_clip_within(&pts, ring.clone(), usize::MAX);
+        let capped = ear_clip_within(&pts, ring.clone(), 1_000);
+        assert_eq!(full.len(), pts.len() - 2);
+        assert_eq!(capped.len(), pts.len() - 2);
+        assert_eq!(ear_clip(&pts, ring), full, "the budget is far above this contour");
+    }
 }
