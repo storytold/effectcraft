@@ -794,3 +794,31 @@ fn a_far_selected_3d_layer_follows_another_layer_s_arrow_along_the_axis() {
     let travelled = centre(&h, &format!("viewer.gizmo.{far}.x")).x - tip.x;
     assert!((travelled - 40.0).abs() < 8.0, "the far layer follows the pointer's 40 points on screen, it moved {travelled}");
 }
+
+/// A key pressed after the button came up is no axis key of the drag that ended, even when both
+/// come in one input: it runs its shortcut, and the drag ends where the pointer left it.
+#[test]
+fn a_key_pressed_after_the_release_in_the_same_input_runs_its_shortcut() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let p0 = transform(&mut h, solid, "position");
+    let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    let to = from + egui::vec2(40.0, 25.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let y = |pressed| egui::Event::Key { key: egui::Key::Y, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.step();
+    }
+    h.input_mut().events.push(button(to, false));
+    h.input_mut().events.push(y(true));
+    h.step();
+    h.event(y(false));
+    h.run_steps(3);
+    assert_eq!(h.state().ui.tool, Tool::PanBehind, "Y picked its tool");
+    let p1 = transform(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() > 1.0, "the drag stayed free to its end: {p0:?} -> {p1:?}");
+}

@@ -344,7 +344,8 @@ pub fn handle_waiting_axis_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
 }
 
 /// X, Y and Z pressed during a layer drag in a comp with 3D layers keep the drag on that axis: they
-/// run no shortcut then (true). In the frame's pass, a press that may come with the pointer move
+/// run no shortcut then (true), unless the button came up before the key in the same input. In the
+/// frame's pass, a press that may come with the pointer move
 /// that starts the drag is held back in `waiting` until the viewer has started it, and so is every
 /// key after it, or it would run before it (also true).
 fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: KeyEvent, frame_pass: bool, waiting: &mut Vec<KeyEvent>) -> bool {
@@ -356,7 +357,7 @@ fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: KeyEvent, fr
     if !crate::panels::viewer::AXIS_KEYS.contains(&key) || !crate::panels::viewer::axis_key_mods(mods) {
         return false;
     }
-    if crate::panels::viewer::axis_keys_live(app, ctx) {
+    if crate::panels::viewer::axis_keys_live(app, ctx) && !ctx.input(|i| crate::panels::viewer::pressed_after_release(i, key)) {
         return true;
     }
     if frame_pass && crate::panels::viewer::axis_key_waits(app, ctx) {

@@ -60,6 +60,15 @@ pub(crate) fn axis_keys_live(app: &EffectcraftApp, ctx: &egui::Context) -> bool 
         && matches!(ctx.data(|d| d.get_temp::<Gesture>(egui::Id::unique("viewer-gesture"))), Some(Gesture::Move { on_arrow: false, .. }))
 }
 
+/// Whether the last press of `key` in this frame's input came after the left button's release: the
+/// drag the button held is over by then, so the key is no axis key of it, even though the viewer ends
+/// the drag only when it is drawn, after the shortcuts.
+pub(crate) fn pressed_after_release(i: &egui::InputState, key: egui::Key) -> bool {
+    let up = i.events.iter().rposition(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
+    let down = i.events.iter().rposition(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key));
+    up.zip(down).is_some_and(|(up, down)| down > up)
+}
+
 /// X, Y and Z pressed now may be axis keys of a layer drag that the viewer has yet to start: the
 /// left button is down in a comp with 3D layers and the viewer has no gesture for it yet. The
 /// pointer move that starts the drag can come in the same input as the key, and the viewer starts
@@ -1788,12 +1797,14 @@ fn axis_keys_held_since_press_id() -> egui::Id {
 /// a key held since before the press may be held for something else, so it is no axis key for
 /// the drag the press starts until it is let go and pressed again. A key counts as let go when
 /// the frame has its release, so letting go and pressing again within one frame counts too.
-/// Another button pressed during the drag changes nothing.
+/// Another button pressed during the drag changes nothing. A key pressed after the button's release in
+/// the same frame ([`pressed_after_release`]) is no axis key of the drag that release ends either.
 fn note_axis_keys(ui: &egui::Ui) {
     let id = axis_keys_held_since_press_id();
     let (pressed, down, released) = ui.input(|i| (i.pointer.primary_pressed(), AXIS_KEYS.map(|k| i.key_down(k)), AXIS_KEYS.map(|k| i.key_released(k))));
     let was: [bool; 3] = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    let held = if pressed { down } else { std::array::from_fn(|n| was[n] && down[n] && !released[n]) };
+    let late = ui.input(|i| AXIS_KEYS.map(|k| pressed_after_release(i, k)));
+    let held = if pressed { down } else { std::array::from_fn(|n| down[n] && (late[n] || was[n] && !released[n])) };
     if held != was {
         ui.data_mut(|d| d.insert_temp(id, held));
     }
