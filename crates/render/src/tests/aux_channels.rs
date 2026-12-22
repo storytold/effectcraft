@@ -4,7 +4,7 @@
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project, Solid};
+use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, MatteKind, Project, Solid, TrackMatte};
 use effectcraft_raster::channels3d::{BACKGROUND_DEPTH, crypto_hash};
 use effectcraft_time::{FrameRate, Tick};
 
@@ -135,4 +135,89 @@ fn an_id_matte_with_coverage_keeps_the_trail_of_a_blurred_3d_layer() {
     // A quarter of the layer shows here, times the coverage.
     let a = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(oid, t).get(170, 50)[3];
     assert!((a - 0.0625).abs() < 1e-4, "{a}");
+}
+
+/// A 60 × 60 solid with full red, green or blue, by which the picture tells layer 1, 2 or 3.
+fn numbered(p: &mut Project, comp: &Comp, number: usize, pos: [f64; 3]) -> Layer {
+    let mut color = [0.0; 3];
+    color[number - 1] = 1.0;
+    solid3(p, comp, &format!("Layer {number}"), color, pos)
+}
+
+/// The first pixel at which `Coverage` isn't the alpha of the picture, or `ObjectID` isn't the
+/// number of the [`numbered`] layer that the picture shows there.
+fn mismatch(layers: impl FnOnce(&mut Project, &Comp) -> Vec<Layer>) -> Option<String> {
+    let mut p = Project::default();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+    let comp = Comp::new(W, H, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    for l in layers(&mut p, &comp) {
+        p.comp_mut(cid).unwrap().layers.push(l);
+    }
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let (picture, aux) = (r.comp_frame(cid, Tick::ZERO), r.comp_aux(cid, Tick::ZERO).unwrap());
+    let (coverage, ids) = (aux.coverage().unwrap(), aux.object_id().unwrap());
+    picture.data.iter().enumerate().find_map(|(i, px)| {
+        let shown = (0..3).find(|k| px[*k] > 0.999 && px[..3].iter().sum::<f32>() < 1.001).map(|k| k as f32 + 1.0);
+        let same = (coverage[i] - px[3]).abs() < 1e-3 && shown.is_none_or(|number| number == ids[i]);
+        (!same).then(|| format!("({}, {}): the picture has {px:?}, the channels ID {} and coverage {}", i % W as usize, i / W as usize, ids[i], coverage[i]))
+    })
+}
+
+#[test]
+fn the_object_id_is_that_of_the_layer_the_picture_shows() {
+    let matted = |three_d: bool| {
+        move |p: &mut Project, c: &Comp| {
+            let mut matte = numbered(p, c, 1, [80.0, 50.0, 0.0]);
+            matte.switches.video = false;
+            let mut layer = numbered(p, c, 2, [100.0, 50.0, 0.0]);
+            layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+            (matte.switches.three_d, layer.switches.three_d) = (three_d, three_d);
+            vec![matte, layer, numbered(p, c, 3, [100.0, 50.0, 50.0])]
+        }
+    };
+    let wrong: Vec<_> = [
+        ("two 3D layers at one depth", mismatch(|p, c| vec![numbered(p, c, 1, [90.0, 50.0, 0.0]), numbered(p, c, 2, [110.0, 50.0, 0.0])])),
+        (
+            "a 3D adjustment layer between a far layer and a near one",
+            mismatch(|p, c| {
+                let mut adjustment = numbered(p, c, 2, [100.0, 50.0, 0.0]);
+                adjustment.switches.adjustment = true;
+                vec![numbered(p, c, 1, [90.0, 50.0, 200.0]), adjustment, numbered(p, c, 3, [110.0, 50.0, 0.0])]
+            }),
+        ),
+        ("a 3D layer under its matte", mismatch(matted(true))),
+        ("a 2D layer under its matte", mismatch(matted(false))),
+        (
+            "a 3D layer of which only the shadow shows",
+            mismatch(|p, c| {
+                let mut caster = numbered(p, c, 1, [90.0, 50.0, -50.0]);
+                caster.props.prop_mut("materialOptions/castsShadows").unwrap().value = Value::Enum(2);
+                vec![caster, numbered(p, c, 2, [110.0, 50.0, 0.0])]
+            }),
+        ),
+        (
+            "a collapsed precomp with a 3D layer on either side of another one",
+            mismatch(|p, c| {
+                let mut inner = c.clone();
+                inner.layers = vec![numbered(p, c, 1, [80.0, 50.0, -50.0]), numbered(p, c, 1, [120.0, 50.0, 50.0])].into();
+                let item = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+                let mut precomp = build::layer(p, c, "Inner", LayerSource::Comp { item }, (W, H), None);
+                (precomp.switches.collapse, precomp.switches.three_d) = (true, true);
+                vec![precomp, numbered(p, c, 2, [100.0, 50.0, 0.0])]
+            }),
+        ),
+        (
+            "an environment background above a 3D layer",
+            mismatch(|p, c| {
+                let mut sky = numbered(p, c, 1, [100.0, 50.0, 0.0]);
+                sky.environment_background = true;
+                vec![sky, numbered(p, c, 2, [110.0, 50.0, 0.0])]
+            }),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(what, mismatch)| mismatch.map(|m| format!("{what}: {m}")))
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
