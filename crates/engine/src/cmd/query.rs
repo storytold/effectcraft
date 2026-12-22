@@ -48,7 +48,7 @@ fn summary(s: &mut Session, _: &Value) -> Result<Value> {
             }
             // Include offline originals and unused proxies in the inventory reported to agents.
             o["missing"] = json!(i.has_missing_footage());
-            if let Some(why) = s.footage.item_problem(i).or_else(|| crate::render::missing_item_problem(i)) {
+            if let Some(why) = s.footage.item_problem(i).or_else(|| crate::render::missing_item_problem(i)).or_else(|| s.footage.item_notice(i)) {
                 o["problem"] = json!(why);
             }
             o

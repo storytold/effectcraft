@@ -202,6 +202,20 @@ pub trait FootageSource: Send + Sync {
     fn render_problem(&self, footage: &Footage, _usage: RenderRead) -> Option<String> {
         self.problem(footage)
     }
+    /// What to know about `footage` that is drawn all the same: a PSD file has no layer of
+    /// the name its item was made of, or several, so the item may show another one. Shown where
+    /// footage is listed (the Project panel, the Timeline, `project.summary`), not over the
+    /// picture as a [`Self::problem`] is, and no reason to refuse a render.
+    fn notice(&self, _footage: &Footage) -> Option<String> {
+        None
+    }
+    /// [`Self::notice`] of a footage item's own file.
+    fn item_notice(&self, item: &effectcraft_project::Item) -> Option<String> {
+        match &item.kind {
+            ItemKind::Footage(f) => self.notice(f),
+            _ => None,
+        }
+    }
     /// Missing files and [`Self::problem`] of what `item` shows: its proxy's while Use Proxy shows the proxy
     /// instead (the reason then says it is the proxy's), else the footage item's own. A
     /// composition has one only through its proxy.
@@ -352,6 +366,9 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
         self.inner.render_problem(footage, usage)
+    }
+    fn notice(&self, footage: &Footage) -> Option<String> {
+        self.inner.notice(footage)
     }
     fn item_problem(&self, item: &effectcraft_project::Item) -> Option<String> {
         self.inner.item_problem(item)

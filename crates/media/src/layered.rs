@@ -78,8 +78,21 @@ pub(crate) fn probe(path: &str, bytes: &[u8]) -> Result<Option<Footage>> {
     Ok(None)
 }
 
-/// Decode a Photoshop or SVG still (`None` for other formats).
-pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -> Result<Option<Image>> {
+/// The record of `psd` (the file at `path`) that `footage`'s layer `l` is; `note` says when only
+/// its place in the file is left to tell.
+fn psd_record(path: &str, psd: &effectcraft_psd::Psd, l: &effectcraft_project::SourceLayer, note: &mut Option<String>) -> usize {
+    let found = psd.find_layer(l.index as usize, &l.name);
+    if let Some(named) = found.unclear {
+        let file = std::path::Path::new(path).file_name().map_or(path.into(), |n| n.to_string_lossy());
+        let named = if named == 0 { "no layer".to_string() } else { format!("{named} layers") };
+        *note = Some(format!("{file} has {named} named \"{}\", so this footage goes by the layer's old place in the file and may show another layer", l.name));
+    }
+    found.index
+}
+
+/// Decode a PSD or SVG still (`None` for other formats). `note` gets what to know about a
+/// picture that may not be the one asked for ([`effectcraft_render::FootageSource::notice`]).
+pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp, note: &mut Option<String>) -> Result<Option<Image>> {
     if crate::pcraft::sniff(path, bytes) {
         return crate::pcraft::decode(path, bytes, footage, op).map(Some);
     }
@@ -100,7 +113,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
             };
             // A perspective quad or a warp: baked as placed.
             if l.placed
-                && let Some(so) = psd.layers.get(l.index as usize).and_then(|pl| pl.smart_object.as_ref())
+                && let Some(so) = psd.layers.get(psd_record(path, &psd, l, note)).and_then(|pl| pl.smart_object.as_ref())
             {
                 let bb = so.placed_bounds(px.width as f64, px.height as f64);
                 let k = footage.width as f64 / (bb[2] - bb[0]).max(1e-9);
@@ -111,7 +124,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
             return Ok(Some(straight_to_image(px.width, px.height, &px.data, op)));
         }
         let px = match &footage.layer {
-            Some(l) => psd.layer_pixels(l.index as usize, !l.layer_size),
+            Some(l) => psd.layer_pixels(psd_record(path, &psd, l, note), !l.layer_size),
             None => psd.composite(),
         }
         .map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
@@ -191,11 +204,12 @@ mod tests {
     fn vector_footage_past_the_drawable_size_is_an_error_not_an_abort() {
         let huge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#;
         let footage = probe("huge.svg", huge).unwrap().unwrap();
-        let e = decode("huge.svg", huge, &footage, AlphaOp::new(footage.alpha, footage.premul_color)).err().map(|e| e.to_string()).unwrap_or_default();
+        let e =
+            decode("huge.svg", huge, &footage, AlphaOp::new(footage.alpha, footage.premul_color), &mut None).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("30000×30000"), "{e}");
         let small = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>"#;
         let footage = probe("small.svg", small).unwrap().unwrap();
-        let img = decode("small.svg", small, &footage, AlphaOp::new(footage.alpha, footage.premul_color)).unwrap().unwrap();
+        let img = decode("small.svg", small, &footage, AlphaOp::new(footage.alpha, footage.premul_color), &mut None).unwrap().unwrap();
         assert_eq!((img.width, img.height), (40, 20));
     }
 
@@ -224,6 +238,34 @@ mod tests {
         assert_eq!(draw(None), None);
         assert!(pool.vector_frame(id, &footage, 1.0).is_some());
         assert_eq!(pool.problem(&footage), None);
+    }
+
+    /// Items made of one layer of a PSD file keep showing it when the file is saved with its
+    /// layers in another order, also beside an item that has the index theirs had.
+    #[test]
+    fn a_psd_layer_item_keeps_its_layer_when_the_file_is_reordered() {
+        use effectcraft_psd::Rect;
+        use effectcraft_psd::write::{WDoc, WLayer, write};
+        let layer = |name: &str, rgba| WLayer::solid(name, Rect::new(0, 0, 8, 8), rgba);
+        let (red, blue) = (layer("Red", [1.0, 0.0, 0.0, 1.0]), layer("Blue", [0.0, 0.0, 1.0, 1.0]));
+        let mut doc = WDoc::new(8, 8);
+        doc.layers = vec![red.clone(), blue.clone()];
+        let bytes = write(&doc);
+        let path = "layers.psd";
+        let item = |index, name: &str| {
+            let layer = effectcraft_project::SourceLayer { index, name: name.into(), ..Default::default() };
+            Footage { layer: Some(layer), ..probe(path, &bytes).unwrap().unwrap() }
+        };
+        let pool = crate::MediaPool::new();
+        let pixel = |f: &Footage| pool.frame_at(f, effectcraft_time::Tick::ZERO).unwrap().get(4, 4);
+        pool.add_bytes(path, bytes.clone().into());
+        assert!(is_red(pixel(&item(0, "Red"))) && is_blue(pixel(&item(1, "Blue"))));
+
+        doc.layers = vec![blue, red];
+        pool.add_bytes(path, write(&doc).into());
+        assert!(is_red(pixel(&item(0, "Red"))), "the layer moved");
+        assert!(is_blue(pixel(&item(0, "Blue"))), "an item made since, with the index the first one has");
+        assert!(is_blue(pixel(&item(1, "Blue"))));
     }
 
     /// A 200 × 100 pt page: red left half, blue right half.
@@ -306,17 +348,17 @@ mod tests {
         assert_eq!((footage.width, footage.height), (200, 100));
         assert!(!footage.placed_page);
         let op = AlphaOp::new(footage.alpha, footage.premul_color);
-        let own = decode("art.ai", &pdf, &footage, op).unwrap().unwrap();
+        let own = decode("art.ai", &pdf, &footage, op, &mut None).unwrap().unwrap();
         assert_eq!((own.width, own.height), (200, 100));
         assert!(is_red(own.get(50, 50)) && is_blue(own.get(150, 50)));
 
         (footage.width, footage.height) = (100, 80);
-        let unplaced = decode("art.ai", &pdf, &footage, op).unwrap().unwrap();
+        let unplaced = decode("art.ai", &pdf, &footage, op, &mut None).unwrap().unwrap();
         assert!(unplaced == own, "not placed: drawn as before");
         assert_eq!(rasterize_vector("art.ai", &pdf, &footage, 0.5).and_then(|r| r.ok()).map(|i| (i.width, i.height)), Some((100, 50)));
 
         footage.placed_page = true;
-        let img = decode("art.ai", &pdf, &footage, op).unwrap().unwrap();
+        let img = decode("art.ai", &pdf, &footage, op, &mut None).unwrap().unwrap();
         assert_eq!((img.width, img.height), (100, 80));
         for (x, y) in [(25, 3), (25, 76)] {
             assert!(is_red(img.get(x, y)), "red at ({x}, {y}): {:?}", img.get(x, y));
@@ -330,6 +372,6 @@ mod tests {
         assert!(is_red(sharp.get(50, 155)) && is_blue(sharp.get(150, 155)));
         // Placed at the page's own size: 1:1.
         (footage.width, footage.height) = (200, 100);
-        assert!(decode("art.ai", &pdf, &footage, op).unwrap().unwrap() == own, "placed at its own size: 1:1");
+        assert!(decode("art.ai", &pdf, &footage, op, &mut None).unwrap().unwrap() == own, "placed at its own size: 1:1");
     }
 }

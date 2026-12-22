@@ -2,10 +2,20 @@
 use super::counters;
 use super::descriptor::desc_err;
 use super::limits::{Budget, DECODE_BUDGET, Error, Result, decode_pixels, finite_sample, release_bytes, too_large};
-use super::model::{ColorMode, Layer, Pixels, Rect};
+use super::model::{ColorMode, FoundLayer, Layer, Pixels, Rect, Section};
 use super::{Psd, Reader};
 use craft_psd::compression::PlaneStream;
 use std::borrow::Cow;
+
+/// A stored name this long (UTF-8 bytes) can be the start of a longer one: an imported project can
+/// keep a layer's name in a field of about 256 bytes.
+const CUT_NAME: usize = 250;
+
+/// Whether `stored` is `name` cut to the length of the field it was kept in (a character cut in
+/// two reads as U+FFFD).
+fn is_cut_name(name: &str, stored: &str) -> bool {
+    stored.len() >= CUT_NAME && name.starts_with(stored.trim_end_matches(char::REPLACEMENT_CHARACTER))
+}
 
 impl Psd {
     fn bytes_per_sample(&self) -> usize {
@@ -269,6 +279,28 @@ impl Psd {
             *p = [r, g, b, p[3]];
         }
         Ok(Pixels { width: w as u32, height: h as u32, data })
+    }
+
+    /// The layer that `index` and `name`, stored when an item was made of it, mean in the file as
+    /// it is now: the record at `index` while it has that name (or no name is stored), else the
+    /// one layer that has it. With none or several of that name it is the record at `index`, and
+    /// [`FoundLayer::unclear`] says so. Every reader of a stored layer asks here, so what is
+    /// measured is what is drawn.
+    pub fn find_layer(&self, index: usize, name: &str) -> FoundLayer {
+        // Items are made of layers: a group becomes a composition, and is often named like the
+        // layer in it; the divider that closes it is no layer at all.
+        let at = self.layers.get(index).filter(|l| l.section == Section::Layer);
+        if name.is_empty() || at.is_some_and(|l| l.label() == name || is_cut_name(&l.name, name)) {
+            return FoundLayer { index, unclear: None };
+        }
+        let mut named = self.layers.iter().filter(|l| l.section == Section::Layer && (l.name == name || is_cut_name(&l.name, name)));
+        match (named.next(), named.count()) {
+            (Some(l), 0) => FoundLayer { index: l.index, unclear: None },
+            // A legacy name doesn't say its encoding, so another reader can have stored it with
+            // other characters: that it differs shows nothing.
+            _ if at.is_some_and(|l| !l.name.is_ascii() && !name.is_ascii() && !l.keys.contains(b"luni")) => FoundLayer { index, unclear: None },
+            (first, more) => FoundLayer { index, unclear: Some(first.map_or(0, |_| more.saturating_add(1))) },
+        }
     }
 
     /// Dimensions returned by [`Self::layer_pixels`] without decoding the channel data.

@@ -74,6 +74,31 @@ fn readable_footage_has_no_notice() {
     assert!(h.state().auto.query("viewer.footageProblem.").is_empty());
 }
 
+/// Footage that is drawn, with something to know about it: marked where footage is listed, with
+/// nothing put over its picture.
+#[test]
+fn a_notice_marks_the_footage_and_leaves_the_viewer_clear() {
+    struct Noted;
+    impl FootageSource for Noted {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            None
+        }
+        fn notice(&self, _: &Footage) -> Option<String> {
+            Some("may show another layer".into())
+        }
+    }
+    let mut s = Session { footage: Arc::new(Noted), ..Default::default() };
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 4})).unwrap();
+    let still = Footage { kind: FootageKind::Still, path: "art.psd".into(), width: 64, height: 36, has_video: true, ..Default::default() };
+    let art = Arc::make_mut(&mut s.project).add_item("Art", Default::default(), None, ItemKind::Footage(still));
+    let layer = s.execute("layer.addItem", json!({"item": art.0})).unwrap()["layer"].as_u64().unwrap();
+    let h = open(s);
+    for id in [format!("project.item.{}.problem", art.0), format!("timeline.layer.{layer}.problem")] {
+        assert!(h.state().auto.find(&id).is_some_and(|m| m.label.contains("another layer")), "{id}");
+    }
+    assert!(h.state().auto.query("viewer.footageProblem.").is_empty());
+}
+
 /// The clip's own file is fine, but the proxy in use for it can't be decoded: the item and the
 /// layer say why, and that it is the proxy.
 #[test]

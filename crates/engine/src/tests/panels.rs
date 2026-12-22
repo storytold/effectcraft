@@ -785,6 +785,46 @@ fn footage_that_cannot_be_decoded_reports_why() {
     assert_eq!(s.execute("footage.info", json!({})).unwrap()["problem"], it["problem"]);
 }
 
+/// Footage of a PSD layer whose name the file no longer has, or has twice, still shows what
+/// is at the layer's place and renders, and `project.summary` says that it may be another layer.
+/// Of a layer that is found, moved or not, it says nothing.
+#[test]
+fn a_psd_layer_not_found_by_name_is_reported_and_still_drawn() {
+    use effectcraft_psd::Rect;
+    use effectcraft_psd::write::{WDoc, WLayer, write};
+    use effectcraft_render::RenderRead;
+    let mut doc = WDoc::new(8, 8);
+    doc.layers = ["Sky", "Twin", "Twin"].map(|name| WLayer::solid(name, Rect::new(0, 0, 8, 8), [1.0; 4])).into();
+    let pool = effectcraft_media::MediaPool::new();
+    pool.add_bytes("/art.psd", write(&doc).into());
+    let mut s = Session { footage: Arc::new(pool), ..Default::default() };
+    let mut problem = |index, name: &str| {
+        let layer = effectcraft_project::SourceLayer { index, name: name.into(), ..Default::default() };
+        let f = Footage {
+            kind: FootageKind::Still,
+            path: "/art.psd".into(),
+            codec: "PSD".into(),
+            width: 8,
+            height: 8,
+            has_video: true,
+            layer: Some(layer),
+            ..Default::default()
+        };
+        let id = Arc::make_mut(&mut s.project).add_item(name, Default::default(), None, ItemKind::Footage(f.clone()));
+        assert!(s.footage.frame(id, &f, Tick::ZERO).is_some(), "{name} is drawn");
+        assert_eq!(s.footage.render_problem(&f, RenderRead::Ordinary), None, "{name} renders");
+        let sum = s.execute("project.summary", json!({})).unwrap();
+        sum["items"].as_array().unwrap().iter().find(|i| i["id"] == json!(id.0)).unwrap().get("problem").map(|p| p.as_str().unwrap().to_string())
+    };
+    let gone = problem(0, "Gone").expect("the layer is gone");
+    assert!(gone.contains("art.psd") && gone.contains("no layer named \"Gone\""), "{gone}");
+    let twin = problem(0, "Twin").expect("two layers have the name");
+    assert!(twin.contains("art.psd") && twin.contains("2 layers named \"Twin\""), "{twin}");
+    assert_eq!(problem(0, "Sky"), None);
+    assert_eq!(problem(1, "Sky"), None, "found by its name");
+    assert_eq!(problem(2, "Twin"), None, "its index still has the name");
+}
+
 /// A proxy in use that can't be decoded leaves its item without a picture although the item's
 /// own file is fine: `project.summary` and `footage.info` give the proxy's reason, said to be the
 /// proxy's, for footage and compositions alike, and nothing once Use Proxy is off.

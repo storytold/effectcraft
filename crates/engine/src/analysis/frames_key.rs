@@ -647,7 +647,8 @@ impl Text {
     fn source_layer(&mut self, l: &SourceLayer) {
         let SourceLayer { index, name, layer_size, embedded, placed } = l;
         self.field("index", index);
-        // The layer is found by its index; the name only labels it.
+        // The name finds a PSD layer again in a file edited since. What a file holds is not
+        // part of the key, and saved analyses, whose keys never had the name, stay valid.
         let _ = name;
         self.field("layerSize", layer_size);
         self.opt("embedded", embedded.as_ref(), |t, e| t.str("id", e));

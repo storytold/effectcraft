@@ -285,7 +285,7 @@ fn build_layer(proj: &mut Project, cx: &mut Ctx, comp: &Comp, n: &Node) -> Optio
         Node::Group { layer, children } => (*layer, Some(children)),
     };
     let pl = cx.psd.layers[index].clone();
-    let name = if pl.name.is_empty() { format!("Layer {}", index + 1) } else { pl.name.clone() };
+    let name = pl.label().into_owned();
     let mut layer = if let Some(children) = children {
         let sub = build_comp(proj, cx, &name, children, Some(cx.folder));
         let mut l = build::layer(proj, comp, &name, LayerSource::Comp { item: sub }, (comp.width, comp.height), None);

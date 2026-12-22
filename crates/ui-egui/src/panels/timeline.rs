@@ -4013,9 +4013,10 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     let cy = rc.cy;
     let is_sel = rc.is_sel;
     let problem = match &layer.source {
-        LayerSource::Footage { item } | LayerSource::Comp { item } => {
-            app.session.project.item(*item).and_then(|i| app.session.footage.item_problem(i).or_else(|| effectcraft_engine::render::missing_item_problem(i)))
-        }
+        LayerSource::Footage { item } | LayerSource::Comp { item } => app.session.project.item(*item).and_then(|i| {
+            let footage = &app.session.footage;
+            footage.item_problem(i).or_else(|| effectcraft_engine::render::missing_item_problem(i)).or_else(|| footage.item_notice(i))
+        }),
         _ => None,
     };
     let end = cw.name_end - 4.0;

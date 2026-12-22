@@ -29,7 +29,7 @@ mod pixels;
 use limits::{Budget, decode_pixels};
 pub use limits::{Error, Result};
 pub use model::{
-    Adjustment, ChannelInfo, ColorMode, Layer, LayerMask, LinkedFile, MAX_GROUP_DEPTH, Node, Pixels, Rect, Section, SubPath, TextInfo, VectorMask,
+    Adjustment, ChannelInfo, ColorMode, FoundLayer, Layer, LayerMask, LinkedFile, MAX_GROUP_DEPTH, Node, Pixels, Rect, Section, SubPath, TextInfo, VectorMask,
 };
 pub use parse::is_psd;
 #[cfg(test)]
