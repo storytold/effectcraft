@@ -166,7 +166,7 @@ fn apply_fields(c: &Comp, o: Owner, m: &mut Marker, p: &Value, cmd: &str) -> Res
     }
     if let Some(l) = p.get("label") {
         m.label = match l {
-            Value::Number(n) => Label::ALL.get(n.as_u64().unwrap_or(0) as usize).copied(),
+            Value::Number(_) => crate::cmd::whole_u64(l).and_then(|i| Label::ALL.get(usize::try_from(i).ok()?).copied()),
             Value::String(s) => Label::from_name(s),
             _ => None,
         }

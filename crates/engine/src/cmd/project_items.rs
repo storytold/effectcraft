@@ -114,7 +114,7 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.setLabel";
     let ids = items_p(s, p, c)?;
     let lab = match p.get("label") {
-        Some(Value::Number(n)) => effectcraft_color::Label::ALL.get(n.as_u64().unwrap_or(0) as usize).copied(),
+        Some(v @ Value::Number(_)) => super::whole_u64(v).and_then(|i| effectcraft_color::Label::ALL.get(usize::try_from(i).ok()?).copied()),
         Some(Value::String(name)) => s.prefs.label_from_name(name),
         _ => None,
     }

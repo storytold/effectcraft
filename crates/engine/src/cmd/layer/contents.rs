@@ -64,14 +64,14 @@ pub(super) fn mask_props(s: &mut Session, p: &Value) -> Result<Value> {
         let l = layer_mut(proj, cid, lid)?;
         let masks = l.props.sub_mut("masks").ok_or_else(|| bad("layer.setMask", "the layer has no masks (add one with layer.addMask)"))?;
         let g = match &target {
-            Value::Number(n) => {
-                let n = n.as_u64().unwrap_or(1);
+            // A number that is not whole (`2.5`) names no mask: refused, never the first one.
+            Value::Number(_) => crate::cmd::whole_u64(&target).and_then(|n| {
                 if let Some(i) = masks.children.iter().position(|c| c.uid() == n) {
                     masks.children[i].as_group_mut()
                 } else {
                     masks.children.get_mut(n.saturating_sub(1) as usize).and_then(|c| c.as_group_mut())
                 }
-            }
+            }),
             Value::String(name) => match crate::cmd::id_ref(&target) {
                 Some(r) => masks.children.iter_mut().find(|c| Some(c.uid()) == r.uid()),
                 None => masks.children.iter_mut().find(|c| c.name() == name),

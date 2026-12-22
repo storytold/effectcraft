@@ -417,7 +417,13 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
         om.audio_sample_rate = r.clamp(8_000, 192_000);
     }
     match p.get("audioChannels") {
-        Some(Value::Number(n)) => om.audio_channels = if n.as_u64() == Some(1) { 1 } else { 2 },
+        Some(v @ Value::Number(_)) => {
+            om.audio_channels = match super::whole_u64(v) {
+                Some(1) => 1,
+                Some(2) => 2,
+                _ => return Err(bad(cmd, "audioChannels: mono|stereo")),
+            }
+        }
         Some(Value::String(c)) => {
             om.audio_channels = match c.to_ascii_lowercase().as_str() {
                 "mono" | "1" => 1,

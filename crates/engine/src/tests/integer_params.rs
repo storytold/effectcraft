@@ -517,6 +517,88 @@ fn project_item_ids_never_fall_back_to_the_selection() {
     s.execute("layer.replaceSource", json!({"layers": [layer], "item": other as f64})).unwrap();
 }
 
+fn effect_uids(s: &Session, layer: u64) -> Vec<u64> {
+    let l = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap();
+    l.effects().unwrap().groups().map(|g| g.uid).collect()
+}
+
+fn mask_uids(s: &Session, layer: u64) -> Vec<u64> {
+    let l = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap();
+    l.props.sub("masks").map(|m| m.children.iter().map(|c| c.uid()).collect()).unwrap_or_default()
+}
+
+/// An effect or mask number that is whole (`57.0`) names that effect or mask like `57`; one that
+/// is not (`2.5`) names none and is refused, not read as the first one.
+#[test]
+fn effect_and_mask_numbers_read_as_decimals_or_are_refused() {
+    let (mut s, layer) = project();
+    for _ in 0..2 {
+        s.execute("effect.apply", json!({"layers": [layer], "effect": "Gaussian Blur"})).unwrap();
+        s.execute("layer.addMask", json!({"layer": layer})).unwrap();
+    }
+    let (fx, masks) = (effect_uids(&s, layer), mask_uids(&s, layer));
+    assert_eq!((fx.len(), masks.len()), (2, 2));
+    // Uids are not the places 1 and 2, so a decimal uid cannot pass for a place.
+    assert!(fx[1] > 2 && masks[1] > 2, "{fx:?} {masks:?}");
+    let steps = undo_steps(&s);
+    for bad in [json!(2.5), json!(0.5), json!(-1.0), json!(fx[1] as f64 + 0.5)] {
+        assert!(s.execute("effect.remove", json!({"layer": layer, "effect": bad})).is_err(), "effect {bad}");
+        for cmd in ["layer.mask.remove", "layer.mask.mode"] {
+            assert!(s.execute(cmd, json!({"layer": layer, "mask": bad, "mode": "Add"})).is_err(), "{cmd} {bad}");
+        }
+        assert_eq!((effect_uids(&s, layer), mask_uids(&s, layer), undo_steps(&s)), (fx.clone(), masks.clone(), steps), "{bad} changed the project");
+    }
+    // A whole decimal acts on the second effect and the second mask, not the first.
+    s.execute("effect.remove", json!({"layer": layer, "effect": fx[1] as f64})).unwrap();
+    assert_eq!(effect_uids(&s, layer), [fx[0]]);
+    s.execute("layer.mask.remove", json!({"layer": layer, "mask": masks[1] as f64})).unwrap();
+    assert_eq!(mask_uids(&s, layer), [masks[0]]);
+}
+
+/// `audioChannels: 1.0` is mono; a number that is neither 1 nor 2 is refused instead of stored as
+/// stereo. A project label and a marker label written as a decimal pick the same label as the
+/// integer, and a fraction is refused.
+#[test]
+fn choice_numbers_written_as_decimals_are_read_or_refused() {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    let id = s.execute("renderQueue.add", json!({})).unwrap()["item"].clone();
+    for (spelling, channels) in [(json!(1.0), 1), (json!(2.0), 2), (json!(1), 1), (json!(2), 2), (json!("mono"), 1)] {
+        // Start from the other count, so the call has something to change.
+        if s.project.render_queue[0].output.audio_channels == channels {
+            s.execute("renderQueue.setOutputModule", json!({"item": id, "audioChannels": 3 - channels})).unwrap();
+        }
+        s.execute("renderQueue.setOutputModule", json!({"item": id, "audioChannels": spelling})).unwrap();
+        assert_eq!(s.project.render_queue[0].output.audio_channels, channels, "{spelling}");
+    }
+    let steps = undo_steps(&s);
+    for bad in [json!(2.5), json!(0.0), json!(3), json!(3.0), json!(-1)] {
+        assert!(s.execute("renderQueue.setOutputModule", json!({"item": id, "audioChannels": bad})).is_err(), "{bad}");
+    }
+    assert_eq!((s.project.render_queue[0].output.audio_channels, undo_steps(&s)), (1, steps));
+
+    let comp = s.execute("comp.new", json!({"name": "L", "width": 8, "height": 8, "duration": 1})).unwrap()["comp"].clone();
+    let label_of = |s: &Session| s.project.item(ItemId(comp.as_u64().unwrap())).unwrap().label;
+    s.execute("project.setLabel", json!({"items": [comp], "label": 5})).unwrap();
+    let five = label_of(&s);
+    assert_ne!(five, effectcraft_color::Label::None);
+    s.execute("project.setLabel", json!({"items": [comp], "label": 0})).unwrap();
+    s.execute("project.setLabel", json!({"items": [comp], "label": 5.0})).unwrap();
+    assert_eq!(label_of(&s), five);
+    s.execute("project.setLabel", json!({"items": [comp], "label": 0})).unwrap();
+    assert!(s.execute("project.setLabel", json!({"items": [comp], "label": 2.5})).is_err());
+    assert_eq!(label_of(&s), effectcraft_color::Label::None);
+
+    s.execute("markers.set", json!({"new": true, "label": 5.0})).unwrap();
+    s.execute("markers.set", json!({"new": true, "label": 5, "time": 0.5})).unwrap();
+    let before = s.active_comp().unwrap().markers.clone();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].label, five);
+    assert_eq!(before[1].label, five);
+    assert!(s.execute("markers.set", json!({"new": true, "label": 2.5})).is_err());
+    assert_eq!(s.active_comp().unwrap().markers, before);
+}
+
 /// Set First Vertex counts the vertices of the path shown now, not the static value an animated
 /// path leaves behind.
 #[test]
