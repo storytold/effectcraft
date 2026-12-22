@@ -607,3 +607,51 @@ fn wave_world_grid_is_bounded() {
     let img = run("ec.sim.waveworld", &[("simulation/gridResolution", num(400.0))], Image::new(1, 4000), 0.1);
     assert_eq!((img.width, img.height), (1, 4000));
 }
+
+/// Card Dance's lit face normal follows the scaled card whatever the Transformation Order: with
+/// the scale applied after the rotation (Rotate, Scale, Position) a stretched card's normal tilts
+/// away from the rotated z axis, and a mirrored card still shows its front.
+#[test]
+fn card_dance_normal_follows_non_uniform_scale() {
+    let (w, h) = (40u32, 40u32);
+    let img = ramp(w, h);
+    let spec = crate::find("ec.sim.carddance").unwrap();
+    let params = |vals: &[(&str, Value)]| {
+        let mut pr = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [w as f64, h as f64]))).collect() };
+        for (k, v) in [("rows", num(1.0)), ("columns", num(1.0)), ("yRotation/yRotOffset", num(40.0)), ("lighting/lightPosition", Value::Vec2([0.0, 0.0]))]
+            .iter()
+            .chain(vals)
+        {
+            assert!(pr.values.contains_key(*k), "unknown param {k}");
+            pr.values.insert(k.to_string(), v.clone());
+        }
+        pr
+    };
+    let buf = Buf { img, offset: [0.0; 2], scale: 1.0 };
+    let plan = |pr: &crate::Params| {
+        let ctx = crate::EffectCtx { params: pr, time: 0.0, layer_size: [w as f64, h as f64], seed: 1, adjustment: false, env: EffectEnv::default() };
+        let plan = shatter::card_dance_plan(&ctx, &buf);
+        assert_eq!(plan.pieces.len(), 1);
+        let eye = crate::card3d::projection(&ctx, &buf).eye();
+        (plan.pieces[0], Lighting::from(&ctx, &buf), eye)
+    };
+    let centre = [w as f64 / 2.0, h as f64 / 2.0, 0.0];
+    let turned = pieces::rot_in_order(0.0, 40f64.to_radians(), 0.0, 0);
+    let z_axis = [turned[0][2], turned[1][2], turned[2][2]];
+    // Rotate, Scale, Position: a plane mapped by S R has its normal along S^-1 R z, kept on the
+    // front side of the card (a mirrored scale does not turn the card to its back).
+    let tinted = |sx: f64| {
+        let (piece, light, eye) = plan(&params(&[("transformationOrder", Value::Enum(3)), ("xScale/xScaleOffset", num(sx))]));
+        let n = [z_axis[0] / sx, z_axis[1], z_axis[2]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let expected = light.shade([-n[0] / len, -n[1] / len, -n[2] / len], centre, eye).0;
+        let untilted = light.shade([-z_axis[0], -z_axis[1], -z_axis[2]], centre, eye).0;
+        (piece, expected, untilted)
+    };
+    for sx in [2.0, -1.0, -2.0] {
+        let (piece, expected, untilted) = tinted(sx);
+        assert!(expected.iter().zip(&untilted).any(|(a, b)| (a - b).abs() > 1e-3), "X Scale {sx} is visible in the light");
+        assert!(piece.tint.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-4), "X Scale {sx}: {:?} vs {expected:?}", piece.tint);
+        assert!(!piece.back, "X Scale {sx}: the card shows its front");
+    }
+}

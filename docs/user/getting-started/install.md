@@ -41,6 +41,8 @@ Pick one file from the release. Replace `x86_64` with `aarch64` on ARM.
 
 For RISC-V 64-bit there is a `.deb`, an `.rpm` and a `.tar.gz` (`riscv64` in the file name). They need glibc 2.39 or newer. There is also a FreeBSD x86_64 `.tar.gz`.
 
+Before running the AppImage or tarball, install the [Linux host libraries](https://github.com/storytold/effectcraft#host-libraries-for-the-appimage-and-tarball) for your desktop. Without libxkbcommon, for example, the editor cannot open a window.
+
 ## In the browser
 
 `effectcraft-web-<version>.zip` is the web build. It is a static site that runs in a modern browser and needs to be hosted on a web server. Projects, media and settings stay in the browser's private storage and on your computer.

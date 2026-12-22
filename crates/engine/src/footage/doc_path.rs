@@ -1,7 +1,8 @@
 //! Footage paths stored in a document (the project file, an imported project, the New Project
 //! template) reach the file system only through [`resolve`]: a relative path is taken from the
 //! document's folder, and only local files, or files on the network share the document itself is
-//! on, are followed (see `craft_docpath`).
+//! on, are followed (see `craft_docpath`). For a project reached through a symbolic link, the
+//! document is the file the link leads to ([`document_of`]).
 //!
 //! Loading a document resolves its footage paths once (`resolve_footage`): followed paths are
 //! replaced by the resolved path, and an item with a refused path is marked missing, so the media
@@ -37,6 +38,33 @@ impl fmt::Display for NotFollowed {
 }
 
 impl std::error::Error for NotFollowed {}
+
+/// The document that the relative footage of the project at `path` is taken from: `path` as
+/// written, or the file it leads to when it is a symbolic link. That file holds the paths and a
+/// save writes them into it (#2873), so they are beside it, not beside the link. Links in the
+/// folders on the way to a linked file are resolved too, so a `..` in a link's target starts at
+/// the real folder (not on Windows, where the resolved form is a `\\?\` path nobody wrote).
+///
+/// A link that leads to a path that isn't valid Unicode is an error: the footage paths can't be
+/// taken from that folder, and taking them from the link's folder would load footage the project
+/// doesn't mean.
+pub(crate) fn document_of(path: &str) -> std::io::Result<String> {
+    // not a link, or one that can't be followed (reading or saving it reports why)
+    document_at(path, crate::config::follow_links(Path::new(path)).ok())
+}
+
+/// [`document_of`] for `path` whose links were followed to `target` (`None`: they can't be).
+pub(crate) fn document_at(path: &str, target: Option<PathBuf>) -> std::io::Result<String> {
+    let target = match target {
+        Some(target) if target != Path::new(path) => target,
+        _ => return Ok(path.to_string()),
+    };
+    let real = if cfg!(windows) { None } else { target.canonicalize().ok() };
+    real.unwrap_or(target)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the symbolic link at {path} points to a path that isn't valid Unicode")))
+}
 
 /// The file to open for `stored`, a footage path or `file:` URL stored in the project saved at
 /// `project` (`None` for a project without a file), or why it is not followed. A relative
