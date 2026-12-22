@@ -101,6 +101,7 @@ impl Session {
         self.history.merge_key = merge.map(str::to_string);
         self.project = Arc::new(p);
         self.state = st;
+        self.keep_times_inside();
         self.bump();
         Ok(())
     }
