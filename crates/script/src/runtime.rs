@@ -383,9 +383,17 @@ fn without_verbatim_prefix(p: std::path::PathBuf) -> std::path::PathBuf {
 
 pub(crate) const GATE: &str = "Preferences ▸ Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network";
 
-/// The file-access gate: reads under the project's folder are always allowed; other reads, all
-/// writes and listing other folders need the Allow Scripts to Write Files preference.
-fn check_access(s: &Session, path: &str, write: bool) -> Result<std::path::PathBuf, String> {
+/// The file-access gate: reads under the project's folder, and of what the user picked in one of
+/// the script's file dialogs ([`ScriptUi::picked_paths`](effectcraft_engine::scriptui::ScriptUi)),
+/// are always allowed; other reads, all writes and listing other folders need the Allow Scripts
+/// to Write Files preference. `host` is the script context asking.
+fn check_access(s: &Session, host: u32, path: &str, write: bool) -> Result<std::path::PathBuf, String> {
+    check_access_for(s, host, path, write, false)
+}
+
+/// [`check_access`], for listing a folder when `listing` is set: a file picked in an open dialog
+/// grants reading that path, not listing what a folder at that path holds.
+fn check_access_for(s: &Session, host: u32, path: &str, write: bool, listing: bool) -> Result<std::path::PathBuf, String> {
     let p = normalize(path);
     if s.prefs.scripting.allow_scripts_write_files {
         return Ok(p);
@@ -399,7 +407,12 @@ fn check_access(s: &Session, path: &str, write: bool) -> Result<std::path::PathB
             return Ok(p);
         }
     }
-    Err(format!("Unable to access {path}: scripts can only read files in the project's folder unless {GATE} is on"))
+    // A picked file grants that path only (not what a folder put there later holds); a picked
+    // folder grants what is inside it.
+    if s.script_ui.picked_paths.iter().any(|(h, picked, folder)| *h == host && ((!listing && p == *picked) || (*folder && p.starts_with(picked)))) {
+        return Ok(p);
+    }
+    Err(format!("Unable to access {path}: scripts can only read files in the project's folder or ones picked in a file dialog unless {GATE} is on"))
 }
 
 /// Encode a binary script string as bytes, without silently corrupting code points outside
@@ -420,21 +433,21 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         if op == "execute" {
             return exec(&mut a.session, "file.executeFile", json!({"path": path})).map(|v| json!(v.get("opened").is_some()));
         }
-        let s = &a.session;
+        let (s, host) = (&a.session, a.host);
         match op.as_str() {
             // Through the session's services, like the reads: hosts without a file system (the
             // browser's file table) answer for their own files.
-            "access" => Ok(json!(s.services.exists(&check_access(s, &path, false)?.to_string_lossy()))),
+            "access" => Ok(json!(s.services.exists(&check_access(s, host, &path, false)?.to_string_lossy()))),
             "exists" | "isDir" => {
                 // Unreadable locations report "missing" instead of failing.
-                let Ok(p) = check_access(s, &path, false) else { return Ok(json!(false)) };
+                let Ok(p) = check_access(s, host, &path, false) else { return Ok(json!(false)) };
                 let p = p.to_string_lossy();
                 Ok(json!(if op == "exists" { s.services.exists(&p) } else { s.services.is_dir(&p) }))
             }
             // The write gate alone, with no side effect on the file (export wrappers).
-            "checkWrite" => check_access(s, &path, true).map(|_| json!(true)),
+            "checkWrite" => check_access(s, host, &path, true).map(|_| json!(true)),
             "read" | "readBinary" => {
-                let p = check_access(s, &path, false)?;
+                let p = check_access(s, host, &path, false)?;
                 let bytes = s.services.read_file(&p.to_string_lossy()).map_err(|e| format!("Unable to read {path}: {e}"))?;
                 if op == "readBinary" {
                     // Each byte becomes a single JS character (U+0000..U+00FF).
@@ -444,7 +457,7 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 }
             }
             "write" | "writeBinary" | "append" => {
-                let p = check_access(s, &path, true)?;
+                let p = check_access(s, host, &path, true)?;
                 let ps = p.to_string_lossy().to_string();
                 let mut bytes = if op == "append" { s.services.read_file(&ps).unwrap_or_default() } else { vec![] };
                 if op == "writeBinary" {
@@ -456,15 +469,15 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 Ok(json!(bytes.len()))
             }
             "copy" => {
-                let src = check_access(s, &path, false)?;
-                let dst = check_access(s, &data, true)?;
+                let src = check_access(s, host, &path, false)?;
+                let dst = check_access(s, host, &data, true)?;
                 // Copy the original bytes, not UTF-8-decoded script text.
                 let bytes = s.services.read_file(&src.to_string_lossy()).map_err(|e| format!("Unable to read {path}: {e}"))?;
                 s.services.write_file(&dst.to_string_lossy(), &bytes).map_err(|e| format!("Unable to write {data}: {e}"))?;
                 Ok(json!(true))
             }
             "list" => {
-                let p = check_access(s, &path, false)?;
+                let p = check_access_for(s, host, &path, false, true)?;
                 let mut names: Vec<String> = std::fs::read_dir(&p)
                     .map_err(|e| format!("Unable to list {path}: {e}"))?
                     .filter_map(|e| e.ok())
@@ -474,12 +487,12 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 Ok(json!(names))
             }
             "mkdir" => {
-                let p = check_access(s, &path, true)?;
+                let p = check_access(s, host, &path, true)?;
                 std::fs::create_dir_all(&p).map_err(|e| format!("Unable to create {path}: {e}"))?;
                 Ok(json!(true))
             }
             "remove" => {
-                let p = check_access(s, &path, true)?;
+                let p = check_access(s, host, &path, true)?;
                 let r = if p.is_dir() { std::fs::remove_dir(&p) } else { std::fs::remove_file(&p) };
                 Ok(json!(r.is_ok()))
             }
@@ -499,7 +512,8 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 /// `__evalFile(path)`: ExtendScript's `$.evalFile`. Evaluates a script file in the global scope
 /// and returns its last value. Relative paths resolve against the folder of the file being
-/// evaluated (the running script's for the outermost call, else the project's); reads follow the
+/// evaluated (the running script's for the outermost call, else the project's), then the
+/// project's folder when the name is not there; reads follow the
 /// file gate `#include` uses ([`crate::scriptfile`]) and calls nest at most
 /// [`MAX_DEPTH`](crate::scriptfile::MAX_DEPTH) deep.
 fn native_eval_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -514,13 +528,10 @@ fn native_eval_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
         }
         let s = &a.session;
         let root = scriptfile::script_dir(s, &a.name);
-        let dir = a
-            .loading
-            .last()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-            .or_else(|| root.clone())
-            .or_else(|| project_dir(s).map(|d| normalize(&d)));
-        let path = scriptfile::resolve(s, &name, dir.as_deref(), &[]).map_err(|e| format!("$.evalFile {e}"))?;
+        let project = project_dir(s).map(|d| normalize(&d));
+        let dir = a.loading.last().and_then(|p| p.parent().map(std::path::Path::to_path_buf)).or_else(|| root.clone()).or_else(|| project.clone());
+        let fallback: Vec<std::path::PathBuf> = project.into_iter().collect();
+        let path = scriptfile::resolve(s, &name, dir.as_deref(), &fallback).map_err(|e| format!("$.evalFile {e}"))?;
         scriptfile::check_read(s, &path, root.as_deref())?;
         let text = scriptfile::read(s, &path)?;
         check_nesting(&text)?;

@@ -273,3 +273,67 @@ fn progress_reports_a_script_held_workers_result_without_applying_queue_edits() 
     assert!(s.render_job.is_none());
     assert_eq!(poll(&mut s)["lastItem"]["item"].as_u64(), Some(id));
 }
+
+/// A worker job holding queue items `ids`, fed through `inbox`.
+fn remote_job(s: &mut Session, ids: Vec<u64>) -> std::sync::Arc<crate::offload::Inbox> {
+    use crate::offload::{Inbox, RemoteRender};
+    use crate::render_queue::{JobShared, RenderJob};
+    let inbox = std::sync::Arc::new(Inbox::default());
+    let mut job = RenderJob::detached(std::sync::Arc::new(JobShared::default()));
+    job.remote = Some(RemoteRender { id: 1, inbox: inbox.clone(), ids });
+    s.render_job = Some(job);
+    inbox
+}
+
+fn toasts(s: &Session) -> Vec<(String, bool)> {
+    s.events.iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message.clone(), *error)) } else { None }).collect()
+}
+
+#[test]
+fn a_worker_failure_belongs_to_the_item_after_the_last_finished_one() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::{ItemUpdate, JobState};
+
+    let (mut s, comps) = three_comps();
+    for comp in &comps[..2] {
+        s.execute("renderQueue.add", json!({"comp": comp})).unwrap();
+    }
+    let [a, b] = [0, 1].map(|i| s.project.render_queue[i].id);
+    let inbox = remote_job(&mut s, vec![a, b]);
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: a, unix: 1 } });
+    inbox.push(WorkerReply::Render { state: JobState { current: Some(a), ..Default::default() } });
+    s.poll_render();
+    // Progress snapshots are throttled: none names `b` before its transfer fails.
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id: a, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None } });
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: b, unix: 2 } });
+    inbox.push(WorkerReply::Failed { error: "could not receive output".into() });
+    inbox.push(WorkerReply::Done);
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Done);
+    assert_eq!(s.project.render_queue[1].status, RenderStatus::Failed("could not receive output".into()));
+}
+
+#[test]
+fn the_completion_toast_reports_a_failure_applied_by_an_earlier_poll() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::ItemUpdate;
+
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comp": comps[0]})).unwrap();
+    let id = s.project.render_queue[0].id;
+    let inbox = remote_job(&mut s, vec![id]);
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id, unix: 1 } });
+    inbox.push(WorkerReply::Item {
+        update: ItemUpdate::Finished { id, status: RenderStatus::Failed("downloads full".into()), seconds: 1.0, output: None, timing: None },
+    });
+    s.poll_render();
+    assert!(s.render_job.is_some(), "the job is still waiting for Done");
+    s.events.clear();
+    inbox.push(WorkerReply::Done);
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    let toasts = toasts(&s);
+    assert!(toasts.iter().any(|(m, error)| *error && m.contains("downloads full")), "{toasts:?}");
+    assert!(!toasts.iter().any(|(m, _)| m.starts_with("Rendered")), "{toasts:?}");
+}

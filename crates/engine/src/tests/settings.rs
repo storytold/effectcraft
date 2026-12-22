@@ -140,6 +140,26 @@ fn ui_scale_is_a_percentage_from_75_to_200() {
     assert_eq!(Prefs::from_json(r#"{"version": 2, "appearance": {"theme": "light"}}"#).appearance.ui_scale, 100);
 }
 
+/// Settings ▸ Previews ▸ Only Cache Active Composition (#4185): on by default, listed live in the
+/// Previews page, and set/get round-trip.
+#[test]
+fn only_cache_active_comp_defaults_on_and_roundtrips() {
+    let p = Prefs::default();
+    assert!(p.previews.only_cache_active_comp);
+    assert_eq!(p.get("previews.onlyCacheActiveComp"), Some(json!(true)));
+    let page = crate::prefs::pages().into_iter().find(|pg| pg.id == "previews").unwrap();
+    let field =
+        crate::prefs::Item::Setting { key: "previews.onlyCacheActiveComp", label: "Only Cache Active Composition", kind: crate::prefs::Kind::Bool, live: true };
+    assert!(page.items.contains(&field), "Settings ▸ Previews offers it");
+    // Older settings files without it get the default.
+    assert!(Prefs::from_json(r#"{"version": 6, "previews": {"cacheFramesWhenIdle": true}}"#).previews.only_cache_active_comp);
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "previews.onlyCacheActiveComp"})).unwrap(), json!(true));
+    s.execute("prefs.set", json!({"key": "previews.onlyCacheActiveComp", "value": false})).unwrap();
+    assert!(!s.prefs.previews.only_cache_active_comp);
+    assert_eq!(s.execute("prefs.get", json!({"key": "previews.onlyCacheActiveComp"})).unwrap(), json!(false));
+}
+
 /// Settings ▸ Appearance: new installs stay Dark (Sync with System is opt-in), and settings saved
 /// with a single theme load as a fixed mode showing that theme.
 #[test]
@@ -938,6 +958,31 @@ fn background_autosave_failure_retries_the_same_revision_and_retains_recovery() 
     assert_eq!(sentinel.autosave.as_deref(), Some(retried.as_str()));
     assert!(s.autosave_tick(1183.0).is_none(), "committed revision needs no duplicate write");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn autosave_refuses_a_counter_past_the_limit_and_keeps_the_last_good_copy() {
+    use effectcraft_project::limits::MAX_NEXT_ID;
+    for background in [true, false] {
+        let dir = tmp(&format!("autosave-counter-{background}"));
+        let (mut s, store) = background_autosave_session(&dir);
+        s.autosave.background = background;
+        // At the limit: written, and the copy opens again.
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID;
+        let good = s.autosave_now().unwrap();
+        s.autosave_wait().unwrap();
+        effectcraft_project::Project::from_json(&std::fs::read_to_string(&good).unwrap()).unwrap();
+        // One past: refused, and the recovery record still names the last good copy.
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID + 1;
+        let saved = s.autosave.saved_revision;
+        let e = s.autosave_now().unwrap_err();
+        assert!(e.to_string().contains("auto-save failed") && e.to_string().contains("can't be saved"), "{e}");
+        assert!(s.autosave.pending.is_none(), "nothing was started");
+        assert_eq!((s.autosave.saved_revision, s.autosave.last_path.as_deref()), (saved, Some(good.as_str())));
+        let sentinel: autosave::Sentinel = serde_json::from_str(&store.read(autosave::SENTINEL).unwrap()).unwrap();
+        assert_eq!(sentinel.autosave.as_deref(), Some(good.as_str()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

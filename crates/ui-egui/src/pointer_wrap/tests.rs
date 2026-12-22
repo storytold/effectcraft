@@ -386,12 +386,16 @@ struct AppRig {
 
 impl AppRig {
     fn new(session: effectcraft_engine::Session) -> Self {
+        Self::with_system(session, std::sync::Arc::new(craft_window::system::NoWindows))
+    }
+
+    fn with_system(session: effectcraft_engine::Session, system: std::sync::Arc<dyn craft_window::system::WindowSystem>) -> Self {
         use crate::dock::PanelKind;
         let mut app = crate::EffectcraftApp::new(session);
         app.show_panel(PanelKind::Composition);
         app.toggle_maximize(PanelKind::Composition);
         let ctx = Context::default();
-        crate::framework::install_headless(&ctx);
+        crate::framework::install_with(&ctx, Default::default(), system).unwrap();
         let mut rig = Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0, bounds: Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)) };
         for _ in 0..6 {
             rig.step(vec![]);
@@ -401,9 +405,13 @@ impl AppRig {
 
     /// One frame. Returns where the app asked to move the real cursor, if it did.
     fn step(&mut self, events: Vec<Event>) -> Option<Pos2> {
+        self.step_focused(events, true)
+    }
+
+    fn step_focused(&mut self, events: Vec<Event>, focused: bool) -> Option<Pos2> {
         use eframe::App;
         self.time += 1.0 / 60.0;
-        let mut raw = RawInput { screen_rect: Some(self.bounds), time: Some(self.time), events, ..Default::default() };
+        let mut raw = RawInput { screen_rect: Some(self.bounds), time: Some(self.time), events, focused, ..Default::default() };
         self.app.raw_input_hook(&self.ctx, &mut raw);
         let (app, frame, bounds) = (&mut self.app, &mut self.frame, self.bounds);
         let mut warp = None;
@@ -497,6 +505,65 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
         let press = rig.at(comp);
         let target = rig.drag_past_the_edge(press, button, value(solid), writes_undo, name == "scale" || name == "anchor");
         assert!(target.is_some_and(|t| t.x < 16.0), "{name}: the drag wraps at the screen edge");
+    }
+}
+
+#[test]
+fn control_drag_survives_the_native_buttons_up_snapshot() {
+    use craft_window::system::{FakeSystem, HeldButtons};
+    use serde_json::json;
+
+    let up = Some(HeldButtons::NONE);
+    for (held, focused, shift) in [(None, true, false), (up, true, false), (up, false, false), (up, false, true)] {
+        let system = std::sync::Arc::new(FakeSystem::new());
+        system.set_buttons_held(held);
+        let (mut session, solid) = viewer_session();
+        // Shift toggles the hit layer before the viewer builds the move set.
+        // Start unselected so that a Shift drag selects the layer it moves.
+        if shift {
+            session.execute("layer.select", json!({"layers": []})).unwrap();
+        }
+        let mut rig = AppRig::with_system(session, system.clone());
+        rig.app.ui.tool = crate::state::Tool::Selection;
+        let (from, to) = (rig.at([300.0, 150.0]), rig.at([450.0, 150.0]));
+        let start = prop(&rig, solid, "transform/position");
+        let undo = rig.undo_steps();
+        let params = json!({"from":{"x":from.x,"y":from.y},"to":{"x":to.x,"y":to.y},"steps":12,"modifiers":{"shift":shift}});
+        let (request, reply) = crate::ControlRequest::new("ui.drag", params);
+        let (tx, rx) = std::sync::mpsc::channel();
+        rig.app.control_rx = Some(rx);
+        tx.send(request).unwrap();
+        let mut releases = vec![];
+        let mut result = None;
+        for _ in 0..32 {
+            assert_eq!(rig.step_focused(vec![], focused), None);
+            rig.ctx.input(|input| {
+                for event in &input.events {
+                    if let Event::PointerButton { button: PointerButton::Primary, pressed: false, pos, modifiers } = event {
+                        releases.push((*pos, modifiers.shift));
+                    }
+                }
+            });
+            if let Ok(value) = reply.try_recv() {
+                result = Some(value);
+                break;
+            }
+        }
+        assert_eq!(result.expect("drag reply")["ok"], true);
+        assert_eq!(releases, [(to, shift)], "held={held:?}, focused={focused}, shift={shift}");
+        let travelled = prop(&rig, solid, "transform/position") - start;
+        assert!((travelled - 150.0).abs() < 1.0, "held={held:?}, focused={focused}, shift={shift}: travelled {travelled}");
+        assert_eq!(rig.undo_steps(), undo + 1);
+        assert!(system.warps().is_empty());
+        assert!(!rig.ctx.input(|i| i.pointer.primary_down()));
+
+        // A real press whose release the window missed must still be repaired.
+        if held.is_some() && focused {
+            rig.button(to, PointerButton::Primary, true);
+            assert!(rig.ctx.input(|i| i.pointer.primary_down()));
+            rig.step(vec![Event::PointerMoved(from)]);
+            assert!(rig.ctx.input(|i| i.pointer.primary_released()));
+        }
     }
 }
 

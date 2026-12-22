@@ -46,6 +46,7 @@ pub mod primitive_dialog;
 pub mod project;
 pub mod properties;
 pub mod puppet_tool;
+pub mod purge_confirm;
 pub mod render_queue;
 pub mod roto_tool;
 pub mod rq_templates;
@@ -390,17 +391,34 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                         }
                     }
                     PanelKind::Composition | PanelKind::Viewer(_) => {
-                        for (label, cmd) in [
-                            ("New Viewer", "view.newViewer"),
-                            ("Composition Settings…", "app.compSettings"),
-                            ("View Options…", "view.layerControls"),
-                            ("Show Grid", "view.grid"),
-                            ("Title/Action Safe", "view.safeMargins"),
+                        let scope = format!("panel.menu.{}", panel.id());
+                        let comp = viewers::id_of(panel).and_then(|id| viewers::comp_of(app, id));
+                        let mut picked = None;
+                        if let Some(comp) = comp {
+                            picked = viewer::comp_entries(ui, &mut app.auto, &app.session, &scope, comp);
+                            ui.separator();
+                        }
+                        let params = serde_json::json!({});
+                        // New Viewer and View Options… follow their registered commands' availability;
+                        // Show Grid and Title/Action Safe stay enabled as before.
+                        for (key, command, label, registered) in [
+                            ("newViewer", "view.newViewer", "New Viewer", true),
+                            ("viewOptions", "view.options", "View Options…", true),
+                            ("grid", "view.grid", "Show Grid", false),
+                            ("safeMargins", "view.safeMargins", "Title/Action Safe", false),
                         ] {
-                            if ui.button(label).clicked() {
-                                let _ = crate::menus::invoke(app, &ui.ctx().clone(), cmd, serde_json::json!({}));
-                                close = true;
+                            let enabled = !registered || app.session.is_enabled(command);
+                            let response = ui.add_enabled(enabled, egui::Button::new(crate::i18n::context_item(command, &params, label)));
+                            app.auto.add(&format!("{scope}.{key}"), response.rect, label);
+                            if response.clicked() {
+                                picked = Some((command.to_owned(), params.clone()));
                             }
+                        }
+                        if let Some((command, params)) = picked {
+                            if let Err(e) = crate::menus::invoke(app, &ui.ctx().clone(), &command, params) {
+                                app.ui.status = e;
+                            }
+                            close = true;
                         }
                     }
                     _ => {

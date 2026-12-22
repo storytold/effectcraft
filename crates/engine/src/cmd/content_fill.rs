@@ -693,7 +693,7 @@ fn add_fill_layer(
         let cm = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let at = cm.layers.iter().position(|x| x.id == lid).unwrap_or(0);
         cm.layers.insert(at, l);
-        st.selected_layers = vec![id];
+        super::layer::set_layers(st, vec![id]);
         Ok((lname, iid, id))
     })?;
     Ok(json!({"layer": layer.0, "item": item.0, "name": lname, "frames": count, "files": paths}))
