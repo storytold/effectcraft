@@ -186,6 +186,10 @@ fn has_inverse(m: &Mat3) -> bool {
 /// The transform properties [`group_matrix_js`] reads: a group's Opacity is none of them.
 const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "skew", "skewAxis"];
 
+/// How many frames of a layer [`groups_read_the_path`] looks at: a number and not a time, so that a
+/// project gives the same answer on every computer and when its journal is replayed.
+const FRAMES_CHECKED: usize = 300;
+
 /// Whether a transform of the shape groups the rigged path `uid` lies in reads the path itself. The
 /// path reads those transforms, so such a transform and the path would read each other: the runtime
 /// stops the cycle by giving each the other's keyframed value, and the path would disagree with
@@ -193,11 +197,9 @@ const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "sk
 /// path's expression in place (an expression can count the layers), to see whether they ask for the
 /// path, whatever they make of it. Without an expression engine nothing reads anything.
 ///
-/// A read can depend on the time, so every frame of the layer is looked at, or as many as
-/// `Session::path_cycle_scan` allows: `None` when it was up before a read was found. The current
-/// frame and the layer's last are always looked at, whatever one evaluation costs; the time counts
-/// from after them. A read that depends on a value changed later is found no more than an
-/// expression written later.
+/// A read can depend on the time, so the frames of the layer are looked at, [`FRAMES_CHECKED`] at
+/// most: `None` when there are more and none of those reads the path. A read that depends on a
+/// value changed later is found no more than an expression written later.
 fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Option<bool> {
     let Some(expr) = s.expr.as_deref() else { return Some(false) };
     let Some(comp) = s.project.comp(cid) else { return Some(false) };
@@ -235,13 +237,12 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
     if read_at(s.time_of(cid)) || (last >= 0 && read_at(Tick((first + last) * step))) {
         return Some(true);
     }
-    let started = web_time::Instant::now();
     let mut seen = std::collections::HashSet::from([last]);
     for n in between {
         if !seen.insert(n) {
             continue;
         }
-        if started.elapsed() >= s.path_cycle_scan {
+        if seen.len() > FRAMES_CHECKED {
             return None;
         }
         if read_at(Tick((first + n) * step)) {
@@ -447,12 +448,16 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     // Scaled flat, a group drops a coordinate of every vertex: nulls placed now could not give the
     // path back its shape. A zero scale is caught by itself, as rounding can leave the product's
     // determinant well away from 0; the determinant, relative to the size of its terms, guards the rest.
-    if pi.flat_group {
-        return Err(bad(C, "a group of that path is scaled to 0: give it a scale first"));
-    }
-    if !has_inverse(&pi.group_m) {
-        return Err(bad(C, "the groups of that path flatten it (their transform has no inverse): change their scale, skew or rotation first"));
-    }
+    let check_groups = |pi: &PathInfo| {
+        if pi.flat_group {
+            return Err(bad(C, "a group of that path is scaled to 0: give it a scale first"));
+        }
+        if !has_inverse(&pi.group_m) {
+            return Err(bad(C, "the groups of that path flatten it (their transform has no inverse): change their scale, skew or rotation first"));
+        }
+        Ok(())
+    };
+    check_groups(&pi)?;
     let (nulls, reads) = super::app_more::grouped(s, "Points Follow Nulls", |s| {
         let mut out = vec![];
         let mut names = vec![];
@@ -485,7 +490,9 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
             pi.path.closed
         );
         s.execute("prop.setExpression", json!({"comp": cid.0, "layer": lid.0, "prop": uid, "expression": e}))?;
-        // (An error takes the nulls away again.)
+        // An expression of a group can count the layers, so the groups are checked again with the
+        // rig in place. (An error takes the nulls away.)
+        check_groups(&info(s, cid, lid, uid, C)?)?;
         let reads = if pi.own_groups.is_some() { groups_read_the_path(s, cid, lid, uid) } else { Some(false) };
         if reads == Some(true) {
             return Err(bad(C, "a transform of a group of that path reads the path itself: the path and the group would read each other"));
@@ -494,7 +501,7 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let warnings: &[&str] = match reads {
         None => &[
-            "the expressions of that path's groups are too slow to check every frame: if one reads the path at some time, the path and the group read each other then",
+            "not every frame of the layer was checked: if an expression of that path's groups reads the path on another one, the path and the group read each other then",
         ],
         Some(_) => &[],
     };
@@ -538,7 +545,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Points Follow Nulls",
             [],
             None,
-            "{layer?, path?|prop?, pins?: [uid | name…]} → a null per vertex (or Position / Advanced puppet pin); the path (pins) follow them (expressions); `warnings` says when a group's expressions are too slow to check that none reads the path",
+            "{layer?, path?|prop?, pins?: [uid | name…]} → a null per vertex (or Position / Advanced puppet pin); the path (pins) follow them (expressions); `warnings` says when the layer has too many frames to check that no group's expression reads the path on one",
             has_layers,
             points_follow_nulls
         ),

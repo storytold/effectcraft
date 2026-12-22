@@ -68,6 +68,11 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     }
     if let Ok(result) = &r {
         app.report_import_errors(id, result);
+        if id == "paths.pointsFollowNulls"
+            && let Some(warning) = result["warnings"][0].as_str()
+        {
+            app.say(ctx, warning.to_string());
+        }
     }
     // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).
     leave_home_if_opened(app, before, r.is_ok());

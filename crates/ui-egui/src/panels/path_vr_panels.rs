@@ -21,12 +21,8 @@ use crate::EffectcraftApp;
 fn run(app: &mut EffectcraftApp, ctx: &egui::Context, actions: Vec<(&str, Value)>) {
     for (id, p) in actions {
         match crate::menus::invoke(app, ctx, id, p) {
-            Ok(r) => {
-                if let Some(w) = r["warnings"][0].as_str() {
-                    app.say(ctx, w.to_string());
-                }
-            }
-            Err(e) => app.say(ctx, e),
+            Ok(_) => {}
+            Err(e) => app.ui.status = e,
         }
     }
 }

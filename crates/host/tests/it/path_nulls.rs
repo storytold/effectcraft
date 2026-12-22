@@ -534,25 +534,38 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
     assert_eq!(nulls.len(), 3, "one null per vertex");
 }
 
-/// A group's expression that cannot be looked at on every frame of a long layer within the scan's
-/// time (none here: the scan has the current frame and the layer's last, and nothing more): the rig
-/// is made and says so. A read from some time on is still found, as the layer's end is looked at
-/// whatever the time.
+/// A layer with more frames than are looked at: the rig is made and says so. A read from some time
+/// on is still found, as the layer's end is looked at first, and so is one that lasts a while.
 #[test]
-fn points_follow_nulls_says_when_it_could_not_check_every_frame() {
-    for (value, found) in [("[50, 10]", false), ("time > 3000 ? [content(1).content(1).path.points()[0][0], 0] : [50, 10]", true)] {
-        let (mut s, l, path) = group_driven_by(value);
-        s.path_cycle_scan = std::time::Duration::ZERO;
+fn points_follow_nulls_says_when_it_did_not_check_every_frame() {
+    let read = "[content(1).content(1).path.points()[0][0], 0]";
+    for (when, seconds, found) in
+        [("false", 3600.0, false), ("false", 30.0, false), ("time > 3000", 3600.0, true), ("time > 1000 && time < 2000", 3600.0, true)]
+    {
+        let (mut s, l, path) = group_driven_by(&format!("{when} ? {read} : [50, 10]"));
         let comp = s.state.active_comp.unwrap();
         let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap();
-        comp.duration = Tick::from_seconds_f64(3600.0);
+        comp.duration = Tick::from_seconds_f64(seconds);
         let (end, shape) = (comp.duration, comp.layers[0].id);
         comp.layer_mut(shape).unwrap().out_point = end;
         let r = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path}));
         if found {
-            assert!(r.unwrap_err().to_string().contains("reads the path"));
+            assert!(r.unwrap_err().to_string().contains("reads the path"), "{when}");
         } else {
-            assert!(r.unwrap()["warnings"][0].as_str().unwrap().contains("too slow to check every frame"));
+            let warned = r.unwrap()["warnings"][0].as_str().is_some_and(|w| w.contains("not every frame"));
+            assert_eq!(warned, seconds > 30.0, "{when}, {seconds} s at 10 frames a second");
         }
     }
+}
+
+/// A group that an expression scales to 0 once the nulls are there would leave them without effect:
+/// refused, as one that is scaled to 0 from the start.
+#[test]
+fn points_follow_nulls_refuses_a_group_its_nulls_would_flatten() {
+    let (mut s, l, path) = group_driven_by("[50, 10]");
+    let scale = format!("{}/transform/scale", path.rsplit_once("/contents/").unwrap().0);
+    s.execute("prop.setExpression", json!({"layer": l, "path": scale, "expression": "thisComp.numLayers > 1 ? [0, 100] : [100, 100]"})).unwrap();
+    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+    assert!(e.contains("scaled to 0"), "{e}");
+    assert_eq!(s.active_comp().unwrap().layers.len(), 1, "no null is left");
 }
