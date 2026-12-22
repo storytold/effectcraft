@@ -3,6 +3,7 @@
 //! moves, and a path that follows its nulls stays where it was (#5261).
 
 use effectcraft_engine::Session;
+use effectcraft_engine::time::Tick;
 use serde_json::{Value, json};
 
 /// A shape layer whose path (a triangle) sits in a group inside another group, every part of their
@@ -494,14 +495,50 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
         let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
         assert!(e.contains("reads the path"), "{text}: {e}");
     }
+    // A text layer's Expression Selector counts, which its size asks for.
+    let (mut s, l, path) = group_driven_by("[50, 10]");
+    let t = s.execute("layer.newText", json!({"text": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.rename", json!({"layer": t, "name": "Text"})).unwrap();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "property": "scale"})).unwrap();
+    s.execute("layer.addTextSelector", json!({"layer": t, "kind": "expression"})).unwrap();
+    let amount = "thisComp.layer(\"Shape\").content(1).content(1).path.points()[0][0]";
+    s.execute("prop.setExpression", json!({"layer": t, "path": "text/animators/#1/selectors/#2/amount", "expression": amount})).unwrap();
+    let position = format!("{}/transform/position", path.rsplit_once("/contents/").unwrap().0);
+    let wide = "[thisComp.layer(\"Text\").sourceRectAtTime(time).width, 0]";
+    s.execute("prop.setExpression", json!({"layer": l, "path": position, "expression": wide})).unwrap();
+    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+    assert!(e.contains("reads the path"), "{e}");
+
     // The rig reads no Opacity, so one that reads the path is no cycle.
     let (mut s, l, path) = group_driven_by("[50, 10]");
     let opacity = format!("{}/transform/opacity", path.rsplit_once("/contents/").unwrap().0);
     let expression = format!("{read}50 + p[0][0] * 0.1");
     s.execute("prop.setExpression", json!({"layer": l, "path": opacity, "expression": expression})).unwrap();
-    s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
+    let rig = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
+    assert_eq!(rig["warnings"], json!([]));
 
     let (mut s, l, path) = group_driven_by("[50 + time * 0, 10]");
     let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
     assert_eq!(nulls.len(), 3, "one null per vertex");
+}
+
+/// A group's expression that is too slow to look at on every frame of a long layer: the rig is made
+/// and says so. A read from some time on is still found, as the layer's end is looked at first.
+#[test]
+fn points_follow_nulls_says_when_it_could_not_check_every_frame() {
+    let slow = "for (var i = 0; i < 300000; i++);\n";
+    for (value, found) in [("[50, 10]", false), ("time > 3000 ? [content(1).content(1).path.points()[0][0], 0] : [50, 10]", true)] {
+        let (mut s, l, path) = group_driven_by(&format!("{slow}{value}"));
+        let comp = s.state.active_comp.unwrap();
+        let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap();
+        comp.duration = Tick::from_seconds_f64(3600.0);
+        let (end, shape) = (comp.duration, comp.layers[0].id);
+        comp.layer_mut(shape).unwrap().out_point = end;
+        let r = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path}));
+        if found {
+            assert!(r.unwrap_err().to_string().contains("reads the path"));
+        } else {
+            assert!(r.unwrap()["warnings"][0].as_str().unwrap().contains("too slow to check every frame"));
+        }
+    }
 }

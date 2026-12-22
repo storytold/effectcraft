@@ -98,28 +98,34 @@ impl ExprHost for Expressions {
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
-        let Some(e) = prop.expr.as_ref().filter(|_| prop.has_expression()) else {
-            let v = prop.value_at(layer.layer_time(ctx.time)).components();
-            return Ok([v.first().copied().unwrap_or(100.0), v.get(1).copied().unwrap_or(100.0), v.get(2).copied().unwrap_or(100.0)]);
-        };
-        let value = prop.value_at(layer.layer_time(ctx.time));
-        let out = evaluate_out(self, ctx, layer, prop, &value, &e.text, TextSelector { index_total: [index as f64 + 1.0, total as f64], value: selector })?;
-        let num = |o: &runtime::Out| match o {
-            runtime::Out::Num(x) => Some(*x),
-            runtime::Out::Bool(b) => Some(if *b { 100.0 } else { 0.0 }),
-            _ => None,
-        };
-        let r = match &out {
-            runtime::Out::Arr(items) => {
-                let g = |i: usize| items.get(i).and_then(num).or_else(|| items.first().and_then(num));
-                [g(0), g(1), g(2)]
-            }
-            o => [num(o); 3],
-        };
-        match r {
-            [Some(a), Some(b), Some(c)] if a.is_finite() && b.is_finite() && c.is_finite() => Ok([a, b, c]),
-            _ => Err("Error: expression selector amount must be a number or an array of numbers".into()),
+        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector)
+    }
+}
+
+/// A text Expression Selector's amount ([`ExprHost::eval_text_selector`]); other properties'
+/// expressions are evaluated through `host`.
+fn text_selector(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Property, index_total: [f64; 2], selector: [f64; 3]) -> Result<[f64; 3], String> {
+    let Some(e) = prop.expr.as_ref().filter(|_| prop.has_expression()) else {
+        let v = prop.value_at(layer.layer_time(ctx.time)).components();
+        return Ok([v.first().copied().unwrap_or(100.0), v.get(1).copied().unwrap_or(100.0), v.get(2).copied().unwrap_or(100.0)]);
+    };
+    let value = prop.value_at(layer.layer_time(ctx.time));
+    let out = evaluate_out(host, ctx, layer, prop, &value, &e.text, TextSelector { index_total, value: selector })?;
+    let num = |o: &runtime::Out| match o {
+        runtime::Out::Num(x) => Some(*x),
+        runtime::Out::Bool(b) => Some(if *b { 100.0 } else { 0.0 }),
+        _ => None,
+    };
+    let r = match &out {
+        runtime::Out::Arr(items) => {
+            let g = |i: usize| items.get(i).and_then(num).or_else(|| items.first().and_then(num));
+            [g(0), g(1), g(2)]
         }
+        o => [num(o); 3],
+    };
+    match r {
+        [Some(a), Some(b), Some(c)] if a.is_finite() && b.is_finite() && c.is_finite() => Ok([a, b, c]),
+        _ => Err("Error: expression selector amount must be a number or an array of numbers".into()),
     }
 }
 
@@ -138,6 +144,10 @@ impl ExprHost for Watch {
             Some(e) => evaluate(self, ctx, layer, prop, value, &e.text),
             None => Ok(value.clone()),
         }
+    }
+
+    fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
+        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector)
     }
 }
 
