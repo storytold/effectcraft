@@ -162,3 +162,27 @@ fn a_project_opened_over_the_window_gets_its_own_and_closed_it_stays_closed() {
     h.run_steps(20);
     assert!(!showing(&h), "and it does not come back while the file is still missing");
 }
+
+/// Find in Folder… that finds nothing (the folder dialog cancelled, or a folder without the files) brings the window
+/// back with the files still listed; Close still dismisses it for good.
+#[test]
+fn a_find_that_finds_nothing_brings_the_window_back() {
+    let (dir, path) = unplugged();
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    // cancelled
+    h.state_mut().hooks.pick_folder = Some(Box::new(|| None::<String>));
+    click(&mut h, "dialog.missingFootage.find");
+    assert!(wait_for(&mut h, 10, showing), "a cancelled folder dialog brings the window back");
+    // a folder with none of the missing files
+    let empty = dir.path().join("Empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let folder = empty.to_string_lossy().into_owned();
+    h.state_mut().hooks.pick_folder = Some(Box::new(move || Some(folder.clone())));
+    click(&mut h, "dialog.missingFootage.find");
+    assert!(wait_for(&mut h, 10, |h| showing(h) && !h.state().session.tasks.iter().any(|t| t.kind == "relink")), "a folder without the files brings it back");
+    assert_eq!(h.state().auto.query("dialog.missingFootage.item.").len(), 1, "with the file still listed");
+    click(&mut h, "dialog.missingFootage.close");
+    h.run_steps(20);
+    assert!(!showing(&h), "Close dismisses it for good");
+}

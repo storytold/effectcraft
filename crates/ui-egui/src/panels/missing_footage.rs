@@ -3,7 +3,7 @@
 //! Reload (`footage.reloadChanged`: look again where the files were), Find in Folder… (`file.relinkFootage`) and
 //! Close. The footage watcher looks again by itself every few seconds, so plugging the drive back in is enough: the
 //! rows of the files found again leave the list, and the window closes when none is left. The window is offered once
-//! per opened project; nothing in the project changes. Proxies that are missing are not listed (the original plays).
+//! per opened project, and comes back after a Find in Folder… that leaves files missing; nothing in the project changes. Proxies that are missing are not listed (the original plays).
 //!
 //! Automation ids: `dialog.missingFootage.item.<id>`, `dialog.missingFootage.reload`, `dialog.missingFootage.find`,
 //! `dialog.missingFootage.close`.
@@ -20,6 +20,9 @@ use effectcraft_engine::project::{FootageKind, ItemKind};
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub offered: Option<u64>,
+    /// Find in Folder… was pressed: the window comes back once the folder dialog and its search are done, if any file
+    /// is still missing (a cancelled dialog, or a folder without them). Only Close and Escape dismiss it for good.
+    pub after_find: bool,
 }
 
 /// The footage items whose own file is missing: id, name and path, in the project's order.
@@ -43,9 +46,19 @@ fn rows(app: &EffectcraftApp) -> Vec<(u64, String, String)> {
 /// offered for a project another one has replaced closes without a word; the new project gets its own offer.
 pub fn offer(app: &mut EffectcraftApp) {
     let epoch = app.session.script_ui.project_epoch;
+    let busy = |app: &EffectcraftApp| {
+        super::precomp::modal_open(app) || app.file_dialogs.any() || app.session.tasks.iter().any(|t| t.kind == "footageCheck" || t.kind == "relink")
+    };
     if app.dialog_state.missing_footage.offered == Some(epoch) {
+        if app.dialog_state.missing_footage.after_find && !busy(app) {
+            app.dialog_state.missing_footage.after_find = false;
+            if app.dialog.is_none() && !rows(app).is_empty() {
+                app.dialog = Some(Dialog::MissingFootage);
+            }
+        }
         return;
     }
+    app.dialog_state.missing_footage.after_find = false;
     if app.dialog == Some(Dialog::MissingFootage) {
         app.dialog = None;
     }
@@ -126,6 +139,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         },
         Some(Answer::Find) => {
             app.dialog = None;
+            app.dialog_state.missing_footage.after_find = true;
             if let Err(e) = crate::menus::invoke(app, ctx, "file.relinkFootage", json!({})) {
                 app.ui.status = e;
             }
