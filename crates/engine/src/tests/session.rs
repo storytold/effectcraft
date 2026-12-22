@@ -965,7 +965,7 @@ fn view_changes_leave_a_project_saved_and_default_views_are_not_written() {
 
 /// A file's views are input like the rest of it. Opening skips the views of an id that names no
 /// comp, and drops a view camera that can't be drawn (a zoom of 0 or below, a coordinate past
-/// 1e30): that view opens at its default camera, while the comp's other views are kept.
+/// 1e6): that view opens at its default camera, while the comp's other views are kept.
 #[test]
 fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
     use effectcraft_project::ItemId;
@@ -1002,9 +1002,11 @@ fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
 /// A view camera whose numbers are all finite can still overflow when it is drawn: the view
 /// matrix's translation is a sum of products (eye and point of interest at 1.7e308 with a down
 /// hint of [1, 1, 0]), and the renderer squares the orthographic scale for a layer that faces the
-/// view, also a view that sees the z = 0 plane edge-on (Left). Opening drops a camera with a
-/// coordinate or scale past 1e30, so those views open at their default cameras, and keeps one at
-/// 1e30 exactly and the orbited Custom View 1.
+/// view, also a view that sees the z = 0 plane edge-on (Left). An orthographic scale of 1e8 is
+/// finite but the renderer then takes a layer's plane for edge-on and draws nothing. Opening drops
+/// a camera with a coordinate past 1e6 or an orthographic scale past 1e3, so those views open at
+/// their default cameras, and keeps one at 1e3 exactly, with which the layer is drawn, and the
+/// orbited Custom View 1.
 #[test]
 fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
@@ -1020,10 +1022,12 @@ fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
         (View3D::Custom3, ViewCam { zoom: 1e200, ortho: true, ..orbited }),
         (View3D::Left, ViewCam { zoom: 1e200, ..left }),
         (View3D::Right, ViewCam { zoom: 1e31, ..default_view_cam(View3D::Right, 640.0, 360.0) }),
+        (View3D::Back, ViewCam { zoom: 1e8, ..default_view_cam(View3D::Back, 640.0, 360.0) }),
+        (View3D::Bottom, ViewCam { zoom: 1e3 + 1.0, ..default_view_cam(View3D::Bottom, 640.0, 360.0) }),
     ];
-    let at_the_limit = ViewCam { zoom: 1e30, ..default_view_cam(View3D::Top, 640.0, 360.0) };
+    let at_the_limit = ViewCam { zoom: 1e3, ..default_view_cam(View3D::Front, 640.0, 360.0) };
     let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    for (view, cam) in broken.iter().chain([&(View3D::Top, at_the_limit)]) {
+    for (view, cam) in broken.iter().chain([&(View3D::Front, at_the_limit)]) {
         let view = serde_json::to_value(view).unwrap();
         file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = serde_json::to_value(cam).unwrap();
     }
@@ -1033,10 +1037,14 @@ fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     s2.execute("file.open", json!({"path": path})).unwrap();
     let views = &s2.state.views3d[&cid];
     assert_eq!(views.cam(View3D::Custom1, 640.0, 360.0), orbited, "a view camera that can be drawn is kept");
-    assert_eq!(views.cam(View3D::Top, 640.0, 360.0), at_the_limit, "a scale at the limit is kept");
+    assert_eq!(views.cam(View3D::Front, 640.0, 360.0), at_the_limit, "a scale at the limit is kept");
     for (view, _) in broken {
         assert_eq!(views.cam(view, 640.0, 360.0), default_view_cam(view, 640.0, 360.0), "{view:?} opens at its default camera");
     }
+    // The kept camera shows the layer: the solid fills the frame, so its centre is red.
+    let opts = effectcraft_render::RenderOpts { view: Some(at_the_limit.state()), ..Default::default() };
+    let frame = effectcraft_render::Renderer::new(&s2.project, &effectcraft_render::NoFootage, opts).comp_frame(cid, effectcraft_time::Tick::ZERO);
+    assert!(frame.get(320, 180)[3] > 0.0, "the layer is drawn through a view camera at the scale limit");
     let _ = std::fs::remove_dir_all(dir);
 }
 
