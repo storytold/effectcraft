@@ -9,11 +9,19 @@ use effectcraft_project::{Layer, MaskMode, PropGroup, Uid};
 use serde_json::{Value, json};
 
 use super::paint::pt;
-use super::{CommandSpec, b_p, bad, fit, has_comp, has_layers, layer_mut, layer_p, merge_p, resolve_layer, str_p, uint_fit, uint_p};
+use super::{CommandSpec, b_p, bad, fit, has_comp, has_layers, layer_mut, layer_p, merge_p, resolve_layer, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, VertexRef, cmd};
 
 fn pts(v: Option<&Value>) -> Vec<[f64; 2]> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(|p| pt(Some(p))).collect()).unwrap_or_default()
+}
+
+/// The `mode` parameter, `None` when it is not given. A name that is no mask mode is refused: read as
+/// not given, a typo would report success (#5437).
+pub(super) fn mode_p(p: &Value, cmd: &str) -> Result<Option<MaskMode>> {
+    let Some(v) = p.get("mode").filter(|v| !v.is_null()) else { return Ok(None) };
+    let mode = v.as_str().and_then(MaskMode::from_name);
+    mode.map(Some).ok_or_else(|| bad(cmd, format!("unknown mode {v}; one of {}", MaskMode::ALL.map(MaskMode::label).join(", "))))
 }
 
 /// Index of a mask group by uid, `"@uid"` (that uid and nothing else), 1-based index or name.
@@ -159,7 +167,7 @@ fn new_mask(s: &mut Session, p: &Value) -> Result<Value> {
     ins.resize(n, [0.0; 2]);
     outs.resize(n, [0.0; 2]);
     let path = ShapePath { vertices: v, in_tangents: ins, out_tangents: outs, closed: b_p(p, "closed").unwrap_or(false), feather: Vec::new() };
-    let mode = str_p(p, "mode").and_then(MaskMode::from_name).unwrap_or(MaskMode::Add);
+    let mode = mode_p(p, "mask.new")?.unwrap_or(MaskMode::Add);
     let cycle = s.prefs.appearance.cycle_mask_colors;
     let uid = s.edit("New Mask", None, |proj, st| {
         let mut next = proj.next_id;

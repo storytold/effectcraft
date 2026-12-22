@@ -35,7 +35,7 @@ pub(super) fn add_mask(s: &mut Session, p: &Value) -> Result<Value> {
     if radius.is_some() && !matches!(shape, "rounded" | "roundedRect") {
         return Err(bad("layer.addMask", "`roundness` only applies to shapes `rounded` and `roundedRect`"));
     }
-    let mode = str_p(p, "mode").and_then(MaskMode::from_name).unwrap_or(MaskMode::Add);
+    let mode = crate::cmd::mask::mode_p(p, "layer.addMask")?.unwrap_or(MaskMode::Add);
     let cycle = s.prefs.appearance.cycle_mask_colors;
     let uid = s.edit("New Mask", None, |proj, _| {
         let mut next = proj.next_id;
@@ -58,7 +58,7 @@ pub(super) fn add_mask(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn mask_props(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, "layer.setMask")?;
     let target = p.get("mask").cloned().unwrap_or(json!(1));
-    let mode = str_p(p, "mode").and_then(MaskMode::from_name);
+    let mode = crate::cmd::mask::mode_p(p, "layer.setMask")?;
     let inverted = b_p(p, "inverted");
     s.edit("Mask Settings", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
