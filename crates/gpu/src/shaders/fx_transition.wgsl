@@ -154,6 +154,39 @@ fn ftr_plane(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out, p, vec4<f32>(v, 0.0, 0.0, 0.0));
 }
 
+// One box pass (raster::blur) of a plane along rows (u[0].x = 1) or columns, of radius u[0].y, with
+// repeated edges. The values under the box are added up as whole numbers of u[0].z bits, so the mean
+// depends on nothing else: `box_pass`'s running sums keep a rounding error of what they have passed,
+// and any sum of floats one of the order it adds in.
+@compute @workgroup_size(16, 16)
+fn ftr_box(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = vec2<i32>(gid.xy);
+    if (!ftr_inside(p)) {
+        return;
+    }
+    let along = select(vec2<i32>(0, 1), vec2<i32>(1, 0), P.u[0].x != 0u);
+    let radius = i32(P.u[0].y);
+    var top = 0.0;
+    for (var i = -radius; i <= radius; i++) {
+        let q = p + along * i;
+        top = max(top, abs(tex_get_clamped(src, q.x, q.y).x));
+    }
+    // The largest value takes all bits. Powers of two are made from their bits, and scaling by one is exact.
+    let bits = i32(P.u[0].z);
+    let exponent = i32(bitcast<u32>(top) >> 23u);
+    var sum = 0;
+    var unit = 0.0;
+    if (exponent > bits) {
+        unit = bitcast<f32>(u32(exponent + 1 - bits) << 23u);
+        let per_unit = bitcast<f32>(u32(253 + bits - exponent) << 23u);
+        for (var i = -radius; i <= radius; i++) {
+            let q = p + along * i;
+            sum += i32(round(tex_get_clamped(src, q.x, q.y).x * per_unit));
+        }
+    }
+    textureStore(out, p, vec4<f32>(f32(sum) * unit / f32(2 * radius + 1), 0.0, 0.0, 0.0));
+}
+
 // src × aux.x (Image::mul_mask).
 @compute @workgroup_size(16, 16)
 fn ftr_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -794,7 +827,8 @@ fn ftr_spot(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn ftr_env_uv(mapping: u32, r: vec3<f32>) -> vec2<f32> {
     if (mapping == 1u) {
         let m = 2.0 * max(sqrt(r.x * r.x + r.y * r.y + (r.z + 1.0) * (r.z + 1.0)), 1e-9);
-        return vec2<f32>(0.5 + r.x / m, 0.5 + r.y / m);
+        // On the rim `u` can round to 1 or to just below 0, and would wrap to the opposite edge.
+        return vec2<f32>(clamp(0.5 + r.x / m, 0.0, 0.99999994), 0.5 + r.y / m);
     }
     if (mapping == 2u) {
         let ax = abs(r.x);
