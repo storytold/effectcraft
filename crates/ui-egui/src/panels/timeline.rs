@@ -7057,7 +7057,8 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let lr = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 14.0));
         let label = if levels { "Link Channels" } else { "Constrain Proportions" };
         let resp = ui.interact(lr, egui::Id::unique(("tl-link", uid)), Sense::click()).on_hover_text(crate::i18n::tr(label));
-        icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
+        // The text accent: the fill accent can be too dark for a mark on a selected row (Charcoal).
+        icons::paint(p, lr, Icon::Link, if linked { t.accent_text } else { t.text_faint });
         app.auto.add(&format!("timeline.prop.{uid}.link"), lr, label);
         if resp.clicked() {
             app.ui.timeline.toggle_link(uid, !size);

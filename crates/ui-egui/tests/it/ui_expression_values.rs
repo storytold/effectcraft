@@ -217,8 +217,30 @@ fn is_on_fill(h: &Harness<'_, EffectcraftApp>, at: Pos2, fill: Color32) -> bool 
     h.output().shapes.iter().any(|c| walk(&c.shape, at, fill))
 }
 
+/// The colours of the lines painted inside `area` in the last frame (an icon's strokes).
+fn line_colors(h: &Harness<'_, EffectcraftApp>, area: Rect) -> Vec<Color32> {
+    fn walk(s: &Shape, area: Rect, out: &mut Vec<Color32>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, area, out)),
+            Shape::LineSegment { points, stroke } if points.iter().all(|p| area.contains(*p)) => out.push(stroke.color),
+            Shape::Path(p) if p.points.iter().all(|p| area.contains(*p)) => {
+                if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                    out.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for c in &h.output().shapes {
+        walk(&c.shape, area, &mut out);
+    }
+    out
+}
+
 /// Charcoal: the names and values the Timeline paints on a selected property's row, ordinary and
-/// expression-driven, resting and hovered, have 4.5:1 contrast on that row's fill.
+/// expression-driven, resting and hovered, have 4.5:1 contrast on that row's fill; the linked
+/// Constrain Proportions icon has 3:1.
 #[test]
 fn charcoal_selected_property_rows_are_readable() {
     let (mut h, ids) = setup();
@@ -240,6 +262,43 @@ fn charcoal_selected_property_rows_are_readable() {
                     let ratio = contrast_ratio(color, selected);
                     assert!(ratio >= 4.5, "@{} {what} {text:?}, pointer at {at:?}: {color:?} is {ratio:.2}:1 on the selected row", c.uid);
                 }
+            }
+        }
+    }
+    let link = rect_of(&h, &format!("{TIMELINE}.{}.link", ids.scale.uid));
+    assert!(is_on_fill(&h, link.center(), selected), "the link icon is on the selected row's fill");
+    let strokes = line_colors(&h, link);
+    assert!(!strokes.is_empty(), "the link icon is shown");
+    for color in strokes {
+        let ratio = contrast_ratio(color, selected);
+        assert!(ratio >= 3.0, "linked Constrain Proportions: {color:?} is {ratio:.2}:1 on the selected row");
+    }
+}
+
+/// Charcoal: the In, Out and Duration timecodes of a selected layer's row, resting and hovered,
+/// have 4.5:1 contrast on that row's fill.
+#[test]
+fn charcoal_selected_layer_timecodes_are_readable() {
+    let (mut h, ids) = setup();
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let ctx = h.ctx.clone();
+    for column in ["in", "out", "duration"] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": column, "visible": true})).unwrap();
+        // Wide enough for the whole timecode, which `texts` needs.
+        h.state_mut().ui.timeline.column_widths.insert(column.into(), 100.0);
+    }
+    h.run_steps(3);
+    let selected = h.state().tokens.row_selected;
+    for column in ["in", "out", "duration"] {
+        let cell = rect_of(&h, &format!("timeline.layer.{}.{column}", ids.layer));
+        for at in [pos2(5.0, 5.0), cell.center()] {
+            hover(&mut h, at);
+            assert!(is_on_fill(&h, cell.center(), selected), "{column}: on the selected row's fill");
+            let shown = texts(&h, cell);
+            assert!(!shown.is_empty(), "{column}: a timecode is shown");
+            for (text, color) in shown {
+                let ratio = contrast_ratio(color, selected);
+                assert!(ratio >= 4.5, "{column} {text:?}, pointer at {at:?}: {color:?} is {ratio:.2}:1 on the selected row");
             }
         }
     }

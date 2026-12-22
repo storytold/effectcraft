@@ -248,7 +248,7 @@ impl Tokens {
                 keyframe: Color32::from_rgb(0xc6, 0xc6, 0xc6),
                 keyframe_selected: Color32::from_rgb(0x56, 0xa0, 0xff),
                 pasteboard: Color32::from_rgb(0x1b, 0x1b, 0x1b),
-                timecode: Color32::from_rgb(0x56, 0xa0, 0xff),
+                timecode: Color32::from_rgb(0x6a, 0xac, 0xff),
                 fx_header: Color32::from_rgb(0x26, 0x26, 0x26),
                 fx_header_active: Color32::from_rgb(0x1c, 0x2b, 0x47),
                 tl_graph_selected: Color32::from_rgb(0x29, 0x29, 0x29),
@@ -932,11 +932,11 @@ mod tests {
         }
         assert!(levels.windows(2).all(|w| w[0] != w[1]), "the three text levels differ");
         assert_ne!(t.app_bg, t.panel_bg, "panel gaps are darker than the panels");
-        // Text drawn in the accent colour (links, Reset, Change Renderer…, hovered values) and the
-        // scrubbable values are readable on the panel, on both row greys and on a selected row (a
+        // Text drawn in the accent colour (links, Reset, Change Renderer…, hovered values), the
+        // scrubbable values and the timecodes are readable on the panel, on both row greys and on a selected row (a
         // selected layer's or item's row draws them too), resting and hovered; so are the three text
         // levels on a selected row. White text stays readable on the accent fill.
-        let colored = [("accent text", t.accent_text), ("hovered accent text", t.accent_text_hover), ("value text", t.hot_text)];
+        let colored = [("accent text", t.accent_text), ("hovered accent text", t.accent_text_hover), ("value text", t.hot_text), ("timecodes", t.timecode)];
         for (name, fg) in colored {
             for bg in [t.panel_bg, t.row, t.row_alt, t.row_selected] {
                 assert!(contrast_ratio(fg, bg) >= 4.5, "{name} {fg:?} on {bg:?}");
