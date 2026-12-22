@@ -121,6 +121,13 @@ fn shift_click_selects_the_shape_items_between() {
     assert_eq!(picked(&h), [4, 3, 2], "upwards too, the clicked one last");
     click(&mut h, items[0], Modifiers::COMMAND);
     assert_eq!(picked(&h), [4, 3, 2, 0], "Cmd/Ctrl adds one");
+    click(&mut h, items[0], Modifiers::NONE);
+    click(&mut h, items[3], Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(picked(&h), [0, 3], "with Shift held too");
+    h.state_mut().session.state.selected_props.clear();
+    h.step();
+    click(&mut h, items[3], Modifiers::SHIFT);
+    assert_eq!(picked(&h), [3], "Shift-click with nothing selected beside the item adds it alone");
 
     h.state_mut().ui.timeline.search = "Wheel".into();
     h.run_steps(3);
