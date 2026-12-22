@@ -785,12 +785,13 @@ fn preferences_report_the_file_access_setting() {
     let mut s = session();
     let read = "var p = app.preferences; [p.getPrefAsLong('Main Pref Section', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY'), \
                 p.getPrefAsBool('Main Pref Section v2', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY'), \
-                p.havePref('Main Pref Section', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY')]";
-    let off = ok(&mut s, read).result;
+                p.havePref('Main Pref Section', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY'), \
+                p.getPrefAsString('Main Pref Section', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY'), \
+                p.getPrefAsFloat('Main Pref Section v2', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY')]";
+    // Turned off, the setting still exists: it reads as false, not as unset.
+    assert_eq!(ok(&mut s, read).result, json!([0, false, true, "0", 0]));
     s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
-    let on = ok(&mut s, read).result;
-    assert_ne!(off, on);
-    assert_eq!(on, json!([1, true, true]));
+    assert_eq!(ok(&mut s, read).result, json!([1, true, true, "1", 1]));
     // Unknown keys stay unset, and a script can't save its way to access.
     assert_eq!(ok(&mut s, "app.preferences.havePref('Main Pref Section', 'constructor')").result, json!(false));
     s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": false})).unwrap();
