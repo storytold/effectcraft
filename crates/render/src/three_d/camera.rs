@@ -297,10 +297,16 @@ fn sampled_tangent(ctx: &EvalCtx, layer: &Layer, pos: &dyn Fn(effectcraft_time::
 
 /// Auto-Orient ▸ Orient Along Path for 2D layers: extra Z rotation in degrees.
 pub fn auto_orient_2d(ctx: &EvalCtx, layer: &Layer) -> f64 {
+    path_heading(ctx, layer).unwrap_or(0.0)
+}
+
+/// The direction in degrees that Orient Along Path turns a 2D layer to. `None` for a layer
+/// without that option and for one that doesn't move.
+pub fn path_heading(ctx: &EvalCtx, layer: &Layer) -> Option<f64> {
     if layer.auto_orient != AutoOrient::AlongPath {
-        return 0.0;
+        return None;
     }
-    path_tangent(ctx, layer).map(|t| t.y.atan2(t.x).to_degrees()).unwrap_or(0.0)
+    path_tangent(ctx, layer).map(|t| t.y.atan2(t.x).to_degrees())
 }
 
 /// The most camera-facing layers whose parents are evaluated inside one another.

@@ -679,3 +679,197 @@ fn parenting_to_a_parent_of_other_proportions_keeps_an_eased_scale_at_quarter_ti
         assert!(error < 1e-8, "at {t:?}: {error}");
     }
 }
+
+const QUARTERS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+/// Keys with the same speed on both sides of each.
+fn paced(s: &mut Session, layer: u64, path: &str, keys: &[(f64, Value)], speed: f64) {
+    for (time, value) in keys {
+        command(s, "prop.addKey", json!({"layer":layer,"path":path,"time":time,"value":value}));
+    }
+    let uid = command(s, "prop.get", json!({"layer":layer,"path":path}))["uid"].clone();
+    let selected: Vec<Value> = keys.iter().map(|(time, _)| json!({"layer":layer,"prop":uid,"time":time})).collect();
+    command(s, "keys.select", json!({"keys":selected}));
+    command(s, "keys.velocity", json!({"inSpeed":speed,"inInfluence":40.0,"outSpeed":speed,"outInfluence":40.0}));
+}
+
+/// Straight lines between the Position keys at `times`.
+fn straight(s: &mut Session, layer: u64, times: &[f64]) {
+    for time in times {
+        command(s, "keys.setSpatialTangents", json!({"layer":layer,"path":"transform/position","time":time,"in":[0, 0, 0],"out":[0, 0, 0]}));
+    }
+}
+
+/// Position keys with a path that is bent between them.
+fn bent(s: &mut Session, layer: u64) {
+    paced(s, layer, "transform/position", &[(0.0, json!([14.0, 30.0, 0.0])), (1.0, json!([50.0, 30.0, 0.0]))], 10.0);
+    command(s, "keys.setSpatialTangents", json!({"layer":layer,"path":"transform/position","time":0.0,"out":[6.0, -24.0, 0.0]}));
+    command(s, "keys.setSpatialTangents", json!({"layer":layer,"path":"transform/position","time":1.0,"in":[-6.0, -24.0, 0.0]}));
+}
+
+/// Separate X and Y Position, each with keys of its own speed.
+fn separate(s: &mut Session, layer: u64) {
+    command(s, "prop.separateDimensions", json!({"layer":layer}));
+    paced(s, layer, "transform/positionX", &[(0.0, json!(14.0)), (1.0, json!(50.0))], 10.0);
+    paced(s, layer, "transform/positionY", &[(0.0, json!(12.0)), (1.0, json!(36.0))], 60.0);
+}
+
+fn along_its_path(s: &mut Session, layer: u64) {
+    command(s, "layer.autoOrient", json!({"layers":[layer],"mode":"alongPath"}));
+}
+
+#[test]
+fn parenting_keeps_the_picture_of_a_moving_layer_at_every_time() {
+    let (flat, deep) = (false, true);
+    let turned = ("rotation", json!(30.0));
+    let (half, half_deep) = (("scale", json!([50.0, 50.0])), ("scale", json!([50.0, 50.0, 50.0])));
+    let flipped = ("scale", json!([-100.0, 100.0]));
+    let cases: [(&str, bool, Vec<(&str, Value)>, fn(&mut Session, u64)); 10] = [
+        ("a bent path", flat, vec![half.clone(), turned.clone()], bent),
+        ("Position keys with a speed, under other proportions", flat, vec![("scale", json!([50.0, 80.0]))], |s, c| {
+            // Two straight parts, the first mostly level and the second mostly upright.
+            paced(s, c, "transform/position", &[(0.0, json!([14.0, 12.0])), (0.4, json!([44.0, 16.0])), (1.0, json!([50.0, 36.0]))], 10.0);
+            straight(s, c, &[0.0, 0.4, 1.0]);
+        }),
+        ("Scale keys with a speed", flat, vec![half.clone()], |s, c| {
+            paced(s, c, "transform/scale", &[(0.0, json!([50.0, 50.0])), (1.0, json!([200.0, 200.0]))], 30.0);
+        }),
+        ("Rotation keys with a speed, under a flipped parent", flat, vec![flipped.clone(), turned.clone()], |s, c| {
+            paced(s, c, "transform/rotation", &[(0.0, json!(20.0)), (1.0, json!(110.0))], 30.0);
+        }),
+        ("separate X and Y Position, under other proportions", flat, vec![("scale", json!([50.0, 80.0]))], separate),
+        ("separate X and Y Position in 3D", deep, vec![half_deep], separate),
+        ("along a bent path", flat, vec![half, turned.clone()], |s, c| {
+            bent(s, c);
+            along_its_path(s, c);
+        }),
+        ("turned against a bent path, under a flipped parent", flat, vec![flipped, turned], |s, c| {
+            bent(s, c);
+            along_its_path(s, c);
+            set(s, c, "transform/rotation", json!(20.0));
+        }),
+        ("along a bent path in 3D, under other proportions", deep, vec![("scale", json!([50.0, 50.0, 100.0]))], |s, c| {
+            bent(s, c);
+            along_its_path(s, c);
+        }),
+        ("along a bent path in 3D, under a flipped parent", deep, vec![("scale", json!([-100.0, 100.0, 100.0]))], |s, c| {
+            bent(s, c);
+            along_its_path(s, c);
+        }),
+    ];
+    for (name, three, parent_values, animate) in cases {
+        let (mut s, p, c) = mixed((three, &parent_values), (three, &[]));
+        animate(&mut s, c);
+        let picture = |s: &Session| QUARTERS.map(|t| cpu(s, Tick::from_seconds_f64(t)));
+        let before = picture(&s);
+        before.iter().for_each(finite_visible);
+        let worst = |s: &Session| before.iter().zip(&picture(s)).map(|(a, b)| diff(a, b)).fold(0.0, f32::max);
+        parent(&mut s, c, Some(p), true);
+        let linked = worst(&s);
+        parent(&mut s, c, None, true);
+        let unlinked = worst(&s);
+        assert!(linked < 1e-4 && unlinked < 1e-4, "{name}: pixels differ by {linked} once linked, by {unlinked} once unlinked again");
+    }
+}
+
+/// The outer sides of the first and the last key have no part of the path to measure yet.
+#[test]
+fn parenting_scales_the_speeds_at_both_ends_of_a_path() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 50.0]))]), (false, &[]));
+    bent(&mut s, c);
+    parent(&mut s, c, Some(p), true);
+    let position = s.active_comp().unwrap().layer(LayerId(c)).unwrap().props.prop("transform/position").unwrap();
+    let speeds: Vec<f64> = position.keys.iter().flat_map(|key| key.in_ease.iter().chain(&key.out_ease)).map(|ease| ease.speed).collect();
+    assert!(!speeds.is_empty() && speeds.iter().all(|speed| (speed - 20.0).abs() < 1e-9), "{speeds:?}");
+}
+
+/// A muted key is no part of the path, so the part that the layer does cover gives the speed.
+#[test]
+fn parenting_scales_speeds_by_the_path_without_its_muted_keys() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 100.0]))]), (false, &[]));
+    paced(&mut s, c, "transform/position", &[(0.0, json!([0.0, 0.0])), (0.5, json!([0.0, 40.0])), (1.0, json!([40.0, 0.0]))], 10.0);
+    straight(&mut s, c, &[0.0, 0.5, 1.0]);
+    let uid = command(&mut s, "prop.get", json!({"layer":c,"path":"transform/position"}))["uid"].clone();
+    command(&mut s, "keys.select", json!({"keys":[{"layer":c,"prop":uid,"time":0.5}]}));
+    command(&mut s, "keys.setMuted", json!({}));
+    parent(&mut s, c, Some(p), true);
+    let position = s.active_comp().unwrap().layer(LayerId(c)).unwrap().props.prop("transform/position").unwrap();
+    let speeds = [&position.keys[0].out_ease, &position.keys[2].in_ease].map(|side| side[0].speed);
+    assert!(speeds.iter().all(|speed| (speed - 20.0).abs() < 1e-9), "{speeds:?}");
+}
+
+/// Under a parent turned by 90° each axis follows the other one, which can be eased another way.
+#[test]
+fn separate_axes_keep_their_eases_through_a_turned_parent() {
+    let (mut s, p, c) = mixed((false, &[("rotation", json!(90.0))]), (false, &[]));
+    separate(&mut s, c);
+    let eases = |s: &Session| {
+        let tr = s.active_comp().unwrap().layer(LayerId(c)).unwrap().transform().unwrap().clone();
+        ["positionX", "positionY"].map(|axis| tr.get(axis).unwrap().keys.iter().map(|key| (key.in_ease.clone(), key.out_ease.clone())).collect::<Vec<_>>())
+    };
+    let authored = eases(&s);
+    parent(&mut s, c, Some(p), true);
+    parent(&mut s, c, None, true);
+    assert_eq!(eases(&s), authored);
+}
+
+#[test]
+fn parenting_keeps_the_number_of_turns_of_a_layer() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 50.0])), ("rotation", json!(30.0))]), (false, &[("rotation", json!(750.0))]));
+    parent(&mut s, c, Some(p), true);
+    let rotation = command(&mut s, "prop.get", json!({"layer":c,"path":"transform/rotation"}))["value"].as_f64().unwrap();
+    assert!((rotation - 720.0).abs() < 1e-9, "{rotation}");
+}
+
+/// Width and height change places for a layer turned by 90°.
+#[test]
+fn parenting_a_layer_turned_by_a_right_angle_keeps_its_proportions() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 80.0]))]), (false, &[("rotation", json!(90.0))]));
+    let before = cpu(&s, Tick::ZERO);
+    finite_visible(&before);
+    parent(&mut s, c, Some(p), true);
+    assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 2e-5);
+}
+
+/// A parent of other proportions skews a layer turned against it, which no Rotation and Scale can
+/// say. The layer still isn't turned to the other side.
+#[test]
+fn a_flipped_parent_that_skews_a_layer_leaves_it_turned_the_same_way() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([-50.0, 80.0]))]), (false, &[("rotation", json!(20.0))]));
+    parent(&mut s, c, Some(p), true);
+    let m = world(&s, c, Tick::ZERO);
+    let (x, y) = (m.apply_vec(vec3(1.0, 0.0, 0.0)), m.apply_vec(vec3(0.0, 1.0, 0.0)));
+    let turned = [x.y.atan2(x.x), (-y.x).atan2(y.y)].map(f64::to_degrees);
+    assert!(turned.iter().all(|degrees| (10.0..35.0).contains(degrees)), "{turned:?}");
+}
+
+/// Linking and unlinking cancel out there too, whatever the current time is.
+#[test]
+fn unparenting_a_skewed_layer_at_another_time_restores_its_keys() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([-50.0, 80.0])), ("rotation", json!(30.0))]), (false, &[]));
+    paced(&mut s, c, "transform/rotation", &[(0.0, json!(20.0)), (1.0, json!(110.0))], 30.0);
+    let values = |s: &Session| {
+        let tr = s.active_comp().unwrap().layer(LayerId(c)).unwrap().transform().unwrap().clone();
+        ["position", "rotation", "scale"].map(|name| {
+            let pr = tr.get(name).unwrap();
+            std::iter::once(&pr.value).chain(pr.keys.iter().map(|key| &key.value)).flat_map(|value| value.as_vec3()).collect::<Vec<_>>()
+        })
+    };
+    let authored = values(&s);
+    parent(&mut s, c, Some(p), true);
+    command(&mut s, "time.set", json!({"time":1.0}));
+    parent(&mut s, c, None, true);
+    for (a, b) in authored.iter().flatten().zip(values(&s).iter().flatten()) {
+        assert!((a - b).abs() < 1e-9, "{authored:?} became {:?}", values(&s));
+    }
+}
+
+#[test]
+fn a_layer_along_its_path_still_points_along_it_under_a_parent_that_skews_it() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 80.0])), ("rotation", json!(30.0))]), (false, &[]));
+    paced(&mut s, c, "transform/position", &[(0.0, json!([14.0, 12.0])), (1.0, json!([50.0, 36.0]))], 10.0);
+    along_its_path(&mut s, c);
+    parent(&mut s, c, Some(p), true);
+    let x = world(&s, c, Tick::from_seconds_f64(0.5)).apply_vec(vec3(1.0, 0.0, 0.0));
+    assert!((x.y / x.x - 24.0 / 36.0).abs() < 1e-6, "{x:?}");
+}
