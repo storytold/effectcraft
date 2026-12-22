@@ -534,6 +534,52 @@ fn synced_time_reaches_a_nested_final_partial_frame() {
     assert_eq!(s.time_of(effectcraft_project::ItemId(inner)), effectcraft_time::Tick::from_seconds_f64(2.0));
 }
 
+/// Taking back noted time changes: the comps they moved go back, within their duration, and one
+/// given another time since, or never moved by them, keeps its own.
+#[test]
+fn noted_time_changes_go_back_without_touching_other_times() {
+    let at = effectcraft_time::Tick::from_seconds_f64;
+    let mut s = Session::default();
+    let comp = |s: &mut Session, name: &str| {
+        let r = s.execute("comp.new", json!({"name": name, "duration": 4, "frameRate": 10})).unwrap();
+        effectcraft_project::ItemId(r["comp"].as_u64().unwrap())
+    };
+    let (inner, alone, outer) = (comp(&mut s, "Inner"), comp(&mut s, "Alone"), comp(&mut s, "Outer"));
+    s.execute("layer.addItem", json!({"item": inner.0, "time": 0})).unwrap();
+    let times = |s: &Session| [s.time_of(outer), s.time_of(inner), s.time_of(alone)];
+    s.set_time(at(1.0));
+    let mut moved = [(outer, (at(1.0), at(1.0)))].into();
+    s.set_time_noting(at(2.0), &mut moved);
+    // Another comp's time, changed between two of the changes that are noted.
+    s.set_time_of(alone, at(3.0));
+    s.set_time_noting(at(2.5), &mut moved);
+    assert_eq!(times(&s), [at(2.5), at(2.5), at(3.0)]);
+    let noted = s.state.times.clone();
+    s.restore_times(&moved);
+    assert_eq!(times(&s), [at(1.0), at(1.0), at(3.0)]);
+    // One moved since keeps its time.
+    s.state.times = noted;
+    s.state.times.insert(inner, at(0.5));
+    s.restore_times(&moved);
+    assert_eq!(times(&s), [at(1.0), at(0.5), at(3.0)]);
+    // One given a time in between goes back to that.
+    let mut moved = Default::default();
+    s.set_time_noting(at(2.0), &mut moved);
+    s.state.times.insert(inner, at(3.0));
+    s.set_time_noting(at(2.5), &mut moved);
+    s.restore_times(&moved);
+    assert_eq!(times(&s), [at(1.0), at(3.0), at(3.0)]);
+    // Nothing moved it, but it has become shorter.
+    s.set_time(at(3.9));
+    let moved = [(outer, (at(3.9), at(3.9)))].into();
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().duration = at(2.0);
+    s.restore_times(&moved);
+    assert_eq!(s.time_of(outer), at(1.9));
+    // Given the last frame it now has, it keeps that.
+    s.restore_times(&[(outer, (at(1.0), at(3.0)))].into());
+    assert_eq!(s.time_of(outer), at(1.9));
+}
+
 #[test]
 fn default_spatial_interpolation_linear() {
     let mut s = session_with_comp();

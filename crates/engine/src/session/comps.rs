@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
@@ -159,6 +161,33 @@ impl Session {
             // Direct call: this `set_time_of` owns the editor snapshot for both time changes,
             // so a synced move does not take a second snapshot or start a second epoch.
             self.sync_related_times_inner(c, t);
+        }
+        commands::text_edit::after_external_change(self, edited.as_ref());
+    }
+
+    /// [`Session::set_time`], noting in `moved` each comp whose current time this changes: the time
+    /// from before the first change (or the last one it was given in between), and the one now.
+    pub fn set_time_noting(&mut self, t: Tick, moved: &mut BTreeMap<ItemId, (Tick, Tick)>) {
+        let before = self.state.times.clone();
+        self.set_time(t);
+        for (c, now) in &self.state.times {
+            let was = before.get(c).copied().unwrap_or(Tick::ZERO);
+            if was != *now {
+                let from = moved.get(c).filter(|(_, left)| *left == was).map_or(was, |(from, _)| *from);
+                moved.insert(*c, (from, *now));
+            }
+        }
+    }
+
+    /// Take back the changes noted by [`Session::set_time_noting`]: each comp goes back to its time
+    /// from before (to its last frame when it has become shorter), but keeps one it was given since.
+    pub fn restore_times(&mut self, moved: &BTreeMap<ItemId, (Tick, Tick)>) {
+        let edited = commands::text_edit::active_editor_snapshot(self);
+        for (c, (was, left)) in moved {
+            if let Some(comp) = self.project.comp(*c).filter(|_| self.time_of(*c) == *left) {
+                let t = comp_frame_at(comp, *was);
+                self.state.times.insert(*c, t);
+            }
         }
         commands::text_edit::after_external_change(self, edited.as_ref());
     }

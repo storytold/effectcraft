@@ -108,8 +108,22 @@ impl PuppetSource<'_> {
     }
 }
 
-fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
-    s.project.comp(cid)?.layer(lid)?.effects()?.groups().find(|g| puppet::is_puppet(g)).map(|g| g.uid)
+/// The Puppet effect of `lid` the tools work on: the one selected, or holding a selected pin or
+/// property, else the layer's first.
+pub fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
+    let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
+    let selected =
+        |g: &&PropGroup| s.state.selected_props.iter().any(|(l, u)| *l == lid && (g.uid == *u || g.find_group(*u).is_some() || g.find(*u).is_some()));
+    let puppets = || fx.groups().filter(|g| puppet::is_puppet(g));
+    puppets().find(selected).or_else(|| puppets().next()).map(|g| g.uid)
+}
+
+/// The Puppet effect a command works on: the one holding the mesh it names (`mesh`), whatever is
+/// selected, else [`find_puppet`]'s.
+fn puppet_of(s: &Session, cid: ItemId, lid: LayerId, mesh: Option<Uid>) -> Option<Uid> {
+    let holds = |g: &&PropGroup| puppet::is_puppet(g) && mesh.is_some_and(|m| puppet::meshes(g).any(|x| x.uid == m));
+    let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
+    fx.groups().find(holds).map(|g| g.uid).or_else(|| find_puppet(s, cid, lid))
 }
 
 fn snapped(s: &Session, cid: ItemId, p: &Value) -> Result<Tick> {
@@ -165,8 +179,8 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Which mesh: the one under the click (through the current deformation), else a new one.
-    let fx_uid = find_puppet(s, cid, lid);
     let want_mesh = uint_p(p, "mesh")?;
+    let fx_uid = puppet_of(s, cid, lid, want_mesh);
     let new_mesh = p.get("newMesh").and_then(Value::as_bool).unwrap_or(false);
     // (mesh, the pin's rest point, where it is now)
     let mut target: Option<(Uid, [f64; 2], [f64; 2])> = None;
@@ -569,6 +583,9 @@ fn mesh_opts(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(b) = p.get("showMesh").and_then(Value::as_bool) {
         options.show_mesh = b;
     }
+    if let Some(b) = p.get("showPins").and_then(Value::as_bool) {
+        options.show_pins = b;
+    }
     for (k, v) in &fields {
         match *k {
             "density" => options.density = v.clamp(0.0, 100.0),
@@ -590,7 +607,7 @@ fn mesh_opts(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(e) => return Err(e),
     };
-    let fx = find_puppet(s, cid, lid).ok_or_else(|| bad(cmd, "the layer has no Puppet effect (add a pin first)"))?;
+    let fx = puppet_of(s, cid, lid, want).ok_or_else(|| bad(cmd, "the layer has no Puppet effect (add a pin first)"))?;
     let t = snapped(s, cid, p)?;
     let lt = layer_time(s, cid, lid, t)?;
     s.edit("Puppet Mesh", merge_p(p), |proj, st| {
@@ -746,8 +763,12 @@ fn record_pin(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_keys = pos.keys.iter().filter(|k| k.time >= t0 && k.time <= t1).map(|k| crate::KeyRef { layer: lid, prop: puid, time: k.time }).collect();
         Ok(st.selected_keys.len())
     })?;
-    // The current time returns to where recording began.
-    s.state.times.insert(cid, start);
+    // The current time returns to where recording began, or to the last frame of a comp made shorter
+    // since.
+    let edited = super::text_edit::active_editor_snapshot(s);
+    let last = s.project.comp(cid).map_or(start, |c| c.last_frame_time());
+    s.state.times.insert(cid, start.min(last));
+    super::text_edit::after_external_change(s, edited.as_ref());
     let end = fr.tick_of((f0 + nframes).min(end_frame));
     Ok(json!({"keys": n, "start": start.seconds(), "end": end.seconds(), "frames": nframes + 1}))
 }
@@ -900,7 +921,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Mesh Options",
             [],
             None,
-            "{layer?, mesh?: uid, density?, expansion?, triangles?, showMesh?, time?, merge?}",
+            "{layer?, mesh?: uid, density?, expansion?, triangles?, showMesh?, showPins?, time?, merge?}",
             super::always,
             mesh_opts
         ),
@@ -944,6 +965,8 @@ pub struct PuppetOptions {
     pub triangles: f64,
     /// Show the mesh in the viewer.
     pub show_mesh: bool,
+    /// Show the pins in the viewer while a Puppet tool is active. Hidden pins can't be edited there.
+    pub show_pins: bool,
     /// Record Options ▸ Speed (%): 100 plays a recording back at the speed of the drag.
     pub record_speed: f64,
     /// Record Options ▸ Smoothing: removes extraneous keys from recorded motion (0 = a key per
@@ -964,6 +987,7 @@ impl Default for PuppetOptions {
             expansion: d.expansion,
             triangles: d.triangles,
             show_mesh: false,
+            show_pins: true,
             record_speed: 100.0,
             record_smoothing: 10.0,
             record_draft: false,

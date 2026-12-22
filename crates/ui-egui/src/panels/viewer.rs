@@ -240,6 +240,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     let Some(cid) = app.session.active_comp_id() else {
+        // Its comp closed during a recording: nothing below runs to end it.
+        let gid = egui::Id::unique("viewer-gesture");
+        let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
+        drop_puppet_gesture(app, ui, gid, gesture.as_ref());
         empty_state(app, ui, rect);
         return;
     };
@@ -323,7 +327,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     phase_press(app, ui, &ectx, &resp, &mut v);
     if !middle_pan(app, ui, &resp, &v) {
         phase_dragstart(app, ui, &ectx, &resp, &mut v);
+        let state = app.session.history.current_id;
         phase_drag(app, ui, &ectx, &resp, &mut v);
+        if app.session.history.current_id != state {
+            ui.data_mut(|d| d.insert_temp(v.gid, app.session.history.current_id));
+        }
         phase_stopped(app, ui, &ectx, &resp, &mut v);
         phase_clicked(app, &ectx, &resp, &mut v);
         phase_dblclick(app, &ectx, &resp, &mut v);
@@ -958,16 +966,29 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     // Puppet pins and meshes of the selected layers (Puppet tools).
     // The selected layers with a Puppet effect, top of the stack first (the layers the Puppet
     // tools work on).
-    if app.ui.tool.puppet_kind().is_some() {
+    // With both hidden nothing needs them: a press off the pins is refused.
+    let options = &app.session.state.puppet;
+    if app.ui.tool.puppet_kind().is_some() && (options.show_pins || options.show_mesh) {
         let sel_props: Vec<u64> = app.session.state.selected_props.iter().map(|(_, u)| *u).collect();
+        let mut grace = super::puppet_tool::OVERLAY_GRACE;
         for lid in &selected {
-            if let Some(l) = comp.layer(*lid)
-                && let Some(ov) = super::puppet_tool::overlay(app, &ctx, cid, l, time)
-            {
-                let hover = ui.input(|i| i.pointer.hover_pos());
-                pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, app.session.state.puppet.show_mesh, &sel_props, hover));
-                puppet_layers.push((l, ov));
+            let Some(l) = comp.layer(*lid) else { continue };
+            let edited = effectcraft_engine::commands::puppet::find_puppet(&app.session, cid, *lid);
+            // A press is judged by the mesh of the effect it edits, not by another's. While only
+            // another's is ready, the layer still counts, by its art alone.
+            let mut judged = None;
+            for fx in super::puppet_tool::effects(l) {
+                if let Some(ov) = super::puppet_tool::overlay(app, &ctx, cid, l, fx, time, &mut grace) {
+                    let hover = ui.input(|i| i.pointer.hover_pos());
+                    pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, &app.session.state.puppet, &sel_props, hover));
+                    if edited == Some(fx.uid) {
+                        judged = Some(ov);
+                    } else {
+                        judged.get_or_insert_default();
+                    }
+                }
             }
+            puppet_layers.extend(judged.map(|ov| (l, ov)));
         }
         puppet_layers.sort_by_key(|(l, _)| comp.index_of(l.id));
         for h in &pin_hits {
@@ -1308,6 +1329,10 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
     if ui.input(|i| i.pointer.primary_pressed()) {
+        // A recording still stored at a new press is one whose release the viewer missed.
+        if matches!(ui.data(|d| d.get_temp(v.gid)), Some(Gesture::PuppetRecord { .. })) {
+            end_gesture(app, ui, v.gid);
+        }
         ui.data_mut(|d| d.remove::<pen::PenAction>(pen::action_id()));
         pen::disarm(&ctx);
     }
@@ -1336,6 +1361,32 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     v.text_owns = text_owns;
 }
 
+/// The project (`ScriptUi::project_epoch`) and the comp the gesture in progress began in: another
+/// project, or another comp of this one, can have layers and pins with the same ids.
+type GestureOrigin = (u64, Option<effectcraft_project::ItemId>);
+
+/// Whether the history state the last step of the gesture in progress left (`History::current_id`)
+/// was undone: a pin added after that can have the id of the one that is dragged.
+fn gesture_state_undone(app: &EffectcraftApp, ui: &egui::Ui, gid: egui::Id) -> bool {
+    let history = &app.session.history;
+    let left: Option<u64> = ui.data(|d| d.get_temp(gid));
+    // Not on the working line alone tells nothing: the undo levels can have pushed it out.
+    let mut undone = history.redo.iter().chain(history.branches.iter().flat_map(|b| &b.steps));
+    left.is_some_and(|id| undone.any(|(_, state)| history.id_of(state) == id))
+}
+
+/// Forget the gesture in progress. The current times a recording ran along with go back, whether it
+/// was recorded, refused or dropped, but not in another project opened since.
+fn end_gesture(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id) {
+    let origin: Option<GestureOrigin> = ui.data(|d| d.get_temp(gid));
+    if let Some(Gesture::PuppetRecord { moved, .. }) = ui.data(|d| d.get_temp(gid))
+        && origin.is_some_and(|(project, _)| project == app.session.script_ui.project_epoch)
+    {
+        app.session.restore_times(&moved);
+    }
+    ui.data_mut(|d| d.remove::<Gesture>(gid));
+}
+
 /// A middle-drag pans with any tool and doesn't enter the gesture phases, so nothing else can
 /// happen under it (#2854). A left-button gesture already running keeps going until it ends.
 fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v: &Vw<'_>) -> bool {
@@ -1344,7 +1395,7 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
         return false;
     }
     // No left button: a stored gesture is one whose release the viewer missed.
-    ui.data_mut(|d| d.remove::<Gesture>(v.gid));
+    end_gesture(app, ui, v.gid);
     crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Middle);
     // Movement from before the press (in its frame) is not part of the drag.
     let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { egui::Vec2::ZERO } else { i.pointer.delta() });
@@ -1437,6 +1488,44 @@ fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, pre
 fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
+}
+
+/// A Puppet tool drag that starts at `press` (`at` in the comp) off the pins drawn. `target` is the
+/// layer a press there works on.
+#[allow(clippy::too_many_arguments)]
+fn press_off_pins(
+    app: &mut EffectcraftApp,
+    ui: &egui::Ui,
+    ectx: &EvalCtx,
+    tool: Tool,
+    at: [f64; 2],
+    press: Pos2,
+    mods: egui::Modifiers,
+    target: impl FnOnce(&mut EffectcraftApp, [f64; 2]) -> Option<LayerId>,
+) -> Option<Gesture> {
+    if !app.session.state.puppet.show_pins {
+        app.ui.status = crate::i18n::tr(super::puppet_tool::PINS_HIDDEN).to_string();
+        return None;
+    }
+    // Alt or a press outside the art drags a marquee that selects pins. Asked of where the button
+    // went down: the pointer may be over the art by the time this is a drag.
+    match if mods.alt { None } else { target(app, at) } {
+        None => Some(Gesture::PinMarquee { start: press }),
+        // ⌘/Ctrl records an existing pin; on the art it places nothing.
+        Some(_) if mods.command => None,
+        // On the art (After Effects): the pin goes down where the button did and follows
+        // the pointer while it is held, so placing and moving it is one gesture and one
+        // undo step (`merge`). Starch and Overlap pins are placed where the drag ends, on the
+        // mesh there; a Bend pin has no position to drag and stays where it was placed.
+        Some(l) => ectx.comp.layer(l).zip(tool.puppet_kind()).and_then(|(l, kind)| {
+            // A key left over from the previous drag would fold this pin into that drag's undo step.
+            app.session.history.merge_key = None;
+            let merge = drag_merge_key(ui);
+            let (pin, made_mesh) = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
+            let inv = fx2c(ectx, l).inverse()?;
+            (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap"), made_mesh })
+        }),
+    }
 }
 
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
@@ -1558,29 +1647,12 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             t if t.is_shape() => Some(Gesture::Create { tool: t, start: map.to_comp(press) }),
             Tool::ObjectMatte => Some(Gesture::ObjectMatteBox { start: press }),
             t if t.puppet_kind().is_some() && super::puppet_tool::hit(&pin_hits, press).is_none() => {
-                // Off the pins: Alt or a press outside the art drags a marquee that selects pins. Asked
-                // of where the button went down: the pointer may be over the art by the time this is a drag.
-                let at = map.to_comp(press);
-                match if mods.alt { None } else { puppet_layer(app, at) } {
-                    None => Some(Gesture::PinMarquee { start: press }),
-                    // ⌘/Ctrl records an existing pin; on the art it places nothing.
-                    Some(_) if mods.command => None,
-                    // On the art (After Effects): the pin goes down where the button did and follows
-                    // the pointer while it is held, so placing and moving it is one gesture and one
-                    // undo step (`merge`). Starch and Overlap pins are placed where the drag ends, on the
-                    // mesh there; a Bend pin has no position to drag and stays where it was placed.
-                    Some(l) => comp.layer(l).zip(t.puppet_kind()).and_then(|(l, kind)| {
-                        // A key left over from the previous drag would fold this pin into that drag's undo step.
-                        app.session.history.merge_key = None;
-                        let merge = drag_merge_key(ui);
-                        let (pin, made_mesh) = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
-                        let inv = fx2c(ectx, l).inverse()?;
-                        (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap"), made_mesh })
-                    }),
-                }
+                press_off_pins(app, ui, ectx, t, map.to_comp(press), press, mods, puppet_layer)
             }
             t if t.puppet_kind().is_some() => super::puppet_tool::hit(&pin_hits, press).and_then(|(h, part)| {
                 use super::puppet_tool::PinPart;
+                // Left over from a drag that was dropped, it would fold this one into that undo step.
+                app.session.history.merge_key = None;
                 let angle = (press - h.pos).angle();
                 // The drawn overlay may be one a worker rendered for an earlier revision or time,
                 // so the pin's turn and scale are read from the project, not from the hit: both
@@ -1603,13 +1675,10 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     let lp = inv.apply(gv2(cpt[0], cpt[1]));
                     let began = ui.input(|i| i.time);
                     // Dragging one of several selected pins records them all.
-                    let sel = &app.session.state.selected_props;
-                    let others: Vec<u64> = if sel.contains(&(h.layer, h.pin)) {
-                        pin_hits.iter().filter(|o| o.layer == h.layer && o.pin != h.pin && sel.contains(&(o.layer, o.pin))).map(|o| o.pin).collect()
-                    } else {
-                        vec![]
-                    };
-                    return Some(Gesture::PuppetRecord { layer: h.layer, pin: h.pin, others, inv, began, cti: time, samples: vec![(0.0, [lp.x, lp.y])] });
+                    let others = super::puppet_tool::recorded_with(l, h.pin, &app.session.state.selected_props);
+                    let samples = vec![(0.0, [lp.x, lp.y])];
+                    let moved = [(ectx.comp_id, (time, time))].into();
+                    return Some(Gesture::PuppetRecord { comp: ectx.comp_id, layer: h.layer, pin: h.pin, others, inv, began, cti: time, moved, samples });
                 }
                 Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false, made_mesh: None })
             }),
@@ -1715,7 +1784,12 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             _ => None,
         };
         if let Some(g) = g {
-            ui.data_mut(|d| d.insert_temp(gid, g));
+            let origin = (app.session.script_ui.project_epoch, app.session.state.active_comp);
+            ui.data_mut(|d| {
+                d.insert_temp(gid, g);
+                d.insert_temp(gid, origin);
+                d.insert_temp(gid, app.session.history.current_id);
+            });
             pen::rearm(ui.ctx(), &app.session);
         }
     }
@@ -1804,6 +1878,31 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
     true
 }
 
+/// End a Puppet drag that can't go on: Show Pins was turned off, so it would edit pins that can't
+/// be seen, the comp it began in is no longer the one open, or the state it moved a pin in was
+/// undone: it would write to other layers and pins. What a drag did until then stays (one undo step). A recording is dropped, and the current
+/// times it moved go back to where they were.
+fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
+    use Gesture::{PinMarquee, PuppetPin, PuppetRecord, PuppetRotate, PuppetScale};
+    if !matches!(gesture, Some(PinMarquee { .. } | PuppetPin { .. } | PuppetRecord { .. } | PuppetRotate { .. } | PuppetScale { .. })) {
+        return false;
+    }
+    let here: GestureOrigin = (app.session.script_ui.project_epoch, app.session.state.active_comp);
+    // A recording and a marquee edit nothing before the release.
+    let moves = matches!(gesture, Some(PuppetPin { .. } | PuppetRotate { .. } | PuppetScale { .. }));
+    let left = ui.data(|d| d.get_temp(gid)) != Some(here) || (moves && gesture_state_undone(app, ui, gid));
+    let hidden = !app.session.state.puppet.show_pins;
+    if !left && !hidden {
+        return false;
+    }
+    let recording = matches!(gesture, Some(PuppetRecord { .. }));
+    end_gesture(app, ui, gid);
+    if hidden || recording {
+        app.ui.status = crate::i18n::tr(if hidden { super::puppet_tool::PINS_HIDDEN } else { super::puppet_tool::RECORDING_LEFT }).to_string();
+    }
+    true
+}
+
 /// Let the gestures that follow a wrapped pointer carry on past the edge of the screen.
 fn track_wrapped_drag(resp: &egui::Response, gesture: Option<&Gesture>) {
     if gesture.is_some_and(Gesture::follows_a_wrapped_pointer) {
@@ -1836,7 +1935,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
-    if drop_stale_move(app, ui, gid, gesture.as_ref()) {
+    if drop_stale_move(app, ui, gid, gesture.as_ref()) || drop_puppet_gesture(app, ui, gid, gesture.as_ref()) {
         return;
     }
     if gesture.is_some() && pen::interrupted(&ctx, &app.session) {
@@ -2006,7 +2105,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 }
                 let _ = app.session.execute("mask.setVertex", params);
             }
-            Gesture::PuppetRecord { layer, pin, others, inv, began, cti, mut samples } => {
+            Gesture::PuppetRecord { comp, layer, pin, others, inv, began, cti, mut moved, mut samples } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
                 let now = ui.input(|i| i.time) - began;
                 if samples.last().is_none_or(|s| now > s.0) {
@@ -2014,10 +2113,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 }
                 // The current time runs with the recording (Record Options ▸ Speed).
                 let speed = app.session.state.puppet.record_speed.max(1.0) / 100.0;
-                app.session.set_time(cti + Tick::from_seconds_f64(now / speed));
+                app.session.set_time_noting(cti + Tick::from_seconds_f64(now / speed), &mut moved);
                 painter.circle_filled(pos, 6.0, Color32::from_rgb(0xe0, 0x30, 0x30));
                 painter.text(pos + vec2(10.0, -10.0), Align2::LEFT_BOTTOM, crate::i18n::tr("Recording"), Tokens::ui(11.0), Color32::from_rgb(0xff, 0x60, 0x60));
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::PuppetRecord { layer, pin, others, inv, began, cti, samples }));
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::PuppetRecord { comp, layer, pin, others, inv, began, cti, moved, samples }));
                 ui.ctx().request_repaint();
             }
             Gesture::PuppetRotate { layer, pin, center, last, rotation } => {
@@ -2088,6 +2187,13 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     let gesture = v.gesture.clone();
     let comp = v.comp;
     if resp.drag_stopped() {
+        // The frame of the release has added its sample to a recording. The time goes back before
+        // the recording is made, which moves it to where the recording starts.
+        let gesture = match gesture {
+            Some(g @ Gesture::PuppetRecord { .. }) => ui.data(|d| d.get_temp(gid)).or(Some(g)),
+            other => other,
+        };
+        end_gesture(app, ui, gid);
         if let (Some(g), Some(pos)) = (gesture, resp.interact_pointer_pos()) {
             match g {
                 Gesture::PinMarquee { start } => {
@@ -2108,6 +2214,9 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                     }
                 }
                 Gesture::PuppetRecord { layer, pin, others, cti, samples, .. } => {
+                    // One deleted or replaced meanwhile would make the engine refuse the whole recording.
+                    let taken: Vec<_> = others.iter().chain([&pin]).map(|p| (layer, *p)).collect();
+                    let others = comp.layer(layer).map(|l| super::puppet_tool::recorded_with(l, pin, &taken)).unwrap_or_default();
                     let pts: Vec<serde_json::Value> = samples.iter().map(|(t, p)| json!([t, p[0], p[1]])).collect();
                     let q = json!({"layer": layer.0, "pin": pin, "pins": others, "samples": pts, "start": cti.seconds()});
                     match app.session.execute("puppet.recordPin", q) {
@@ -2289,6 +2398,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                 ov::end_free_transform(&ctx);
             }
             Tool::ObjectMatte => super::object_matte_tool::apply(app, ectx, &map, pos, None, mods.shift),
+            t if t.puppet_kind().is_some() && !app.session.state.puppet.show_pins => {
+                app.ui.status = crate::i18n::tr(super::puppet_tool::PINS_HIDDEN).to_string();
+            }
             t if t.puppet_kind().is_some() => {
                 if let Some((h, _)) = super::puppet_tool::hit(&pin_hits, pos) {
                     // Click selects the pin; Shift-click adds or removes it.

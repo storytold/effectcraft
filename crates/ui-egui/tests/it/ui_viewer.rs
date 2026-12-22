@@ -10,7 +10,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn app() -> EffectcraftApp {
@@ -2991,6 +2991,536 @@ fn puppet_pin_click_selects_and_delete_removes_only_the_pins() {
     let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
     assert_eq!(info["meshes"][0]["pins"].as_array().unwrap().len(), 2);
     assert!(h.state().session.active_comp().unwrap().layer(LayerId(id)).is_some());
+}
+
+/// The pins drawn in the viewer.
+fn drawn_pins(h: &Harness<'_, EffectcraftApp>) -> Vec<u64> {
+    h.state().auto.query("viewer.puppetPin.").iter().filter_map(|e| e.id.strip_prefix("viewer.puppetPin.")?.parse().ok()).collect()
+}
+
+fn pin_count(h: &Harness<'_, EffectcraftApp>, layer: u64) -> usize {
+    let c = h.state().session.active_comp().unwrap();
+    let fx = c.layer(LayerId(layer)).unwrap().effects().unwrap();
+    fx.groups().flat_map(effectcraft_engine::effects::puppet::meshes).flat_map(effectcraft_engine::effects::puppet::pins).count()
+}
+
+/// The pins of the selected layer show with a Puppet tool whatever is selected in Effect Controls
+/// or the Timeline, and again on coming back from another tool.
+#[test]
+fn puppet_pins_show_with_the_tool_whatever_effect_is_selected() {
+    let (mut h, id, _) = puppet_harness();
+    let all = drawn_pins(&h);
+    assert_eq!(all.len(), 3);
+    h.state_mut().session.execute("effect.apply", json!({"layer": id, "effect": "ec.blur.gaussian"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(drawn_pins(&h), all, "another effect is selected");
+    h.state_mut().session.state.selected_props.clear();
+    h.run_steps(3);
+    assert_eq!(drawn_pins(&h), all, "no effect is selected");
+    h.state_mut().ui.tool = Tool::Selection;
+    h.run_steps(3);
+    assert!(drawn_pins(&h).is_empty(), "the Selection tool draws no pins");
+    for tool in [Tool::Puppet, Tool::PuppetAdvanced, Tool::PuppetBend, Tool::PuppetStarch, Tool::PuppetOverlap] {
+        h.state_mut().ui.tool = tool;
+        h.run_steps(3);
+        assert_eq!(drawn_pins(&h), all, "{tool:?}");
+    }
+}
+
+/// Show Pins in the Tools bar hides the pins and brings them back. While they are hidden a click
+/// or a drag where one is neither moves it nor stacks a new pin on it, with the mesh shown or not.
+#[test]
+fn show_pins_hides_the_puppet_pins_and_hidden_pins_are_not_edited() {
+    for mesh in [true, false] {
+        let (mut h, id, _) = puppet_harness();
+        h.state_mut().session.execute("puppet.mesh", json!({"showMesh": mesh})).unwrap();
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(2);
+        let all = drawn_pins(&h);
+        let at = rect(&h, &format!("viewer.puppetPin.{}", all[0])).center();
+        let toggle = rect(&h, "header.puppet.showPins").center();
+        let checked = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(egui::Role::CheckBox, "Show Pins").accesskit_node().toggled();
+        assert_eq!(checked(&h), Some(egui::accesskit::Toggled::True), "named, with its state, for a screen reader");
+        click(&mut h, toggle);
+        h.run_steps(2);
+        assert_eq!(checked(&h), Some(egui::accesskit::Toggled::False));
+        assert!(drawn_pins(&h).is_empty(), "hidden");
+        let revision = h.state().session.revision;
+        click(&mut h, at);
+        drag(&mut h, at, at + vec2(20.0, 10.0));
+        assert_eq!(h.state().session.revision, revision, "nothing edited");
+        assert_eq!(pin_count(&h, id), all.len());
+        assert!(h.state().ui.status.contains("Show Pins"), "says why: {}", h.state().ui.status);
+        click(&mut h, toggle);
+        h.run_steps(2);
+        assert_eq!(drawn_pins(&h), all, "shown again");
+        assert!(h.state().ui.status.is_empty(), "the hint goes: {}", h.state().ui.status);
+    }
+}
+
+/// Every Puppet effect of the layer shows its pins; clicking a pin of the second one selects it
+/// (placing nothing), and pins placed next go to that effect.
+#[test]
+fn every_puppet_effect_shows_its_pins_and_a_clicked_pin_picks_its_effect() {
+    let (mut h, id, _) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    let first = drawn_pins(&h);
+    let puppets = |h: &Harness<'_, EffectcraftApp>| -> Vec<effectcraft_engine::project::PropGroup> {
+        let c = h.state().session.active_comp().unwrap();
+        c.layer(LayerId(id)).unwrap().effects().unwrap().groups().filter(|g| effectcraft_engine::effects::puppet::is_puppet(g)).cloned().collect()
+    };
+    h.state_mut().session.execute("effect.apply", json!({"layer": id, "effect": "ec.distort.puppet"})).unwrap();
+    let fx = puppets(&h)[1].uid;
+    h.state_mut().session.state.selected_props = vec![(LayerId(id), fx)];
+    let second = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [40, 15]})).unwrap()["pin"].as_u64().unwrap();
+    assert!(puppets(&h)[1].find_group(second).is_some(), "placed in the selected effect");
+    h.state_mut().session.state.selected_props.clear();
+    for _ in 0..200 {
+        h.run_steps(1);
+        if drawn_pins(&h).len() > first.len() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let drawn = drawn_pins(&h);
+    assert!(first.iter().all(|p| drawn.contains(p)) && drawn.contains(&second), "{drawn:?}");
+    let before = pin_count(&h, id);
+    let at = rect(&h, &format!("viewer.puppetPin.{second}")).center();
+    click(&mut h, at);
+    assert_eq!(h.state().session.state.selected_props, [(LayerId(id), second)]);
+    assert_eq!(pin_count(&h, id), before, "no pin stacked on it");
+    let was = puppets(&h);
+    drag(&mut h, at, at + vec2(12.0, 0.0));
+    assert_eq!(pin_count(&h, id), before, "dragged, not placed");
+    let now = puppets(&h);
+    assert_eq!(now[0], was[0], "the first effect's pins stay");
+    let x = |fx: &effectcraft_engine::project::PropGroup| {
+        fx.find_group(second).unwrap().get("position").unwrap().value_at(effectcraft_engine::time::Tick::ZERO).as_vec2()[0]
+    };
+    assert!(x(&now[1]) > x(&was[1]) + 5.0, "the clicked pin moved: {} to {}", x(&was[1]), x(&now[1]));
+    let added = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [20, 60]})).unwrap()["pin"].as_u64().unwrap();
+    assert!(puppets(&h)[1].find_group(added).is_some(), "the next pin joins the clicked pin's effect");
+}
+
+/// Hiding the pins during a drag (`puppet.mesh` from a script or agent) ends it: the hidden pin
+/// neither follows the pointer nor is recorded on release.
+#[test]
+fn hiding_the_pins_ends_a_puppet_drag_or_recording() {
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::COMMAND] {
+        let (mut h, id, _) = puppet_harness();
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(2);
+        let pin = drawn_pins(&h)[0];
+        let time = h.state().session.time();
+        let keys = pin_keys(&h, id, pin);
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for i in 1..=4 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        h.state_mut().session.execute("puppet.mesh", json!({"showPins": false})).unwrap();
+        let held = puppet_pins(&mut h, id);
+        let end = at + vec2(60.0, 30.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        assert_eq!(puppet_pins(&mut h, id), held, "{modifiers:?}: the hidden pin stays");
+        assert_eq!(pin_keys(&h, id, pin), keys, "{modifiers:?}: nothing recorded");
+        assert_eq!(h.state().session.time(), time, "{modifiers:?}: a dropped recording leaves the current time");
+        assert!(h.state().ui.status.contains("Show Pins"), "{modifiers:?}: says why: {}", h.state().ui.status);
+    }
+}
+
+/// Another comp opened during a recording (a script or agent may do that between two frames) ends
+/// it, with the pins hidden at the same time or not. The comps it moved the time of (the recorded
+/// one, and the one opened, which nests it and is kept in sync) go back to where they were, also
+/// when the pin is gone. One whose time was moved since keeps it, and so does another comp that
+/// has the recorded one's id.
+#[test]
+fn a_recording_ends_when_another_comp_is_opened() {
+    use effectcraft_engine::time::Tick;
+    for case in ["pins hidden too", "both seen", "time moved there", "pin deleted", "comp replaced"] {
+        let (mut h, id, _) = puppet_harness();
+        let s = &mut h.state_mut().session;
+        assert!(s.prefs.general.sync_time_related_items);
+        let main = s.state.active_comp.unwrap();
+        s.execute("comp.new", json!({"name": "Other", "width": 640, "height": 360, "duration": 4})).unwrap();
+        let other = s.state.active_comp.unwrap();
+        s.execute("layer.addItem", json!({"item": main.0})).unwrap();
+        assert!(s.active_comp().unwrap().layers.iter().any(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Comp { item } if item == main)));
+        s.open_comp(main);
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(3);
+        let (began, other_began) = (h.state().session.time_of(main), h.state().session.time_of(other));
+        let pin = drawn_pins(&h)[0];
+        let keys = pin_keys(&h, id, pin);
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        let modifiers = egui::Modifiers::COMMAND;
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for i in 1..=8 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        assert_ne!(h.state().session.time_of(main), began, "recording");
+        assert_ne!(h.state().session.time_of(other), other_began, "in sync");
+        let s = &mut h.state_mut().session;
+        let moved = Tick::from_seconds_f64(2.0);
+        let (mut back, mut kept) = (began, other_began);
+        s.open_comp(other);
+        match case {
+            "pins hidden too" => drop(s.execute("puppet.mesh", json!({"showPins": false})).unwrap()),
+            "time moved there" => {
+                kept = moved;
+                s.state.times.insert(other, moved);
+            }
+            "pin deleted" => drop(s.execute("puppet.removePin", json!({"comp": main.0, "layer": id, "pin": pin})).unwrap()),
+            "comp replaced" => {
+                back = moved;
+                std::sync::Arc::make_mut(&mut s.project).comp_mut(main).unwrap().layers.clear();
+                s.state.times.insert(main, moved);
+            }
+            _ => {}
+        }
+        let end = at + vec2(60.0, 0.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        assert_eq!(h.state().session.time_of(other), kept, "{case}: the comp opened goes back, or keeps the time it was given");
+        assert_eq!(h.state().session.time_of(main), back, "{case}: so does the recorded one");
+        assert!(!h.state().ui.status.is_empty(), "{case}: says why");
+        if !matches!(case, "pin deleted" | "comp replaced") {
+            h.state_mut().session.open_comp(main);
+            assert_eq!(pin_keys(&h, id, pin), keys, "{case}: nothing recorded");
+        }
+    }
+}
+
+/// Closing the only comp open during a recording ends it too: the comp comes back at the time it
+/// began, or at its last frame when it was shortened meanwhile, and the drag is over.
+#[test]
+fn a_recording_ends_when_its_comp_is_closed() {
+    use effectcraft_engine::time::Tick;
+    for shorten in [false, true] {
+        let (mut h, id, _) = puppet_harness();
+        let main = h.state().session.state.active_comp.unwrap();
+        h.state_mut().session.set_time(Tick::from_seconds_f64(1.0));
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(3);
+        let began = h.state().session.time_of(main);
+        let pin = drawn_pins(&h)[0];
+        let keys = pin_keys(&h, id, pin);
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        let modifiers = egui::Modifiers::COMMAND;
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for i in 1..=8 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        assert_ne!(h.state().session.time_of(main), began, "recording");
+        if shorten {
+            h.state_mut().session.execute("comp.settings", json!({"comp": main.0, "duration": 0.5})).unwrap();
+        }
+        h.state_mut().session.execute("comp.close", json!({"comp": main.0})).unwrap();
+        assert_eq!(h.state().session.state.active_comp, None);
+        h.step();
+        let last = h.state().session.project.comp(main).unwrap().last_frame_time();
+        assert_eq!(h.state().session.time_of(main), began.min(last), "shorten {shorten}");
+        assert_eq!(shorten, last < began);
+        h.state_mut().session.open_comp(main);
+        let end = at + vec2(60.0, 0.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        assert_eq!(pin_keys(&h, id, pin), keys, "shorten {shorten}: nothing recorded");
+    }
+}
+
+/// A selected pin deleted during a recording (by a script or agent), or turned into one that records
+/// no motion, is left out: the dragged pin is still recorded. Without the dragged pin nothing is,
+/// nor when the release is missed (the next press ends it), nor in a copy of the project opened
+/// meanwhile. The current time goes back each time, but not the copy's own.
+#[test]
+fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
+    for case in ["other deleted", "other starch", "dragged deleted", "release missed", "missed, then pressed", "copy opened"] {
+        let (mut h, id, bend) = puppet_harness();
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(2);
+        let pins: Vec<u64> = drawn_pins(&h).into_iter().filter(|p| *p != bend).collect();
+        let (lead, other) = (pins[0], pins[1]);
+        h.state_mut().session.execute("puppet.selectPins", json!({"layer": id, "pins": pins})).unwrap();
+        let began = h.state().session.time();
+        let at = rect(&h, &format!("viewer.puppetPin.{lead}")).center();
+        let modifiers = egui::Modifiers::COMMAND;
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for i in 1..=8 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        assert_ne!(h.state().session.time(), began, "recording");
+        let mut opened = began;
+        let s = &mut h.state_mut().session;
+        if case == "other starch" {
+            let l = s.active_comp().unwrap().layer(LayerId(id)).unwrap();
+            let kind = l.props.find_group(other).unwrap().get("kind").unwrap().uid;
+            let starch = effectcraft_engine::effects::puppet::PinKind::Starch.index();
+            s.execute("prop.set", json!({"layer": id, "prop": kind, "value": starch})).unwrap();
+        } else if case == "copy opened" {
+            let copy = std::env::temp_dir().join(format!("effectcraft-puppet-recording-{}.ecproj", std::process::id()));
+            s.execute("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+            opened = s.time();
+            s.execute("file.open", json!({"path": copy.to_string_lossy()})).unwrap();
+            s.set_time(opened);
+            std::fs::remove_file(copy).unwrap();
+            assert!(s.active_comp().unwrap().layer(LayerId(id)).unwrap().props.find_group(lead).is_some(), "the same ids");
+        } else if case.ends_with("deleted") {
+            let gone = if case == "other deleted" { other } else { lead };
+            s.execute("puppet.removePin", json!({"layer": id, "pin": gone})).unwrap();
+        }
+        let end = at + vec2(45.0, 0.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        let missed = matches!(case, "release missed" | "missed, then pressed");
+        if missed {
+            let ctx = h.ctx.clone();
+            effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id})).unwrap();
+            h.step();
+        }
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        if missed {
+            h.event(Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
+            h.run_steps(3);
+            assert_ne!(h.state().session.time(), began, "the release was missed");
+            let button = if case == "release missed" { egui::PointerButton::Middle } else { egui::PointerButton::Primary };
+            drag_with(&mut h, button, end + vec2(0.0, 90.0), end + vec2(40.0, 110.0));
+        }
+        assert_eq!(h.state().session.time(), opened, "{case}: status {}", h.state().ui.status);
+        if missed || matches!(case, "dragged deleted" | "copy opened") {
+            assert_eq!(pin_keys(&h, id, other).1.len(), 1, "{case}: nothing recorded");
+        } else {
+            assert!(pin_keys(&h, id, lead).1.len() > 1, "{case}: {:?}, status {}", pin_keys(&h, id, lead), h.state().ui.status);
+        }
+    }
+}
+
+/// A drag of a pin ends when another project is opened under it, also one with the same ids: the pins
+/// there stay where they are.
+#[test]
+fn a_pin_drag_does_not_go_on_in_another_project() {
+    let (mut h, id, bend) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(2);
+    let pin = drawn_pins(&h).into_iter().find(|p| *p != bend).unwrap();
+    let position = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+        format!("{:?}", layer.props.find_group(pin).unwrap().get("position").unwrap())
+    };
+    let before = position(&h);
+    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    let copy = std::env::temp_dir().join(format!("effectcraft-puppet-drag-{}.ecproj", std::process::id()));
+    let s = &mut h.state_mut().session;
+    s.execute("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+    s.execute("file.open", json!({"path": copy.to_string_lossy()})).unwrap();
+    std::fs::remove_file(copy).unwrap();
+    let opened = position(&h);
+    assert_ne!(opened, before, "the drag had begun");
+    for i in 5..=8 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    h.event(Event::PointerButton { pos: at + vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    assert_eq!(position(&h), opened);
+}
+
+/// A drag of a pin ends when the pin is undone under it, also when a new pin with its id takes its
+/// place in between: that one stays where it was put.
+#[test]
+fn a_pin_drag_does_not_go_on_with_a_pin_added_after_an_undo() {
+    let (mut h, id, _) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    let add = |h: &mut Harness<'_, EffectcraftApp>, x: f64| {
+        let added = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [x, 30]})).unwrap();
+        added["pin"].as_u64().unwrap()
+    };
+    let position = |h: &Harness<'_, EffectcraftApp>, pin: u64| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+        format!("{:?}", layer.props.find_group(pin).unwrap().get("position").unwrap())
+    };
+    let pin = add(&mut h, 30.0);
+    h.run_steps(2);
+    let before = position(&h, pin);
+    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    assert_ne!(position(&h, pin), before, "the drag had begun");
+    assert!(h.state_mut().session.undo() && h.state_mut().session.undo());
+    assert_eq!(add(&mut h, 60.0), pin, "the new pin has the id of the undone one");
+    let added = position(&h, pin);
+    for i in 5..=8 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    h.event(Event::PointerButton { pos: at + vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    assert_eq!(position(&h, pin), added);
+}
+
+/// Edits made elsewhere during a pin drag (by a script or agent), also ones that fold into each
+/// other, don't end it: only an undo does.
+#[test]
+fn a_pin_drag_goes_on_through_other_edits() {
+    let (mut h, id, bend) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(2);
+    let pin = drawn_pins(&h).into_iter().find(|p| *p != bend).unwrap();
+    let position = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+        format!("{:?}", layer.props.find_group(pin).unwrap().get("position").unwrap())
+    };
+    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    let held = position(&h);
+    for opacity in [90, 80, 70] {
+        let edit = json!({"layer": id, "path": "transform/opacity", "value": opacity, "merge": "script-opacity"});
+        h.state_mut().session.execute("prop.set", edit).unwrap();
+        h.step();
+    }
+    h.event(Event::PointerMoved(at + vec2(30.0, 0.0)));
+    h.step();
+    let held = (position(&h) != held).then(|| position(&h)).expect("the drag goes on");
+    // Nor do so many that the undo levels leave no step of the drag.
+    h.state_mut().session.prefs.general.undo_levels = 1;
+    for opacity in [60, 50, 40] {
+        h.state_mut().session.execute("prop.set", json!({"layer": id, "path": "transform/opacity", "value": opacity})).unwrap();
+        h.step();
+    }
+    h.event(Event::PointerMoved(at + vec2(40.0, 0.0)));
+    h.step();
+    assert_ne!(position(&h), held, "the drag goes on");
+}
+
+/// A pin drag whose release the viewer missed keeps its undo step for itself: the next drag is
+/// another one.
+#[test]
+fn the_pin_drag_after_a_missed_release_is_an_undo_step_of_its_own() {
+    let (mut h, id, bend) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(2);
+    let pin = drawn_pins(&h).into_iter().find(|p| *p != bend).unwrap();
+    let steps = h.state().session.history.undo.len();
+    for missed in [true, false] {
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        for i in 1..=4 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        if missed {
+            let ctx = h.ctx.clone();
+            effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id})).unwrap();
+            h.step();
+        }
+        h.event(Event::PointerButton { pos: at + vec2(20.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.run_steps(2);
+        h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
+        h.run_steps(3);
+    }
+    assert_eq!(h.state().session.history.undo.len(), steps + 2);
+}
+
+/// With several Puppet effects a press is judged by the mesh of the one it edits. Where only
+/// another effect's mesh reaches, off the art, there is nothing to pin: a drag is a marquee, as on
+/// any empty part of the comp (#2865).
+#[test]
+fn a_drag_from_another_puppet_effects_mesh_is_a_marquee() {
+    let (mut h, id, _) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    let right_pin = {
+        let mut pins = drawn_pins(&h);
+        pins.sort_by(|a, b| rect(&h, &format!("viewer.puppetPin.{a}")).min.x.total_cmp(&rect(&h, &format!("viewer.puppetPin.{b}")).min.x));
+        pins[2]
+    };
+    let s = &mut h.state_mut().session;
+    s.execute("effect.apply", json!({"layer": id, "effect": "ec.distort.puppet"})).unwrap();
+    let fx: Vec<u64> = {
+        let c = s.active_comp().unwrap();
+        c.layer(LayerId(id)).unwrap().effects().unwrap().groups().filter(|g| effectcraft_engine::effects::puppet::is_puppet(g)).map(|g| g.uid).collect()
+    };
+    // The second effect gets its own mesh, stretched right past the Box; the first is worked on.
+    s.state.selected_props = vec![(LayerId(id), fx[1])];
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 40]})).unwrap();
+    let far = s.execute("puppet.addPin", json!({"layer": id, "position": [70, 40]})).unwrap()["pin"].clone();
+    s.execute("puppet.movePin", json!({"layer": id, "pin": far, "position": [160, 40]})).unwrap();
+    s.state.selected_props = vec![(LayerId(id), fx[0])];
+    h.run_steps(5);
+    let before = pin_count(&h, id);
+    let stretched = rect(&h, &format!("viewer.puppetPin.{far}")).center();
+    let right = rect(&h, &format!("viewer.puppetPin.{right_pin}")).center();
+    let from = stretched - vec2(30.0, 5.0);
+    assert!(from.x > right.x + 20.0, "off the Box: {from:?}");
+    drag(&mut h, from, right + vec2(-10.0, 10.0));
+    assert_eq!(pin_count(&h, id), before);
+    assert_eq!(h.state().session.state.selected_props, [(LayerId(id), right_pin)], "the box selects the pin inside it");
+}
+
+/// A recording takes the selected pins from the project: one of an effect whose overlay is not
+/// drawn yet is recorded with the rest. Pins that record no motion stay out of it, since the
+/// engine would refuse the whole recording.
+#[test]
+fn a_puppet_recording_takes_every_selected_pin_of_the_layer() {
+    let (mut h, id, _) = puppet_harness();
+    let s = &mut h.state_mut().session;
+    s.execute("effect.apply", json!({"layer": id, "effect": "ec.distort.puppet"})).unwrap();
+    let c = s.active_comp().unwrap();
+    let fx = c.layer(LayerId(id)).unwrap().effects().unwrap().groups().filter(|g| effectcraft_engine::effects::puppet::is_puppet(g)).last().unwrap().uid;
+    s.state.selected_props = vec![(LayerId(id), fx)];
+    let other = s.execute("puppet.addPin", json!({"layer": id, "position": [40, 15]})).unwrap()["pin"].as_u64().unwrap();
+    let [bend, starch] =
+        ["bend", "starch"].map(|kind| s.execute("puppet.addPin", json!({"layer": id, "kind": kind, "position": [20, 60]})).unwrap()["pin"].as_u64().unwrap());
+    let app = h.state();
+    let layer = app.session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+    let first = drawn_pins(&h)[0];
+    let selected = [first, other, fx, bend, starch].map(|u| (LayerId(id), u)).into_iter().chain([(LayerId(id + 1000), other)]).collect::<Vec<_>>();
+    assert_eq!(effectcraft_ui_egui::panels::puppet_tool::recorded_with(layer, first, &selected), [other], "pins of this layer that move, only");
+    assert!(effectcraft_ui_egui::panels::puppet_tool::recorded_with(layer, first, &selected[1..]).is_empty(), "an unselected pin records alone");
 }
 
 /// A pin's Position property and its keys' times (seconds).

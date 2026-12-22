@@ -844,11 +844,26 @@ fn roto_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
     r.max.x + 12.0
 }
 
-/// Puppet tool options: Mesh: Show, Expansion, Density (for new meshes and the selected
+/// Puppet tool options: Show Pins, Mesh: Show, Expansion, Density (for new meshes and the selected
 /// layer's meshes). Returns the next x.
 fn puppet_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, mut x: f32, cy: f32) -> f32 {
     let t = app.tokens;
     let o = app.session.state.puppet.clone();
+    let pins = Rect::from_min_size(pos2(x, cy - 10.0), vec2(20.0, 20.0));
+    // "Mesh:" starts 74 points past the box.
+    let right = pins.max.x + 70.0;
+    let label = widgets::label_painter(p, right).text(pos2(pins.max.x + 2.0, cy), Align2::LEFT_CENTER, tr("Show Pins"), Tokens::ui(12.0), t.text_dim);
+    let resp = widgets::checkbox_labelled_within(ui, pins, label, right, o.show_pins, &t, egui::Id::unique("puppet-show-pins"));
+    widgets::checkbox_semantics(&resp, tr("Show Pins"), o.show_pins != resp.changed());
+    if resp.changed() {
+        let _ = app.session.execute("puppet.mesh", json!({"showPins": !o.show_pins}));
+        // The hint for a press on hidden pins no longer holds.
+        if app.ui.status == tr(crate::panels::puppet_tool::PINS_HIDDEN) {
+            app.ui.status.clear();
+        }
+    }
+    app.auto.add("header.puppet.showPins", pins, "Show Pins");
+    x = pins.max.x + 74.0;
     p.text(pos2(x, cy), Align2::LEFT_CENTER, tr("Mesh:"), Tokens::ui(12.0), t.text_dim);
     x += 40.0;
     let show = Rect::from_min_size(pos2(x, cy - 10.0), vec2(20.0, 20.0));

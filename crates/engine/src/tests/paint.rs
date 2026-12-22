@@ -431,6 +431,28 @@ fn puppet_pin_kinds_and_mesh_options() {
     assert_eq!(pin_count(&s, id), 4);
 }
 
+/// A command that names a mesh (`mesh`, from `puppet.info`) works on that mesh's Puppet effect,
+/// whichever one is selected by then.
+#[test]
+fn a_named_puppet_mesh_is_found_whatever_effect_is_selected() {
+    let (mut s, id) = setup();
+    let first = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
+    s.execute("effect.apply", json!({"layer": id, "effect": "ec.distort.puppet"})).unwrap();
+    let second = layer(&s, id).effects().unwrap().groups().last().unwrap().uid;
+    s.state.selected_props = vec![(effectcraft_project::LayerId(id), second)];
+    let own = s.execute("puppet.addPin", json!({"layer": id, "position": [50, 30]})).unwrap();
+    assert_eq!(own["effect"], second);
+    s.state.selected_props = vec![(effectcraft_project::LayerId(id), second)];
+    s.execute("puppet.mesh", json!({"layer": id, "mesh": first["mesh"], "density": 80})).unwrap();
+    let density = |s: &Session, mesh: &serde_json::Value| layer(s, id).props.find_group(mesh.as_u64().unwrap()).unwrap().get("density").unwrap().value.as_f64();
+    assert_eq!(density(&s, &first["mesh"]), 80.0);
+    assert_ne!(density(&s, &own["mesh"]), 80.0, "the selected effect's mesh stays");
+    s.state.selected_props = vec![(effectcraft_project::LayerId(id), second)];
+    let added = s.execute("puppet.addPin", json!({"layer": id, "mesh": first["mesh"], "position": [70, 30]})).unwrap();
+    assert_eq!((&added["effect"], &added["mesh"]), (&first["effect"], &first["mesh"]));
+    assert!(s.execute("puppet.mesh", json!({"layer": id, "mesh": 999_999, "density": 10})).is_err(), "no such mesh");
+}
+
 #[test]
 fn puppet_pins_select_and_delete_without_touching_the_layer() {
     let (mut s, id) = setup();
@@ -677,6 +699,13 @@ fn puppet_pin_recording_makes_keys_at_the_frame_rate() {
     let r = s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": samples})).unwrap();
     assert_eq!(r["frames"], 9, "50 %: half the frames");
     assert!(s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": []})).is_err());
+
+    // A start past the end (the comp was made shorter during the recording): the current time stays
+    // inside the comp.
+    let cid = s.state.active_comp.unwrap();
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(2.01);
+    s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": samples, "start": 1e4})).unwrap();
+    assert_eq!(s.time(), s.active_comp().unwrap().last_frame_time());
 }
 
 /// #2866: a project saved before the Puppet effect kept a solver version opens with the first solve,

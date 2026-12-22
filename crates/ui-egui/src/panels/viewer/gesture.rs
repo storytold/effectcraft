@@ -1,6 +1,6 @@
 use std::sync::Weak;
 
-use effectcraft_engine::project::Project;
+use effectcraft_engine::project::{ItemId, Project};
 
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
 
@@ -150,6 +150,7 @@ pub(super) enum Gesture {
     /// since it began, effect space) and becomes keyframes on release (`puppet.recordPin`); the
     /// current time runs along while recording.
     PuppetRecord {
+        comp: ItemId,
         layer: LayerId,
         pin: u64,
         /// Other selected pins of the layer, moving with the dragged one.
@@ -157,6 +158,8 @@ pub(super) enum Gesture {
         inv: Mat3,
         began: f64,
         cti: Tick,
+        /// The current times it moved (`Session::set_time_noting`).
+        moved: std::collections::BTreeMap<ItemId, (Tick, Tick)>,
         samples: Vec<(f64, [f64; 2])>,
     },
     /// Pen tool: pulling the tangents of the vertex just placed.

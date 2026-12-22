@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use effectcraft_engine::commands::puppet::PuppetSource;
+use effectcraft_engine::commands::puppet::{PuppetOptions, PuppetSource};
 use effectcraft_engine::effects::puppet::{self, Mesh, Pin, PinKind};
 use effectcraft_engine::geom::vec2 as gv2;
-use effectcraft_engine::project::{ItemId, Layer, LayerId};
+use effectcraft_engine::project::{ItemId, Layer, LayerId, PropGroup};
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
 use egui::{Color32, Pos2, Stroke};
@@ -18,6 +18,13 @@ use crate::EffectcraftApp;
 
 /// Deformed meshes of a layer's Puppet effect: (mesh uid, mesh, deformed vertices, pins).
 pub type Overlay = Arc<Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)>>;
+
+/// Shown for a press with a Puppet tool while Show Pins is off: it would land on, or stack a pin
+/// on, pins the user can't see.
+pub const PINS_HIDDEN: &str = "The pins are hidden: turn on Show Pins to place or edit them";
+
+/// Shown when a recording ends because its comp was closed or another one opened.
+pub const RECORDING_LEFT: &str = "The composition is no longer open, so the recording stopped";
 
 /// Rotation ring radius (screen points) of Advanced and Bend pins.
 pub const RING: f32 = 9.0;
@@ -64,13 +71,13 @@ pub fn hit(hits: &[PinHit], p: Pos2) -> Option<(PinHit, PinPart)> {
 /// What an overlay is evaluated for: (project revision, project epoch, comp, layer, effect, comp time).
 type OverlayKey = (u64, u64, u64, u64, effectcraft_engine::project::Uid, i64);
 
-/// How long a frame waits for a layer's first overlay evaluated off the UI thread: about a frame
-/// at 60 Hz, so a light precomp's pins show as soon as the tool is chosen.
+/// How long a frame waits for first overlays evaluated off the UI thread, all of them together:
+/// about a frame at 60 Hz, so a light precomp's pins show as soon as the tool is chosen.
 #[cfg(not(test))]
-const OVERLAY_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
+pub const OVERLAY_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
 /// Tests see the evaluation in flight, however fast it is.
 #[cfg(test)]
-const OVERLAY_GRACE: std::time::Duration = std::time::Duration::ZERO;
+pub const OVERLAY_GRACE: std::time::Duration = std::time::Duration::ZERO;
 
 /// A layer's Puppet overlay: the last one evaluated (`None` when the layer has no pixels) and
 /// what for, and the one being evaluated off the UI thread.
@@ -101,17 +108,43 @@ impl OverlaySlot {
     }
 }
 
-/// The deformed meshes of `layer`'s Puppet effect at comp time `t`, evaluated once per project
+/// The Puppet effects of `layer`, in stack order.
+pub fn effects(layer: &Layer) -> impl Iterator<Item = &PropGroup> {
+    layer.effects().into_iter().flat_map(|fx| fx.groups().filter(|g| puppet::is_puppet(g)))
+}
+
+/// The pins a recording of `pin` takes along when it is one of several `selected`: the other
+/// selected pins of its layer that record motion (`puppet.recordPin` refuses the rest, and the
+/// whole recording with them). Read from the project, since an effect's overlay may not have been
+/// evaluated yet, and its pins not drawn.
+pub fn recorded_with(layer: &Layer, pin: u64, selected: &[(LayerId, u64)]) -> Vec<u64> {
+    if !selected.contains(&(layer.id, pin)) {
+        return vec![];
+    }
+    let moves = |g: &&PropGroup| PinKind::from_index(g.get("kind").map_or(0, |k| k.value.as_enum())).moves();
+    let pins = effects(layer).flat_map(puppet::meshes).flat_map(puppet::pins).filter(moves).map(|g| g.uid);
+    pins.filter(|p| *p != pin && selected.contains(&(layer.id, *p))).collect()
+}
+
+/// The deformed meshes of `layer`'s Puppet effect `fx` at comp time `t`, evaluated once per project
 /// revision. A layer whose input pixels the layer cache keeps is evaluated here: after an edit
 /// elsewhere that is a cache lookup. One whose input is rendered every time (a precomp's whole
 /// nested composition, at full size) is evaluated off the UI thread: with the Puppet tool active,
 /// every Position or Scale change anywhere re-rendered it on this thread and slowed the whole
 /// window (#2516). Until it lands the frame draws the layer's last overlay, and repaints when it
-/// does; with none yet (the tool just chosen), it waits up to [`OVERLAY_GRACE`] for it first.
-pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &Layer, t: Tick) -> Option<Overlay> {
-    let fx = layer.effects()?.groups().find(|g| puppet::is_puppet(g))?;
+/// does; with none yet (the tool just chosen), it waits for it first, for as much as is left of the
+/// frame's `grace` ([`OVERLAY_GRACE`]).
+pub fn overlay(
+    app: &EffectcraftApp,
+    ctx: &egui::Context,
+    cid: ItemId,
+    layer: &Layer,
+    fx: &PropGroup,
+    t: Tick,
+    grace: &mut std::time::Duration,
+) -> Option<Overlay> {
     let key = (app.session.revision, app.session.script_ui.project_epoch, cid.0, layer.id.0, fx.uid, t.0);
-    let id = egui::Id::unique(("puppet-overlay", layer.id.0));
+    let id = egui::Id::unique(("puppet-overlay", layer.id.0, fx.uid));
     let slot = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::Mutex<OverlaySlot>>>(id).clone());
     let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     slot.land();
@@ -133,7 +166,15 @@ pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &L
         // Waited for only while there is no overlay to draw: with one, every edit elsewhere would
         // block the frame for up to the grace. An inline result (the web) is taken first, without
         // the clock `recv_timeout` reads, which the web doesn't have.
-        let waited = rx.try_recv().ok().or_else(|| if slot.last(key).is_none() { rx.recv_timeout(OVERLAY_GRACE).ok() } else { None });
+        let waited = rx.try_recv().ok().or_else(|| {
+            if slot.last(key).is_some() || grace.is_zero() {
+                return None;
+            }
+            let began = std::time::Instant::now();
+            let landed = rx.recv_timeout(*grace).ok();
+            *grace = grace.saturating_sub(began.elapsed());
+            landed
+        });
         match waited {
             Some(ov) => {
                 slot.shown = Some((key, ov.clone()));
@@ -153,7 +194,7 @@ pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &L
 /// pin's current rotation or scale with the old one. The parameters are read without rendering the
 /// layer's input, so this costs nothing on the press.
 pub fn pin_now(app: &EffectcraftApp, cid: ItemId, layer: &Layer, pin: u64, t: Tick) -> Option<(f64, f64)> {
-    let fx = layer.effects()?.groups().find(|g| puppet::is_puppet(g))?;
+    let fx = effects(layer).find(|g| g.find_group(pin).is_some())?;
     let s = &app.session;
     let src = PuppetSource { project: &s.project, footage: &*s.footage, expr: s.expr.as_deref(), cache: &s.layer_cache };
     let params = src.params(cid, layer.id, fx.uid, t)?;
@@ -284,8 +325,8 @@ pub fn pin_color(kind: PinKind) -> Color32 {
     }
 }
 
-/// Draw the mesh (when `show_mesh`) and pins of `layer` (the pin under `hover` is drawn larger);
-/// returns pin hit targets.
+/// Draw the mesh and pins of `layer` that `options` shows (the pin under `hover` is drawn larger);
+/// returns the drawn pins' hit targets.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     painter: &egui::Painter,
@@ -293,7 +334,7 @@ pub fn draw(
     ectx: &EvalCtx,
     layer: &Layer,
     ov: &Overlay,
-    show_mesh: bool,
+    options: &PuppetOptions,
     selected: &[u64],
     hover: Option<Pos2>,
 ) -> Vec<PinHit> {
@@ -304,7 +345,7 @@ pub fn draw(
     };
     let mut hits = vec![];
     for (_, mesh, def, pins) in ov.iter() {
-        if show_mesh {
+        if options.show_mesh {
             let st = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xf0, 0xd0, 0x40, 110));
             for t in &mesh.tris {
                 let (a, b, c) = (scr(def[t[0]]), scr(def[t[1]]), scr(def[t[2]]));
@@ -313,7 +354,7 @@ pub fn draw(
                 painter.line_segment([c, a], st);
             }
         }
-        for pn in pins {
+        for pn in pins.iter().filter(|_| options.show_pins) {
             let at = pin_position(mesh, def, pn);
             let pos = scr(at);
             let sel = selected.contains(&pn.uid);
@@ -390,11 +431,17 @@ mod overlay_tests {
         app.session.project.comp(cid).unwrap().layer(id).unwrap().clone()
     }
 
+    /// The overlay of the layer's one Puppet effect.
+    fn overlay_now(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, id: LayerId) -> Option<Overlay> {
+        let l = layer(app, cid, id);
+        overlay(app, ctx, cid, &l, effects(&l).next()?, Tick(0), &mut OVERLAY_GRACE.clone())
+    }
+
     /// The overlay, once evaluated for the project as it is (at most 30 s).
     fn landed(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, id: LayerId, not: Option<&Overlay>) -> Overlay {
         let t0 = std::time::Instant::now();
         loop {
-            if let Some(ov) = overlay(app, ctx, cid, &layer(app, cid, id), Tick(0)).filter(|ov| not.is_none_or(|n| !Arc::ptr_eq(ov, n))) {
+            if let Some(ov) = overlay_now(app, ctx, cid, id).filter(|ov| not.is_none_or(|n| !Arc::ptr_eq(ov, n))) {
                 return ov;
             }
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the overlay never landed");
@@ -407,7 +454,7 @@ mod overlay_tests {
     fn a_cached_layers_overlay_is_evaluated_at_once() {
         let (app, cid, id) = pinned(false);
         let ctx = egui::Context::default();
-        let ov = overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0)).expect("evaluated in the frame");
+        let ov = overlay_now(&app, &ctx, cid, id).expect("evaluated in the frame");
         assert_eq!(ov.len(), 1, "one mesh");
         assert_eq!(ov[0].3.len(), 2, "with its two pins");
     }
@@ -419,13 +466,13 @@ mod overlay_tests {
     fn a_precomps_overlay_is_evaluated_off_the_ui_thread_and_the_last_one_drawn_meanwhile() {
         let (mut app, cid, id) = pinned(true);
         let ctx = egui::Context::default();
-        assert!(overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0)).is_none(), "evaluated on the UI thread");
+        assert!(overlay_now(&app, &ctx, cid, id).is_none(), "evaluated on the UI thread");
         let first = landed(&app, &ctx, cid, id, None);
         assert_eq!(first[0].3.len(), 2);
 
         // An edit elsewhere: a new revision, the precomp rendered again.
         app.session.execute("layer.newSolid", json!({"name": "Other", "width": 10, "height": 10})).unwrap();
-        let meanwhile = overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0)).expect("the last overlay");
+        let meanwhile = overlay_now(&app, &ctx, cid, id).expect("the last overlay");
         assert!(Arc::ptr_eq(&meanwhile, &first), "the last overlay is drawn while the new one renders");
 
         let second = landed(&app, &ctx, cid, id, Some(&first));
@@ -447,7 +494,7 @@ mod overlay_tests {
         let ctx = egui::Context::default();
         let old = landed(&app, &ctx, cid, id, None);
         app.session.replace_project((*next.session.project).clone(), None);
-        let drawn = overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0));
+        let drawn = overlay_now(&app, &ctx, cid, id);
         assert!(drawn.is_none_or(|ov| !Arc::ptr_eq(&ov, &old)), "the old project's overlay drawn");
     }
 
