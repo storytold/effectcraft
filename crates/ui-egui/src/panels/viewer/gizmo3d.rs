@@ -448,32 +448,48 @@ fn same_reach(a: &Part, b: &Part) -> bool {
 }
 
 /// Register the automation ids of `parts`, shown in `area`: `{prefix}.{layer}.scale.{x|y|z}` on each
-/// scale handle, `{prefix}.{layer}.ring.{x|y|z}` at the ring's point nearest the top-right corner of
-/// `area` among those where a press takes that ring. A press on an id takes its part:
-/// the arrows' grabbed stretches `arrows` come first, as on a press. A part no press reaches (one
-/// under another selected layer's gizmo, or outside `area`) gets no id. A part shaped exactly as one before it is
-/// such a part and is passed over without trying its points, so selected layers stacked on one
+/// scale handle (its centre, or else near its edge), `{prefix}.{layer}.ring.{x|y|z}` at the ring's
+/// point nearest the top-right corner of `area` among those where a press takes that ring. A press on an id takes its part:
+/// what `claimed` says a press takes before the gizmo (a guide, a region of interest handle) and the
+/// arrows' grabbed stretches `arrows` come first, as on a press. A part no press reaches (one under
+/// those or another selected layer's gizmo, or outside `area`) gets no id. A part shaped exactly as one
+/// before it is such a part and is passed over without trying its points, so selected layers stacked on one
 /// anchor point cost no more than one.
-pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], arrows: &[[Pos2; 2]], area: Rect) {
+pub(super) fn register(
+    app: &mut EffectcraftApp,
+    prefix: &str,
+    parts: &[Part],
+    arrows: &[[Pos2; 2]],
+    area: Rect,
+    claimed: &dyn Fn(&EffectcraftApp, Pos2) -> bool,
+) {
     let corner = area.right_top();
     let own = |part: &Part, q: Pos2| handle_reach(part, q).or_else(|| ring_reach(part, q)).is_some();
-    let grabs = |part: &Part, q: Pos2| {
+    let grabs = |app: &EffectcraftApp, part: &Part, q: Pos2| {
         area.contains(q)
             && !arrows.iter().any(|s| segment_distance(q, *s) < ARROW_GRAB)
             && own(part, q)
             && part_at(parts, q).is_some_and(|hit| std::ptr::eq(hit, part))
+            && !claimed(app, q)
     };
     for (i, part) in parts.iter().enumerate() {
         if parts.iter().take(i).any(|before| same_reach(before, part)) {
             continue;
         }
-        let (kind, mut candidates, label) = match &part.kind {
-            PartKind::Scale { at, .. } => ("scale", vec![*at], crate::i18n::tr("3D scale handle")),
-            PartKind::Ring { runs, .. } => ("ring", runs.iter().flatten().copied().collect::<Vec<Pos2>>(), crate::i18n::tr("3D rotation ring")),
+        let (kind, candidates, label) = match &part.kind {
+            PartKind::Scale { at, .. } => {
+                let edge = SCALE_GRAB - 1.0;
+                let near = [Vec2::ZERO, vec2(edge, 0.0), vec2(-edge, 0.0), vec2(0.0, edge), vec2(0.0, -edge)];
+                ("scale", near.map(|d| *at + d).to_vec(), crate::i18n::tr("3D scale handle"))
+            }
+            PartKind::Ring { runs, .. } => {
+                let mut points: Vec<Pos2> = runs.iter().flatten().copied().collect();
+                points.sort_by(|a, b| a.distance(corner).total_cmp(&b.distance(corner)));
+                ("ring", points, crate::i18n::tr("3D rotation ring"))
+            }
         };
-        candidates.sort_by(|a, b| a.distance(corner).total_cmp(&b.distance(corner)));
         let Some(name) = NAMES.get(part.axis) else { continue };
-        if let Some(q) = candidates.into_iter().find(|q| grabs(part, *q)) {
+        if let Some(q) = candidates.into_iter().find(|q| grabs(app, part, *q)) {
             app.auto.add(&format!("{prefix}.{}.{kind}.{name}", part.layer.0), Rect::from_center_size(q, vec2(12.0, 12.0)), label);
         }
     }

@@ -235,7 +235,7 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         }
         parts.extend(g.parts);
     }
-    gizmo3d::register(app, &format!("viewer.pane.{pos}.gizmo"), &parts, &arrows, map.area);
+    gizmo3d::register(app, &format!("viewer.pane.{pos}.gizmo"), &parts, &arrows, map.area, &|app, q| super::claimed_before_gizmo(app, ectx.comp, map, q));
     VIEW_CAM.with(|c| c.set(viewer_cam));
 }
 

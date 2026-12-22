@@ -351,6 +351,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     phase_layers(app, ui, &ectx, &mut v);
     phase_scene(app, &ectx, &mut v);
     phase_rigs(app, ui, &ectx, &mut v);
+    register_gizmo(app, &v);
     let resp = phase_menu(app, ui, &ectx, &mut v);
     phase_hover(app, ui, &ectx, &resp, &mut v);
     phase_press(app, ui, &ectx, &resp, &mut v);
@@ -828,8 +829,6 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 }
             }
         }
-        let arrows: Vec<[Pos2; 2]> = axis_hits.iter().map(|h| h.1).collect();
-        gizmo3d::register(app, "viewer.gizmo", &gizmo_hits, &arrows, map.area);
     }
     v.handle_hits = handle_hits;
     v.axis_hits = axis_hits;
@@ -841,6 +840,29 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
     v.paths = paths;
     v.selected = selected;
     v.sel_vertices = sel_vertices;
+}
+
+/// Whether a press at `q` in a pane showing `map` goes to a region of interest handle or, with the
+/// Selection tool, to a guide: both come before the 3D gizmo.
+fn claimed_before_gizmo(app: &EffectcraftApp, comp: &Comp, map: &ViewerMap, q: Pos2) -> bool {
+    let comp_rect = Rect::from_min_size(map.origin, vec2(map.comp[0], map.comp[1]) * map.zoom);
+    roi_drag(app, map, comp_rect, map.zoom, q).is_some() || (app.ui.tool == Tool::Selection && vt::guide_at(app, comp, map, q).is_some())
+}
+
+/// Register the automation ids of the active pane's gizmo parts, once everything a press takes before
+/// them is laid out (the order of [`phase_dragstart`]).
+fn register_gizmo(app: &mut EffectcraftApp, v: &Vw<'_>) {
+    let arrows: Vec<[Pos2; 2]> = v.axis_hits.iter().map(|h| h.1).collect();
+    let claimed = |app: &EffectcraftApp, q: Pos2| {
+        claimed_before_gizmo(app, v.comp, &v.map, q)
+            || (app.ui.tool == Tool::Selection
+                && (tools::light_handle_at(&v.light_handles, q).is_some()
+                    || v.ft.as_ref().and_then(|f| ov::begin_ft_drag(f, q, &v.map)).is_some()
+                    || v.key_hits.iter().any(|h| h.pos.distance(q) < 6.0)
+                    || super::tracker::hit_at(&v.track_hits, q).is_some()
+                    || v.vertex_hits.iter().any(|h| h.pos.distance(q) < vertex_grab_radius(q, v.handle_hits.iter().map(|h| h.2)))))
+    };
+    gizmo3d::register(app, "viewer.gizmo", &v.gizmo_hits, &arrows, v.map.area, &claimed);
 }
 
 fn phase_scene(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {

@@ -334,6 +334,29 @@ fn a_ring_and_a_scale_handle_aimed_at_in_a_side_pane_are_grabbed() {
     assert!(after[0] > before[0] + 10.0 && after[1..] == before[1..], "only X Scale grew: {before:?} -> {after:?}");
 }
 
+/// A press in a side pane takes a guide before the gizmo there too, so the id of a scale handle a guide
+/// crosses is where the press reaches the handle.
+#[test]
+fn a_side_pane_s_scale_handle_id_is_off_a_guide_that_crosses_it() {
+    let (mut h, solid) = harness(4);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    h.state_mut().ui.viewer.guides = true;
+    h.state_mut().ui.viewer.pane_frames[1] = effectcraft_ui_egui::state::PaneFrame { zoom: Some(1.0), pan: [0.0, 0.0] };
+    settle(&mut h);
+    // Pane 1 is the Front view: a comp pixel across is a point across.
+    let (handle, anchor) = (centre(&h, &format!("viewer.pane.1.gizmo.{solid}.scale.x")), centre(&h, &format!("viewer.pane.1.anchor.{solid}")));
+    let x = pos3(&mut h, solid, "position")[0] + f64::from(handle.x - anchor.x);
+    h.state_mut().session.execute("view.addGuide", json!({"orientation": "vertical", "position": x})).unwrap();
+    settle(&mut h);
+    let guides = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().guides.clone();
+    let (before, s0) = (guides(&h), pos3(&mut h, solid, "scale"));
+    let from = centre(&h, &format!("viewer.pane.1.gizmo.{solid}.scale.x"));
+    drag(&mut h, from, from + egui::vec2(36.0, 0.0), PointerButton::Primary);
+    let s1 = pos3(&mut h, solid, "scale");
+    assert!(s1[0] > s0[0] + 10.0 && s1[1..] == s0[1..], "X Scale grew alone: {s0:?} -> {s1:?}");
+    assert_eq!(guides(&h), before, "the guide stayed");
+}
+
 /// A selected layer outside a side pane's picture registers no controls there: their rectangles
 /// would lie over the neighbouring pane, where a press is that pane's.
 #[test]

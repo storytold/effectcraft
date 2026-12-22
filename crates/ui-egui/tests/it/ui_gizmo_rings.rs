@@ -605,3 +605,23 @@ fn a_locked_layer_keeps_its_arrows_in_every_mode() {
         assert_eq!(paths, 0, "a locked layer in {mode} with {tool:?} shows no ring");
     }
 }
+
+/// A guide takes a press before the gizmo does, so a scale handle's id sits where a press reaches the
+/// handle: a drag from it scales the layer with a guide through the handle's centre, and moves no guide.
+#[test]
+fn a_scale_handle_s_id_is_off_a_guide_that_crosses_it() {
+    let (mut h, solid) = harness("scale");
+    h.state_mut().ui.viewer.zoom = Some(1.0);
+    h.state_mut().ui.viewer.guides = true;
+    settle(&mut h);
+    let across = centre(&h, &format!("viewer.gizmo.{solid}.scale.x")).x - centre(&h, &format!("viewer.anchor.{solid}")).x;
+    h.state_mut().session.execute("view.addGuide", json!({"orientation": "vertical", "position": 320.0 + across})).unwrap();
+    settle(&mut h);
+    let guides = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().guides.clone();
+    let (before, s0) = (guides(&h), vec3(&mut h, solid, "scale"));
+    let from = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    drag(&mut h, from, from + vec2(36.0, 0.0), Modifiers::NONE);
+    let s1 = vec3(&mut h, solid, "scale");
+    assert!(s1[0] > s0[0] + 10.0 && s1[1..] == s0[1..], "X Scale grew alone: {s0:?} -> {s1:?}");
+    assert_eq!(guides(&h), before, "the guide stayed");
+}
