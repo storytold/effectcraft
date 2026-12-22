@@ -21,11 +21,9 @@ const COMMAND: &str = "layer.unprecompose";
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub command: Option<(Value, Vec<String>)>,
-    /// The project the reasons are about: when it has changed by the time of the answer, they are
-    /// worked out again.
-    project: Option<std::sync::Arc<effectcraft_engine::project::Project>>,
-    /// Its id in the history.
-    state: u64,
+    /// The state of the project the reasons are about (`History::current_id`, `History::moves`): when
+    /// it has changed by the time of the answer, they are worked out again.
+    state: (u64, u64),
     /// Whether it unpacks more than one pre-comp layer.
     pub several: bool,
 }
@@ -56,9 +54,8 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
         pinned.insert("comp".into(), json!(comp.0));
     }
     let several = r["precomps"].as_array().is_some_and(|l| l.len() > 1);
-    let project = Some(app.session.project.clone());
-    let state = app.session.history.current_id;
-    app.dialog_state.unprecompose = Pending { command: Some((Value::Object(pinned), warnings)), project, state, several };
+    let state = (app.session.history.current_id, app.session.history.moves);
+    app.dialog_state.unprecompose = Pending { command: Some((Value::Object(pinned), warnings)), state, several };
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
 }
@@ -128,18 +125,17 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 /// The prompt's answer: Cancel (`false`) drops the unpack, Unpack Anyway runs it with `force`.
 fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
     app.dialog = None;
-    let asked_about = app.dialog_state.unprecompose.project.take();
+    let (state, moves) = app.dialog_state.unprecompose.state;
     let Some((params, _)) = app.dialog_state.unprecompose.command.take() else { return };
     if go {
-        // With the project undone, other layers can have the ids of the ones that were asked about.
-        if app.session.history.undone(app.dialog_state.unprecompose.state) {
+        // After an undo, other layers can have the ids of the ones that were asked about.
+        if app.session.history.moves != moves {
             app.ui.status = tr("The project was undone meanwhile, so nothing was unpacked").to_string();
             return;
         }
         // The answer is about the project as it was. After an edit the prompt opens again with the
         // reasons there are now.
-        let same = asked_about.is_some_and(|p| std::sync::Arc::ptr_eq(&p, &app.session.project));
-        if !same && guard(app, COMMAND, &params) == Ok(true) {
+        if app.session.history.current_id != state && guard(app, COMMAND, &params) == Ok(true) {
             return;
         }
         // An error is already in the status bar.
@@ -283,11 +279,6 @@ mod tests {
         opacity(&mut app, two);
         finish(&mut app, &ctx, true);
         assert_eq!((app.dialog, layer_count(&app.session)), (Some(Dialog::Unprecompose), 2), "asked again, nothing changed");
-        // Cancel lets go of the project the prompt was about.
-        let answers = (app.dialog, app.dialog_state.unprecompose.command.clone());
-        finish(&mut app, &ctx, false);
-        assert!(app.dialog.is_none() && app.dialog_state.unprecompose.project.is_none());
-        (app.dialog, app.dialog_state.unprecompose.command) = answers;
         assert_eq!(app.dialog_state.unprecompose.command.as_ref().unwrap().1.len(), 2);
         app.session.execute("edit.clear", json!({"layers": [two]})).unwrap();
         finish(&mut app, &ctx, true);
@@ -306,9 +297,14 @@ mod tests {
             app.session.state.selected_layers[0].0
         };
         let asked = other(&mut app);
-        app.session.execute("prop.set", json!({"layer": asked, "path": "transform/opacity", "value": 50})).unwrap();
+        let fade = |app: &mut EffectcraftApp, opacity: f64| {
+            app.session.execute("prop.set", json!({"layer": asked, "path": "transform/opacity", "value": opacity, "merge": "fade"})).unwrap();
+        };
+        fade(&mut app, 50.0);
         crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"layers": [asked]})).unwrap();
         assert_eq!(app.dialog, Some(Dialog::Unprecompose));
+        // Folded into the step before, so the history has no state left that the prompt was about.
+        fade(&mut app, 60.0);
         assert!(app.session.undo() && app.session.undo());
         assert_eq!(other(&mut app), asked, "a new layer with the same id");
         finish(&mut app, &ctx, true);

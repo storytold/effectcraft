@@ -40,6 +40,9 @@ pub struct History {
     /// It becomes the id of the step the current state turns into, and the state moved to takes
     /// its own id from here. A fresh history starts with id 0, which no other state ever gets.
     pub current_id: u64,
+    /// How often another state than a new one became the current one (undo, redo, a history jump).
+    /// What is made after that can have the ids of what was there before.
+    pub moves: u64,
     /// The ids of the states held, shared by every copy of the history so that a copy kept for
     /// a rollback never hands out an id again.
     pub(crate) ids: Arc<Mutex<StateIds>>,
@@ -300,12 +303,6 @@ impl History {
         self.ids().id_of(p)
     }
 
-    /// Whether the state with id `id` was undone: it is one to redo, or on a branch. The layers made
-    /// after that can have the ids of the ones it had.
-    pub fn undone(&self, id: u64) -> bool {
-        self.redo.iter().chain(self.branches.iter().flat_map(|b| &b.steps)).any(|(_, state)| self.id_of(state) == id)
-    }
-
     /// Note the id of a state the history holds, unless it has one.
     pub fn register(&self, p: &Arc<Project>, id: u64) {
         self.ids().register(p, id);
@@ -406,7 +403,7 @@ impl History {
     /// Drop every state but the current one (Edit ▸ Purge ▸ Undo). The current state keeps its id,
     /// and no id handed out so far is ever handed out again.
     pub fn clear(&mut self) {
-        *self = History { current_id: self.current_id, ids: self.ids.clone(), ..History::default() };
+        *self = History { current_id: self.current_id, moves: self.moves, ids: self.ids.clone(), ..History::default() };
     }
 
     /// Start over for another project (New / Open Project): [`History::clear`], and the project
@@ -414,6 +411,7 @@ impl History {
     pub fn restart(&mut self) {
         self.clear();
         self.renew_current();
+        self.moves += 1;
     }
 
     /// The history as a tree, given the current state.
@@ -524,6 +522,7 @@ impl Session {
         // The state left is held by the history now, under the id it had as the current one.
         self.history.register(&cur, self.history.current_id);
         self.history.current_id = a.id[target];
+        self.history.moves += 1;
         self.history.undo = undo;
         self.history.redo = redo;
         self.history.branches = branches;

@@ -698,8 +698,12 @@ impl Code {
     fn ends_in_header(&self) -> bool {
         let words = ["if", "while", "for", "with", "switch"];
         let before = words.iter().find_map(|w| self.text.trim_end().strip_suffix(w)).unwrap_or("").trim_end();
-        let in_statements = self.open.last().is_none_or(|(kind, _)| *kind == Bracket::Statement);
-        self.ends_in_any(&words) && !before.ends_with(',') && (in_statements || !before.ends_with('{'))
+        self.ends_in_any(&words) && !before.ends_with(',') && (self.in_statements() || !before.ends_with('{'))
+    }
+
+    /// Whether the innermost open bracket is that of a block or body, or there is none.
+    fn in_statements(&self) -> bool {
+        self.open.last().is_none_or(|(kind, _)| *kind == Bracket::Statement)
     }
 
     /// Whether a `{` that comes next opens the body of a function that is a value
@@ -717,7 +721,11 @@ impl Code {
     /// Whether a `{` that comes next opens a block or a body, and no object.
     fn at_block(&self) -> bool {
         let before = self.text.trim_end();
-        before.is_empty() || before.ends_with([')', '{', '}', ';']) || before.ends_with("=>") || self.ends_in_any(&["do", "else", "try", "finally"])
+        // After a label or a `case`, and no conditional's `:`.
+        let statement = before.rsplit([';', '{', '}']).next().unwrap_or("");
+        let labelled = before.ends_with(':') && self.in_statements() && !statement.contains('?');
+        let after_word = self.ends_in_any(&["do", "else", "try", "catch", "finally"]);
+        before.is_empty() || before.ends_with([')', '{', '}', ';']) || before.ends_with("=>") || labelled || after_word
     }
 
     /// Whether a value or statement comes next, so that a `/` starts a regular expression and
@@ -796,7 +804,8 @@ fn is_parameter(name: &str, list: &str, quoted: impl Fn(usize) -> bool) -> bool 
             _ => {}
         }
         let after = list.get(at..).and_then(|l| l.strip_prefix(name)).filter(|_| default.is_none());
-        let whole = after.is_some_and(|a| !a.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')));
+        // A longer name, or the key of what is taken apart (`{thisComp: t}`), is none.
+        let whole = after.is_some_and(|a| !a.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')) && !a.trim_start().starts_with(':'));
         if whole && ends_in_word(list.get(..at + name.len()).unwrap_or(""), name) {
             return true;
         }
