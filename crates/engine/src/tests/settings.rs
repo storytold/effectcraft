@@ -999,6 +999,45 @@ fn a_linked_project_keeps_its_footage_beside_the_file() {
     from_template.prefs.project.template_path = link.to_str().unwrap().into();
     from_template.execute("file.newProject", json!({})).unwrap();
     assert!(paths(&from_template).contains(&clip), "template: {:?}", paths(&from_template));
+
+    // The folder footage moved with the project is looked for in is the one the project was opened
+    // from: a link pointed at another project since doesn't move the search there.
+    let (job2, other) = (d.join("job2"), d.join("other"));
+    std::fs::create_dir_all(&job2).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("moved2.png"), b"x").unwrap();
+    std::fs::copy(&real, other.join("shot.ecproj")).unwrap();
+    let gone2 = d.join("gone/moved2.png");
+    let mut second = Session::default();
+    let f = Footage { path: gone2.to_str().unwrap().into(), width: 64, height: 48, has_video: true, ..Default::default() };
+    Arc::make_mut(&mut second.project).add_item("moved2", Default::default(), None, ItemKind::Footage(f));
+    second.execute("file.saveAs", json!({"path": job2.join("shot.ecproj")})).unwrap();
+    let redirected = d.join("redirected.ecproj");
+    symlink(job2.join("shot.ecproj"), &redirected).unwrap();
+    let mut r = Session::default();
+    r.execute("file.open", json!({"path": redirected})).unwrap();
+    std::fs::remove_file(&redirected).unwrap();
+    symlink(other.join("shot.ecproj"), &redirected).unwrap();
+    r.execute("footage.check", json!({"wait": true})).unwrap();
+    assert_eq!(paths(&r), [gone2.to_str().unwrap()], "footage of another project's folder was adopted");
+
+    // A link to a path that isn't Unicode has no folder footage paths can be taken from, and the
+    // link's folder is not a substitute: nothing is read.
+    // (a file system that refuses such a name, macOS's, has nothing to test)
+    let odd = d.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"caf\xe9.ecproj"));
+    if std::fs::copy(&real, &odd).is_ok() {
+        let odd_link = d.join("odd-link.ecproj");
+        symlink(&odd, &odd_link).unwrap();
+        let link = odd_link.to_str().unwrap();
+        let mut s = Session::default();
+        for (command, params) in [("file.open", json!({"path": link})), ("file.importProject", json!({"path": link}))] {
+            let e = s.execute(command, params).expect_err(command).to_string();
+            assert!(e.contains("isn't valid Unicode"), "{command}: {e}");
+        }
+        s.prefs.project.use_template = true;
+        s.prefs.project.template_path = link.into();
+        assert!(s.execute("file.newProject", json!({})).expect_err("template").to_string().contains("isn't valid Unicode"));
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -1101,6 +1140,13 @@ fn an_atomic_write_keeps_the_mode_and_never_writes_into_a_more_open_file() {
         assert_eq!(while_written, want, "{what}: the temporary file while written");
         assert_eq!(mode(&f), want, "{what}: the saved file");
         assert_eq!(std::fs::read(&f).unwrap(), b"after", "{what}");
+    }
+    // A new file in another group than the old one (the owner is the same) keeps the owner's and
+    // everyone's bits but not the old group's: members of its group never read what only the old
+    // group could. The rows: mode before, and whether the new file is in the old file's group.
+    let rows = [(0o640, true, 0o640), (0o640, false, 0o600), (0o664, false, 0o604), (0o4755, false, 0o4705), (0o070, false, 0o000), (0o600, false, 0o600)];
+    for (before, same_group, want) in rows {
+        assert_eq!(crate::config::carried_mode(before, same_group), want, "{before:o}, same group: {same_group}");
     }
     let _ = std::fs::remove_dir_all(d);
 }

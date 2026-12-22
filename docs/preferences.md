@@ -344,7 +344,9 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
 - On Linux and macOS a save keeps the file's mode. When a save replaces an existing file, the
   temporary file is readable by its owner only until it has that file's mode, so a private project
   is never written into a more open file; if the file system refuses the mode, the save goes on
-  with the owner-only file. A new file gets the usual default mode.
+  with the owner-only file. The new file also gets the old file's group when that is allowed; when it
+  isn't, the old group's access bits are not copied, so another group never reads what only the old
+  group could. A new file gets the usual default mode.
 - A project save through a symbolic link replaces the file the link points to, with the temporary
   file next to that file, and the link stays. A link to a file that doesn't exist is an error, and
   nothing is written. A chain is followed up to the operating system's own limit (40 links on

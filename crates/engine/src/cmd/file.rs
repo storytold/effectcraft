@@ -16,10 +16,10 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
     // Settings ▸ Project ▸ New Project Loads Template: open the template as an untitled project.
     let tpl = s.prefs.project.template_path.trim().to_string();
     if s.prefs.project.use_template && !tpl.is_empty() {
-        let bytes = s.services.read_file(&tpl).map_err(|e| EngineError::Other(format!("cannot read the new project template {tpl}: {e}")))?;
+        // the bytes and the document they came from, observed together (a link may change)
+        let (bytes, document, _) = read_document(s, &tpl, &format!("cannot read the new project template {tpl}"))?;
         let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("the new project template is not a project file".into()))?;
         let mut proj = Project::from_json(&text)?;
-        let document = crate::doc_path::document_of(&tpl);
         crate::doc_path::resolve_footage(&mut proj, Some(&document));
         s.replace_project(proj, None);
         s.stored_paths.add(&s.project, Some(&document));
@@ -40,28 +40,36 @@ fn demo(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"comp": s.state.active_comp.map(|c| c.0)}))
 }
 
+/// The bytes of the project file at `path`, the document its relative footage is taken from
+/// ([`crate::doc_path::document_of`]) and the file's stamp, as one observation. If another process
+/// writes the project while we read, this retries instead of recording that later stamp as the
+/// identity of the bytes we loaded — otherwise the watcher would miss the external edit. A link at
+/// `path` that was pointed elsewhere during the read is retried too: the footage is resolved beside
+/// the file the bytes came from. `cannot_read` starts the error when the file can't be read. File ▸
+/// Open, the New Project template and Import Project all read this way.
+pub(crate) fn read_document(s: &Session, path: &str, cannot_read: &str) -> Result<(Vec<u8>, String, Option<(u64, u128)>)> {
+    let observe = || -> Result<(String, Option<(u64, u128)>)> {
+        let document = crate::doc_path::document_of(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+        Ok((document, s.services.stamp(path)))
+    };
+    let mut attempts = 0;
+    loop {
+        let before = observe()?;
+        let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("{cannot_read}: {e}")))?;
+        let after = observe()?;
+        if before == after {
+            return Ok((bytes, after.0, after.1));
+        }
+        attempts += 1;
+        if attempts == 3 {
+            return Err(EngineError::Other(format!("{path} changed while opening; try again")));
+        }
+    }
+}
+
 pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.open", "missing `path`"))?;
-    // Read the bytes and their stamp as one observation. If another process writes the project
-    // while we read, retry instead of recording that later stamp as the identity of the bytes
-    // we loaded — otherwise the watcher would miss the external edit. A link at `path` that was
-    // pointed elsewhere during the read is retried too: the footage is resolved beside the file
-    // the bytes came from.
-    let (bytes, (document, stamp)) = {
-        let mut attempts = 0;
-        loop {
-            let before = (crate::doc_path::document_of(path), s.services.stamp(path));
-            let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-            let after = (crate::doc_path::document_of(path), s.services.stamp(path));
-            if before == after {
-                break (bytes, after);
-            }
-            attempts += 1;
-            if attempts == 3 {
-                return Err(EngineError::Other(format!("{path} changed while opening; try again")));
-            }
-        }
-    };
+    let (bytes, document, stamp) = read_document(s, path, &format!("cannot read {path}"))?;
     let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("not a text project file".into()))?;
     // XML copies (File ▸ Save a Copy As XML…) open like the JSON project.
     let text = if crate::xml_project::is_xml(&text) { crate::xml_project::from_xml(&text).map_err(EngineError::Other)? } else { text };
@@ -124,7 +132,7 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
     // project saves follow links: settings, auto-saves and caches are files EffectCraft makes.
     let cannot = |e: &dyn std::fmt::Display| EngineError::Other(format!("cannot write {path}: {e}"));
     let target = crate::config::follow_links(std::path::Path::new(path)).map_err(|e| cannot(&e))?;
-    let document = crate::doc_path::document_at(path, Some(target.clone()));
+    let document = crate::doc_path::document_at(path, Some(target.clone())).map_err(|e| cannot(&e))?;
     if in_place && let Some((_, was)) = s.project_document.as_ref().filter(|(at, was)| at == path && *was != document) {
         return Err(cannot(&format!(
             "it now leads to {document}, not to {was}, the file this project was opened from or last saved to; use Save As to write it there"

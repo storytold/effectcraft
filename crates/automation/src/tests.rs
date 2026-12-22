@@ -1461,6 +1461,21 @@ fn a_save_checks_the_write_roots_where_its_links_lead_when_it_writes() {
     // a link that stays inside is followed, through `..` too
     save("inside.ecproj").unwrap();
     assert_ne!(std::fs::read(&inside).unwrap(), b"before");
+    // The entry a project write replaces is what is judged, not where a link at that entry leads:
+    // a link outside the roots that leads inside them is refused, and one inside that leads
+    // outside is replaced, leaving its target alone.
+    let saved = std::fs::read(&inside).unwrap();
+    let (outward, inward) = (outside.join("to-inside.ecproj"), write.join("to-outside.ecproj"));
+    symlink(&inside, &outward).unwrap();
+    symlink(&other, &inward).unwrap();
+    let e = s.services.write_project(&outward.to_string_lossy(), b"after").expect_err("the entry is outside the write roots");
+    assert!(e.to_string().contains("outside the automation roots"), "{e}");
+    assert_eq!(std::fs::read(&inside).unwrap(), saved);
+    assert!(std::fs::symlink_metadata(&outward).unwrap().file_type().is_symlink(), "the link outside was replaced");
+    s.services.write_project(&inward.to_string_lossy(), b"after").unwrap();
+    assert_eq!(std::fs::read(&inward).unwrap(), b"after");
+    assert!(!std::fs::symlink_metadata(&inward).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&other).unwrap(), b"before");
     let _ = std::fs::remove_dir_all(&base);
 }
 

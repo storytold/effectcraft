@@ -154,13 +154,19 @@ impl Protected {
             // would send the next save somewhere else, and the project file would miss it.
             let start = Path::new(path);
             let mut via = Vec::new();
-            let _ = crate::config::follow_links_via(start, &mut via);
+            let followed = crate::config::follow_links_via(start, &mut via);
             for link in via.into_iter().filter(|link| link != start) {
                 found.add(link, Source::Project);
             }
-            let file = crate::doc_path::document_of(path);
-            if file != path {
-                found.add(PathBuf::from(file), Source::Project);
+            match crate::doc_path::document_of(path) {
+                Ok(file) if file != path => found.add(PathBuf::from(file), Source::Project),
+                Ok(_) => {}
+                // a target that isn't Unicode has no document, but it is still the project's file
+                Err(_) => {
+                    if let Some(file) = followed.ok().filter(|file| file != start) {
+                        found.add(file, Source::Project);
+                    }
+                }
             }
         }
         found

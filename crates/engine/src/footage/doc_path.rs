@@ -44,20 +44,26 @@ impl std::error::Error for NotFollowed {}
 /// save writes them into it (#2873), so they are beside it, not beside the link. Links in the
 /// folders on the way to a linked file are resolved too, so a `..` in a link's target starts at
 /// the real folder (not on Windows, where the resolved form is a `\\?\` path nobody wrote).
-pub(crate) fn document_of(path: &str) -> String {
+///
+/// A link that leads to a path that isn't valid Unicode is an error: the footage paths can't be
+/// taken from that folder, and taking them from the link's folder would load footage the project
+/// doesn't mean.
+pub(crate) fn document_of(path: &str) -> std::io::Result<String> {
     // not a link, or one that can't be followed (reading or saving it reports why)
     document_at(path, crate::config::follow_links(Path::new(path)).ok())
 }
 
 /// [`document_of`] for `path` whose links were followed to `target` (`None`: they can't be).
-pub(crate) fn document_at(path: &str, target: Option<PathBuf>) -> String {
+pub(crate) fn document_at(path: &str, target: Option<PathBuf>) -> std::io::Result<String> {
     let target = match target {
         Some(target) if target != Path::new(path) => target,
-        _ => return path.to_string(),
+        _ => return Ok(path.to_string()),
     };
     let real = if cfg!(windows) { None } else { target.canonicalize().ok() };
-    // a target that isn't Unicode can't be saved to through the link (`save_to` refuses it)
-    real.unwrap_or(target).into_os_string().into_string().unwrap_or_else(|_| path.to_string())
+    real.unwrap_or(target)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the symbolic link at {path} points to a path that isn't valid Unicode")))
 }
 
 /// The file to open for `stored`, a footage path or `file:` URL stored in the project saved at

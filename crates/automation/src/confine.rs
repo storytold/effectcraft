@@ -270,6 +270,16 @@ impl Confinement {
 
     /// `path` resolved, if it is inside the roots for `access`.
     pub fn check(&self, path: &str, access: Access) -> Result<PathBuf> {
+        self.check_path(path, access, true)
+    }
+
+    /// Like [`Confinement::check`] for a path whose last part is replaced, not followed: a link
+    /// there is judged by where it sits, not by where it leads. Its folder is resolved.
+    pub fn check_entry(&self, path: &str, access: Access) -> Result<PathBuf> {
+        self.check_path(path, access, false)
+    }
+
+    fn check_path(&self, path: &str, access: Access, follow_last: bool) -> Result<PathBuf> {
         let denied = |why: &str| {
             let kind = if access == Access::Read { "read" } else { "write" };
             let roots: Vec<String> = self.roots(access).map(|r| r.display().to_string()).collect();
@@ -283,7 +293,8 @@ impl Confinement {
         if p.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(denied("`..` is not allowed"));
         }
-        let real = resolve(p).ok_or_else(|| denied("it can't be resolved"))?;
+        let real = if follow_last { resolve(p) } else { p.file_name().and_then(|name| p.parent().and_then(resolve).map(|dir| dir.join(name))) };
+        let real = real.ok_or_else(|| denied("it can't be resolved"))?;
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
     }
 
@@ -814,13 +825,14 @@ impl Services for ConfinedServices {
     /// The command was checked before it ran, and the save has followed links since: check the file
     /// it is about to replace. The write replaces the entry `path` names without following it, so
     /// the real folder is what decides where it lands, and writing by that path leaves no link in
-    /// it to follow again.
+    /// it to follow again. That entry itself must be inside the write roots, whatever it is or
+    /// leads to: a link outside them that points inside is replaced, so it is refused.
     fn write_project(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         let p = Path::new(path);
         let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Err(std::io::ErrorKind::InvalidInput.into()) };
         let real = dir.canonicalize()?.join(name);
         let real = real.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
-        self.confinement.check(real, Access::Write).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        self.confinement.check_entry(real, Access::Write).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.inner.write_project(real, data)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {

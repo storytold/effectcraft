@@ -226,8 +226,9 @@ fn create_temp(path: &Path, private: bool) -> std::io::Result<(std::fs::File, Pa
 /// On Unix the file keeps its mode: an existing file's mode is set on the temporary file, which
 /// starts private (0600), before anything is written into it, so a private file's data is never in
 /// a more open one and the rename doesn't reset the mode. Copying the mode is best effort: when a
-/// file system refuses it, the write goes on with the private temporary file. A new file gets the
-/// usual default. A symlink at `path` is replaced, not followed; project saves follow links first
+/// file system refuses it, the write goes on with the private temporary file. The temporary file is
+/// also given the old file's group; where that is refused, the group's bits are not copied
+/// ([`carried_mode`]). A new file gets the usual default. A symlink at `path` is replaced, not followed; project saves follow links first
 /// ([`follow_links`]).
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     atomic_write_with(path, data, |f, data| {
@@ -242,15 +243,21 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// file and leaves `path` untouched.
 pub fn atomic_write_with(path: &Path, data: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
     // Not following a link: `metadata` would read the mode of the file it points to.
-    let existing = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
+    let existing = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file());
     let (mut f, tmp) = create_temp(path, existing.is_some())?;
     #[cfg(unix)]
     let written = {
         // Best effort: some file systems refuse even a same-mode chmod. The temporary file already
         // starts private for an existing file, so a refused copy leaves it more private, never
         // more open, and the save goes on.
-        if let Some(mode) = existing {
-            let _ = f.set_permissions(mode);
+        if let Some(old) = &existing {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+            // The new file belongs to our group, which isn't always the old file's. Give it the
+            // old group back; where that is refused, the old group's access isn't copied, so
+            // members of another group never get to read what only the old group could.
+            let same_group = f.metadata().is_ok_and(|m| m.gid() == old.gid()) || fchown(&f, None, Some(old.gid())).is_ok();
+            let mode = carried_mode(old.permissions().mode(), same_group);
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
         }
         write(&mut f, data)
     };
@@ -265,6 +272,13 @@ pub fn atomic_write_with(path: &Path, data: &[u8], write: impl FnOnce(&mut std::
         return Err(e);
     }
     Ok(())
+}
+
+/// The mode a rewritten file gets from `mode`, the one it had: all of it when the new file is in the
+/// old file's group, without the group's bits when it isn't.
+#[cfg(unix)]
+pub(crate) fn carried_mode(mode: u32, same_group: bool) -> u32 {
+    if same_group { mode } else { mode & !0o070 }
 }
 
 /// Most symlinks followed from one path, the limit the operating system uses when it opens the
