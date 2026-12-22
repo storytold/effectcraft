@@ -120,8 +120,8 @@ fn rows(app: &mut EffectcraftApp) -> Arc<[Row]> {
     rows
 }
 
-/// Open the window when it is due and nothing is in its way: its project's footage check or a search for the files
-/// still running, another dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its
+/// Open the window when it is due and nothing is in its way: its project's footage check, a search for the files or an
+/// import still running (an import can end with a question of its own, which is not asked over a dialog), another dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its
 /// answer), or something its user is in the middle of ([`InUse`]) in the main window or in a panel's own OS window,
 /// which takes no input either while a dialog is up. A window whose project was replaced closes without a word.
 pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
@@ -144,7 +144,7 @@ pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if !app.dialog_state.missing_footage.due
         || super::precomp::modal_open(app)
         || app.file_dialogs.any()
-        || app.session.tasks.iter().any(|t| matches!(t.kind, "footageCheck" | "relink"))
+        || app.session.tasks.iter().any(|t| matches!(t.kind, "footageCheck" | "relink" | "import"))
         || app.session.state.text_edit.is_some()
     {
         return;

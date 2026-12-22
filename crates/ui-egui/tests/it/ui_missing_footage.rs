@@ -901,3 +901,28 @@ fn a_pick_armed_before_another_project_is_opened_ends_with_its_project() {
         assert!(wait_for(&mut h, 10, showing), "the window opens");
     }
 }
+
+/// The check can end while files are still being imported: the window waits, so the question about their unlabeled alpha
+/// is asked, and opens after it.
+#[test]
+fn the_window_waits_for_an_import_and_its_question() {
+    let (dir, path) = unplugged();
+    let matte = dir.path().join("matte.tga");
+    std::fs::write(&matte, b"not decoded here").unwrap();
+    let disk = Disk::new(true);
+    let held = Arc::new(AtomicBool::new(true));
+    let importer = Arc::new(Probe { held: held.clone() });
+    let mut h = open_with(&path, Session { services: disk.clone(), importer: Some(importer), ..Default::default() });
+    h.state_mut().session.execute("file.import", json!({"paths": [matte.to_string_lossy()], "background": true})).unwrap();
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1);
+    assert!(h.state().session.tasks.iter().any(|t| t.kind == "import"), "setup: the import is still running");
+    assert!(!showing(&h), "no window while files are imported");
+    held.store(false, Ordering::SeqCst);
+    assert!(wait_for(&mut h, 10, |h| h.state().dialog.is_some()), "the import ended");
+    assert_eq!(h.state().dialog, Some(Dialog::Form), "it asks how to interpret the alpha");
+    h.key_press(Key::Escape);
+    assert!(wait_for(&mut h, 10, showing), "answered: the window opens");
+}

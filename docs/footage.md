@@ -201,7 +201,7 @@ including files overwritten at the same path and byte size.
   marking the project modified.
 - **Footage missing on open** is listed in a Missing Footage window once that check is done and
   no text is being typed, no mouse button is held, no crosshair or eyedropper waits for its click in
-  the viewer and no menu, popup or other dialog is open: Reload looks again, Find in Folder… is Relink Missing Footage (below), Close leaves it
+  the viewer, no import is running and no menu, popup or other dialog is open: Reload looks again, Find in Folder… is Relink Missing Footage (below), Close leaves it
   missing. Plugging the drive back in is enough: the files are found again within seconds and the
   window closes. A path that is not opened (on another computer, unless the project is on the same
   share, or a Windows drive on another system) says why in its row; Reload finds a copy of the

@@ -265,7 +265,8 @@ that check finds a footage item's file missing, the app opens a Missing Footage 
 (`dialog.missingFootage.item.<id>`). It waits while a text field has the keyboard, viewer text is
 being edited, a mouse button is held, a menu or popup (a list, a colour picker, Fill or Stroke
 Options, OpenType, the Mini-Flowchart) is open, a crosshair or an eyedropper waits for its click in
-the viewer, another dialog or a file dialog is up, or a `file.relinkFootage` search runs. Once dismissed, it does not come back on `file.revert`,
+the viewer, another dialog or a file dialog is up, or a `file.relinkFootage` search or a background
+`file.import` runs. Once dismissed, it does not come back on `file.revert`,
 only on `file.open`. It blocks the panels until `ui_click` on `dialog.missingFootage.close` or
 Escape, or until the files are back. `dialog.missingFootage.reload`
 looks for them again in the background; `dialog.missingFootage.find` asks for a folder to relink
