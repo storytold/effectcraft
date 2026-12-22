@@ -116,6 +116,19 @@ fn is_ident_part(c: char) -> bool {
     is_ident_start(c) || c.is_ascii_digit()
 }
 
+/// The length of a `\u0061` or `\u{61}` escape at `i`, which JavaScript allows in a name; 0 if
+/// there is none.
+fn ident_escape_len(c: &[char], i: usize) -> usize {
+    if c.get(i) != Some(&'\\') || c.get(i + 1) != Some(&'u') {
+        return 0;
+    }
+    if c.get(i + 2) == Some(&'{') {
+        let digits = c[i + 3..].iter().take_while(|h| h.is_ascii_hexdigit()).count();
+        return if (1..=6).contains(&digits) && c.get(i + 3 + digits) == Some(&'}') { digits + 4 } else { 0 };
+    }
+    if c.len() >= i + 6 && c[i + 2..i + 6].iter().all(char::is_ascii_hexdigit) { 6 } else { 0 }
+}
+
 /// Can a `/` after `prev` start a regular expression literal?
 fn regex_allowed(prev: Option<&Tok>) -> bool {
     match prev {
@@ -271,9 +284,15 @@ fn tokenize(src: &str) -> (Vec<Tok>, String) {
         } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             i = skip_number(&c, i);
             Kind::Num
-        } else if is_ident_start(ch) {
-            while i < c.len() && is_ident_part(c[i]) {
-                i += 1;
+        } else if is_ident_start(ch) || ident_escape_len(&c, i) > 0 {
+            loop {
+                if i < c.len() && is_ident_part(c[i]) {
+                    i += 1;
+                } else if ident_escape_len(&c, i) > 0 {
+                    i += ident_escape_len(&c, i);
+                } else {
+                    break;
+                }
             }
             Kind::Ident
         } else if ch == '/' && regex_allowed(out.last()) {
@@ -714,6 +733,25 @@ fn inner_depth(text: &str) -> usize {
 /// The code of a template literal's `${…}` substitutions (the outermost ones).
 fn substitutions(template: &str) -> Vec<String> {
     let c: Vec<char> = template.chars().collect();
+    substitution_spans(&c).into_iter().map(|(a, b)| c[a..b].iter().collect()).collect()
+}
+
+/// `template` with the code of each outermost `${…}` substitution replaced by `f` of it.
+fn map_substitutions(template: &str, f: impl Fn(&str) -> String) -> String {
+    let c: Vec<char> = template.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    for (a, b) in substitution_spans(&c) {
+        out.extend(&c[at..a]);
+        out.push_str(&f(&c[a..b].iter().collect::<String>()));
+        at = b;
+    }
+    out.extend(&c[at..]);
+    out
+}
+
+/// Where the code of a template literal's outermost `${…}` substitutions starts and ends.
+fn substitution_spans(c: &[char]) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let mut i = 1;
     while i < c.len() {
@@ -728,18 +766,19 @@ fn substitutions(template: &str) -> Vec<String> {
                         '}' if depth == 0 => break,
                         '}' => depth -= 1,
                         '\'' | '"' => {
-                            j = skip_string(&c, j);
+                            j = skip_string(c, j);
                             continue;
                         }
                         '`' => {
-                            j = skip_template(&c, j);
+                            j = skip_template(c, j);
                             continue;
                         }
                         _ => {}
                     }
                     j += 1;
                 }
-                out.push(c.get(start..j.min(c.len())).unwrap_or_default().iter().collect());
+                let end = j.min(c.len());
+                out.push((start.min(end), end));
                 i = j + 1;
             }
             _ => i += 1,
@@ -891,67 +930,170 @@ pub fn written_names(src: &str) -> Vec<String> {
     if too_nested(&toks) {
         return Vec::new();
     }
-    let mut names = Vec::new();
+    let mut names = Names::default();
     collect_written(&build(toks), &mut names);
-    names
+    names.list
 }
 
-fn add_name(names: &mut Vec<String>, t: &Tok) {
-    if t.kind == Kind::Ident && !names.contains(&t.text) {
-        names.push(t.text.clone());
-    }
+/// The names found, in order, each once. The set keeps a long list cheap to check.
+#[derive(Default)]
+struct Names {
+    list: Vec<String>,
+    seen: std::collections::HashSet<String>,
 }
 
-fn collect_written(items: &[Item], names: &mut Vec<String>) {
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            Item::Group { inner, .. } => collect_written(inner, names),
-            Item::Tok(t) if t.is_kw(&["var"]) => declared_names(items, i + 1, names),
-            Item::Tok(t) if t.kind == Kind::Ident && is_assigned(items, i) => add_name(names, t),
-            _ => {}
-        }
-    }
-}
-
-/// Every name after `var` and after each `,` of the same level, to the next `;`: a name
-/// a line break separates from its `var` is still found, at the price of listing the names of a
-/// comma expression on a later line too. A destructuring pattern gives all of its names.
-fn declared_names(items: &[Item], mut i: usize, names: &mut Vec<String>) {
-    let mut expect_name = true;
-    while let Some(item) = items.get(i) {
-        if item.is(";") {
-            return;
-        }
-        if expect_name {
-            match item {
-                Item::Tok(t) => add_name(names, t),
-                Item::Group { inner, .. } => all_names(inner, names),
+impl Names {
+    fn add(&mut self, t: &Tok) {
+        if t.kind == Kind::Ident {
+            let name = decode_ident(&t.text);
+            if self.seen.insert(name.clone()) {
+                self.list.push(name);
             }
         }
-        expect_name = item.is(",");
-        i += 1;
     }
 }
 
-fn all_names(items: &[Item], names: &mut Vec<String>) {
-    for item in items {
+/// An identifier's name with its `\u0061` and `\u{61}` escapes decoded: `var \u006cength`
+/// declares `length`.
+fn decode_ident(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
+    }
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        let n = ident_escape_len(&c, i);
+        if n == 0 {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        let hex: String = c[i + 2..i + n].iter().filter(|h| h.is_ascii_hexdigit()).collect();
+        out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+        i += n;
+    }
+    out
+}
+
+/// One pass over `items`, so a long expression costs time in proportion to its length: each item
+/// is looked at once at its level, a group once more at most (a `for` header).
+fn collect_written(items: &[Item], names: &mut Names) {
+    // Inside a `var` statement, to its `;`, and whether the next item starts a declarator.
+    let (mut decl, mut declarator) = (false, false);
+    for (i, item) in items.iter().enumerate() {
+        if item.is(";") {
+            decl = false;
+        }
+        let declares = decl && declarator;
         match item {
-            Item::Tok(t) => add_name(names, t),
+            Item::Tok(t) if t.is_kw(&["var"]) => {
+                (decl, declarator) = (true, true);
+                continue;
+            }
+            Item::Tok(t) if t.kind == Kind::Template => template_written(t, names),
+            Item::Tok(t) if t.kind == Kind::Ident && (declares || is_assigned(items, i)) => names.add(t),
+            // `var [a, b]`, `[a, b] = …`, `({a} = …)`, `(a) = …`: every name in the pattern.
+            Item::Group { inner, .. } if declares || is_assigned(items, i) => all_names(inner, names),
+            Item::Group { open, inner, .. } => {
+                if open.is("(") && i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|p| p.is_kw(&["for"])) {
+                    for_target(inner, names);
+                }
+                collect_written(inner, names);
+            }
+            _ => {}
+        }
+        if decl {
+            declarator = item.is(",");
+        }
+    }
+}
+
+/// `for (a of …)`, `for ([a, b] in …)`: the names before the `of` or `in`.
+fn for_target(head: &[Item], names: &mut Names) {
+    if head.iter().any(|it| it.is(";")) {
+        return;
+    }
+    if let Some(k) = head.iter().position(|it| it.tok().is_some_and(|t| t.is_kw(&["of", "in"]))) {
+        all_names(&head[..k], names);
+    }
+}
+
+/// The names a template literal's `${…}` substitutions write.
+fn template_written(t: &Tok, names: &mut Names) {
+    for code in substitutions(&t.text) {
+        collect_written(&build(tokenize(&code).0), names);
+    }
+}
+
+/// Every name in `items` but members (`a.x`): an assignment pattern's targets, and the names its
+/// defaults and computed keys read too, which do no harm listed.
+fn all_names(items: &[Item], names: &mut Names) {
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Item::Tok(t) if t.kind == Kind::Template => template_written(t, names),
+            Item::Tok(t) if !after_dot(items, i) => names.add(t),
+            Item::Tok(_) => {}
             Item::Group { inner, .. } => all_names(inner, names),
         }
     }
 }
 
-/// Is the name at `i` the target of an assignment (`x = …`, `x += …`, `x++`, `--x`) rather than
-/// a member of something (`a.x = …`)?
+fn after_dot(items: &[Item], i: usize) -> bool {
+    i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|p| p.is(".") || p.is("?."))
+}
+
+/// Is the item at `i` the target of an assignment (`x = …`, `x += …`, `x++`, `--x`, `[x] = …`)
+/// rather than a member of something (`a.x = …`)?
 fn is_assigned(items: &[Item], i: usize) -> bool {
     const ASSIGN: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=", "??=", "++", "--"];
-    let prev = i.checked_sub(1).and_then(|k| items[k].tok());
-    if prev.is_some_and(|p| p.is(".") || p.is("?.")) {
+    if after_dot(items, i) {
         return false;
     }
+    let prev = i.checked_sub(1).and_then(|k| items[k].tok());
     let next = items.get(i + 1).and_then(Item::tok);
     next.is_some_and(|n| n.kind == Kind::Punct && ASSIGN.contains(&n.text.as_str())) || prev.is_some_and(|p| p.is("++") || p.is("--"))
+}
+
+/// `code` with each plain call of one of `names` (`f(…)`, ``f`…` ``, `new f(…)`) written
+/// `(0,f)(…)`. The call then gets the receiver a plain call gets, where `with` would hand the
+/// function the `with` object as `this`. A name followed by `(…) {` is a method being defined
+/// (`{ f() {} }`) and stays. Line breaks are kept.
+pub fn calls_without_receiver(code: &str, names: &std::collections::HashSet<String>) -> String {
+    let (toks, tail) = tokenize(code);
+    let mut out = String::with_capacity(code.len() + 16);
+    emit_calls(&build(toks), names, &mut out);
+    out.push_str(&tail);
+    out
+}
+
+fn emit_calls(items: &[Item], names: &std::collections::HashSet<String>, out: &mut String) {
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Item::Tok(t) => {
+                out.push_str(&t.ws);
+                let called = items.get(i + 1).is_some_and(|n| n.group() == Some("(") || n.tok().is_some_and(|n| n.kind == Kind::Template));
+                let defined = items.get(i + 1).is_some_and(|n| n.group() == Some("(")) && items.get(i + 2).is_some_and(|n| n.group() == Some("{"));
+                let prev_fn = i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|p| p.is_kw(&["function"]));
+                if t.kind == Kind::Ident && called && !defined && !prev_fn && !after_dot(items, i) && names.contains(&decode_ident(&t.text)) {
+                    out.push_str(&format!("(0,{})", t.text));
+                } else if t.kind == Kind::Template {
+                    out.push_str(&map_substitutions(&t.text, |code| calls_without_receiver(code, names)));
+                } else {
+                    out.push_str(&t.text);
+                }
+            }
+            Item::Group { open, inner, close } => {
+                out.push_str(&open.ws);
+                out.push_str(&open.text);
+                emit_calls(inner, names, out);
+                if let Some(c) = close {
+                    out.push_str(&c.ws);
+                    out.push_str(&c.text);
+                }
+            }
+        }
+    }
 }
 
 /// Rewrite an expression's source for array-aware arithmetic. Line breaks are preserved.

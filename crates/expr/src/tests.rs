@@ -280,6 +280,31 @@ fn an_expression_can_name_its_own_variable_after_a_locked_global() {
     assert!(f.err("var length = 1;\n5 +").starts_with("Error at line 2: SyntaxError"));
 }
 
+/// The rarer ways to write a name, and what a `with` scope must not change (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_however_it_writes_it() {
+    let f = fx();
+    // Written by a pattern, in parentheses, by a `for … of`/`in`, in a template's `${…}`, or named
+    // with an escape, it is the expression's as well.
+    assert_close!(f.num("[length] = [5];\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("({ ease, b: [random] } = { ease: 2, b: [3] });\nease + random", 0.0), 5.0);
+    assert_close!(f.num("(length) = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("for (length of [5]) {}\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("for (clamp in { a: 1 }) {}\nclamp === 'a' ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("var \\u006cength = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("var l\\u{65}ngth = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    // A function of the expression's, called by its name, gets the `this` any plain call gets,
+    // also in a template; a method defined under the name is still a method.
+    assert_close!(f.num("var random = function () { return this === globalThis ? 1 : 0; };\nrandom() + `${random()}` * 2", 0.0), 3.0);
+    assert_close!(f.num("var o = { ease() { return this === o ? 1 : 0; } };\nvar ease = 2;\no.ease() + ease", 0.0), 3.0);
+    // Like any `var`, the name cannot be deleted: the expression keeps its own after a `delete`.
+    assert_close!(f.num("var length;\ndelete length ? 0 : 1", 0.0), 1.0);
+    assert_close!(f.num("var length = 5;\ndelete length;\nlength = 6;\nlength === 6 ? 1 : 0", 0.0), 1.0);
+    // The next expression still has the built-ins.
+    assert_close!(f.num("length([3, 4]) + (typeof random === 'function' ? 1 : 0)", 0.0), 6.0);
+}
+
 /// Which mode a write is silent in decides what the user sees, and the answer is that an expression
 /// cannot reach strict mode at all: `Runtime::script` wraps the text in `try{…}catch(__e){throw __e}`,
 /// so a `"use strict"` the user writes is an expression statement inside a block rather than a
