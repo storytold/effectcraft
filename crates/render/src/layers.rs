@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::{
-    Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, Layer, LayerSource, Mat3,
+    Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, Layer, LayerSource, Mat3, Mat4,
     MatteKind, ParallelIterator, ParallelSlice, ParallelSliceMut, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color, composite_warp_changed,
     masks, styles, vec2,
 };
@@ -35,20 +35,20 @@ struct PlacementBlend {
 /// A motion-blur shutter: the comp's, or for a collapsed precomp's layers the outermost
 /// containing comp's (they are drawn into its frames).
 #[derive(Clone, Copy)]
-struct Shutter {
+pub(crate) struct Shutter {
     /// Shutter angle and phase as fractions of a frame.
     angle: f64,
     phase: f64,
     /// Frame duration (seconds).
     frame: f64,
     /// Samples Per Frame and Adaptive Sample Limit.
-    samples: u32,
+    pub(crate) samples: u32,
     limit: u32,
 }
 
 impl Shutter {
     /// Seconds from the frame time to sub-sample `i` of `n`, spread over the open shutter.
-    fn offset(&self, i: usize, n: usize) -> f64 {
+    pub(crate) fn offset(&self, i: usize, n: usize) -> f64 {
         let f = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
         (self.phase + self.angle * f) * self.frame
     }
@@ -196,9 +196,9 @@ impl<'a> Renderer<'a> {
 
     /// The shutter of a layer's motion blur: its comp's, or for a collapsed precomp's layers the
     /// outermost containing comp's.
-    fn shutter(&self, ctx: &EvalCtx) -> Shutter {
+    pub(crate) fn shutter(&self, ctx: &EvalCtx) -> Shutter {
         let c: &Comp = match self.links().next() {
-            Some(l) => l.comp,
+            Some(l) => l.ctx.comp,
             None => ctx.comp,
         };
         Shutter {
@@ -212,7 +212,7 @@ impl<'a> Renderer<'a> {
 
     /// Whether a layer moves within the shutter: its own motion blur, or that of a collapsed
     /// precomp layer it is drawn through.
-    fn blurred(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+    pub(crate) fn blurred(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
         self.mb_on(ctx, layer) || (!self.through_lost && self.links().any(|l| l.blur))
     }
 
@@ -220,12 +220,17 @@ impl<'a> Renderer<'a> {
     /// `dt` seconds into the outermost comp's shutter: each precomp layer moves if it is motion
     /// blurred, and times map down through each one (stretch, time remapping).
     fn outer_at(&self, ctx: &EvalCtx, dt: f64) -> (Option<Mat3>, Tick) {
+        self.through_at(ctx, dt, |at, l| at.layer_to_comp(l).0)
+    }
+
+    /// [`Self::outer_at`] with each precomp layer's transform given by `matrix`.
+    fn through_at<M: Copy + std::ops::Mul<Output = M>>(&self, ctx: &EvalCtx, dt: f64, matrix: impl Fn(&EvalCtx, &Layer) -> M) -> (Option<M>, Tick) {
         let shift = Tick::from_seconds_f64(dt);
-        let mut outer: Option<Mat3> = None;
+        let mut outer: Option<M> = None;
         let mut t: Option<Tick> = None;
         for l in self.links() {
-            let at = EvalCtx { comp_id: l.comp_id, comp: l.comp, time: t.unwrap_or(l.time + shift), ..*ctx };
-            let (m, _) = if l.blur { at.layer_to_comp(l.layer) } else { EvalCtx { time: l.time, ..at }.layer_to_comp(l.layer) };
+            let at = l.ctx.at(t.unwrap_or(l.ctx.time + shift));
+            let m = matrix(if l.blur { &at } else { &l.ctx }, l.layer);
             outer = Some(outer.map_or(m, |o| o * m));
             t = Some(at.nested_time(l.layer));
         }
@@ -246,6 +251,19 @@ impl<'a> Renderer<'a> {
         let lctx = if self.mb_on(ctx, layer) { ctx.at(t) } else { *ctx };
         let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { lctx.layer_to_comp(layer).0 };
         self.place_matrix(outer.map_or(l2c, |o| o * l2c), window)
+    }
+
+    /// A 3D layer's layer → world matrix for the motion-blur sub-sample `dt` seconds into the
+    /// shutter, moving with what [`Self::buf_matrix_at`] moves a 2D layer with. World is the
+    /// outermost comp's for a collapsed precomp's layers.
+    pub(crate) fn world_matrix_at(&self, ctx: &EvalCtx, layer: &Layer, dt: f64) -> Mat4 {
+        let (outer, t) = if self.through_lost {
+            (self.collapse3d.map(|c| c.world), ctx.time + Tick::from_seconds_f64(dt))
+        } else {
+            self.through_at(ctx, dt, |at, l| at.world_matrix(l))
+        };
+        let lctx = if self.mb_on(ctx, layer) { ctx.at(t) } else { *ctx };
+        outer.unwrap_or(Mat4::IDENTITY) * lctx.world_matrix(layer)
     }
 
     /// Shape and text content that animates within the shutter (paths, Trim Paths, text
