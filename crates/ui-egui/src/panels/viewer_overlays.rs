@@ -628,6 +628,7 @@ pub(crate) fn free_transform_target(ctx: &egui::Context) -> Option<(LayerId, u64
 
 /// The free-transform box: path-space bounds of the transformed vertices, its handles on screen
 /// (corners 0–3, edge midpoints 4–7) and the path → comp matrix.
+#[derive(Clone)]
 pub(crate) struct FtBox {
     pub layer: LayerId,
     pub uid: u64,

@@ -357,6 +357,95 @@ fn a_side_pane_s_scale_handle_id_is_off_a_guide_that_crosses_it() {
     assert_eq!(guides(&h), before, "the guide stayed");
 }
 
+/// Points on screen per unit of the world in the Front view, at 100%.
+fn front_scale(h: &Harness<'_, EffectcraftApp>) -> f64 {
+    views(h).cam(View3D::Front, 640.0, 360.0).state().zoom
+}
+
+/// A press in a side pane goes through everything the active pane takes before the gizmo, so a mask
+/// vertex beside a scale handle's centre moves the handle's id to where the press reaches the handle.
+#[test]
+fn a_side_pane_s_scale_handle_id_is_off_a_mask_vertex_beside_it() {
+    let (mut h, solid) = harness(4);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    h.state_mut().ui.viewer.pane_frames[1] = effectcraft_ui_egui::state::PaneFrame { zoom: Some(1.0), pan: [0.0, 0.0] };
+    settle(&mut h);
+    // Pane 1 is the Front view; the anchor point is the layer's (100, 100).
+    let id = format!("viewer.pane.1.gizmo.{solid}.scale.x");
+    let points = f64::from(centre(&h, &id).x - centre(&h, &format!("viewer.pane.1.anchor.{solid}")).x);
+    let vertices = json!([[100.0 + (points + 3.0) / front_scale(&h), 100.0], [190.0, 190.0], [10.0, 190.0]]);
+    h.state_mut().session.execute("mask.new", json!({"layer": solid, "vertices": vertices, "closed": true})).unwrap();
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    settle(&mut h);
+    let masks = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = effectcraft_engine::project::LayerId(solid);
+        format!("{:?}", h.state().session.active_comp().unwrap().layer(layer).unwrap().masks())
+    };
+    let (before, s0) = (masks(&h), pos3(&mut h, solid, "scale"));
+    let from = centre(&h, &id);
+    drag(&mut h, from, from + egui::vec2(36.0, 0.0), PointerButton::Primary);
+    let s1 = pos3(&mut h, solid, "scale");
+    assert!(s1[0] > s0[0] + 10.0 && s1[1..] == s0[1..], "X Scale grew alone: {s0:?} -> {s1:?}");
+    assert_eq!(masks(&h), before, "the mask vertex stayed");
+}
+
+/// A scale handle wholly under a selected light's handle has no id in the side pane that shows them so
+/// (a press there drags the light), and keeps it in a pane that shows them apart.
+#[test]
+fn a_side_pane_s_scale_handle_under_a_light_s_handle_has_no_id() {
+    let (mut h, solid) = harness(4);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    for pane in [0, 1] {
+        h.state_mut().ui.viewer.pane_frames[pane] = effectcraft_ui_egui::state::PaneFrame { zoom: Some(1.0), pan: [0.0, 0.0] };
+    }
+    settle(&mut h);
+    let along =
+        f64::from(centre(&h, &format!("viewer.pane.1.gizmo.{solid}.scale.x")).x - centre(&h, &format!("viewer.pane.1.anchor.{solid}")).x) / front_scale(&h);
+    let p = pos3(&mut h, solid, "position");
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Point"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": light, "path": "transform/position", "value": [p[0] + along, p[1], p[2] - 100.0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid, light]})).unwrap();
+    settle(&mut h);
+    let has = |pane: usize| h.state().auto.find(&format!("viewer.pane.{pane}.gizmo.{solid}.scale.x")).is_some();
+    assert!(!has(1), "Front shows the light's handle over it");
+    assert!(has(0), "Top shows them apart");
+}
+
+/// While a path is edited the active pane shows no gizmo on its layer, so a press in a side pane finds
+/// none either: no ring or scale handle id there.
+#[test]
+fn a_side_pane_registers_no_ring_or_scale_handle_while_a_path_is_edited() {
+    let (mut h, solid) = harness(4);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    let vertices = json!([[10.0, 10.0], [190.0, 190.0], [10.0, 190.0]]);
+    let mask = h.state_mut().session.execute("mask.new", json!({"layer": solid, "vertices": vertices, "closed": true})).unwrap()["mask"].clone();
+    let parts = |h: &Harness<'_, EffectcraftApp>| {
+        h.state().auto.previous.iter().chain(&h.state().auto.elements).filter(|e| e.id.contains(".ring.") || e.id.contains(".scale.")).count()
+    };
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    settle(&mut h);
+    assert!(parts(&h) > 0, "the gizmo shows with no vertex selected");
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": [{"layer": solid, "mask": mask, "index": 0}]})).unwrap();
+    settle(&mut h);
+    assert_eq!(parts(&h), 0);
+}
+
+/// With Region of Interest armed every press draws the region, in any pane: no ring or scale handle has
+/// an id until it is drawn.
+#[test]
+fn an_armed_region_of_interest_leaves_no_ring_or_scale_handle_id() {
+    let (mut h, solid) = harness(4);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    settle(&mut h);
+    let ids = [format!("viewer.gizmo.{solid}.scale.x"), format!("viewer.gizmo.{solid}.ring.z"), format!("viewer.pane.1.gizmo.{solid}.scale.x")];
+    let shown = |h: &Harness<'_, EffectcraftApp>| ids.iter().filter(|id| h.state().auto.find(id).is_some()).count();
+    assert_eq!(shown(&h), ids.len());
+    h.state_mut().ui.viewer.roi_draw = true;
+    settle(&mut h);
+    assert_eq!(shown(&h), 0, "a press draws the region");
+}
+
 /// A selected layer outside a side pane's picture registers no controls there: their rectangles
 /// would lie over the neighbouring pane, where a press is that pane's.
 #[test]

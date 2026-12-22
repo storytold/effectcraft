@@ -8,13 +8,15 @@
 //! is active, by the viewer's own interaction there. Each position keeps its own picture framing
 //! ([`sync_framing`]).
 
-use effectcraft_engine::project::ItemId;
+use effectcraft_engine::project::{ItemId, LayerId};
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::render::three_d::{CameraState, Views3D};
 use egui::{Color32, Rect, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
-use super::{VIEW_CAM, ViewerMap, gizmo3d, gv2, layer_outline, layer_quad, snap_to_pixels};
+use super::super::tracker;
+use super::tools::draw_rigs;
+use super::{BeforeGizmo, Tool, VIEW_CAM, ViewerMap, box_handles, cam_state, editing_path, gizmo3d, gv2, l2c, layer_outline, layer_quad, ov, snap_to_pixels};
 use crate::EffectcraftApp;
 use crate::state::PaneFrame;
 
@@ -228,15 +230,62 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         let g = gizmo3d::gizmo(ectx, l, a, map, gizmo3d::Mode::of(app), gizmo3d::object_axes(app));
         gizmo3d::draw(painter, &g);
         for arrow in g.arrows.iter().filter(|_| g.grabs_arrows) {
-            arrows.push(gizmo3d::arrow_grab(arrow));
+            arrows.push((l.id, gizmo3d::arrow_grab(arrow)));
             if map.area.contains(arrow.tip) {
                 app.auto.add(&format!("viewer.pane.{pos}.gizmo.{}.{}", l.id.0, arrow.name), Rect::from_center_size(arrow.tip, vec2(12.0, 12.0)), "3D axis");
             }
         }
         parts.extend(g.parts);
     }
-    gizmo3d::register(app, &format!("viewer.pane.{pos}.gizmo"), &parts, &arrows, map.area, &|app, q| super::claimed_before_gizmo(app, ectx.comp, map, q));
+    if !parts.is_empty() {
+        let (before, editing) = before_gizmo(app, painter, map, ectx, view.is_none());
+        // (a press here finds no gizmo on a layer whose path is being edited)
+        parts.retain(|p| !editing.contains(&p.layer));
+        let arrows: Vec<_> = arrows.into_iter().filter(|(l, _)| !editing.contains(l)).map(|(_, grab)| grab).collect();
+        gizmo3d::register(app, &format!("viewer.pane.{pos}.gizmo"), &parts, &arrows, map.area, &|app, q| before.takes(app, ectx.comp, map, q));
+    }
     VIEW_CAM.with(|c| c.set(viewer_cam));
+}
+
+/// What a press in the side pane showing `map` through the current view (`VIEW_CAM`; `through_active`:
+/// the comp's camera) takes before the gizmo once it has made the pane active, and the layers whose
+/// path is being edited, which then show no gizmo. Laid out by what draws these controls in the
+/// active pane, with nothing painted or registered: the side pane does not show them.
+fn before_gizmo(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx, through_active: bool) -> (BeforeGizmo, Vec<LayerId>) {
+    if app.ui.tool != Tool::Selection {
+        return Default::default();
+    }
+    let mut unseen = painter.clone();
+    unseen.set_invisible();
+    let painter = &unseen;
+    let shown_ids = std::mem::take(&mut app.auto);
+    let selected = app.session.state.selected_layers.clone();
+    let sel_vertices = app.session.state.selected_vertices.clone();
+    let (mut keys, mut frames, mut vertices, mut marks, mut paths) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut boxes, mut editing, mut lights) = (vec![], vec![], vec![]);
+    for l in ectx.comp.layers.iter().filter(|l| selected.contains(&l.id) && l.is_active_at(ectx.time) && (l.switches.video || l.source.is_av())) {
+        ov::motion_path(app, painter, map, ectx, l, Color32::WHITE, &mut keys, &mut frames);
+        if app.ui.viewer.show_masks {
+            ov::draw_paths(app, painter, map, ectx, l, Color32::WHITE, &sel_vertices, None, None, &mut vertices, &mut marks, &mut paths);
+        }
+        if editing_path(app, &paths, l.id) {
+            editing.push(l.id);
+        } else if let Some((_, q, _)) = layer_quad(ectx, l) {
+            boxes.extend(box_handles(q.map(|p| map.to_screen(p))));
+        }
+    }
+    let ft = ov::draw_free_transform(app, painter.ctx(), painter, map, &paths);
+    draw_rigs(app, painter, map, ectx, &selected, cam_state(ectx), through_active, None, Some(&mut lights));
+    let mut tracks = vec![];
+    if let Some((layer, tracker)) = tracker::viewer_track(app)
+        && selected.contains(&layer)
+        && let Some(layer) = ectx.comp.layer(layer).filter(|l| l.is_active_at(ectx.time))
+    {
+        let (m, _) = l2c(ectx, layer);
+        tracks = tracker::draw_overlay(app, painter, map, &m, layer, tracker, ectx.time);
+    }
+    app.auto = shown_ids;
+    (BeforeGizmo { lights, ft, keys, tracks, vertices, boxes }, editing)
 }
 
 /// The picture that stands in for the frame on screen while that frame is another position's:

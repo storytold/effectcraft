@@ -773,12 +773,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                     }
                 }
             }
-            // Path editing keeps vertices and tangents visible without the layer's transform
-            // box competing with them (#1220). The path's own free-transform box is separate.
-            let editing_path = paths.iter().any(|p| {
-                p.layer == l.id && (app.ui.tool.is_pen() || (app.ui.tool == Tool::Selection && sel_vertices.iter().any(|v| v.layer == l.id && v.mask == p.uid)))
-            });
-            if editing_path {
+            if editing_path(app, &paths, l.id) {
                 continue;
             }
             let Some((m, q, _)) = layer_quad(ectx, l) else {
@@ -796,10 +791,9 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 }
                 continue;
             };
-            let sq: Vec<Pos2> = q.iter().map(|p| map.to_screen(*p)).collect();
-            painter.add(egui::Shape::closed_line(sq.clone(), Stroke::new(1.0, col)));
-            for i in 0..8 {
-                let hp = if i < 4 { sq[i] } else { sq[i - 4] + (sq[(i - 3) % 4] - sq[i - 4]) * 0.5 };
+            let sq = q.map(|p| map.to_screen(p));
+            painter.add(egui::Shape::closed_line(sq.to_vec(), Stroke::new(1.0, col)));
+            for (i, hp) in box_handles(sq).into_iter().enumerate() {
                 let hr = Rect::from_center_size(hp, vec2(hs, hs));
                 painter.rect_filled(hr, 0.0, col);
                 painter.rect_stroke(hr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Outside);
@@ -842,27 +836,63 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
     v.sel_vertices = sel_vertices;
 }
 
-/// Whether a press at `q` in a pane showing `map` goes to a region of interest handle or, with the
-/// Selection tool, to a guide: both come before the 3D gizmo.
-fn claimed_before_gizmo(app: &EffectcraftApp, comp: &Comp, map: &ViewerMap, q: Pos2) -> bool {
-    let comp_rect = Rect::from_min_size(map.origin, vec2(map.comp[0], map.comp[1]) * map.zoom);
-    roi_drag(app, map, comp_rect, map.zoom, q).is_some() || (app.ui.tool == Tool::Selection && vt::guide_at(app, comp, map, q).is_some())
+/// What a press in one pane takes before the 3D gizmo, as laid out there.
+#[derive(Default)]
+struct BeforeGizmo {
+    lights: Vec<tools::LightHandle>,
+    ft: Option<ov::FtBox>,
+    keys: Vec<ov::KeyHit>,
+    tracks: Vec<super::tracker::Hit>,
+    vertices: Vec<VertexHit>,
+    /// The layers' box handles: near one a vertex reaches further ([`vertex_grab_radius`]).
+    boxes: Vec<Pos2>,
+}
+
+impl BeforeGizmo {
+    /// Whether a press at `q` in the pane showing `map` goes to one of these, to a region of interest
+    /// (armed, every press draws it) or to a guide, not to the gizmo: the order of [`phase_dragstart`].
+    fn takes(&self, app: &EffectcraftApp, comp: &Comp, map: &ViewerMap, q: Pos2) -> bool {
+        let comp_rect = Rect::from_min_size(map.origin, vec2(map.comp[0], map.comp[1]) * map.zoom);
+        app.ui.viewer.roi_draw
+            || roi_drag(app, map, comp_rect, map.zoom, q).is_some()
+            || (app.ui.tool == Tool::Selection
+                && (tools::light_handle_at(&self.lights, q).is_some()
+                    || self.ft.as_ref().and_then(|f| ov::begin_ft_drag(f, q, map)).is_some()
+                    || self.keys.iter().any(|h| h.pos.distance(q) < 6.0)
+                    || vt::guide_at(app, comp, map, q).is_some()
+                    || super::tracker::hit_at(&self.tracks, q).is_some()
+                    || self.vertices.iter().any(|h| h.pos.distance(q) < vertex_grab_radius(q, self.boxes.iter().copied()))))
+    }
 }
 
 /// Register the automation ids of the active pane's gizmo parts, once everything a press takes before
-/// them is laid out (the order of [`phase_dragstart`]).
+/// them is laid out.
 fn register_gizmo(app: &mut EffectcraftApp, v: &Vw<'_>) {
     let arrows: Vec<[Pos2; 2]> = v.axis_hits.iter().map(|h| h.1).collect();
-    let claimed = |app: &EffectcraftApp, q: Pos2| {
-        claimed_before_gizmo(app, v.comp, &v.map, q)
-            || (app.ui.tool == Tool::Selection
-                && (tools::light_handle_at(&v.light_handles, q).is_some()
-                    || v.ft.as_ref().and_then(|f| ov::begin_ft_drag(f, q, &v.map)).is_some()
-                    || v.key_hits.iter().any(|h| h.pos.distance(q) < 6.0)
-                    || super::tracker::hit_at(&v.track_hits, q).is_some()
-                    || v.vertex_hits.iter().any(|h| h.pos.distance(q) < vertex_grab_radius(q, v.handle_hits.iter().map(|h| h.2)))))
+    let before = BeforeGizmo {
+        lights: v.light_handles.clone(),
+        ft: v.ft.clone(),
+        keys: v.key_hits.clone(),
+        tracks: v.track_hits.clone(),
+        vertices: v.vertex_hits.clone(),
+        boxes: v.handle_hits.iter().map(|h| h.2).collect(),
     };
-    gizmo3d::register(app, "viewer.gizmo", &v.gizmo_hits, &arrows, v.map.area, &claimed);
+    gizmo3d::register(app, "viewer.gizmo", &v.gizmo_hits, &arrows, v.map.area, &|app, q| before.takes(app, v.comp, &v.map, q));
+}
+
+/// Whether a path of layer `l` among `paths` is being edited: its vertices and tangents then show
+/// without the layer's transform box and gizmo competing with them (#1220). The path's own
+/// free-transform box is separate.
+fn editing_path(app: &EffectcraftApp, paths: &[ov::PathInfo], l: LayerId) -> bool {
+    paths.iter().any(|p| {
+        p.layer == l
+            && (app.ui.tool.is_pen() || (app.ui.tool == Tool::Selection && app.session.state.selected_vertices.iter().any(|v| v.layer == l && v.mask == p.uid)))
+    })
+}
+
+/// The eight handles of a layer's box with screen corners `sq`: the corners, then the middles of the edges.
+fn box_handles(sq: [Pos2; 4]) -> [Pos2; 8] {
+    std::array::from_fn(|i| if i < 4 { sq[i] } else { sq[i - 4] + (sq[(i - 3) % 4] - sq[i - 4]) * 0.5 })
 }
 
 fn phase_scene(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {

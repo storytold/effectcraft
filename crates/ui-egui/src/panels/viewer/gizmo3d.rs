@@ -449,11 +449,11 @@ fn same_reach(a: &Part, b: &Part) -> bool {
 
 /// Register the automation ids of `parts`, shown in `area`: `{prefix}.{layer}.scale.{x|y|z}` on each
 /// scale handle (its centre, or else near its edge), `{prefix}.{layer}.ring.{x|y|z}` at the ring's
-/// point nearest the top-right corner of `area` among those where a press takes that ring. A press on an id takes its part:
-/// what `claimed` says a press takes before the gizmo (a guide, a region of interest handle) and the
-/// arrows' grabbed stretches `arrows` come first, as on a press. A part no press reaches (one under
-/// those or another selected layer's gizmo, or outside `area`) gets no id. A part shaped exactly as one
-/// before it is such a part and is passed over without trying its points, so selected layers stacked on one
+/// point nearest the top-right corner of `area` among those where a press takes that ring. A press on an
+/// id takes its part: what `claimed` says a press takes before the gizmo (`BeforeGizmo::takes`) and the
+/// arrows' grabbed stretches `arrows` come first, as on a press. A part with no such point (under those
+/// or another selected layer's gizmo, or outside `area`) gets no id. A part shaped exactly as one before
+/// it is such a part and is passed over without trying its points, so selected layers stacked on one
 /// anchor point cost no more than one.
 pub(super) fn register(
     app: &mut EffectcraftApp,
