@@ -1,5 +1,5 @@
 use super::frames::content_bounds;
-use super::fx_host::MAX_FX_DEPTH;
+use super::fx_host::{MAX_FX_DEPTH, essential_overrides};
 use super::layers::StyledLayer;
 use super::opts::LayerTiming;
 use super::{
@@ -271,9 +271,16 @@ impl<'a> Renderer<'a> {
                 if self.depth > MAX_FX_DEPTH || self.project.comp_contains(*item, ctx.comp_id) {
                     return None;
                 }
-                // The precomp follows this comp's Enable Motion Blur switch as its rendered
-                // pixels do, so its channels (Coverage) match them.
-                let sub = Renderer { inherited: self.inherited_into(ctx), ..self.nested() };
+                // The precomp follows this instance's Essential Properties and this comp's Enable
+                // Motion Blur switch as its rendered pixels do, so its channels match them. A
+                // composition proxy shows the comp's own values.
+                let ov = if self.proxy_for(*item).is_some() { vec![] } else { essential_overrides(ctx, layer) };
+                let tmp = if ov.is_empty() { None } else { effectcraft_project::essential::with_overrides(self.project, *item, &ov) };
+                let base = Renderer { inherited: self.inherited_into(ctx), ..self.nested() };
+                let sub = match &tmp {
+                    Some(p) => Renderer { project: p, ..base },
+                    None => base,
+                };
                 sub.comp_aux(*item, ctx.nested_time(layer)).map(Arc::new)
             }
             _ => None,
