@@ -1376,7 +1376,9 @@ fn begin_liquify(app: &EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> Option<
         // 2D shape effects run in comp space. For 3D, use the viewer's current camera.
         let inv = if layer.is_3d() { fx2c(ectx, layer) } else { ectx.effect_to_comp(layer) }.inverse()?;
         let p = inv.apply(gv2(cpt[0], cpt[1]));
-        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, inv, points: vec![[p.x, p.y]] })
+        // The renderer samples the mesh at effect point − Distortion Mesh Offset.
+        let off = fx.get("distortionMeshOffset").map(|q| ectx.value(layer, q).as_vec2()).unwrap_or([0.0; 2]);
+        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, inv, off, points: vec![[p.x - off[0], p.y - off[1]]] })
     })
 }
 
@@ -1851,14 +1853,16 @@ fn set_move_positions(app: &mut EffectcraftApp, layers: &[MoveLayer], d: [f64; 2
     }
 }
 
-/// A Liquify drag step: the pointer's point (effect space) joins the stroke, drawn as it goes.
-fn liquify_step(painter: &egui::Painter, map: &ViewerMap, color: Color32, inv: &Mat3, points: &mut Vec<[f64; 2]>, cpt: [f64; 2]) {
+/// A Liquify drag step: the pointer's point (mesh space: effect space − `off`) joins the stroke,
+/// drawn as it goes.
+fn liquify_step(painter: &egui::Painter, map: &ViewerMap, color: Color32, inv: &Mat3, off: [f64; 2], points: &mut Vec<[f64; 2]>, cpt: [f64; 2]) {
     let p = inv.apply(gv2(cpt[0], cpt[1]));
-    if points.last() != Some(&[p.x, p.y]) {
-        points.push([p.x, p.y]);
+    let p = [p.x - off[0], p.y - off[1]];
+    if points.last() != Some(&p) {
+        points.push(p);
     }
     let fm = inv.inverse().unwrap_or(Mat3::IDENTITY);
-    let line: Vec<Pos2> = points.iter().map(|q| fm.apply(gv2(q[0], q[1]))).map(|c| map.to_screen([c.x, c.y])).collect();
+    let line: Vec<Pos2> = points.iter().map(|q| fm.apply(gv2(q[0] + off[0], q[1] + off[1]))).map(|c| map.to_screen([c.x, c.y])).collect();
     painter.add(egui::Shape::line(line, Stroke::new(1.5, color)));
 }
 
@@ -2099,9 +2103,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let _ = app.session.execute("track.setPoint", q);
             }
             Gesture::ObjectMatteBox { start } => super::object_matte_tool::draw_box(app, &painter, start, pos),
-            Gesture::Liquify { layer, effect, inv, mut points } => {
-                liquify_step(&painter, &map, t.accent, &inv, &mut points, cpt);
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, inv, points }));
+            Gesture::Liquify { layer, effect, inv, off, mut points } => {
+                liquify_step(&painter, &map, t.accent, &inv, off, &mut points, cpt);
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, inv, off, points }));
             }
             Gesture::Marquee { start } | Gesture::PinMarquee { start } => {
                 let r = Rect::from_two_pos(start, pos);
@@ -2177,11 +2181,12 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                 }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
                 // One stroke, one undo step; the effect's Tool, Brush Size and Pressure apply.
-                Gesture::Liquify { layer, effect, inv, mut points } => {
+                Gesture::Liquify { layer, effect, inv, off, mut points } => {
                     let c = map.to_comp(pos);
                     let p = inv.apply(gv2(c[0], c[1]));
-                    if points.last() != Some(&[p.x, p.y]) {
-                        points.push([p.x, p.y]);
+                    let p = [p.x - off[0], p.y - off[1]];
+                    if points.last() != Some(&p) {
+                        points.push(p);
                     }
                     if let Some(l) = comp.layer(layer) {
                         let tool = l.props.find_group(effect).and_then(|g| g.get("tool")).map(|p| ectx.value(l, p).as_enum()).unwrap_or(0);

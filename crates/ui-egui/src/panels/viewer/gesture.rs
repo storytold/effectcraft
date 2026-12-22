@@ -175,11 +175,13 @@ pub(super) enum Gesture {
         drag: crate::panels::tracker::Drag,
     },
     /// A Liquify brush stroke (Selection tool while a Liquify effect is selected, #4719): its
-    /// points in effect space (`inv`: comp → effect space), applied by `liquify.stroke` on release.
+    /// points in mesh space (`inv`: comp → effect space; mesh = effect − `off`, the evaluated
+    /// Distortion Mesh Offset), applied by `liquify.stroke` on release.
     Liquify {
         layer: LayerId,
         effect: u64,
         inv: Mat3,
+        off: [f64; 2],
         points: Vec<[f64; 2]>,
     },
     /// Motion paths, free transform, Mask Feather, guides and the region of interest
