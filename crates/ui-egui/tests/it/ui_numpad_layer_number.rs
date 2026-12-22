@@ -21,8 +21,8 @@ fn selected(app: &EffectcraftApp) -> Vec<u64> {
     app.session.state.selected_layers.iter().map(|l| l.0).collect()
 }
 
-#[test]
-fn keypad_digits_select_layers_by_number() {
+/// The app on a composition of 12 solids, none selected.
+fn harness() -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
     s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 60})).unwrap();
     for _ in 0..12 {
@@ -32,6 +32,12 @@ fn keypad_digits_select_layers_by_number() {
     let app = EffectcraftApp::new(s);
     let mut h = Harness::builder().with_size(vec2(1200.0, 800.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(3);
+    h
+}
+
+#[test]
+fn keypad_digits_select_layers_by_number() {
+    let mut h = harness();
     h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
 
     // 1 then 2: layer 1, then layer 12.
@@ -75,4 +81,23 @@ fn keypad_digits_select_layers_by_number() {
     press(&mut h, Key::Num0, Key::Numpad0);
     assert!(!h.state().ui.status.contains("No layer 0"), "{}", h.state().ui.status);
     assert!(h.state().playback.playing, "numpad 0 previews");
+}
+
+/// Outside the Timeline and Composition panels the keypad digits aren't layer numbers, so they
+/// don't compete with another panel's binding of the same key: that binding runs.
+#[test]
+fn another_panels_keypad_binding_runs_outside_the_timeline() {
+    let mut h = harness();
+    // Transparency Grid (a Composition panel command) on numpad 4, the key of Type Layer Number 4
+    // (Timeline). With the Project panel focused both are another panel's shortcut.
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "view.transparencyGrid", "keys": "Physical+Numpad4"})).unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": ["#2"]})).unwrap();
+    let before = (selected(h.state()), h.state().ui.viewer.transparency_grid);
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Project;
+    h.state_mut().ui.status.clear();
+
+    press(&mut h, Key::Num4, Key::Numpad4);
+    assert_ne!(h.state().ui.viewer.transparency_grid, before.1, "the Composition binding ran: {}", h.state().ui.status);
+    assert!(h.state().ui.status.is_empty(), "no conflict reported: {}", h.state().ui.status);
+    assert_eq!(selected(h.state()), before.0, "the layer selection is unchanged");
 }

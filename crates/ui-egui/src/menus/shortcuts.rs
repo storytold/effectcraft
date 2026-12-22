@@ -570,6 +570,10 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
         // application. A context's shortcut doesn't run outside it. Explicit physical bindings
         // distinguish keys that a layout reports with the same logical name (for example AZERTY's
         // minus and right parenthesis); they win over logical ones of the same scope rank.
+        // The keypad's layer-number commands only act where layer numbers are typed; elsewhere
+        // their Timeline scope would still make them candidates, tying with another panel's
+        // binding of the same key instead of letting it run.
+        let layer_numbers = super::invoke::layer_numbers_focused(app);
         let table = app.session.shortcuts();
         let scope_of = |id: &str, params: &Value| {
             let key = effectcraft_engine::shortcuts::binding_key(id, params);
@@ -580,7 +584,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             (Some(k) == physical_key && mods_match(m, mods)).then_some((b.scope.as_str(), true, (&b.command, &b.params)))
         });
         let logical = binds.iter().filter(|(m, k, ..)| *k == key && mods_match(*m, mods)).map(|(_, _, id, params)| (scope_of(id, params), false, (id, params)));
-        let chosen = match effectcraft_engine::shortcuts::pick(physical.chain(logical), &focused, &contexts) {
+        let candidates = physical.chain(logical).filter(|(.., (id, _))| layer_numbers || !id.starts_with("timeline.layerNumber"));
+        let chosen = match effectcraft_engine::shortcuts::pick(candidates, &focused, &contexts) {
             Ok(c) => c.map(|(id, params)| (id.clone(), if params.is_null() { json!({}) } else { params.clone() })),
             Err(scopes) => {
                 let panels: Vec<String> = scopes.iter().map(|s| effectcraft_engine::shortcuts::scope_label(s)).collect();

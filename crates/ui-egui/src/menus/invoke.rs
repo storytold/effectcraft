@@ -186,7 +186,7 @@ pub(super) fn continues_layer_number(app: &EffectcraftApp) -> bool {
 const LAYER_NUMBER_DIGITS: usize = 4;
 
 /// Layer numbers are typed in the Timeline or a Composition viewer.
-fn layer_numbers_focused(app: &EffectcraftApp) -> bool {
+pub(super) fn layer_numbers_focused(app: &EffectcraftApp) -> bool {
     matches!(app.ui.focused, PanelKind::Timeline | PanelKind::Composition | PanelKind::Viewer(_))
 }
 
