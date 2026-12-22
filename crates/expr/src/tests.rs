@@ -242,6 +242,278 @@ fn a_prelude_function_survives_every_way_a_script_can_reach_its_binding() {
     assert_close!(g.num("typeof clamp === 'function' ? 1 : 0", 0.0), 1.0);
 }
 
+/// An expression may use a prelude or built-in name for its own variable, as in After Effects, where
+/// each expression has its own globals: the lock that keeps one expression from rebinding `length`
+/// for the next (#2133) used to drop the expression's own `var length = 5` too, with no error (#5087).
+#[test]
+fn an_expression_can_name_its_own_variable_after_a_locked_global() {
+    let f = fx();
+    // The table in #5087.
+    assert_close!(f.num("var length=5; length*2", 0.0), 10.0);
+    assert_close!(f.num("var ease=2; ease*3", 0.0), 6.0);
+    assert_close!(f.num("var random=0.5; random", 0.0), 0.5);
+    assert_close!(f.num("var add=1; add+1", 0.0), 2.0);
+    assert_close!(f.num("var linear=function(){return 42;}; linear(0.5,0,1,0,10)", 0.0), 42.0);
+    assert_close!(f.num("var Math = 2;\nMath * 3", 0.0), 6.0);
+    // A `var` of a name that exists keeps its value, as in any JavaScript: before the assignment
+    // the name is still the built-in, and a bare `var length;` changes nothing.
+    assert_close!(f.num("var t = typeof length === 'function' ? 1 : 0;\nvar length = 1;\nt + length", 0.0), 2.0);
+    assert_close!(f.num("var length;\nlength([3, 4])", 0.0), 5.0);
+    // Assigned without `var`, by name, from a function, or step by step, it is the expression's too.
+    assert_close!(f.num("length = 5;\nlength * 2", 0.0), 10.0);
+    assert_close!(f.num("function f() { clamp = 3; }\nf();\nclamp", 0.0), 3.0);
+    assert_close!(f.num("noise = 1;\nnoise++;\n++noise;\nnoise += 2;\nnoise", 0.0), 5.0);
+    // Declared in a block, a `for` header or after a comma, also on the next line, it is still the
+    // expression's.
+    assert_close!(f.num("if (time >= 0) { var clamp = 4; }\nclamp", 0.0), 4.0);
+    assert_close!(f.num("for (var ease = 0; ease < 3; ease++) {}\nease", 0.0), 3.0);
+    assert_close!(f.num("var a = [1, 2], noise = 7;\nnoise + a[1]", 0.0), 9.0);
+    assert_close!(f.num("var a = 1\n, length = 2;\nlength + a", 0.0), 3.0);
+    assert_close!(f.num("var [random, b] = [6, 1];\nrandom + b", 0.0), 7.0);
+    // A function's own `var` stays in the function: the expression still has the built-in.
+    assert_close!(f.num("function f() { var length = 2; return length; }\nlength([3, 4]) + f()", 0.0), 7.0);
+    assert_close!(f.num("var g = function () { var clamp = 1; return clamp; };\nclamp(50, 0, 10) + g()", 0.0), 11.0);
+    // And none of it reaches the next expression (#2133).
+    assert_close!(f.num("length([3, 4])", 0.0), 5.0);
+    let builtins = ["length", "ease", "random", "add", "linear", "clamp", "noise"].map(|n| format!("typeof {n} === 'function'")).join(" && ");
+    assert_close!(f.num(&format!("{builtins} && Math.round(1.6) === 2 ? 1 : 0"), 0.0), 1.0);
+    assert_close!(f.num("linear(0.5, 0, 1, 0, 10)", 0.0), 5.0);
+    // An expression that keeps such a name still has its errors on the user's lines.
+    assert_eq!(f.err("var length = 1;\nfoo.bar + length"), "Error at line 2: ReferenceError: foo is not defined");
+    assert!(f.err("var length = 1;\n5 +").starts_with("Error at line 2: SyntaxError"));
+}
+
+/// The rarer ways to write a name, and what a `with` scope must not change (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_however_it_writes_it() {
+    let f = fx();
+    // Written by a pattern, in parentheses, by a `for … of`/`in`, in a template's `${…}`, or named
+    // with an escape, it is the expression's as well.
+    assert_close!(f.num("[length] = [5];\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("({ ease, b: [random] } = { ease: 2, b: [3] });\nease + random", 0.0), 5.0);
+    assert_close!(f.num("(length) = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("for (length of [5]) {}\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("for (clamp in { a: 1 }) {}\nclamp === 'a' ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("var \\u006cength = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("var l\\u{65}ngth = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    // A method defined under the name is still a method, and a private one is no write.
+    assert_close!(f.num("var o = { ease() { return this === o ? 1 : 0; } };\nvar ease = 2;\no.ease() + ease", 0.0), 3.0);
+    assert_close!(f.num("class C { #random() { return 4; } r() { return this.#random(); } }\nvar random = 1;\nnew C().r() + random", 0.0), 5.0);
+    // A `with` of the expression's own still supplies its functions' receiver.
+    assert_close!(f.num("var random = 1;\nvar o = { random: function () { return this === o ? 1 : 0; } };\nwith (o) { random() }", 0.0), 1.0);
+    // A comment in a template's substitution is left alone.
+    assert_close!(f.num("var random = 1;\n`${/* } */ 2}` * random", 0.0), 2.0);
+    assert_close!(f.num("`${/* } */ length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// }\nlength = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/}/.test('}') ? (length = 5) : 0}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'}'}${length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${[...length] = [5]}`;\nlength[0] === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// done.\nlength = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    // Like any `var`, the name cannot be deleted: the expression keeps its own after a `delete`.
+    assert_close!(f.num("var length;\ndelete length ? 0 : 1", 0.0), 1.0);
+    assert_close!(f.num("var length = 5;\ndelete length;\nlength = 6;\nlength === 6 ? 1 : 0", 0.0), 1.0);
+    // The next expression still has the built-ins.
+    assert_close!(f.num("length([3, 4]) + (typeof random === 'function' ? 1 : 0)", 0.0), 6.0);
+}
+
+/// A division after a member named like a keyword, and the unicode forms of a name that JavaScript
+/// accepts, used to hide a write from the scan, so the write was dropped (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_after_a_keyword_member_or_a_unicode_form() {
+    let f = fx();
+    // `o.default / 2` divides: the `/` is no regex running on to the end of the line.
+    assert_close!(f.num("var o={default:6}; var a=o.default/2; var length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var o={in:6}; var a=o?.in/2; length=5; a===3&&length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("class C { #default = 6; h() { return this.#default/2; } } var a=new C().h(); var ease=2; a+ease", 0.0), 5.0);
+    // A braced escape may have any number of digits (leading zeros), up to U+10FFFF.
+    assert_close!(f.num("var \\u{000006C}ength=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var l\\u{0000000065}ngth=5; length===5?1:0", 0.0), 1.0);
+    // U+FEFF is white space in JavaScript, not part of a name.
+    assert_close!(f.num("var \u{feff}length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("\u{feff}ease\u{feff}=\u{feff}2; ease*3", 0.0), 6.0);
+    // `of` is a name unless it follows a loop's target; a regex after that one still is a regex.
+    assert_close!(f.num("var of=6; of/2; length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var a=0; for (var x of /b/.test('b') ? [1, 2] : []) a += x;\nvar length=5; a+length", 0.0), 8.0);
+    assert_close!(f.num("var let=6; var a=let/2; length=5; a===3&&length===5?1:0", 0.0), 1.0);
+}
+
+/// A `}` in a comment or a regex in a template's substitution ends neither the substitution nor
+/// the template, so the writes after them are found (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_after_a_comment_or_a_regex_in_a_template() {
+    let f = fx();
+    assert_close!(f.num("`${/* { */ 0}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// {\n0}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/* } */ '`', length=5}`; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/[/*]/.test('*') ? 'a' : 'b'}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'a/b'.replace(/\\//g, '-')}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    // A regex after a keyword that takes an operand, or an operator, hides its `/*` too.
+    assert_close!(f.num("`${typeof /[/*]/}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    assert_close!(f.num("`${typeof /[/*]/}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'a' + /[/*]/.source}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// A regex statement after an `if (…)` in a template's `${…}`: its `/*` starts no comment, so the
+/// array sum after the template is still elementwise.
+#[test]
+fn array_maths_works_after_a_template_with_a_regex_after_a_control_header() {
+    let f = fx();
+    assert_close!(f.num("`${(()=>{if(1)/[/*]/;})()}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
+}
+
+/// A regex statement after a block: whatever it holds (`//`, a backtick, `}`), it is a regex, not a
+/// division, so the array sum after the template is still elementwise.
+#[test]
+fn array_maths_works_after_a_template_with_a_regex_after_a_block() {
+    let f = fx();
+    for re in ["/[//]/", "/[`]/", "/}/", "/\\//", "/[/*]/"] {
+        assert_close!(f.num(&format!("`${{(()=>{{if(1){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("`${{(()=>{{try{{}}catch(e){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+    }
+    // Every reported way to put a regex where a value looks to have ended (#5276).
+    for code in [
+        "(()=>{ a: {} /[//]/.test(''); })()",
+        "[.../[//]/.source]",
+        "(()=>{ function f() {} /[/*]/; })()",
+        "(()=>{ class A {} /[/*]/; })()",
+        "(()=>{ if(1){} /[/*]/; })()",
+        "(()=>{ var o = {class: 'a'}; if (1) {} /[//]/.test(''); })()",
+        "(()=>{ class A { function = 1 } if (1) {} /[//]/.test(''); })()",
+        "(()=>{ class A { static class = 2 } if (1) {} /[//]/.test(''); })()",
+    ] {
+        assert_close!(f.num(&format!("`${{{code}}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        // Its own write of a locked name is found too.
+        assert_close!(f.num(&format!("`${{{code}}}`; '*/'; length = 5; length === 5 ? 1 : 0"), 0.0), 1.0);
+    }
+    assert_close!(f.num("`${(()=>{switch(1){case 1:{} /[//]/.test('');}})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    // `await` and `yield` in and out of their functions.
+    assert_close!(f.num("(async()=>{})(); var await = 10; await / (length = 5) / 2; length === 5 ? 1 : 0", 0.0), 1.0);
+    for g in ["function /*c*/ *g", "function* /*c*/ g", "function* \\u0067"] {
+        assert_close!(f.num(&format!("{g}(){{yield /a+b/.test('ab')}} g().next().value ? 1 : 0"), 0.0), 1.0);
+    }
+    assert_close!(f.num("var of, n = 0; for (of of /a+b/.exec('ab') || []) n++; n", 0.0), 1.0);
+    // An object or a function body is followed by a division.
+    assert_close!(f.num("`${({}).x / 2}${({a: 1}).a / 2}${(function(){}).length / 2}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
+    // Each division gives its value (JavaScript's: 1 / 2 = 0.5, a function of two parameters / 2 = 1).
+    assert_close!(f.num("Number(`${({a: 1}).a / 2}${((a, b) => 0).length / 2}`)", 0.0), 0.51);
+}
+
+/// A write in a template, after a regex that `yield` or `await` takes for its operand, is the
+/// expression's own: the regex's `}` ends no substitution.
+#[test]
+fn a_write_after_a_regex_in_a_generator_or_an_async_function_is_the_expressions_own() {
+    let f = fx();
+    assert_close!(f.num("function* g(){ `${yield /}/ ? (length = 5) : 0}`; }\nvar it = g(); it.next(); it.next(true);\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("async function f(){ `${false ? await /}/ : (length = 5)}`; }\nf();\nlength === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// An object's key named `class` or `function` declares nothing: a regex after the next block is
+/// still a regex, and the array sum after the template is elementwise.
+#[test]
+fn array_maths_works_after_a_template_after_an_object_key_named_class_or_function() {
+    let f = fx();
+    for key in ["class", "function"] {
+        assert_close!(
+            f.num(&format!("`${{(() => {{ var o = {{{key}: 'a'}}; if (1) {{}} /[//]/.test('/'); }})()}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0),
+            4.0
+        );
+    }
+}
+
+/// A name written with an escape is no keyword, so a `/` after it in a template divides.
+#[test]
+fn array_maths_works_after_a_template_with_an_escaped_name() {
+    let f = fx();
+    for name in ["o.\\u{61}typeof", "o.\\u0061typeof"] {
+        assert_close!(f.num(&format!("var o = {{atypeof: 6}};\n`${{{name} / 2}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var o = {{atypeof: 6}};\nNumber(`${{{name} / 2}}`) + (length = 5, length === 5 ? 1 : 0)"), 0.0), 4.0);
+    }
+    assert_close!(f.num("var of = 6\nof/2; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// `await` and `yield` are names outside an `async` function and a generator: the `/` after one
+/// divides, and does not run on to the end of the line, hiding the end of the template.
+#[test]
+fn array_maths_works_after_a_template_with_await_or_yield_as_a_name() {
+    let f = fx();
+    for w in ["await", "yield"] {
+        assert_close!(f.num(&format!("var {w}=6; `${{{w} / 2}}`; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var {w}=6; {w} / 2;\n([1,2]+[3,4])[0]"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var {w}=6; `${{{w} / 2}}`; length = 5; length === 5 ? 1 : 0"), 0.0), 1.0);
+    }
+}
+
+/// A loop whose target is a member named like a keyword is followed by a regex, not a division.
+#[test]
+fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {
+    let f = fx();
+    assert_close!(f.num("var o = { default: 0 }, n = 0;\nfor (o.default of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
+    assert_close!(f.num("var o = { in: 0 }, n = 0;\nfor (o.in of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
+}
+
+/// A regex or a division right where a statement, an arrow function or a class's name starts or
+/// ends keeps its meaning.
+#[test]
+fn a_slash_after_the_end_of_a_statement_or_a_function_keeps_its_meaning() {
+    let f = fx();
+    assert_close!(f.num("var n = 0;\nfor (var let of /a+b/.exec('ab') || []) n++;\nn", 0.0), 1.0);
+    assert_close!(f.num("`${(()=>{return\n{} /[//]/;})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_close!(f.num("`${(()=>{a: while(true){break a\n/[//]/;}})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_close!(f.num("`${(function*(){ ({1.0(yield=10,a=yield / ({x:1}).x) {}}); })()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    let parameters = "function* g() {\n    function f(yield=10, a=yield / (length=5) / 2) {}\n    f();\n}\ng().next();\nlength === 5 ? 1 : 0";
+    assert_close!(f.num(parameters, 0.0), 1.0);
+    assert_close!(f.num("var await = 10;\nfalse ? async x => x : await / (length = 5) / 2;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("function* g() {\n    class C { [yield /a+b/.test('ab')]() {} }\n}\ng().next().value ? 1 : 0", 0.0), 1.0);
+}
+
+/// A comment between a member named like a keyword and its `.` leaves it a member: the `/` after
+/// it divides and does not hide the rest of the source from the scan.
+#[test]
+fn a_division_after_a_commented_keyword_member_in_a_template_is_a_division() {
+    let f = fx();
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("`${1..typeof / 2}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_eq!(f.text("`${1..typeof / 2}`", 0.0), "NaN");
+    assert_eq!(f.text("length = 5; `${1..typeof / 2}`", 0.0), "NaN");
+    assert_close!(f.num("`${1..typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o.// c\ntypeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    // A `/*` in a string before the member is no comment.
+    let routes = "var routes = { '/*': { default: 6 } };\n";
+    assert_close!(f.num(&format!("{routes}`${{routes[\"/*\"]./*c*/default / 2}}`; length = 5; length === 5 ? 8 / 2 : 0"), 0.0), 4.0);
+    assert_close!(f.num(&format!("{routes}`${{routes[\"/*\"]./*c*/default / 2}}`; ([1, 2] + [3, 4])[0]"), 0.0), 4.0);
+}
+
+/// The text of a template inside a `${…}` is text: a `//` in a URL there must not end the outer
+/// template's token at the end of the source, which left the code after it without array maths.
+#[test]
+fn array_maths_works_after_a_template_that_nests_one_with_a_slash_in_its_text() {
+    let f = fx();
+    assert_close!(f.num("var s = `${`http://x`}`;\n([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    assert_close!(f.num("var s = `${`a /* b`}`;\n([1, 2] * 2)[1]", 0.0), 4.0);
+    assert_close!(f.num("var s = `${`it's`}`;\nvar length = 5;\n([1, 2] + [3, 4])[1] + length", 0.0), 11.0);
+}
+
+/// What the `with` scope of an expression that writes a locked name must leave as it was.
+#[test]
+fn an_expression_with_its_own_built_in_name_keeps_its_other_bindings() {
+    let f = fx();
+    // A function declared under a built-in's name, and a `const` of one, are the expression's.
+    assert_close!(f.num("var ease=2; function linear(){return 43;} linear()+ease", 0.0), 45.0);
+    assert_close!(f.num("var ease=2; const length=5; length+ease", 0.0), 7.0);
+    // Each run of the same (cached) script starts from the built-in, not from the last run's value.
+    for text in [
+        "var n = typeof length === 'function' ? 1 : length + 1;\nvar length = n;\nlength",
+        "ease = typeof ease === 'function' ? 1 : ease + 1;\nease",
+        "`${random = typeof random === 'function' ? 1 : random + 1}`;\nrandom",
+    ] {
+        for _ in 0..3 {
+            assert_close!(f.num(text, 0.0), 1.0);
+        }
+    }
+}
+
 /// Which mode a write is silent in decides what the user sees, and the answer is that an expression
 /// cannot reach strict mode at all: `Runtime::script` wraps the text in `try{…}catch(__e){throw __e}`,
 /// so a `"use strict"` the user writes is an expression statement inside a block rather than a
@@ -1770,6 +2042,32 @@ fn sample_image_reads_rendered_pixels() {
     // The result has four values; outside the layer it's transparent.
     assert_close!(f.num("thisComp.layer(\"B\").sampleImage([20, 20]).length", 0.0), 4.0);
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
+}
+
+/// Looking for a cycle in a project that may be taken back leaves no sampled pixels behind, though
+/// they depend on more than the sampled layer (here on how many layers there are).
+#[test]
+fn a_cycle_check_keeps_its_samples_to_itself() {
+    use effectcraft_render::ExprHost;
+    let mut f = fx();
+    let mask = f.layer_mut(f.a).props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap();
+    mask.prop_mut("opacity").unwrap().expr = Some(Expression { text: "thisComp.numLayers * 20".into(), enabled: true });
+    f.set_expr(f.b, ROT, "thisComp.layer(\"A\").sampleImage([10, 10])[3]");
+    let checked = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.b).unwrap();
+        Expressions.cycles_through(&EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), layer, layer.props.prop(ROT).unwrap(), 0)
+    };
+    let alpha = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.b).unwrap();
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        Expressions.eval(&ctx, layer, layer.props.prop(ROT).unwrap(), &Value::Scalar(0.0)).unwrap().as_f64()
+    };
+    assert_eq!(checked(&f), Some(false));
+    let removed = f.p.comp_mut(f.cid).unwrap().layers.pop();
+    assert!(removed.is_some());
+    assert!((alpha(&f) - 0.6).abs() < 0.01, "three layers: {}", alpha(&f));
 }
 
 #[test]
