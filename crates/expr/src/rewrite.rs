@@ -288,7 +288,7 @@ impl Code {
 
     /// Note the character of code `ch` at `i`.
     fn note(&mut self, c: &[char], ch: char, i: usize) {
-        if is_ident_part(ch) && self.last.is_some_and(|(p, at)| is_ident_part(p) && at + 1 == i) {
+        if is_ident_part(ch) && self.in_name(i) {
             self.last = Some((ch, i));
             return;
         }
@@ -374,6 +374,11 @@ impl Code {
             (Some((_, at)), Some((start, false))) => &c[start..=at],
             _ => &[],
         }
+    }
+
+    /// Does the character at `i` go on with the name noted last?
+    fn in_name(&self, i: usize) -> bool {
+        self.last.is_some_and(|(p, at)| is_ident_part(p) && at + 1 == i)
     }
 
     /// Was the last token an arrow function's `=>`?
@@ -697,6 +702,13 @@ fn skip_template(c: &[char], mut i: usize, last_close: usize, within: Within) ->
                 continue;
             }
             '\\' => i += 1,
+            // A number whole, as `lex` reads it: the dot of `1.0` is no member's.
+            ch if depth > 0 && starts_number(c, i) && !(ch.is_ascii_digit() && stack[top].1.in_name(i)) => {
+                let end = skip_number(c, i);
+                stack[top].1.note_token(c, 'a', i, end);
+                i = end;
+                continue;
+            }
             '`' if depth == 0 => {
                 stack.pop();
                 let Some((_, code)) = stack.last_mut() else { return i + 1 };
@@ -749,6 +761,12 @@ fn skip_template(c: &[char], mut i: usize, last_close: usize, within: Within) ->
         i += 1;
     }
     c.len()
+}
+
+/// Does a number start at `i` (`1`, `.5`), if no name does before it?
+fn starts_number(c: &[char], i: usize) -> bool {
+    let digit = |k: usize| c.get(k).is_some_and(char::is_ascii_digit);
+    digit(i) || (c.get(i) == Some(&'.') && digit(i + 1))
 }
 
 fn skip_number(c: &[char], mut i: usize) -> usize {
@@ -865,7 +883,7 @@ fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize, mut code: Co
             code.note(c, ch, i);
             i = skip_template(c, i, last_close, code.within);
             Kind::Template
-        } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+        } else if starts_number(c, i) {
             i = skip_number(c, i);
             Kind::Num
         } else if is_ident_start(ch) || ident_escape_len(c, i) > 0 {
@@ -2139,6 +2157,7 @@ mod tests {
             "function* g() { function f(yield = 10, a = yield / (length = 5) / 2) {} }",
             "function* g() { ({ m(yield, a = yield / (length = 5) / 2) {} }) }",
             "function* g() { ({ a: 1, 'm'(yield, a = yield / (length = 5) / 2) {} }) }",
+            "function* g() { ({ 1.5(yield, a = yield / (length = 5) / 2) {} }) }",
             "function* g() { ({ ['m'](yield, a = yield / (length = 5) / 2) {} }) }",
             "async function g() { ({ set x(a = await / (length = 5) / 2) {} }) }",
         ] {

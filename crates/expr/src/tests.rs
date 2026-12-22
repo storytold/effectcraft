@@ -457,6 +457,7 @@ fn a_slash_after_the_end_of_a_statement_or_a_function_keeps_its_meaning() {
     assert_close!(f.num("var n = 0;\nfor (var let of /a+b/.exec('ab') || []) n++;\nn", 0.0), 1.0);
     assert_close!(f.num("`${(()=>{return\n{} /[//]/;})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
     assert_close!(f.num("`${(()=>{a: while(true){break a\n/[//]/;}})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_close!(f.num("`${(function*(){ ({1.0(yield=10,a=yield / ({x:1}).x) {}}); })()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
     let parameters = "function* g() {\n    function f(yield=10, a=yield / (length=5) / 2) {}\n    f();\n}\ng().next();\nlength === 5 ? 1 : 0";
     assert_close!(f.num(parameters, 0.0), 1.0);
     assert_close!(f.num("var await = 10;\nfalse ? async x => x : await / (length = 5) / 2;\nlength === 5 ? 1 : 0", 0.0), 1.0);
