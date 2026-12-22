@@ -7,19 +7,21 @@
 //! `FileTransform` LUTs) and files looked for but missing. Each lookup stamps those files again
 //! (one `metadata` call each) and loads again once one moved, so a file edited, created, deleted or
 //! repaired on disk is followed. Inline text reads no file and is its own content. An edit that keeps
-//! both the size and the modification time can't be told apart.
+//! both the size and the modification time can't be told apart. A file that can't be opened counts as
+//! missing until it opens: new permissions move neither, so each look at such a file tries (#3579).
 //!
 //! Every file read is also followed by [`check_lut_files`], and [`lut_generation`] moves when one is
 //! found changed: the viewers and frame caches drop the frames made before.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 /// A file's size and modification time when it was read (`None`: missing, or a file that could
-/// not be described). A file whose stamp moved is read again.
+/// not be described or opened). A file whose stamp moved is read again.
 pub(crate) type FileStamp = Option<(u64, Option<SystemTime>)>;
 
 /// The files a load read and their stamps.
@@ -214,15 +216,45 @@ pub(crate) fn file_stamp(path: &str) -> FileStamp {
     std::fs::metadata(path).ok().map(|md| (md.len(), md.modified().ok()))
 }
 
+/// The stamp now of the file at `path`, which had `old` when it was last read. Only a file that was
+/// missing then is opened (none of it is read): it still is as long as it doesn't open.
+fn stamp_after(old: FileStamp, path: &str) -> FileStamp {
+    file_stamp(path).filter(|_| old.is_some() || opens(path))
+}
+
+/// The file at `path`, opened. Not a folder, which opens but can't be read, nor a pipe, which would
+/// wait for a writer.
+fn open(path: &str) -> std::io::Result<std::fs::File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::File::open(path)
+}
+
+fn opens(path: &str) -> bool {
+    open(path).is_ok()
+}
+
+/// Whether the file at `path`, which exists, can be read by an effect: opened to see, unless it was
+/// read as it is now.
+pub fn lut_file_opens(path: &str) -> bool {
+    let read = followed().files.get(path).and_then(|(stamp, _)| *stamp);
+    (read.is_some() && read == file_stamp(path)) || opens(path)
+}
+
 /// Read the text file at `path` for the running load, stamped before reading (a file written
 /// after it was stamped has a newer stamp, and is read again next time).
 pub(crate) fn read(path: &str) -> std::io::Result<String> {
-    note_file(path, file_stamp(path));
-    std::fs::read_to_string(path)
+    let stamp = file_stamp(path);
+    let file = open(path);
+    note_file(path, stamp.filter(|_| file.is_ok()));
+    let mut text = String::new();
+    file?.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Note that the running load looked for `path` and did not find it: it loads again once the file
-/// appears.
+/// appears and opens.
 pub(crate) fn note_missing(path: &str) {
     note_file(path, None);
 }
@@ -234,7 +266,7 @@ pub(crate) fn cached<V: Clone>(cache: &Mutex<SourceCache<V>>, src: &str, load: i
     let files = lock(cache).map.get(src).map(|e| e.files.clone());
     let stale = files.is_some();
     if let Some(files) = files
-        && files.iter().all(|(p, s)| file_stamp(p) == *s)
+        && files.iter().all(|(p, s)| stamp_after(*s, p) == *s)
     {
         let mut c = lock(cache);
         c.clock += 1;
@@ -356,13 +388,14 @@ pub fn lut_generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// Look at every file read (one `metadata` call each) and forget the results read from the ones
-/// that changed on disk since, so the next load reads them again. Returns [`lut_generation`].
+/// Look at every file read (one `metadata` call each, and one try to open each that was missing and
+/// is there) and forget the results read from the ones that changed on disk since, so the next load
+/// reads them again. Returns [`lut_generation`].
 pub fn check_lut_files() -> u64 {
     let files: Vec<(String, FileStamp)> = followed().files.iter().map(|(p, (s, _))| (p.clone(), *s)).collect();
     // (stamped without the lock: a file on a slow share must not hold up renders)
     let changed: Vec<(String, FileStamp, FileStamp)> =
-        files.into_iter().filter_map(|(path, old)| Some(file_stamp(&path)).filter(|now| *now != old).map(|now| (path, old, now))).collect();
+        files.into_iter().filter_map(|(path, old)| Some(stamp_after(old, &path)).filter(|now| *now != old).map(|now| (path, old, now))).collect();
     let caches: Vec<&'static dyn ForgetFile> = registry().clone();
     for (path, old, now) in changed {
         {
@@ -415,6 +448,47 @@ mod tests {
         assert!(f.files.contains_key("/followed/0.cube"), "a file a cached result was read from");
         assert!(!f.files.contains_key("/followed/1.cube"), "the least recently read other");
         assert!(f.read(&vec![("/followed/1030.cube".into(), Some((2, None)))]), "a moved stamp");
+    }
+
+    #[test]
+    fn only_a_regular_file_is_opened() {
+        let folder = std::env::temp_dir();
+        assert!(!lut_file_opens(&folder.to_string_lossy()));
+        assert!(read(&folder.to_string_lossy()).is_err());
+    }
+
+    /// #3579: new permissions move neither the size nor the modification time of a file. One that can't be opened is
+    /// loaded once and then again when it opens, and a check notices that moment and nothing before it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_opened_is_loaded_again_once_it_opens() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _serial = serial_lut_test();
+        let path = std::env::temp_dir().join(format!("ec-fx-3579-{}.cube", std::process::id()));
+        std::fs::write(&path, "text").unwrap();
+        let src = path.to_string_lossy();
+        let mode = |mode: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let cache = Mutex::new(SourceCache::new(8, 1 << 20));
+        let mut loads = 0;
+        let mut load = || {
+            cached(&cache, &src, || {
+                loads += 1;
+                (read(&src).ok(), 0)
+            })
+        };
+        mode(0o000);
+        // (a process with every right reads it all the same)
+        if std::fs::File::open(&path).is_err() {
+            assert_eq!([load(), load()], [None, None]);
+            check_lut_files();
+            assert_eq!(followed_stamp(&src), Some(None), "it still doesn't open");
+            mode(0o644);
+            check_lut_files();
+            assert_eq!(followed_stamp(&src), Some(file_stamp(&src)), "it opens now");
+            assert_eq!([load(), load()], [Some("text".to_string()), Some("text".to_string())]);
+            assert_eq!(loads, 2);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A nested cached load's files count for the enclosing load.

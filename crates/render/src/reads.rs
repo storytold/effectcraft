@@ -88,7 +88,7 @@ pub(crate) fn source_files(src: &str) -> Vec<ReadFile> {
     effectcraft_effects::lut_files(src)
         .into_iter()
         .map(|path| {
-            let stamp = FileStamp::native(&path).unwrap_or(FileStamp::Missing);
+            let stamp = FileStamp::native(&path).filter(|_| effectcraft_effects::lut_file_opens(&path)).unwrap_or(FileStamp::Missing);
             ReadFile::new(path, stamp)
         })
         .collect()
