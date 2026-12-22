@@ -192,7 +192,7 @@ fn skip_string(c: &[char], mut i: usize) -> usize {
 /// What the code of a template's `${…}` held last, carried forward by the scan of that code (which
 /// skips strings, comments, regexes and nested templates whole), so no text is searched backwards
 /// for a comment or a `.`: a `/*` in a string (`routes["/*"]./*c*/default`) is never taken for one.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Code {
     /// The last character of code (not white space, not in a comment) and its index; a string,
     /// a template or a regex counts as one character (`"`, `` ` ``, `/`).
@@ -202,11 +202,26 @@ struct Code {
     word: Option<(usize, bool)>,
     /// Whether what came before that name ends a value (`x`, `o.default`, `)`), for a loop's `of`.
     before_ends_value: bool,
+    /// For each open `(`, whether it opens a control header (`if (`), and whether the last one
+    /// closed did: a statement follows that `)`, not an operator.
+    parens: Vec<bool>,
+    header_closed: bool,
 }
 
 impl Code {
     /// Note the character of code `ch` at `i`.
     fn note(&mut self, c: &[char], ch: char, i: usize) {
+        match ch {
+            '(' => {
+                let header = self
+                    .last
+                    .zip(self.word)
+                    .is_some_and(|((_, at), (start, member))| !member && HEADER_KW.iter().any(|k| c[start..=at].iter().copied().eq(k.chars())));
+                self.parens.push(header);
+            }
+            ')' => self.header_closed = self.parens.pop().unwrap_or(false),
+            _ => {}
+        }
         if is_ident_part(ch) {
             let goes_on = self.last.is_some_and(|(p, at)| is_ident_part(p) && at + 1 == i);
             if !goes_on {
@@ -226,7 +241,8 @@ impl Code {
 
     /// Can a `/` here start a regular expression? The same question as [`regex_allowed`], read
     /// from characters: after an operator or a keyword that takes an operand (`typeof /[/*]/`),
-    /// yes; after a value or a member's name, however commented (`o./*c*/typeof / 2`), no.
+    /// or a control header (`if (a) /[/*]/.test(b)`), yes; after a value or a member's name,
+    /// however commented (`o./*c*/typeof / 2`), no.
     fn regex_may_start(&self, c: &[char]) -> bool {
         let Some((p, at)) = self.last else { return true };
         if "(,=:[!&|?{;<>~^%*".contains(p) {
@@ -235,6 +251,9 @@ impl Code {
         if p == '+' || p == '-' {
             // `a++ / 2` divides.
             return !at.checked_sub(1).is_some_and(|k| c[k] == p);
+        }
+        if p == ')' {
+            return self.header_closed;
         }
         let Some((start, member)) = self.word else { return false };
         if member {
@@ -291,7 +310,7 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
     i += 1;
     let mut stack: Vec<(usize, Code)> = vec![(0, Code::default())];
     while i < c.len() {
-        let Some(&(depth, code)) = stack.last() else { break };
+        let Some(&(depth, _)) = stack.last() else { break };
         let top = stack.len() - 1;
         match c[i] {
             '\\' => i += 1,
@@ -315,7 +334,7 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
             }
             // A brace in a comment or a regex closes nothing.
             '/' if depth > 0 => {
-                if let Some(end) = skip_slash(c, i, &code) {
+                if let Some(end) = skip_slash(c, i, &stack[top].1) {
                     if !matches!(c.get(i + 1), Some('*' | '/')) {
                         stack[top].1.note(c, '/', i);
                     }
@@ -1178,7 +1197,8 @@ fn collect_written(items: &[Item], names: &mut Names) {
             // `var [a, b]`, `[a, b] = …`, `({a} = …)`, `(a) = …`: every name in the pattern.
             Item::Group { inner, .. } if declares || is_assigned(items, i) => all_names(inner, names),
             Item::Group { open, inner, .. } => {
-                if open.is("(") && i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|p| p.is_kw(&["for"])) {
+                let before = |n: usize, kw: &str| i.checked_sub(n).and_then(|k| items[k].tok()).is_some_and(|p| p.is_kw(&[kw]));
+                if open.is("(") && (before(1, "for") || (before(1, "await") && before(2, "for"))) {
                     for_target(inner, names);
                 }
                 collect_written(inner, names);
@@ -1461,6 +1481,30 @@ mod tests {
         for src in ["`${/[/*]/.test(s) ? 1 : 2}`; length = 5", "`${/\\//.test(s) ? 1 : 2}`; length = 5"] {
             assert!(names(src).contains(&"length".to_string()), "{src}");
         }
+    }
+
+    /// A `)` that closes the header of an `if`, `while`, `for` or `with` is followed by a statement,
+    /// so a `/` there starts a regex; one that closes a call or a group is followed by a division.
+    #[test]
+    fn a_slash_after_a_control_header_in_a_substitution_starts_a_regex() {
+        for head in ["if (a)", "while (f(a))", "for (;;)", "with (o)", "if /* c */ ((a) && (b))"] {
+            let t = format!("`${{(() => {{ {head} /[/*]/; }})()}}`");
+            assert_eq!(n(&rewrite(&format!("{t}; a + b"))), n(&format!("{t}; __add(a,  b)")), "{t}");
+            assert_eq!(substitutions(&t), [&t[3..t.len() - 2]], "{t}");
+        }
+        // `/ b} … /` would be a regex over the brace.
+        for value in ["f(a)", "(a)", "o.if(a)", "f((a))", "((a))"] {
+            let t = format!("`${{{value} / b}} ${{c / d}}`");
+            assert_eq!(substitutions(&t), [format!("{value} / b"), "c / d".to_string()], "{t}");
+        }
+    }
+
+    /// `for await (length of …)` writes its target like any other loop.
+    #[test]
+    fn a_for_await_loop_writes_its_target() {
+        assert_eq!(written_names("async function f() { for await (length of [5]) {} }"), ["length"]);
+        assert_eq!(written_names("async function f() { for await ([ease, o.x] of a) {} }"), ["ease"]);
+        assert!(written_names("async function f() { await (length in o); }").is_empty(), "no loop");
     }
 
     /// The text of a template inside a `${…}` is text, not code: a `//`, a `/*` or a quote in it

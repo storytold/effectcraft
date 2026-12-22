@@ -351,6 +351,14 @@ fn an_expression_keeps_a_built_in_name_after_a_comment_or_a_regex_in_a_template(
     assert_close!(f.num("`${'a' + /[/*]/.source}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
 }
 
+/// A regex statement after an `if (…)` in a template's `${…}`: its `/*` starts no comment, so the
+/// array sum after the template is still elementwise.
+#[test]
+fn array_maths_works_after_a_template_with_a_regex_after_a_control_header() {
+    let f = fx();
+    assert_close!(f.num("`${(()=>{if(1)/[/*]/;})()}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
+}
+
 /// A loop whose target is a member named like a keyword is followed by a regex, not a division.
 #[test]
 fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {
