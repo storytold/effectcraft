@@ -155,6 +155,37 @@ pub(crate) fn draw(p: &Painter, rect: Rect, tm: &TMap, layer: &Layer, s: &Summar
     }
 }
 
+/// The soft green the waveform is drawn in on a dark track.
+const SOFT: Color32 = Color32::from_rgb(0xa9, 0xc9, 0xb2);
+
+/// The waveform's fill on a track of colour `bg`: [`SOFT`] where that already reaches 3:1 against the
+/// track (WCAG 2 non-text contrast), otherwise the same green darkened until it does. The light theme's
+/// #d2d2d2 track measured only 1.19:1 against the fixed colour, hiding quiet and narrow peaks.
+pub(crate) fn color_on(bg: Color32) -> Color32 {
+    use crate::theme::contrast_ratio;
+    if contrast_ratio(SOFT, bg) >= 3.0 {
+        return SOFT;
+    }
+    let mix = |to: u8, k: f32| {
+        let m = |c: u8| (f32::from(c) + (f32::from(to) - f32::from(c)) * k).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(m(SOFT.r()), m(SOFT.g()), m(SOFT.b()))
+    };
+    // Darken (toward black) first; on a mid-grey track where that cannot reach 3:1, lighten instead.
+    let mut best = SOFT;
+    for to in [0u8, 255] {
+        for step in 1..=25 {
+            let c = mix(to, step as f32 / 25.0);
+            if contrast_ratio(c, bg) > contrast_ratio(best, bg) {
+                best = c;
+            }
+            if contrast_ratio(c, bg) >= 3.0 {
+                return c;
+            }
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +193,27 @@ mod tests {
     use effectcraft_engine::project::{Comp, Footage, FootageKind, Keyframe, Value, build};
     use effectcraft_engine::render::{FootageSource, Image, audio::mix_comp};
     use effectcraft_engine::time::FrameRate;
+
+    /// The waveform colour reaches 3:1 (non-text contrast) against the track on every theme: the fixed
+    /// #a9c9b2 was 1.19:1 on the light theme's #d2d2d2 track. It keeps the soft green on dark tracks.
+    #[test]
+    fn waveform_color_reaches_three_to_one_on_every_theme() {
+        use crate::theme::{ThemeKind, Tokens, contrast_ratio};
+        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+            let bg = Tokens::for_kind(kind).tl_bg;
+            let c = color_on(bg);
+            let r = contrast_ratio(c, bg);
+            assert!(r >= 3.0, "{kind:?}: waveform {c:?} on the track {bg:?}: {r:.2}:1, needs 3:1");
+            if !kind.is_light() {
+                assert_eq!(c, SOFT, "{kind:?}: the soft green stays on dark tracks");
+            }
+        }
+        // Brightness changes move the track: a mid-grey one still gets the best contrast available.
+        for g in [0x40u8, 0x80, 0xb0, 0xf0] {
+            let bg = Color32::from_gray(g);
+            assert!(contrast_ratio(color_on(bg), bg) >= contrast_ratio(SOFT, bg), "grey {g:#x}");
+        }
+    }
 
     #[test]
     fn waveform_follows_audio_levels() {
