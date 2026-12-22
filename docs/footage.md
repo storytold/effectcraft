@@ -199,6 +199,11 @@ including files overwritten at the same path and byte size.
 - **A project moved with its footage** finds it again on open: the footage check that runs after
   File ▸ Open tries each missing file at the same place under the project's new folder, without
   marking the project modified.
+- **Footage missing on open** is listed in a Missing Footage window once that check is done:
+  Reload looks again, Find in Folder… is Relink Missing Footage (below), Close leaves it
+  missing. Plugging the drive back in is enough: the files are found again within seconds and the
+  window closes. It is offered once per opened project, not again when the open project is
+  reverted or reloaded after an outside save. Missing proxies are not listed.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation; a still is
   read as its one file, even when numbered files sit next to it.

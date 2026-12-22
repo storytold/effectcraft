@@ -13,8 +13,19 @@ Shortcuts on this page use Ctrl. On macOS, use Cmd instead of Ctrl and Option in
 
 - A footage item in the Project panel is flagged as missing after you open a project.
 - EffectCraft shows a message that footage items are missing.
+- A **Missing Footage** window opens after the project and lists the files. Not every version has this window.
 
 ## Fix
+
+If the files are on a drive that is not connected, plug the drive back in. EffectCraft finds the files again by itself after a few seconds, and you do not need to relink them.
+
+If the **Missing Footage** window is open, use its buttons:
+
+- **Reload** looks for the files again now.
+- **Find in Folder...** searches a folder you pick, like **Relink Missing Footage...** below.
+- **Close** (or Esc) closes the window. The footage stays missing, and the window does not come back until you open the project again.
+
+Otherwise, or if files stay missing:
 
 1. Choose **File ▸ Dependencies ▸ Find Missing Footage**. EffectCraft selects every missing item in the Project panel and shows how many it found.
 2. Choose **File ▸ Dependencies ▸ Relink Missing Footage...** and pick the folder that holds your files. EffectCraft searches that folder and its subfolders.

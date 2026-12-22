@@ -260,7 +260,12 @@ Short recipes; every step is one tool call.
 | Save | `save_project {"path":"out.ecproj"}` |
 
 The desktop app checks footage in the background after every open (a "Checking footage" job in
-the Progress panel, `jobs.list`); headless sessions run `footage.check` when they want it.
+the Progress panel, `jobs.list`); headless sessions run `footage.check` when they want it. When
+that check finds a footage item's file missing, the app opens a Missing Footage window
+(`dialog.missingFootage.item.<id>`), which blocks the panels until `ui_click` on
+`dialog.missingFootage.close` or Escape, or until the files are back. `dialog.missingFootage.reload`
+looks for them again in the background; `dialog.missingFootage.find` asks for a folder to relink
+from. Commands (`execute_command`) keep working while it is open.
 
 ### Pitfalls
 
