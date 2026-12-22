@@ -576,7 +576,8 @@ impl Code {
     fn start_word(&mut self, c: &[char], i: usize, starts: bool, new_line: bool, value: bool) {
         let (is_async, prefix) = (self.word_is(c, "async") && !new_line, ["async", "get", "set", "static"].iter().any(|k| self.word_is(c, k)));
         let keyword = !self.keyword(c).is_empty();
-        let member = self.last.is_some_and(|(p, at)| p == '#' || (p == '.' && !(at > 0 && c[at - 1] == '.')));
+        // (Not after `...`; the first dot of `1..x` is the number's.)
+        let member = self.last.is_some_and(|(p, at)| p == '#' || (p == '.' && !(at >= 2 && c[at - 1] == '.' && c[at - 2] == '.')));
         let last = self.last.map_or(' ', |(p, _)| p);
         self.word_key = !member
             && self.among_keys().is_some_and(|body| {
