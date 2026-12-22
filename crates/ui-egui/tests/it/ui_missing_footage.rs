@@ -36,6 +36,9 @@ impl effectcraft_engine::Importer for Probe {
         wait_while(&self.held);
         Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
     }
+    fn probe_relink(&self, path: &str, _input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
+        self.probe(path)
+    }
 }
 
 /// The disk, whose answer to "is the file there" can be held back from the background threads (a
@@ -865,7 +868,8 @@ fn the_window_waits_for_an_armed_viewer_pick() {
 /// A pick that no click can end any more does not hold the window back: its layer is gone, or no viewer is drawn.
 #[test]
 fn a_pick_that_cannot_be_made_does_not_hold_the_window_back() {
-    for arm in [armed_point_pick, armed_text_colour_pick] {
+    for text in [false, true] {
+        let (arm, name) = if text { (armed_text_colour_pick as fn(&Arc<Disk>) -> _, "Title") } else { (armed_point_pick as fn(&Arc<Disk>) -> _, "Plate") };
         for layer_gone in [true, false] {
             let disk = Disk::new(true);
             let (_dir, mut h) = arm(&disk);
@@ -874,7 +878,13 @@ fn a_pick_that_cannot_be_made_does_not_hold_the_window_back() {
             h.run_steps(5);
             assert!(!showing(&h), "setup: the window waits for the pick");
             if layer_gone {
+                // (Delete goes to the selected effect row before the layer.)
+                h.state_mut().session.state.selected_props.clear();
                 h.state_mut().session.execute("edit.clear", json!({})).unwrap();
+                assert!(
+                    !h.state().session.project.items.values().any(|i| matches!(&i.kind, ItemKind::Comp(c) if c.layers.iter().any(|l| l.name == name))),
+                    "setup: the layer is gone"
+                );
             } else {
                 h.state_mut().toggle_maximize(PanelKind::Project);
             }

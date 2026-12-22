@@ -1,7 +1,7 @@
 //! ExtendScript's preprocessor directives, from the JavaScript Tools Guide's description of their
 //! behaviour: `#include "file"` (and `//@include "file"`) inlines a file in place of the line,
 //! resolved against the including file's folder, then the folders the latest `#includepath "a;b"`
-//! (or `//@includepath`) named; `#target`, `#targetengine`, `#strict`, `#script` and `#engine`
+//! (or `//@includepath`) named, then the project's folder; `#target`, `#targetengine`, `#strict`, `#script` and `#engine`
 //! are dropped. Each file is inlined once (which also breaks include cycles), nesting is limited
 //! to [`MAX_DEPTH`], files and their total size are capped, and reads follow the scripts' file
 //! gate ([`crate::scriptfile::check_read`]). Directives are recognised on lines of their own.
@@ -88,6 +88,8 @@ struct Walk<'a> {
     root: Option<PathBuf>,
     /// The latest `#includepath`.
     search: Vec<PathBuf>,
+    /// The project's folder: the last place a relative name is looked for.
+    project: Option<PathBuf>,
     seen: HashSet<PathBuf>,
     total: usize,
     out: Expanded,
@@ -115,15 +117,17 @@ impl Walk<'_> {
                 None => self.push(line, file, n),
                 Some(Directive::Ignored) => self.push("", file, n),
                 Some(Directive::IncludePath(paths)) => {
+                    let fallback: Vec<PathBuf> = self.project.iter().cloned().collect();
                     self.search =
-                        paths.split(';').map(str::trim).filter(|p| !p.is_empty()).filter_map(|p| scriptfile::resolve(self.s, p, dir, &[]).ok()).collect();
+                        paths.split(';').map(str::trim).filter(|p| !p.is_empty()).filter_map(|p| scriptfile::resolve(self.s, p, dir, &fallback).ok()).collect();
                     self.push("", file, n);
                 }
                 Some(Directive::Include(name)) => {
                     if name.is_empty() {
                         return Err(err(self, "#include needs a file name".into()));
                     }
-                    let path = scriptfile::resolve(self.s, name, dir, &self.search).map_err(|e| err(self, format!("#include {e}")))?;
+                    let search: Vec<PathBuf> = self.search.iter().chain(self.project.as_ref()).cloned().collect();
+                    let path = scriptfile::resolve(self.s, name, dir, &search).map_err(|e| err(self, format!("#include {e}")))?;
                     if !self.seen.insert(path.clone()) {
                         // Already inlined (or the file including it): once is enough.
                         self.push("", file, n);
@@ -155,10 +159,12 @@ pub(crate) fn expand(s: &Session, code: &str, name: &str) -> Result<Option<Expan
         return Ok(None);
     }
     let root = scriptfile::script_dir(s, name);
+    let project = crate::runtime::project_dir(s).map(|d| crate::runtime::normalize(&d));
     let mut w = Walk {
         s,
         root: root.clone(),
         search: vec![],
+        project: project.clone(),
         seen: HashSet::new(),
         total: code.len(),
         out: Expanded { code: String::with_capacity(code.len()), lines: vec![], files: vec![if name.is_empty() { "script" } else { name }.to_string()] },
@@ -166,8 +172,9 @@ pub(crate) fn expand(s: &Session, code: &str, name: &str) -> Result<Option<Expan
     if root.is_some() {
         w.seen.insert(crate::runtime::normalize(name));
     }
-    // A script without a folder (the Script Console, code run by name) looks in the project's.
-    let dir = root.or_else(|| crate::runtime::project_dir(s).map(|d| crate::runtime::normalize(&d)));
+    // A script without a folder (the Script Console, code run by name) looks in the project's;
+    // one with a folder looks there first, then in the project's.
+    let dir = root.or(project);
     w.walk(code, 0, dir.as_deref(), 0)?;
     Ok(Some(w.out))
 }

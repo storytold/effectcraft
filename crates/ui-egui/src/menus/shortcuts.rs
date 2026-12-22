@@ -1,3 +1,4 @@
+use super::clipboard::{PasteOffer, offer_id};
 use super::frontend::run_engine;
 use super::invoke::invoke;
 use super::{EffectcraftApp, PanelKind, Value, json};
@@ -146,13 +147,6 @@ pub fn chord_matches(session: &effectcraft_engine::Session, command: &str, key: 
 /// focused text fields.
 pub fn forwardable_during_text_edit(mods: egui::Modifiers, key: egui::Key) -> bool {
     mods.command || mods.ctrl || mods.alt || (egui::Key::F1..=egui::Key::F35).contains(&key)
-}
-
-/// Set (egui temp data) from a plain Spacebar press until its release while a tap would still
-/// run the Spacebar shortcut.
-/// The system clipboard's text of this frame's paste event, for the Edit ▸ Paste it runs.
-pub(super) fn system_paste_id() -> egui::Id {
-    egui::Id::unique("menus-system-paste")
 }
 
 /// The temp-data id of the flag set by a plain Space press and taken on its release, so a tap
@@ -341,6 +335,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     } else if app.dialog == Some(crate::Dialog::GradientEditor) {
         // Escape is Cancel: the preview rolls back.
         crate::panels::gradient_editor::finish(app, false, ctx);
+    } else if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
     } else if app.dialog == Some(crate::Dialog::Info) {
         crate::panels::forms::close_info(app);
     } else {
@@ -364,6 +360,10 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
 /// recording, not the editor; so does Escape in its Delete Preset prompt.
 fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if crate::panels::shortcut_editor::recording(app) || crate::panels::shortcut_editor::confirming(app) {
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
         return;
     }
     if app.dialog == Some(crate::Dialog::Info) {
@@ -390,7 +390,7 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     app.dialog = None;
 }
 
-type KeyEvent = (egui::Key, egui::Modifiers, bool, Option<egui::Key>);
+type KeyEvent = (egui::Key, egui::Modifiers, bool, Option<egui::Key>, Option<PasteOffer>);
 
 /// The frame's key presses, with clipboard events mapped back to Ctrl+C / X / V.
 fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipboard: bool, project: bool, queued: &[egui::Event]) -> Vec<KeyEvent> {
@@ -405,7 +405,16 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
         let mut at = if changed { start } else { Some(i.modifiers) };
         let held = |at: Option<egui::Modifiers>| at.filter(|m| m.command).unwrap_or(egui::Modifiers::COMMAND);
         let mut out = Vec::new();
+        let mut web_paste_press = None;
         for e in i.events.iter().chain(queued) {
+            if cfg!(target_arch = "wasm32")
+                && matches!(
+                    e,
+                    egui::Event::Key { .. } | egui::Event::PointerButton { .. } | egui::Event::Copy | egui::Event::Cut | egui::Event::WindowFocused(false)
+                )
+            {
+                web_paste_press = None;
+            }
             match e {
                 egui::Event::ModifiersChanged(m) => at = Some(*m),
                 // egui forgets the modifiers held when the window loses focus.
@@ -417,18 +426,33 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
                             egui::Key::PageUp | egui::Key::PageDown | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown
                         ) =>
                 {
-                    out.push((*key, *modifiers, true, *physical_key));
+                    if cfg!(target_arch = "wasm32") && *key == egui::Key::V && modifiers.command && !modifiers.alt && !modifiers.shift {
+                        web_paste_press = Some(out.len());
+                    }
+                    out.push((*key, *modifiers, true, *physical_key, None));
                 }
-                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => out.push((egui::Key::Space, egui::Modifiers::NONE, false, None)),
-                egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None)),
+                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
+                    out.push((egui::Key::Space, egui::Modifiers::NONE, false, None, None));
+                }
+                egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None, None)),
                 // On Windows, Shift+Delete is the old Cut key and arrives as Cut too. The Project
                 // panel has no clipboard: there a Cut with only Shift held is Shift+Delete (Delete
                 // Project Items Without Confirmation). Never when the modifiers aren't known.
                 egui::Event::Cut if clipboard && project && at.is_some_and(only_shift) => {
-                    out.push((egui::Key::Delete, egui::Modifiers::SHIFT, true, None));
+                    out.push((egui::Key::Delete, egui::Modifiers::SHIFT, true, None, None));
                 }
-                egui::Event::Cut if clipboard => out.push((egui::Key::X, held(at), true, None)),
-                egui::Event::Paste(_) if clipboard => out.push((egui::Key::V, held(at), true, None)),
+                egui::Event::Cut if clipboard => out.push((egui::Key::X, held(at), true, None, None)),
+                egui::Event::Paste(text) if clipboard => {
+                    let offer = Some(PasteOffer::Text(text.clone()));
+                    if let Some(index) = web_paste_press.take() {
+                        out[index].4 = offer;
+                    } else {
+                        out.push((egui::Key::V, held(at), true, None, offer));
+                    }
+                }
+                egui::Event::PasteImage(image) if clipboard => {
+                    out.push((egui::Key::V, held(at), true, None, Some(PasteOffer::Image(image.clone()))));
+                }
                 _ => {}
             }
         }
@@ -489,11 +513,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     // Text editing in the viewer takes the clipboard events itself.
     let clipboard = app.session.state.text_edit.is_none();
     let project = app.ui.focused == PanelKind::Project;
-    // The paste event's text: Edit ▸ Paste pastes SVG markup as a shape layer.
-    let pasted =
-        if clipboard { ctx.input(|i| i.events.iter().rev().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None })) } else { None };
     let mut events = collect_key_events(ctx, start, clipboard, project, &queued);
-    events.retain(|(key, _, _, _)| (*key == egui::Key::Tab) == tab_only);
+    events.retain(|(key, _, _, _, _)| (*key == egui::Key::Tab) == tab_only);
     if !tab_only && clipboard && app.dialog.is_none() {
         numpad_star_marker(app, ctx);
     }
@@ -501,7 +522,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
         return;
     }
     let binds = bindings(&app.session);
-    for (key, mods, pressed, physical_key) in events {
+    for (key, mods, pressed, physical_key, paste_offer) in events {
         // (Per event: a shortcut can change the tool, the selection or the focused panel.)
         let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
         // Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is
@@ -548,7 +569,9 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             if app.ui.focused == PanelKind::RenderQueue {
                 continue;
             }
-            let _ = invoke(app, ctx, "edit.clear", json!({}));
+            if let Err(e) = invoke(app, ctx, "edit.clear", json!({})) {
+                app.ui.status = e;
+            }
             continue;
         }
         // The narrowest active scope wins a chord: an active context, the focused panel, the
@@ -574,16 +597,31 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             }
         };
         if let Some((id, params)) = chosen {
-            if id == "edit.paste"
-                && let Some(t) = &pasted
+            // Effect Controls leaves modified arrows to their bindings. At the end of the
+            // layer stack there is no navigation, so keep the effect row selected.
+            if app.ui.focused == PanelKind::EffectControls
+                && !app.session.state.selected_props.is_empty()
+                && matches!(id.as_str(), "layer.selectNext" | "layer.selectPrevious")
+                && !app.session.has_layer_step_target(id == "layer.selectNext", params.get("add").and_then(Value::as_bool).unwrap_or(false))
             {
-                ctx.data_mut(|d| d.insert_temp(system_paste_id(), t.clone()));
+                ctx.input_mut(|i| i.consume_key(mods, key));
+                continue;
+            }
+            if matches!(paste_offer, Some(PasteOffer::Image(_)))
+                && (id != "edit.paste" || app.hooks.clipboard_svg.is_none() || app.ui.focused == PanelKind::Project)
+            {
+                continue;
+            }
+            if id == "edit.paste"
+                && let Some(offer) = paste_offer
+            {
+                ctx.data_mut(|d| d.insert_temp(offer_id(), Some(offer)));
             }
             let target = marker_shortcut_target(app, &id);
             if let Err(e) = invoke(app, ctx, target, params) {
                 app.ui.status = e;
             }
-            ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id()));
+            ctx.data_mut(|d| d.remove::<Option<PasteOffer>>(offer_id()));
         }
     }
 }
