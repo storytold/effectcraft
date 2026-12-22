@@ -77,7 +77,7 @@ fn missing(effect: &str) -> String {
 
 /// An offline file whose sound belongs to the mix of `ids`. The mix reads the original even
 /// while a proxy supplies its picture, and an offline original would play as silence.
-fn offline_sound<'a>(project: &'a Project, ids: &[ItemId]) -> Option<&'a str> {
+pub(super) fn offline_sound<'a>(project: &'a Project, ids: &[ItemId]) -> Option<&'a str> {
     let mut seen: HashSet<ItemId> = ids.iter().copied().collect();
     let mut comps = ids.to_vec();
     while let Some(comp) = comps.pop().and_then(|id| project.comp(id)) {

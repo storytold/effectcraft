@@ -81,6 +81,12 @@ fn source_limits() -> wgpu::Limits {
     wgpu::Limits { max_buffer_size: 256 << 20, max_storage_buffer_binding_size: 256 << 20, ..Default::default() }
 }
 
+/// The restricted paths supply no sound. `comp_has_audio` passes over offline files, which
+/// would import as silence, so those count here too.
+fn has_sound(project: &Project, id: ItemId) -> bool {
+    audio::comp_has_audio(project, id) || super::desktop::offline_sound(project, &[id]).is_some()
+}
+
 /// Check a complete import selection in one snapshot, without creating any
 /// renderers. Only the selected graphs participate in the media checks.
 pub fn validate_selection(path: &Path, ids: &[ItemId]) -> Result<(), String> {
@@ -89,7 +95,7 @@ pub fn validate_selection(path: &Path, ids: &[ItemId]) -> Result<(), String> {
     }
     let Snapshot { root, mut project, .. } = Snapshot::read(path, None)?;
     Scene::validate(&project, ids, &source_limits(), false)?;
-    if ids.iter().any(|&id| audio::comp_has_audio(&project, id)) {
+    if ids.iter().any(|&id| has_sound(&project, id)) {
         return Err("linked composition audio requires a trusted desktop host".into());
     }
     super::media::validate(&mut project, ids, &root).map_err(|e| e.to_string())?;
@@ -140,7 +146,7 @@ impl Footage {
         let mut remaining = LABEL_BYTES;
         let entry = entry(&project, selected, !nested_comps(&project).contains(&selected), &mut remaining)?;
         let desktop = input.desktop_path(path);
-        if desktop.is_none() && entry.has_audio {
+        if desktop.is_none() && has_sound(&project, selected) {
             return Err("linked composition audio requires a trusted desktop host".into());
         }
         let limits = if desktop.is_some() { desktop_limits() } else { source_limits() };

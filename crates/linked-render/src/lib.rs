@@ -651,6 +651,17 @@ mod tests {
             assert!(Scene::load(&path, Some(id), &wgpu::Limits::default()).is_err(), "missing={missing}");
             assert!(Footage::open(&path, id).is_err(), "missing={missing}");
         }
+        // A sound file already marked offline has no picture to fail on.
+        let sound = effectcraft_project::Footage {
+            kind: effectcraft_project::FootageKind::Audio,
+            has_video: false,
+            has_audio: true,
+            missing: true,
+            ..test_plate("offline.wav")
+        };
+        let (path, id) = proxied_project(temp.path(), sound)?;
+        assert!(validate_selection(&path, &[id]).is_err());
+        assert!(Footage::open(&path, id).is_err());
         Ok(())
     }
 
