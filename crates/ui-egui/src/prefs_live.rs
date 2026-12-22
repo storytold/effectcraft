@@ -18,8 +18,8 @@ pub fn tick(app: &mut EffectcraftApp, ctx: &egui::Context, now: f64) {
 }
 
 /// Settings that show or draw something: run in the UI pass, before the panels draw.
-pub fn frame(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    video_preview(app, ctx);
+pub fn frame(app: &mut EffectcraftApp, ctx: &egui::Context, frame: &eframe::Frame) {
+    video_preview(app, ctx, frame);
 }
 
 /// Whether this pass opens the Video Preview window. egui closes a window that a pass doesn't
@@ -313,7 +313,7 @@ fn frozen_native_video_holds_the_second_screen_frame_until_updates_resume() {
 /// Video ▸ Enable Video Preview Output: a second native window with the current composition
 /// frame, letterboxed on black. Video Device "Full Screen" opens it full screen (move it to the
 /// external display first); Video Output During Playback off holds the last frame while playing.
-fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
+fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context, frame: &eframe::Frame) {
     let focused = ctx.input(|i| i.focused);
     let tex_id = egui::Id::unique("video-preview-tex");
     if !video_preview_active(app, focused) {
@@ -354,7 +354,8 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
         format!("Video Preview — {}", app.session.active_comp_id().and_then(|c| app.session.project.item(c)).map(|i| i.name.clone()).unwrap_or_default());
 
     let opening = video_preview_opening(ctx);
-    let builder = preview_builder(&v, title, opening);
+    let monitors = if opening { connected_monitors(ctx, frame) } else { vec![] };
+    let builder = preview_builder(&v, title, opening, &monitors);
 
     let mut closed = false;
     let mut seen = None;
@@ -398,12 +399,46 @@ fn saved_position(v: &effectcraft_engine::prefs::Video) -> Option<egui::Pos2> {
     }
 }
 
+/// The connected monitors, in the points a window's position is in. Empty where the system
+/// doesn't list them.
+#[cfg(not(target_arch = "wasm32"))]
+fn connected_monitors(ctx: &egui::Context, frame: &eframe::Frame) -> Vec<Rect> {
+    let Some(window) = frame.winit_window() else { return vec![] };
+    let monitors = window.available_monitors();
+    monitors
+        .map(|m| {
+            let (pos, size) = (m.position(), m.size());
+            let rect = Rect::from_min_size(egui::pos2(pos.x as f32, pos.y as f32), egui::vec2(size.width as f32, size.height as f32));
+            // macOS arranges monitors in points. Elsewhere they are arranged in pixels, and a new
+            // window's position is scaled by the monitor it is created on: as a rule the main window's.
+            let scale = if cfg!(target_os = "macos") { m.scale_factor() } else { window.scale_factor() };
+            rect / (scale as f32 * ctx.zoom_factor())
+        })
+        .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn connected_monitors(_: &egui::Context, _: &eframe::Frame) -> Vec<Rect> {
+    vec![]
+}
+
+/// The Video Preview window's size when it opens, in points.
+const PREVIEW_SIZE: egui::Vec2 = egui::vec2(960.0, 540.0);
+
+/// Whether a Video Preview window at `pos` can be seen and dragged: a piece of its title bar is on
+/// one of `monitors`. With no monitors to check against, it is taken to be.
+fn within_reach(pos: egui::Pos2, monitors: &[Rect]) -> bool {
+    let title_bar = Rect::from_min_size(pos, egui::vec2(PREVIEW_SIZE.x, 24.0));
+    let shown = |m: &Rect| m.intersect(title_bar).size();
+    monitors.is_empty() || monitors.iter().any(|m| shown(m).x >= 48.0 && shown(m).y >= 12.0)
+}
+
 /// The Video Preview window. It opens where it last was, so full screen comes back on that
-/// monitor (#3839). The position goes only into the frame that opens it: on later frames a
-/// changed position would move the window to where it already is.
-fn preview_builder(v: &effectcraft_engine::prefs::Video, title: String, opening: bool) -> egui::ViewportBuilder {
-    let mut builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([960.0, 540.0]);
-    if opening && let Some(p) = saved_position(v) {
+/// monitor (#3839), unless that monitor is gone. The position goes only into the frame that opens
+/// it: on later frames a changed position would move the window to where it already is.
+fn preview_builder(v: &effectcraft_engine::prefs::Video, title: String, opening: bool, monitors: &[Rect]) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default().with_title(title).with_inner_size(PREVIEW_SIZE);
+    if opening && let Some(p) = saved_position(v).filter(|p| within_reach(*p, monitors)) {
         builder = builder.with_position(p);
     }
     if v.device == "fullscreen" {
@@ -429,7 +464,7 @@ mod video_position_tests {
     fn video_preview_reopens_where_it_was_moved() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         app.session.prefs.video.device = "fullscreen".into();
-        let fresh = preview_builder(&app.session.prefs.video, String::new(), true);
+        let fresh = preview_builder(&app.session.prefs.video, String::new(), true, &[]);
         assert_eq!(fresh.position, None);
 
         // On a monitor left of the main one.
@@ -440,11 +475,27 @@ mod video_position_tests {
         assert_eq!(settled_move(&app.session.prefs.video, Some(moved), Some(moved)), None, "an unchanged position isn't saved again");
 
         let relaunched = effectcraft_engine::prefs::Prefs::from_json(&app.session.prefs.to_json());
-        let builder = preview_builder(&relaunched.video, String::new(), true);
+        let builder = preview_builder(&relaunched.video, String::new(), true, &[]);
         assert_eq!(builder.position, Some(moved));
         assert_eq!(builder.fullscreen, Some(true));
         // Once open, the window isn't sent back there.
-        assert_eq!(preview_builder(&relaunched.video, String::new(), false).position, None);
+        assert_eq!(preview_builder(&relaunched.video, String::new(), false, &[]).position, None);
+    }
+
+    /// #5331: opened where no monitor shows it, the window could be neither seen nor moved back.
+    #[test]
+    fn the_preview_opens_at_the_saved_position_only_if_its_title_bar_shows() {
+        let laptop = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1512.0, 982.0));
+        let left = Rect::from_min_size(egui::pos2(-1920.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let opens_there = |x: f32, y: f32, monitors: &[Rect]| {
+            let v = effectcraft_engine::prefs::Video { window_position: vec![x, y], ..Default::default() };
+            preview_builder(&v, String::new(), true, monitors).position == Some(egui::pos2(x, y))
+        };
+        assert!(opens_there(-1920.0, 40.0, &[laptop, left]));
+        assert!(!opens_there(-1920.0, 40.0, &[laptop]), "the monitor on the left is gone");
+        assert!(opens_there(-700.0, 40.0, &[laptop]), "a window partly past the edge can be dragged back");
+        assert!(!opens_there(-950.0, 40.0, &[laptop]), "ten points of it are too few to find");
+        assert!(!opens_there(100.0, -300.0, &[laptop]), "its lower half shows, but it is dragged by its title bar");
     }
 
     /// egui closes a window a pass doesn't show: the window opens in the first pass that shows it
