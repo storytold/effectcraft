@@ -2079,3 +2079,26 @@ fn plain_string_source_text_keeps_the_current_style() {
     assert_eq!((k.text.as_str(), k.fill, k.size), ("Hello", blue.fill, 30.0));
     assert_eq!(s.execute("prop.get", json!({"layer": t, "path": "text/sourceText"})).unwrap()["value"], json!("Hello"));
 }
+
+#[test]
+fn modified_shape_contents_skips_unused_per_corner_radii_of_rounded_rect() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "rounded", "size": [200, 200], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let item = "contents/group/contents/rect";
+    let revealed = |s: &mut Session| -> Vec<String> {
+        let result = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut paths: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.match_path_of(p["prop"].as_u64().unwrap()).unwrap()).collect();
+        paths.sort();
+        paths
+    };
+
+    // The tool starts all four radii at Roundness; with Per-Corner Roundness off they draw nothing.
+    assert_eq!(revealed(&mut s), [format!("{item}/roundness")]);
+    s.execute("prop.set", json!({"layer": layer, "path": format!("{item}/perCorner"), "value": true})).unwrap();
+    let mut expected: Vec<_> = ["perCorner", "roundness", "topLeftRoundness", "topRightRoundness", "bottomRightRoundness", "bottomLeftRoundness"]
+        .map(|id| format!("{item}/{id}"))
+        .into();
+    expected.sort();
+    assert_eq!(revealed(&mut s), expected);
+}

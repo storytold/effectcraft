@@ -681,6 +681,8 @@ fn changed_from(g: &PropGroup, default: &PropGroup, add: &mut impl FnMut(&Proper
     }
 }
 
+const PER_CORNER_RADII: [&str; 4] = ["topLeftRoundness", "topRightRoundness", "bottomRightRoundness", "bottomLeftRoundness"];
+
 /// Static changes inside shape Contents, comparing each item with its own Add-menu defaults.
 /// A group can hold more than one item of the same kind, including nested groups.
 fn changed_shape_contents(contents: &PropGroup, add: &mut impl FnMut(&Property)) {
@@ -704,7 +706,14 @@ fn changed_shape_contents(contents: &PropGroup, add: &mut impl FnMut(&Property))
             Some(group)
         });
         if let Some(default) = default {
-            changed_from(item, default, add);
+            // The four per-corner radii start from the rectangle's Roundness (the rounded
+            // rectangle tool) and draw nothing while Per-Corner Roundness is static and off.
+            let corners_unused = kind == "rect" && item.get("perCorner").is_none_or(|p| !p.is_animated() && p.expr.is_none() && !p.value.as_bool());
+            changed_from(item, default, &mut |pr| {
+                if !(corners_unused && PER_CORNER_RADII.contains(&pr.match_id.as_str())) {
+                    add(pr);
+                }
+            });
         }
         // Extra dash/gap pairs exist only after the user adds them to a stroke.
         if matches!(kind, "stroke" | "gstroke")
