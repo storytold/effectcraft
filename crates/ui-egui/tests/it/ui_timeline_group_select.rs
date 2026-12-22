@@ -140,7 +140,7 @@ fn shift_click_selects_the_shape_items_between() {
 
     h.state_mut().ui.timeline.search = "Wheel".into();
     h.run_steps(3);
-    click(&mut h, items[1], Modifiers::NONE);
+    click(&mut h, items[0], Modifiers::NONE);
     click(&mut h, items[3], Modifiers::SHIFT);
-    assert_eq!(picked(&h), [1, 3], "an item without a row stays out");
+    assert_eq!(picked(&h), [0, 1, 3], "an item without a row stays out");
 }
