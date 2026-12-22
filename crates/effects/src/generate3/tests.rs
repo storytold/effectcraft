@@ -243,6 +243,23 @@ fn stroke_straight_vertex_in_a_taper_changes_nothing() {
     assert!(split.data[34 * 64 + 9][3] < 0.01 && worst < 0.01, "pixel (9, 34) {}, worst difference {worst}", split.data[34 * 64 + 9][3]);
 }
 
+/// A point a mask's flattening repeats at a corner changes nothing: the turn is measured between
+/// the edges either side of it, so the miters still close the whole outer side of the bend.
+#[test]
+fn stroke_repeated_point_at_a_taper_corner_changes_nothing() {
+    let draw = |points: Vec<[f64; 2]>| {
+        let masks = vec![MaskShape { name: "Mask 1".into(), points, closed: false, inverted: false }];
+        let env = EffectEnv { masks: &masks, ..Default::default() };
+        let set = [("brushSize", num(14.0)), ("brushHardness", num(100.0)), ("paintStyle", Value::Enum(1)), ("strokeTaper/startLength", num(10.0))];
+        run_env("ec.generate.stroke", &set, Image::new(64, 64), 0.0, env).img
+    };
+    // A 30° turn at (32, 20); the repeated point is 1e-12 px from it.
+    let (a, z) = ([8.0, 20.0], [32.0 + 20.0 * 0.866_025_4, 20.0 + 20.0 * 0.5]);
+    let (once, twice) = (draw(vec![a, [32.0, 20.0], z]), draw(vec![a, [32.0, 20.0], [32.0 + 1e-12, 20.0 + 1e-12], z]));
+    let worst = once.data.iter().zip(&twice.data).map(|(p, q)| (p[3] - q[3]).abs()).fold(0.0, f32::max);
+    assert!(worst < 0.01, "worst difference {worst}");
+}
+
 /// Where a taper turns a corner, every piece that reaches the corner has the taper's half-width
 /// there: a piece stretched past the corner to close the bend keeps the corner's half-width
 /// instead of carrying its own slope over the extra length.

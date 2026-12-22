@@ -316,6 +316,9 @@ impl StrokeTaper {
 /// The sharpest turn a taper's mitred piece ends close; a sharper corner gets a round dab.
 const MITER_TURN: f64 = std::f64::consts::FRAC_PI_3;
 
+/// The shortest stretch of a polyline a taper draws a piece for, in pixels.
+const MIN_EDGE: f64 = 1e-9;
+
 /// A polyline stroked with the brush radius `r` narrowed by `taper`, as square-ended ribbons
 /// with round dabs only where the brush keeps a round end: at corners sharper than
 /// [`MITER_TURN`] and at an end without a taper. (A round cap at the full-width body would
@@ -348,8 +351,12 @@ fn tapered_segs(pts: &[[f64; 2]], r: f64, taper: &StrokeTaper, segs: &mut Vec<Se
         }
         x
     };
-    // Unit directions of the non-empty edges.
-    let dirs: Vec<Option<[f64; 2]>> = pts.windows(2).zip(&lens).map(|(w, &l)| (l > 0.0).then(|| [(w[1][0] - w[0][0]) / l, (w[1][1] - w[0][1]) / l])).collect();
+    // Unit directions of the edges long enough to draw (the pieces below skip the rest), so a
+    // corner's turn is measured between drawn edges: a vanishing edge left where a mask's
+    // flattening repeats a point would split the turn, and each neighbour's miter would close
+    // only half of the bend.
+    let dirs: Vec<Option<[f64; 2]>> =
+        pts.windows(2).zip(&lens).map(|(w, &l)| (l > MIN_EDGE).then(|| [(w[1][0] - w[0][0]) / l, (w[1][1] - w[0][1]) / l])).collect();
     // How far the pieces meeting at a corner at `s` reach past it to close the outer side of
     // the bend (a miter, for turns up to 60°; sharper corners rely on the corner dab). Not
     // limited by a tip's distance: on the gentle turns of a curve it is a small fraction of a
@@ -382,7 +389,7 @@ fn tapered_segs(pts: &[[f64; 2]], r: f64, taper: &StrokeTaper, segs: &mut Vec<Se
         };
         for &(z0, z1, step) in &zones {
             let (a, b) = (z0.max(acc), z1.min(acc + l));
-            if b - a <= 1e-9 {
+            if b - a <= MIN_EDGE {
                 continue;
             }
             let n = if step > 0.0 { ((b - a) / step).ceil().max(1.0) as usize } else { 1 };

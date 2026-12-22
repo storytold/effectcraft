@@ -194,8 +194,11 @@ fn raster_items(
     // as the offset from the start, so the kernel measures a pixel centre's distance from the
     // start without the rounding of an absolute f32 position (about 0.0005 px past 8192 px,
     // half a ribbon's end slack).
+    // Whole pixels are kept within ±2^24, which the kernel's i32 holds exactly; past that an f32
+    // has no fraction left to keep, so the remainder carries the position as before.
     let rec = |a: [f64; 2], z: [f64; 2], r: f32, v: f32, rb: f32, kind: f32| {
-        let (fx, fy) = (a[0].floor(), a[1].floor());
+        const WHOLE: f64 = 16_777_216.0;
+        let (fx, fy) = (a[0].floor().clamp(-WHOLE, WHOLE), a[1].floor().clamp(-WHOLE, WHOLE));
         [fx as f32, fy as f32, (z[0] - a[0]) as f32, (z[1] - a[1]) as f32, r, v, rb, kind, (a[0] - fx) as f32, (a[1] - fy) as f32]
     };
     let pad = |r: f64| variants.iter().map(|k| k.radius(r)).fold(f64::NEG_INFINITY, f64::max) + 1.0;
