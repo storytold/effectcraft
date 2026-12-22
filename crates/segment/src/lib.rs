@@ -116,6 +116,19 @@ pub trait ObjectTracker: Send + Sync {
         cancel: &dyn Fn() -> bool,
         out: &mut dyn FnMut(usize, i64, TrackedFrame),
     ) -> Result<()>;
+
+    /// [`ObjectTracker::track`], also telling `preparing(done, total)` how far it is with the prompts, which it works
+    /// through before the first frame is finished. A tracker that does not override this says nothing about them.
+    fn track_reporting(
+        &self,
+        req: &TrackRequest,
+        frames: &mut dyn FnMut(i64) -> Option<Arc<ClipFrame>>,
+        cancel: &dyn Fn() -> bool,
+        _preparing: &mut dyn FnMut(usize, usize),
+        out: &mut dyn FnMut(usize, i64, TrackedFrame),
+    ) -> Result<()> {
+        self.track(req, frames, cancel, out)
+    }
 }
 
 /// What a model is for.
@@ -342,16 +355,17 @@ impl MaskModel for Sam {
     }
 }
 
-/// SHA-256 (FIPS 180-4), to verify downloaded weights.
+/// SHA-256 (FIPS 180-4), to verify downloaded weights. Uses the SHA instructions of x86 CPUs that have
+/// them: a model file is hundreds of MB and is hashed on every load.
 pub mod sha256 {
-    use sha2::Digest;
+    use sha2::{Digest, Sha256};
 
     pub fn digest(data: &[u8]) -> [u8; 32] {
-        sha2::Sha256::digest(data).into()
+        Sha256::digest(data).into()
     }
 
     pub fn hex(data: &[u8]) -> String {
-        digest(data).iter().map(|b| format!("{b:02x}")).collect()
+        format!("{:x}", Sha256::digest(data))
     }
 
     #[cfg(test)]
