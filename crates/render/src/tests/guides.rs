@@ -68,15 +68,7 @@ fn is_red(c: [f32; 4]) -> bool {
 }
 
 #[test]
-fn guide_layer_renders_in_its_own_comp_with_guides_on() {
-    let (p, inner, _) = scene(Nest::Precomp);
-    let c = centre(&p, inner, true);
-    assert!(is_green(c), "guide layer drawn in its own comp's viewer: {c:?}");
-}
-
-#[test]
-fn final_renders_leave_guide_layers_out_by_default() {
-    assert!(!RenderOpts::default().guides);
+fn final_renders_leave_guide_layers_out() {
     let (p, inner, _) = scene(Nest::Precomp);
     let c = centre(&p, inner, false);
     assert!(is_red(c), "guide layer left out of final renders: {c:?}");

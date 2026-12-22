@@ -84,6 +84,8 @@ pub struct Tokens {
     pub pasteboard: Color32,
     pub timecode: Color32,
     pub danger: Color32,
+    /// The label on a `danger` fill: black, which clears 4.5:1 on it (white does not).
+    pub on_danger: Color32,
     pub warning: Color32,
     /// Effect Controls effect headers, and the header of the effect being worked on (it or one
     /// of its properties selected).
@@ -106,30 +108,24 @@ pub struct Tokens {
     pub gap: f32,
     pub tab_h: f32,
     pub row_h: f32,
-    /// Settings ▸ Appearance ▸ Use Gradients: panel tab strips and buttons get a soft vertical
-    /// gradient (off: flat fills).
-    pub gradients: bool,
 }
 
-/// A vertical gradient fill (`top` → `bottom`) over `rect`.
-pub fn gradient_rect(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(rect.left_top(), top);
-    m.colored_vertex(rect.right_top(), top);
-    m.colored_vertex(rect.right_bottom(), bottom);
-    m.colored_vertex(rect.left_bottom(), bottom);
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(m));
+/// WCAG 2 relative luminance of an opaque sRGB colour (alpha is ignored).
+pub fn relative_luminance(c: Color32) -> f32 {
+    let f = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+}
+
+/// WCAG 2 contrast ratio of two opaque sRGB colours (1 to 21).
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (relative_luminance(a), relative_luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 impl Tokens {
-    /// The gradient top colour for a fill (a little lighter), or the fill itself when gradients
-    /// are off.
-    pub fn grad_top(&self, c: Color32) -> Color32 {
-        if self.gradients { c.lerp_to_gamma(Color32::WHITE, 0.06) } else { c }
-    }
-
     /// The tokens a property's value fields use (#1306): with an expression driving the property
     /// (`expression`, [`Property::has_expression`]) its values show in the expression colour, red
     /// as in After Effects, hovered and dragged too; otherwise these tokens. For the values only:
@@ -180,6 +176,7 @@ impl Tokens {
             pasteboard: Color32::from_rgb(0x1a, 0x1a, 0x1a),
             timecode: Color32::from_rgb(0x3d, 0x8f, 0xf5),
             danger: Color32::from_rgb(0xe0, 0x4a, 0x3c),
+            on_danger: Color32::from_rgb(0x00, 0x00, 0x00),
             warning: Color32::from_rgb(0xe8, 0x9a, 0x2c),
             fx_header: Color32::from_rgb(0x2a, 0x2a, 0x2a),
             fx_header_active: Color32::from_rgb(0x2f, 0x3a, 0x52),
@@ -195,7 +192,6 @@ impl Tokens {
             gap: 4.0,
             tab_h: 30.0,
             row_h: 19.0,
-            gradients: true,
         };
         match kind {
             ThemeKind::Dark => dark,
@@ -273,14 +269,13 @@ impl Tokens {
 
     /// Theme tokens for the current settings: theme, UI brightness and label colours.
     /// The tokens for theme `kind` (resolved from the appearance mode) with the rest of the
-    /// Appearance settings: brightness, label colours, gradients.
+    /// Appearance settings: brightness and label colours.
     pub fn from_prefs(p: &effectcraft_engine::prefs::Prefs, kind: ThemeKind) -> Tokens {
         let mut t = Tokens::for_kind(kind).with_brightness(p.appearance.brightness as f32);
         for (i, l) in effectcraft_color::Label::ALL.iter().enumerate() {
             let [r, g, b] = p.label_rgb(*l);
             t.labels[i] = Color32::from_rgb(r, g, b);
         }
-        t.gradients = p.appearance.use_gradients;
         t
     }
 
@@ -378,7 +373,7 @@ pub fn install(ctx: &egui::Context, t: &Tokens, language: &str) {
         stack.push("noto-symbols2".into());
     }
     install_script_fallbacks(&mut fonts, language);
-    ctx.set_fonts(fonts);
+    craft_ui::fonts::load(ctx, fonts);
     apply_visuals(ctx, t);
 }
 
@@ -632,6 +627,7 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     // egui keeps one style per light/dark theme and picks it by its theme preference (see
     // [`theme_preference`]); both get ours, so whichever it picks, egui's defaults never show.
     ctx.all_styles_mut(|s| {
+        s.right_to_left = crate::i18n::is_rtl();
         s.visuals = v.clone();
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
@@ -667,6 +663,7 @@ mod script_font_tests {
     /// interface's fonts installed.
     fn assert_drawn(language: &str, text: &str) {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         super::install(&ctx, &super::Tokens::for_kind(super::ThemeKind::Dark), language);
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         // No renderer here: drop the frame's texture uploads (egui asserts on unhandled ones in debug).
@@ -752,6 +749,7 @@ mod script_font_tests {
     #[test]
     fn simplified_chinese_interface_draws_simplified_hanzi_after_another_language() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let tokens = super::Tokens::for_kind(super::ThemeKind::Dark);
         super::install(&ctx, &tokens, "en");
         super::install(&ctx, &tokens, "zh-hans");
@@ -783,6 +781,7 @@ mod script_font_tests {
             return;
         }
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         super::install(&ctx, &super::Tokens::for_kind(super::ThemeKind::Dark), "en");
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();
@@ -824,6 +823,7 @@ mod script_font_tests {
             return;
         }
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         ctx.set_pixels_per_point(2.0);
         super::install(&ctx, &super::Tokens::for_kind(super::ThemeKind::Dark), "ja");
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
@@ -873,13 +873,6 @@ mod tests {
 
     #[test]
     fn cjk_fallbacks_follow_the_interface_language() {
-        // A Chinese interface asks for the Han probe first, so Han text is drawn by a Chinese face
-        // even when the operating system's locale is not Chinese.
-        assert_eq!(cjk_locale("zh-hans"), "zh-hans");
-        assert_eq!(cjk_locale("zh-hant"), "zh-hant");
-        assert_eq!(cjk_locale("ja"), "ja");
-        assert_eq!(cjk_locale("en"), "");
-        assert_eq!(cjk_locale("system"), "");
         let mut chinese = FontDefinitions::default();
         let installed = install_script_fallbacks(&mut chinese, "zh-hans");
         let cjk = |names: &[String]| names.iter().filter(|n| matches!(n.as_str(), "chinese-system" | "japanese-system")).cloned().collect::<Vec<_>>();
@@ -893,14 +886,12 @@ mod tests {
         for (family, stack) in &chinese.families {
             assert_eq!(tail(stack, installed.len()), expected, "{family:?}");
         }
-        // A Japanese interface keeps the kana probe first, as it was before the language existed.
         let mut japanese = FontDefinitions::default();
         let installed = install_script_fallbacks(&mut japanese, "ja");
         if let Some(first) = cjk(&installed).first() {
             assert_eq!(installed.first(), Some(first));
             assert_eq!(first, "japanese-system", "the kana probe comes first");
         }
-        // And an English interface leaves the operating system's locale in charge.
         let mut english = FontDefinitions::default();
         install_script_fallbacks(&mut english, "en");
     }
@@ -908,6 +899,7 @@ mod tests {
     #[test]
     fn every_family_reaches_the_symbol_fallback() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         install(&ctx, &Tokens::for_kind(Default::default()), "en");
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())] {

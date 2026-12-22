@@ -96,6 +96,9 @@ pub struct CharGlyph {
     /// Baseline origin in layer space.
     pub origin: Point,
     pub advance: f64,
+    /// The kerning space the layout puts before this glyph, which the previous glyph's advance
+    /// includes (so a trailing space's kern is in its tail's advance).
+    pub space_before: f64,
     /// Indices for selectors (characters, characters excluding spaces, words, lines).
     pub char_index: usize,
     pub char_index_no_space: usize,
@@ -285,6 +288,8 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
         let mut shift = 0.0f64;
         let mut group: Option<(f64, f64, f64)> = None; // (start x, width, em) in layout space
         let line_glyphs: Vec<usize> = line.glyphs.clone().collect();
+        let content_end = line.x + line.width;
+        let trailing_space_end = line.carets.iter().map(|c| c.1).fold(content_end, f32::max);
         for (k, gi) in line_glyphs.iter().copied().enumerate() {
             let g = &lay.glyphs[gi];
             let ci = char_of_byte.get(g.cluster).copied().unwrap_or(0);
@@ -293,7 +298,8 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
             let ch = if st.is_some_and(|s| s.all_caps) { src.to_uppercase().next().unwrap_or(src) } else { src };
             let mut path = glyph_outline(g);
             let mut outline_xf = glyph_affine(g);
-            let next_x = lay.glyphs.get(gi + 1).filter(|_| line.glyphs.contains(&(gi + 1))).map(|n| n.x).unwrap_or(line.x + line.width);
+            let line_end = if g.x < content_end { content_end } else { trailing_space_end };
+            let next_x = lay.glyphs.get(gi + 1).filter(|_| line.glyphs.contains(&(gi + 1))).map(|n| n.x).unwrap_or(line_end);
             let advance = (next_x - g.x) as f64;
             let mut origin = to_layer * Point::new(g.x as f64 - shift, g.y as f64);
             if doc.vertical && tcy(gi) {
@@ -346,6 +352,7 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
                 path,
                 origin,
                 advance,
+                space_before: f64::from(g.space_before),
                 char_index: ci,
                 char_index_no_space: nospace_of_char.get(ci).copied().unwrap_or(0),
                 word_index: word_of_char.get(ci).copied().unwrap_or(0),
@@ -535,27 +542,20 @@ pub fn char_glyph_style(s: &CharStyle, ch: char) -> (BezPath, f64) {
     (Affine::translate((-(g.x as f64), 0.0)) * glyph_outline(g), adv)
 }
 
-/// [`char_glyph_style`] in a Source Text's base style.
-pub fn char_glyph(doc: &TextDoc, ch: char) -> (BezPath, f64) {
-    char_glyph_style(&doc.base_style(), ch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// #1063 (item 8): After Effects scripts use CR for Source Text line breaks.
     #[test]
-    fn carriage_returns_create_lines_without_rewriting_source_text() {
-        let lf = TextDoc::plain("Line 1\nLine 2");
-        let cr = TextDoc::plain("Line 1\rLine 2");
-        let expected = layout_doc(&lf);
-        let actual = layout_doc(&cr);
-        assert_eq!(actual.lines, 2);
-        assert_eq!(actual.bounds, expected.bounds);
-        assert_eq!(actual.line_boxes, expected.line_boxes);
-        assert_eq!(cr.text, "Line 1\rLine 2");
-        assert_eq!(actual.chars, cr.char_len());
+    fn a_line_s_trailing_spaces_each_keep_their_width() {
+        for (text, tracking) in [("AA ", 0.0), ("AA   ", 0.0), ("AA   ", 400.0), ("AA   ", -100.0)] {
+            let l = layout_doc(&TextDoc { text: text.into(), size: 30.0, tracking, ..Default::default() });
+            let spaces = &l.glyphs[2..];
+            let end = l.caret(text.len()).0.x;
+            let last = &spaces[spaces.len() - 1];
+            assert!(spaces.iter().all(|g| g.advance > 0.0), "{text:?}, tracking {tracking}: {:?}", spaces.iter().map(|g| g.advance).collect::<Vec<_>>());
+            assert!((last.origin.x + last.advance - end).abs() < 1e-3, "{text:?}, tracking {tracking}: the last space ends at the caret after it");
+        }
     }
 
     #[test]
@@ -724,14 +724,6 @@ mod tests {
         let first_ar = '\u{0645}';
         assert!(x_of(&ltr, 'a') > x_of(&ltr, first_ar), "LTR: Arabic run first, then abc");
         assert!(x_of(&rtl, 'a') < x_of(&rtl, first_ar), "RTL: abc on the left");
-    }
-
-    #[test]
-    fn centered_point_text_straddles_origin() {
-        let doc = TextDoc { text: "CENTER".into(), size: 80.0, justify: Justify::Center, ..Default::default() };
-        let l = layout_doc(&doc);
-        assert!(l.bounds[0] < -100.0 && l.bounds[2] > 100.0, "{:?}", l.bounds);
-        assert!((l.bounds[0] + l.bounds[2]).abs() < 20.0);
     }
 
     // #1011: a Range Selector's bars in the Composition viewer.

@@ -4,13 +4,13 @@
 use effectcraft_project::{ItemId, Project};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, str_p};
+use super::{CommandSpec, always, b_p, bad, given_items, str_p, whole_u64};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// `item` (id or name) → id.
-fn item_ref(s: &Session, v: &Value, cmd: &str) -> Result<ItemId> {
+pub(super) fn item_ref(s: &Session, v: &Value, cmd: &str) -> Result<ItemId> {
     match v {
-        Value::Number(n) => n.as_u64().map(ItemId).filter(|i| s.project.item(*i).is_some()),
+        Value::Number(_) => whole_u64(v).map(ItemId).filter(|i| s.project.item(*i).is_some()),
         Value::String(name) => s.project.find_by_name(name).map(|i| i.id),
         _ => None,
     }
@@ -19,11 +19,11 @@ fn item_ref(s: &Session, v: &Value, cmd: &str) -> Result<ItemId> {
 
 /// `items` (array) / `item`, else the Project panel selection.
 fn items_p(s: &Session, p: &Value, cmd: &str) -> Result<Vec<ItemId>> {
-    if let Some(Value::Array(a)) = p.get("items") {
-        return a.iter().map(|v| item_ref(s, v, cmd)).collect();
-    }
-    if let Some(v) = p.get("item") {
-        return Ok(vec![item_ref(s, v, cmd)?]);
+    match given_items(p) {
+        Some(("items", Value::Array(a))) => return a.iter().map(|v| item_ref(s, v, cmd)).collect(),
+        Some(("items", v)) => return Err(bad(cmd, format!("`items` is a list of item ids or names, not {v}"))),
+        Some((_, v)) => return Ok(vec![item_ref(s, v, cmd)?]),
+        None => {}
     }
     if s.state.project_selection.is_empty() {
         return Err(bad(cmd, "no `items` given and nothing selected in the Project panel"));
@@ -51,7 +51,8 @@ pub fn is_within(project: &Project, folder: ItemId, item: ItemId) -> bool {
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = match p.get("items") {
         Some(Value::Array(a)) => a.iter().map(|v| item_ref(s, v, "project.select")).collect::<Result<Vec<_>>>()?,
-        _ => vec![],
+        None | Some(Value::Null) => vec![],
+        Some(v) => return Err(bad("project.select", format!("`items` is a list of item ids or names, not {v}"))),
     };
     if b_p(p, "add").unwrap_or(false) {
         for i in ids {
@@ -67,8 +68,10 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.rename";
-    let id =
-        item_ref(s, p.get("item").unwrap_or(&Value::Null), c).or_else(|_| s.state.project_selection.first().copied().ok_or_else(|| bad(c, "no `item`")))?;
+    let id = match p.get("item").filter(|v| !v.is_null()) {
+        Some(v) => item_ref(s, v, c)?,
+        None => *s.state.project_selection.first().ok_or_else(|| bad(c, "no `item`"))?,
+    };
     let name = str_p(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing `name`"))?.to_string();
     s.edit("Rename", None, |proj, _| {
         proj.item_mut(id).ok_or_else(|| bad(c, "item vanished"))?.name = name;
@@ -111,7 +114,7 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.setLabel";
     let ids = items_p(s, p, c)?;
     let lab = match p.get("label") {
-        Some(Value::Number(n)) => effectcraft_color::Label::ALL.get(n.as_u64().unwrap_or(0) as usize).copied(),
+        Some(v @ Value::Number(_)) => super::whole_u64(v).and_then(|i| effectcraft_color::Label::ALL.get(usize::try_from(i).ok()?).copied()),
         Some(Value::String(name)) => s.prefs.label_from_name(name),
         _ => None,
     }
@@ -173,7 +176,7 @@ fn usage(s: &mut Session, p: &Value) -> Result<Value> {
 /// that use it (its ▾ menu opens one), ordered by name.
 fn used_in(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.usedIn";
-    let id = match p.get("item") {
+    let id = match p.get("item").filter(|v| !v.is_null()) {
         Some(v) => item_ref(s, v, c)?,
         None => *s.state.project_selection.first().ok_or_else(|| bad(c, "no `item` given and nothing selected in the Project panel"))?,
     };
@@ -240,15 +243,49 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             if let effectcraft_project::ItemKind::Comp(comp) = &mut kind {
                 let comp = std::sync::Arc::make_mut(comp);
                 let mut map = std::collections::HashMap::new();
+                let mut uids = std::collections::HashMap::new();
                 for l in &mut comp.layers {
                     let new = effectcraft_project::LayerId(proj.alloc());
                     map.insert(l.id, new);
                     l.id = new;
+                    let track = comp.essential.is_some() || l.props.sub(effectcraft_project::essential::GROUP).is_some();
+                    let before = track.then(|| tree_uids(&l.props));
                     let mut next = proj.next_id;
                     l.props.reassign_uids(&mut next);
                     proj.next_id = next + 1;
+                    if let Some(before) = before {
+                        uids.extend(before.into_iter().zip(tree_uids(&l.props)));
+                    }
+                    // An instance's overridden master properties are its own (renumbered) children.
+                    if let Some(g) = l.props.sub_mut(effectcraft_project::essential::GROUP)
+                        && let effectcraft_project::GroupKind::Essential { overridden } = &mut g.kind
+                    {
+                        for u in overridden {
+                            *u = uids.get(u).copied().unwrap_or(*u);
+                        }
+                    }
+                }
+                // Essential Graphics controls name the copied layers and properties (#5066).
+                // Control ids stay: instances match their groups by `eg<id>` per comp.
+                if let Some(eg) = &mut comp.essential {
+                    remap_controls(&mut eg.controls, &map, &uids);
                 }
                 for l in &mut comp.layers {
+                    // Layer controls and animated layer pickers refer to the copied layers too.
+                    l.props.walk_mut(&mut |property| {
+                        let remap = |value: &mut effectcraft_keyframe::Value| {
+                            if let effectcraft_keyframe::Value::Layer(Some(id)) = value {
+                                if *id == effectcraft_project::NO_LAYER {
+                                    return;
+                                }
+                                *value = effectcraft_keyframe::Value::Layer(map.get(&effectcraft_project::LayerId(*id)).map(|id| id.0));
+                            }
+                        };
+                        remap(&mut property.value);
+                        for key in &mut property.keys {
+                            remap(&mut key.value);
+                        }
+                    });
                     l.parent = l.parent.and_then(|p| map.get(&p).copied());
                     if let Some(m) = &mut l.track_matte {
                         m.layer = map.get(&m.layer).copied().unwrap_or(m.layer);
@@ -262,6 +299,50 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({"items": created.iter().map(|i| i.0).collect::<Vec<_>>()}))
+}
+
+/// Every uid of a property tree in the order [`effectcraft_project::PropGroup::reassign_uids`]
+/// assigns them, so zipping the lists before and after gives old → new.
+fn tree_uids(g: &effectcraft_project::PropGroup) -> Vec<effectcraft_project::Uid> {
+    fn go(g: &effectcraft_project::PropGroup, out: &mut Vec<effectcraft_project::Uid>) {
+        out.push(g.uid);
+        for c in &g.children {
+            match c {
+                effectcraft_project::Node::Prop(p) => out.push(p.uid),
+                effectcraft_project::Node::Group(sub) => go(sub, out),
+            }
+        }
+    }
+    let mut out = vec![];
+    go(g, &mut out);
+    out
+}
+
+/// Point a duplicated comp's Essential Graphics controls (and their links, media and groups) at
+/// the copy's layers and property uids.
+fn remap_controls(
+    controls: &mut [effectcraft_project::essential::EgControl],
+    layers: &std::collections::HashMap<effectcraft_project::LayerId, effectcraft_project::LayerId>,
+    uids: &std::collections::HashMap<effectcraft_project::Uid, effectcraft_project::Uid>,
+) {
+    use effectcraft_project::essential::EgKind;
+    let layer = |l: &mut effectcraft_project::LayerId| *l = layers.get(l).copied().unwrap_or(*l);
+    let uid = |u: &mut effectcraft_project::Uid| *u = uids.get(u).copied().unwrap_or(*u);
+    for c in controls {
+        match &mut c.kind {
+            EgKind::Property { layer: l, prop, links } => {
+                layer(l);
+                uid(prop);
+                for k in links {
+                    layer(&mut k.layer);
+                    uid(&mut k.prop);
+                }
+            }
+            EgKind::Media { layer: l } => layer(l),
+            EgKind::Group { children } => remap_controls(children, layers, uids),
+            EgKind::Mirror { .. } | EgKind::Comment { .. } => {}
+        }
+    }
 }
 
 pub fn specs() -> Vec<CommandSpec> {

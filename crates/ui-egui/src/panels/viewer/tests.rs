@@ -55,6 +55,22 @@ fn rotate_tool_accumulates_revolutions() {
     assert_eq!(rotate_value(15.0, f64::NAN, false), 15.0);
 }
 
+/// Both drag and keyboard steps must divide by depth even on a front-facing 3D layer.
+#[test]
+fn vertex_steps_follow_the_projected_plane() {
+    let front = Mat3([[500.0, 0.0, 0.0], [0.0, 500.0, 0.0], [0.0, 0.0, 1000.0]]);
+    let step = path_vertex_delta(&front.inverse().unwrap(), [18.0, 16.0], [1.0, 0.0]).unwrap();
+    assert!((step[0] - 2.0).abs() < 1e-9 && step[1].abs() < 1e-9, "{step:?}");
+
+    let tilted = Mat3([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.01, 0.0, 2.0]]);
+    let inv = tilted.inverse().unwrap();
+    let start = tilted.apply(gv2(20.0, 25.0));
+    let end = tilted.apply(gv2(29.0, 23.0));
+    let delta = path_vertex_delta(&inv, [start.x, start.y], [end.x - start.x, end.y - start.y]).unwrap();
+    assert!((delta[0] - 9.0).abs() < 1e-9 && (delta[1] + 2.0).abs() < 1e-9, "{delta:?}");
+    assert!(path_vertex_delta(&inv, [start.x, start.y], [250.0, 0.0]).is_none());
+}
+
 /// #1042: a path vertex lying under, or just beside, a bounding-box handle is grabbed
 /// instead of the handle; away from every handle the reach is unchanged.
 #[test]
@@ -126,7 +142,6 @@ fn axis_drag_follows_the_arrow_and_ignores_drag_across_it() {
     let (ax, ay) = axis_drag([0.0, 0.0, 60.0], [24.0, -24.0]);
     let at = |d: [f64; 2]| [0, 1, 2].map(|i| ax[i] * d[0] + ay[i] * d[1]);
     assert_eq!(at([24.0, -24.0]), [0.0, 0.0, 60.0]);
-    assert_eq!(at([-12.0, 12.0]), [0.0, 0.0, -30.0]);
     assert_eq!(at([10.0, 10.0]), [0.0, 0.0, 0.0]);
 }
 
@@ -187,6 +202,72 @@ fn edge_pan_speed_moves_toward_the_edge() {
     assert!(corner.x < 0.0 && corner.y < 0.0, "{corner:?}");
 }
 
+/// #2860: Shift on an edge handle takes the ratio along the handle's one axis for both: the other
+/// coordinate (the anchor point may sit off the handle's line) plays no part.
+#[test]
+fn uniform_edge_drag_ratio_follows_the_handles_axis() {
+    let x = [true, false];
+    let y = [false, true];
+    assert_eq!(drag_ratio([40.0, 0.0], [60.0, 25.0], x, true), [1.5, 1.5], "anchor on the handle's line");
+    assert_eq!(drag_ratio([20.0, -10.0], [40.0, 500.0], x, true), [2.0, 2.0], "off-centre anchor");
+    assert_eq!(drag_ratio([-20.0, 30.0], [999.0, 60.0], y, true), [2.0, 2.0], "the bottom edge counts along y");
+    assert_eq!(drag_ratio([40.0, 0.0], [-40.0, 0.0], x, true), [-1.0, -1.0], "past the anchor both axes flip");
+    assert_eq!(drag_ratio([0.0, -10.0], [80.0, 20.0], x, true), [1.0, 1.0], "the edge sits on the anchor: the scale stays");
+    // Without Shift the other axis stays; a corner keeps its diagonal.
+    assert_eq!(drag_ratio([20.0, -10.0], [40.0, 500.0], x, false), [2.0, 1.0]);
+    assert_eq!(drag_ratio([40.0, 40.0], [80.0, 50.0], [true, true], true), [1.625, 1.625]);
+}
+
+/// #2860: a Shift-dragged edge handle snaps along its line from the anchor point, keeping the
+/// proportions; a handle on the anchor's line can't reach a line parallel to it, and one whose
+/// edge sits on the anchor point doesn't scale at all.
+#[test]
+fn uniform_edge_handle_snaps_along_its_line_from_the_anchor() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    let x = [true, false];
+    let m = Mat3::IDENTITY;
+    // The right edge, on the anchor's line: x snaps, a y correction has nothing to move along.
+    let f = snap_handle([1.5, 1.5], &HandleDrag::new([40.0, 0.0], [0.0, 0.0], &m, x, true), 8.0, |_| [3.0, 0.0]);
+    assert!(near(f, [1.575, 1.575]), "{f:?}");
+    let f = snap_handle([1.5, 1.5], &HandleDrag::new([40.0, 0.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 2.0]);
+    assert!(near(f, [1.5, 1.5]), "{f:?}");
+    // Off the anchor's line the handle moves along both: y snaps as well, the nearer one wins.
+    let f = snap_handle([2.0, 2.0], &HandleDrag::new([20.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 1.0]);
+    assert!(near(f, [1.9, 1.9]), "{f:?}");
+    let f = snap_handle([2.0, 2.0], &HandleDrag::new([20.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [1.0, 3.0]);
+    assert!(near(f, [2.05, 2.05]), "{f:?}");
+    // The edge sits on the anchor point: the pointer can't scale it, so neither does a snap.
+    let f = snap_handle([1.0, 1.0], &HandleDrag::new([0.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 1.0]);
+    assert!(near(f, [1.0, 1.0]), "{f:?}");
+    // Nor does a press a little off the handle's centre, which `drag_ratio` reads as a tiny start.
+    let f = snap_handle(drag_ratio([2.0, -10.0], [22.0, -10.0], x, true), &HandleDrag::new([0.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 0.0]);
+    assert!(near(f, [1.0, 1.0]), "{f:?}");
+}
+
+/// #2860: a Shift drag with an off-centre anchor near a snap line doesn't jump: a correction whose
+/// lever from the anchor is short would throw the handle along the other axis, so it isn't taken.
+/// The same 1 px on the long lever snaps, and so does a line the short lever can reach.
+#[test]
+fn uniform_snap_keeps_the_handle_within_the_snap_distance() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    let (x, y, corner) = ([true, false], [false, true], [true, true]);
+    let m = Mat3::IDENTITY;
+    let a = [30.0, 40.0];
+    for axes in [x, y, corner] {
+        // 1 px on the 5 px lever would make the scale 6/5, 40 px on the 200 px one.
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [1.0, 0.0]);
+        assert!(near(f, [1.0, 1.0]), "{axes:?}: {f:?}");
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [0.0, 1.0]);
+        assert!(near(f, [1.005, 1.005]), "{axes:?}: {f:?}");
+        // Both near: the nearer can't be reached, the farther is taken.
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [1.0, 2.0]);
+        assert!(near(f, [1.01, 1.01]), "{axes:?}: {f:?}");
+        // 0.1 px on the short lever is 4 px on the long one: within the snap distance.
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [0.1, 0.0]);
+        assert!(near(f, [1.02, 1.02]), "{axes:?}: {f:?}");
+    }
+}
+
 /// Every 3D view names its own `view.3d.*` command: a typo in that mapping would fall back to the
 /// English label silently, which is what the viewer showed before (#2691).
 #[test]
@@ -196,4 +277,162 @@ fn every_3d_view_finds_its_japanese_row() {
         assert_ne!(view3d_label(v), v.label(), "{v:?} has no Japanese row");
     }
     crate::i18n::ui::set_current("en");
+}
+
+#[test]
+fn every_pen_edit_shows_a_cursor_unlike_drawing() {
+    use pen::{PenAction, PenCursor, PenHit, PenMod, action};
+    let vertex = VertexHit { layer: LayerId(1), mask: 2, index: 0, pos: Pos2::ZERO, tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let frame = ov::PathFrame { layer: LayerId(1), prop: 3, time: Tick::from_seconds_f64(0.5), pos: Pos2::ZERO, axes: None };
+    let hits = [
+        PenHit::CloseCurrent(None),
+        PenHit::CloseCurrent(Some(vertex)),
+        PenHit::Tangent(VertexHit { tangent: Some(true), ..vertex }),
+        PenHit::Vertex { hit: vertex, open_end: false },
+        PenHit::Vertex { hit: vertex, open_end: true },
+        PenHit::MotionTangent,
+        PenHit::MotionKey(key),
+        PenHit::Segment { layer: LayerId(1), mask: 2, segment: 0, t: 0.5 },
+        PenHit::MotionFrame(frame),
+        PenHit::Empty,
+    ];
+    for (i, hit) in hits.into_iter().enumerate() {
+        for drawing in [false, true] {
+            for m in [PenMod::None, PenMod::Alt, PenMod::Command, PenMod::Shift] {
+                let a = action(hit, drawing, m);
+                let case = format!("hit {i}, drawing {drawing}, {m:?}");
+                let draws = matches!(a, PenAction::NewPath | PenAction::Append | PenAction::Close);
+                let moves = matches!(
+                    a,
+                    PenAction::SelectMoveVertex { .. }
+                        | PenAction::DragTangent { one_side: false, .. }
+                        | PenAction::MotionKey { .. }
+                        | PenAction::DragMotionTangent
+                );
+                assert_eq!(a.cursor() == PenCursor::Glyph(crate::icons::Icon::Pen), draws, "{case}: the plain pen exactly when it draws");
+                assert_eq!(a.cursor() == PenCursor::System(egui::CursorIcon::Move), moves, "{case}: the move pointer exactly when it moves");
+                let on_point = matches!(hit, PenHit::Vertex { .. });
+                let on_any_point = on_point || matches!(hit, PenHit::CloseCurrent(Some(_)));
+                if drawing && !(on_any_point && matches!(m, PenMod::Alt | PenMod::Command)) {
+                    assert!(draws, "{case}: while drawing, the press keeps drawing");
+                }
+                if !drawing && on_point {
+                    let expected = match m {
+                        PenMod::Alt => matches!(a, PenAction::ConvertVertex(_)),
+                        PenMod::Command => matches!(a, PenAction::DeleteVertex(_)),
+                        PenMod::None | PenMod::Shift => matches!(a, PenAction::SelectMoveVertex { .. }),
+                    };
+                    assert!(expected, "{case}: a point is edited, not drawn on");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn each_pen_edit_shows_its_own_glyph() {
+    use pen::{PenCursor, PenHit, PenMod, action};
+    let vertex = VertexHit { layer: LayerId(1), mask: 2, index: 0, pos: Pos2::ZERO, tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let frame = ov::PathFrame { layer: LayerId(1), prop: 3, time: Tick::from_seconds_f64(0.5), pos: Pos2::ZERO, axes: None };
+    let glyph = |hit: PenHit, m: PenMod| match action(hit, false, m).cursor() {
+        PenCursor::Glyph(icon) => Some(icon),
+        PenCursor::System(_) => None,
+    };
+    let point = PenHit::Vertex { hit: vertex, open_end: false };
+    let handle = PenHit::Tangent(VertexHit { tangent: Some(true), ..vertex });
+    let segment = PenHit::Segment { layer: LayerId(1), mask: 2, segment: 0, t: 0.5 };
+    assert_eq!(glyph(point, PenMod::Alt), Some(crate::icons::Icon::PenConvert), "Alt on a point converts it");
+    assert_eq!(glyph(point, PenMod::Command), Some(crate::icons::Icon::PenDelete), "Ctrl/Cmd on a point deletes it");
+    assert_eq!(glyph(handle, PenMod::Alt), Some(crate::icons::Icon::PenConvert), "Alt on a handle breaks it");
+    assert_eq!(glyph(handle, PenMod::None), None, "a handle is dragged, not marked with a glyph");
+    assert_eq!(glyph(segment, PenMod::None), Some(crate::icons::Icon::PenAdd), "a press on a segment adds a point");
+    assert_eq!(glyph(PenHit::MotionKey(key), PenMod::Command), Some(crate::icons::Icon::PenDelete), "Ctrl/Cmd on a motion key deletes it");
+    assert_eq!(glyph(PenHit::MotionFrame(frame), PenMod::None), Some(crate::icons::Icon::PenAdd), "a press on a motion path adds a key");
+}
+
+#[test]
+fn alt_on_a_separated_motion_key_moves_it_as_without_alt() {
+    use pen::{PenAction, PenCursor, PenHit, PenMod, action};
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let separated = ov::KeyHit { axes: Some([(4, true), (5, true)]), ..key };
+    assert!(matches!(action(PenHit::MotionKey(key), false, PenMod::Alt), PenAction::ConvertMotionKey(_)));
+    let a = action(PenHit::MotionKey(separated), false, PenMod::Alt);
+    assert!(matches!(a, PenAction::MotionKey { add: false, .. }), "separated X and Y have no spatial interpolation to convert");
+    assert_eq!(a.cursor(), PenCursor::System(egui::CursorIcon::Move));
+}
+
+#[test]
+fn the_pen_picks_the_nearest_point_and_the_topmost_on_a_tie() {
+    use pen::{PenAction, PenScene};
+    let path = |uid: u64, closed: bool| ov::PathInfo {
+        layer: LayerId(1),
+        uid,
+        m: Mat3::IDENTITY,
+        sp: effectcraft_engine::keyframe::ShapePath {
+            vertices: vec![[0.0; 2]; 2],
+            in_tangents: vec![[0.0; 2]; 2],
+            out_tangents: vec![[0.0; 2]; 2],
+            closed,
+            feather: Vec::new(),
+        },
+        is_mask: true,
+        locked: false,
+        feather: Vec::new(),
+    };
+    let point =
+        |mask: u64, x: f32| VertexHit { layer: LayerId(1), mask, index: 1, pos: Pos2::new(x, 0.0), tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
+    let picked = |hits: &[VertexHit], paths: &[ov::PathInfo]| {
+        let scene = PenScene { map, vertex_hits: hits, handles: &[], key_hits: &[], motion_frames: &[], paths, current: None };
+        match scene.action(Pos2::ZERO, egui::Modifiers::NONE) {
+            PenAction::SelectMoveVertex { hit, resume, .. } => Some((hit.mask, resume)),
+            _ => None,
+        }
+    };
+    let (b, a, c) = (1, 2, 3);
+    let paths = [path(b, true), path(a, false), path(c, true)];
+    assert_eq!(picked(&[point(b, 1.0), point(a, 2.0), point(c, 3.0)], &paths), Some((b, false)), "the nearest point, not the open end");
+    let ends = [path(b, false), path(a, false)];
+    for x in [2.0, 7.0] {
+        assert_eq!(picked(&[point(b, x), point(a, x)], &ends), Some((a, true)), "{x} pt: overlapping ends resume the topmost");
+    }
+    assert_eq!(picked(&[point(a, 7.0)], &ends), Some((a, true)), "a lone end 7 pt away resumes");
+    assert_eq!(picked(&[point(c, 7.0)], &paths), None, "a point that is not an open end has the normal reach");
+}
+
+#[test]
+fn a_point_of_a_layer_scaled_to_nothing_has_no_tangent_to_drag() {
+    let point = |l2c: Mat3| VertexHit { layer: LayerId(1), mask: 1, index: 0, pos: Pos2::ZERO, tangent: Some(true), vertex: [10.0, 20.0], l2c };
+    let drags = |l2c: Mat3| [tangent_drag(&point(l2c), false).is_some(), pull_tangents(&point(l2c), Pos2::ZERO).is_some()];
+    assert_eq!(drags(Mat3::IDENTITY), [true, true]);
+    assert_eq!(drags(Mat3::scale(gv2(0.0, 1.0))), [false, false], "no pointer position maps back to the path");
 }

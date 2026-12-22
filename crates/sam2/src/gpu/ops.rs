@@ -1,16 +1,12 @@
 //! The non-matmul kernels, as methods of [`Gpu`] (each queues one dispatch).
 
-use super::{Buf, Gpu};
+use super::{Buf, Gpu, u32_of};
 use crate::{Error, Result};
-
-fn n32(v: usize, what: &str) -> Result<u32> {
-    u32::try_from(v).map_err(|_| Error::Compute(format!("{what} {v} does not fit a GPU index")))
-}
 
 /// A 2-D grid of groups covering `groups` (a dimension holds 65535).
 fn grid(groups: usize) -> Result<(u32, u32, u32)> {
     let gx = groups.clamp(1, 65535);
-    Ok((n32(gx, "groups")?, n32(groups.div_ceil(gx).max(1), "groups")?, 1))
+    Ok((u32_of(gx, "groups")?, u32_of(groups.div_ceil(gx).max(1), "groups")?, 1))
 }
 
 /// One 256-thread group per 256 items.
@@ -36,7 +32,7 @@ impl Gpu {
         self.run(
             "layernorm",
             &[(0, x), (1, weight), (2, bias), (3, y)],
-            &[n32(rows, "rows")?, n32(cols, "cols")?, eps.to_bits(), u32::from(gelu)],
+            &[u32_of(rows, "rows")?, u32_of(cols, "cols")?, eps.to_bits(), u32::from(gelu)],
             grid(rows)?,
         );
         Ok(())
@@ -45,7 +41,7 @@ impl Gpu {
     /// Softmax over each of `rows` rows of `cols`, in place.
     pub fn softmax(&self, x: &Buf, rows: usize, cols: usize) -> Result<()> {
         need(x, rows * cols, "softmax")?;
-        self.run("softmax", &[(3, x)], &[n32(rows, "rows")?, n32(cols, "cols")?], grid(rows)?);
+        self.run("softmax", &[(3, x)], &[u32_of(rows, "rows")?, u32_of(cols, "cols")?], grid(rows)?);
         Ok(())
     }
 
@@ -78,17 +74,17 @@ impl Gpu {
             "conv2d",
             &[(0, x), (1, weight), (2, bias), (3, out)],
             &[
-                n32(n, "n")?,
-                n32(h, "h")?,
-                n32(w, "w")?,
-                n32(ci, "ci")?,
-                n32(co, "co")?,
-                n32(ho, "ho")?,
-                n32(wo, "wo")?,
-                n32(k, "k")?,
-                n32(stride, "stride")?,
-                n32(pad, "pad")?,
-                n32(groups, "groups")?,
+                u32_of(n, "n")?,
+                u32_of(h, "h")?,
+                u32_of(w, "w")?,
+                u32_of(ci, "ci")?,
+                u32_of(co, "co")?,
+                u32_of(ho, "ho")?,
+                u32_of(wo, "wo")?,
+                u32_of(k, "k")?,
+                u32_of(stride, "stride")?,
+                u32_of(pad, "pad")?,
+                u32_of(groups, "groups")?,
             ],
             items(n)?,
         );
@@ -100,7 +96,7 @@ impl Gpu {
         need(a, n, "add a")?;
         need(b, n, "add b")?;
         need(out, n, "add out")?;
-        self.run("add", &[(0, a), (1, b), (3, out)], &[n32(n, "n")?], items(n)?);
+        self.run("add", &[(0, a), (1, b), (3, out)], &[u32_of(n, "n")?], items(n)?);
         Ok(())
     }
 
@@ -116,7 +112,7 @@ impl Gpu {
         self.run(
             "window_partition",
             &[(0, x), (3, out)],
-            &[n32(n, "n")?, n32(h, "h")?, n32(w, "w")?, n32(c, "c")?, n32(ws, "ws")?, n32(nwx, "windows")?],
+            &[u32_of(n, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(c, "c")?, u32_of(ws, "ws")?, u32_of(nwx, "windows")?],
             items(n)?,
         );
         Ok(())
@@ -133,7 +129,7 @@ impl Gpu {
         self.run(
             "window_unpartition",
             &[(0, x), (3, out)],
-            &[n32(h * w * c, "n")?, n32(h, "h")?, n32(w, "w")?, n32(c, "c")?, n32(ws, "ws")?, n32(nwx, "windows")?],
+            &[u32_of(h * w * c, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(c, "c")?, u32_of(ws, "ws")?, u32_of(nwx, "windows")?],
             items(h * w * c)?,
         );
         Ok(())
@@ -154,14 +150,14 @@ impl Gpu {
             "maxpool2",
             &[(0, x), (3, out)],
             &[
-                n32(n, "n")?,
-                n32(nb, "nb")?,
-                n32(h, "h")?,
-                n32(w, "w")?,
-                n32(c, "c")?,
-                n32(strides.0, "stride")?,
-                n32(strides.1, "stride")?,
-                n32(strides.2, "stride")?,
+                u32_of(n, "n")?,
+                u32_of(nb, "nb")?,
+                u32_of(h, "h")?,
+                u32_of(w, "w")?,
+                u32_of(c, "c")?,
+                u32_of(strides.0, "stride")?,
+                u32_of(strides.1, "stride")?,
+                u32_of(strides.2, "stride")?,
             ],
             items(n)?,
         );
@@ -179,7 +175,7 @@ impl Gpu {
         self.run(
             "patch_embed",
             &[(0, pixels), (1, weight), (2, bias), (3, out)],
-            &[n32(n, "n")?, n32(h, "h")?, n32(w, "w")?, n32(co, "co")?, n32(ho, "ho")?, n32(wo, "wo")?],
+            &[u32_of(n, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(co, "co")?, u32_of(ho, "ho")?, u32_of(wo, "wo")?],
             items(n)?,
         );
         Ok(())
@@ -199,7 +195,7 @@ impl Gpu {
         self.run(
             "rope",
             &[(0, x), (1, cos), (2, sin), (3, out)],
-            &[n32(rows * cols, "n")?, n32(cols, "cols")?, n32(table_rows, "table")?, n32(rotated.min(rows), "rotated")?],
+            &[u32_of(rows * cols, "n")?, u32_of(cols, "cols")?, u32_of(table_rows, "table")?, u32_of(rotated.min(rows), "rotated")?],
             items(rows * cols)?,
         );
         Ok(())
@@ -213,7 +209,139 @@ impl Gpu {
         need(lateral, h * w * c, "upsample_add lateral")?;
         need(prev, h / 2 * (w / 2) * c, "upsample_add prev")?;
         need(out, h * w * c, "upsample_add out")?;
-        self.run("upsample_add", &[(0, lateral), (1, prev), (3, out)], &[n32(h * w * c, "n")?, n32(h, "h")?, n32(w, "w")?, n32(c, "c")?], items(h * w * c)?);
+        self.run(
+            "upsample_add",
+            &[(0, lateral), (1, prev), (3, out)],
+            &[u32_of(h * w * c, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(c, "c")?],
+            items(h * w * c)?,
+        );
+        Ok(())
+    }
+}
+
+/// What [`Gpu::ew`] does to each sum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Post {
+    None,
+    Sigmoid,
+    /// Round to bfloat16 and back, as `to_dtype(BF16)` then `to_dtype(F32)` on the CPU.
+    Bf16,
+}
+
+/// How [`Gpu::resize_bilinear`] maps each resized value before its affine step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Map {
+    Value,
+    /// 1 where the value is above 0, else 0.
+    Positive,
+    Sigmoid,
+}
+
+/// A bilinear resize of one `h x w` plane read at `offset` to `oh x ow` (as candle's `upsample_bilinear2d` without
+/// aligned corners), each value mapped and then multiplied by `scale` and shifted by `shift`. With `constant`, the
+/// plane is taken to hold that value everywhere (nothing is read).
+#[derive(Clone, Copy, Debug)]
+pub struct Resize {
+    pub from: (usize, usize),
+    pub to: (usize, usize),
+    pub offset: usize,
+    pub map: Map,
+    pub scale: f32,
+    pub shift: f32,
+    pub constant: Option<f32>,
+}
+
+impl Gpu {
+    /// `out[out.1 + i] = post(a[a.1 + i] + b[b.1 + i % b.2])` for `i < n` (without `b`, `post(a[a.1 + i])`). `b` may be
+    /// shorter than `n` and repeat with its period (a per-channel vector added to every row). `a` and `out` must be
+    /// different buffers.
+    pub fn ew(&self, a: (&Buf, usize), b: Option<(&Buf, usize, usize)>, out: (&Buf, usize), n: usize, post: Post) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        need(a.0, a.1 + n, "ew input")?;
+        need(out.0, out.1 + n, "ew output")?;
+        let dummy;
+        let (bb, b_off, period) = match b {
+            Some((buf, off, period)) => {
+                if period == 0 {
+                    return Err(Error::Input("ew: a period of 0".into()));
+                }
+                need(buf, off + period.min(n), "ew addend")?;
+                (buf, off, period)
+            }
+            None => {
+                dummy = self.upload(&[0.0]);
+                (&dummy, 0, 1)
+            }
+        };
+        let op = match post {
+            Post::None => 0,
+            Post::Sigmoid => 1,
+            Post::Bf16 => 2,
+        };
+        let flags = u32::from(b.is_some()) | (op << 1);
+        self.run(
+            "ew",
+            &[(0, a.0), (1, bb), (3, out.0)],
+            &[u32_of(n, "n")?, flags, u32_of(a.1, "offset")?, u32_of(b_off, "offset")?, u32_of(period, "period")?, u32_of(out.1, "offset")?],
+            items(n)?,
+        );
+        Ok(())
+    }
+
+    /// The pixel shuffle after a 2 x 2 stride-2 transposed convolution done as one matrix product: `y` is
+    /// `[h * w, co * 4]` (columns ordered channel, row, column of each 2 x 2 block), `out` is channels-last
+    /// `[2h, 2w, co]`, each value `y + bias + skip` (then GELU when asked).
+    pub fn shuffle2x2(&self, y: &Buf, bias: &Buf, skip: &Buf, out: &Buf, (h, w, co): (usize, usize, usize), gelu: bool) -> Result<()> {
+        let n = 4 * h * w * co;
+        need(y, n, "shuffle2x2 input")?;
+        need(bias, co, "shuffle2x2 bias")?;
+        need(skip, n, "shuffle2x2 skip")?;
+        need(out, n, "shuffle2x2 output")?;
+        self.run(
+            "shuffle2x2",
+            &[(0, y), (1, bias), (2, skip), (3, out)],
+            &[u32_of(n, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(co, "co")?, u32::from(gelu)],
+            items(n)?,
+        );
+        Ok(())
+    }
+
+    /// See [`Resize`]: `out` gets `oh * ow` values.
+    pub fn resize_bilinear(&self, src: &Buf, r: &Resize, out: &Buf) -> Result<()> {
+        let ((h, w), (oh, ow)) = (r.from, r.to);
+        if h == 0 || w == 0 {
+            return Err(Error::Input("resize of an empty plane".into()));
+        }
+        let n = oh * ow;
+        if r.constant.is_none() {
+            need(src, r.offset + h * w, "resize input")?;
+        }
+        need(out, n, "resize output")?;
+        let map = match r.map {
+            Map::Value => 0,
+            Map::Positive => 1,
+            Map::Sigmoid => 2,
+        };
+        self.run(
+            "resize_bilinear",
+            &[(0, src), (3, out)],
+            &[
+                u32_of(n, "n")?,
+                u32_of(h, "h")?,
+                u32_of(w, "w")?,
+                u32_of(oh, "oh")?,
+                u32_of(ow, "ow")?,
+                u32_of(r.offset, "offset")?,
+                map,
+                r.scale.to_bits(),
+                r.shift.to_bits(),
+                u32::from(r.constant.is_some()),
+                r.constant.unwrap_or(0.0).to_bits(),
+            ],
+            items(n)?,
+        );
         Ok(())
     }
 }

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use effectcraft_project::Project;
 use serde_json::{Value, json};
 
-use crate::Session;
 use crate::history::{Branch, History};
+use crate::{EngineError, Session};
 
 fn names(s: &Session) -> Vec<String> {
     s.project.comps().next().map(|(_, c)| c.layers.iter().map(|l| l.name.clone()).collect()).unwrap_or_default()
@@ -81,6 +81,133 @@ fn undo_then_new_step_keeps_a_branch() {
     assert!(s.execute("edit.history.goto", json!({})).is_err());
 }
 
+fn check_resolution_at_fork(return_to_fork: impl FnOnce(&mut Session, &str)) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let fork = current_id(&mut s);
+    s.mark_saved();
+    solid(&mut s, "B");
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+    assert!(s.undo() && s.undo());
+    solid(&mut s, "Sibling");
+    assert!(s.undo());
+    solid(&mut s, "D");
+    let d = current_id(&mut s);
+    let before = ids(&mut s);
+
+    return_to_fork(&mut s, &fork);
+    assert_eq!(current_id(&mut s), fork);
+    assert!(s.is_dirty(), "the saved fork had a different resolution");
+    assert_eq!(ids(&mut s), before);
+    assert!(s.redo());
+    assert_eq!(current_id(&mut s), d);
+    solid(&mut s, "E"); // Recording an edit prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": c})).unwrap();
+    assert_eq!(names(&s), ["C", "B", "A"]);
+    assert_eq!(s.active_comp().unwrap().resolution, effectcraft_project::Resolution::Half);
+    s.execute("edit.history.goto", json!({"id": d})).unwrap();
+    assert_eq!(names(&s), ["D", "A"]);
+    assert_eq!(ids(&mut s).len(), before.len() + 1);
+}
+
+#[test]
+fn resolution_preserves_branches_on_undo() {
+    check_resolution_at_fork(|s, _| {
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.undo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_at_current_fork() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo());
+        assert!(!s.is_dirty());
+        s.execute("view.res.half", json!({})).unwrap();
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_redo() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo() && s.undo());
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.redo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_goto() {
+    check_resolution_at_fork(|s, fork| {
+        s.execute("view.res.half", json!({})).unwrap();
+        s.execute("edit.history.goto", json!({"id": fork})).unwrap();
+    });
+}
+
+fn check_queue_at_fork(refuse: bool) {
+    let mut s = Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), ..Default::default() };
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let output = crate::tests::stubs::tmp_out("history/branch.mp4");
+    s.execute("renderQueue.add", json!({"output": output})).unwrap();
+    if refuse {
+        s.path = Some(output); // The queue must not replace the project.
+    }
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let rendered = s.start_render(true);
+    assert_eq!(rendered.is_err(), refuse, "{rendered:?}");
+    assert_eq!(s.project.render_queue[0].status.label(), if refuse { "Failed" } else { "Done" });
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next");
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate"]);
+}
+
+#[test]
+fn queue_preserves_branches_after_render() {
+    check_queue_at_fork(false);
+}
+
+#[test]
+fn queue_preserves_branches_after_refusal() {
+    check_queue_at_fork(true);
+}
+
+#[test]
+fn roto_propagate_preserves_branches_at_current_fork() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 1})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 64, "height": 64})).unwrap();
+    s.execute("roto.stroke", json!({"layer": "S", "kind": "fg", "frame": 0, "radius": 3, "points": [[20, 20], [40, 40], [20, 40]]})).unwrap();
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    s.mark_saved();
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let result = s.execute("roto.propagate", json!({"layer": "S", "direction": "forward", "wait": true})).unwrap();
+    assert!(result["frames"].as_u64().unwrap() > 0, "{result}");
+    assert_eq!(result["running"], false);
+    assert!(s.is_dirty());
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next"); // Prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate", "S"]);
+}
+
 #[test]
 fn branches_of_branches_and_purge() {
     let mut s = Session::default();
@@ -136,6 +263,164 @@ fn undo_levels_trim_branches() {
     // Its parent fell off the end of the undo levels: the branch goes too.
     assert_eq!(s.history.branch_states(), 0);
     assert_eq!(list(&mut s).len(), 4);
+}
+
+/// A batch is one undo level however many steps it runs: the undo limit must not trim away the
+/// batch's pre-state while its steps record, or the steps stay separate entries.
+#[test]
+fn a_batch_larger_than_the_undo_levels_is_still_one_step() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 4;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    solid(&mut s, "A");
+    let keys: Vec<Value> = (0..9)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": 10}}))
+        .collect();
+    let r = s.execute_checked("engine.batch", json!({"label": "9 keys", "steps": keys})).unwrap();
+    assert_eq!(r["steps"], 9);
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, ["New Composition", "New Solid", "9 keys"], "{labels:?}");
+    let st = list(&mut s);
+    assert!(st.iter().any(|n| n["label"] == "9 keys"), "{st:?}");
+    assert!(st.iter().all(|n| n["label"] != "Add Keyframe"), "{st:?}");
+    // One Undo takes the whole batch back, to the state before it.
+    assert!(s.undo());
+    let st = list(&mut s);
+    let current = st.iter().find(|n| n["current"] == true).unwrap();
+    assert_eq!(current["label"], "New Solid", "{st:?}");
+    assert_eq!(s.history.undo.len(), 2);
+}
+
+/// A batch is one undo level even when the history already holds `general.undoLevels` entries:
+/// folding keeps the pre-batch state reachable and the limit still applies afterwards.
+#[test]
+fn a_full_history_batch_is_trimmed_to_the_limit_after_folding() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 4;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    for n in ["A", "B", "C", "D"] {
+        solid(&mut s, n);
+    }
+    assert_eq!(s.history.undo.len(), 4);
+    let before_batch = s.project.clone();
+    let keys: Vec<Value> = (0..5)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": 10}}))
+        .collect();
+    s.execute_checked("engine.batch", json!({"label": "5 keys", "steps": keys})).unwrap();
+    assert_eq!(s.history.undo.len(), 4, "the limit still applies after folding");
+    assert_eq!(s.history.undo.last().unwrap().0, "5 keys");
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+}
+
+/// A settings change inside a batch must not trim away the batch's pre-state either.
+#[test]
+fn a_batch_survives_lowering_the_undo_levels_while_it_runs() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 8;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    solid(&mut s, "A");
+    let steps: Vec<Value> = (0..6)
+        .map(|i| {
+            if i == 3 {
+                json!({"command": "prefs.set", "params": {"key": "general.undoLevels", "value": 1}})
+            } else {
+                json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": 10}})
+            }
+        })
+        .collect();
+    s.execute_checked("engine.batch", json!({"label": "mixed", "steps": steps})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, ["mixed"], "{labels:?}");
+}
+
+/// #3991 as reported: a 54-step keyframing batch at the default undo levels is one undo step,
+/// and the steps before it stay reachable.
+#[test]
+fn a_54_step_batch_at_default_undo_levels_is_one_step() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 10})).unwrap();
+    solid(&mut s, "A");
+    let levels = s.prefs.general.undo_levels as usize;
+    let before_labels: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    let before_batch = s.project.clone();
+    let keys: Vec<Value> = (0..54)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}}))
+        .collect();
+    assert!(keys.len() > levels, "the batch must be larger than the default undo levels");
+    s.execute_checked("engine.batch", json!({"label": "54 keys", "steps": keys})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels.iter().filter(|l| **l == "54 keys").count(), 1, "{labels:?}");
+    assert!(labels.iter().all(|l| *l != "Add Keyframe"), "{labels:?}");
+    // One Undo restores the project as it was before the batch.
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+    let after: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    assert_eq!(after, before_labels, "the steps before the batch are still there");
+    assert!(s.undo(), "the steps before the batch stay reachable");
+}
+
+/// A grouped command inside a batch must not apply the undo limit itself: it would trim the
+/// batch's pre-state away before the batch folds onto it (#3991).
+#[test]
+fn a_grouped_command_inside_a_batch_keeps_it_one_step() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 4;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    solid(&mut s, "A");
+    solid(&mut s, "B");
+    // `prop.set` with `selected` on two selected layers runs through `grouped` ("Change Property").
+    s.execute("layer.select", json!({"layers": ["A", "B"]})).unwrap();
+    let before_batch = s.project.clone();
+    let undo_before = s.history.undo.len();
+    let mut steps: Vec<Value> =
+        (0..5).map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}})).collect();
+    steps.push(json!({"command": "prop.set", "params": {"layer": "A", "path": "transform/opacity", "value": 40, "selected": true}}));
+    assert!(steps.len() > s.prefs.general.undo_levels as usize);
+    s.execute_checked("engine.batch", json!({"label": "keys and opacity", "steps": steps})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels.last(), Some(&"keys and opacity"), "{labels:?}");
+    assert!(labels.iter().all(|l| *l != "Add Keyframe" && *l != "Change Property"), "{labels:?}");
+    assert!(s.history.undo.len() <= undo_before + 1, "{labels:?}");
+    // The grouped step really ran on both layers, so this covers the grouped path.
+    for name in ["A", "B"] {
+        assert_eq!(opacity(&s, name), 40.0, "{name}'s opacity was set by the grouped step");
+    }
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+}
+
+fn opacity(s: &Session, layer: &str) -> f64 {
+    let comp = s.active_comp().unwrap();
+    comp.layers.iter().find(|l| l.name == layer).unwrap().props.prop("transform/opacity").unwrap().value.as_f64()
+}
+
+/// A merge-keyed edit just before a batch must not absorb the batch's first step with the same
+/// key: the pre-batch state would never be recorded, so the batch would not be one undo step and
+/// its undo would take the pre-batch edit with it (#3991).
+#[test]
+fn a_batch_does_not_merge_into_the_edit_before_it() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "M", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 25, "merge": "gesture"})).unwrap();
+    let before_batch = s.project.clone();
+    let labels_before: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    s.execute_checked(
+        "engine.batch",
+        json!({"label": "gesture batch", "steps": [
+            {"command": "prop.set", "params": {"layer": "A", "path": "transform/opacity", "value": 50, "merge": "gesture"}},
+            {"command": "prop.set", "params": {"layer": "A", "path": "transform/rotation", "value": 30}},
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.history.undo.last().map(|(l, _)| l.as_str()), Some("gesture batch"));
+    assert_ne!(opacity(&s, "A"), 25.0, "the batch changed the opacity");
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+    assert_eq!(opacity(&s, "A"), 25.0, "the edit before the batch is not undone with it");
+    let labels_after: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    assert_eq!(labels_after, labels_before, "the steps before the batch are unchanged");
 }
 
 #[test]
@@ -236,4 +521,240 @@ fn evicted_branch_parent_does_not_discard_other_reachable_branches() {
     assert!(Arc::ptr_eq(&history.branches[0].steps[0].1, &reachable));
     assert_eq!(history.branch_states(), 1);
     assert_eq!(history.tree(&current).len(), 2);
+}
+
+fn current_id(s: &mut Session) -> String {
+    list(s).iter().find(|n| n["current"] == true).and_then(|n| n["id"].as_str()).unwrap().to_string()
+}
+
+fn ids(s: &mut Session) -> Vec<String> {
+    list(s).iter().map(|n| n["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// A state made after others were dropped (undo levels, Purge, a new project) never gets an id a
+/// state had before: the id used to be the snapshot's address, which the allocator hands out again.
+#[test]
+fn a_new_state_never_gets_an_id_an_earlier_state_had() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 3;
+    let mut seen = std::collections::HashSet::new();
+    // The scheme itself: every state made later has a larger id than any state made before it.
+    let mut newest = 0u64;
+    for round in 0..6 {
+        s.replace_project(Project::default(), None);
+        s.execute("comp.new", json!({"name": format!("R{round}"), "width": 64, "height": 64, "duration": 2})).unwrap();
+        for n in 0..8 {
+            solid(&mut s, &format!("s{n}"));
+            let listed = ids(&mut s);
+            let current = current_id(&mut s);
+            // Every state of the listing is told apart.
+            assert_eq!(listed.iter().collect::<std::collections::HashSet<_>>().len(), listed.len(), "{listed:?}");
+            assert!(listed.iter().all(|id| id.starts_with('s') && id.len() > 1 && id[1..].chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))), "{listed:?}");
+            assert!(seen.insert(current.clone()), "round {round}, solid {n}: the new state got the id {current} an earlier state had");
+            let number = u64::from_str_radix(&current[1..], 16).unwrap();
+            assert!(number > newest, "round {round}, solid {n}: id {current} is not newer than an earlier state's");
+            newest = number;
+            if n == 3 {
+                s.execute("edit.purgeUndo", json!({})).unwrap();
+                assert_eq!(current_id(&mut s), current, "Purge keeps the current state's id");
+            }
+        }
+    }
+}
+
+/// A state keeps its id across undo, redo and jumps, on the working line and between branches.
+#[test]
+fn a_state_keeps_its_id_across_undo_redo_and_jumps() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "K", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    solid(&mut s, "B");
+    let b = current_id(&mut s);
+    let listed = ids(&mut s);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(current_id(&mut s), a);
+    // A new step from here keeps (B) as a branch.
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+    assert!(c != a && c != b);
+    s.execute("edit.history.goto", json!({"id": b})).unwrap();
+    assert_eq!(current_id(&mut s), b);
+    s.execute("edit.history.goto", json!({"id": c})).unwrap();
+    assert_eq!(current_id(&mut s), c);
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(current_id(&mut s), c);
+    let mut all = ids(&mut s);
+    all.sort();
+    let mut expected = listed;
+    expected.push(c);
+    expected.sort();
+    assert_eq!(all, expected, "the same states with the same ids");
+}
+
+fn refusal(s: &mut Session, cmd: &str, params: Value, expected: &str, current: &str) {
+    let before = list(s);
+    let err = s.execute(cmd, params).unwrap_err().to_string();
+    assert!(err.contains(&format!("`{expected}`")) && err.contains(&format!("`{current}`")), "{cmd}: {err}");
+    assert_eq!(list(s), before, "{cmd}: a refused call changes nothing");
+}
+
+/// `expect` names the state the caller thinks is current: a wrong one refuses, changing nothing,
+/// and the current one behaves as without it.
+#[test]
+fn expect_refuses_when_the_named_state_is_not_current() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "E", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    solid(&mut s, "B");
+    let b = current_id(&mut s);
+    let names_now = names(&s);
+    refusal(&mut s, "edit.undo", json!({"expect": a}), &a, &b);
+    refusal(&mut s, "edit.history", json!({"steps": 1, "expect": a}), &a, &b);
+    refusal(&mut s, "edit.history.goto", json!({"steps": -1, "expect": a}), &a, &b);
+    refusal(&mut s, "edit.history.goto", json!({"id": a, "expect": a}), &a, &b);
+    assert_eq!(names(&s), names_now);
+
+    s.execute("edit.undo", json!({"expect": b})).unwrap();
+    assert_eq!(current_id(&mut s), a);
+    refusal(&mut s, "edit.redo", json!({"expect": b}), &b, &a);
+    s.execute("edit.redo", json!({"expect": a})).unwrap();
+    assert_eq!(current_id(&mut s), b);
+    // History steps are checked once, against the state before the first step.
+    s.execute("edit.history", json!({"steps": 2, "expect": b})).unwrap();
+    assert_eq!(names(&s), Vec::<String>::new());
+    let start = current_id(&mut s);
+    s.execute("edit.history", json!({"redo": 1, "expect": start})).unwrap();
+    assert_eq!(names(&s), ["A"]);
+    // A jump to the current state, naming it, answers as without `expect`.
+    let here = current_id(&mut s);
+    s.execute("edit.history.goto", json!({"id": here, "expect": here})).unwrap();
+    s.execute("edit.history.goto", json!({"id": b, "expect": here})).unwrap();
+    assert_eq!(current_id(&mut s), b);
+}
+
+/// `steps` takes several edits back (or puts them back) in one command, so no other controller's
+/// edit can come between two of them. `expect` is checked once, against the state before the
+/// first step: a wrong id refuses the whole call, and an edit made since the id was read moves the
+/// current state away from it. When the history runs out the answer counts the steps taken.
+#[test]
+fn guarded_multi_step_undo_and_redo_run_as_one_command() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "M", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    solid(&mut s, "B");
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+
+    // A wrong id refuses all steps, not only the first.
+    refusal(&mut s, "edit.undo", json!({"steps": 2, "expect": a}), &a, &c);
+    assert_eq!(names(&s), ["C", "B", "A"]);
+    // The right one takes both back, and the call says how many.
+    let r = s.execute_checked("edit.undo", json!({"steps": 2, "expect": c})).unwrap();
+    assert_eq!((r["steps"].as_u64(), r["undone"].as_str()), (Some(2), Some("New Solid")), "{r}");
+    assert_eq!(names(&s), ["A"]);
+    assert_eq!(current_id(&mut s), a);
+    // The id read before is stale now, for redo as well.
+    refusal(&mut s, "edit.redo", json!({"steps": 2, "expect": c}), &c, &a);
+
+    // Another controller edits after this one read `a`: its guarded call is refused and the other
+    // edit stays.
+    solid(&mut s, "D");
+    let d = current_id(&mut s);
+    refusal(&mut s, "edit.undo", json!({"steps": 2, "expect": a}), &a, &d);
+    assert_eq!(names(&s), ["D", "A"]);
+
+    // Asking for more steps than there are takes what is there and counts it.
+    let available = s.history.undo.len() as u64;
+    let r = s.execute("edit.undo", json!({"steps": 100, "expect": d})).unwrap();
+    assert_eq!(r["steps"].as_u64(), Some(available), "{r}");
+    assert!(s.history.undo.is_empty());
+    let r = s.execute("edit.redo", json!({"steps": 100})).unwrap();
+    assert_eq!(r["steps"].as_u64(), Some(available), "{r}");
+    assert_eq!(current_id(&mut s), d);
+    assert_eq!(names(&s), ["D", "A"]);
+    // Nothing to redo any more: the command is disabled, as before `steps` existed.
+    assert!(s.execute("edit.redo", json!({"steps": 1})).is_err());
+    // `steps` is a whole number of at least 1.
+    assert!(s.execute("edit.undo", json!({"steps": 0})).is_err());
+    assert!(s.execute("edit.undo", json!({"steps": "2"})).is_err());
+    assert_eq!(current_id(&mut s), d);
+}
+
+/// An analysis records its step from the session's project and goes on editing it in place: the
+/// state recorded and the current state are told apart, so undo then redo returns to the id the
+/// listing gave the current state, and a jump to that id works.
+#[test]
+fn a_step_recorded_from_the_current_project_keeps_both_states_apart() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "T", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    s.history.record_current("Analyze Track", &mut s.project, 50);
+    let y = current_id(&mut s);
+    assert!(y != a, "the step made a new current state");
+    let listed = ids(&mut s);
+    assert_eq!(listed.iter().collect::<std::collections::HashSet<_>>().len(), listed.len(), "every state has its own id: {listed:?}");
+    assert!(listed.contains(&a) && listed.contains(&y), "{listed:?}");
+    assert!(s.undo());
+    assert_eq!(current_id(&mut s), a);
+    assert!(s.redo());
+    assert_eq!(current_id(&mut s), y, "redo returns to the id the listing gave the current state");
+    assert!(s.goto_history(&a) && s.goto_history(&y));
+    assert_eq!(current_id(&mut s), y);
+    let mut after = ids(&mut s);
+    after.sort();
+    let mut before = listed;
+    before.sort();
+    assert_eq!(after, before, "no state was lost");
+}
+
+/// An edit folded into the previous step by its `merge` key adds no undo step, but it changes the
+/// project: the current state gets a new id, so an id read after the first edit is stale. An edit
+/// that changes nothing keeps the id.
+#[test]
+fn a_merged_edit_that_changes_the_project_renews_the_current_id() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "G", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 25, "merge": "gesture"})).unwrap();
+    let first = current_id(&mut s);
+    let steps = s.history.undo.len();
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 50, "merge": "gesture"})).unwrap();
+    let second = current_id(&mut s);
+    assert!(first != second, "the merged edit made a different state: {first} / {second}");
+    assert_eq!(s.history.undo.len(), steps, "a merged edit adds no undo step");
+    refusal(&mut s, "edit.undo", json!({"expect": first}), &first, &second);
+    assert_eq!(s.history.undo.len(), steps);
+    // The same value again changes nothing: same state, same id.
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 50, "merge": "gesture"})).unwrap();
+    assert_eq!(current_id(&mut s), second);
+    // The id read after the last edit is the one that works, and it takes back the whole gesture.
+    s.execute("edit.undo", json!({"expect": second})).unwrap();
+    assert_eq!(s.history.undo.len(), steps - 1);
+}
+
+/// A wrong `expect` is refused as bad params, naming both ids, also when the stack is empty and the
+/// command would be disabled; a right or missing one leaves the command disabled as before.
+#[test]
+fn a_wrong_expect_is_refused_even_when_there_is_nothing_to_undo_or_redo() {
+    let mut s = Session::default();
+    let here = current_id(&mut s);
+    for cmd in ["edit.undo", "edit.redo", "edit.history"] {
+        refusal(&mut s, cmd, json!({"expect": "sffff"}), "sffff", &here);
+        for params in [json!({}), json!({"expect": here})] {
+            let err = s.execute(cmd, params).unwrap_err();
+            assert!(matches!(err, EngineError::Disabled(..)), "{cmd}: {err}");
+        }
+    }
+    // Redo with only undo steps present: still nothing to redo, still the bad-params answer.
+    s.execute("comp.new", json!({"name": "G", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let now = current_id(&mut s);
+    assert!(s.history.redo.is_empty() && !s.history.undo.is_empty());
+    refusal(&mut s, "edit.redo", json!({"expect": here}), &here, &now);
+    let err = s.execute("edit.redo", json!({"expect": now})).unwrap_err();
+    assert!(matches!(err, EngineError::Disabled(..)), "{err}");
 }

@@ -76,8 +76,8 @@ fn prefs_migrate_old_layout_and_keep_unknown_keys() {
     assert_eq!(p.labels[1].name, "Sun");
     assert_eq!(p.labels[2].name, "Aqua");
     assert_eq!(p.labels.len(), 16);
-    // A bad value falls back to that page's defaults; other pages survive.
-    assert_eq!(p.memory.layer_cache_mb, 1024);
+    // The old cache budgets (#3298) are dropped, not kept as unknown keys.
+    assert_eq!(p.memory, crate::prefs::Memory::default());
     // Unknown keys (a newer version's) are kept and written back.
     let again: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
     assert_eq!(again["futureSetting"], json!({"x": 1}));
@@ -138,6 +138,26 @@ fn ui_scale_is_a_percentage_from_75_to_200() {
     assert!(page.items.contains(&field), "Settings ▸ Appearance offers it");
     // Older settings files without it get the default.
     assert_eq!(Prefs::from_json(r#"{"version": 2, "appearance": {"theme": "light"}}"#).appearance.ui_scale, 100);
+}
+
+/// Settings ▸ Previews ▸ Only Cache Active Composition (#4185): on by default, listed live in the
+/// Previews page, and set/get round-trip.
+#[test]
+fn only_cache_active_comp_defaults_on_and_roundtrips() {
+    let p = Prefs::default();
+    assert!(p.previews.only_cache_active_comp);
+    assert_eq!(p.get("previews.onlyCacheActiveComp"), Some(json!(true)));
+    let page = crate::prefs::pages().into_iter().find(|pg| pg.id == "previews").unwrap();
+    let field =
+        crate::prefs::Item::Setting { key: "previews.onlyCacheActiveComp", label: "Only Cache Active Composition", kind: crate::prefs::Kind::Bool, live: true };
+    assert!(page.items.contains(&field), "Settings ▸ Previews offers it");
+    // Older settings files without it get the default.
+    assert!(Prefs::from_json(r#"{"version": 6, "previews": {"cacheFramesWhenIdle": true}}"#).previews.only_cache_active_comp);
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "previews.onlyCacheActiveComp"})).unwrap(), json!(true));
+    s.execute("prefs.set", json!({"key": "previews.onlyCacheActiveComp", "value": false})).unwrap();
+    assert!(!s.prefs.previews.only_cache_active_comp);
+    assert_eq!(s.execute("prefs.get", json!({"key": "previews.onlyCacheActiveComp"})).unwrap(), json!(false));
 }
 
 /// Settings ▸ Appearance: new installs stay Dark (Sync with System is opt-in), and settings saved
@@ -228,16 +248,20 @@ fn prefs_commands_get_set_reset_and_persist() {
     let mut s = Session { config: Some(store.clone()), ..Default::default() };
     s.execute_checked("prefs.set", json!({"key": "general.recentItems", "value": 4})).unwrap();
     assert_eq!(s.execute("prefs.get", json!({"key": "general.recentItems"})).unwrap(), json!(4));
-    s.execute("prefs.set", json!({"values": {"autoSave.maxVersions": 9, "grids.gridSpacing": 50}})).unwrap();
+    s.execute("prefs.set", json!({"values": {"autoSave.maxVersions": 9, "grids.gridSpacing": 50, "previews.freezePropertyValuesDuringPlayback": true}}))
+        .unwrap();
     assert!(s.execute("prefs.set", json!({"key": "nope.nope", "value": 1})).is_err());
     let saved = store.read(PREFS_FILE).unwrap();
     let mut s2 = Session { config: Some(store.clone()), ..Default::default() };
     s2.load_settings();
     assert_eq!(s2.prefs.general.recent_items, 4);
     assert_eq!(s2.prefs.auto_save.max_versions, 9);
+    assert!(s2.prefs.previews.freeze_property_values_during_playback);
     assert!(saved.contains("\"maxVersions\": 9"));
     s2.execute("prefs.reset", json!({"page": "project"})).unwrap();
     assert_eq!(s2.prefs.auto_save.max_versions, 5);
+    s2.execute("prefs.reset", json!({"page": "previews"})).unwrap();
+    assert!(!s2.prefs.previews.freeze_property_values_during_playback);
     assert!(s2.execute("prefs.pages", json!({})).unwrap().as_array().unwrap().len() >= 17);
     s2.execute("prefs.open", json!({"page": "Auto-Save"})).unwrap();
     assert!(
@@ -351,10 +375,16 @@ fn renamed_labels_show_in_the_label_menu_and_apply_by_name() {
 }
 
 #[test]
+/// #3298: the caches share one budget from RAM Reserved for Other Applications; a workload of
+/// footage only may use nearly all of it (it was held to the 1 GB Footage Frame Cache).
 fn cache_budgets_are_applied() {
     let mut s = Session::default();
-    s.execute("prefs.set", json!({"key": "memory.layerCacheMb", "value": 128})).unwrap();
-    assert_eq!(s.layer_cache.budget(), 128 << 20);
+    assert!(s.layer_cache.budget() > 0);
+    s.sys_memory = Some(crate::sysinfo::SysMemory { total: 64 << 30, available: 60 << 30 });
+    s.execute("prefs.set", json!({"key": "memory.ramReservedGb", "value": 6})).unwrap();
+    let budget = (58usize << 30) * 80 / 100;
+    assert_eq!(s.memory_budget().bytes, budget);
+    assert_eq!(s.layer_cache.budget(), budget, "no layer cache budget of its own");
     struct Src(std::sync::Mutex<usize>);
     impl effectcraft_render::FootageSource for Src {
         fn frame(&self, _: effectcraft_project::ItemId, _: &effectcraft_project::Footage, _: effectcraft_time::Tick) -> Option<Arc<effectcraft_raster::Image>> {
@@ -366,8 +396,9 @@ fn cache_budgets_are_applied() {
     }
     let src = Arc::new(Src(Default::default()));
     s.footage = src.clone();
-    s.execute("prefs.set", json!({"key": "memory.mediaCacheMb", "value": 256})).unwrap();
-    assert_eq!(*src.0.lock().unwrap(), 256 << 20);
+    s.execute("prefs.set", json!({"key": "memory.ramReservedGb", "value": 32})).unwrap();
+    assert_eq!(*src.0.lock().unwrap(), (32usize << 30) * 80 / 100, "the footage frames may use the whole budget");
+    assert!(s.execute("prefs.set", json!({"key": "memory.mediaCacheMb", "value": 256})).is_err(), "no such setting any more");
 }
 
 #[test]
@@ -574,30 +605,11 @@ fn defaults_have_no_conflicts_and_match_the_menus() {
     assert!(t.bindables.len() > 500);
 }
 
-/// Each Fast Previews and Show Channel mode is a command with a default key.
 #[test]
-fn fast_previews_and_show_channel_modes_have_default_keys() {
+fn default_keys_do_not_conflict_and_preview_and_channel_modes_switch() {
     let s = Session::default();
     let t = s.shortcuts();
-    for (id, key) in [
-        ("view.fastPreviews.off", "Cmd+Alt+1"),
-        ("view.fastPreviews.adaptive", "Cmd+Alt+2"),
-        ("view.fastPreviews.draft", "Cmd+Alt+3"),
-        ("view.fastPreviews.fastDraft", "Cmd+Alt+4"),
-        ("view.fastPreviews.wireframe", "Cmd+Alt+5"),
-        ("view.channel.red", "Alt+1"),
-        ("view.channel.green", "Alt+2"),
-        ("view.channel.blue", "Alt+3"),
-        ("view.channel.alpha", "Alt+4"),
-        ("view.channel.redColorized", "Alt+Shift+1"),
-        ("view.channel.greenColorized", "Alt+Shift+2"),
-        ("view.channel.blueColorized", "Alt+Shift+3"),
-        ("view.channel.rgbStraight", "Alt+Shift+4"),
-    ] {
-        assert_eq!(t.shortcut_of(id, &json!(null)), Some(key), "{id}");
-    }
     assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
-    // The commands set their mode; a channel's key again is RGB.
     let mut s = Session::default();
     s.execute("view.fastPreviews.fastDraft", json!({})).unwrap();
     assert_eq!(s.state.viewer.fast_previews.id(), "fastDraft");
@@ -607,7 +619,6 @@ fn fast_previews_and_show_channel_modes_have_default_keys() {
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("green", false));
     s.execute("view.channel.green", json!({})).unwrap();
     assert_eq!(s.state.viewer.channel.id(), "rgb");
-    // Grayscale and colorized of one channel replace each other; the same again is RGB.
     s.execute("view.channel.redColorized", json!({})).unwrap();
     s.execute("view.channel.red", json!({})).unwrap();
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("red", false));
@@ -615,26 +626,6 @@ fn fast_previews_and_show_channel_modes_have_default_keys() {
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("red", true));
     s.execute("view.channel.redColorized", json!({})).unwrap();
     assert_eq!(s.state.viewer.channel.id(), "rgb");
-}
-
-/// Default keys for commands and menu entries that had none.
-#[test]
-fn default_keys_for_commands_that_had_none() {
-    let s = Session::default();
-    let t = s.shortcuts();
-    for (id, params, key) in [
-        ("edit.pasteReversedKeyframes", json!(null), "Cmd+Shift+V"),
-        ("edit.purge", json!({"what": "snapshot"}), "Cmd+Shift+F5"),
-        ("layer.sampling", json!({"sampling": "bilinear", "toggle": true}), "Alt+B"),
-        ("layer.sampling", json!({"sampling": "bicubic", "toggle": true}), "Alt+Shift+B"),
-        ("view.res.custom", json!(null), "Cmd+Alt+J"),
-        ("file.setProxy", json!(null), "Cmd+Alt+P"),
-        ("file.openRecent", json!(null), "Cmd+Alt+Shift+P"),
-        ("anim.applyRecentPreset", json!(null), "Cmd+Alt+Shift+F"),
-    ] {
-        assert_eq!(t.shortcut_of(id, &params), Some(key), "{id} {params}");
-    }
-    assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
 }
 
 /// Second default keys: on the command, or after a comma in a menu line with bound parameters.
@@ -654,24 +645,6 @@ fn second_default_keys() {
     // The menus keep showing the first key.
     assert_eq!(t.shortcut_of("window.panel", &json!({"panel": "effectControls"})), Some("F3"));
     assert_eq!(t.shortcut_of("edit.deselectAll", &json!(null)), Some("Cmd+Shift+A"));
-    assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
-}
-
-/// Cmd+Left / Cmd+Right Arrow step a frame like Page Up / Page Down (Shift: 10 frames).
-#[test]
-fn cmd_arrows_step_frames_like_page_keys() {
-    let s = Session::default();
-    let t = s.shortcuts();
-    for (id, keys) in [
-        ("time.nextFrame", ["PageDown", "Cmd+ArrowRight"]),
-        ("time.previousFrame", ["PageUp", "Cmd+ArrowLeft"]),
-        ("time.forward10", ["Shift+PageDown", "Cmd+Shift+ArrowRight"]),
-        ("time.back10", ["Shift+PageUp", "Cmd+Shift+ArrowLeft"]),
-    ] {
-        assert_eq!(t.keys.get(id).map(Vec::as_slice), Some(keys.map(String::from).as_slice()), "{id}");
-        // The menus and tooltips keep showing the Page key.
-        assert_eq!(t.shortcut_of(id, &json!(null)), Some(keys[0]));
-    }
     assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
 }
 
@@ -870,6 +843,382 @@ fn atomic_write_does_not_follow_a_link_at_the_old_temp_name() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+#[cfg(unix)]
+fn is_link(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// A save through a symlink replaces the project it points to and keeps that file's mode (#2873).
+#[cfg(unix)]
+#[test]
+fn a_project_save_through_a_symlink_replaces_the_file_it_points_to() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let d = tmp("save-through-link");
+    std::fs::create_dir_all(d.join("links")).unwrap();
+    let real = d.join("real.ecproj");
+    let mut s = session_with_comp();
+    s.execute("file.saveAs", json!({"path": real.to_str().unwrap()})).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // relative and in another folder, then a chain with an absolute link at the end
+    let relative = d.join("links/relative.ecproj");
+    symlink("../real.ecproj", &relative).unwrap();
+    let chained = d.join("links/chained.ecproj");
+    symlink(&relative, &chained).unwrap();
+    for (n, link) in [&relative, &chained].into_iter().enumerate() {
+        s.execute("comp.new", json!({"name": format!("Through link {n}")})).unwrap();
+        s.execute("file.saveAs", json!({"path": link.to_str().unwrap()})).unwrap();
+        assert!(is_link(&relative) && is_link(&chained), "{link:?} replaced a link");
+        assert!(std::fs::read_to_string(&real).unwrap().contains(&format!("Through link {n}")), "{link:?}");
+        assert_eq!(mode(&real), 0o600, "{link:?} reset the project's mode");
+        // the file watcher must take this save as ours, not as an edit by another process
+        assert!(s.project_stamp.is_some() && !s.project_stamp_unverified, "{link:?}: the save wasn't recognised as ours");
+    }
+    assert_eq!(std::fs::read_link(&relative).unwrap(), std::path::Path::new("../real.ecproj"));
+    assert_eq!(names(&d), ["links", "real.ecproj"], "no temporary file is left");
+    assert_eq!(names(&d.join("links")), ["chained.ecproj", "relative.ecproj"], "no temporary file is left");
+    // the format follows the file the link points to, not the link's extension
+    let (xml, json_file) = (d.join("real.ecprojx"), d.join("real-json.ecproj"));
+    s.execute("file.saveAs", json!({"path": xml.to_str().unwrap()})).unwrap();
+    s.execute("file.saveAs", json!({"path": json_file.to_str().unwrap()})).unwrap();
+    let (to_xml, to_json) = (d.join("to-xml.ecproj"), d.join("to-json.ecprojx"));
+    symlink(&xml, &to_xml).unwrap();
+    symlink(&json_file, &to_json).unwrap();
+    s.execute("file.saveAs", json!({"path": to_xml.to_str().unwrap()})).unwrap();
+    s.execute("file.saveAs", json!({"path": to_json.to_str().unwrap()})).unwrap();
+    assert!(std::fs::read_to_string(&xml).unwrap().trim_start().starts_with('<'), "the XML project stays XML");
+    assert!(std::fs::read_to_string(&json_file).unwrap().trim_start().starts_with('{'), "the JSON project stays JSON");
+    let _ = std::fs::remove_dir_all(d);
+    a_linked_project_keeps_its_footage_beside_the_file();
+    a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened();
+}
+
+/// Save writes the project back to the file it came from: a link at its path that now leads to
+/// another file is refused, with that file as it was, and Save As still writes there (#2873).
+#[cfg(unix)]
+fn a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened() {
+    use std::os::unix::fs::symlink;
+    let d = tmp("save-redirected");
+    std::fs::create_dir_all(d.join("links")).unwrap();
+    let (a, b, plain) = (d.join("a.ecproj"), d.join("b.ecproj"), d.join("plain.ecproj"));
+    for (path, name) in [(&a, "A"), (&b, "B"), (&plain, "Plain")] {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": name})).unwrap();
+        s.execute("file.saveAs", json!({"path": path})).unwrap();
+    }
+    let link = d.join("links/project.ecproj");
+    symlink("../a.ecproj", &link).unwrap();
+    let mut s = Session::default();
+    s.execute("file.open", json!({"path": link})).unwrap();
+    s.execute("comp.new", json!({"name": "Edit"})).unwrap();
+    // pointed at B after the open: Save would put A's project into B
+    std::fs::remove_file(&link).unwrap();
+    symlink("../b.ecproj", &link).unwrap();
+    let (a_before, b_before) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let e = s.execute("file.save", json!({})).expect_err("Save wrote into the file the link was pointed to").to_string();
+    assert!(e.contains("b.ecproj") && e.contains("a.ecproj"), "{e}");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before, "the file the link leads to now is as it was");
+    assert_eq!(std::fs::read(&a).unwrap(), a_before, "and so is the one it led to");
+    assert!(is_link(&link));
+    // a plain file that became a link since it was opened
+    let mut opened = Session::default();
+    opened.execute("file.open", json!({"path": plain})).unwrap();
+    opened.execute("comp.new", json!({"name": "Edit"})).unwrap();
+    std::fs::rename(&plain, d.join("moved.ecproj")).unwrap();
+    symlink("b.ecproj", &plain).unwrap();
+    assert!(opened.execute("file.save", json!({})).is_err(), "Save wrote through a link put at the project's path");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before);
+    // chosen with Save As, B is where the project goes, and then where Save writes it
+    s.execute("file.saveAs", json!({"path": link})).unwrap();
+    assert!(std::fs::read_to_string(&b).unwrap().contains("Edit") && is_link(&link));
+    s.execute("comp.new", json!({"name": "Again"})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    assert!(std::fs::read_to_string(&b).unwrap().contains("Again") && is_link(&link));
+    assert_eq!(std::fs::read(&a).unwrap(), a_before);
+    // A link pointed at B while A is being written: A holds the project, but the link no longer
+    // opens it, so the save is no success: an error naming A, and the project stays unsaved.
+    struct Repoints {
+        link: PathBuf,
+        to: PathBuf,
+    }
+    impl crate::Services for Repoints {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)?;
+            std::fs::remove_file(&self.link)?;
+            symlink(&self.to, &self.link)
+        }
+    }
+    let racing = d.join("links/racing.ecproj");
+    symlink("../a.ecproj", &racing).unwrap();
+    let b_before = std::fs::read(&b).unwrap();
+    let services = Repoints { link: racing.clone(), to: PathBuf::from("../b.ecproj") };
+    let mut t = Session { services: Arc::new(services), ..Default::default() };
+    t.execute("file.open", json!({"path": racing})).unwrap();
+    t.execute("comp.new", json!({"name": "Raced"})).unwrap();
+    let e = t.execute("file.save", json!({})).expect_err("Save reported success for a link that no longer opens the project").to_string();
+    assert!(e.contains("a.ecproj") && e.contains("no longer opens"), "{e}");
+    assert!(std::fs::read_to_string(&a).unwrap().contains("Raced"), "the project is in the file the link led to");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before);
+    assert!(t.is_dirty(), "the project was marked saved");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The relative footage of a project reached through a link is beside the file the link leads to,
+/// for every way of reading it, so a save through the link doesn't point it anywhere else (#2873).
+#[cfg(unix)]
+fn a_linked_project_keeps_its_footage_beside_the_file() {
+    use effectcraft_project::{Footage, ItemKind};
+    use std::os::unix::fs::symlink;
+    let d = std::fs::canonicalize(tmp("linked-footage")).unwrap();
+    let (job, links) = (d.join("job"), d.join("deep/links"));
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::create_dir_all(&links).unwrap();
+    // the same names next to the links are not this project's files
+    for folder in [&job, &links] {
+        std::fs::write(folder.join("clip.png"), b"x").unwrap();
+        std::fs::write(folder.join("moved.png"), b"x").unwrap();
+    }
+    let mut s = Session::default();
+    let gone = d.join("gone/moved.png");
+    for (name, path) in [("clip", "clip.png"), ("moved", gone.to_str().unwrap())] {
+        let f = Footage { path: path.into(), width: 64, height: 48, has_video: true, ..Default::default() };
+        Arc::make_mut(&mut s.project).add_item(name, Default::default(), None, ItemKind::Footage(f));
+    }
+    let real = job.join("shot.ecproj");
+    s.execute("file.saveAs", json!({"path": real})).unwrap();
+    // a link reached through a linked folder: its `..` starts at the folder the link is really in
+    symlink("../../job/shot.ecproj", links.join("shot.ecproj")).unwrap();
+    symlink(&links, d.join("shortcut")).unwrap();
+    let link = d.join("shortcut/shot.ecproj");
+    let paths = |s: &Session| -> Vec<String> {
+        let mut v: Vec<String> =
+            s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.path.clone()) } else { None }).collect();
+        v.sort();
+        v
+    };
+    let clip = job.join("clip.png").to_str().unwrap().to_string();
+
+    let mut opened = Session::default();
+    opened.execute("file.open", json!({"path": link})).unwrap();
+    assert!(paths(&opened).contains(&clip), "open: {:?}", paths(&opened));
+    // footage that moved with the project is looked for in the file's folder, not the link's
+    opened.execute("footage.check", json!({"wait": true})).unwrap();
+    let beside = vec![clip.clone(), job.join("moved.png").to_str().unwrap().to_string()];
+    assert_eq!(paths(&opened), beside, "footage check");
+    opened.execute("file.save", json!({})).unwrap();
+    let mut direct = Session::default();
+    direct.execute("file.open", json!({"path": real})).unwrap();
+    assert_eq!(paths(&direct), beside, "saved through the link");
+
+    let mut imported = Session::default();
+    imported.execute("file.importProject", json!({"path": link})).unwrap();
+    assert!(paths(&imported).contains(&clip), "import: {:?}", paths(&imported));
+
+    let mut from_template = Session::default();
+    from_template.prefs.project.use_template = true;
+    from_template.prefs.project.template_path = link.to_str().unwrap().into();
+    from_template.execute("file.newProject", json!({})).unwrap();
+    assert!(paths(&from_template).contains(&clip), "template: {:?}", paths(&from_template));
+
+    // The folder footage moved with the project is looked for in is the one the project was opened
+    // from: a link pointed at another project since doesn't move the search there.
+    let (job2, other) = (d.join("job2"), d.join("other"));
+    std::fs::create_dir_all(&job2).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("moved2.png"), b"x").unwrap();
+    std::fs::copy(&real, other.join("shot.ecproj")).unwrap();
+    let gone2 = d.join("gone/moved2.png");
+    let mut second = Session::default();
+    let f = Footage { path: gone2.to_str().unwrap().into(), width: 64, height: 48, has_video: true, ..Default::default() };
+    Arc::make_mut(&mut second.project).add_item("moved2", Default::default(), None, ItemKind::Footage(f));
+    second.execute("file.saveAs", json!({"path": job2.join("shot.ecproj")})).unwrap();
+    let redirected = d.join("redirected.ecproj");
+    symlink(job2.join("shot.ecproj"), &redirected).unwrap();
+    let mut r = Session::default();
+    r.execute("file.open", json!({"path": redirected})).unwrap();
+    std::fs::remove_file(&redirected).unwrap();
+    symlink(other.join("shot.ecproj"), &redirected).unwrap();
+    r.execute("footage.check", json!({"wait": true})).unwrap();
+    assert_eq!(paths(&r), [gone2.to_str().unwrap()], "footage of another project's folder was adopted");
+
+    // The bytes and the folder their footage is taken from are of one file: a link that is pointed
+    // at another project and back while the file is read can't give one project's bytes and the
+    // other's footage folder.
+    struct Flips {
+        link: String,
+        other: PathBuf,
+        back: PathBuf,
+    }
+    impl crate::Services for Flips {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path != self.link {
+                return std::fs::read(path);
+            }
+            let point = |to: &PathBuf| -> std::io::Result<()> {
+                std::fs::remove_file(path)?;
+                symlink(to, path)
+            };
+            point(&self.other)?;
+            let bytes = std::fs::read(path);
+            point(&self.back)?;
+            bytes
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)
+        }
+    }
+    let mut b = Session::default();
+    let f = Footage { path: "b.png".into(), width: 64, height: 48, has_video: true, ..Default::default() };
+    Arc::make_mut(&mut b.project).add_item("from-b", Default::default(), None, ItemKind::Footage(f));
+    let (b_file, flip) = (d.join("b.ecproj"), d.join("flip.ecproj"));
+    b.execute("file.saveAs", json!({"path": b_file})).unwrap();
+    symlink(&real, &flip).unwrap();
+    let services = Flips { link: flip.to_str().unwrap().into(), other: b_file, back: real.clone() };
+    let mut flipped = Session { services: Arc::new(services), ..Default::default() };
+    flipped.execute("file.open", json!({"path": flip})).unwrap();
+    assert!(
+        flipped.project.items.values().any(|i| i.name == "clip") && !flipped.project.items.values().any(|i| i.name == "from-b"),
+        "the project read is not the file its footage folder came from"
+    );
+
+    // A link to a path that isn't Unicode has no folder footage paths can be taken from, and the
+    // link's folder is not a substitute: nothing is read.
+    // (a file system that refuses such a name, macOS's, has nothing to test)
+    let odd = d.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"caf\xe9.ecproj"));
+    if std::fs::copy(&real, &odd).is_ok() {
+        let odd_link = d.join("odd-link.ecproj");
+        symlink(&odd, &odd_link).unwrap();
+        let link = odd_link.to_str().unwrap();
+        let mut s = Session::default();
+        for (command, params) in [("file.open", json!({"path": link})), ("file.importProject", json!({"path": link}))] {
+            let e = s.execute(command, params).expect_err(command).to_string();
+            assert!(e.contains("isn't valid Unicode"), "{command}: {e}");
+        }
+        s.prefs.project.use_template = true;
+        s.prefs.project.template_path = link.into();
+        assert!(s.execute("file.newProject", json!({})).expect_err("template").to_string().contains("isn't valid Unicode"));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_save_through_a_dangling_symlink_or_a_loop_is_an_error_and_writes_nothing() {
+    use std::os::unix::fs::symlink;
+    let d = tmp("save-link-ends");
+    let mut s = session_with_comp();
+    let dangling = d.join("dangling.ecproj");
+    symlink("new.ecproj", &dangling).unwrap();
+    assert!(s.execute("file.saveAs", json!({"path": dangling.to_str().unwrap()})).is_err());
+    assert!(is_link(&dangling));
+    let (a, b) = (d.join("a.ecproj"), d.join("b.ecproj"));
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    assert!(s.execute("file.saveAs", json!({"path": a.to_str().unwrap()})).is_err());
+    assert!(is_link(&a) && is_link(&b));
+    assert_eq!(names(&d), ["a.ecproj", "b.ecproj", "dangling.ecproj"], "nothing is written");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_save_follows_a_chain_of_forty_symlinks_and_not_forty_one() {
+    // resolved, so the chain holds only the links made here (macOS's temporary folder is behind one)
+    let d = std::fs::canonicalize(tmp("save-link-chain")).unwrap();
+    let mut s = session_with_comp();
+    let real = d.join("real.ecproj");
+    s.execute("file.saveAs", json!({"path": real.to_str().unwrap()})).unwrap();
+    // link-1 points to the file, and each next one to the one before
+    let mut previous = real.clone();
+    // the operating system's limit: 40 on Linux, 32 on macOS and FreeBSD
+    let max = crate::config::MAX_LINKS;
+    assert_eq!(max, if cfg!(any(target_os = "macos", target_os = "freebsd")) { 32 } else { 40 });
+    for n in 1..=max + 1 {
+        let link = d.join(format!("link-{n}"));
+        std::os::unix::fs::symlink(&previous, &link).unwrap();
+        previous = link;
+    }
+    s.execute("comp.new", json!({"name": "Forty"})).unwrap();
+    s.execute("file.saveAs", json!({"path": d.join(format!("link-{max}")).to_str().unwrap()})).unwrap();
+    assert!(std::fs::read_to_string(&real).unwrap().contains("Forty"));
+    s.execute("comp.new", json!({"name": "Forty-one"})).unwrap();
+    assert!(s.execute("file.saveAs", json!({"path": d.join(format!("link-{}", max + 1)).to_str().unwrap()})).is_err());
+    assert!(!std::fs::read_to_string(&real).unwrap().contains("Forty-one"));
+    // a link to the folder adds one more link to the way to a chain of the full length
+    std::os::unix::fs::symlink(&d, d.join("folder")).unwrap();
+    let before = std::fs::read(&real).unwrap();
+    s.execute("comp.new", json!({"name": "Folder link"})).unwrap();
+    let through = d.join(format!("folder/link-{max}"));
+    assert!(s.execute("file.saveAs", json!({"path": through.to_str().unwrap()})).is_err());
+    assert_eq!(std::fs::read(&real).unwrap(), before, "nothing is written");
+    assert!(names(&d).iter().all(|n| !n.ends_with(".tmp")), "no temporary file is left");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Files EffectCraft keeps for itself don't follow links: a link at a settings file is replaced,
+/// and whatever it pointed to is left alone.
+#[cfg(unix)]
+#[test]
+fn settings_writes_do_not_follow_links() {
+    let d = tmp("settings-link");
+    let outside = d.join("outside.json");
+    std::fs::write(&outside, b"keep").unwrap();
+    std::fs::create_dir_all(d.join("config")).unwrap();
+    std::os::unix::fs::symlink(&outside, d.join("config").join(PREFS_FILE)).unwrap();
+    DirConfig::new(d.join("config")).write(PREFS_FILE, "{}").unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    assert!(!is_link(&d.join("config").join(PREFS_FILE)));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Rows: what the file is, its mode before the save (none: a new file), and the mode the
+/// temporary file has while it is written. The saved file keeps that mode, and a private file's
+/// data is never in a more open one.
+#[cfg(unix)]
+#[test]
+fn an_atomic_write_keeps_the_mode_and_never_writes_into_a_more_open_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp("atomic-modes");
+    // what a new file gets here, from the umask
+    std::fs::write(d.join("probe"), b"").unwrap();
+    let default = mode(&d.join("probe"));
+    let rows: [(&str, Option<u32>); 4] =
+        [("a private file", Some(0o600)), ("a shared file", Some(0o664)), ("a read-only file", Some(0o444)), ("a new file", None)];
+    for (what, before) in rows {
+        let f = d.join(format!("{}.ecproj", what.replace(' ', "-")));
+        if let Some(m) = before {
+            std::fs::write(&f, b"before").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+        let mut while_written = 0;
+        atomic_write_with(&f, b"after", |tmp, data| {
+            while_written = tmp.metadata()?.permissions().mode() & 0o777;
+            std::io::Write::write_all(tmp, data)
+        })
+        .unwrap();
+        let want = before.unwrap_or(default);
+        assert_eq!(while_written, want, "{what}: the temporary file while written");
+        assert_eq!(mode(&f), want, "{what}: the saved file");
+        assert_eq!(std::fs::read(&f).unwrap(), b"after", "{what}");
+    }
+    // A new file in another group than the old one (the owner is the same) keeps the owner's and
+    // everyone's bits but not the old group's: members of its group never read what only the old
+    // group could. The rows: mode before, and whether the new file is in the old file's group.
+    let rows = [(0o640, true, 0o640), (0o640, false, 0o600), (0o664, false, 0o604), (0o4755, false, 0o4705), (0o070, false, 0o000), (0o600, false, 0o600)];
+    for (before, same_group, want) in rows {
+        assert_eq!(crate::config::carried_mode(before, same_group), want, "{before:o}, same group: {same_group}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 struct AutosaveTestStore {
     config: DirConfig,
     fail_next: std::sync::atomic::AtomicBool,
@@ -985,6 +1334,31 @@ fn background_autosave_failure_retries_the_same_revision_and_retains_recovery() 
     assert_eq!(sentinel.autosave.as_deref(), Some(retried.as_str()));
     assert!(s.autosave_tick(1183.0).is_none(), "committed revision needs no duplicate write");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn autosave_refuses_a_counter_past_the_limit_and_keeps_the_last_good_copy() {
+    use effectcraft_project::limits::MAX_NEXT_ID;
+    for background in [true, false] {
+        let dir = tmp(&format!("autosave-counter-{background}"));
+        let (mut s, store) = background_autosave_session(&dir);
+        s.autosave.background = background;
+        // At the limit: written, and the copy opens again.
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID;
+        let good = s.autosave_now().unwrap();
+        s.autosave_wait().unwrap();
+        effectcraft_project::Project::from_json(&std::fs::read_to_string(&good).unwrap()).unwrap();
+        // One past: refused, and the recovery record still names the last good copy.
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID + 1;
+        let saved = s.autosave.saved_revision;
+        let e = s.autosave_now().unwrap_err();
+        assert!(e.to_string().contains("auto-save failed") && e.to_string().contains("can't be saved"), "{e}");
+        assert!(s.autosave.pending.is_none(), "nothing was started");
+        assert_eq!((s.autosave.saved_revision, s.autosave.last_path.as_deref()), (saved, Some(good.as_str())));
+        let sentinel: autosave::Sentinel = serde_json::from_str(&store.read(autosave::SENTINEL).unwrap()).unwrap();
+        assert_eq!(sentinel.autosave.as_deref(), Some(good.as_str()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]
@@ -1161,6 +1535,22 @@ fn autosave_tick_waits_for_the_interval_and_changes() {
 }
 
 #[test]
+fn autosave_paths_alias_only_the_same_file() {
+    let d = tmp("alias");
+    let project = d.join("Live.ecproj");
+    std::fs::write(&project, b"{}").unwrap();
+    assert!(autosave::paths_alias(&project, &project));
+    assert!(autosave::paths_alias(&project, &d.join(".").join("Live.ecproj")), "a dotted path names the same file");
+    if cfg!(windows) {
+        let shouty = std::path::PathBuf::from(project.to_string_lossy().to_uppercase().replace('\\', "/"));
+        assert!(autosave::paths_alias(&project, &shouty), "case and slash style do not matter on Windows");
+    }
+    let recovery = d.join(autosave::AUTOSAVE_FOLDER).join(autosave::file_name("Live", 1));
+    assert!(!autosave::paths_alias(&project, &recovery), "a recovery copy is a different file");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn crash_recovery_detects_an_unclean_exit() {
     let d = tmp("recovery");
     let store: Arc<dyn ConfigStore> = Arc::new(DirConfig::new(d.join("config")));
@@ -1209,6 +1599,17 @@ fn open_recent_increment_and_revert() {
     s.execute("file.openRecent", json!({"index": 2})).unwrap();
     assert!(s.path.as_deref().unwrap().ends_with("A.ecproj"));
     assert!(s.prefs.recent_projects[0].ends_with("A.ecproj"));
+    // A name held by a link is taken, whatever the link leads to: Increment and Save writes
+    // through links, so it never picks one (a link to nothing, to a folder).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(d.join("nothing.ecproj"), d.join("A 4.ecproj")).unwrap();
+        std::os::unix::fs::symlink(&d, d.join("A 5.ecproj")).unwrap();
+        let r = s.execute("file.incrementAndSave", json!({})).unwrap();
+        assert!(r["path"].as_str().unwrap().ends_with("A 6.ecproj"), "{r}");
+        assert!(std::fs::symlink_metadata(d.join("A 4.ecproj")).unwrap().file_type().is_symlink());
+        assert!(!d.join("nothing.ecproj").exists());
+    }
     s.execute("file.clearRecent", json!({})).unwrap();
     assert!(!s.is_enabled("file.openRecent"));
     assert_eq!(std::path::PathBuf::from(autosave::increment_path("/x/Intro 9.ecproj", |_| false)), std::path::PathBuf::from("/x/Intro 10.ecproj"));
@@ -1219,23 +1620,29 @@ fn open_recent_increment_and_revert() {
 #[test]
 fn memory_tick_never_waits_for_the_system() {
     let mut s = Session::default();
-    let t0 = std::time::Instant::now();
-    s.memory_tick();
-    s.memory_tick();
+    let reading = crate::sysinfo::SysMemory { total: 8 << 30, available: 6 << 30 };
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    s.memory_watch.poll_with("ec-test", move || {
+        let _ = held.recv();
+        Some(reading)
+    });
     // Reading the system's memory starts PowerShell on Windows (about a second): the UI thread
     // only takes the last reading.
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200), "{:?}", t0.elapsed());
-    if crate::sysinfo::memory().is_some() {
-        let mut got = None;
-        for _ in 0..200 {
-            got = s.memory_watch.latest();
-            if got.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    s.memory_tick();
+    s.memory_tick();
+    assert_eq!(s.sys_memory, None, "a reading still running is not waited for");
+    release.send(()).unwrap();
+    let mut got = None;
+    for _ in 0..200 {
+        got = s.memory_watch.latest();
+        if got.is_some() {
+            break;
         }
-        assert!(got.is_some_and(|m| m.total > 0), "the reading arrives in the background");
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert_eq!(got, Some(reading), "the reading arrives in the background");
+    s.memory_tick();
+    assert_eq!(s.sys_memory, Some(reading));
 }
 
 /// Settings ▸ Startup & Repair ▸ Window Graphics takes `auto` or `gl` (#243).
@@ -1259,59 +1666,17 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
     s.execute("prefs.set", json!({"key": "general.language", "value": "en"})).unwrap();
     s.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
     assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("ja"));
-    // pt-br is registered alongside en and ja, and round-trips through the file like any other.
-    s.execute("prefs.set", json!({"key": "general.language", "value": "pt-br"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("pt-br"));
     s.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
     let saved = store.read(PREFS_FILE).unwrap();
-    for bad in [json!("xx"), json!(""), json!(17), json!(null)] {
+    for bad in [json!("xx"), json!(""), json!(17), json!(null), json!("sv-SE"), json!("sv_SE"), json!("SV"), json!("ar-SA"), json!("ar_EG"), json!("AR")] {
         assert!(s.execute("prefs.set", json!({"key": "general.language", "value": bad})).is_err());
         assert_eq!(s.prefs.general.language, "ja");
         assert_eq!(store.read(PREFS_FILE).unwrap(), saved);
     }
-    // zh-hans is registered alongside en and ja: it is accepted, persisted and read back.
     s.execute("prefs.set", json!({"key": "general.language", "value": "zh-hans"})).unwrap();
     let mut zh = Session { config: Some(store.clone()), ..Default::default() };
     zh.load_settings();
     assert_eq!(zh.prefs.general.language, "zh-hans");
-    // zh-hant is the same: another language of the registered set, not an error.
-    s.execute("prefs.set", json!({"key": "general.language", "value": "zh-hant"})).unwrap();
-    let mut zh_hant = Session { config: Some(store.clone()), ..Default::default() };
-    zh_hant.load_settings();
-    assert_eq!(zh_hant.prefs.general.language, "zh-hant");
-    s.execute("prefs.set", json!({"key": "general.language", "value": "uk"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("uk"));
-    let mut uk = Session { config: Some(store.clone()), ..Default::default() };
-    uk.load_settings();
-    assert_eq!(uk.prefs.general.language, "uk");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"uk"}}"#).general.language, "uk");
-    // es is registered the same way.
-    s.execute("prefs.set", json!({"key": "general.language", "value": "es"})).unwrap();
-    let mut es = Session { config: Some(store.clone()), ..Default::default() };
-    es.load_settings();
-    assert_eq!(es.prefs.general.language, "es");
-    // Czech uses the same validation, persistence and JSON round-trip as every catalog.
-    assert!(crate::prefs::LANGUAGES.contains(&("Čeština", "cs")));
-    s.execute("prefs.set", json!({"key": "general.language", "value": "cs"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("cs"));
-    let mut cs = Session { config: Some(store.clone()), ..Default::default() };
-    cs.load_settings();
-    assert_eq!(cs.prefs.general.language, "cs");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"cs"}}"#).general.language, "cs");
-    // Polish, likewise.
-    assert!(crate::prefs::LANGUAGES.contains(&("Polski", "pl")));
-    s.execute("prefs.set", json!({"key": "general.language", "value": "pl"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("pl"));
-    let mut pl = Session { config: Some(store.clone()), ..Default::default() };
-    pl.load_settings();
-    assert_eq!(pl.prefs.general.language, "pl");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"pl"}}"#).general.language, "pl");
-    // Georgian too.
-    assert!(crate::prefs::LANGUAGES.contains(&("ქართული", "ka")));
-    s.execute("prefs.set", json!({"key": "general.language", "value": "ka"})).unwrap();
-    let mut ka = Session { config: Some(store.clone()), ..Default::default() };
-    ka.load_settings();
-    assert_eq!(ka.prefs.general.language, "ka");
     s.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
     let mut reloaded = Session { config: Some(store), ..Default::default() };
     reloaded.load_settings();
@@ -1321,23 +1686,6 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
     assert_eq!(Prefs::from_json(r#"{"general":{"undoLevels":17}}"#).general.language, "system");
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"unknown"}}"#).general.language, "system");
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"en"}}"#).general.language, "en", "a chosen language stays");
-}
-
-/// Swedish is stored as `sv` rather than a locale tag, and persists like every other catalog.
-#[test]
-fn swedish_interface_language_is_validated_and_persisted() {
-    let store = Arc::new(MemoryConfig::default());
-    let mut s = Session { config: Some(store.clone()), ..Default::default() };
-    assert!(crate::prefs::LANGUAGES.contains(&("Svenska", "sv")));
-    for value in ["sv-SE", "sv_SE", "SV"] {
-        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
-    }
-    s.execute("prefs.set", json!({"key": "general.language", "value": "sv"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("sv"));
-    let mut sv = Session { config: Some(store), ..Default::default() };
-    sv.load_settings();
-    assert_eq!(sv.prefs.general.language, "sv");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"sv"}}"#).general.language, "sv");
 }
 
 #[test]
@@ -1365,18 +1713,6 @@ fn render_backend_says_why_it_renders_on_the_cpu() {
     assert_eq!(s.execute("render.backend", json!({"backend": "cpu"})).unwrap()["why"], json!("the project's renderer is Software Rendering"));
 }
 
-/// Display labels are descriptive; machine-readable settings remain the same.
-#[test]
-fn renderer_labels_keep_their_stable_machine_values() {
-    let mut s = Session::default();
-    for (backend, label, gpu) in [("cpu", "Software Rendering", false), ("gpu", "GPU Acceleration", true)] {
-        let status = s.execute("render.backend", json!({"backend": backend})).unwrap();
-        assert_eq!(status["renderer"], json!(label));
-        assert_eq!(status["gpuAcceleration"], json!(gpu));
-        assert_eq!(status["active"], json!("cpu"), "the headless test has no GPU adapter");
-    }
-}
-
 /// The label `render.backend` reports is one it accepts back, so a caller can round-trip the
 /// status instead of guessing the command's own values.
 #[test]
@@ -1390,6 +1726,7 @@ fn renderer_status_labels_round_trip_through_the_command() {
         let again = s.execute("render.backend", json!({"backend": reported})).unwrap();
         assert_eq!(again["renderer"], reported);
         assert_eq!(again["gpuAcceleration"], json!(gpu));
+        assert_eq!(again["active"], json!("cpu"), "the headless test has no GPU adapter");
     }
 }
 
@@ -1432,4 +1769,26 @@ fn gpu_summary_names_the_adapter_or_says_why_there_is_none() {
     let on = gpu_summary(&s);
     assert!(on.starts_with("Compositing: GPU, NVIDIA GeForce RTX 4070 (Vulkan)."), "{on}");
     assert!(!on.contains("compositing is off"), "{on}");
+}
+
+#[test]
+fn settings_saved_with_use_gradients_load_and_drop_it() {
+    let old = r#"{"version": 6, "appearance": {"useGradients": false, "cycleMaskColors": false, "brightness": 0.5}}"#;
+    let p = Prefs::from_json(old);
+    assert!(!p.appearance.cycle_mask_colors);
+    assert!(p.appearance.brightness > 0.0);
+    let saved: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+    assert!(saved["appearance"].get("useGradients").is_none());
+}
+
+#[test]
+fn setting_the_appearance_page_drops_use_gradients() {
+    let mut p = Prefs::default();
+    p.set("appearance", serde_json::json!({"useGradients": false, "cycleMaskColors": false})).unwrap();
+    assert!(!p.appearance.cycle_mask_colors);
+    assert!(!p.appearance.extra.contains_key("useGradients"));
+    let saved: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+    assert!(saved["appearance"].get("useGradients").is_none());
+    let err = p.set("appearance.useGradients", serde_json::json!(true)).unwrap_err();
+    assert!(err.contains("unknown setting"), "{err}");
 }

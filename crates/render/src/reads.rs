@@ -35,9 +35,10 @@ impl FileStamp {
     }
 
     /// The identity of the file at `path` now: one `metadata` call. `None` when the file system
-    /// can't describe it (missing, or a path served from memory).
+    /// can't describe it (missing, not a regular file, or a path served from memory).
     pub fn native(path: &str) -> Option<FileStamp> {
-        std::fs::metadata(path).ok().map(|md| FileStamp::of_metadata(&md))
+        let md = std::fs::metadata(path).ok()?;
+        md.is_file().then(|| FileStamp::of_metadata(&md))
     }
 }
 
@@ -63,6 +64,34 @@ impl ReadFile {
     pub fn new(path: impl Into<Arc<str>>, stamp: FileStamp) -> ReadFile {
         ReadFile { path: path.into(), stamp }
     }
+}
+
+/// The files effect `g` of `layer` reads at the context time (Apply Color LUT, Lumetri's Input
+/// LUT and Look, OCIO File Transform, a custom OCIO config and its LUTs: see
+/// [`effectcraft_effects::lut_params`]), each with its identity now. A layer's cache key holds them and a render
+/// notes them, so what was made with a file that changed since is not used (#3493).
+pub(crate) fn lut_files(ctx: &crate::EvalCtx, layer: &effectcraft_project::Layer, g: &effectcraft_project::PropGroup) -> Vec<ReadFile> {
+    let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return Vec::new() };
+    effectcraft_effects::lut_params(effect)
+        .iter()
+        .filter_map(|param| match ctx.value(layer, g.prop(param)?) {
+            effectcraft_keyframe::Value::Str(src) => Some(source_files(&src)),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The files a file parameter set to `src` reads (an OCIO config's also the LUTs it names, #3538),
+/// each with its identity now.
+pub(crate) fn source_files(src: &str) -> Vec<ReadFile> {
+    effectcraft_effects::lut_files(src)
+        .into_iter()
+        .map(|path| {
+            let stamp = FileStamp::native(&path).unwrap_or(FileStamp::Missing);
+            ReadFile::new(path, stamp)
+        })
+        .collect()
 }
 
 /// At most this many files are listed per render or cached buffer; more mark the list
@@ -91,6 +120,9 @@ pub struct ReadFiles {
     /// Made of values a layer's cache key doesn't capture (a text Expression Selector evaluates
     /// per character): such a buffer is not stored on disk.
     unkeyed: bool,
+    /// Made without a picture it needs (a frame blend's missing neighbour, shown in preview):
+    /// such a buffer is not kept at all.
+    partial: bool,
 }
 
 impl PartialEq for ReadFiles {
@@ -129,10 +161,11 @@ impl ReadFiles {
         }
     }
 
-    /// Note every file of `other` (whether it is incomplete or unkeyed, and its generation).
+    /// Note every file of `other` (whether it is incomplete, unkeyed or partial, and its generation).
     pub fn extend(&mut self, other: &ReadFiles) {
         self.incomplete |= other.incomplete;
         self.unkeyed |= other.unkeyed;
+        self.partial |= other.partial;
         if let Some(g) = other.since {
             self.note_since(g);
         }
@@ -165,6 +198,19 @@ impl ReadFiles {
     /// Made of values a layer cache key doesn't capture (see [`ReadFiles::is_unkeyed`]).
     pub fn mark_unkeyed(&mut self) {
         self.unkeyed = true;
+    }
+
+    /// Made without a picture it needs ([`ReadFiles::is_partial`]); the list is incomplete too, so
+    /// whatever is made of it is never stored on disk.
+    pub fn mark_partial(&mut self) {
+        self.partial = true;
+        self.incomplete = true;
+    }
+
+    /// Made without a picture it needs (a read failed and the render went on without it): a
+    /// layer cache keeps it neither in memory nor on disk, so a later render reads it again.
+    pub fn is_partial(&self) -> bool {
+        self.partial
     }
 
     /// Made of values a layer cache key doesn't capture: kept in memory, never stored on disk as
@@ -239,7 +285,7 @@ impl ReadLog {
 
     /// Note every file of `files` (and whether it is incomplete).
     pub fn note_all(&self, files: &ReadFiles) {
-        if files.is_empty() && files.is_complete() && files.since.is_none() && !files.unkeyed {
+        if files.is_empty() && files.is_complete() && files.since.is_none() && !files.unkeyed && !files.partial {
             return;
         }
         self.lock().extend(files);
@@ -248,6 +294,11 @@ impl ReadLog {
     /// Some files read can't be listed (see [`ReadFiles`]).
     pub fn mark_incomplete(&self) {
         self.lock().mark_incomplete();
+    }
+
+    /// What is read lacks a picture it needs ([`ReadFiles::is_partial`]).
+    pub fn mark_partial(&self) {
+        self.lock().mark_partial();
     }
 
     /// What is read is made of values a layer cache key doesn't capture
@@ -328,6 +379,15 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_is_not_a_native_file_stamp() {
+        let dir = std::env::temp_dir().join(format!("effectcraft-stamp-directory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(FileStamp::native(&dir.to_string_lossy()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_list_is_bounded() {
         let files: ReadFiles = (0..MAX_READ_FILES + 3).map(|i| file(&format!("/f{i:06}"), 1)).collect();
         assert_eq!(files.len(), MAX_READ_FILES);
@@ -344,5 +404,16 @@ mod tests {
         let all = log.into_files();
         assert_eq!(all.len(), 1);
         assert!(!all.is_complete());
+    }
+
+    #[test]
+    fn partiality_carries_over() {
+        let log = ReadLog::new();
+        log.note(file("/a", 1));
+        let inner = ReadLog::new();
+        inner.mark_partial();
+        log.note_all(&inner.into_files());
+        let all = log.into_files();
+        assert!(all.is_partial() && !all.is_complete(), "{all:?}");
     }
 }

@@ -17,7 +17,14 @@ use crate::widgets::{open_popup, popup_is_open, pressed_outside, select_all};
 /// user picks a colour.
 pub fn srgb_color_button(ui: &mut Ui, c: &mut [f32; 3]) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), srgb_hex(*c)));
+    resp.widget_info(|| {
+        // The hex is the name, and the value too: a row that labels the well (`labelled_by`)
+        // replaces the name, and the colour must still be read from the value.
+        let hex = srgb_hex(*c);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), hex.clone());
+        info.current_text_value = Some(hex);
+        info
+    });
     let stroke = if resp.hovered() { ui.visuals().widgets.hovered.fg_stroke } else { ui.visuals().widgets.inactive.bg_stroke };
     ui.painter().rect_filled(rect, 2.0, srgb32(*c));
     ui.painter().rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
@@ -447,7 +454,12 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
                     if ch == Chan::H && v >= 360.0 {
                         v = 0.0;
                     }
-                    let drag = egui::DragValue::new(&mut v).range(0.0..=scale).fixed_decimals(0).suffix(suffix).speed(scale / 255.0);
+                    let drag = egui::DragValue::new(&mut v)
+                        .range(0.0..=scale)
+                        .fixed_decimals(0)
+                        .suffix(suffix)
+                        .speed(scale / 255.0)
+                        .custom_parser(|text| crate::num_math::calc(text, None));
                     if ui.add_sized(vec2(56.0, 18.0), drag).labelled_by(radio.id).changed() {
                         pick = pick.set(ch, v.round() / scale);
                     }
@@ -669,7 +681,10 @@ mod tests {
         let mut session = effectcraft_engine::Session::default();
         session.execute("comp.new", serde_json::json!({"width": 320, "height": 180, "duration": 2})).unwrap();
         session.execute("layer.newSolid", serde_json::json!({"color": "#204060"})).unwrap();
-        let mut harness = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).build_eframe(|_| crate::EffectcraftApp::new(session));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(session));
         settle_sampling_viewer(&mut harness);
         harness
     }
@@ -746,7 +761,10 @@ mod tests {
         let lid = s.execute("layer.newSolid", serde_json::json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
         s.execute("effect.apply", serde_json::json!({"layers": [lid], "effect": "Exposure"})).unwrap();
         s.execute("prop.set", serde_json::json!({"layer": lid, "path": "effects/#1/master/exposure", "value": 2.0})).unwrap();
-        let mut harness = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).build_eframe(|_| crate::EffectcraftApp::new(s));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(s));
         for _ in 0..400 {
             harness.step();
             if harness.state().frames.inflight() == 0 && harness.state().viewer_f16.is_some() {
@@ -835,6 +853,7 @@ mod tests {
     #[test]
     fn a_picker_can_sample_behind_its_own_dialog_but_not_a_new_modal() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let point = pos2(20.0, 20.0);
         let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(point)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();

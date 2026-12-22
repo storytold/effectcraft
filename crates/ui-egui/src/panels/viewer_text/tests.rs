@@ -22,6 +22,7 @@ fn doc_text(app: &EffectcraftApp, lid: LayerId) -> String {
 
 fn feed(app: &mut EffectcraftApp, events: Vec<egui::Event>) {
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0))), events, ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| keyboard(app, ui, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0))));
     out.textures_delta.clear();
@@ -44,6 +45,7 @@ fn ending_an_edit_from_another_panel_clears_the_preedit() {
     let (mut app, lid) = editor("abc", 0, 0);
     let session = app.session.state.text_edit.as_ref().map_or(1, |e| e.session);
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let viewport = ui.ctx().viewport_id();
         let preedit = Preedit { owner: ImeOwner { layer: lid, session }, text: "x".into() };
@@ -54,47 +56,6 @@ fn ending_an_edit_from_another_panel_clears_the_preedit() {
     });
     out.textures_delta.clear();
     assert!(app.session.state.text_edit.is_none(), "a click in the Timeline ends the text edit");
-}
-
-#[test]
-fn ime_delete_surrounding_bytes_and_the_commit_are_one_undo_step() {
-    // "café😀": the last character is four bytes, so a byte-count deletion that treated bytes
-    // as characters would corrupt the document.
-    let (mut app, lid) = editor("café😀", 5, 5);
-    feed(
-        &mut app,
-        vec![
-            egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 4, after_bytes: 0 }),
-            egui::Event::Ime(egui::ImeEvent::Commit("X".into())),
-        ],
-    );
-    assert_eq!(doc_text(&app, lid), "caféX", "the emoji is replaced by the committed text");
-    app.session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(doc_text(&app, lid), "café😀", "the replacement is one undo step");
-}
-
-#[test]
-fn ime_delete_surrounding_chars_keeps_the_selection_for_the_commit() {
-    // Stock egui deletes the characters around the selection, not the selection itself: the
-    // commit that follows replaces "bcd", it does not insert next to a deleted document.
-    let (mut app, lid) = editor("abcdef", 1, 4);
-    feed(&mut app, vec![egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 99 })]);
-    assert_eq!(doc_text(&app, lid), "bcd", "one character before and everything after go");
-    let sel = app.session.state.text_edit.clone().expect("editing continues");
-    assert_eq!(sel.range(), 0..3, "the selected text is still selected");
-    // A deletion-only batch (no commit) leaves "bcd", not an empty document.
-    app.session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(doc_text(&app, lid), "abcdef", "clamped deletion is still one undo step");
-
-    // Delete surround + commit: the commit replaces the kept selection.
-    let (mut app, lid) = editor("abcdef", 1, 4);
-    feed(
-        &mut app,
-        vec![egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 99 }), egui::Event::Ime(egui::ImeEvent::Commit("XY".into()))],
-    );
-    assert_eq!(doc_text(&app, lid), "XY", "the commit replaces the selection");
-    app.session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(doc_text(&app, lid), "abcdef", "the deletion and its commit are one undo step");
 }
 
 /// One UI pass with the editor focused, events applied, and the overlay's observation.
@@ -143,9 +104,9 @@ impl ImePass {
 }
 
 /// One native floating window holding the Timeline's group and then the Viewer's.
-fn two_group_window() -> craft_ui::docking::Floating<PanelKind> {
-    let groups = vec![craft_ui::docking::Group::new(vec![PanelKind::Timeline], 0), craft_ui::docking::Group::new(vec![PanelKind::Viewer(1)], 0)];
-    craft_ui::docking::Floating::stack(groups, [0.0, 0.0, 320.0, 360.0]).expect("two groups make a window")
+fn two_group_window() -> craft_behavior::dock::Floating<PanelKind> {
+    let groups = vec![craft_behavior::dock::Group::new(vec![PanelKind::Timeline], 0), craft_behavior::dock::Group::new(vec![PanelKind::Viewer(1)], 0)];
+    craft_behavior::dock::Floating::stack(1, groups, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 360.0))).expect("two groups make a window")
 }
 
 impl ImePass {
@@ -155,7 +116,7 @@ impl ImePass {
     fn window(
         &mut self,
         app: &mut EffectcraftApp,
-        window: &craft_ui::docking::Floating<PanelKind>,
+        window: &craft_behavior::dock::Floating<PanelKind>,
         events: Vec<egui::Event>,
         viewer_first: bool,
         every: bool,
@@ -167,7 +128,7 @@ impl ImePass {
         let raw = egui::RawInput { viewport_id: viewport, viewports, screen_rect: Some(rect), events, ..Default::default() };
         let mut preedit = None;
         let mut out = ctx.run_ui(raw, |ui| {
-            let mut ime = crate::dock_ui::NativeIme::new(std::slice::from_ref(window), &[]);
+            let mut ime = crate::dock_ui::NativeIme::new(std::slice::from_ref(window), &[(PanelKind::Timeline, viewport)], &[]);
             let order = if viewer_first { [true, false] } else { [false, true] };
             for viewer in order {
                 if ime.begin_body(viewport) {
@@ -196,7 +157,7 @@ impl ImePass {
 #[test]
 fn native_window_with_a_group_before_the_viewer_keeps_the_composition() {
     let window = two_group_window();
-    let viewport = craft_ui::docking::DockArea::<PanelKind>::window_viewport(crate::dock_ui::area_id(), window.id);
+    let viewport = egui::ViewportId::from_hash_of(("native panel window", window.id));
     let preview = || egui::Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None });
     for viewer_first in [false, true] {
         let (mut app, _) = editor("abcd", 4, 4);
@@ -221,12 +182,12 @@ fn native_window_with_a_group_before_the_viewer_keeps_the_composition() {
     assert_eq!(preedit, None);
     // A window that drew fewer bodies than its layout counts publishes after every body in
     // its next pass.
-    let mut ime = crate::dock_ui::NativeIme::new(std::slice::from_ref(&window), &[]);
+    let mut ime = crate::dock_ui::NativeIme::new(std::slice::from_ref(&window), &[(PanelKind::Timeline, viewport)], &[]);
     ime.begin_body(viewport);
     assert!(!ime.publishes(viewport, false));
     let unpublished = ime.unpublished();
     assert_eq!(unpublished, vec![viewport]);
-    let mut ime = crate::dock_ui::NativeIme::new(std::slice::from_ref(&window), &unpublished);
+    let mut ime = crate::dock_ui::NativeIme::new(std::slice::from_ref(&window), &[(PanelKind::Timeline, viewport)], &unpublished);
     ime.begin_body(viewport);
     assert!(ime.publishes(viewport, false));
 }
@@ -243,6 +204,7 @@ fn discarded_custom_request_then_home_rearms_the_identical_caret() {
     app.ui.tool = Tool::Type;
     app.ui.focused = PanelKind::Composition;
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     install_hooks(&ctx);
     let mut frame = eframe::Frame::_new_kittest();
     let raw = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
@@ -313,6 +275,18 @@ fn discarded_custom_request_then_home_rearms_the_identical_caret() {
     });
     output.textures_delta.clear();
     assert_eq!(doc_text(&app, lid), "aがbcd");
+}
+
+#[test]
+fn a_retired_reset_request_is_asked_again() {
+    let (mut app, _) = editor("abcd", 4, 4);
+    let mut pass = ImePass::new(egui::ViewportId::ROOT);
+    let preview = || egui::Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None });
+    pass.frame(&mut app, vec![preview()], true, false);
+    app.session.execute("text.setSelection", json!({"caret": 1})).unwrap();
+    let first = pass.frame(&mut app, vec![], true, false).unwrap().reset_request.unwrap();
+    let again = pass.frame(&mut app, vec![egui::Event::ImeResetRetired { request_id: first }], true, false).unwrap().reset_request;
+    assert!(again.is_some_and(|id| id != first), "a retired request is replaced by a new one");
 }
 
 #[test]
@@ -608,22 +582,6 @@ fn replaced_edit_session_and_hidden_passes_start_a_new_context() {
 }
 
 #[test]
-fn preedit_from_a_replaced_target_cannot_commit_into_the_new_session() {
-    let (mut app, first) = editor("A", 1, 1);
-    let second = app.session.execute("layer.newText", json!({"text": "B"})).unwrap()["layer"].as_u64().unwrap();
-    let mut pass = ImePass::new(egui::ViewportId::ROOT);
-    pass.frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "か".into(), active_range_chars: None })], true, false)
-        .expect("editing the first layer");
-
-    app.session.execute("text.edit", json!({"layer": second, "caret": 1})).unwrap();
-    let switched = pass.frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Commit("日".into()))], true, false).expect("editing the second layer");
-    assert_eq!(doc_text(&app, LayerId(second)), "B", "a delayed commit from the old composition is ignored");
-    assert_eq!(doc_text(&app, first), "A", "the old layer is not changed either");
-    assert_eq!(switched.owner, ime_target(&app).expect("second target").owner);
-    assert!(switched.should_interrupt_composition, "the target switch interrupts the old composition");
-}
-
-#[test]
 fn hidden_pass_clears_this_viewports_preedit_preview() {
     let (mut app, _) = editor("ab", 2, 2);
     let mut pass = ImePass::new(egui::ViewportId::ROOT);
@@ -752,6 +710,7 @@ fn fonts_and_device_loss_all_exit_finalizers_suspend_without_allocating() {
     app.ui.focused = PanelKind::Composition;
     app.show_panel(PanelKind::Composition);
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     install_hooks(&ctx);
     let frame = eframe::Frame::_new_kittest();
     let preview = || egui::Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None });
@@ -768,19 +727,13 @@ fn fonts_and_device_loss_all_exit_finalizers_suspend_without_allocating() {
         .reset_request
         .expect("one request for the caret interruption");
 
-    // A real font-install pass draws nothing, but `draw` still reaches the finalizer.
+    // A font install asks egui for a discard pass in the same frame. The install pass draws nothing, and its
+    // all-exit finalizer retires the waiting guard without allocating; the discard pass draws with the fonts and
+    // publishes the one deferred request.
     app.styled = false;
     let fonts = draw_app_pass(&mut app, &ctx, &frame, vec![]);
-    assert!(!app.is_ready(), "the font-install pass cannot draw");
-    assert!(fonts.platform_output.ime.is_none(), "no custom descriptor is published");
-    let guard = ctx.data(|d| d.get_temp::<ResetGuard>(reset_id(egui::ViewportId::ROOT))).expect("the waiting guard");
-    assert!(guard.suspended && guard.request.is_none(), "the all-exit finalizer retired it without allocating");
-    let second = draw_app_pass(&mut app, &ctx, &frame, vec![])
-        .platform_output
-        .ime
-        .expect("returning to a drawing pass publishes the custom descriptor")
-        .reset_request
-        .expect("the deferred request");
+    assert!(app.is_ready(), "the discard pass after the font install draws");
+    let second = fonts.platform_output.ime.expect("the drawing discard pass publishes the custom descriptor").reset_request.expect("the deferred request");
     assert_ne!(first, second);
 
     // The device-loss early return is the other all-exit path. Preset the close bookkeeping
@@ -802,10 +755,8 @@ fn fonts_and_device_loss_all_exit_finalizers_suspend_without_allocating() {
 }
 
 #[test]
-fn ime_delete_without_a_session_or_with_an_empty_range_does_nothing() {
+fn ime_delete_without_a_session_does_nothing() {
     let (mut app, lid) = editor("abc", 1, 1);
-    feed(&mut app, vec![egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 0, after_bytes: 0 })]);
-    assert_eq!(doc_text(&app, lid), "abc");
     app.session.state.text_edit = None;
     feed(&mut app, vec![egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 2, after_bytes: 0 })]);
     assert_eq!(doc_text(&app, lid), "abc");

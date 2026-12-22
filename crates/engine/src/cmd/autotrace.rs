@@ -195,7 +195,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             masks.children.push(g.into());
         }
         proj.next_id = next;
-        st.selected_layers = vec![target];
+        super::layer::set_layers(st, vec![target]);
         Ok(target)
     })?;
     Ok(json!({"layer": target.0, "masks": n_masks, "frames": times.len()}))

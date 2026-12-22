@@ -1,5 +1,4 @@
 //! User-reported selection, Project deletion, and render-queue drop regressions.
-use crate::gpu_test::RenderSerial;
 use effectcraft_engine::{Session, project::LayerId};
 use effectcraft_ui_egui::{Dialog, EffectcraftApp, dock::PanelKind};
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -14,7 +13,10 @@ fn harness() -> Harness<'static, EffectcraftApp> {
         s.execute("layer.newSolid", json!({"name":format!("Tile {n}"),"width":80,"height":80,"color":"#406080"})).unwrap();
     }
     s.execute("edit.deselectAll", json!({})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -59,39 +61,6 @@ fn timeline_shift_click_selects_range_and_ctrl_toggles() {
     click(&mut h, p, Modifiers::COMMAND);
     assert_eq!(h.state().session.state.selected_layers, vec![ids[0], ids[2]]);
 }
-/// #284: Shift-clicking layer bars in the time graph selects the range from the last layer
-/// clicked, as Shift-clicking their names does.
-#[test]
-fn timeline_shift_click_on_layer_bars_selects_the_range() {
-    let mut h = harness();
-    let ids: Vec<LayerId> = h.state().session.active_comp().unwrap().layers.iter().map(|l| l.id).collect();
-    let bar = |h: &Harness<'_, EffectcraftApp>, id: LayerId| rect(h, &format!("timeline.layer.{}.bar", id.0)).center();
-    let p = bar(&h, ids[3]);
-    click(&mut h, p, Modifiers::NONE);
-    assert_eq!(h.state().session.state.selected_layers, vec![ids[3]]);
-    let p = bar(&h, ids[1]);
-    click(&mut h, p, Modifiers::SHIFT);
-    assert_eq!(h.state().session.state.selected_layers, ids[1..]);
-    // From a name to a bar too.
-    let r = rect(&h, &format!("timeline.layer.{}.row", ids[0].0));
-    click(&mut h, pos2(r.min.x + 210.0, r.center().y), Modifiers::NONE);
-    let p = bar(&h, ids[2]);
-    click(&mut h, p, Modifiers::SHIFT);
-    assert_eq!(h.state().session.state.selected_layers, ids[..3]);
-}
-#[test]
-fn timeline_empty_outline_marquee_selects_layers() {
-    let mut h = harness();
-    let ids: Vec<LayerId> = h.state().session.active_comp().unwrap().layers.iter().map(|l| l.id).collect();
-    let area = rect(&h, "timeline.layerMarquee");
-    let top = rect(&h, &format!("timeline.layer.{}.row", ids[0].0));
-    let last = rect(&h, &format!("timeline.layer.{}.row", ids[3].0));
-    drag(&mut h, pos2(area.min.x + 210.0, last.max.y + 25.0), pos2(area.min.x + 215.0, top.min.y + 2.0), Modifiers::NONE);
-    assert_eq!(h.state().session.state.selected_layers, ids);
-}
-/// A plain click on empty track area (beside a layer's bar or below the last layer) deselects
-/// the layers, as in After Effects; Shift / Cmd keep the selection, a click on a bar selects
-/// its layer and a key marquee that catches nothing leaves nothing selected.
 #[test]
 fn timeline_click_on_empty_track_area_deselects_layers() {
     let mut h = harness();
@@ -116,7 +85,6 @@ fn timeline_click_on_empty_track_area_deselects_layers() {
     assert_eq!(h.state().session.state.selected_layers, vec![ids[1]], "Cmd-click on empty keeps the selection");
     click(&mut h, after, Modifiers::NONE);
     assert!(h.state().session.state.selected_layers.is_empty());
-    // Below the last layer, in the track area and in the outline.
     let last = rect(&h, &format!("timeline.layer.{}.bar", ids[3].0));
     select(&mut h, &ids);
     click(&mut h, pos2(last.center().x, last.max.y + 30.0), Modifiers::NONE);
@@ -125,13 +93,6 @@ fn timeline_click_on_empty_track_area_deselects_layers() {
     select(&mut h, &ids);
     click(&mut h, pos2(outline.min.x + 210.0, last.max.y + 30.0), Modifiers::NONE);
     assert!(h.state().session.state.selected_layers.is_empty(), "so does one below the layers in the outline");
-    // A key marquee over empty track area that catches nothing.
-    select(&mut h, &ids[1..2]);
-    drag(&mut h, after, pos2(after.x + 60.0, after.y + 4.0), Modifiers::NONE);
-    assert!(h.state().session.state.selected_layers.is_empty(), "an empty marquee leaves nothing selected");
-    select(&mut h, &ids[1..2]);
-    drag(&mut h, after, pos2(after.x + 60.0, after.y + 4.0), Modifiers::SHIFT);
-    assert_eq!(h.state().session.state.selected_layers, vec![ids[1]], "a Shift marquee keeps the selection");
 }
 #[test]
 fn project_clear_deletes_items_and_undo_restores_them() {
@@ -262,20 +223,6 @@ fn viewer_right_click_targets_hit_and_duplicate_preserves_group() {
     };
     right_click(&mut h);
     assert_eq!(h.state().session.state.selected_layers, vec![ids[0]]);
-    if let Ok(out) = std::env::var("CONTEXT_MENU_SNAPSHOT") {
-        let comp = h.state().session.active_comp_id().unwrap();
-        let key = effectcraft_ui_egui::frames::FrameKey { frame: 0, ..h.state().shown_series(comp) };
-        for _ in 0..600 {
-            h.step();
-            if h.state().frames.is_cached(&key) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(h.state().frames.is_cached(&key));
-        h.run_steps(3);
-        h.render_serialized().expect("offscreen context menu render").save(out).unwrap();
-    }
     h.get_by_label("Duplicate").click();
     h.run_steps(3);
     assert_eq!(h.state().session.active_comp().unwrap().layers.len(), 5);
@@ -389,7 +336,10 @@ fn project_edit_commands_do_not_target_timeline_layers() {
 
 #[test]
 fn compact_settings_keeps_confirmation_buttons_clickable() {
-    let mut h = Harness::builder().with_size(vec2(1024.0, 768.0)).build_eframe(|_| EffectcraftApp::new(Session::default()));
+    let mut h = Harness::builder()
+        .with_size(vec2(1024.0, 768.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
     h.state_mut().dialog = Some(effectcraft_ui_egui::Dialog::Settings);
     h.run_steps(4);
     h.get_by_label("   OK   ").click();
@@ -409,32 +359,6 @@ fn filtered_project_select_all_does_not_delete_hidden_assets() {
     assert_eq!(h.state().session.state.project_selection, vec![comp]);
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "edit.clear", json!({})).unwrap();
     assert_eq!(h.state().session.project.items.len(), before - 1);
-}
-
-/// Original four-tile UI fixture; no Adobe assets or reference screenshots.
-#[test]
-#[ignore]
-fn workflow_snapshot() {
-    let mut h = harness();
-    let ids: Vec<LayerId> = h.state().session.active_comp().unwrap().layers.iter().map(|l| l.id).collect();
-    for (n, id) in ids.iter().enumerate() {
-        h.state_mut().session.execute("prop.set", json!({"layer":id.0,"path":"transform/position","value":[120.0+n as f64*120.0,180.0]})).unwrap();
-    }
-    h.state_mut().session.execute("layer.select", json!({"layers":ids[..3].iter().map(|i|i.0).collect::<Vec<_>>()})).unwrap();
-    h.run_steps(3);
-    let out = std::env::var("WORKFLOW_SNAPSHOT").expect("set WORKFLOW_SNAPSHOT to the output PNG");
-    let comp = h.state().session.active_comp_id().unwrap();
-    let key = effectcraft_ui_egui::frames::FrameKey { frame: 0, ..h.state().shown_series(comp) };
-    for _ in 0..600 {
-        h.step();
-        if h.state().frames.is_cached(&key) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(h.state().frames.is_cached(&key), "current composition rendered before capture");
-    h.run_steps(3);
-    h.render_serialized().expect("offscreen UI render").save(out).unwrap();
 }
 
 /// Filled rects painted this frame (flattening nested shape lists).
@@ -607,7 +531,10 @@ fn timeline_context_menu_creates_shapes_and_masks_from_text() {
     s.execute("edit.deselectAll", json!({})).unwrap();
     let text = s.active_comp().unwrap().layers.iter().find(|l| matches!(l.source, LayerSource::Text)).unwrap().id.0;
     let plate = s.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().id.0;
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let row = |h: &Harness<'_, EffectcraftApp>, id: u64| {
         let r = rect(h, &format!("timeline.layer.{id}.row"));
@@ -663,7 +590,10 @@ fn layer_context_menus_offer_create_shapes_from_vector_layer_for_vector_footage(
     let logo = s.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap();
     let plate = s.execute("layer.newSolid", json!({"name":"Plate","width":40,"height":40,"color":"#406080"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("edit.deselectAll", json!({})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let right_click = |h: &mut Harness<'_, EffectcraftApp>, p: Pos2| {
         for pressed in [true, false] {

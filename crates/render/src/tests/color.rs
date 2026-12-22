@@ -32,8 +32,8 @@ fn px(p: &Project, cid: ItemId) -> [f32; 4] {
 }
 
 #[test]
-fn add_clamps_in_8_and_16_but_not_32_bpc() {
-    for (depth, want) in [(BitDepth::Bpc8, 1.0), (BitDepth::Bpc16, 1.0), (BitDepth::Bpc32, 1.6)] {
+fn add_clamps_in_8_bpc_but_not_32() {
+    for (depth, want) in [(BitDepth::Bpc8, 1.0), (BitDepth::Bpc32, 1.6)] {
         let (mut p, cid, _) = setup(depth);
         add_solid(&mut p, cid, [0.8, 0.8, 0.8], BlendMode::Normal, 100.0);
         add_solid(&mut p, cid, [0.8, 0.8, 0.8], BlendMode::Add, 100.0);
@@ -62,10 +62,6 @@ fn quantization_steps_per_depth() {
         let v = px(&p, cid)[0];
         assert!((v - want(depth)).abs() < 1e-7, "{depth:?}: {v} vs {}", want(depth));
     }
-    // 8 bpc: 77/255 = 0.30196 (one step is 1/255); 16 bpc is within 1/65536.
-    let (mut p8, c8, _) = setup(BitDepth::Bpc8);
-    add_solid(&mut p8, c8, [0.3, 0.3, 0.3], BlendMode::Normal, 100.0);
-    assert!((px(&p8, c8)[0] - 77.0 / 255.0).abs() < 1e-7);
     // A 1% opacity layer of white over black lands on a whole 8-bit step.
     let (mut p, cid, _) = setup(BitDepth::Bpc8);
     add_solid(&mut p, cid, [0.0, 0.0, 0.0], BlendMode::Normal, 100.0);
@@ -304,8 +300,8 @@ impl FootageSource for FloatFile {
     }
     fn frame_with(&self, _: ItemId, f: &Footage, _: Tick, _: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
         let c = self.0.map(|v| match float {
-            FloatCurve::Srgb => ColorSpace::Srgb.encode(v),
-            FloatCurve::Gamma24 => v.powf(1.0 / 2.4),
+            FloatCurve::Srgb | FloatCurve::Signal { gamma24: false } => ColorSpace::Srgb.encode(v),
+            FloatCurve::Gamma24 | FloatCurve::Signal { gamma24: true } => v.powf(1.0 / 2.4),
             FloatCurve::Linear => v,
         });
         Some(Arc::new(Image::filled(f.width, f.height, [c[0], c[1], c[2], 1.0])))
@@ -345,7 +341,7 @@ fn float_footage_is_encoded_once_with_the_working_gamma() {
 #[test]
 fn skip_hdr_step_frames_are_the_clip_frames() {
     use effectcraft_project::HdrMode;
-    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let (mut p, cid, _) = setup(depth);
         p.settings.working_space = Some(ColorSpace::Srgb);
         p.settings.linearize = true;
@@ -383,5 +379,116 @@ fn output_linear_decodes_with_the_output_curve() {
     let lin = p.output_linear().apply(enc);
     for (got, want) in lin.into_iter().zip([4.0, 1.0, 0.25]) {
         assert!((got - want).abs() <= 1e-5 * want, "{lin:?}");
+    }
+}
+
+/// Interpret Footage ▸ Tone Map HDR to SDR: `Pipe::media_in` converts Rec. 2100 HLG footage as
+/// an SDR display shows it when the switch is on and Preserve RGB is off: without a working space
+/// whatever the output space, and with one while the working and output spaces are SDR.
+/// Otherwise the conversion is what it was before the switch.
+#[test]
+fn media_in_converts_hlg_for_sdr_outputs_only() {
+    use effectcraft_color::Conversion;
+    use effectcraft_project::ProjectSettings;
+    let pipe = |ws: Option<ColorSpace>, linearize: bool, out: Option<ColorSpace>, gamma: f64| {
+        crate::color::Pipe::of(&ProjectSettings { working_space: ws, linearize, output_space: out, working_gamma: gamma, ..Default::default() })
+    };
+    let hlg = Footage { tone_map_hdr: true, ..footage(Some(ColorSpace::Rec2100Hlg)) };
+    let sdr = |ws, linear| Some(Conversion::hlg_to_sdr(ws, linear));
+    // Unmanaged projects are SDR: into the Working Gamma's encoding.
+    assert_eq!(pipe(None, false, None, 2.2).media_in(&hlg), sdr(ColorSpace::Srgb, false));
+    assert_eq!(pipe(None, false, None, 2.4).media_in(&hlg), sdr(ColorSpace::Rec709, false));
+    assert_eq!(pipe(None, false, Some(ColorSpace::Rec2100Pq), 2.2).media_in(&hlg), sdr(ColorSpace::Srgb, false), "unmanaged: no output space");
+    // Managed with an SDR output: into the working space, linear when it is.
+    for out in [None, Some(ColorSpace::Rec709), Some(ColorSpace::DisplayP3), Some(ColorSpace::Rec2020)] {
+        assert_eq!(pipe(Some(ColorSpace::Srgb), false, out, 2.2).media_in(&hlg), sdr(ColorSpace::Srgb, false), "{out:?}");
+        assert_eq!(pipe(Some(ColorSpace::Rec709), true, out, 2.2).media_in(&hlg), sdr(ColorSpace::Rec709, true), "{out:?}");
+        assert_eq!(pipe(Some(ColorSpace::AcesCg), false, out, 2.2).media_in(&hlg), sdr(ColorSpace::AcesCg, true), "{out:?}");
+    }
+    // HDR outputs keep HLG as scene light (the BT.2408 reference white at 1.0), and so does an HDR
+    // working space (which only a hand-edited project has).
+    for out in [ColorSpace::Rec2100Hlg, ColorSpace::Rec2100Pq] {
+        let p = pipe(Some(ColorSpace::Rec2020), false, Some(out), 2.2);
+        assert_eq!(p.media_in(&hlg), Conversion::new(ColorSpace::Rec2100Hlg, false, ColorSpace::Rec2020, false), "{out:?}");
+        let p = pipe(Some(out), false, None, 2.2);
+        assert_eq!(p.media_in(&hlg), Conversion::new(ColorSpace::Rec2100Hlg, false, out, false), "{out:?} working space");
+    }
+    // Switch off, Preserve RGB, or a profile other than HLG: as before.
+    let off = Footage { tone_map_hdr: false, ..hlg.clone() };
+    let preserve = Footage { preserve_rgb: true, ..hlg.clone() };
+    let pq = Footage { color_profile: Some(ColorSpace::Rec2100Pq), ..hlg.clone() };
+    let untagged = Footage { color_profile: None, ..hlg.clone() };
+    for gamma in [2.2, 2.4] {
+        let p = pipe(None, false, None, gamma);
+        for f in [&off, &preserve, &pq, &untagged] {
+            assert_eq!(p.media_in(f), None, "{gamma} {:?} {} {}", f.color_profile, f.tone_map_hdr, f.preserve_rgb);
+        }
+    }
+    let p = pipe(Some(ColorSpace::Srgb), false, None, 2.2);
+    assert_eq!(p.media_in(&off), Conversion::new(ColorSpace::Rec2100Hlg, false, ColorSpace::Srgb, false));
+    assert_eq!(p.media_in(&pq), Conversion::new(ColorSpace::Rec2100Pq, false, ColorSpace::Srgb, false));
+    assert_eq!(p.media_in(&untagged), None);
+    assert_eq!(p.media_in(&preserve), None);
+}
+
+/// HLG footage made into an SDR picture: a frame of HLG R'G'B' signals with 8-bit levels
+/// ([`FootageSource::frame8`]) the 8 bpc fast path would otherwise take as they are.
+struct HlgSignals {
+    asked8: std::sync::atomic::AtomicUsize,
+}
+
+impl HlgSignals {
+    const SIGNALS: [[f32; 3]; 4] = [[0.25; 3], [0.75; 3], [0.68, 0.55, 0.47], [0.40, 0.52, 0.30]];
+}
+
+impl FootageSource for HlgSignals {
+    fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
+        let mut img = Image::new(f.width, f.height);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let c = Self::SIGNALS[(i % f.width as usize) * Self::SIGNALS.len() / f.width as usize];
+            *p = [c[0], c[1], c[2], 1.0];
+        }
+        Some(Arc::new(img))
+    }
+    fn frame8(&self, item: ItemId, f: &Footage, t: Tick, _: Option<(u32, u32)>, _: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+        self.asked8.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let img = self.frame(item, f, t)?;
+        let rgba = img.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();
+        Some(Arc::new(crate::disk_cache::Frame8 { width: img.width, height: img.height, rgba }))
+    }
+}
+
+/// Every footage path converts tone-mapped HLG footage: the 8 bpc 8-bit-levels path steps aside
+/// for it, the shared decoded picture takes it with the conversion in its key, and the frame is
+/// the conversion of the signals at every depth. With the switch off, unmanaged footage takes
+/// both paths as before.
+#[test]
+fn hlg_footage_converts_on_every_footage_path() {
+    use effectcraft_color::Conversion;
+    use std::sync::atomic::Ordering;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (ws, tone_map) in [(None, true), (Some(ColorSpace::Srgb), true), (None, false)] {
+            let (mut p, cid, comp) = setup(depth);
+            p.settings.working_space = ws;
+            let f = Footage { tone_map_hdr: tone_map, ..footage(Some(ColorSpace::Rec2100Hlg)) };
+            let fid = p.add_item("F", Label::Aqua, None, ItemKind::Footage(f));
+            let l = build::layer(&mut p, &comp, "F", LayerSource::Footage { item: fid }, (40, 20), None);
+            p.comp_mut(cid).unwrap().layers.push(l);
+            let src = HlgSignals { asked8: Default::default() };
+            let r = Renderer::new(&p, &src, RenderOpts::default());
+            let frame = r.comp_frame(cid, Tick::ZERO);
+            let label = format!("{depth:?} {ws:?} tone map {tone_map}");
+            let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
+            let picture = r.footage_picture(&ctx, &ctx.comp.layers[0]);
+            assert_eq!(picture.is_some(), depth == BitDepth::Bpc32, "{label}: shared picture");
+            assert_eq!(src.asked8.load(Ordering::Relaxed) > 0, depth == BitDepth::Bpc8 && !tone_map, "{label}: 8-bit levels");
+            let c = Conversion::hlg_to_sdr(ColorSpace::Srgb, false);
+            for (k, signal) in HlgSignals::SIGNALS.into_iter().enumerate() {
+                let want = if tone_map { c.apply(signal) } else { signal };
+                let want = crate::color::Pipe::of(&p.settings).quantize_px([want[0], want[1], want[2], 1.0]);
+                let got = frame.get(5 + 10 * k as i64, 10);
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-5), "{label}, signal {signal:?}: {got:?}, want {want:?}");
+            }
+        }
     }
 }

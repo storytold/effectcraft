@@ -23,7 +23,7 @@ fn flt_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 // util::unpremul's colour.
 fn flt_unpremul(p: vec4<f32>) -> vec3<f32> {
     if (p.w > 1e-6) {
-        return p.xyz / p.w;
+        return unpremul_rgb(p.xyz, p.w);
     }
     return vec3<f32>(0.0);
 }

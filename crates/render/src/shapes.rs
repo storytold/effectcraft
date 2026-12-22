@@ -6,7 +6,8 @@
 //!   same group, including the paths of nested groups;
 //! - paint items (fills, strokes, gradient fills/strokes) paint the paths above them, *as modified
 //!   by every operator in the stack* — a Trim Paths below a Stroke still trims it;
-//! - items higher in the list draw on top;
+//! - items higher in the list draw on top, unless a paint's Composite override places it
+//!   above previous paints in its own group;
 //! - surface items (Front, Bevel, Side, Back) colour those surfaces of the Advanced 3D
 //!   extrusion of every paint in their group and its nested groups (the innermost wins).
 
@@ -60,9 +61,22 @@ struct Draw {
     /// Front / Bevel / Side / Back colours of the paint's extrusion (Advanced 3D).
     surfaces: SurfaceColors,
     /// Paint item of the contents group this draw was collected in (as opposed to one bubbled up
-    /// from a nested group). Merge Paths drops only these paints above it (#1174); a group's own
-    /// fill or stroke keeps rendering inside the group.
+    /// from a nested group). A Merge Paths saved before #2175 (Keep Group Paint on) drops only
+    /// these paints above it, as the renderer did then (#1174).
     local: bool,
+    /// Top-level Contents group which owns this paint, when collected under a shape group.
+    group: Option<u64>,
+}
+
+fn push_paint(draws: &mut Vec<Draw>, draw: Draw, above: bool) {
+    // Only previous paints owned by this group are overridden. A nested group's
+    // paint is not a previous local paint; keep existing draws in relative order,
+    // including when a nested group separates two local paints.
+    if above && let Some(index) = draws.iter().position(|d| d.local) {
+        draws.insert(index, draw);
+    } else {
+        draws.push(draw);
+    }
 }
 
 /// Straight RGB colours of an extrusion's surfaces, by [`effectcraft_model::extrude::Surface`]
@@ -312,7 +326,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
             "fill" => {
                 let mut c = ctx.color(layer, g, "color");
                 c[3] = 1.0;
-                draws.push(Draw {
+                let draw = Draw {
                     paint: Paint::Fill { color: c, rule: rule(ctx, layer, g) },
                     slots: live.clone(),
                     xf: Mat3::IDENTITY,
@@ -320,13 +334,15 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
-                });
+                    group: None,
+                };
+                push_paint(&mut draws, draw, ctx.e(layer, g, "composite") == 1);
             }
             "stroke" => {
                 let mut c = ctx.color(layer, g, "color");
                 c[3] = 1.0;
                 let style = stroke_style(ctx, layer, g);
-                draws.push(Draw {
+                let draw = Draw {
                     paint: Paint::Stroke { color: c, style },
                     slots: live.clone(),
                     xf: Mat3::IDENTITY,
@@ -334,7 +350,9 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
-                });
+                    group: None,
+                };
+                push_paint(&mut draws, draw, ctx.e(layer, g, "composite") == 1);
             }
             "gfill" | "gstroke" => {
                 let gr = match ctx.group_value(layer, g, "colors") {
@@ -342,7 +360,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     _ => Gradient::default(),
                 };
                 let stroke = (g.match_id == "gstroke").then(|| stroke_style(ctx, layer, g));
-                draws.push(Draw {
+                let draw = Draw {
                     paint: Paint::Gradient {
                         g: gr,
                         radial: ctx.e(layer, g, "type") == 1,
@@ -358,7 +376,9 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
-                });
+                    group: None,
+                };
+                push_paint(&mut draws, draw, g.match_id == "gstroke" && ctx.e(layer, g, "composite") == 1);
             }
             "trim" => {
                 let (s, e, o) = (ctx.f(layer, g, "start", 0.0), ctx.f(layer, g, "end", 100.0), ctx.f(layer, g, "offset", 0.0));
@@ -417,10 +437,17 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                 let input: Vec<BezPath> = live.iter().map(|&i| arena[i].clone()).collect();
                 arena.push(ops::merge(&input, mode));
                 live = vec![arena.len() - 1];
-                // As in After Effects, fills and strokes above a Merge Paths in its group are not
-                // rendered: the merged path is painted by the paint items below it. Paint inside
-                // groups above the merge still renders — it belongs to those groups (#1174).
-                draws.retain(|d| !d.local);
+                // As in After Effects, the merged path replaces its inputs and only the paint items
+                // below it paint it: every draw so far paints inputs of this merge, in its own group
+                // or in the groups above it, so none of them renders (#2175). A Merge Paths saved
+                // before that (Keep Group Paint on, or no such property) keeps the paint inside the
+                // groups above it, so saved artwork renders as it did (#1174).
+                let keep_groups = ctx.group_value(layer, g, effectcraft_project::build::MERGE_KEEP_GROUP_PAINT).is_none_or(|v| v.as_bool());
+                if keep_groups {
+                    draws.retain(|d| !d.local);
+                } else {
+                    draws.clear();
+                }
             }
             "group" => {
                 let Some(inner) = g.sub("contents") else { continue };
@@ -433,6 +460,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     d.xf = m * d.xf;
                     d.opacity *= op;
                     d.local = false;
+                    d.group = Some(g.uid);
                     draws.push(d);
                 }
                 live.extend(cl);
@@ -664,6 +692,35 @@ fn stroke_reach(style: &StrokeStyle, paths: &[BezPath]) -> f64 {
     if joins { style.miter.max(cap) } else { cap }
 }
 
+/// Top-level shape group painted at a point in layer coordinates. Sample one pixel using the
+/// same transformed paths, paint order, fill rules and stroke geometry as the renderer.
+pub fn group_at(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, p: [f64; 2]) -> Option<u64> {
+    if contents.groups().filter(|g| g.enabled && g.match_id == "group").take(2).count() < 2 {
+        return None;
+    }
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    let sample = Mat3::translate(vec2(0.5 - p[0], 0.5 - p[1]));
+    let pixel = PxRect { x0: 0, y0: 0, w: 1, h: 1 };
+    let point = kurbo::Point::new(p[0], p[1]);
+    let draw = draws.iter().filter(|d| d.opacity > 0.0).find(|d| {
+        let paths: Vec<_> = d.slots.iter().map(|&i| arena[i].clone()).filter(|path| !path.elements().is_empty()).collect();
+        if draw_bounds(d, &paths).is_none_or(|b| !b.contains(point)) {
+            return false;
+        }
+        let alpha = match &d.paint {
+            Paint::Fill { color, .. } | Paint::Stroke { color, .. } => color[3],
+            Paint::Gradient { g, radial, start, end, highlight, .. } => {
+                let at = d.xf.inverse().unwrap_or(Mat3::IDENTITY).apply(vec2(p[0], p[1]));
+                let ramp = GradientRamp::new(*radial, *start, *end, *highlight);
+                g.sample(ramp.t(at.x, at.y))[3]
+            }
+        };
+        alpha > 0.0 && draw_coverage(d, &paths, &sample, pixel).data.first().is_some_and(|&coverage| coverage > 0.0)
+    })?;
+    draw.group
+}
+
 /// Local-space visual bounds of a draw, as After Effects' layer bounds (`sourceRectAtTime` with
 /// extents): the path bounds, plus half the stroke width for strokes. No anti-aliasing or miter
 /// padding, so snapping and Align put edges exactly together (#352).
@@ -750,27 +807,6 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, cli
 #[cfg(test)]
 mod tests;
 
-/// The filled outlines of a shape layer in layer space with their straight colours (gradient
-/// fills: the colour half way along), without strokes (see [`extrusion_outlines`]).
-pub fn fill_outlines(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Vec<(Vec<BezPath>, [f32; 4])> {
-    let mut arena = Vec::new();
-    let (draws, _) = collect(ctx, layer, contents, &mut arena);
-    draws
-        .iter()
-        .rev()
-        .filter(|d| d.opacity > 0.0)
-        .filter_map(|d| {
-            let c = match &d.paint {
-                Paint::Fill { color, .. } => *color,
-                Paint::Gradient { g, stroke: None, .. } => g.sample(0.5),
-                _ => return None,
-            };
-            let paths: Vec<BezPath> = d.slots.iter().map(|&i| arena[i].clone()).filter(|p| !p.elements().is_empty()).collect();
-            (!paths.is_empty()).then_some((paths, [c[0], c[1], c[2], c[3] * d.opacity]))
-        })
-        .collect()
-}
-
 /// The painted regions of a shape layer for Advanced 3D extrusion, bottom paint first: fills
 /// (gradient fills: the colour half way along) and strokes, each stroke turned into the region
 /// it covers (outline of the stroke with its width, joins, caps and dashes, overlaps resolved),
@@ -803,6 +839,21 @@ pub fn stroke_region(paths: &[BezPath], style: &StrokeStyle) -> Option<BezPath> 
     let o = effectcraft_path::stroke_outline(paths, style, 1.0)?;
     let r = effectcraft_path::boolean::normalize(&o, FillRule::NonZero);
     (!r.elements().is_empty()).then_some(r)
+}
+
+/// The same painted source bounds used by `render_in`, including stroke/AA padding,
+/// without allocating or painting pixels. Cache-key sampling only needs this geometry.
+pub(crate) fn raster_bounds(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Option<kurbo::Rect> {
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    draws
+        .iter()
+        .filter(|draw| draw.opacity > 0.0)
+        .filter_map(|draw| {
+            let paths: Vec<BezPath> = draw.slots.iter().filter_map(|&i| arena.get(i).cloned()).filter(|path| !path.elements().is_empty()).collect();
+            draw_bounds(draw, &paths)
+        })
+        .reduce(|a, b| a.union(b))
 }
 
 /// Layer-space visual bounds of a shape layer's painted contents (half the stroke width

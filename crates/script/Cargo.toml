@@ -25,6 +25,7 @@ web-time = { workspace = true }
 boa_engine = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+effectcraft-aep = { workspace = true }
 effectcraft-expr = { workspace = true }
 effectcraft-psd = { workspace = true }
 

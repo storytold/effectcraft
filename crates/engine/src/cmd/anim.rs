@@ -6,8 +6,8 @@ use effectcraft_project::{ItemId, LayerId, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::prop::{KeyTimeBase, key_time, key_timing, prop_ref};
-use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, str_p, time_p};
+use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
+use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, resolve_effect_path, str_p, time_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
 fn has_key_clip(s: &Session) -> std::result::Result<(), String> {
@@ -42,7 +42,7 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
         for k in &mut keys {
             k.time = l.comp_time(k.time) - earliest;
         }
-        clip.push(KeyClip { layer: lid, path, keys });
+        clip.push(KeyClip { layer: lid, path, keys, mirrored: false });
     }
     let n: usize = clip.iter().map(|c| c.keys.len()).sum();
     s.state.keyframe_text = crate::keyframe_text::text(&s.project, comp, &s.state.selected_keys, &[]);
@@ -54,6 +54,17 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
 /// Values of the same kind (and dimensionality) can receive each other's keys.
 fn compatible(a: &Property, b: &effectcraft_keyframe::Value) -> bool {
     a.value.kind_name() == b.kind_name() && a.value.components().len() == b.components().len()
+}
+
+/// A copied value (keyframe or unanimated property) shaped for the property `target` it is pasted
+/// into. A copied Source Text keeps its whole document, characters and style, as in After Effects
+/// (#3901): its JSON form is the characters only, so going through it would take the font, size
+/// and colours from the target's current value. Every other kind goes through the JSON form.
+pub(super) fn pasted_value(target: &KValue, copied: &KValue) -> Option<KValue> {
+    match (target, copied) {
+        (KValue::Text(_), KValue::Text(_)) => Some(copied.clone()),
+        _ => target.coerce_json(&copied.to_json()),
+    }
 }
 
 pub(crate) fn locked_selection(comp: &effectcraft_project::Comp, selected: &[KeyRef]) -> Vec<KeyRef> {
@@ -75,15 +86,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp));
+    let t = time_p(s, p, Some(comp))?;
     let (_, mut targets) = layers_p(s, p)?;
     if targets.is_empty() {
         targets = clip.iter().map(|c| c.layer).collect();
         targets.dedup();
     }
-    let explicit = p.get("prop").and_then(Value::as_u64).or_else(|| {
+    let explicit = uint_p(p, "prop")?.or_else(|| {
         let path = str_p(p, "path")?;
-        comp.layer(*targets.first()?)?.props.prop(path).map(|pr| pr.uid)
+        let l = comp.layer(*targets.first()?)?;
+        l.props.prop(&resolve_effect_path(l, path)).map(|pr| pr.uid)
     });
     // Keys copied from several layers, pasted onto as many layers: the first copied layer's keys
     // go to the first target and so on (else every target gets every copied property).
@@ -108,9 +120,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     .or_else(|| {
                         s.state.selected_props.iter().filter(|(sl, _)| sl == lid).filter_map(|(_, u)| l.props.find(*u)).find(|pr| compatible(pr, sample))
                     })
-                    .or_else(|| l.props.prop(&c.path))
+                    .or_else(|| l.props.prop(&resolve_effect_path(l, &c.path)))
             } else {
-                l.props.prop(&c.path)
+                // Effect properties (Puppet pins...) are found through the effect's uid: the dots in a match id
+                // like `ec.distort.puppet` would otherwise cut the path apart.
+                l.props.prop(&resolve_effect_path(l, &c.path))
             };
             if let Some(pr) = target.filter(|pr| compatible(pr, sample) && !pr.static_only) {
                 plan.push((*lid, pr.uid, ci));
@@ -131,8 +145,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             for (k, lt) in clip[*ci].keys.iter().zip(times) {
                 let mut k = k.clone();
                 k.time = lt;
-                if let Some(v) = pr.value.coerce_json(&k.value.to_json()) {
+                if let Some(v) = pasted_value(&pr.value, &k.value) {
                     k.value = v;
+                }
+                // Paste Reversed Keyframes: the sign of the speeds follows the property pasted into.
+                if clip[*ci].mirrored {
+                    effectcraft_keyframe::flip_ease_speeds(&mut k, eases_along_arc(pr));
                 }
                 if pr.hold_only {
                     k = k.hold();
@@ -157,11 +175,12 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
     let (cid, targets) = layers_p(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let motion = |pr: &Property| pr.spatial && !pr.static_only && matches!(pr.value, KValue::Vec2(_) | KValue::Vec3(_));
+    let prop = uint_p(p, "prop")?;
     let explicit = targets.first().and_then(|lid| {
         let l = comp.layer(*lid)?;
-        let pr = match p.get("prop").and_then(Value::as_u64) {
+        let pr = match prop {
             Some(u) => l.props.find(u),
-            None => l.props.prop(str_p(p, "path")?),
+            None => l.props.prop(&resolve_effect_path(l, str_p(p, "path")?)),
         }?;
         Some((*lid, pr))
     });
@@ -183,7 +202,7 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
 /// vertices are pasted as they are (layer-space numbers, not converted to the target's space).
 pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, LayerId, Uid), path: &ShapePath) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp));
+    let t = time_p(s, p, Some(comp))?;
     let target = comp.layer(lid).ok_or(EngineError::NoComp)?;
     if target.switches.locked {
         return Err(bad("keys.paste", "the target layer is locked"));
@@ -242,9 +261,10 @@ pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, L
 /// Select every keyframe of the selected properties, or of the given / selected layers.
 fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, mut layers) = layers_p(s, p)?;
+    let visible = super::visible_p(p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let mut sel = vec![];
-    if let Some(visible) = super::visible_p(p) {
+    if let Some(visible) = visible {
         // Ctrl+Alt+A in the Timeline: every key it shows (its revealed properties).
         for (lid, uid) in visible {
             if let Some(pr) = comp.layer(lid).and_then(|l| l.props.find(uid)) {
@@ -302,7 +322,7 @@ fn select_related(s: &mut Session, which: &str) -> Result<Value> {
 
 /// Move the selected keys by whole frames (Alt+→ / Alt+←, Shift for 10 frames).
 fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
-    let frames = p.get("frames").and_then(Value::as_i64).ok_or_else(|| bad("keys.nudge", "missing `frames`"))?;
+    let frames = int_p(p, "frames")?.ok_or_else(|| bad("keys.nudge", "missing `frames`"))?;
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let d = Tick(comp.frame_duration().0.saturating_mul(frames));
     super::prop::shift_keys(s, "Nudge Keyframes", merge_p(p), d)
@@ -365,7 +385,7 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         Some("out") => true,
         _ => return Err(bad("keys.setEase", "`side` must be in or out")),
     };
-    let dim = p.get("dim").and_then(Value::as_u64).map(|d| d as usize);
+    let dim = uint_fit::<usize>(p, "dim")?;
     let speed = f_p(p, "speed");
     let influence = f_p(p, "influence").map(|v| (v / 100.0).clamp(0.001, 1.0));
     s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
@@ -450,13 +470,17 @@ fn interp_name(i: Interp) -> &'static str {
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let refs: Vec<KeyRef> = match p.get("keys") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|k| {
-                let l = super::resolve_layer(comp, k.get("layer")?)?;
-                Some(KeyRef { layer: l, prop: k.get("prop")?.as_u64()?, time: Tick::from_seconds_f64(k.get("time")?.as_f64()?) })
-            })
-            .collect(),
+        Some(Value::Array(a)) => {
+            let mut refs = Vec::with_capacity(a.len());
+            for k in a {
+                let layer = k.get("layer").ok_or_else(|| bad("keys.info", format!("{k}: missing `layer`")))?;
+                let layer = super::resolve_layer(comp, layer).ok_or_else(|| bad("keys.info", format!("{k}: no layer {layer}")))?;
+                let prop = uint_of(k.get("prop"), "prop")?.ok_or_else(|| bad("keys.info", format!("{k}: missing `prop` (a uid)")))?;
+                let time = k.get("time").and_then(Value::as_f64).ok_or_else(|| bad("keys.info", format!("{k}: `time` must be a number of seconds")))?;
+                refs.push(KeyRef { layer, prop, time: Tick::from_seconds_f64(time) });
+            }
+            refs
+        }
         _ => s.state.selected_keys.clone(),
     };
     let mut out = vec![];
@@ -498,13 +522,19 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         };
         out.push(json!({
             "layer": l.id.0, "prop": pr.uid, "name": pr.name, "path": l.props.match_path_of(pr.uid),
-            "time": k.time.seconds(), "compTime": l.comp_time(k.time).seconds(), "value": k.value.to_json(),
+            "time": k.time.seconds(), "compTime": key_comp_time(l, k.time).seconds(), "value": k.value.to_json(),
             "in": interp_name(k.in_interp), "out": interp_name(k.out_interp), "temporal": temporal,
             "autoBezier": k.auto_bezier, "continuous": k.continuous, "roving": k.roving, "spatial": spatial_kind,
             "dims": dims, "units": units(pr), "inEase": side(false), "outEase": side(true),
         }));
     }
     Ok(json!(out))
+}
+
+/// Whether the property's 2D/3D eases are speeds along a motion path or a rotation arc: spatial
+/// properties, and 3D Orientation, which `Property::value_at` routes to the shortest-arc slerp.
+pub(super) fn eases_along_arc(pr: &Property) -> bool {
+    pr.spatial || (pr.match_id == "orientation" && matches!(pr.value, KValue::Vec3(_)))
 }
 
 /// Keyframe Assistant ▸ Time-Reverse Keyframes: mirror the selected keys of each property.
@@ -527,7 +557,7 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
             }
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut picked, rest): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
-            effectcraft_keyframe::time_reverse(&mut picked);
+            effectcraft_keyframe::time_reverse(&mut picked, eases_along_arc(pr));
             new_sel.extend(picked.iter().map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));
             pr.keys = rest;
             for k in picked {

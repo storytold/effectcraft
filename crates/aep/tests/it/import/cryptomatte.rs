@@ -3,6 +3,7 @@
 //! Matte Only. The effect is built into the committed `synthetic.aep` in place of its Glow, in
 //! the layout docs/aep-format.md 3.7 describes (made-up layer names and ID hashes).
 
+use crate::import::helpers::{find_glow_template, record};
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{Body, Chunk, ParamKind, Project as AepProject, parse, write};
 use effectcraft_keyframe::Value;
@@ -42,25 +43,6 @@ fn nested(id: [u8; 4], children: Vec<Chunk<'static>>) -> Chunk<'static> {
 
 /// The plug-in's Output items in the order After Effects 2026 stores them (1400).
 const OUTPUT: &[&str] = &["Colors", "Matted Colors", "Matted RGBA", "Matte Only"];
-
-/// A static value record holding `v` in state `tdsb` (1 written, 3 the default state), after the
-/// one After Effects wrote for Glow's A & B Midpoint (its header; without the expression).
-fn record(template: &Chunk<'_>, tdsb: u32, v: f64) -> Chunk<'static> {
-    let mut kids = Vec::new();
-    for c in template.children() {
-        match &c.body {
-            Body::Data(_) if c.id == *b"tdsb" => kids.push(Chunk::data(*b"tdsb", tdsb.to_be_bytes().to_vec())),
-            Body::Data(d) if c.id == *b"tdb4" => kids.push(Chunk::data(c.id, d.to_vec())),
-            Body::Data(_) if c.id == *b"cdat" => {
-                let mut d = vec![0u8; 40];
-                d[..8].copy_from_slice(&v.to_be_bytes());
-                kids.push(Chunk::data(*b"cdat", d));
-            }
-            _ => {}
-        }
-    }
-    Chunk::list(*b"tdbs", kids)
-}
 
 /// The plug-in's Settings data: `cry1`, 28 bytes not read, the layer name in 64 bytes, a `u32` 1,
 /// a `u32` not read, the text's length with its NUL, a `u32` not read, a zero byte, the text.
@@ -133,21 +115,6 @@ fn sspc(c: &Crypto, template: &Chunk<'_>, own: bool) -> Chunk<'static> {
         values.push(record(template, tdsb, if on { 1.0 } else { 0.0 }));
     }
     Chunk::list(*b"sspc", vec![nested(*b"fnam", vec![utf8("Cryptomatte")]), Chunk::list(*b"parT", part), Chunk::list(*b"tdgp", values)])
-}
-
-fn find_glow_template<'a>(chunks: &'a [Chunk<'a>]) -> Option<Chunk<'a>> {
-    for c in chunks {
-        let kids = c.children();
-        if let Some(at) = kids.iter().position(|k| k.is(b"tdmn") && k.bytes().is_some_and(|b| b.starts_with(b"ADBE Glo2-0011\0")))
-            && let Some(record) = kids.get(at + 1).filter(|k| k.is_list(b"tdbs"))
-        {
-            return Some(record.clone());
-        }
-        if let Some(t) = find_glow_template(kids) {
-            return Some(t);
-        }
-    }
-    None
 }
 
 /// Puts `c` in place of the Glow effect (the instance in the effect parade and the project's

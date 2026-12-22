@@ -2,7 +2,7 @@
 //!
 //! Mocha's own clipboard / export formats are not publicly specified, so the effect reads shape
 //! data in a small documented JSON format of ours (in the hidden `shapeData` parameter, either the
-//! JSON itself or a path to a `.json` file), which converters or agents can produce:
+//! JSON itself or a path to a `.json` file of at most 16 MB), which converters or agents can produce:
 //!
 //! ```json
 //! {"shapes": [{"name": "Shape 1", "closed": true, "inverted": false, "feather": 2.0,
@@ -17,6 +17,7 @@
 //! or Color Shape Cutout (shape colour inside the matte only).
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use effectcraft_keyframe::Value;
@@ -96,6 +97,25 @@ pub fn parse_shapes(text: &str) -> Option<Vec<MochaShape>> {
     Some(out)
 }
 
+/// Largest shape file read from a path; anything bigger is ignored.
+const MAX_SHAPE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads a shape file only if it is a regular file (not a directory, FIFO or device) of at most `limit` bytes.
+/// The type is checked before opening, because opening a FIFO blocks until a writer appears.
+fn read_capped(path: &str, limit: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > limit {
+        return None;
+    }
+    Some(text)
+}
+
 type ShapeCache = Mutex<HashMap<String, Option<Arc<Vec<MochaShape>>>>>;
 
 fn load(src: &str) -> Option<Arc<Vec<MochaShape>>> {
@@ -109,7 +129,7 @@ fn load(src: &str) -> Option<Arc<Vec<MochaShape>>> {
         return v;
     }
     let parsed =
-        if s.starts_with('{') || s.starts_with('[') { parse_shapes(s) } else { std::fs::read_to_string(s).ok().and_then(|t| parse_shapes(&t)) }.map(Arc::new);
+        if s.starts_with('{') || s.starts_with('[') { parse_shapes(s) } else { read_capped(s, MAX_SHAPE_BYTES).and_then(|t| parse_shapes(&t)) }.map(Arc::new);
     if let Ok(mut c) = cache.lock() {
         if c.len() > 64 {
             c.clear();
@@ -209,6 +229,19 @@ mod tests {
 
     const DATA: &str = r#"{"shapes":[{"name":"S","closed":true,"points":[[2,2],[10,2],[10,10],[2,10]],
         "frames":[{"time":0,"points":[[2,2],[10,2],[10,10],[2,10]]},{"time":1,"points":[[12,2],[20,2],[20,10],[12,10]]}]}]}"#;
+
+    #[test]
+    fn shape_file_must_be_a_small_regular_file() {
+        let dir = std::env::temp_dir().join(format!("ec_mocha_shape_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shapes.json");
+        std::fs::write(&file, DATA).unwrap();
+        let path = file.to_str().unwrap();
+        assert!(read_capped(path, MAX_SHAPE_BYTES).is_some());
+        assert!(read_capped(path, 10).is_none());
+        assert!(read_capped(dir.to_str().unwrap(), MAX_SHAPE_BYTES).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn parses_and_interpolates() {

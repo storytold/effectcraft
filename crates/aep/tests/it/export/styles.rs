@@ -53,7 +53,7 @@ fn stored_group(bytes: &[u8]) -> Vec<u8> {
             {
                 // As far as the exporter writes records (`decoded`).
                 let mut f2 = effectcraft_aep::AepFile {
-                    chunks: vec![crate::export::helpers::decoded(&g.chunk().clone().into_owned())],
+                    chunks: vec![crate::export::helpers::decoded(&g.chunk().to_chunk().into_owned())],
                     trailer: std::borrow::Cow::Owned(vec![]),
                 };
                 f2.trailer = std::borrow::Cow::Owned(vec![]);
@@ -110,6 +110,7 @@ fn a_style_made_here_is_written_with_after_effects_defaults_in_mind() {
         st::add_style(l, &mut ids, "stroke", &gl, true);
         let g = l.props.sub_mut(GROUP).expect("styles");
         let ds = g.sub_mut("dropShadow").expect("ds");
+        ds.get_mut("useGlobalLight").expect("use global light").value = Value::Bool(true);
         ds.get_mut("opacity").expect("opacity").keys = vec![key(0.0, Value::Scalar(100.0)), key(2.0, Value::Scalar(20.0))];
         ds.get_mut("color").expect("color").expr = Some(Expression { text: "[1, 0, 0, 1]".into(), enabled: true });
         let stroke = g.sub_mut("stroke").expect("stroke");
@@ -124,7 +125,7 @@ fn a_style_made_here_is_written_with_after_effects_defaults_in_mind() {
     assert!(losses.is_empty(), "{losses:?}");
     let (a, b) = (layer(&p, "S"), layer(&q, "S"));
     assert_eq!(values(a.props.sub(GROUP).expect("styles")), values(b.props.sub(GROUP).expect("styles")));
-    // EffectCraft's Use Global Light default (on) differs from After Effects' (off): written.
+    // Use Global Light on differs from After Effects' default (off): written.
     assert_eq!(b.props.sub(GROUP).and_then(|g| g.sub("dropShadow")).and_then(|g| g.get("useGlobalLight")).map(|p| p.value.clone()), Some(Value::Bool(true)));
     assert_eq!(q.comps().next().expect("comp").1.global_light.angle.value, Value::Scalar(60.0));
 }

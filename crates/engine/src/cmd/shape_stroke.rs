@@ -10,8 +10,8 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::layer::color_p;
-use super::shape_tool::{self, PaintKind};
-use super::{CommandSpec, bad, f_p, has_layers, layer_mut, layer_p, layers_p, merge_p};
+use super::shape_tool::{self, PaintKind, ShapeTool};
+use super::{CommandSpec, bad, f_p, has_layers, layer_mut, layer_p, layers_p, merge_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn is_stroke(g: &PropGroup) -> bool {
@@ -23,7 +23,7 @@ fn is_stroke(g: &PropGroup) -> bool {
 fn stroke_ref(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
     let (cid, lid) = layer_p(s, p, cmd)?;
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
-    if let Some(uid) = p.get("prop").and_then(Value::as_u64) {
+    if let Some(uid) = uint_p(p, "prop")? {
         let g = l.props.find_group(uid).ok_or_else(|| bad(cmd, format!("no property group @{uid}")))?;
         if !is_stroke(g) {
             return Err(bad(cmd, format!("`{}` is not a Stroke or Gradient Stroke", g.name)));
@@ -226,6 +226,32 @@ pub fn first_paint(layer: &Layer, lt: Tick) -> (Option<[f64; 4]>, Option<[f64; 4
         });
     }
     (fill, stroke, width)
+}
+
+/// Mirrors `layer`'s Fill, Stroke and Stroke Width at layer time `lt` into the shape tool (what
+/// the toolbar shows for a selected shape layer). A layer without a path item, such as a new
+/// empty shape layer, has no paint to show: the tool keeps its own, so Fill and Stroke can be set
+/// before the first shape is drawn into it.
+pub fn sync_tool_paint(tool: &mut ShapeTool, layer: &Layer, lt: Tick) {
+    let mut has_path = false;
+    if let Some(c) = layer.props.sub("contents") {
+        walk_groups(c, &mut |g| has_path |= PATHS.contains(&g.match_id.as_str()));
+    }
+    if !has_path {
+        return;
+    }
+    let (fill, stroke, width) = first_paint(layer, lt);
+    let (fill_kind, stroke_kind) = first_paint_kinds(layer, lt);
+    let rgb = |c: [f64; 4]| [c[0] as f32, c[1] as f32, c[2] as f32];
+    tool.fill.kind = fill_kind;
+    tool.stroke.kind = stroke_kind;
+    if let Some(c) = fill {
+        tool.fill.color = rgb(c);
+    }
+    if let Some(c) = stroke {
+        tool.stroke.color = rgb(c);
+    }
+    tool.stroke_width = width.unwrap_or(0.0);
 }
 
 /// What the toolbar's Fill and Stroke set on the selected shape layers.

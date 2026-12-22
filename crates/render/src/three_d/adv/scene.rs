@@ -15,13 +15,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_texture::srgb_to_linear;
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat4, Vec3, vec3};
 use effectcraft_model::{self as model, Primitive};
 use effectcraft_project::{ItemKind, Layer, LayerSource, LightKind, PrimitiveKind, Property};
 use effectcraft_time::Tick;
 
-use super::shade::srgb_to_linear;
 use crate::three_d::camera::{CameraState, NEAR};
 use crate::three_d::compose::camera_for;
 use crate::three_d::light::{LightState, Material as ClassicMaterial};
@@ -1069,8 +1069,8 @@ pub(crate) fn build(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)
     build_at(r, ctx, None, run, out)
 }
 
-/// Whether a layer's motion is blurred (the renderer's gate: Motion Blur switch, comp setting,
-/// render option and the precomp layers above).
+/// Whether a layer's motion is blurred (the renderer's gate: Motion Blur switch, the comp's
+/// switch in effect and the render option; see `Renderer::mb_on`).
 pub(crate) fn motion_blurred(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> bool {
     r.mb_on(ctx, layer)
 }

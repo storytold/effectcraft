@@ -1,15 +1,15 @@
 //! Layer menu: quality / sampling / frame blending, switches, transform dialogs, masks on existing
 //! layers, markers, track matte shortcuts, open/reveal, and Keyframe Assistant ▸ Sequence Layers.
 
-use effectcraft_keyframe::{Keyframe, ShapePath, Value as KV};
+use effectcraft_keyframe::{Interp, Keyframe, ShapePath, Value as KV};
 use effectcraft_project::{FrameBlend, GroupKind, ItemId, LayerId, LayerSource, Marker, MaskMode, MatteKind, Node, Quality, Sampling, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, time_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, time_p, unlocked};
 use crate::{EngineError, Result, Session, cmd};
 
-// ---------------------------------------------------------------- enablement
+// enablement
 
 fn has_masks(s: &Session) -> std::result::Result<(), String> {
     has_layers(s)?;
@@ -50,7 +50,7 @@ fn has_multiple_layers(s: &Session) -> std::result::Result<(), String> {
     if s.state.selected_layers.len() >= 2 { Ok(()) } else { Err("select two or more layers".into()) }
 }
 
-// ---------------------------------------------------------------- quality / sampling / blending
+// quality / sampling / blending
 
 fn quality(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -109,7 +109,7 @@ fn frame_blending(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- switches
+// switches
 
 fn hide_other_video(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -166,8 +166,6 @@ fn expressions(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(json!({"expressions": n}))
 }
-
-// ---------------------------------------------------------------- transform
 
 fn transform_member(prop: &str) -> Option<&'static str> {
     Some(match prop {
@@ -240,11 +238,40 @@ fn set_transform(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// `layer.centerAnchor {layers?}`: move the Anchor Point to the centre of the layer's content and
+/// keep the layer in place on every frame ([`move_anchor`]). Locked layers, and layers whose Anchor
+/// Point, Position, Scale, Rotation or Orientation has an expression or that auto-orient along a
+/// path (or, in 3D, towards the camera), are skipped; an error when no layer is left.
 fn center_anchor(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "layer.centerAnchor";
     let (cid, ids) = layers_p(s, p)?;
-    let ids = super::unlocked(s, cid, ids, "layer.centerAnchor")?;
+    let ids = super::unlocked(s, cid, ids, c)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    // The Position shift follows the keys of Scale, Rotation and Orientation. An expression on one
+    // of them, or Auto-Orient along the path (the renderer turns the layer by the direction of its
+    // Position, which the shift changes) or, on a 3D layer, towards the camera (the turn depends on
+    // where Position puts the layer), moves the layer in a way the keys don't show. An expression on
+    // Anchor Point or Position would override the moved values the command writes, so the layer
+    // would jump (Quick Set Anchor skips those layers too).
+    let driven = |l: &effectcraft_project::Layer| {
+        const WRITTEN: [&str; 5] = ["anchor", "position", "positionX", "positionY", "positionZ"];
+        let expr = l.transform().is_some_and(|tr| TURNING_3D.iter().chain(&WRITTEN).any(|m| tr.get(m).is_some_and(|p| p.has_expression())));
+        let facing = l.is_3d() && l.auto_orient == effectcraft_project::AutoOrient::TowardsCamera;
+        expr || facing || l.auto_orient == effectcraft_project::AutoOrient::AlongPath
+    };
+    let ids: Vec<LayerId> = ids.into_iter().filter(|id| comp.layer(*id).is_some_and(|l| !driven(l))).collect();
+    if ids.is_empty() {
+        return Err(bad(
+            c,
+            "Center Anchor Point works on layers whose Anchor Point, Position, Scale, Rotation and Orientation have no expression and that do not auto-orient along a path or towards the camera",
+        ));
+    }
     move_anchor(s, cid, &ids, "Center Anchor Point", false, |[x0, y0, x1, y1]| [(x0 + x1) / 2.0, (y0 + y1) / 2.0])
 }
+
+/// The transform properties whose keys change the Position shift of an anchor move: the first two
+/// on a 2D layer, all on a 3D one.
+const TURNING_3D: [&str; 5] = ["scale", "rotation", "rotationX", "rotationY", "orientation"];
 
 /// The nine points Quick Set Anchor offers, as `(name, column, row)`: column 0 is the left edge
 /// of the layer's content, 2 the right; row 0 the top, 2 the bottom.
@@ -276,11 +303,12 @@ fn quick_set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = super::unlocked(s, cid, ids, c)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    // The anchor is set at the current time and the Position shift is worked out from the current
-    // Anchor Point, Scale and Rotation, so a layer where any of them changes over time would move
-    // at other frames: it is skipped like a 3D one. So is a layer whose Position is expression-
-    // driven (the expression would override the shifted value and the layer would jump), and one
-    // that orients itself along its path (the renderer adds the path direction to Rotation).
+    // Quick Set Anchor is kept to 2D layers whose Anchor Point, Scale and Rotation don't change
+    // over time, by choice: there the move is one shift of every Position key and adds none
+    // (Center Anchor Point keys Position on every frame where the shift changes). A layer whose
+    // Position is expression-driven is skipped too (the expression would override the shifted
+    // value and the layer would jump), and so is one that orients itself along its path (the
+    // renderer adds the path direction to Rotation).
     let changes = |l: &effectcraft_project::Layer| {
         let Some(tr) = l.transform() else { return false };
         let moving = ["anchor", "scale", "rotation"].iter().any(|m| tr.get(m).is_some_and(|p| p.is_animated() || p.has_expression()));
@@ -298,66 +326,226 @@ fn quick_set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     move_anchor(s, cid, &flat, "Quick Set Anchor", true, |[x0, y0, x1, y1]| [at(x0, x1, col), at(y0, y1, row)])
 }
 
-/// Move each layer's Anchor Point to `target(content bounds)` (layer space) and offset Position
-/// by the matching amount, so the layer stays put over its whole animation. Layers without content
-/// bounds (an empty text or shape layer) are left alone; with `strict` it is an error when none of
-/// the layers has any, so the command does not report success for a no-op.
+/// Move each layer's Anchor Point to `target(content bounds)` (layer space, bounds at the current
+/// time) and offset Position so the layer stays put over its whole animation. Layers without
+/// content bounds (an empty text or shape layer) are left alone; with `strict` it is an error when
+/// none of the layers has any, so the command does not report success for a no-op.
+///
+/// The anchor moves by one layer-space delta at every time: a keyed Anchor Point has every key
+/// moved by it, so its path keeps its shape. Position moves by that delta through the layer's own
+/// scale, rotation and orientation, in its parent's space. When that shift is the same at every key
+/// and frame, every Position key moves by it; otherwise Position is keyed with the shift of each
+/// frame over the span of those keys and its own (one shift can't keep the layer in place while it
+/// turns or scales), thinned to the keys a straight run between neighbours doesn't already give.
+/// Only keys are read: callers skip layers whose Scale, Rotation or Orientation is
+/// expression-driven or that auto-orient along their path (Center Anchor Point also those facing
+/// the camera in 3D, and both those with an expression on Anchor Point or Position).
 fn move_anchor(s: &mut Session, cid: ItemId, ids: &[LayerId], label: &str, strict: bool, target: impl Fn([f64; 4]) -> [f64; 2]) -> Result<Value> {
     let t = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
-    let mut centers = vec![];
+    let mut plans = vec![];
     for lid in ids {
         let Some(l) = comp.layer(*lid) else { continue };
         if let Some(b) = effectcraft_render::content_bounds(&ctx, l) {
-            centers.push((*lid, target(b)));
+            plans.push((*lid, anchor_plan(&ctx, l, target(b))));
         }
     }
-    if strict && centers.is_empty() {
+    if strict && plans.is_empty() {
         return Err(bad("layer.quickSetAnchor", "none of the layers has content to anchor to (empty text or shape layers have no bounds)"));
     }
     s.edit(label, None, |proj, _| {
-        for (lid, c) in &centers {
+        for (lid, plan) in &plans {
             let l = layer_mut(proj, cid, *lid)?;
-            let lt = l.layer_time(t);
             let Some(tr) = l.transform_mut() else { continue };
-            let get = |tr: &effectcraft_project::PropGroup, m: &str, d: [f64; 3]| tr.get(m).map(|p| p.value_at(lt).as_vec3()).unwrap_or(d);
-            let anchor = get(tr, "anchor", [0.0; 3]);
-            let scale = get(tr, "scale", [100.0; 3]);
-            let rot = tr.get("rotation").map(|p| p.value_at(lt).as_f64()).unwrap_or(0.0).to_radians();
-            let (dx, dy) = ((c[0] - anchor[0]) * scale[0] / 100.0, (c[1] - anchor[1]) * scale[1] / 100.0);
-            let (sn, cs) = rot.sin_cos();
-            let shift = [dx * cs - dy * sn, dx * sn + dy * cs];
-            if let Some(a) = tr.get_mut("anchor") {
-                a.set_value_at(lt, KV::Vec3([c[0], c[1], anchor[2]]));
-            }
-            // Shift every key so the layer stays put over its whole animation (X and Y Position
-            // when the dimensions are separated).
-            let offset = |pr: &mut effectcraft_project::Property, f: &dyn Fn(&KV) -> KV| {
-                pr.value = f(&pr.value);
-                for k in &mut pr.keys {
-                    k.value = f(&k.value);
-                }
-            };
-            if tr.get("positionX").is_some() {
-                for (m, d) in [("positionX", shift[0]), ("positionY", shift[1])] {
-                    if let Some(pr) = tr.get_mut(m) {
-                        offset(pr, &|v| KV::Scalar(v.as_f64() + d));
-                    }
-                }
-            } else if let Some(pr) = tr.get_mut("position") {
-                offset(pr, &|v| {
-                    let c = v.as_vec3();
-                    KV::Vec3([c[0] + shift[0], c[1] + shift[1], c[2]])
-                });
+            for (m, value, keys) in plan {
+                let Some(pr) = tr.get_mut(m) else { continue };
+                pr.value = value.clone();
+                pr.keys = keys.clone();
             }
         }
         Ok(())
     })?;
-    Ok(json!({"layers": centers.len()}))
+    Ok(json!({"layers": plans.len()}))
 }
 
-// ---------------------------------------------------------------- masks
+/// One property's new static value and its new keys (all of them; none when it stays unkeyed).
+type PropPlan = (&'static str, KV, Vec<Keyframe>);
+
+/// How far (comp pixels in the parent's space) a frame's Position may be from the straight run
+/// between the keys around it before it gets a key of its own.
+const POSITION_TOLERANCE: f64 = 0.01;
+
+/// What [`move_anchor`] writes for one layer to put its anchor at `c` (layer space), worked out
+/// from the unchanged project so every value is read before any is written.
+fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer, c: [f64; 2]) -> Vec<PropPlan> {
+    let Some(tr) = l.transform() else { return vec![] };
+    let lt = l.layer_time(ctx.time);
+    let mut out = vec![];
+    let anchor = tr.get("anchor").map(|p| p.value_at(lt).as_vec3()).unwrap_or([0.0; 3]);
+    let delta = [c[0] - anchor[0], c[1] - anchor[1], 0.0];
+    if let Some(a) = tr.get("anchor") {
+        let add = |v: &KV| {
+            let v = v.as_vec3();
+            KV::Vec3([v[0] + delta[0], v[1] + delta[1], v[2]])
+        };
+        if a.keys.is_empty() {
+            out.push(("anchor", KV::Vec3([c[0], c[1], anchor[2]]), vec![]));
+        } else {
+            out.push(("anchor", add(&a.value), a.keys.iter().map(|k| Keyframe { value: add(&k.value), ..k.clone() }).collect()));
+        }
+    }
+    // The shift at comp time `t`: the delta through the layer's own transform (with its pixel
+    // aspect, as the renderer applies it), which lands in the parent's space like Position.
+    let par = ctx.par_ratio(l);
+    let shift = |t: Tick| {
+        let v = ctx.at(t).local_matrix(l).apply_vec(effectcraft_geom::Vec3::from([delta[0] * par, delta[1], delta[2]]));
+        [v.x, v.y, v.z]
+    };
+    let members: Vec<(&'static str, Option<usize>)> = if tr.get("positionX").is_some() {
+        // Z Position only counts on a 3D layer.
+        let dims = if l.is_3d() { 3 } else { 2 };
+        [("positionX", 0), ("positionY", 1), ("positionZ", 2)].into_iter().take(dims).filter(|(m, _)| tr.get(m).is_some()).map(|(m, i)| (m, Some(i))).collect()
+    } else {
+        vec![("position", None)]
+    };
+    let moved = |v: &KV, d: [f64; 3], i: Option<usize>| match i {
+        Some(i) => KV::Scalar(v.as_f64() + d[i]),
+        None => {
+            let p = v.as_vec3();
+            KV::Vec3([p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+        }
+    };
+    let turning = if l.is_3d() { &TURNING_3D[..] } else { &TURNING_3D[..2] };
+    let key_times = |ms: &[&str]| -> Vec<Tick> { ms.iter().filter_map(|m| tr.get(m)).flat_map(|p| p.keys.iter().map(|k| k.time)).collect() };
+    let now = shift(ctx.time);
+    let constant = |out: &mut Vec<PropPlan>| {
+        // The same shift at every time: move the static value and every key by it.
+        for &(m, i) in &members {
+            let Some(pr) = tr.get(m) else { continue };
+            out.push((m, moved(&pr.value, now, i), pr.keys.iter().map(|k| Keyframe { value: moved(&k.value, now, i), ..k.clone() }).collect()));
+        }
+    };
+    let changing = key_times(turning);
+    if changing.is_empty() {
+        constant(&mut out);
+        return out;
+    }
+    // The shift may change with time: sample it on Position's own key times, those of the
+    // transform keys and every comp frame between the first and the last of them.
+    let names: Vec<&str> = members.iter().map(|(m, _)| *m).collect();
+    let own = key_times(&names);
+    let mut times = changing;
+    times.extend(&own);
+    let (lo, hi) = (times.iter().min().copied().unwrap_or(lt), times.iter().max().copied().unwrap_or(lt));
+    let (a, b) = (l.comp_time(lo), l.comp_time(hi));
+    let (a, b) = (a.min(b), a.max(b));
+    // The comp tick whose layer time is `k` exactly, so a Hold key at `k` is not read a tick early
+    // under a fractional stretch.
+    let at_key = |k: Tick| {
+        let c = l.comp_time(k);
+        [c, c + Tick(1), c - Tick(1)].into_iter().find(|&c| l.layer_time(c) == k).unwrap_or(c)
+    };
+    // (comp tick, layer time, must keep): key times come first among equal layer times.
+    let mut samples: Vec<(Tick, Tick, bool)> = times.iter().map(|&k| (at_key(k), k, true)).collect();
+    let rate = ctx.comp.frame_rate;
+    let mut f = rate.frame_at(a);
+    while rate.tick_of(f) <= b {
+        let ct = rate.tick_of(f);
+        if ct >= a {
+            samples.push((ct, l.layer_time(ct), false));
+        }
+        f += 1;
+    }
+    samples.sort_by_key(|&(_, k, must)| (k, !must));
+    samples.dedup_by_key(|s| s.1);
+    let shifts: Vec<[f64; 3]> = samples.iter().map(|&(ct, ..)| shift(ct)).collect();
+    // A centred anchor, one key or equal keys: nothing changes over time, so no keys are added.
+    if shifts.iter().all(|d| d.iter().zip(now).all(|(x, y)| (x - y).abs() < 1e-9)) {
+        constant(&mut out);
+        return out;
+    }
+    // Where each sample puts the layer's Position (combined, in the parent's space).
+    let target: Vec<[f64; 3]> = samples
+        .iter()
+        .zip(&shifts)
+        .map(|(&(_, k, _), d)| {
+            let mut p = [0.0; 3];
+            for &(m, i) in &members {
+                let Some(pr) = tr.get(m) else { continue };
+                match i {
+                    Some(i) => p[i] = pr.value_at(k).as_f64() + d[i],
+                    None => {
+                        let v = pr.value_at(k).as_vec3();
+                        p = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
+                    }
+                }
+            }
+            p
+        })
+        .collect();
+    // Whether a Position channel holds its value after layer time `k` (its last key at or before
+    // `k` is a Hold key): keys added there hold too, so the jump stays at the original key.
+    let holds = |m: &str, k: Tick| tr.get(m).and_then(|p| p.keys.iter().rev().find(|key| key.time <= k)).is_some_and(|key| key.out_interp == Interp::Hold);
+    let held: Vec<bool> = samples.iter().map(|&(_, k, _)| names.iter().any(|m| holds(m, k))).collect();
+    // Keep every key time, and the frames on both sides of each original Position key: its own
+    // ease and spatial handles shape the segments next to it, which stay one frame long.
+    let n = samples.len();
+    let mut keep: Vec<bool> = samples.iter().map(|s| s.2).collect();
+    for (j, s) in samples.iter().enumerate() {
+        if own.contains(&s.1) {
+            keep[j.saturating_sub(1)] = true;
+            if j + 1 < n {
+                keep[j + 1] = true;
+            }
+        }
+    }
+    keep[0] = true;
+    keep[n - 1] = true;
+    // Drop a frame when the run from the last kept sample to the next one (straight, or held after
+    // a Hold key) passes within the tolerance of it and of every frame dropped before it.
+    let secs = |t: Tick| t.seconds();
+    let fits = |from: usize, to: usize| {
+        let (t0, t1) = (secs(samples[from].1), secs(samples[to].1));
+        (from + 1..to).all(|m| {
+            let x = (secs(samples[m].1) - t0) / (t1 - t0).max(1e-12);
+            let near = |q: [f64; 3]| (0..3).map(|d| (q[d] - target[m][d]).powi(2)).sum::<f64>().sqrt() <= POSITION_TOLERANCE;
+            let line = std::array::from_fn(|d| target[from][d] + (target[to][d] - target[from][d]) * x);
+            near(line) && (!held[from] || near(target[from]))
+        })
+    };
+    let mut last = 0;
+    for (j, k) in keep.iter_mut().enumerate().skip(1) {
+        // The last sample is always kept, so `j + 1` is a sample.
+        if *k || !fits(last, j + 1) {
+            *k = true;
+            last = j;
+        }
+    }
+    for &(m, i) in &members {
+        let Some(pr) = tr.get(m) else { continue };
+        let value_of = |p: [f64; 3]| match i {
+            Some(i) => KV::Scalar(p[i]),
+            None => KV::Vec3(p),
+        };
+        let mut keys = vec![];
+        for (j, &(_, k, _)) in samples.iter().enumerate().filter(|(j, _)| keep[*j]) {
+            let key = match pr.keys.iter().find(|key| key.time == k) {
+                // An original key keeps its timing; manual spatial handles, drawn for its old
+                // neighbours, would overshoot the one-frame segments now next to it.
+                Some(key) => Keyframe { value: value_of(target[j]), spatial_auto: true, ..key.clone() },
+                None => {
+                    // A straight run (no spatial handles), or a held one after a Hold key.
+                    let key = Keyframe { spatial_auto: false, ..Keyframe::new(k, value_of(target[j])) };
+                    if holds(m, k) { key.hold() } else { key }
+                }
+            };
+            keys.push(key);
+        }
+        out.push((m, moved(&pr.value, now, i), keys));
+    }
+    out
+}
 
 /// Masks the command applies to: `mask` (index / uid / name) on `layer`, else selected masks,
 /// else every mask of the selected layers.
@@ -369,20 +557,32 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
         for lid in &ids {
             let Some(masks) = comp.layer(*lid).and_then(|l| l.masks()) else { continue };
             let g = match m {
-                Value::Number(n) => {
-                    let n = n.as_u64().unwrap_or(1);
-                    masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize))
-                }
-                Value::String(name) => masks.children.iter().find(|c| c.name() == name),
+                Value::Number(_) => match super::whole_u64(m) {
+                    Some(n) => masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize)),
+                    // A number that is not whole (`2.5`) names no mask: refused, never mask 1.
+                    None => return Err(bad("mask", format!("no mask {m} on the given layers"))),
+                },
+                Value::String(name) => match super::id_ref(m) {
+                    Some(r) => masks.children.iter().find(|c| Some(c.uid()) == r.uid()),
+                    None => masks.children.iter().find(|c| c.name() == name),
+                },
                 _ => None,
             };
             if let Some(g) = g {
                 out.push((*lid, g.uid()));
             }
         }
+        // A stale `"@uid"` is refused rather than answered with no masks.
+        if out.is_empty() && super::id_ref(m).is_some() {
+            return Err(bad("mask", format!("no mask {m} on the given layers")));
+        }
         return Ok((cid, out));
     }
+    let explicit_layers = p.get("layers").is_some_and(Value::is_array) || p.get("layer").is_some_and(|v| !v.is_null());
     for (lid, uid) in &s.state.selected_props {
+        if s.active_comp_id() != Some(cid) || (explicit_layers && !ids.contains(lid)) {
+            continue;
+        }
         let Some(masks) = comp.layer(*lid).and_then(|l| l.masks()) else { continue };
         for g in masks.groups() {
             if g.uid == *uid || g.find(*uid).is_some() {
@@ -407,13 +607,22 @@ fn edit_masks(
     label: &str,
     mut f: impl FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
 ) -> Result<Value> {
+    edit_masks_inner(s, p, label, &mut f)
+}
+
+fn edit_masks_inner(
+    s: &mut Session,
+    p: &Value,
+    label: &str,
+    f: &mut dyn FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
+) -> Result<Value> {
     let (cid, targets) = target_masks(s, p)?;
     if targets.is_empty() {
         return Err(EngineError::Other(format!(
             "{label}: no masks to change (the layer has none, or `mask` matched none): add one with layer.addMask {{layer, shape?: rect|ellipse, rect?: [x,y,w,h]}}"
         )));
     }
-    let t = s.time();
+    let t = s.time_of(cid);
     let sizes: Vec<(LayerId, (f64, f64))> = targets
         .iter()
         .filter_map(|(lid, _)| s.project.comp(cid)?.layer(*lid).map(|l| (*lid, effectcraft_render::source_size(&s.project, l))))
@@ -464,18 +673,226 @@ fn mask_set(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn mask_shape(s: &mut Session, p: &Value) -> Result<Value> {
-    let r = p.get("rect").and_then(Value::as_array).filter(|a| a.len() == 4).map(|a| [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(0.0)));
-    let r = r.ok_or_else(|| bad("layer.mask.shape", "missing `rect` [left, top, width, height] (layer px)"))?;
-    let ellipse = str_p(p, "shape") == Some("ellipse");
-    edit_masks(s, p, "Mask Shape", |g, _, lt| {
-        let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
-        let path = if ellipse { ShapePath::ellipse([cx, cy], r[2], r[3]) } else { ShapePath::rect([cx, cy], r[2], r[3]) };
-        if let Some(pr) = g.get_mut("path") {
-            pr.set_value_at(lt, KV::Path(path));
+#[derive(Clone, Copy)]
+enum MaskShape {
+    Keep,
+    Rect,
+    Ellipse,
+}
+
+fn mask_shape_box(c: &str, p: &Value) -> Result<[f64; 4]> {
+    // A key that is present must hold four entries; an absent or null key counts as not given.
+    let four = |k: &str| -> Result<Option<[f64; 4]>> {
+        match p.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let a = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| bad(c, format!("`{k}` takes four numbers")))?;
+                Ok(Some([0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(f64::NAN))))
+            }
+        }
+    };
+    let b = match (four("bounds")?, four("rect")?) {
+        (Some(b), None) => b,
+        (None, Some(r)) => {
+            if r.iter().any(|v| !v.is_finite()) {
+                return Err(bad(c, "the box needs four numbers"));
+            }
+            let b = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+            if b.iter().any(|v| !v.is_finite()) {
+                return Err(bad(c, "the box is too large: its far edge leaves the range of numbers"));
+            }
+            b
+        }
+        (Some(_), Some(_)) => return Err(bad(c, "give `bounds` or `rect`, not both")),
+        (None, None) => return Err(bad(c, "missing `bounds` [left, top, right, bottom] or `rect` [left, top, width, height] (layer px)")),
+    };
+    if b.iter().any(|v| !v.is_finite()) {
+        return Err(bad(c, "the box needs four numbers"));
+    }
+    refuse_flat_box(c, b, [false, false])?;
+    Ok(b)
+}
+
+fn refuse_flat_box(c: &str, b: [f64; 4], need_length: [bool; 2]) -> Result<()> {
+    let too_short = |k: usize| b[k + 2] < b[k] || (need_length[k] && b[k + 2] == b[k]);
+    if too_short(0) {
+        return Err(bad(c, "Right must be greater than Left"));
+    }
+    if too_short(1) {
+        return Err(bad(c, "Bottom must be greater than Top"));
+    }
+    Ok(())
+}
+
+fn path_box(sp: &ShapePath) -> Option<[f64; 4]> {
+    // One vertex makes a path with no segment, which kurbo bounds as the empty box at 0,0.
+    if let [v] = sp.vertices.as_slice() {
+        return Some([v[0], v[1], v[0], v[1]]);
+    }
+    let r = effectcraft_path::bounds(&[effectcraft_path::to_kurbo(sp)])?;
+    Some([r.x0, r.y0, r.x1, r.y1])
+}
+
+fn fit_path(sp: &ShapePath, from: [f64; 4], to: [f64; 4]) -> ShapePath {
+    let axis = |k: usize| {
+        let (a0, a1, b0, b1) = (from[k], from[k + 2], to[k], to[k + 2]);
+        if a1 > a0 {
+            let scale = (b1 - b0) / (a1 - a0);
+            (scale, b0 - a0 * scale)
+        } else {
+            (1.0, (b0 + b1) / 2.0 - a0)
+        }
+    };
+    let (x, y) = (axis(0), axis(1));
+    let mut out = sp.clone();
+    for v in &mut out.vertices {
+        *v = [v[0] * x.0 + x.1, v[1] * y.0 + y.1];
+    }
+    for t in out.in_tangents.iter_mut().chain(out.out_tangents.iter_mut()) {
+        *t = [t[0] * x.0, t[1] * y.0];
+    }
+    out
+}
+
+fn reshaped(c: &str, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<ShapePath> {
+    let (w, h, centre) = (b[2] - b[0], b[3] - b[1], [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]);
+    let mut new = match shape {
+        MaskShape::Keep => {
+            let from = path_box(old).ok_or_else(|| bad(c, "the mask has no shape to keep"))?;
+            refuse_flat_box(c, b, [from[2] > from[0], from[3] > from[1]])?;
+            // fit_path divides by the source width and height; once those overflow it would collapse the axis.
+            if !(from[2] - from[0]).is_finite() || !(from[3] - from[1]).is_finite() {
+                return Err(bad(c, "the mask is too large to keep its shape: its width or height leaves the range of numbers"));
+            }
+            return Ok(fit_path(old, from, b));
+        }
+        MaskShape::Rect => ShapePath::rect(centre, w, h),
+        MaskShape::Ellipse => ShapePath::ellipse(centre, w, h),
+    };
+    refuse_flat_box(c, b, [true, true])?;
+    if old.vertices.len() >= 3
+        && let Some(from) = path_box(old)
+    {
+        super::mask::align_like(&mut new, &fit_path(old, from, b));
+    }
+    if new.vertices.len() == old.vertices.len() {
+        new.feather = old.feather.clone();
+    }
+    Ok(new)
+}
+
+struct MaskShapePlan {
+    comp: ItemId,
+    paths: Vec<(LayerId, Uid, Tick, ShapePath)>,
+}
+
+impl MaskShapePlan {
+    fn apply(self, project: &mut effectcraft_project::Project) -> Result<()> {
+        for (layer, uid, time, path) in self.paths {
+            let l = layer_mut(project, self.comp, layer)?;
+            let pr = l.props.find_mut(uid).ok_or_else(|| bad("layer.mask.shape", "the mask has no path"))?;
+            pr.set_value_at(time, KV::Path(path));
         }
         Ok(())
-    })
+    }
+}
+
+fn mask_shape_plan(s: &Session, p: &Value) -> Result<MaskShapePlan> {
+    let c = "layer.mask.shape";
+    let (cid, targets) = target_masks(s, p)?;
+    if targets.is_empty() {
+        return Err(bad(c, "no mask: give `layer` and `mask`, or select a layer with a mask"));
+    }
+    refuse_locked_masks(s, cid, &targets, c)?;
+    let b = mask_shape_box(c, p)?;
+    let shape = match p.get("shape") {
+        None | Some(Value::Null) => MaskShape::Rect,
+        Some(v) => match v.as_str() {
+            Some("rect") => MaskShape::Rect,
+            Some("ellipse") => MaskShape::Ellipse,
+            Some("keep") => MaskShape::Keep,
+            Some(other) => return Err(bad(c, format!("shape: rect|ellipse|keep, not `{other}`"))),
+            None => return Err(bad(c, "shape: rect|ellipse|keep, as text")),
+        },
+    };
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let time = s.time_of(cid);
+    let mut paths = Vec::with_capacity(targets.len());
+    for (lid, uid) in targets {
+        let layer = comp.layer(lid).ok_or_else(|| bad(c, "the mask layer is missing"))?;
+        let pr = layer.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).ok_or_else(|| bad(c, "the mask has no path"))?;
+        let lt = layer.layer_time(time);
+        let KV::Path(old) = pr.value_at(lt) else { return Err(bad(c, "the mask has no path")) };
+        paths.push((lid, pr.uid, lt, reshape_path(c, pr, &old, b, shape)?));
+    }
+    Ok(MaskShapePlan { comp: cid, paths })
+}
+
+fn reshape_path(c: &str, pr: &effectcraft_project::Property, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<ShapePath> {
+    let new = reshaped(c, old, b, shape)?;
+    if new.vertices.iter().chain(&new.in_tangents).chain(&new.out_tangents).flatten().any(|v| !v.is_finite()) {
+        return Err(bad(c, "the box is too large: the path would leave the range of numbers"));
+    }
+    if new.vertices.len() != old.vertices.len() {
+        super::mask::refuse_count_change(c, pr, old, "the new shape")?;
+    }
+    Ok(new)
+}
+
+/// Whether `layer.mask.shape` would accept `p`, without changing anything: the error it would give.
+pub fn mask_shape_check(s: &Session, p: &Value) -> Result<()> {
+    mask_shape_plan(s, p).map(|_| ())
+}
+
+pub fn mask_shape_preview(s: &Session, p: &Value) -> Result<std::sync::Arc<effectcraft_project::Project>> {
+    let plan = mask_shape_plan(s, p)?;
+    let mut project = s.project.clone();
+    plan.apply(std::sync::Arc::make_mut(&mut project))?;
+    Ok(project)
+}
+
+fn mask_shape(s: &mut Session, p: &Value) -> Result<Value> {
+    let plan = mask_shape_plan(s, p)?;
+    let n = plan.paths.len();
+    s.edit("Mask Shape", merge_p(p), |project, _| plan.apply(project))?;
+    Ok(json!({"masks": n}))
+}
+
+/// The first mask `layer.mask.shape` would change with `p` (the given one, else the first selected
+/// mask, else the first mask of the selected layers) and its path's bounding box at the current
+/// time, [left, top, right, bottom] in layer pixels.
+pub fn mask_bounds(s: &Session, p: &Value) -> Result<(ItemId, LayerId, Uid, [f64; 4])> {
+    let c = "layer.mask.bounds";
+    let (cid, targets) = target_masks(s, p)?;
+    let (lid, uid) = *targets.first().ok_or_else(|| bad(c, "no mask: give `layer` and `mask`, or select a layer with a mask"))?;
+    let l = s.project.comp(cid).and_then(|comp| comp.layer(lid)).ok_or(EngineError::NoComp)?;
+    let path = l.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).map(|pr| pr.value_at(l.layer_time(s.time_of(cid))));
+    let b = path.as_ref().and_then(KV::as_path).and_then(path_box).ok_or_else(|| bad(c, "the mask has no path"))?;
+    Ok((cid, lid, uid, b))
+}
+
+/// [`mask_bounds`] of a mask Mask Shape may change: not on a locked layer, and not locked itself.
+pub fn mask_shape_target(s: &Session, p: &Value) -> Result<(ItemId, LayerId, Uid, [f64; 4])> {
+    let target = mask_bounds(s, p)?;
+    refuse_locked_masks(s, target.0, &[(target.1, target.2)], "layer.mask.shape")?;
+    Ok(target)
+}
+
+fn refuse_locked_masks(s: &Session, cid: ItemId, targets: &[(LayerId, Uid)], c: &str) -> Result<()> {
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    for (lid, uid) in targets {
+        unlocked(s, cid, vec![*lid], c)?;
+        let group = comp.layer(*lid).and_then(|l| l.masks()).and_then(|m| m.find_group(*uid));
+        if group.is_some_and(|g| matches!(g.kind, GroupKind::Mask { locked: true, .. })) {
+            return Err(bad(c, "the mask is locked (Layer ▸ Mask ▸ Locked)"));
+        }
+    }
+    Ok(())
+}
+
+fn mask_bounds_query(s: &mut Session, p: &Value) -> Result<Value> {
+    let (cid, lid, uid, b) = mask_bounds(s, p)?;
+    Ok(json!({"comp": cid.0, "layer": lid.0, "mask": uid, "left": b[0], "top": b[1], "right": b[2], "bottom": b[3]}))
 }
 
 fn mask_reset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -522,9 +939,12 @@ fn remove_masks(s: &mut Session, cid: ItemId, remove: Vec<(LayerId, Uid)>, label
     let n = remove.len();
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &remove {
-            if let Some(m) = layer_mut(proj, cid, *lid)?.props.sub_mut("masks") {
-                m.children.retain(|c| c.uid() != *uid);
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(m) = l.props.sub_mut("masks") {
+                    m.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         st.selected_props.retain(|(l, u)| !remove.iter().any(|(rl, ru)| rl == l && ru == u));
         Ok(())
@@ -611,11 +1031,11 @@ fn mask_lock_others(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- markers
+// markers
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let t = time_p(s, p, s.project.comp(cid));
+    let t = time_p(s, p, s.project.comp(cid))?;
     let comment = str_p(p, "comment").unwrap_or_default().to_string();
     if ids.is_empty() {
         s.edit("Add Marker", None, |proj, _| {
@@ -668,8 +1088,6 @@ fn delete_all_markers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- track matte
-
 fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = super::unlocked(s, cid, ids, "layer.trackMatte")?;
@@ -719,7 +1137,7 @@ fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- open / reveal
+// open / reveal
 
 fn source_item(s: &Session, p: &Value, cmd: &str) -> Result<ItemId> {
     let (cid, lid) = layer_p(s, p, cmd)?;
@@ -867,8 +1285,8 @@ impl Session {
             });
             for pr in has {
                 let text = pr.expr.as_ref().map(|e| e.text.clone()).unwrap_or_default();
-                let mut ctx = effectcraft_render::EvalCtx::new(&self.project, cid, comp, t);
-                ctx.expr = Some(host.as_ref());
+                // With the footage source, so `sampleImage()` doesn't fail here only (#3231).
+                let ctx = super::expr_tools::eval_ctx(self, cid, comp, t);
                 if let Err(e) = host.eval(&ctx, l, pr, &pr.value_at(l.layer_time(t))) {
                     errors.push(json!({"layer": l.id.0, "prop": pr.uid, "name": pr.name, "expression": text, "error": e}));
                 }
@@ -890,7 +1308,7 @@ fn reveal_expression_errors(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"errors": errors}))
 }
 
-// ---------------------------------------------------------------- sequence layers
+// sequence layers
 
 fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -982,9 +1400,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mask Shape...",
             ["Layer", "Mask"],
             Some("Cmd+Shift+M"),
-            "{layer?, mask?, rect: [x, y, w, h], shape?: rect|ellipse}",
+            "{comp?, layer?, mask?, bounds?: [left, top, right, bottom], rect?: [x, y, w, h], shape?: rect|ellipse|keep (default rect; keep fits the path into the box)}: give bounds or rect",
             has_masks,
             mask_shape
+        ),
+        crate::query!(
+            "layer.mask.bounds",
+            "Mask Bounds",
+            "{comp?, layer?, mask?} → {comp, layer, mask, left, top, right, bottom}: the mask path's bounding box at the current time (layer px)",
+            mask_bounds_query
         ),
         cmd!("layer.mask.set", "Mask Settings", [], None, "{layer?, mask?, field: feather|opacity|expansion, value}", has_masks, mask_set),
         cmd!("layer.mask.reset", "Reset Mask", ["Layer", "Mask"], None, "{layer?, mask?}", has_masks, mask_reset),

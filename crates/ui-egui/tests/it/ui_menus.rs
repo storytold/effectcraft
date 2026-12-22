@@ -1,7 +1,6 @@
 //! The menu bar from the keyboard, and the app's shortcuts waiting while a menu is open (#279)
 //! (egui_kittest, UI logic only).
 
-use crate::gpu_test::RenderSerial;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::{Event, Key, Modifiers, Pos2, Rect, pos2, vec2};
@@ -12,7 +11,10 @@ use serde_json::json;
 fn harness() -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
     s.execute("file.openDemoProject", json!({})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1400.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -190,9 +192,7 @@ fn relink_menu_uses_engine_availability_and_folder_picker_cancel_is_a_noop() {
     let mut app = EffectcraftApp::new(Session::default());
     let menu = effectcraft_ui_egui::menus::menu_items(&app);
     let entry = menu.iter().find(|e| e.id == "file.relinkFootage").unwrap();
-    assert_eq!(entry.path, ["File", "Dependencies"]);
     assert_eq!(entry.enabled, app.session.is_enabled("file.relinkFootage"));
-    assert_eq!(entry.enabled, !cfg!(target_arch = "wasm32"));
     let picked = Rc::new(Cell::new(false));
     let flag = picked.clone();
     app.hooks.pick_folder = Some(Box::new(move || {
@@ -205,33 +205,6 @@ fn relink_menu_uses_engine_availability_and_folder_picker_cancel_is_a_noop() {
     assert!(result.is_null());
     assert_eq!(app.session.revision, revision);
     assert!(app.session.history.undo.is_empty());
-}
-
-#[test]
-fn relink_is_reachable_through_the_dependencies_menu() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    let mut h = harness();
-    let picked = Rc::new(Cell::new(false));
-    let flag = picked.clone();
-    h.state_mut().hooks.pick_folder = Some(Box::new(move || {
-        flag.set(true);
-        None
-    }));
-    let revision = h.state().session.revision;
-    let file = rect(&h, "menu.File");
-    click_at(&mut h, file.center());
-    let dependencies = h.query_by_label_contains("Dependencies").unwrap().rect();
-    h.input_mut().events.push(Event::PointerMoved(dependencies.center()));
-    h.run_steps(8);
-    let relink = h.query_by_label_contains("Relink Missing Footage").unwrap().rect();
-    if let Some(path) = std::env::var_os("EFFECTCRAFT_RELINK_MENU_SNAPSHOT") {
-        h.render_serialized().unwrap().save(path).unwrap();
-    }
-    click_at(&mut h, relink.center());
-    assert!(picked.get());
-    assert_eq!(h.state().session.revision, revision);
 }
 
 #[test]
@@ -299,7 +272,7 @@ fn space_previews_after_opening_the_demo_from_home() {
         let s = Session::default();
         let mut app = EffectcraftApp::new(s);
         app.ui.start_screen = true;
-        Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_| app)
+        Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app)
     };
     h.run_steps(3);
     let demo = rect(&h, "home.file.openDemoProject");

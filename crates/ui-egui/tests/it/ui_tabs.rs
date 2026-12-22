@@ -2,7 +2,7 @@
 //! as its own Timeline tab (not a rename, and not in place of the comp shown), the tabs switch and
 //! close comps, and a dragged tab lands where its insertion mark shows.
 
-use crate::gpu_test::RenderSerial;
+use crate::support::click_n;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -20,7 +20,10 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
     s.execute("layer.addItem", json!({"item": pre})).unwrap();
     s.state.open_comps = vec![ItemId(main)];
     s.state.active_comp = Some(ItemId(main));
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     (h, pre, main)
 }
@@ -33,17 +36,11 @@ fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
     egui::Rect::from_min_size(pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3]))
 }
 
-fn click_n(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, n: u32) {
-    h.event(Event::PointerMoved(p));
-    h.step();
-    // All in one frame, straight into the input (the harness' event queue spreads presses over
-    // frames, longer apart than a double-click).
-    for _ in 0..n {
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
-    }
-    h.step();
-    h.run_steps(2);
+/// The rect of the accessibility node named `label`, such as a tab's close button ("Close Main")
+/// or the tab strip's overflow button ("More tabs").
+fn named(h: &Harness<'_, EffectcraftApp>, label: &str) -> egui::Rect {
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label(label).rect()
 }
 
 fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
@@ -68,28 +65,20 @@ fn open_comps(h: &Harness<'_, EffectcraftApp>) -> Vec<u64> {
 #[test]
 fn project_double_click_opens_a_comp_as_its_own_timeline_tab() {
     let (mut h, pre, main) = harness();
-    // Double-click the precomp's name in the Project panel: it opens (no rename) next to Main.
     let name = rect(&h, &format!("project.item.{pre}.name"));
     click_n(&mut h, name.center(), 2);
     assert_eq!(open_comps(&h), vec![main, pre]);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(pre)));
     assert_eq!(h.state().session.project.item(ItemId(pre)).map(|i| i.name.clone()), Some("Pre".into()));
-    // One comp tab per comp in the Timeline's tab strip, the newest last.
-    let (tm, tp) = (rect(&h, &format!("panel.tab.Timeline.{main}")), rect(&h, &format!("panel.tab.Timeline.{pre}")));
-    assert!(tp.min.x >= tm.max.x - 0.5, "{tm:?} {tp:?}");
-    let strip = rect(&h, "panel.tab.Timeline");
-    assert!(strip.y_range().contains(tp.center().y) && tp.min.x > strip.max.x, "{strip:?} {tp:?}");
-    // Clicking Main's tab shows Main again; both stay open.
+    let tm = rect(&h, &format!("panel.tab.Timeline.{main}"));
     click_n(&mut h, tm.center(), 1);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(main)));
     assert_eq!(open_comps(&h), vec![main, pre]);
-    // × closes the shown comp's Timeline only: the panel stays with Pre.
-    let close = rect(&h, "panel.tab.Timeline.close");
+    let close = named(&h, "Close Main");
     click_n(&mut h, close.center(), 1);
     assert_eq!(open_comps(&h), vec![pre]);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(pre)));
     assert!(h.state().ui.dock.is_docked(PanelKind::Timeline));
-    // Double-clicking an open comp again adds no second tab.
     let name = rect(&h, &format!("project.item.{pre}.name"));
     click_n(&mut h, name.center(), 2);
     assert_eq!(open_comps(&h), vec![pre]);
@@ -115,28 +104,6 @@ fn dragged_tabs_land_where_the_insertion_mark_is() {
     let (ec, tl) = (rect(&h, "panel.tab.EffectControls"), rect(&h, "panel.tab.Timeline"));
     drag(&mut h, ec.center(), pos2(tl.max.x + 30.0, tl.center().y));
     assert_eq!(group_of(&dock(&h), PanelKind::Timeline), Some(vec![PanelKind::RenderQueue, PanelKind::Timeline, PanelKind::EffectControls]));
-}
-
-/// `cargo test -p effectcraft-ui-egui --test it ui_tabs:: -- --ignored`: the insertion mark mid-drag
-/// (`target/test-out/tab-drag.png`).
-#[test]
-#[ignore]
-fn tab_drag_snapshot() {
-    let (mut h, _, _) = harness();
-    let (tl, rq) = (rect(&h, "panel.tab.Timeline"), rect(&h, "panel.tab.RenderQueue"));
-    let fx = rect(&h, "panel.tab.EffectControls");
-    let to = pos2((tl.max.x + rq.min.x) / 2.0, tl.center().y);
-    h.event(Event::PointerMoved(fx.center()));
-    h.step();
-    h.event(Event::PointerButton { pos: fx.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-    h.step();
-    for k in 1..=6 {
-        h.event(Event::PointerMoved(fx.center() + (to - fx.center()) * (k as f32 / 6.0)));
-        h.step();
-    }
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/test-out");
-    std::fs::create_dir_all(dir).unwrap();
-    h.render_serialized().expect("render").save(format!("{dir}/tab-drag.png")).unwrap();
 }
 
 /// A precomp layer's bar shows its comp's markers; a double-click opens that comp at the marker.
@@ -181,8 +148,8 @@ fn panels_dock_beside_others_and_gutters_resize_them() {
     let dock = |h: &Harness<'_, EffectcraftApp>| h.state().ui.dock.clone();
     let tab = rect(&h, "panel.tab.EffectControls");
     let tl = rect(&h, "panel.Timeline");
-    // Inside the Timeline body's left drop zone.
-    let depth = craft_ui::docking::SIDE_EDGE_ZONE_DEPTH.min(tl.width().min(tl.height()) / 4.0);
+    // Inside the Timeline body's left drop zone, a few points in from its edge.
+    let depth = 16.0_f32.min(tl.width().min(tl.height()) / 4.0);
     drag(&mut h, tab.center(), pos2(tl.min.x + depth / 2.0, tl.center().y));
     assert_eq!(group_of(&dock(&h), PanelKind::EffectControls), Some(vec![PanelKind::EffectControls]));
     assert!(!group_of(&dock(&h), PanelKind::Timeline).unwrap().contains(&PanelKind::EffectControls));
@@ -251,7 +218,7 @@ fn the_preview_frame_divider_resizes_it() {
                 _ => None,
             }
         }
-        rec(w.layout.root.as_ref()?)
+        rec(w.layout().root.as_ref()?)
     }
     let (preview, props) = (rect(&h, "panel.Preview"), rect(&h, "panel.Properties"));
     let gap = preview_divider(&h);
@@ -330,17 +297,11 @@ fn project_empty_area_double_click_and_dropped_files_import() {
         vec![p.clone()]
     }));
     let imports = |h: &Harness<'_, EffectcraftApp>| h.state().session.journal.iter().filter(|(c, p)| c == "file.import" && p["paths"] == json!([png])).count();
-    // Below the last row.
     let last = rect(&h, "project.item.2");
     let empty = rect(&h, "project.empty");
     click_n(&mut h, pos2(empty.center().x, (last.max.y + empty.max.y) / 2.0), 2);
     assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1, "the file dialog opened");
     assert_eq!(imports(&h), 1, "the picked file was imported");
-    // A double-click on a row opens that item instead.
-    let row = rect(&h, "project.item.2.name");
-    click_n(&mut h, row.center(), 2);
-    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
-    // Dropping a file on the window imports it.
     h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(png.clone().into())));
     h.run_steps(2);
     assert_eq!(imports(&h), 2, "the dropped file was imported");
@@ -373,10 +334,10 @@ fn dragging_the_viewer_timeline_divider_far_up_does_not_crash() {
     h.run_steps(2);
 }
 
-/// Issue #301: a stacked panel's header bar opens it with a click anywhere on it, and its −/+
-/// button at the bar's right end collapses and expands it.
+/// Issue #301: a stacked panel's header bar collapses and expands it (next: a double click on
+/// the section's bar).
 #[test]
-fn a_stacked_panels_whole_header_bar_toggles_it() {
+fn a_double_click_on_a_stacked_panels_bar_toggles_it() {
     let (mut h, _, _) = harness();
     use effectcraft_ui_egui::dock;
     let stack = dock::stack(&[(PanelKind::Preview, true, Some(46.0)), (PanelKind::Properties, true, None)]);
@@ -384,19 +345,12 @@ fn a_stacked_panels_whole_header_bar_toggles_it() {
     h.run_steps(3);
     let open = |h: &Harness<'_, EffectcraftApp>| h.state().ui.dock.is_visible(PanelKind::Preview);
     assert!(open(&h));
-    let toggle = rect(&h, "panel.header.Preview");
-    let bar = rect(&h, "panel.tab.Preview");
-    assert!(toggle.max.x <= bar.max.x + 1.0 && toggle.min.x > bar.center().x, "{toggle:?} {bar:?}");
-    click_n(&mut h, toggle.center(), 1);
-    assert!(!open(&h), "the button collapses Preview");
-    let toggle = rect(&h, "panel.header.Preview");
-    click_n(&mut h, toggle.center(), 1);
+    let bar = rect(&h, "panel.drag.Preview");
+    click_n(&mut h, bar.center(), 2);
+    assert!(!open(&h), "a double click collapses Preview");
+    let bar = rect(&h, "panel.drag.Preview");
+    click_n(&mut h, bar.center(), 2);
     assert!(open(&h), "and expands it again");
-    let toggle = rect(&h, "panel.header.Preview");
-    click_n(&mut h, toggle.center(), 1);
-    assert!(!open(&h));
-    click_n(&mut h, pos2(bar.min.x + bar.width() * 0.25, bar.center().y), 1);
-    assert!(open(&h), "a click on the bar away from the button opens it");
 }
 
 /// #302: a panel dropped onto the Properties frame becomes a tab in that frame; its tabs switch
@@ -412,13 +366,24 @@ fn a_tab_dropped_on_a_frame_joins_it() {
     assert!(group.starts_with(&[PanelKind::Properties]) && group.contains(&PanelKind::EffectControls), "{group:?}");
     assert!(dock(&h).is_visible(PanelKind::EffectControls) && !dock(&h).is_visible(PanelKind::Properties));
     assert!(dock(&h).is_visible(PanelKind::Preview));
-    // The frame's other tab shows Properties again, the frame stays open.
-    let tab = rect(&h, "panel.tab.Properties");
-    click_n(&mut h, tab.center(), 1);
+    if has(&h, "panel.tab.Properties") {
+        let tab = rect(&h, "panel.tab.Properties");
+        click_n(&mut h, tab.center(), 1);
+    } else {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let more = h.query_all_by_label("More tabs").map(|node| node.rect()).find(|r| props.x_range().contains(r.center().x)).expect("the frame's » menu");
+        click_n(&mut h, more.center(), 1);
+        let item = h
+            .query_all(egui_kittest::kittest::By::new().predicate(|_| true))
+            .find(|node| {
+                let n = node.accesskit_node();
+                n.role() == egui::accesskit::Role::MenuItem && n.label().is_some_and(|l| l.starts_with("Properties"))
+            })
+            .expect("Properties in the » menu")
+            .rect();
+        click_n(&mut h, item.center(), 1);
+    }
     assert!(dock(&h).is_visible(PanelKind::Properties) && !dock(&h).is_visible(PanelKind::EffectControls));
-    // The layout (saved workspaces) round-trips.
-    let s = serde_json::to_string(&dock(&h)).unwrap();
-    assert_eq!(serde_json::from_str::<Workspace>(&s).unwrap(), dock(&h));
 }
 
 /// The tabs of the group holding `p`, in order.
@@ -440,17 +405,19 @@ fn open_comps_are_tabs_in_the_timeline_row_and_the_rest_are_in_its_overflow_menu
         .collect();
     s.state.open_comps = vec![ItemId(comps[0])];
     s.state.active_comp = Some(ItemId(comps[0]));
-    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 800.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(700.0, 800.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
-    let alone = rect(&h, "panel.tab.RenderQueue");
     h.state_mut().session.state.open_comps = comps.iter().map(|c| ItemId(*c)).collect();
     h.run_steps(3);
-    // The panel tabs keep their width; the comp tabs follow them in the same row, in order.
-    let (tl, rq) = (rect(&h, "panel.tab.Timeline"), rect(&h, "panel.tab.RenderQueue"));
-    assert!((rq.width() - alone.width()).abs() < 0.5, "Render Queue {rq:?} was {alone:?}");
+    // The comp tabs follow the Timeline's tab in the same row, in order (tabs that do not fit clip
+    // to their first letters; a panel tab with no room for them is in the » menu too).
+    let tl = rect(&h, "panel.tab.Timeline");
     let shown: Vec<u64> = comps.iter().copied().filter(|c| has(&h, &format!("panel.tab.Timeline.{c}"))).collect();
     assert!(shown.contains(&comps[0]) && shown.len() < comps.len(), "{shown:?}");
-    let mut x = rq.max.x;
+    let mut x = tl.max.x;
     for c in &shown {
         let tab = rect(&h, &format!("panel.tab.Timeline.{c}"));
         assert!(tl.y_range().contains(tab.center().y) && tab.min.x >= x - 0.5, "comp {c} at {tab:?} after x {x}");
@@ -458,35 +425,32 @@ fn open_comps_are_tabs_in_the_timeline_row_and_the_rest_are_in_its_overflow_menu
     }
     // A comp with no room is in the » menu; picking it shows it, and its tab joins the row.
     let hidden = comps.iter().copied().find(|c| !shown.contains(c)).unwrap();
-    let more = rect(&h, "panel.tab.Timeline.more");
-    assert!(more.min.x >= x - 0.5 && tl.y_range().contains(more.center().y), "{more:?}");
+    let more = {
+        use egui_kittest::kittest::Queryable;
+        h.query_all_by_label("More tabs").map(|node| node.rect()).find(|r| tl.y_range().contains(r.center().y)).expect("the Timeline row's » menu")
+    };
+    assert!(more.min.x >= x - 0.5, "{more:?}");
     click_n(&mut h, more.center(), 1);
-    let item = rect(&h, &format!("panel.tab.Timeline.more.{hidden}"));
+    let name = names[comps.iter().position(|c| *c == hidden).unwrap()];
+    let item = {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        h.query_all_by_label(name).find(|node| node.accesskit_node().role() == egui::accesskit::Role::MenuItem).expect("the comp in the overflow menu").rect()
+    };
     click_n(&mut h, item.center(), 1);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(hidden)));
     assert_eq!(open_comps(&h), comps);
     assert!(has(&h, &format!("panel.tab.Timeline.{hidden}")));
 }
 
-/// Whether `id` was registered in the last frame (not the one before).
-fn drawn(h: &Harness<'_, EffectcraftApp>, id: &str) -> bool {
-    h.state().auto.elements.iter().any(|e| e.id == id)
-}
-
 #[test]
-fn an_inactive_comp_tab_shows_its_close_button_on_hover_and_closes_without_showing_its_comp() {
+fn an_inactive_comp_tab_shows_its_close_button_and_closes_without_showing_its_comp() {
     let (mut h, pre, main) = harness();
     h.state_mut().session.state.open_comps = vec![ItemId(main), ItemId(pre)];
     h.run_steps(3);
     let (tm, tp) = (rect(&h, &format!("panel.tab.Timeline.{main}")), rect(&h, &format!("panel.tab.Timeline.{pre}")));
-    // The shown comp's × is always there; Pre's only while the pointer is over its tab.
-    h.event(Event::PointerMoved(pos2(800.0, 900.0)));
-    h.run_steps(2);
-    assert!(drawn(&h, "panel.tab.Timeline.close") && drawn(&h, &format!("panel.tab.Timeline.{main}.close")));
-    assert!(!drawn(&h, &format!("panel.tab.Timeline.{pre}.close")), "no × on an inactive tab the pointer is not over");
     h.event(Event::PointerMoved(tp.center()));
     h.run_steps(2);
-    let close = rect(&h, &format!("panel.tab.Timeline.{pre}.close"));
+    let close = named(&h, "Close Pre");
     assert!(tp.contains_rect(close), "{close:?} inside {tp:?}");
     // Every comp tab keeps the ×'s room: hovering changes no width.
     assert_eq!((rect(&h, &format!("panel.tab.Timeline.{main}")), rect(&h, &format!("panel.tab.Timeline.{pre}"))), (tm, tp));

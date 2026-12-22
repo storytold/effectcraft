@@ -2,7 +2,8 @@
 //!
 //! The layer is rendered at full resolution through the renderer that is evaluating the
 //! expression (its footage source; [`EvalCtx::footage`]): source → masks → effects for
-//! `postEffect = true`, the bare source otherwise, in layer space (before the transform). Buffers
+//! `postEffect = true`, the bare source otherwise. Points and radii use layer space. Post-effect
+//! shape queries map to the placed composition pixels. Buffers
 //! are cached per thread for the frame, so many expressions sampling the same layer at the same
 //! time render it once. The source files a sampled render reads are kept with its buffer and
 //! noted in the evaluating render's log ([`EvalCtx::reads`]) on every use, so a frame whose
@@ -12,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use effectcraft_geom::{Mat3, vec2};
 use effectcraft_project::{ItemId, Layer};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
 use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer};
@@ -24,6 +26,9 @@ struct Sampled {
     img: Arc<effectcraft_render::Image>,
     offset: [f64; 2],
     scale: f64,
+    /// Local sampling-grid pixels → the processed buffer's pixels. Shape effects are
+    /// evaluated after placement, while sampleImage points still use layer coordinates.
+    mapping: Mat3,
 }
 
 type Key = (usize, u64, u64, u64, bool, u64);
@@ -39,10 +44,19 @@ const MAX_CACHE: usize = 32;
 const MAX_DEPTH: usize = 2;
 
 /// A fingerprint of the layer's definition (so edits never reuse stale pixels).
-fn fingerprint(layer: &Layer) -> u64 {
+fn fingerprint(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{layer:?}").hash(&mut h);
+    if post && ctx.effects_in_comp(layer) {
+        ctx.project.comp(comp).map(|comp| (comp.width, comp.height, comp.pixel_aspect.to_bits())).hash(&mut h);
+        let mut parent = layer.parent;
+        for _ in 0..64 {
+            let Some(ancestor) = parent.and_then(|id| ctx.project.comp(comp)?.layer(id)) else { break };
+            format!("{:?}", ancestor.transform()).hash(&mut h);
+            parent = ancestor.parent;
+        }
+    }
     h.finish()
 }
 
@@ -53,7 +67,7 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     if depth >= MAX_DEPTH {
         return None;
     }
-    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(layer));
+    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post));
     let note = |files: &ReadFiles| {
         if let Some(log) = ctx.reads {
             log.note_all(files);
@@ -78,9 +92,20 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     r.reads = Some(&log);
     let ectx = r.eval_ctx(comp, Tick::from_seconds_f64(t))?;
     let out = if post {
-        r.layer_content(&ectx, layer).map(|b| Sampled { img: Arc::new(b.img.clone()), offset: b.offset, scale: b.scale })
+        r.layer_content(&ectx, layer).map(|b| {
+            let mapping = if ectx.effects_in_comp(layer) {
+                Mat3::translate(vec2(b.offset[0], b.offset[1]))
+                    * Mat3::scale(vec2(b.scale, b.scale))
+                    * ectx.layer_to_comp(layer).0
+                    * Mat3::scale(vec2(1.0 / b.scale, 1.0 / b.scale))
+                    * Mat3::translate(vec2(-b.offset[0], -b.offset[1]))
+            } else {
+                Mat3::IDENTITY
+            };
+            Sampled { img: Arc::new(b.img.clone()), offset: b.offset, scale: b.scale, mapping }
+        })
     } else {
-        r.layer_source(&ectx, layer).map(|b| Sampled { img: Arc::new(b.img), offset: b.offset, scale: b.scale })
+        r.layer_source(&ectx, layer).map(|b| Sampled { img: Arc::new(b.img), offset: b.offset, scale: b.scale, mapping: Mat3::IDENTITY })
     };
     let files = Arc::new(log.into_files());
     note(&files);
@@ -117,7 +142,8 @@ pub fn sample_image(ctx: EvalCtx, comp: ItemId, layer: &Layer, point: [f64; 2], 
     let mut n = 0.0;
     for y in y0..=y1.min(y0.saturating_add(4096)) {
         for x in x0..=x1.min(x0.saturating_add(4096)) {
-            let p = b.img.get(x, y);
+            let mapped = b.mapping.apply(vec2(x as f64 + 0.5, y as f64 + 0.5));
+            let p = b.img.get(mapped.x.floor() as i64, mapped.y.floor() as i64);
             for k in 0..4 {
                 acc[k] += p[k] as f64;
             }

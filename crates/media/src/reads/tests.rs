@@ -113,7 +113,7 @@ fn a_sequence_frame_reports_only_its_own_file() {
     assert_eq!(crate::opens_under(&dir) - opened, 1, "one file opened: the frame's");
     assert_eq!(crate::opens_under(&unused_dir), 0, "the unused sequence was not looked at");
     // Another frame reads its own file, also through the viewer's wrapper of the pool.
-    let viewer = effectcraft_render::CancellableFootage { inner: &pool, cancel: Default::default() };
+    let viewer = effectcraft_render::CancellableFootage { inner: &pool, cancel: Default::default(), pictured: None };
     let log = ReadLog::new();
     let mut r = Renderer::new(&p, &viewer, RenderOpts::default());
     r.cache = Some(&cache);
