@@ -236,8 +236,10 @@ pub enum Lookup {
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
     QueueDefault,
-    /// Where importing the template at this path extracts its media (`essential.templateInfo` →
-    /// `mediaFiles`, `mediaFolder`): the `<name> Media` folder beside it, written to (#2121).
+    /// Where importing the template at this path extracts its media: the `<name> Media` folder
+    /// beside it, written to (#2121). Needs no app query: the template is read and the folder
+    /// worked out here, because the app's `essential.templateInfo` reply can be the template's
+    /// own manifest.
     TemplateMedia(String),
 }
 
@@ -298,12 +300,13 @@ impl Confinement {
             let empty = Value::Object(Default::default());
             let params = if params.is_null() { &empty } else { params };
             for lookup in self.check_command(id, params).map_err(|e| e.to_string())? {
-                let (query, query_params) = match &lookup {
-                    Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => ("project.summary", empty.clone()),
-                    Lookup::RenderOutputs => ("renderQueue.list", empty.clone()),
-                    Lookup::TemplateMedia(path) => ("essential.templateInfo", serde_json::json!({ "path": path })),
+                let query = match &lookup {
+                    Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => "project.summary",
+                    Lookup::RenderOutputs => "renderQueue.list",
+                    // Checked from the template file itself, not from a reply.
+                    Lookup::TemplateMedia(_) => "",
                 };
-                let found = session.execute(query, query_params).map_err(|e| e.to_string())?;
+                let found = if query.is_empty() { Value::Null } else { session.execute(query, empty.clone()).map_err(|e| e.to_string())? };
                 self.check_lookup(&lookup, &found).map_err(|e| e.to_string())?;
             }
             Ok(())
@@ -724,7 +727,8 @@ impl Confinement {
         Ok(())
     }
 
-    /// Check what a [`Lookup`] found: `project.summary` or `renderQueue.list`'s result.
+    /// Check what a [`Lookup`] found: `project.summary` or `renderQueue.list`'s result (nothing
+    /// for [`Lookup::TemplateMedia`], which reads the template itself).
     pub fn check_lookup(&self, lookup: &Lookup, found: &Value) -> Result<()> {
         match lookup {
             Lookup::ProjectFile => match found.get("path").and_then(Value::as_str) {
@@ -759,17 +763,21 @@ impl Confinement {
                 }
                 Ok(())
             }
-            // A template with nothing to extract only needs to be readable.
+            // A template with nothing to extract only needs to be readable. Nothing is taken from
+            // `found`: it is the template's own manifest, which any connected app older than
+            // `mediaFiles`/`mediaFolder` returns as written, so its author would decide both. The
+            // folder and the count come from the template file and the engine's own rules.
             Lookup::TemplateMedia(path) => {
-                // Fail closed: only an explicit zero means nothing is extracted. A missing or
-                // invalid count (an older connected app) must not skip the write check.
-                if found.get("mediaFiles").and_then(Value::as_u64) == Some(0) {
+                // Fail closed: a template that can't be read or parsed is not imported.
+                let cannot = |why: String| Error::BadArgs(format!("cannot import `{path}`: where its media would be extracted can't be checked: {why}"));
+                let read = self.check(path, Access::Read)?;
+                let bytes = std::fs::read(&read).map_err(|e| cannot(e.to_string()))?;
+                let media = effectcraft_engine::commands::essential::template_media_files(path, &bytes).map_err(cannot)?;
+                if media == 0 {
                     return Ok(());
                 }
-                match found.get("mediaFolder").and_then(Value::as_str) {
-                    Some(folder) => self.check(folder, Access::Write).map(drop),
-                    None => Err(Error::BadArgs(format!("cannot import `{path}`: where its media would be extracted is unknown"))),
-                }
+                let folder = effectcraft_engine::commands::essential::template_media_dir(path);
+                self.check(&folder.to_string_lossy(), Access::Write).map(drop)
             }
         }
     }

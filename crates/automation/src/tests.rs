@@ -1709,6 +1709,23 @@ fn a_confined_template_import_writes_its_media_only_inside_a_write_root() {
     assert_eq!(info["mediaFiles"], 1, "{info}");
     assert_eq!(info["mediaFolder"], p(&read, "media Media"));
 
+    // The decision comes from the template file, never from the app's reply: an older app
+    // answers with the template's own manifest, so its author could write any `mediaFiles` and
+    // `mediaFolder` (a write root's folder, or no media at all).
+    {
+        use crate::confine::Lookup;
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let forged = json!({"mediaFiles": 0, "mediaFolder": p(&write, "media Media")});
+        let media = Lookup::TemplateMedia(p(&read, "media.ectemplate"));
+        assert!(c.check_lookup(&media, &forged).is_err(), "a template with media in a read-only root is refused whatever the reply says");
+        assert!(c.check_lookup(&media, &json!({})).is_err());
+        let plain = Lookup::TemplateMedia(p(&read, "plain.ectemplate"));
+        let outside = json!({"mediaFiles": 1, "mediaFolder": p(&base, "nowhere")});
+        assert!(c.check_lookup(&plain, &outside).is_ok(), "a template with no media needs only to be readable");
+        let gone = Lookup::TemplateMedia(p(&read, "missing.ectemplate"));
+        assert!(c.check_lookup(&gone, &forged).is_err(), "a template that can't be read is refused");
+    }
+
     let mut s = McpServer::new(Backend::headless(Session::default()));
     s.backend().confine(Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
     call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Show", "width": 16, "height": 16}}));

@@ -201,7 +201,8 @@ impl Backend {
                 let found = match &lookup {
                     Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
                     Lookup::RenderOutputs => self.run("renderQueue.list", json!({}))?,
-                    Lookup::TemplateMedia(path) => self.run("essential.templateInfo", json!({ "path": path }))?,
+                    // Checked from the template file itself: the app's reply is its own manifest.
+                    Lookup::TemplateMedia(_) => Value::Null,
                 };
                 c.check_lookup(&lookup, &found)?;
             }

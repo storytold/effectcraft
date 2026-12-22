@@ -1004,6 +1004,20 @@ fn template_media_path(media_dir: &std::path::Path, entry: &str) -> Option<std::
     (out.parent().and_then(std::path::Path::parent) == Some(media_dir) && out.file_name() == Some(std::ffi::OsStr::new(file))).then_some(out)
 }
 
+/// How many of a template's archive entries an import extracts into `media_dir` (the ones
+/// [`template_media_path`] accepts; one it skips writes nothing).
+fn count_media(media_dir: &std::path::Path, entries: &[(String, Vec<u8>)]) -> usize {
+    entries.iter().filter(|(k, _)| template_media_path(media_dir, k).is_some()).count()
+}
+
+/// How many media files importing the template `bytes` would extract, as `essential.importTemplate`
+/// decides it. A caller that must not take this from the app's reply (a manifest can carry any
+/// value for the keys `essential.templateInfo` adds) reads the template itself and asks here.
+pub fn template_media_files(path: &str, bytes: &[u8]) -> std::result::Result<usize, String> {
+    let (_, _, entries) = read_template(bytes)?;
+    Ok(count_media(&template_media_dir(path), &entries))
+}
+
 fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.importTemplate";
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ectemplate)"))?.to_string();
@@ -1140,7 +1154,7 @@ fn template_info(s: &mut Session, p: &Value) -> Result<Value> {
     // checked against its write roots.
     // Only the entries an import would extract count: one it skips writes nothing.
     let media_dir = template_media_dir(path);
-    let media = entries.iter().filter(|(k, _)| template_media_path(&media_dir, k).is_some()).count();
+    let media = count_media(&media_dir, &entries);
     if let Some(m) = manifest.as_object_mut() {
         m.insert("mediaFiles".into(), json!(media));
         m.insert("mediaFolder".into(), json!(media_dir.to_string_lossy()));
