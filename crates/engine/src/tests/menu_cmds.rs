@@ -2989,15 +2989,48 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         let r = s.execute("layer.unprecompose", json!({"layers": [pre, copy]})).unwrap();
         assert!(r["skipped"].as_array().unwrap().len() == 1 && r["layers"].as_array().unwrap().len() == 2, "{r}");
     }
-    // An expression in one names the other through its composition.
-    let (mut s, pre) = scene("comp(\"Outer\").layer(\"Other\").transform.opacity");
-    s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
-    let other = s.state.selected_layers[0].0;
-    s.execute("layer.rename", json!({"layer": other, "name": "Other"})).unwrap();
-    let w = warnings(&mut s, &[pre, other]);
-    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("“Other”: layer “B” Opacity has an expression that refers to “Other”"), "{w:?}");
-    let r = s.execute("layer.unprecompose", json!({"layers": [pre, other]})).unwrap();
-    assert!(r["layers"].as_array().unwrap().len() == 2 && layer(&s, other).name == "Other", "{r}");
+    // An expression in one names the other through its composition: “Other”, at the top.
+    let with_other = |text: &str| {
+        let (mut s, pre) = scene("100");
+        let comp_named = |s: &Session, name: &str| s.project.find_by_name(name).unwrap().id.0;
+        let plain = s.execute("comp.new", json!({"name": "Plain", "width": 640, "height": 360, "frameRate": 30, "duration": 5})).unwrap();
+        for _ in 0..2 {
+            solid(&mut s, "#00ff00");
+        }
+        let inner = comp_named(&s, "Inner");
+        s.execute("comp.open", json!({"comp": inner})).unwrap();
+        let b = id_named(&s, "B");
+        s.execute("prop.setExpression", json!({"layer": b, "path": "transform/opacity", "expression": text})).unwrap();
+        let main = comp_named(&s, "Main");
+        s.execute("comp.open", json!({"comp": main})).unwrap();
+        let other = s.execute("layer.addItem", json!({"item": plain["comp"]})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.rename", json!({"layer": other, "name": "Other"})).unwrap();
+        s.execute("layer.arrange", json!({"layers": [other], "to": "front"})).unwrap();
+        (s, pre, other)
+    };
+    for (call, why) in [
+        ("comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
+        ("comp('Main') .layer(1)", "refers to “Other”"),
+        ("comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
+        ("comp(\"Main\").layer(1 + 0)", "picks a layer by a computed value"),
+        ("var c = comp(\"Main\"); c.layer(1)", "refers to “Other”"),
+    ] {
+        let (mut s, pre, other) = with_other(&format!("{call}.transform.opacity"));
+        let w = warnings(&mut s, &[pre, other]);
+        assert!(w.iter().any(|w| w.as_str().unwrap().starts_with("“Other”: layer “B” Opacity") && w.as_str().unwrap().contains(why)), "{call}: {w:?}");
+        // The one that reads it is left alone, and still reads it.
+        s.execute("prop.set", json!({"layer": pre, "path": "transform/opacity", "value": 50})).unwrap();
+        let e = s.execute("layer.unprecompose", json!({"layers": [pre, other]})).unwrap_err().to_string();
+        assert!(e.contains(why), "{call}: {e}");
+    }
+    // One layer in the place of another keeps every number, but a computed one can still be it.
+    let mut s = precomp_scene();
+    let (a, c) = (id_named(&s, "A"), id_named(&s, "C"));
+    let one = s.execute("layer.precompose", json!({"layers": [c], "name": "One"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "thisComp.layer(4 - index).index"})).unwrap();
+    warned_then_forced(&mut s, one, "layer “A” Opacity picks a layer by a computed value");
+    let (mut s, pre, other) = with_other("comp(\"Plain\").layer(\"Other\").transform.opacity");
+    assert_eq!(warnings(&mut s, &[pre, other]), Vec::<serde_json::Value>::new(), "another composition's “Other”");
     // The same name in the composition the pre-comp layer shows is another matter: it stays there.
     let (mut s, pre) = scene("comp(\"Inner\").layer(\"A\").transform.opacity + comp(\"Inner\").layer(1).transform.opacity");
     s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
