@@ -1555,7 +1555,7 @@ fn reveal_rows(app: &EffectcraftApp, l: &Layer, kinds: &[String], rows: &mut Vec
         }
         wanted.extend(picked.iter().copied());
     }
-    revealed_rows(rows, l, &wanted, &shown_groups, &tl.open_groups, tl.full_groups.get(&l.id.0), has("shapeContents"));
+    revealed_rows(rows, l, &wanted, &shown_groups, &tl.open_groups, tl.full_groups.get(&l.id.0));
     if has("waveform")
         && let Some(item) = super::waveform::audio_item(&app.session.project, l)
     {
@@ -1565,9 +1565,10 @@ fn reveal_rows(app: &EffectcraftApp, l: &Layer, kinds: &[String], rows: &mut Vec
 
 /// Rows for the revealed properties `shown` of `l`, in tree order. Those inside an effect show
 /// under the effect and its groups, as in After Effects (Puppet ▸ Mesh 1 ▸ Deform ▸ Puppet
-/// Pin 1 ▸ Position: every pin's Position is told apart, #273). UU also keeps the shape Contents
-/// hierarchy. Other properties (Transform, masks…) appear on their own. Groups in `skip` already
-/// show with their contents; those in `full` (twirled open by hand since the reveal) show all of theirs.
+/// Pin 1 ▸ Position: every pin's Position is told apart, #273), and those in a shape layer's
+/// Contents under their groups (#5143). Other properties (Transform, masks…) appear on their own.
+/// Groups in `skip` already show with their contents; those in `full` (twirled open by hand since
+/// the reveal) show all of theirs.
 fn revealed_rows(
     rows: &mut Vec<Row>,
     l: &Layer,
@@ -1575,7 +1576,6 @@ fn revealed_rows(
     skip: &[u64],
     open: &std::collections::BTreeSet<u64>,
     full: Option<&std::collections::BTreeSet<u64>>,
-    show_shape_groups: bool,
 ) {
     struct Tree<'a> {
         l: &'a Layer,
@@ -1629,7 +1629,7 @@ fn revealed_rows(
         }
     }
     let wanted = |p: &Property| shown.contains(&p.uid) && prop_visible(p, l);
-    let matching_groups = reveal_group_paths(l, show_shape_groups, skip, None, |n| matches!(n, Node::Prop(p) if wanted(p)));
+    let matching_groups = reveal_group_paths(l, skip, None, |n| matches!(n, Node::Prop(p) if wanted(p)));
     let tree = Tree { l, wanted: &wanted, matching_groups, skip, open, full };
     for c in &l.props.children {
         match c {
@@ -1638,7 +1638,7 @@ fn revealed_rows(
                     group(rows, &tree, e, 1, None);
                 }
             }
-            Node::Group(g) if show_shape_groups && g.match_id == "contents" => group(rows, &tree, g, 1, Some(&l.props)),
+            Node::Group(g) if g.match_id == "contents" => group(rows, &tree, g, 1, Some(&l.props)),
             Node::Group(g) => props(rows, &tree, g),
             Node::Prop(p) if wanted(p) => rows.push(Row { layer: l.id, depth: 1, kind: RowKind::Prop { uid: p.uid } }),
             Node::Prop(_) => {}
@@ -1646,12 +1646,11 @@ fn revealed_rows(
     }
 }
 
-/// Ancestors of matching nodes inside effects and (for UU) shape Contents. When replacing
+/// Ancestors of matching nodes inside effects and shape Contents. When replacing
 /// this layer's previous picks, evict its node IDs in the same walk. Groups already shown
 /// in full own their rows, so their leaves must not open an empty parent after a viewer pick.
 pub(crate) fn reveal_group_paths(
     l: &Layer,
-    modified: bool,
     skip: &[u64],
     mut previous: Option<&mut std::collections::BTreeSet<u64>>,
     picked: impl Fn(&Node) -> bool,
@@ -1665,7 +1664,7 @@ pub(crate) fn reveal_group_paths(
             old.remove(&root.uid());
         }
         let Node::Group(g) = root else { continue };
-        let nested = g.match_id == "effects" || (modified && g.match_id == "contents");
+        let nested = matches!(g.match_id.as_str(), "effects" | "contents");
         if !nested && previous.as_ref().is_none_or(|old| old.is_empty()) {
             continue;
         }
@@ -1695,13 +1694,15 @@ pub(crate) fn reveal_group_paths(
     groups
 }
 
-/// After a reveal shortcut that picks properties by state (EE expressions): those inside effects
-/// on `layers` show under their effect, twirled open.
+/// After a reveal shortcut that picks properties by state (EE expressions, SS selected): those
+/// inside effects and shape Contents on `layers` show under their groups, twirled open.
 pub(crate) fn open_revealed(app: &mut EffectcraftApp, layers: &[u64], kinds: &[String]) {
-    for kind in kinds.iter().filter(|k| matches!(k.as_str(), "animated" | "expressions")) {
+    for kind in kinds.iter().filter(|k| matches!(k.as_str(), "animated" | "expressions" | "selected")) {
         for id in layers {
             let Some(l) = app.session.active_comp().and_then(|c| c.layer(LayerId(*id))) else { continue };
-            let groups = reveal_group_paths(l, false, &[], None, |n| matches!(n, Node::Prop(p) if prop_visible(p, l) && reveal_matches(p, &[], kind)));
+            let selected = |p: &Property| kind == "selected" && app.session.state.selected_props.contains(&(l.id, p.uid));
+            let groups =
+                reveal_group_paths(l, &[], None, |n| matches!(n, Node::Prop(p) if prop_visible(p, l) && (selected(p) || reveal_matches(p, &[], kind))));
             app.ui.timeline.open_groups.extend(groups);
         }
     }
@@ -1715,7 +1716,7 @@ pub fn keep_in_view(app: &mut EffectcraftApp, layer: LayerId, prop: u64) {
         return;
     }
     if let Some(l) = app.session.active_comp().and_then(|c| c.layer(layer)) {
-        app.ui.timeline.open_groups.extend(reveal_group_paths(l, false, &[], None, |n| n.uid() == prop));
+        app.ui.timeline.open_groups.extend(reveal_group_paths(l, &[], None, |n| n.uid() == prop));
     }
     let tl = &mut app.ui.timeline;
     if tl.layer_reveal.get(&layer.0).is_some_and(|k| k.iter().any(|k| k == "props")) {

@@ -207,11 +207,9 @@ fn shape_size_chain_starts_unlinked_and_keeps_the_ratio_when_linked() {
     let (size, oval, scale) =
         (uid(&s, l, "contents/group/contents/rect/size"), uid(&s, o, "contents/group/contents/ellipse/size"), uid(&s, l, "transform/scale"));
     let mut h = harness(s);
-    for (layer, props) in [(l, vec![size, scale]), (o, vec![oval])] {
-        h.state_mut().ui.timeline.open_layers.insert(layer);
-        h.state_mut().ui.timeline.layer_reveal.insert(layer, vec!["props".into()]);
-        h.state_mut().ui.timeline.reveal_props.extend(props);
-    }
+    let props = json!([{"layer": l, "prop": size}, {"layer": l, "prop": scale}, {"layer": o, "prop": oval}]);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::frontend(h.state_mut(), &ctx, "timeline.revealProps", json!({"props": props})).unwrap();
     h.run_steps(2);
     let value = |h: &Harness<'_, EffectcraftApp>, l: u64, uid: u64| {
         h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.prop(&format!("@{uid}")).unwrap().value.components()
