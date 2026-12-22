@@ -576,6 +576,9 @@ struct Code {
     /// The brackets that are open, and the last one closed.
     open: Vec<Bracket>,
     closed: Option<Bracket>,
+    /// A `/` came right after a `}`: only a parser can tell for every case what that is, a labelled
+    /// block or a function's body for one.
+    unsure: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -620,6 +623,8 @@ impl Code {
 
     /// Reads one comment, string, regular expression or character of code; how long it is.
     fn token(&mut self, rest: &str, c: char) -> usize {
+        let comment = rest.starts_with("//") || rest.starts_with("/*");
+        self.unsure |= c == '/' && !comment && self.text.trim_end().ends_with('}');
         let len = match rest.get(..2) {
             Some("//") => rest.find(LINE_ENDS).unwrap_or(rest.len()),
             Some("/*") => rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4),
@@ -716,7 +721,7 @@ fn regex_len(text: &str) -> Option<usize> {
 
 /// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
-    let Code { text: code, strings, .. } = Code::of(text);
+    let Code { text: code, strings, unsure, .. } = Code::of(text);
     let call = |at: usize| {
         let end = at + "layer".len();
         let (owner, rest) = match strings.iter().find(|r| r.contains(&at)) {
@@ -727,6 +732,8 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
             Some(_) => return None,
             None => (code.get(..at)?.trim_end().strip_suffix('.'), code.get(end..)?),
         };
+        // `comp("Main")?.layer?.(…)` is the same call too.
+        let owner = owner.map(|o| o.trim_end().trim_end_matches("?.").trim_end_matches('?'));
         let on = match owner.map(str::trim_end) {
             Some(owner) if ends_in_word(owner, "thisComp") => On::Own,
             Some(owner) => On::Comp(called_comp(owner).map(str::to_string)),
@@ -734,7 +741,8 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
             None if code.get(..at)?.ends_with(|c: char| c.is_alphanumeric() || c == '_') => return None,
             None => On::Own,
         };
-        let Some(rest) = rest.trim_start().strip_prefix('(').map(str::trim_start) else {
+        let called = rest.trim_start();
+        let Some(rest) = called.strip_prefix("?.").unwrap_or(called).trim_start().strip_prefix('(').map(str::trim_start) else {
             // The method itself (`thisComp.layer.call(…)`) can be called with anything, by any name;
             // a longer name (`thisComp.layers`), a variable or a value to work with is no method.
             let longer = rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
@@ -753,7 +761,12 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
         let index = rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits));
         Some((on, index.map_or(LayerArg::Computed, LayerArg::Index)))
     };
-    code.match_indices("layer").filter_map(|(at, _)| call(at)).collect()
+    let mut calls: Vec<_> = code.match_indices("layer").filter_map(|(at, _)| call(at)).collect();
+    if unsure && calls.len() < text.matches("layer").count() {
+        // One may have been taken for text.
+        calls.push((On::Comp(None), LayerArg::Computed));
+    }
+    calls
 }
 
 /// The name in `comp("Name")` at the end of `owner`.

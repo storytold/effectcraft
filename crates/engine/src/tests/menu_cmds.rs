@@ -3031,6 +3031,10 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("var r = {valueOf: function() { return 100 }} / comp(\"Main\").layer(2) / 2; r", "the layers below “Other” are renumbered"),
         ("var o = {if: function() { return 100 }}; o.if(true) / comp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
         ("var c = comp(\"Main\"); c.layer?.call(c, \"Other\")", "picks a layer by a computed value"),
+        ("label: { 1 } /\"/.test(0); comp(\"Main\").layer(\"Other\")", "picks a layer by a computed value"),
+        ("var r = function() {} / comp(\"Main\").layer(\"Other\") / 2; r", "picks a layer by a computed value"),
+        ("comp(\"Main\")?.layer(\"Other\")", "refers to “Other”"),
+        ("comp(\"Main\")?.[\"layer\"]?.(\"Other\")", "refers to “Other”"),
         ("if (true) { 1 } /\"/.test(0); comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
         ("var c = comp(\"Main\"), f = c.layer; f.call(c, \"Other\")", "picks a layer by a computed value"),
         ("(4) / comp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
@@ -3073,6 +3077,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     for text in [
         // Another composition's “Other”.
         "comp(\"Plain\").layer(\"Other\").transform.opacity",
+        "comp(\"Plain\")?.layer(\"Other\").transform.opacity",
         // Only text.
         "'comp(\"Main\").layer(\"Other\")'.length",
         "100 // comp(\"Main\").layer(\"Other\")",
