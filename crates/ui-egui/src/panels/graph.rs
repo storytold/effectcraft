@@ -575,7 +575,7 @@ fn range_floor(lo: f64, hi: f64) -> f64 {
     1e-6_f64.max(lo.abs().max(hi.abs()) * 1e-9)
 }
 
-/// The widest span the wheel and hand gestures can zoom out to.
+/// The widest span a wheel or pinch zoom can zoom out to.
 const MAX_NAV_SPAN: f64 = 1e12;
 
 /// A value range the graph can draw: finite endpoints, `hi > lo` and a span of at least
@@ -586,9 +586,16 @@ pub(crate) fn valid_range(lo: f64, hi: f64) -> Option<(f64, f64)> {
     (lo.is_finite() && hi.is_finite() && span.is_finite() && span >= range_floor(lo, hi)).then_some((lo, hi))
 }
 
-/// A range a wheel or hand gesture may move to from `from`: drawable, and no wider than
-/// [`MAX_NAV_SPAN`] unless it is no wider than the range it starts from (a pan, or a zoom in on a
-/// curve that Auto-zoom framed wider than the cap).
+/// The range `from` panned by `dv` along the value axis, if it is still drawable. A pan keeps the
+/// span, so [`MAX_NAV_SPAN`] (a zoom-out limit) is not checked: rounding can make the moved span one
+/// f64 step wider than it was, which must not stop the pan.
+pub(crate) fn pan_range((lo, hi): (f64, f64), dv: f64) -> Option<(f64, f64)> {
+    valid_range(lo + dv, hi + dv)
+}
+
+/// A range a zoom may move to from `from`: drawable, and no wider than [`MAX_NAV_SPAN`] unless it
+/// is no wider than the range it starts from (a zoom in on a curve that Auto-zoom framed wider than
+/// the cap).
 pub(crate) fn nav_range(from: (f64, f64), lo: f64, hi: f64) -> Option<(f64, f64)> {
     valid_range(lo, hi).filter(|(l, h)| h - l <= MAX_NAV_SPAN.max(from.1 - from.0))
 }
@@ -611,7 +618,7 @@ pub(crate) fn wheel_nav(app: &mut EffectcraftApp, ui: &egui::Ui, plot: Rect) {
         }
     } else if scroll.y.abs() > 0.0 {
         let dv = scroll.y as f64 / plot.height().max(1.0) as f64 * span;
-        if let Some(range) = nav_range((lo, hi), lo + dv, hi + dv) {
+        if let Some(range) = pan_range((lo, hi), dv) {
             app.ui.timeline.graph_auto_zoom = false;
             app.ui.timeline.graph_range = Some(range);
         }

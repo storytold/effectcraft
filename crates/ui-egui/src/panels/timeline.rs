@@ -2859,20 +2859,46 @@ fn reveal_scroll(app: &mut EffectcraftApp, g: &Tl) {
     }
 }
 
-/// The modifiers a wheel gesture holds after `events` (its `MouseWheel` phases and modifiers, in
-/// order), given the `(modifiers, in_touch)` it held before. This mirrors egui's own latching: a
+/// egui's scroll action timeouts (private in its `wheel_state.rs`): how long after its last event a
+/// wheel gesture is over when no `End` came. A finger resting on a trackpad mid-gesture sends
+/// nothing, so it gets longer.
+const SCROLL_ACTION_TIMEOUT: f64 = 0.150;
+const RESTING_FINGER_TIMEOUT: f64 = 1.0;
+
+/// The wheel gesture in progress, as of its last event.
+#[derive(Clone, Copy)]
+struct WheelLatch {
+    modifiers: egui::Modifiers,
+    /// Between a trackpad's `Start` and `End`.
+    in_touch: bool,
+    source: egui::MouseWheelSource,
+    time: f64,
+}
+
+impl WheelLatch {
+    fn timed_out(&self, now: f64) -> bool {
+        let timeout = if self.in_touch && self.source == egui::MouseWheelSource::Trackpad { RESTING_FINGER_TIMEOUT } else { SCROLL_ACTION_TIMEOUT };
+        now - self.time > timeout
+    }
+}
+
+/// The wheel gesture after `events` (its `MouseWheel` phases, modifiers and sources, in order, all
+/// read in the pass at `now`), given the one in progress before. This mirrors egui's own latching: a
 /// trackpad gesture (`Start`, then `Move`s) keeps its start modifiers and only adds newly pressed
 /// ones, so letting go of Alt mid-gesture does not change it; a `Move` with no touch in progress (a
-/// discrete wheel) takes the event's modifiers; `End` and `Cancel` clear them.
+/// discrete wheel) takes the event's modifiers; `End` and `Cancel` clear them. A gesture that timed
+/// out is over before the next event is read, so a lost `End` cannot pass its modifiers on.
 fn latch_wheel_modifiers(
-    mut state: Option<(egui::Modifiers, bool)>,
-    events: impl IntoIterator<Item = (egui::TouchPhase, egui::Modifiers)>,
-) -> Option<(egui::Modifiers, bool)> {
-    for (phase, m) in events {
-        state = match (phase, state) {
-            (egui::TouchPhase::Start, _) => Some((m, true)),
-            (egui::TouchPhase::Move, Some((held, true))) => Some((held | m, true)),
-            (egui::TouchPhase::Move, _) => Some((m, false)),
+    mut state: Option<WheelLatch>,
+    now: f64,
+    events: impl IntoIterator<Item = (egui::TouchPhase, egui::Modifiers, egui::MouseWheelSource)>,
+) -> Option<WheelLatch> {
+    for (phase, m, source) in events {
+        let latch = |modifiers, in_touch| Some(WheelLatch { modifiers, in_touch, source, time: now });
+        state = match (phase, state.filter(|s| !s.timed_out(now))) {
+            (egui::TouchPhase::Start, _) => latch(m, true),
+            (egui::TouchPhase::Move, Some(held)) if held.in_touch => latch(held.modifiers | m, true),
+            (egui::TouchPhase::Move, _) => latch(m, false),
             (egui::TouchPhase::End | egui::TouchPhase::Cancel, _) => None,
         };
     }
@@ -2884,26 +2910,28 @@ fn latch_wheel_modifiers(
 /// into a graph pan as soon as Alt is released while the wheel is still settling.
 fn wheel_modifiers(ui: &egui::Ui) -> Option<egui::Modifiers> {
     let id = egui::Id::unique("timeline-wheel-modifiers");
-    let held = if ui.input(|i| i.is_scrolling()) { ui.ctx().data(|d| d.get_temp::<(egui::Modifiers, bool)>(id)) } else { None };
-    let events = ui.input(|i| {
-        i.events
+    let held = if ui.input(|i| i.is_scrolling()) { ui.ctx().data(|d| d.get_temp::<WheelLatch>(id)) } else { None };
+    let (now, events) = ui.input(|i| {
+        let events = i
+            .events
             .iter()
             .filter_map(|e| match e {
-                egui::Event::MouseWheel { modifiers, phase, .. } => Some((*phase, *modifiers)),
+                egui::Event::MouseWheel { modifiers, phase, source, .. } => Some((*phase, *modifiers, *source)),
                 _ => None,
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (i.time, events)
     });
-    let state = latch_wheel_modifiers(held, events);
+    let state = latch_wheel_modifiers(held, now, events);
     ui.ctx().data_mut(|d| match state {
         Some(s) => {
             d.insert_temp(id, s);
         }
         None => {
-            d.remove::<(egui::Modifiers, bool)>(id);
+            d.remove::<WheelLatch>(id);
         }
     });
-    state.map(|(m, _)| m)
+    state.map(|s| s.modifiers)
 }
 
 /// Mouse wheel and pinch over the rows: zoom time or scroll.
@@ -5180,7 +5208,8 @@ fn hand_tool_pan(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) {
     if pan {
         let delta = ui.input(|i| i.pointer.delta());
         // A pan that began on the Graph Editor's plot moves its value axis, not the layer
-        // outline (the outline keeps its own scroll wheel). The time axis pans either way.
+        // outline (the outline keeps its own scroll wheel). The time axis pans either way. Only
+        // vertical movement is value navigation: a click or a time pan leaves Auto-zoom on.
         let graph_area = Rect::from_min_max(pos2(graph_x0, rows_rect.min.y), rows_rect.max);
         let plot = super::graph::plot_rect(graph_area);
         let over_graph = app.ui.timeline.graph_editor && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| plot.contains(p));
@@ -5188,7 +5217,9 @@ fn hand_tool_pan(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) {
             let (lo, hi) = app.ui.timeline.graph_range.unwrap_or((0.0, 100.0));
             let span = (hi - lo).max(1e-9);
             let dv = delta.y as f64 / plot.height().max(1.0) as f64 * span;
-            if let Some(range) = super::graph::nav_range((lo, hi), lo + dv, hi + dv) {
+            if delta.y != 0.0
+                && let Some(range) = super::graph::pan_range((lo, hi), dv)
+            {
                 app.ui.timeline.graph_auto_zoom = false;
                 app.ui.timeline.graph_range = Some(range);
             }

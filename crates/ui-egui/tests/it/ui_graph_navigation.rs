@@ -159,6 +159,54 @@ fn space_hand_pans_the_value_axis() {
     assert_eq!(h.state().ui.timeline.scroll_y, scroll, "the layer outline did not scroll");
 }
 
+/// Only vertical movement is value navigation: a click with the middle button or the Spacebar hand,
+/// and a horizontal time pan with either, leave Auto-zoom on.
+#[test]
+fn a_hand_click_or_time_pan_on_the_plot_keeps_auto_zoom_on() {
+    for (button, hand) in [(egui::PointerButton::Middle, false), (egui::PointerButton::Primary, true)] {
+        let mut h = harness();
+        h.state_mut().ui.timeline.pps = Some(300.0);
+        h.state_mut().ui.timeline.start = 1.0;
+        h.run_steps(2);
+        assert!(h.state().ui.timeline.graph_auto_zoom, "the fixture starts with Auto-zoom on");
+        let before = range(&h);
+        let at = plot(&h).center();
+        if hand {
+            space(&mut h, true);
+        }
+        drag(&mut h, button, at, at);
+        assert!(h.state().ui.timeline.graph_auto_zoom, "a click leaves Auto-zoom on (Spacebar hand: {hand})");
+        drag(&mut h, button, at, at - vec2(120.0, 0.0));
+        if hand {
+            space(&mut h, false);
+        }
+        assert!(h.state().ui.timeline.graph_auto_zoom, "a horizontal pan leaves Auto-zoom on (Spacebar hand: {hand})");
+        assert!(h.state().ui.timeline.start > 1.0, "the time axis pans: {}", h.state().ui.timeline.start);
+        assert_eq!(range(&h), before, "the value range is untouched");
+    }
+}
+
+/// A pan keeps the span, so the zoom-out limit must not refuse it: on a range wider than the limit,
+/// rounding makes some moved spans slightly wider than the one before.
+#[test]
+fn every_wheel_step_pans_a_very_wide_range() {
+    let mut h = harness();
+    h.state_mut().ui.timeline.graph_auto_zoom = false;
+    // Across 2^50 the two ends round to different f64 steps.
+    let start = (1.125e15, 1.127e15);
+    h.state_mut().ui.timeline.graph_range = Some(start);
+    h.run_steps(2);
+    let at = plot(&h).center();
+    for half_points in 1..=15 {
+        h.state_mut().ui.timeline.graph_range = Some(start);
+        h.run_steps(1);
+        // Below 8 points egui applies a wheel delta whole, in the same pass.
+        let dy = half_points as f32 * 0.5;
+        wheel(&mut h, at, vec2(0.0, dy), Modifiers::NONE);
+        assert!(range(&h).0 > start.0, "a {dy} point wheel step pans: {:?}", range(&h));
+    }
+}
+
 /// Alt+wheel over the plot still zooms time (the gesture it kept from #428), and horizontal /
 /// Shift+wheel still pans time; neither moves the graph value range.
 #[test]
@@ -287,4 +335,28 @@ fn auto_zoom_fits_a_sub_unit_curve() {
     // Tight around 0.1..0.4 (plus the 8% padding), not stretched to a full unit.
     assert!((hi - lo) < 0.75, "Auto-zoom fits the sub-unit curve: {lo}..{hi} (span {})", hi - lo);
     assert!(lo > 0.0 && hi < 0.8, "Auto-zoom frames 0.1..0.4: {lo}..{hi}");
+    assert!(lo < 0.1 && 0.4 < hi, "both keys are inside the range: {lo}..{hi}");
+}
+
+/// A wheel whose `End` never comes (some Wayland mouse wheels send only `Start`) times out: the next
+/// scroll is a new gesture and does not inherit the old one's Alt.
+#[test]
+fn a_timed_out_gesture_does_not_pass_its_modifiers_on() {
+    let mut h = harness();
+    h.state_mut().ui.timeline.pps = Some(300.0);
+    h.state_mut().ui.timeline.graph_auto_zoom = false;
+    h.state_mut().ui.timeline.graph_range = Some((0.0, 800.0));
+    h.run_steps(2);
+    let at = plot(&h).center();
+    let before = (h.state().ui.timeline.pps.expect("pps"), range(&h));
+    let ev = |phase, delta, modifiers| Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers, phase, source: egui::MouseWheelSource::Unknown };
+    h.event(Event::PointerMoved(at));
+    h.step();
+    h.input_mut().events.extend([Event::ModifiersChanged(Modifiers::ALT), ev(egui::TouchPhase::Start, Vec2::ZERO, Modifiers::ALT)]);
+    h.step();
+    // The harness's next step is 0.25 s later, past egui's timeout, with no pass in between.
+    h.input_mut().events.extend([Event::ModifiersChanged(Modifiers::NONE), ev(egui::TouchPhase::Move, vec2(0.0, 120.0), Modifiers::NONE)]);
+    h.run_steps(3);
+    assert_eq!(h.state().ui.timeline.pps.expect("pps"), before.0, "the plain scroll does not zoom time");
+    assert!(range(&h).0 > before.1.0, "the plain scroll pans the value axis: {:?}", range(&h));
 }
