@@ -83,8 +83,9 @@ pub struct Image {
 }
 
 /// Most samples [`Image::sample_area`] takes along one axis of a destination pixel: bounds the
-/// cost where a layer is squeezed to a sliver or meets its horizon.
-const MAX_AREA_TAPS: f64 = 32.0;
+/// cost where a layer is squeezed to a sliver or meets its horizon. A step of more source pixels
+/// than this misses some.
+pub const MAX_AREA_TAPS: f64 = 32.0;
 
 /// What a source step may have over a whole number of pixels without one more sample, so that
 /// rounding adds none to a pin at full or half size. It moves a value by less than 1/255.

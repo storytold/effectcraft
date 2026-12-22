@@ -150,6 +150,7 @@ fn mirror_offset_polar_spherize_corner_pin() {
     effect_case("ec.distort.cornerpin", &[("ul", pt(-8.0, 6.0)), ("ur", pt(75.0, -4.0)), ("lr", pt(50.0, 30.0)), ("ll", pt(12.0, 50.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(9.0, 5.0)), ("ur", pt(21.0, 8.0)), ("lr", pt(17.0, 21.0)), ("ll", pt(11.0, 17.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(70.0, 55.0)), ("ur", pt(120.0, 55.0)), ("lr", pt(120.0, 90.0)), ("ll", pt(70.0, 90.0))]);
+    effect_case("ec.distort.cornerpin", &[("ul", pt(9.3, 5.4)), ("ur", pt(10.7, 5.4)), ("lr", pt(10.7, 6.3)), ("ll", pt(9.3, 6.3))]);
     // The horizon runs through the buffer.
     effect_case("ec.distort.cornerpin", &[("ul", pt(25.0, 4.0)), ("ur", pt(45.0, 4.0)), ("lr", pt(80.0, 74.0)), ("ll", pt(-10.0, 74.0))]);
     // The horizon runs through pixel centres.

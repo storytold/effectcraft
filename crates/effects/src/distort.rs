@@ -387,10 +387,12 @@ fn transform(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-/// Whether a Corner Pin with this inverse matrix needs its pixels' areas averaged. An affine pin
-/// that shrinks nothing does not: the plain warp draws it, and copies an identity pin.
+/// Whether a Corner Pin with this inverse matrix needs its pixels' areas averaged. The plain warp
+/// draws an affine pin that shrinks nothing (it copies an identity pin), and one that shrinks further
+/// than the samples of an area reach (it halves the layer first).
 pub fn corner_pin_filters(inv: &Mat3) -> bool {
-    !inv.is_affine() || inverse_steps(inv, Vec2::ZERO).is_some_and(|[_, right, down]| effectcraft_raster::averages_area(right, down))
+    let averages = || inverse_steps(inv, Vec2::ZERO).is_some_and(|[_, right, down]| effectcraft_raster::averages_area(right, down));
+    !inv.is_affine() || (inv.mean_scale() <= effectcraft_raster::MAX_AREA_TAPS && averages())
 }
 
 /// Whether a Corner Pin's horizon runs through the buffer although the whole layer lies in front of
@@ -630,11 +632,16 @@ mod tests {
 
     #[test]
     fn a_shrinking_corner_pin_averages_a_fine_pattern() {
-        let checkerboard = crate::util::gen_image(320, 180, |x, y| if (x + y) % 2 == 0 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
-        let o = pinned(checkerboard, SMALL_QUAD);
-        let inside: Vec<f32> = o.img.data.iter().filter(|p| p[3] > 0.999).map(|p| p[0]).collect();
-        assert!(!inside.is_empty());
-        assert!(inside.iter().all(|v| (v - 0.5).abs() < 0.1), "the pattern shows through: {inside:?}");
+        // The second quad is 1/64 of the layer, and its pixels' centres lie on pixels of one colour.
+        let (left, top) = (1.0 / 128.0, 1.0 / 128.0);
+        let dot = [[left, top], [left + 5.0, top], [left + 5.0, top + 3.0], [left, top + 3.0]];
+        for (size, quad) in [([320, 180], SMALL_QUAD), ([320, 192], dot)] {
+            let checkerboard = crate::util::gen_image(size[0], size[1], |x, y| if (x + y) % 2 == 0 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
+            let o = pinned(checkerboard, quad);
+            let inside: Vec<f32> = o.img.data.iter().filter(|p| p[3] > 0.999).map(|p| p[0]).collect();
+            assert!(!inside.is_empty());
+            assert!(inside.iter().all(|v| (v - 0.5).abs() < 0.1), "the pattern shows through: {inside:?}");
+        }
     }
 
     #[test]
