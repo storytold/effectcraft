@@ -90,6 +90,9 @@ struct PathInfo {
     own_groups: Option<String>,
     /// The groups' matrix now (identity for a mask or a path in no group).
     group_m: Mat3,
+    /// A group of the path is scaled to 0 on an axis now. The matrix is singular then, but its
+    /// determinant need not come out as 0 (rounding can leave a residual above any cutoff).
+    flat_group: bool,
     layer_name: String,
     prop_name: String,
     span: (f64, f64),
@@ -138,6 +141,10 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
         .collect();
     let reference = from_other_layer(comp, layer, uid).ok_or_else(|| bad(cmd, "can't reference that path"))?;
     let groups = enclosing_groups(layer, uid);
+    let flat_group = groups.iter().filter_map(|g| g.sub("transform")).any(|tr| {
+        let scale = ctx.v2(layer, tr, "scale", [100.0; 2]);
+        scale[0] == 0.0 || scale[1] == 0.0
+    });
     let no_group_ref = || bad(cmd, "can't reference the transform of that path's group");
     let (own_groups, groups) = if groups.is_empty() {
         (None, None)
@@ -155,6 +162,7 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
         groups,
         own_groups,
         group_m,
+        flat_group,
         layer_name: layer.name.clone(),
         prop_name,
         span: (layer.in_point.seconds(), layer.out_point.seconds()),
@@ -179,7 +187,8 @@ fn enclosing_groups(layer: &Layer, uid: Uid) -> Vec<&PropGroup> {
 /// transforms through `reference`, so the rig keeps up with an animated group. It is the product
 /// `item_matrix` draws the path with: position · rotation · skew · scale · −anchor per group, the
 /// skew as `Mat3::skew_deg(-skew, skewAxis)`. Also defines `gmApply(m, point)` and `gmInvert(m)`,
-/// which is `null` while a group is scaled flat.
+/// which is `null` for a singular matrix, and sets `gmFlat` when a group's scale is 0 on an axis
+/// (rounding can leave such a product's determinant away from 0, so the inverse must not be trusted).
 /// `None` when a transform property can't be referenced.
 fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<String>) -> Option<String> {
     const PARTS: [(&str, &str); 6] =
@@ -200,7 +209,8 @@ fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<Stri
         "function gmMul(m, n) {{ return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], \
          m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]; }}\n\
          function gmRot(d) {{ var r = degreesToRadians(d); return [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]; }}\n\
-         function gmGroup(a, p, s, r, k, ax) {{ var t = Math.tan(degreesToRadians(-k)); \
+         var gmFlat = false;\n\
+         function gmGroup(a, p, s, r, k, ax) {{ if (s[0] === 0 || s[1] === 0) gmFlat = true; var t = Math.tan(degreesToRadians(-k)); \
          return [[1, 0, 0, 1, p[0], p[1]], gmRot(r), gmRot(ax), [1, 0, t, 1, 0, 0], gmRot(-ax), [s[0] / 100, 0, 0, s[1] / 100, 0, 0], [1, 0, 0, 1, -a[0], -a[1]]].reduce(gmMul); }}\n\
          function gmApply(m, v) {{ return [m[0] * v[0] + m[2] * v[1] + m[4], m[1] * v[0] + m[3] * v[1] + m[5]]; }}\n\
          function gmInvert(m) {{ var d = m[0] * m[3] - m[1] * m[2]; if (!(Math.abs(d) > 1e-12)) return null; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }}\n\
@@ -361,9 +371,10 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = target(s, p, C)?;
     let pi = info(s, cid, lid, uid, C)?;
     // Scaled flat, a group drops a coordinate of every vertex: nulls placed now could not give the
-    // path back its shape.
+    // path back its shape. A zero scale is caught by itself, as rounding can leave the product's
+    // determinant well away from 0; the determinant guards the rest.
     let det = pi.group_m.determinant().abs();
-    if det.is_nan() || det <= 1e-12 {
+    if pi.flat_group || det.is_nan() || det <= 1e-12 {
         return Err(bad(C, "a group of that path is scaled to 0: give it a scale first"));
     }
     let nulls = super::app_more::grouped(s, "Points Follow Nulls", |s| {
@@ -378,7 +389,7 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
         let arr = |v: &[[f64; 2]]| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
         let e = format!(
             "{}var nulls = [{}];\nvar pts = [];\nfor (var i = 0; i < nulls.length; i++) {{\n  var n = thisComp.layer(nulls[i]);\n  var q = {};\n  pts.push([q[0], q[1]]);\n}}\n{}{}createPath(pts, {}, {}, {})",
-            pi.own_groups.as_ref().map(|g| format!("{g}var Mi = gmInvert(M);\n")).unwrap_or_default(),
+            pi.own_groups.as_ref().map(|g| format!("{g}var Mi = gmFlat ? null : gmInvert(M);\n")).unwrap_or_default(),
             names.join(", "),
             if pi.own_groups.is_some() {
                 "Mi === null ? [0, 0] : gmApply(Mi, fromComp(n.toComp(n.transform.anchorPoint)))"

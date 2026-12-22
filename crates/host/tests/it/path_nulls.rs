@@ -204,6 +204,77 @@ fn points_follow_nulls_survives_a_group_scaled_to_zero() {
     assert!(back.iter().zip(&before).all(|(a, b)| near(*a, *b)), "the path is at {back:?}, was {before:?}");
 }
 
+/// The triangle in four nested groups: the outer one scaled `[0, 80]` and rotated 30°, the next
+/// scaled ten times and rotated 60°, the two inside it scaled ten times. Their product is singular,
+/// but rounding leaves its determinant at about -1.5e-11 rather than 0. Returns the session, the
+/// layer, the outer group's path and the path's.
+fn flat_behind_deep_groups() -> (Session, u64, String, String) {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "Paths", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
+    let mut groups: Vec<Value> = vec![];
+    for parts in [
+        vec![("scale", json!([0, 80])), ("rotation", json!(30))],
+        vec![("scale", json!([1000, 1000])), ("rotation", json!(60))],
+        vec![("scale", json!([1000, 1000]))],
+        vec![("scale", json!([1000, 1000]))],
+    ] {
+        let mut add = json!({"layer": l, "kind": "group"});
+        if let Some(parent) = groups.last() {
+            add["group"] = parent["uid"].clone();
+        }
+        let g = s.execute("layer.addShapeItem", add).unwrap();
+        for (k, v) in parts {
+            s.execute("prop.set", json!({"layer": l, "path": format!("{}/transform/{k}", g["path"].as_str().unwrap()), "value": v})).unwrap();
+        }
+        groups.push(g);
+    }
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": groups[3]["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let triangle = json!({"vertices": TRIANGLE, "in_tangents": [[0, 0], [0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0], [0, 0]], "closed": true});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": triangle})).unwrap();
+    (s, l, groups[0]["path"].as_str().unwrap().to_string(), path)
+}
+
+const TRIANGLE: [[f64; 2]; 3] = [[0.0, 0.0], [30.0, 0.0], [30.0, 20.0]];
+
+/// A group scaled to 0 is caught by its scale, not by the determinant of the groups' matrix, which
+/// rounding can leave away from 0: the rig is refused, and a rigged path keeps its own shape while
+/// the group is flat instead of following a bogus inverse.
+#[test]
+fn points_follow_nulls_sees_a_flat_group_whatever_the_determinant() {
+    let (mut s, l, outer, path) = flat_behind_deep_groups();
+    let layers = |s: &Session| s.project.comp(s.active_comp_id().unwrap()).unwrap().layers.len();
+    let count = layers(&s);
+    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+    assert!(e.contains("scaled to 0"), "{e}");
+    assert_eq!(layers(&s), count, "the refused rig made nulls");
+
+    let scale = format!("{outer}/transform/scale");
+    s.execute("prop.set", json!({"layer": l, "path": scale, "value": [100, 80]})).unwrap();
+    let before = drawn(&s, l);
+    let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    assert_eq!(nulls.len(), 3, "one null per vertex");
+
+    // Flattened live, the path holds the shape it was rigged with.
+    s.execute("prop.set", json!({"layer": l, "path": scale, "value": [0, 80]})).unwrap();
+    let v = s.execute("prop.get", json!({"layer": l, "path": path})).unwrap();
+    assert!(v.get("expressionError").is_none(), "{v}");
+    let local: Vec<[f64; 2]> = serde_json::from_value(v["evaluated"]["v"]["vertices"].clone()).unwrap();
+    assert_eq!(local.len(), TRIANGLE.len(), "{v}");
+    assert!(local.iter().zip(&TRIANGLE).all(|(a, b)| near(*a, *b)), "the flattened path is {local:?}, was {TRIANGLE:?}");
+
+    // With a scale again, it follows its nulls.
+    s.execute("prop.set", json!({"layer": l, "path": scale, "value": [100, 80]})).unwrap();
+    let back = drawn(&s, l);
+    assert!(back.iter().zip(&before).all(|(a, b)| near(*a, *b)), "the path is at {back:?}, was {before:?}");
+    let to = [before[0][0] + 7.0, before[0][1] - 3.0];
+    s.execute("prop.set", json!({"layer": nulls[0], "path": "transform/position", "value": to})).unwrap();
+    let after = drawn(&s, l);
+    assert!(near(after[0], to), "vertex at {:?}, its null at {to:?}", after[0]);
+    assert!(near(after[1], before[1]) && near(after[2], before[2]));
+}
+
 /// A group named after a sibling's match id (`group`, or `maskPath` beside a path item) is not
 /// what `content(name)` finds: the rig still reads the one it was made from.
 #[test]
