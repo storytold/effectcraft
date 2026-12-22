@@ -1,12 +1,13 @@
 //! Persistent workspace layouts, separate from document-bound and transient UI state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use effectcraft_engine::config::ConfigStore;
 use serde::{Deserialize, Serialize};
 
 use crate::dock::{PanelKind, Workspace};
-use crate::state::UiState;
+use crate::panels::{project, timeline};
+use crate::state::{UiState, default_project_columns, default_project_sort, default_tl_columns};
 
 mod legacy;
 
@@ -35,6 +36,111 @@ struct Snapshot {
     /// A width set with the Timeline splitter. Missing means automatic sizing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeline_outline_width: Option<f32>,
+    /// Missing means every column setting has its default.
+    #[serde(default, skip_serializing_if = "PanelColumns::is_default")]
+    panel_columns: PanelColumns,
+}
+
+/// The Timeline's and the Project panel's columns: which show, their order and dragged widths,
+/// and the Project panel's sort. They belong to the app, not to one workspace. The file holds
+/// only what differs from the defaults, so a default that changes reaches everyone who kept it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct PanelColumns {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeline_columns: Option<BTreeSet<String>>,
+    /// The Modes side of Switches/Modes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    timeline_show_modes: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    timeline_column_widths: BTreeMap<String, f32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    timeline_column_order: Vec<String>,
+    /// The shown columns, left to right.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_columns: Option<Vec<String>>,
+    /// Missing means the default column, ascending: the direction belongs to the column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_sort: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    project_sort_desc: bool,
+    /// Missing means the Name column fits the names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_name_width: Option<f32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    project_column_widths: BTreeMap<String, f32>,
+}
+
+/// The ids in `ids` that name a column of the panel, each once: at most one entry per column.
+fn known_columns(ids: &[String], known: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for id in ids {
+        if known(id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+fn project_column(key: &str) -> bool {
+    project::COLUMNS.iter().any(|c| c.0 == key)
+}
+
+impl PanelColumns {
+    fn capture(ui: &UiState) -> Self {
+        let tl = &ui.timeline;
+        // `ui.set` keeps names it does not know in the list; they show nothing and stay out of the file.
+        let project_columns = known_columns(&ui.project_columns, project_column);
+        Self {
+            timeline_columns: (tl.columns != default_tl_columns()).then(|| tl.columns.clone()),
+            timeline_show_modes: tl.show_modes,
+            timeline_column_widths: tl.column_widths.clone(),
+            timeline_column_order: tl.column_order.clone(),
+            project_columns: (project_columns != default_project_columns()).then_some(project_columns),
+            project_sort: (ui.project_sort_desc || ui.project_sort != default_project_sort()).then(|| ui.project_sort.clone()),
+            project_sort_desc: ui.project_sort_desc,
+            project_name_width: ui.project_name_w,
+            project_column_widths: ui.project_col_widths.clone(),
+        }
+    }
+
+    /// Applies what this version can show. An unknown column or an unusable width, from a newer
+    /// version or an edit by hand, falls back to its default rather than refusing the file.
+    fn apply(self, ui: &mut UiState) {
+        let tl = &mut ui.timeline;
+        // The setters refuse an unknown column, and hold the limits of a drag: they clamp a width
+        // and refuse one that is not finite.
+        tl.columns.clear();
+        for id in self.timeline_columns.unwrap_or_else(default_tl_columns) {
+            if let Err(error) = timeline::set_column(tl, &id, true) {
+                log::warn!("{FILE}: {error}");
+            }
+        }
+        tl.show_modes = self.timeline_show_modes;
+        tl.column_order = known_columns(&self.timeline_column_order, |id| timeline::COLUMNS.iter().any(|c| c.0 == id));
+        tl.column_widths.clear();
+        for (id, width) in self.timeline_column_widths {
+            if let Err(error) = timeline::set_column_width(tl, &id, Some(width)) {
+                log::warn!("{FILE}: {error}");
+            }
+        }
+        ui.project_col_widths.clear();
+        for (key, width) in self.project_column_widths {
+            if let Err(error) = project::set_column_width(ui, &key, Some(width)) {
+                log::warn!("{FILE}: {error}");
+            }
+        }
+        ui.project_columns = self.project_columns.map_or_else(default_project_columns, |keys| known_columns(&keys, project_column));
+        let sort = self.project_sort.filter(|key| project::is_sort_column(key));
+        ui.project_sort_desc = sort.is_some() && self.project_sort_desc;
+        ui.project_sort = sort.unwrap_or_else(default_project_sort);
+        // Its limit is the panel's width, so the panel clamps it when it is drawn.
+        ui.project_name_w = self.project_name_width.filter(|w| w.is_finite());
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Snapshot {
@@ -48,6 +154,7 @@ impl Snapshot {
             saved_workspaces: ui.saved_workspaces.clone(),
             locked: ui.dock_locked,
             timeline_outline_width: ui.timeline.outline_width,
+            panel_columns: PanelColumns::capture(ui),
         }
     }
 
@@ -59,6 +166,7 @@ impl Snapshot {
         ui.saved_workspaces = self.saved_workspaces;
         ui.dock_locked = self.locked;
         ui.timeline.outline_width = self.timeline_outline_width;
+        self.panel_columns.apply(ui);
         // Reserve restored viewer slots without restoring any project-specific composition
         // links. New Viewer allocates from this map, including after switching named layouts.
         for workspace in std::iter::once(&ui.dock).chain(ui.saved_workspaces.values()) {
@@ -173,6 +281,7 @@ impl WorkspaceStore {
             || self.saved.saved_workspaces != ui.saved_workspaces
             || self.saved.locked != ui.dock_locked
             || self.saved.timeline_outline_width != ui.timeline.outline_width
+            || self.saved.panel_columns != PanelColumns::capture(ui)
     }
 
     pub(crate) fn save(&mut self, config: Option<&dyn ConfigStore>, ui: &UiState) -> Result<bool, String> {

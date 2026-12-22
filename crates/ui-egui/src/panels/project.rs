@@ -83,6 +83,11 @@ pub const COLUMNS: [(&str, &str, f32); 6] = [
     ("comment", "Comment", 150.0),
 ];
 
+/// Whether the Project panel can sort by column `key`: Name, Label or an optional column.
+pub fn is_sort_column(key: &str) -> bool {
+    matches!(key, "name" | "label") || COLUMNS.iter().any(|c| c.0 == key)
+}
+
 /// Sort siblings by the Project panel's sort column; ties fall back to the name.
 pub fn sort_items(items: &mut [&Item], col: &str, desc: bool) {
     if col == "size" {
