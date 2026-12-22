@@ -572,13 +572,21 @@ struct Code {
     text: String,
     /// Where the quoted strings are in `text`, quotes included.
     strings: Vec<std::ops::Range<usize>>,
-    /// For each `${` that is open, how many `{` are open in it.
-    substitutions: Vec<usize>,
     in_template: bool,
-    /// For each `(` that is open, whether it is the one of an `if`, `while`, `for` or `with`, and the
-    /// same of the last one closed: a statement comes after that, and an operator after any other.
-    headers: Vec<bool>,
-    after_header: bool,
+    /// The brackets that are open, and the last one closed.
+    open: Vec<Bracket>,
+    closed: Option<Bracket>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bracket {
+    /// The `(` of an `if`, `while`, `for` or `with`, or the `{` of a block or body: a statement can
+    /// come after it.
+    Statement,
+    /// Any other `(` or `{`: an operator comes after it.
+    Value,
+    /// The `${` of a template.
+    Substitution,
 }
 
 impl Code {
@@ -601,7 +609,7 @@ impl Code {
             }
             '$' if rest.starts_with("${") => {
                 self.text.push('(');
-                self.substitutions.push(0);
+                self.open.push(Bracket::Substitution);
                 self.in_template = false;
                 return 2;
             }
@@ -629,39 +637,47 @@ impl Code {
             return len;
         }
         let mut shown = c;
-        match (c, self.substitutions.last_mut()) {
-            ('`', _) => self.in_template = true,
-            ('(', _) => self.headers.push(matches!(last_word(&self.text), "if" | "while" | "for" | "with")),
-            (')', _) => self.after_header = self.headers.pop().unwrap_or(false),
-            ('{', Some(open)) => *open += 1,
-            ('}', Some(0)) => {
-                self.substitutions.pop();
-                self.in_template = true;
-                shown = ')';
+        match c {
+            '`' => self.in_template = true,
+            '(' => self.open.push(if self.ends_in_any(&["if", "while", "for", "with"]) { Bracket::Statement } else { Bracket::Value }),
+            '{' => self.open.push(if self.at_block() { Bracket::Statement } else { Bracket::Value }),
+            ')' | '}' => {
+                self.closed = self.open.pop();
+                if self.closed == Some(Bracket::Substitution) {
+                    self.in_template = true;
+                    shown = ')';
+                }
             }
-            ('}', Some(open)) => *open -= 1,
             _ => {}
         }
         self.text.push(shown);
         c.len_utf8()
     }
 
+    /// Whether the code so far ends with one of `words`, which is no member's name.
+    fn ends_in_any(&self, words: &[&str]) -> bool {
+        words.iter().any(|w| ends_in_word(self.text.trim_end(), w))
+    }
+
+    /// Whether a `{` that comes next opens a block or a body, and no object.
+    fn at_block(&self) -> bool {
+        let before = self.text.trim_end();
+        before.is_empty() || before.ends_with([')', '{', '}', ';']) || before.ends_with("=>") || self.ends_in_any(&["do", "else", "try", "finally"])
+    }
+
     /// Whether a value or statement comes next, so that a `/` starts a regular expression and
-    /// divides nothing. (Nothing divides a block, a function or an object.)
+    /// divides nothing.
     fn at_operand(&self) -> bool {
         let before = self.text.trim_end();
-        match (last_word(before), before.chars().next_back()) {
-            ("", Some(')')) => self.after_header,
-            ("", Some('+' | '-')) => !before.ends_with("++") && !before.ends_with("--"),
-            ("", last) => !matches!(last, Some(']' | '"' | '\'' | '`')),
-            (word, _) => matches!(word, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "do" | "else" | "yield" | "await"),
+        match before.chars().next_back() {
+            Some(')' | '}') => self.closed == Some(Bracket::Statement),
+            Some('+' | '-') => !before.ends_with("++") && !before.ends_with("--"),
+            Some(c) if c.is_alphanumeric() || matches!(c, '_' | '$') => {
+                self.ends_in_any(&["return", "typeof", "case", "in", "of", "delete", "void", "do", "else", "yield", "await"])
+            }
+            last => !matches!(last, Some(']' | '"' | '\'' | '`')),
         }
     }
-}
-
-/// The name, keyword or number `code` ends with.
-fn last_word(code: &str) -> &str {
-    code.trim_end().rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).next().unwrap_or("")
 }
 
 const LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
@@ -722,7 +738,9 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
             // The method itself (`thisComp.layer.call(…)`) can be called with anything, by any name;
             // a longer name (`thisComp.layers`), a variable or a value to work with is no method.
             let longer = rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
-            let method = owner.is_some() && !longer && !rest.trim_start().starts_with(['+', '-', '*', '/', '%', '<', '>', '=']);
+            let next = rest.trim_start();
+            let worked_with = next.starts_with(['+', '-', '*', '/', '%', '<', '>', '=', '&', '|', '^', '?']) && !next.starts_with("?.");
+            let method = owner.is_some() && !longer && !worked_with;
             return method.then_some((on, LayerArg::Computed));
         };
         let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');
