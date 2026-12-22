@@ -860,3 +860,41 @@ fn world_axes_stay_the_world_s_under_a_parent_with_a_scale_of_zero() {
     drag(&mut h, z, z + egui::vec2(30.0, -30.0));
     assert_eq!(transform(&mut h, solid, "position"), p0, "no depth to move in");
 }
+
+/// A parent with a Z Scale of 0 flattens a child turned a quarter turn about Y along the child's own X,
+/// not along the world's: the World X arrow and the X key still move the child along the world's X.
+#[test]
+fn a_world_axis_moves_a_layer_whose_own_axis_its_parent_flattens() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    let parent = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": parent, "switch": "threeD", "value": true})).unwrap();
+    for (path, value) in [("anchor", json!([0.0, 0.0, 0.0])), ("position", json!([320.0, 180.0, 0.0])), ("scale", json!([100.0, 100.0, 0.0]))] {
+        s.execute("prop.set", json!({"layer": parent, "path": format!("transform/{path}"), "value": value})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [solid], "parent": parent, "compensate": false})).unwrap();
+    s.execute("prop.set", json!({"layer": solid, "path": "transform/position", "value": [0.0, 0.0, 0.0]})).unwrap();
+    s.execute("prop.set", json!({"layer": solid, "path": "transform/rotationY", "value": 90.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    for by_key in [false, true] {
+        settle(&mut h);
+        let p0 = transform(&mut h, solid, "position");
+        if by_key {
+            // The child is seen edge-on, with nothing to press on: it follows a drag of another
+            // selected layer that faces the camera.
+            let s = &mut h.state_mut().session;
+            let facing = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+            s.execute("layer.setSwitch", json!({"layer": facing, "switch": "threeD", "value": true})).unwrap();
+            s.execute("layer.select", json!({"layers": [solid, facing]})).unwrap();
+            settle(&mut h);
+            let from = centre(&h, &format!("viewer.anchor.{facing}")) + egui::vec2(-50.0, -50.0);
+            drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, egui::Key::X, true)]);
+        } else {
+            let x = centre(&h, &format!("viewer.gizmo.{solid}.x"));
+            drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+        }
+        let p1 = transform(&mut h, solid, "position");
+        assert!(p1[0] > p0[0] + 10.0 && (p1[1] - p0[1]).abs() < 1e-3, "X (key: {by_key}) moves the child right: {p0:?} -> {p1:?}");
+    }
+}

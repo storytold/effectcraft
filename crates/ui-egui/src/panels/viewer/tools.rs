@@ -43,7 +43,8 @@ pub(super) struct Arrow {
 /// the default front view) projects to a dot and gets a short diagonal stub instead, so it can
 /// still be grabbed. `object` (Axes: Object) points the arrows along the layer's own axes;
 /// otherwise (Axes: World) along the world's X, Y and Z, as long as the layer's own, so a scaled
-/// layer's gizmo keeps its size either way. `size` scales the arrows ([`size_for_distance`]). An arrow
+/// layer's gizmo keeps its size either way (full length where a Scale of 0 flattens the layer's own
+/// axis but the layer can still move along the world's). `size` scales the arrows ([`size_for_distance`]). An arrow
 /// along which the parent leaves the layer no way to move ([`parent_space_dir`]) drags nothing.
 pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, size: f64) -> Vec<Arrow> {
     use effectcraft_engine::geom::vec3;
@@ -54,6 +55,7 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
     let wp = w.apply(a3);
     let len = 60.0 / zoom * size;
     let pinv = parent_world_inverse(ectx, l);
+    let in_parent = |dir| pinv.map_or_else(|| parent_space_dir(ectx, l, dir), |inv| inv.apply_vec(dir));
     let [x, y, z] = AXIS_COLORS;
     let axes = [(vec3(len, 0.0, 0.0), x, "x"), (vec3(0.0, len, 0.0), y, "y"), (vec3(0.0, 0.0, len), z, "z")];
     axes.into_iter()
@@ -61,15 +63,16 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
         .filter_map(|(i, (axis, color, name))| {
             // The segment's ends and the arrow's direction in world space.
             let own = w.apply_vec(axis);
-            let (pc, from, to, world_dir) =
-                if object { (proj * w, a3, a3 + axis, own) } else { (proj, wp, wp + axis * (own.length() / len), axis * (own.length() / len)) };
+            let share = own.length() / len;
+            let share = if share < 1e-6 && in_parent(axis).length() > 0.0 { 1.0 } else { share };
+            let (pc, from, to, world_dir) = if object { (proj * w, a3, a3 + axis, own) } else { (proj, wp, wp + axis * share, axis * share) };
             let [o, e] = project_segment(&pc, from, to)?;
             let mut s = [e[0] - o[0], e[1] - o[1]];
             if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
                 let k = 24.0 / zoom;
                 s = [k, -k];
             }
-            let dir = pinv.map_or_else(|| parent_space_dir(ectx, l, world_dir), |inv| inv.apply_vec(world_dir));
+            let dir = in_parent(world_dir);
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
             Some(Arrow { axis: i, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
         })
