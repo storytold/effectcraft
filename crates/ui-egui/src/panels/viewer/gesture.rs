@@ -158,6 +158,8 @@ pub(super) enum Gesture {
         inv: Mat3,
         began: f64,
         cti: Tick,
+        /// `ScriptUi::project_epoch` when it began: another project can have the same ids.
+        epoch: u64,
         /// The current times it moved (`Session::set_time_noting`).
         moved: std::collections::BTreeMap<ItemId, (Tick, Tick)>,
         samples: Vec<(f64, [f64; 2])>,
