@@ -1993,6 +1993,24 @@ fn shift_range(ctx: &egui::Context, cid: ItemId, comp: &Comp, rows: &[Row], sele
     Some(span.filter(|l| !l.switches.locked && rows.iter().any(|r| r.layer == l.id)).map(|l| l.id.0).collect())
 }
 
+/// The groups a Shift-click on `uid` adds to the selection: the effects, masks or shape items
+/// after the last one selected beside it, up to and with `uid`, in row order. Those without a row
+/// (a search or a reveal hides them) are left out. Only `uid` when none beside it is selected.
+fn shift_groups(layer: &Layer, rows: &[Row], selected: &[(LayerId, u64)], uid: u64) -> Vec<u64> {
+    let Some(parent) = layer.props.parent_of(uid) else { return vec![uid] };
+    let shown: Vec<u64> = rows
+        .iter()
+        .filter(|r| r.layer == layer.id)
+        .filter_map(|r| if let RowKind::Group { uid, .. } = r.kind { Some(uid) } else { None })
+        .filter(|u| parent.groups().any(|g| g.uid == *u && g.is_instance()))
+        .collect();
+    let at = |uid: u64| shown.iter().position(|u| *u == uid);
+    let from = selected.iter().rev().filter(|(l, _)| *l == layer.id).find_map(|(_, u)| at(*u));
+    let (Some(a), Some(b)) = (from, at(uid)) else { return vec![uid] };
+    let span = shown.iter().skip(a.min(b)).take(a.abs_diff(b) + 1);
+    span.copied().filter(|u| !selected.contains(&(layer.id, *u))).collect()
+}
+
 /// Set on the frame the reorder drag is released.
 /// Where layers dropped at height `py` land among the visible layer rows: above the first row
 /// whose middle is below it (its index in `layer_rows`), else below the last row. Returns that
@@ -4739,12 +4757,17 @@ fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     if gr.clicked() && uid & (WAVE_BIT | GEOM_BIT) == 0 {
         // Shift or Cmd/Ctrl adds the group to the selection, or takes a selected one out, as
         // property rows and Effect Controls headers do (#2552: several effects and styles for
-        // one animation preset).
-        let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
-        if add && app.session.state.selected_props.contains(&(layer.id, *uid)) {
+        // one animation preset). Shift adds those in between too (#4745).
+        let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+        let add = shift || command;
+        let selected = &app.session.state.selected_props;
+        if add && selected.contains(&(layer.id, *uid)) {
             actions.push(("prop.deselect".into(), json!({"layer": layer.id.0, "prop": uid})));
         } else {
-            actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": uid, "selectKeys": false, "add": add})));
+            let picked = if shift && !command { shift_groups(layer, &g.tl.rows, selected, *uid) } else { vec![*uid] };
+            for u in picked {
+                actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": u, "selectKeys": false, "add": add})));
+            }
         }
     }
     if gr.double_clicked() {

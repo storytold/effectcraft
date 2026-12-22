@@ -81,3 +81,50 @@ fn shift_click_adds_puppet_pins_and_delete_removes_them_together() {
     h.state_mut().session.undo();
     assert_eq!(pin_count(&h, layer), 3, "one Undo restores both pins");
 }
+
+/// Shift-click on a shape item adds it and those between it and the one selected last, so several
+/// can be grouped at once (#4745). A selected one is taken out again, Cmd/Ctrl adds a single item,
+/// and an item a search hides stays out.
+#[test]
+fn shift_click_selects_the_shape_items_between() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 200, "height": 100, "frameRate": 30, "duration": 2})).unwrap();
+    let layer = s.execute("shape.newShape", json!({"kind": "rect", "size": [10, 10]})).unwrap()["layer"].as_u64().unwrap();
+    for _ in 0..4 {
+        s.execute("shape.newShape", json!({"layer": layer, "kind": "rect", "size": [10, 10]})).unwrap();
+    }
+    let l = s.active_comp().unwrap().layer(LayerId(layer)).unwrap();
+    let contents = l.props.sub("contents").unwrap();
+    let root = contents.uid;
+    let items: Vec<u64> = contents.groups().map(|g| g.uid).collect();
+    assert_eq!(items.len(), 5);
+    for (i, u) in items.iter().enumerate() {
+        s.execute("prop.renameGroup", json!({"layer": layer, "prop": u, "name": if i == 2 { "Other" } else { "Wheel" }})).unwrap();
+    }
+    let mut app = EffectcraftApp::new(s);
+    app.show_panel(PanelKind::Timeline);
+    app.ui.timeline.open_layers.insert(layer);
+    app.ui.timeline.open_groups.insert(root);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 3000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    h.run_steps(4);
+    let picked = |h: &Harness<'_, EffectcraftApp>| -> Vec<usize> {
+        let sel = &h.state().session.state.selected_props;
+        sel.iter().map(|(_, u)| items.iter().position(|i| i == u).unwrap()).collect()
+    };
+    click(&mut h, items[1], Modifiers::NONE);
+    click(&mut h, items[3], Modifiers::SHIFT);
+    assert_eq!(picked(&h), [1, 2, 3], "the items between are selected too");
+    click(&mut h, items[2], Modifiers::SHIFT);
+    assert_eq!(picked(&h), [1, 3], "a selected item is taken out");
+    click(&mut h, items[4], Modifiers::NONE);
+    click(&mut h, items[2], Modifiers::SHIFT);
+    assert_eq!(picked(&h), [4, 2, 3], "upwards too");
+    click(&mut h, items[0], Modifiers::COMMAND);
+    assert_eq!(picked(&h), [4, 2, 3, 0], "Cmd/Ctrl adds one");
+
+    h.state_mut().ui.timeline.search = "Wheel".into();
+    h.run_steps(3);
+    click(&mut h, items[1], Modifiers::NONE);
+    click(&mut h, items[3], Modifiers::SHIFT);
+    assert_eq!(picked(&h), [1, 3], "an item without a row stays out");
+}
