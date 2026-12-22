@@ -104,3 +104,23 @@ fn an_unused_slot_is_the_same_by_number_and_match_name_and_callable() {
     );
     assert_eq!(o.result, json!(["ADBE Layer Styles", 0, 7, null, "Data"]));
 }
+
+/// #3546: a display name finds what the number and the match name find, and EffectCraft's own names
+/// still work.
+#[test]
+fn a_top_level_group_is_found_by_its_display_name() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("M", 200, 200, 1, 2, 30);
+        var l = c.layers.addSolid([1, 1, 1], "S", 200, 200, 1);
+        l.marker.setValueAtTime(1, new MarkerValue("m"));
+        function read(k) { var p = l.property(k); return p && [p.matchName, p.propertyIndex]; }
+        [read("Effects"), read("Layer Styles"), read("effects"), l.property("Marker").numKeys, l.property("No Such Group"),
+         l.property("Position").matchName, c.layers.addCamera("Cam", [100, 100]).property("Layer Styles")]
+        "#,
+    );
+    let (effects, styles) = (json!(["ADBE Effect Parade", 5]), json!(["ADBE Layer Styles", 7]));
+    assert_eq!(o.result, json!([effects, styles, effects, 1, null, "ADBE Position", null]));
+}
