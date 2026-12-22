@@ -3328,6 +3328,11 @@ fn a_pin_drag_does_not_go_on_in_another_project() {
     h.state_mut().ui.tool = Tool::Puppet;
     h.run_steps(2);
     let pin = drawn_pins(&h).into_iter().find(|p| *p != bend).unwrap();
+    let position = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+        format!("{:?}", layer.props.find_group(pin).unwrap().get("position").unwrap())
+    };
+    let before = position(&h);
     let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
     h.event(Event::PointerMoved(at));
     h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
@@ -3341,14 +3346,15 @@ fn a_pin_drag_does_not_go_on_in_another_project() {
     s.execute("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
     s.execute("file.open", json!({"path": copy.to_string_lossy()})).unwrap();
     std::fs::remove_file(copy).unwrap();
-    let opened = pin_keys(&h, id, pin);
+    let opened = position(&h);
+    assert_ne!(opened, before, "the drag had begun");
     for i in 5..=8 {
         h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
         h.step();
     }
     h.event(Event::PointerButton { pos: at + vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.run_steps(2);
-    assert_eq!(pin_keys(&h, id, pin), opened);
+    assert_eq!(position(&h), opened);
 }
 
 /// With several Puppet effects a press is judged by the mesh of the one it edits. Where only
