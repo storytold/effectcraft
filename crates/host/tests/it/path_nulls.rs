@@ -521,6 +521,26 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
     let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
     assert!(e.contains("reads the path"), "{e}");
 
+    // Also when only the selector meets itself again, at a time when the layer isn't shown.
+    let (mut s, l, path) = group_driven_by("[50, 10]");
+    let t = s.execute("layer.newText", json!({"text": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.rename", json!({"layer": t, "name": "Text"})).unwrap();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "property": "scale"})).unwrap();
+    s.execute("layer.addTextSelector", json!({"layer": t, "kind": "expression"})).unwrap();
+    let amount = "thisComp.layer(\"Shape\").content(1).content(1).path.points(0)[0][0]";
+    s.execute("prop.setExpression", json!({"layer": t, "path": "text/animators/#1/selectors/#2/amount", "expression": amount})).unwrap();
+    let width = "thisComp.layer(\"Text\").sourceRectAtTime(0).width";
+    for (id, text) in [("position", format!("time > 0.4 ? [{width}, 10] : [50, 10]")), ("rotation", format!("time < 0.4 ? {width} : 0"))] {
+        let transform = format!("{}/transform", path.rsplit_once("/contents/").unwrap().0);
+        s.execute("prop.setExpression", json!({"layer": l, "path": format!("{transform}/{id}"), "expression": text})).unwrap();
+    }
+    let comp = s.state.active_comp.unwrap();
+    let shape = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(l)).unwrap();
+    shape.in_point = Tick::from_seconds_f64(0.5);
+    s.set_time(Tick::from_seconds_f64(0.5));
+    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+    assert!(e.contains("reads the path"), "{e}");
+
     // The rig reads no Opacity, so one that reads the path is no cycle.
     let (mut s, l, path) = group_driven_by("[50, 10]");
     let opacity = format!("{}/transform/opacity", path.rsplit_once("/contents/").unwrap().0);

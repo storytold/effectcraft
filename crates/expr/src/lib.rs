@@ -143,17 +143,22 @@ impl Watch {
         self.failed.fetch_or(done.is_err(), Ordering::Relaxed);
         done
     }
+
+    /// Whether `prop` is asked for while it is being worked out, with `watched` on the way.
+    fn look(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property) {
+        let cycle = FRAMES.with(|f| {
+            let f = f.borrow();
+            let owners = f.iter().filter_map(|fr| fr.owner.as_ref());
+            let mut since = owners.skip_while(|o| (o.comp, o.layer, o.uid, o.time) != (ctx.comp_id.0, layer.id.0, prop.uid, ctx.time));
+            since.any(|o| o.uid == self.watched)
+        });
+        self.cycle.fetch_or(cycle, Ordering::Relaxed);
+    }
 }
 
 impl ExprHost for Watch {
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
-        let cycle = FRAMES.with(|f| {
-            let f = f.borrow();
-            let owners = || f.iter().filter_map(|fr| fr.owner.as_ref());
-            let mut since = owners().skip_while(|o| (o.comp, o.layer, o.uid, o.time) != (ctx.comp_id.0, layer.id.0, prop.uid, ctx.time));
-            since.any(|o| o.uid == self.watched)
-        });
-        self.cycle.fetch_or(cycle, Ordering::Relaxed);
+        self.look(ctx, layer, prop);
         match &prop.expr {
             Some(e) => self.note(evaluate(self, ctx, layer, prop, value, &e.text)),
             None => Ok(value.clone()),
@@ -161,6 +166,7 @@ impl ExprHost for Watch {
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
+        self.look(ctx, layer, prop);
         self.note(text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector))
     }
 }
