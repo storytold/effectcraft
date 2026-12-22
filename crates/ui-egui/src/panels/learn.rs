@@ -76,14 +76,6 @@ fn target_rect(app: &EffectcraftApp, pattern: &str) -> Option<Rect> {
         .map(|e| Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])))
 }
 
-/// The coach card's fill, the same in every Color Theme.
-const COACH_CARD_BG: Color32 = Color32::from_rgb(0x26, 0x28, 0x30);
-
-/// The colour of the coach card's "LEARN" label.
-fn learn_label_color(t: &Tokens) -> Color32 {
-    t.accent_text
-}
-
 /// The coach card (bottom right) and the highlight around the current step's target.
 pub fn coach(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let Some((tut, i)) = app.session.learn_current() else { return };
@@ -113,7 +105,7 @@ pub fn coach(app: &mut EffectcraftApp, ctx: &egui::Context) {
         .fixed_pos(pos2(screen.max.x - w - 20.0, screen.max.y - 250.0))
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(COACH_CARD_BG)
+                .fill(Color32::from_rgb(0x26, 0x28, 0x30))
                 .stroke(Stroke::new(1.0, t.accent.gamma_multiply(0.7)))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(14))
@@ -121,7 +113,7 @@ pub fn coach(app: &mut EffectcraftApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_width(w - 28.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(tr("LEARN")).font(Tokens::semibold(10.0)).color(learn_label_color(&t)));
+                        ui.label(egui::RichText::new(tr("LEARN")).font(Tokens::semibold(10.0)).color(t.accent_text));
                         ui.label(egui::RichText::new(&tut.title).font(Tokens::ui(11.0)).color(t.text_dim));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (cr, r) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
@@ -218,13 +210,56 @@ pub fn coach(app: &mut EffectcraftApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::theme::{ThemeKind, contrast_ratio};
+    use egui::epaint::Shape;
 
-    /// Under Charcoal, whose accent is a dark fill blue, the coach card's "LEARN" label stays
-    /// readable on the card.
+    fn flatten(s: &Shape, out: &mut Vec<Shape>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| flatten(s, out)),
+            s => out.push(s.clone()),
+        }
+    }
+
+    /// Under Charcoal, whose accent is a dark fill blue, the "LEARN" label the coach card paints is
+    /// readable on the card's fill.
     #[test]
     fn charcoal_learn_label_is_readable_on_the_coach_card() {
-        let t = Tokens::for_kind(ThemeKind::Charcoal);
-        let fg = learn_label_color(&t);
-        assert!(contrast_ratio(fg, COACH_CARD_BG) >= 4.5, "{fg:?} on the coach card");
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.ui.start_screen = false;
+        app.session.execute("learn.start", json!({"id": "animate-title"})).unwrap();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        app.set_theme(&ctx, ThemeKind::Charcoal);
+        let mut shapes = vec![];
+        // A second per frame: the card has faded in.
+        for second in 0..3 {
+            let input = egui::RawInput { time: Some(f64::from(second)), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.auto.begin_frame();
+                coach(&mut app, ui.ctx());
+            });
+            output.textures_delta.clear();
+            shapes.clear();
+            output.shapes.iter().for_each(|c| flatten(&c.shape, &mut shapes));
+        }
+        let (at, fg) = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Text(text) if text.galley.text() == tr("LEARN") => {
+                    let own = text.galley.job.sections[0].format.color;
+                    let color = if own == Color32::PLACEHOLDER { text.fallback_color } else { own };
+                    Some((text.visual_bounding_rect().center(), text.override_text_color.unwrap_or(color)))
+                }
+                _ => None,
+            })
+            .expect("the LEARN label is painted");
+        let card = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Rect(r) if r.rect.contains(at) && r.fill.a() == 255 => Some(r.fill),
+                _ => None,
+            })
+            .expect("the coach card is painted under the label");
+        let ratio = contrast_ratio(fg, card);
+        assert!(ratio >= 4.5, "{fg:?} on the coach card {card:?} is {ratio:.2}:1");
     }
 }

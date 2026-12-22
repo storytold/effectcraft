@@ -304,6 +304,56 @@ fn charcoal_selected_layer_timecodes_are_readable() {
     }
 }
 
+/// Charcoal: text links are painted in the readable accent text colour, not the darker fill accent:
+/// the Properties panel's transform Reset, resting and hovered, and egui's own hyperlinks.
+#[test]
+fn charcoal_links_are_readable() {
+    let (mut h, _) = setup();
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let t = h.state().tokens;
+    let reset = rect_of(&h, "properties.transform.reset");
+    for at in [pos2(5.0, 5.0), reset.center()] {
+        hover(&mut h, at);
+        assert!(is_on_fill(&h, reset.center(), t.panel_bg), "Reset is on the panel's fill");
+        let shown = texts(&h, reset);
+        assert!(!shown.is_empty(), "Reset is shown");
+        for (text, color) in shown {
+            let ratio = contrast_ratio(color, t.panel_bg);
+            assert!(ratio >= 4.5, "{text:?}, pointer at {at:?}: {color:?} is {ratio:.2}:1 on the panel");
+        }
+    }
+    assert_eq!(h.ctx.global_style().visuals.hyperlink_color, t.accent_text, "hyperlinks");
+}
+
+/// The outlines painted exactly round `rect` in the last frame.
+fn outlines(h: &Harness<'_, EffectcraftApp>, rect: Rect) -> Vec<Color32> {
+    fn walk(s: &Shape, rect: Rect, out: &mut Vec<Color32>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, rect, out)),
+            Shape::Rect(r) if r.rect == rect && r.stroke.width > 0.0 && r.stroke.color.a() > 0 => out.push(r.stroke.color),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for c in &h.output().shapes {
+        walk(&c.shape, rect, &mut out);
+    }
+    out
+}
+
+/// Charcoal draws a light edge round an unselected layer's bar; the other themes draw none.
+#[test]
+fn only_charcoal_edges_an_unselected_layer_bar() {
+    let (mut h, ids) = setup();
+    h.state_mut().session.state.selected_layers.clear();
+    for theme in [ThemeKind::Charcoal, ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+        set_theme(&mut h, theme);
+        let bar = rect_of(&h, &format!("timeline.layer.{}.bar", ids.layer));
+        let want = if theme == ThemeKind::Charcoal { vec![Color32::from_white_alpha(40)] } else { vec![] };
+        assert_eq!(outlines(&h, bar), want, "{theme:?}");
+    }
+}
+
 fn hover(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
     h.input_mut().events.push(Event::PointerMoved(at));
     h.run_steps(2);

@@ -1074,7 +1074,7 @@ mod theme_tests {
     #[test]
     fn the_graph_editor_follows_the_theme_and_stays_readable() {
         let mut fills = vec![];
-        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light, ThemeKind::Charcoal] {
             let t = Tokens::for_kind(kind);
             let pal = GraphPalette::new(&t);
             assert_eq!(pal.bg, t.tl_bg, "{kind:?}: the plot is the Timeline's time graph background");
@@ -1112,7 +1112,7 @@ mod theme_tests {
     fn the_curve_set_follows_the_plot_under_the_brightness_slider() {
         let bright: Vec<Color32> = DIM_COLORS.iter().chain(PROP_COLORS.iter()).copied().collect();
         let dark: Vec<Color32> = DIM_COLORS_LIGHT.iter().chain(PROP_COLORS_LIGHT.iter()).copied().collect();
-        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light, ThemeKind::Charcoal] {
             for b in [-1.0, -0.5, 0.0, 0.5, 1.0] {
                 let t = Tokens::for_kind(kind).with_brightness(b);
                 let pal = GraphPalette::new(&t);

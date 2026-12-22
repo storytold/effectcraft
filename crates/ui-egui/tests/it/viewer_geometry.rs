@@ -66,7 +66,7 @@ fn luminance(color: Color32) -> f32 {
 #[test]
 fn active_breadcrumb_text_contrasts_with_its_actual_painted_background() {
     let mut failures = Vec::new();
-    for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Darker] {
+    for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Charcoal] {
         for scale in [1.0, 2.0] {
             let h = harness_at_scale(300.0, kind, scale);
             let text = h
@@ -226,7 +226,7 @@ fn tab_traversal_reveals_the_last_control() {
 
 #[test]
 fn compact_scrollbar_thumb_is_distinct_and_tracks_the_scrolled_position() {
-    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light, ThemeKind::Charcoal] {
         for scale in [1.0, 2.0] {
             let mut h = harness_at_scale(300.0, kind, scale);
             let (initial_track, initial_thumb) = painted_scrollbar(&h, kind, scale, "initial");

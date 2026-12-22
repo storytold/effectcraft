@@ -56,6 +56,7 @@ const KNOWN_BELOW: &[(&str, &str, f64)] = &[
     ("darker", "white on accent (primary button)", 3.46),
     ("darker", "danger text on panel", 4.37),
     ("darker", "field border on panel", 1.55),
+    ("charcoal", "danger text on panel", 4.28),
     ("light", "faint text on panel", 4.46),
     ("light", "white on accent (primary button)", 3.46),
     ("light", "danger text on panel", 3.23),
@@ -68,7 +69,7 @@ const KNOWN_BELOW: &[(&str, &str, f64)] = &[
 #[test]
 fn print_and_hold_the_theme_contrast() {
     let mut failures = vec![];
-    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light, ThemeKind::Charcoal] {
         let t = Tokens::for_kind(kind);
         for (name, fg, bg, min) in pairs(&t) {
             let r = ratio(fg, bg);
