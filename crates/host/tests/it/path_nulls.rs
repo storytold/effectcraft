@@ -408,3 +408,24 @@ fn a_path_moved_to_another_group_still_follows_its_nulls_in_place() {
         assert!(near(moved[1], before[1]) && near(moved[2], before[2]));
     }
 }
+
+/// Nulls Follow Points and Trace Path refer to the path by its groups' names, so moving it to
+/// another group ends the rig: each null reports it and stays where it is, instead of following
+/// another path or the wrong groups. Undoing the move brings the rig back.
+#[test]
+fn a_null_says_so_when_the_path_it_follows_moves_to_another_group() {
+    for (cmd, in_group) in [("paths.nullsFollowPoints", true), ("paths.nullsFollowPoints", false), ("paths.tracePath", true), ("paths.tracePath", false)] {
+        let (mut s, l, item, contents, path) = path_and_a_second_group(in_group);
+        let r = s.execute(cmd, json!({"layer": l, "path": path})).unwrap();
+        let n = r["null"].as_u64().unwrap_or_else(|| ids(&r["nulls"])[0]);
+        let start = drawn(&s, l)[0];
+        assert!(near(following(&mut s, n), start), "{cmd}, in a group: {in_group}");
+        s.execute("prop.moveGroup", json!({"layer": l, "prop": item, "parent": contents, "index": 1})).unwrap();
+        let v = s.execute("prop.get", json!({"layer": n, "path": "transform/position"})).unwrap();
+        assert!(v["expressionError"].is_string(), "{cmd}, in a group: {in_group}: {v}");
+        let at = [v["evaluated"][0].as_f64().unwrap(), v["evaluated"][1].as_f64().unwrap()];
+        assert!(near(at, start), "{cmd}, in a group: {in_group}: it stays at {start:?}, not {at:?}");
+        s.undo();
+        assert!(near(following(&mut s, n), start), "{cmd}, in a group: {in_group}: undone");
+    }
+}
