@@ -3028,31 +3028,34 @@ fn puppet_pins_show_with_the_tool_whatever_effect_is_selected() {
 }
 
 /// Show Pins in the Tools bar hides the pins and brings them back. While they are hidden a click
-/// or a drag where one is neither moves it nor stacks a new pin on it.
+/// or a drag where one is neither moves it nor stacks a new pin on it, with the mesh shown or not.
 #[test]
 fn show_pins_hides_the_puppet_pins_and_hidden_pins_are_not_edited() {
-    let (mut h, id, _) = puppet_harness();
-    h.state_mut().ui.tool = Tool::Puppet;
-    h.run_steps(2);
-    let all = drawn_pins(&h);
-    let at = rect(&h, &format!("viewer.puppetPin.{}", all[0])).center();
-    let toggle = rect(&h, "header.puppet.showPins").center();
-    let checked = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(egui::Role::CheckBox, "Show Pins").accesskit_node().toggled();
-    assert_eq!(checked(&h), Some(egui::accesskit::Toggled::True), "named, with its state, for a screen reader");
-    click(&mut h, toggle);
-    h.run_steps(2);
-    assert_eq!(checked(&h), Some(egui::accesskit::Toggled::False));
-    assert!(drawn_pins(&h).is_empty(), "hidden");
-    let revision = h.state().session.revision;
-    click(&mut h, at);
-    drag(&mut h, at, at + vec2(20.0, 10.0));
-    assert_eq!(h.state().session.revision, revision, "nothing edited");
-    assert_eq!(pin_count(&h, id), all.len());
-    assert!(h.state().ui.status.contains("Show Pins"), "says why: {}", h.state().ui.status);
-    click(&mut h, toggle);
-    h.run_steps(2);
-    assert_eq!(drawn_pins(&h), all, "shown again");
-    assert!(h.state().ui.status.is_empty(), "the hint goes: {}", h.state().ui.status);
+    for mesh in [true, false] {
+        let (mut h, id, _) = puppet_harness();
+        h.state_mut().session.execute("puppet.mesh", json!({"showMesh": mesh})).unwrap();
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(2);
+        let all = drawn_pins(&h);
+        let at = rect(&h, &format!("viewer.puppetPin.{}", all[0])).center();
+        let toggle = rect(&h, "header.puppet.showPins").center();
+        let checked = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(egui::Role::CheckBox, "Show Pins").accesskit_node().toggled();
+        assert_eq!(checked(&h), Some(egui::accesskit::Toggled::True), "named, with its state, for a screen reader");
+        click(&mut h, toggle);
+        h.run_steps(2);
+        assert_eq!(checked(&h), Some(egui::accesskit::Toggled::False));
+        assert!(drawn_pins(&h).is_empty(), "hidden");
+        let revision = h.state().session.revision;
+        click(&mut h, at);
+        drag(&mut h, at, at + vec2(20.0, 10.0));
+        assert_eq!(h.state().session.revision, revision, "nothing edited");
+        assert_eq!(pin_count(&h, id), all.len());
+        assert!(h.state().ui.status.contains("Show Pins"), "says why: {}", h.state().ui.status);
+        click(&mut h, toggle);
+        h.run_steps(2);
+        assert_eq!(drawn_pins(&h), all, "shown again");
+        assert!(h.state().ui.status.is_empty(), "the hint goes: {}", h.state().ui.status);
+    }
 }
 
 /// Every Puppet effect of the layer shows its pins; clicking a pin of the second one selects it

@@ -962,7 +962,9 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     // Puppet pins and meshes of the selected layers (Puppet tools).
     // The selected layers with a Puppet effect, top of the stack first (the layers the Puppet
     // tools work on).
-    if app.ui.tool.puppet_kind().is_some() {
+    // With both hidden nothing needs them: a press off the pins is refused.
+    let options = &app.session.state.puppet;
+    if app.ui.tool.puppet_kind().is_some() && (options.show_pins || options.show_mesh) {
         let sel_props: Vec<u64> = app.session.state.selected_props.iter().map(|(_, u)| *u).collect();
         for lid in &selected {
             let Some(l) = comp.layer(*lid) else { continue };
@@ -1835,8 +1837,8 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
 
 /// End a Puppet drag that can't go on: Show Pins was turned off, so it would edit pins that can't
 /// be seen, or it is a recording and its comp is no longer the one open: it would run another
-/// comp's time and write to its layers. What a drag did until then stays (one undo step). A recording is
-/// dropped, and its comp's current time goes back to where it began.
+/// comp's time and write to its layers. What a drag did until then stays (one undo step). A
+/// recording is dropped, and its comp's current time goes back to where it began.
 fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
     use Gesture::{PinMarquee, PuppetPin, PuppetRecord, PuppetRotate, PuppetScale};
     let active = app.session.state.active_comp;
