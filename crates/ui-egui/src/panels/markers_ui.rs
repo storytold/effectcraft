@@ -9,7 +9,7 @@
 //! is dropped. Every change is an engine command, so it is undoable and agent-drivable.
 
 use crate::i18n::tr;
-use effectcraft_engine::project::{Comp, Layer, Marker};
+use effectcraft_engine::project::{Comp, Layer, LayerId, Marker};
 use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
@@ -314,6 +314,20 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
     let tip = if m.comment.is_empty() { "Marker".to_string() } else { m.comment.clone() };
     let resp = resp.on_hover_text(tip);
     let mods = ui.input(|i| i.modifiers);
+    let hot = resp.hovered() || resp.dragged();
+    if hot {
+        // Check if this layer is locked. If that's the case, present [egui::CursorIcon::NoDrop] instead.
+        let locked = r.layer.and_then(|l| comp.layer(LayerId(l))).is_some_and(|l| l.markers_locked);
+        let cursor = match (locked, resp.dragged()) {
+            (true, false) => Some(egui::CursorIcon::NoDrop),
+            (false, false) => Some(egui::CursorIcon::Grab),
+            (false, true) => Some(egui::CursorIcon::Grabbing),
+            _ => None,
+        };
+        if let Some(cursor) = cursor {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+    }
     if resp.double_clicked() {
         if let Err(e) = open_dialog(app, r) {
             app.ui.status = e;

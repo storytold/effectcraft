@@ -51,7 +51,18 @@ fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule,
 
 /// [`run`] for a comp of `frames` frames.
 fn run_frames(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule, path: &Path, frames: u64) -> effectcraft_export::Report {
-    let s = settings();
+    run_span(p, cid, footage, om, path, frames, &settings())
+}
+
+fn run_span(
+    p: &Project,
+    cid: ItemId,
+    footage: &dyn FootageSource,
+    om: &OutputModule,
+    path: &Path,
+    frames: u64,
+    settings: &RenderSettings,
+) -> effectcraft_export::Report {
     let path = path.to_string_lossy().to_string();
     let job = Job {
         project: p,
@@ -59,7 +70,7 @@ fn run_frames(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &Output
         expr: None,
         accel: None,
         comp: cid,
-        settings: &s,
+        settings,
         output: om,
         path: &path,
         sink: None,
@@ -634,6 +645,78 @@ fn movies_carry_audio() {
     }
 }
 
+fn check_aac_edit(name: &str, fmt: OutputFormat, sr: u32, rate: FrameRate, frames: i64) {
+    use craft_media::isobmff::{TrackKind, open};
+
+    let d = out_dir(name);
+    let wav = d.join("tone.wav");
+    write_tone(&wav, 2.0);
+    let (p, cid) = project(Some(&wav));
+    let path = d.join("audio.mp4");
+    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: sr, ..OutputModule::for_format(fmt) };
+    let time_span = TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(1 + frames) };
+    let settings = RenderSettings { time_span, frame_rate: Some(rate), ..settings() };
+    assert!(run_span(&p, cid, &MediaPool::new(), &om, &path, frames as u64, &settings).audio);
+
+    // Independent rational frame boundaries. At 29.97 fps the fractional start can
+    // contribute one more sample than flooring the duration alone.
+    let boundary = |k: i64| k * rate.den * i64::from(sr) / rate.num;
+    let samples = (boundary(1 + frames) - boundary(1)) as u64;
+    let bytes = std::fs::read(&path).unwrap();
+    let movie = open(bytes.as_slice()).expect("demux MP4");
+    let clock = u64::from(movie.timescale);
+    let audio = movie.tracks.iter().find(|t| t.kind == TrackKind::Audio).expect("AAC");
+    assert_eq!(audio.timescale, sr);
+    assert_eq!(audio.edits.len(), 1);
+    let edit = audio.edits[0];
+    assert_eq!((edit.media_time, edit.media_rate), (1024, 0x10000), "skip one AAC priming packet at normal speed");
+    assert_eq!(edit.segment_duration * u64::from(sr), samples * clock, "present exactly {samples} samples");
+    assert_eq!(audio.samples.len() as u64, 1 + samples.div_ceil(1024));
+    assert!(audio.samples.iter().all(|s| s.duration == 1024));
+
+    let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).expect("video");
+    assert_eq!(video.samples.len(), frames as usize);
+    let last = video.samples.iter().map(|s| s.pts + i64::from(s.duration)).max().unwrap();
+    assert_eq!(last + video.edit_offset, frames * rate.den);
+    if fmt == OutputFormat::H264 {
+        assert_eq!(video.edits.len(), 1);
+        assert_eq!(video.edits[0].media_time, rate.den, "B-frame reorder delay");
+        assert_eq!(video.edits[0].segment_duration * rate.num as u64, (frames * rate.den) as u64 * clock);
+    }
+
+    let f = effectcraft_media::probe(&path).expect("reimport MP4");
+    let pcm = MediaPool::new().audio_samples(&f, Tick::ZERO, samples as usize, sr);
+    for window in [&pcm[..1024], &pcm[pcm.len() - 1024..]] {
+        assert!(rms(window.iter().step_by(2).copied()) > 0.2, "tone at both ends of {name}");
+    }
+}
+
+#[test]
+fn mp4_aac_partial_packet_edit() {
+    check_aac_edit("aac-partial", OutputFormat::H264, 48_000, FrameRate::FPS_29_97, 6);
+    check_aac_edit("aac-hevc", OutputFormat::Hevc, 44_100, FrameRate::FPS_29_97, 6);
+    check_aac_edit("aac-av1", OutputFormat::Av1, 48_000, FrameRate::FPS_29_97, 6);
+}
+
+#[test]
+fn mp4_aac_omits_empty_sample_spans() {
+    let path = out_dir("aac-empty").join("empty.mp4");
+    let (p, cid) = project(None);
+    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: 48_000, ..OutputModule::for_format(OutputFormat::H264) };
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: Tick::ZERO, end: Tick(1) }, ..settings() };
+    assert!(!run_span(&p, cid, &MediaPool::new(), &om, &path, 1, &settings).audio);
+    let bytes = std::fs::read(path).unwrap();
+    let movie = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+    assert_eq!(movie.tracks.len(), 1);
+    assert_eq!(movie.tracks[0].kind, craft_media::isobmff::TrackKind::Video);
+}
+
+#[test]
+fn mp4_aac_aligned_packet_edit() {
+    // Exactly 1024 samples per frame, yet eight frames are not a whole number of milliseconds.
+    check_aac_edit("aac-aligned", OutputFormat::H264, 48_000, FrameRate::new(375, 8), 8);
+}
+
 /// `src`'s audio decoded by ffmpeg as interleaved stereo `f32` at 48 kHz (external oracle).
 fn ffmpeg_audio(src: &Path) -> Vec<f32> {
     let out = Command::new("ffmpeg")
@@ -683,6 +766,30 @@ fn movies_carry_resampled_footage_audio() {
         let got = ffmpeg_audio(&path);
         // 60 frames at 29.97 fps: 96 096 samples at 48 kHz.
         assert!((got.len() as i64 / 2 - 96_096).abs() < 1024, "{name}: {} samples", got.len() / 2);
+        // Older FFmpeg demuxers only skip priming. When the demuxer also signals
+        // end padding, the decoder must return exactly the selected span.
+        if fmt == OutputFormat::H264 {
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_entries", "packet_side_data=discard_padding", "-of", "default=nw=1"])
+                .arg(&path)
+                .output();
+            let trims_tail = match probe {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).lines().any(|line| line.strip_prefix("discard_padding=").is_some_and(|n| n != "0"))
+                }
+                Ok(out) => {
+                    crate::ffmpeg_skip(&format!("ffprobe failed to inspect AAC padding: {}", String::from_utf8_lossy(&out.stderr)));
+                    false
+                }
+                Err(e) => {
+                    crate::ffmpeg_skip(&format!("could not run ffprobe to inspect AAC padding: {e}"));
+                    false
+                }
+            };
+            if trims_tail {
+                assert_eq!(got.len(), 96_096 * 2, "AAC stereo frames after priming and padding");
+            }
+        }
         // (Up to the last AAC frames, where the cut to silence smears back into the sound.)
         let worst = got.iter().zip(&want).take(94_000 * 2).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
         eprintln!("{name}: max error {worst:.4}");

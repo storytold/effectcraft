@@ -328,7 +328,7 @@ fn playback_that_cannot_keep_up_steps_down_a_resolution() {
         assert!(h.state().playback.playing);
     };
     let mut h = harness();
-    h.state_mut().session.prefs.previews.adaptive_playback = true;
+    assert!(h.state().session.prefs.previews.adaptive_playback);
     h.state().frames.set_budget(0);
     play(&mut h);
     stall(&mut h, 1.5);

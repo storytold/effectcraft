@@ -6,11 +6,11 @@
 //! Values stay gamma-encoded: like After Effects, footage pixels enter the working space as they
 //! are encoded in the file. Alpha follows the footage's [`AlphaMode`] interpretation.
 
+use craft_color::{Matrix, Range};
 use effectcraft_project::{AlphaMode, Footage};
 use effectcraft_raster::{Image, Px, quantize_px_u8};
 use effectcraft_render::FloatCurve;
 use effectcraft_render::disk_cache::Frame8;
-use filmcraft_color::{Matrix, Range};
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use rayon::prelude::*;
 
@@ -20,7 +20,8 @@ pub(crate) struct AlphaOp {
     mode: AlphaMode,
     matte: [f32; 3],
     /// How float values (linear light) are encoded: sRGB by default, a pure 2.4 power curve
-    /// (Working Gamma 2.4), or not at all (Preserve RGB, Interpret As Linear Light).
+    /// (Working Gamma 2.4), not at all (Preserve RGB, Interpret As Linear Light), or back into
+    /// an HLG or PQ picture's signal.
     float: FloatCurve,
 }
 
@@ -57,8 +58,9 @@ impl AlphaOp {
     #[inline(always)]
     fn float(self, v: f32) -> f32 {
         match self.float {
-            FloatCurve::Srgb => encode(v),
-            FloatCurve::Gamma24 => v.abs().powf(1.0 / 2.4).copysign(v),
+            // Float footage with no HLG or PQ signal to restore (OpenEXR) gets the project's curve.
+            FloatCurve::Srgb | FloatCurve::Signal { gamma24: false } => encode(v),
+            FloatCurve::Gamma24 | FloatCurve::Signal { gamma24: true } => v.abs().powf(1.0 / 2.4).copysign(v),
             FloatCurve::Linear => v,
         }
     }
@@ -84,11 +86,25 @@ impl AlphaOp {
     }
 }
 
+/// The curve that turns a linear-light RGB picture tagged `transfer` back into the signal the
+/// footage's colour profile decodes, when the float encoding of [`AlphaOp`] would not: HLG and
+/// PQ. The sRGB curve it uses by default is the inverse of the Rec. 709 and sRGB pictures'
+/// decode only, and a Rec. 2100 profile would otherwise decode the light a second time. Only a
+/// read asking for [`FloatCurve::Signal`] gets it: elsewhere nothing decodes the profile, and
+/// the light is encoded as other float footage's is.
+pub(crate) fn signal_curve(transfer: craft_color::Transfer) -> Option<craft_color::Transfer> {
+    matches!(transfer, craft_color::Transfer::Hlg | craft_color::Transfer::Pq).then_some(transfer)
+}
+
 /// Borrowed frame view so both `craft_frame::VideoFrame` and `filmcraft_frame::VideoFrame`
-/// convert through the same pixel pipeline without copying.
+/// convert through the same pixel pipeline without copying. `RgbaF32` is linear light,
+/// premultiplied; its `curve` is the file's own when that can hand the compositor the signal
+/// ([`signal_curve`]), which a [`FloatCurve::Signal`] read uses; else, and for other reads, the
+/// footage's float encoding applies.
 pub(crate) enum PixelsRef<'a> {
+    Nv12(&'a VideoFrame),
     Rgba8(&'a [u8]),
-    RgbaF32(&'a [f32]),
+    RgbaF32 { pixels: &'a [f32], curve: Option<craft_color::Transfer> },
     Yuv8 { planes: [&'a [u8]; 3], chroma: Chroma, alpha: Option<&'a [u8]> },
     Yuv16 { planes: [&'a [u16]; 3], chroma: Chroma, bits: u32, alpha: Option<&'a [u16]> },
 }
@@ -104,8 +120,9 @@ pub(crate) struct FrameView<'a> {
 impl<'a> From<&'a VideoFrame> for FrameView<'a> {
     fn from(f: &'a VideoFrame) -> Self {
         let data = match &f.data {
+            PixelData::Nv12(_) => PixelsRef::Nv12(f),
             PixelData::Rgba8(d) => PixelsRef::Rgba8(d),
-            PixelData::RgbaF32(d) => PixelsRef::RgbaF32(d),
+            PixelData::RgbaF32(d) => PixelsRef::RgbaF32 { pixels: d, curve: None },
             PixelData::Yuv8 { planes, chroma, alpha } => {
                 PixelsRef::Yuv8 { planes: [&planes[0], &planes[1], &planes[2]], chroma: *chroma, alpha: alpha.as_deref().map(|a| &a[..]) }
             }
@@ -126,7 +143,7 @@ impl<'a> From<&'a craft_frame::VideoFrame> for FrameView<'a> {
         };
         let data = match &f.data {
             craft_frame::PixelData::Rgba8(d) => PixelsRef::Rgba8(d),
-            craft_frame::PixelData::RgbaF32(d) => PixelsRef::RgbaF32(d),
+            craft_frame::PixelData::RgbaF32(d) => PixelsRef::RgbaF32 { pixels: d, curve: signal_curve(f.color.transfer) },
             craft_frame::PixelData::Yuv8 { planes, chroma: c, alpha } => {
                 PixelsRef::Yuv8 { planes: [&planes[0], &planes[1], &planes[2]], chroma: chroma(*c), alpha: alpha.as_deref().map(|a| &a[..]) }
             }
@@ -134,16 +151,7 @@ impl<'a> From<&'a craft_frame::VideoFrame> for FrameView<'a> {
                 PixelsRef::Yuv16 { planes: [&planes[0], &planes[1], &planes[2]], chroma: chroma(*c), bits: *bits, alpha: alpha.as_deref().map(|a| &a[..]) }
             }
         };
-        let matrix = match f.color.matrix {
-            craft_color::Matrix::Bt601 => Matrix::Bt601,
-            craft_color::Matrix::Bt709 => Matrix::Bt709,
-            craft_color::Matrix::Bt2020Ncl => Matrix::Bt2020Ncl,
-        };
-        let range = match f.color.range {
-            craft_color::Range::Limited => Range::Limited,
-            craft_color::Range::Full => Range::Full,
-        };
-        FrameView { width: f.width, height: f.height, data, matrix, range }
+        FrameView { width: f.width, height: f.height, data, matrix: f.color.matrix, range: f.color.range }
     }
 }
 
@@ -159,12 +167,12 @@ impl<'a> From<&'a crate::stream::DecodedFrame> for FrameView<'a> {
 /// Convert a FilmCraft frame to an [`Image`].
 #[cfg(test)]
 pub(crate) fn frame_to_image<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Image {
-    frame_to_image_in(f, op, Vec::new())
+    frame_to_image_in(f, op, Vec::new()).expect("CPU pixels")
 }
 
 /// Convert a decoded frame to an [`Image`], reusing `buf`'s allocation when it is large enough
 /// (every pixel is overwritten, so a recycled frame's contents do not matter).
-pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mut buf: Vec<Px>) -> Image {
+pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mut buf: Vec<Px>) -> crate::Result<Image> {
     let f = f.into();
     let (w, h) = (f.width as usize, f.height as usize);
     if buf.len() != w * h {
@@ -172,18 +180,25 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
     }
     let mut img = Image { width: f.width, height: f.height, data: buf };
     if w == 0 || h == 0 {
-        return img;
+        return Ok(img);
     }
     match f.data {
+        // Only a CPU image request needs pixels from a device-resident frame.
+        PixelsRef::Nv12(frame) => {
+            let cpu = frame.cpu_pixels().map_err(crate::MediaError::Decode)?;
+            return frame_to_image_in(&cpu, op, img.data);
+        }
         PixelsRef::Rgba8(d) => convert_rgba8(&mut img.data, d, w, op, |p| p),
-        PixelsRef::RgbaF32(d) => {
+        PixelsRef::RgbaF32 { pixels: d, curve } => {
             // linear premultiplied → encoded premultiplied
+            let curve = curve.filter(|_| matches!(op.float, FloatCurve::Signal { .. }));
+            let encode = |v: f32| curve.map_or_else(|| op.float(v), |t| craft_color::from_linear(v, t));
             img.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
                 let src = &d[y * w * 4..(y + 1) * w * 4];
                 for (o, s) in row.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
                     let a = s[3];
                     let inv = if a > 0.0 { 1.0 / a } else { 0.0 };
-                    let c = [op.float(s[0] * inv) * a, op.float(s[1] * inv) * a, op.float(s[2] * inv) * a];
+                    let c = [encode(s[0] * inv) * a, encode(s[1] * inv) * a, encode(s[2] * inv) * a];
                     *o = if op.mode == AlphaMode::Ignore { [c[0], c[1], c[2], 1.0] } else { [c[0], c[1], c[2], a] };
                 }
             });
@@ -199,7 +214,7 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
             convert_yuv(&mut img.data, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &yuv, op, |p| p);
         }
     }
-    img
+    Ok(img)
 }
 
 /// An 8-bit frame as [`frame_to_image_in`] converts it and an 8 bpc render then quantises it
@@ -216,7 +231,7 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
             PixelsRef::Yuv8 { planes, chroma, alpha } => {
                 convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op, quantize_px_u8)
             }
-            PixelsRef::RgbaF32(_) | PixelsRef::Yuv16 { .. } => return None,
+            PixelsRef::Nv12(_) | PixelsRef::RgbaF32 { .. } | PixelsRef::Yuv16 { .. } => return None,
         }
     }
     Some(Frame8 { width: f.width, height: f.height, rgba: px.into_flattened() })
@@ -567,7 +582,7 @@ mod tests {
     use super::*;
     use craft_color::ColorInfo;
     use craft_frame::{Chroma, PixelData, VideoFrame};
-    use craft_time::Tick;
+    use effectcraft_time::Tick;
     use std::sync::Arc;
 
     fn yuv_frame(y: u8, u: u8, v: u8, color: ColorInfo) -> VideoFrame {
@@ -579,6 +594,40 @@ mod tests {
             par: (1, 1),
             pts: Tick::ZERO,
         }
+    }
+
+    #[test]
+    fn resident_nv12_resolves_once_only_for_cpu_pixels() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug, Default)]
+        struct Surface(AtomicUsize);
+        impl filmcraft_frame::Nv12Surface for Surface {
+            fn textures(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn download(&self) -> Result<[Arc<Vec<u8>>; 3], String> {
+                if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return Err("unavailable".into());
+                }
+                Ok([Arc::new(vec![63; 8]), Arc::new(vec![102; 2]), Arc::new(vec![240; 2])])
+            }
+        }
+        let surface = Arc::new(Surface::default());
+        let frame = filmcraft_frame::VideoFrame {
+            width: 4,
+            height: 2,
+            data: filmcraft_frame::PixelData::Nv12(surface.clone()),
+            color: filmcraft_color::ColorInfo::REC709,
+            par: (1, 1),
+            pts: filmcraft_time::Tick::ZERO,
+        };
+        let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
+        assert!(frame_to_rgba8(&frame, op).is_none());
+        assert_eq!(surface.0.load(Ordering::Relaxed), 0);
+        let expected = frame_to_image(&yuv_frame(63, 102, 240, ColorInfo::REC709), op);
+        assert_eq!(frame_to_image(&frame, op).data, expected.data);
+        assert_eq!(surface.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(frame_to_image_in(&frame, op, Vec::new()), Err(crate::MediaError::Decode(_))));
     }
 
     #[test]
@@ -688,5 +737,123 @@ mod tests {
         }
         let wide = frame(PixelData::RgbaF32(Arc::new(vec![0.5; w * h * 4])));
         assert!(frame_to_rgba8(&wide, AlphaOp::new(AlphaMode::Straight, [0.0; 3])).is_none());
+    }
+
+    /// iPhone-style HLG video, decoded and rendered: 10-bit BT.2020 Y'CbCr in limited range, eight
+    /// flat 8 px patches with known HLG R'G'B' signals. With Interpret Footage ▸ Tone Map HDR to
+    /// SDR on, every patch is within 6 codes of the SDR rendering the BT.2100 HLG OOTF gives it
+    /// (derived from the published formulas in the test body) and every grey within 2: unmanaged
+    /// and with an sRGB working space at 8, 16 and 32 bpc, and with Rec. 709 at 8 bpc. Off, the
+    /// project renders what it rendered before the switch existed: the signal as it is unmanaged,
+    /// BT.2408 reference white (clipping from 75%) managed. Preserve RGB renders the signal either way.
+    #[test]
+    fn hlg_video_tone_maps_to_sdr_by_bt2100() {
+        use effectcraft_color::{ColorSpace, Label};
+        use effectcraft_project::{BitDepth, Comp, FootageKind, ItemId, ItemKind, LayerSource, Project, build};
+        use effectcraft_render::{FootageSource, RenderOpts, Renderer};
+        use effectcraft_time::{FrameRate, Tick};
+        // HLG R'G'B' 0.25, 0.50, 0.75 and 1.00 grey, skin (0.68, 0.55, 0.47), foliage (0.40, 0.52,
+        // 0.30), denim (0.28, 0.31, 0.45) and bark (0.76, 0.75, 0.71) as Y'CbCr codes. The columns
+        // are 8-bit codes: the tone-mapped SDR rendering, derived as follows; the unmanaged signal;
+        // and the default project's and the sRGB 8 bpc project's (BT.2408 reference white) before
+        // the switch, which the same standards give to within a code.
+        //
+        // Tone-mapped (ITU-R BT.2100-2): E = HLG inverse OETF of each R'G'B' (E² / 3 up to 0.5, else
+        // (exp((V − 0.559910) / 0.178833) + 0.284669) / 12); Y = 0.2627 R + 0.6780 G + 0.0593 B on E;
+        // F = Y^(γ − 1) · E, with γ = 1.2 · 1.111^log2(100 / 1000) = 0.845907 for a 100 cd/m² SDR
+        // display; BT.2020 → BT.709 primaries (ITU-R BT.2087); sRGB encoding (IEC 61966-2-1); 255 ·
+        // the result, rounded. HLG 100% is SDR white.
+        #[rustfmt::skip]
+        const PATCHES: [([u16; 3], [i32; 3], [i32; 3], [i32; 3]); 8] = [
+            ([283, 512, 512], [55, 55, 55], [64, 64, 64], [79, 79, 79]),
+            ([502, 512, 512], [98, 98, 98], [127, 127, 127], [152, 152, 152]),
+            ([721, 512, 512], [154, 154, 154], [191, 191, 191], [255, 255, 255]),
+            ([940, 512, 512], [255, 255, 255], [255, 255, 255], [255, 255, 255]),
+            ([572, 460, 573], [157, 100, 87], [173, 140, 120], [246, 160, 139]),
+            ([480, 428, 466], [63, 105, 52], [102, 133, 76], [99, 162, 83]),
+            ([336, 578, 494], [52, 66, 98], [72, 79, 115], [78, 98, 142]),
+            ([721, 493, 518], [161, 154, 139], [194, 191, 181], [255, 254, 231]),
+        ];
+        let (w, h) = (8 * PATCHES.len(), 2);
+        let plane = |k: usize, n: usize, step: usize| Arc::new((0..n).map(|x| PATCHES[x * step / 8].0[k]).collect::<Vec<u16>>());
+        let frame = VideoFrame {
+            width: w as u32,
+            height: h as u32,
+            data: PixelData::Yuv16 {
+                planes: [plane(0, w, 1).repeat(h).into(), plane(1, w / 2, 2), plane(2, w / 2, 2)],
+                chroma: Chroma::C420,
+                bits: 10,
+                alpha: None,
+            },
+            color: ColorInfo {
+                matrix: craft_color::Matrix::Bt2020Ncl,
+                transfer: craft_color::Transfer::Hlg,
+                primaries: craft_color::Primaries::Bt2020,
+                range: craft_color::Range::Limited,
+            },
+            par: (1, 1),
+            pts: effectcraft_time::Tick::ZERO,
+        };
+        struct Decoded(Arc<Image>);
+        impl FootageSource for Decoded {
+            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+                Some(self.0.clone())
+            }
+        }
+        let src = Decoded(Arc::new(frame_to_image(&frame, AlphaOp::new(AlphaMode::Ignore, [0.0; 3]))));
+        let render = |ws: Option<ColorSpace>, depth: BitDepth, f: &Footage| -> Vec<[i32; 3]> {
+            let mut p = Project::default();
+            (p.settings.working_space, p.settings.bit_depth) = (ws, depth);
+            let comp = Comp::new(w as u32, h as u32, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+            let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+            let fid = p.add_item("hlg.mov", Label::Aqua, None, ItemKind::Footage(f.clone()));
+            let l = build::layer(&mut p, &comp, "hlg.mov", LayerSource::Footage { item: fid }, (w as u32, h as u32), None);
+            p.comp_mut(cid).expect("comp").layers.push(l);
+            let img = Renderer::new(&p, &src, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
+            (0..PATCHES.len()).map(|k| img.get(8 * k as i64 + 4, 1)).map(|c| [0, 1, 2].map(|i| (c[i].clamp(0.0, 1.0) * 255.0).round() as i32)).collect()
+        };
+        let hlg = Footage {
+            path: "/m/hlg.mov".into(),
+            kind: FootageKind::Video,
+            width: w as u32,
+            height: h as u32,
+            duration: Tick::from_seconds_f64(1.0),
+            has_video: true,
+            alpha: AlphaMode::Ignore,
+            color_profile: Some(ColorSpace::Rec2100Hlg),
+            tone_map_hdr: true,
+            ..Default::default()
+        };
+        let off = Footage { tone_map_hdr: false, ..hlg.clone() };
+        let near = |got: &[[i32; 3]], col: fn(&([u16; 3], [i32; 3], [i32; 3], [i32; 3])) -> [i32; 3], tol: [i32; 2], label: &str| {
+            for (k, (g, patch)) in got.iter().zip(&PATCHES).enumerate() {
+                let want = col(patch);
+                let tol = if want[0] == want[1] && want[1] == want[2] { tol[0] } else { tol[1] };
+                assert!((0..3).all(|i| (g[i] - want[i]).abs() <= tol), "{label}, patch {k}: {g:?}, want {want:?} ± {tol}");
+            }
+        };
+        let cases = [
+            (None, BitDepth::Bpc8),
+            (None, BitDepth::Bpc16),
+            (None, BitDepth::Bpc32),
+            (Some(ColorSpace::Srgb), BitDepth::Bpc8),
+            (Some(ColorSpace::Srgb), BitDepth::Bpc16),
+            (Some(ColorSpace::Srgb), BitDepth::Bpc32),
+            (Some(ColorSpace::Rec709), BitDepth::Bpc8),
+        ];
+        for (ws, depth) in cases {
+            let label = format!("{ws:?} {depth:?}");
+            near(&render(ws, depth, &hlg), |p| p.1, [2, 6], &format!("{label}, tone mapped"));
+            // Preserve RGB: the signal, whatever the switch (Rec. 709 converts it to the sRGB
+            // output).
+            for f in [&hlg, &off].into_iter().filter(|_| ws != Some(ColorSpace::Rec709)) {
+                near(&render(ws, depth, &Footage { preserve_rgb: true, ..f.clone() }), |p| p.2, [1, 1], &format!("{label}, Preserve RGB"));
+            }
+        }
+        // Off: as before (to within the rounding of 8-bit output).
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            near(&render(None, depth, &off), |p| p.2, [1, 1], &format!("unmanaged {depth:?}, off"));
+        }
+        near(&render(Some(ColorSpace::Srgb), BitDepth::Bpc8, &off), |p| p.3, [1, 1], "sRGB 8 bpc, off");
     }
 }

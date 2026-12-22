@@ -8,9 +8,11 @@
 
 pub mod ae_order;
 pub mod build;
+pub mod dolby_vision;
 pub mod essential;
 mod file_check;
 pub mod limits;
+pub mod matchnames;
 pub mod props;
 pub mod render_queue;
 pub mod render_templates;

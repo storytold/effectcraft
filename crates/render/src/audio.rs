@@ -422,6 +422,33 @@ pub fn peak_summary(samples: &[f32], bin: usize) -> Vec<[f32; 4]> {
 /// Peak summary of a footage item's audio from source time 0 over `duration`, `bins_per_sec`
 /// entries per second (rendered at a low internal rate, fetched in one-second chunks).
 pub fn footage_peaks(footage: &dyn FootageSource, item: ItemId, f: &effectcraft_project::Footage, duration: Tick, bins_per_sec: u32) -> Vec<[f32; 4]> {
+    let read = |t, n, rate| Ok::<_, std::convert::Infallible>(footage.audio(item, f, t, n, rate));
+    match peaks_from(read, duration, bins_per_sec) {
+        Ok((peaks, _)) => peaks,
+        Err(never) => match never {},
+    }
+}
+
+/// [`footage_peaks`], failing where the source can't be read ([`FootageSource::try_audio`])
+/// instead of summarising the silence it would answer; silent audio still gives peaks.
+///
+/// One chunk that fails after earlier ones were read (a damaged tail, say) is summarised as
+/// silence and the rest is still read: the peaks come back with the first error, so the caller
+/// can show them but must not keep them as the clip's audio. An error alone means nothing was
+/// read, so the peaks would only be silence.
+pub fn try_footage_peaks(
+    footage: &dyn FootageSource,
+    item: ItemId,
+    f: &effectcraft_project::Footage,
+    duration: Tick,
+    bins_per_sec: u32,
+) -> Result<(Vec<[f32; 4]>, Option<String>), String> {
+    peaks_from(|t, n, rate| footage.try_audio(item, f, t, n, rate), duration, bins_per_sec)
+}
+
+type PeaksRead<E> = (Vec<[f32; 4]>, Option<E>);
+
+fn peaks_from<E>(mut read: impl FnMut(Tick, usize, u32) -> Result<Option<Vec<f32>>, E>, duration: Tick, bins_per_sec: u32) -> Result<PeaksRead<E>, E> {
     let bins_per_sec = bins_per_sec.max(1);
     // Enough samples per bin to catch peaks of audible content, without decoding at full rate.
     let bin = (64usize).max(4000 / bins_per_sec as usize);
@@ -431,14 +458,27 @@ pub fn footage_peaks(footage: &dyn FootageSource, item: ItemId, f: &effectcraft_
     // ends where the audio does.
     let total = units_ceil(duration, rate).clamp(0, MAX_PEAK_SECONDS.saturating_mul(rate as i64)) as usize;
     let mut out = Vec::with_capacity(total / bin + 1);
+    let mut failed = None;
+    let mut read_any = false;
     let mut i = 0usize;
     while i < total {
         let n = chunk.min(total - i);
-        let Some(buf) = footage.audio(item, f, sample_tick(i as i64, rate), n, rate) else { break };
-        out.extend(peak_summary(&buf, bin));
+        match read(sample_tick(i as i64, rate), n, rate) {
+            Ok(Some(buf)) => {
+                out.extend(peak_summary(&buf, bin));
+                read_any = true;
+            }
+            Ok(None) => break,
+            // Nothing was readable yet: the source is as unreadable for the rest.
+            Err(e) if !read_any => return Err(e),
+            Err(e) => {
+                out.extend(peak_summary(&vec![0.0; n * 2], bin));
+                failed.get_or_insert(e);
+            }
+        }
         i += n;
     }
-    out
+    Ok((out, failed))
 }
 
 #[cfg(test)]
@@ -460,6 +500,39 @@ mod tests {
         fn audio(&self, _: ItemId, _: &Footage, start: Tick, frames: usize, _: u32) -> Option<Vec<f32>> {
             Some((0..frames).flat_map(|_| if start >= Tick::ZERO { [0.25, -0.25] } else { [0.0, 0.0] }).collect())
         }
+    }
+
+    #[test]
+    fn a_failed_chunk_after_readable_ones_keeps_the_peaks_that_read() {
+        /// Constant sound that fails from `bad` on.
+        struct Damaged {
+            bad: Tick,
+        }
+        impl FootageSource for Damaged {
+            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+                None
+            }
+            fn audio(&self, _: ItemId, _: &Footage, _: Tick, frames: usize, _: u32) -> Option<Vec<f32>> {
+                Some([0.25, -0.25].repeat(frames))
+            }
+            fn try_audio(&self, item: ItemId, f: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+                if t >= self.bad { Err("damaged tail".into()) } else { Ok(self.audio(item, f, t, frames, rate)) }
+            }
+        }
+        let f = Footage { has_audio: true, ..Default::default() };
+        let seconds = |n| Tick::from_seconds_f64(f64::from(n));
+        let bins = 10;
+        let at = |n: u32| (n * bins) as usize;
+        // The first two seconds read, the third does not: its bins are silence, the rest is kept.
+        let (peaks, error) = try_footage_peaks(&Damaged { bad: seconds(2) }, ItemId(1), &f, seconds(3), bins).unwrap();
+        assert_eq!(error.as_deref(), Some("damaged tail"));
+        assert_eq!(peaks.len(), at(3));
+        assert!(peaks[..at(2)].iter().all(|p| p[1] > 0.2 && p[2] < -0.2));
+        assert!(peaks[at(2)..].iter().all(|p| *p == [0.0; 4]));
+        // Nothing readable at all is a failed read, not a summary of silence.
+        assert!(try_footage_peaks(&Damaged { bad: Tick::ZERO }, ItemId(1), &f, seconds(3), bins).is_err());
+        // A source that reads throughout reports no error.
+        assert_eq!(try_footage_peaks(&Damaged { bad: seconds(9) }, ItemId(1), &f, seconds(3), bins).unwrap().1, None);
     }
 
     #[test]

@@ -423,7 +423,18 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 
     let path = job.place(job.path, 1);
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
-    let opts = WriterOptions::new(brand);
+    let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
+    let (span_start, span_end) = job.settings.span(comp);
+    let mut cursor = span_start.to_units_floor(i64::from(sr));
+    let samples = span_end.to_units_floor(i64::from(sr)) - cursor;
+    let with_audio = wants_audio(job) && (brand != Brand::Mp4 || samples > 0);
+    let mut opts = WriterOptions::new(brand);
+    if brand == Brand::Mp4 && with_audio {
+        // A common clock keeps both sample and frame boundaries exact. If an unusual
+        // rate overflows the movie timescale, still give AAC one tick per sample.
+        let ratio = FrameRate::new(rate.num, i64::from(sr));
+        opts.movie_timescale = u32::try_from(ratio.num).ok().and_then(|n| sr.checked_mul(n)).unwrap_or(sr);
+    }
     let movie_ts = opts.movie_timescale.max(1) as i128;
     let t = Instant::now();
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
@@ -452,8 +463,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration: seg as u64, media_time: start, media_rate: 0x10000 }];
     }
     let vt = mux.add_track(vcfg).map_err(mux_err)?;
-    let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
-    let with_audio = wants_audio(job);
     let chans = if job.output.audio_channels == 1 { 1u32 } else { 2 };
     let afmt = job.output.audio_format;
     let mut audio = None;
@@ -473,12 +482,15 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             (Audio::Pcm, SampleEntry::pcm(pcm), None)
         };
         let mut c = TrackConfig::new(entry, sr);
-        c.media_start = start;
+        if let Some(priming) = start {
+            // Keep full AAC packets but present only the mixed range after encoder priming.
+            // A start-only edit would also play the final packet's padding.
+            let segment_duration = samples as u64 * (movie_ts as u64 / u64::from(sr));
+            c.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: priming, media_rate: 0x10000 }];
+        }
         let at = mux.add_track(c).map_err(mux_err)?;
         audio = Some((a, at));
     }
-    let (span_start, span_end) = job.settings.span(comp);
-    let mut cursor = span_start.to_units_floor(sr as i64);
 
     let write_video = |mux: &mut Writer, ps: Vec<Packet>| -> Result<()> {
         for p in ps {

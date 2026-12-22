@@ -209,7 +209,23 @@ pub fn pucker_bloat(paths: &[BezPath], amount: f64) -> Vec<BezPath> {
     paths
         .iter()
         .map(|p| {
-            let verts: Vec<Point> = p.elements().iter().filter_map(|e| if matches!(e, PathEl::ClosePath) { None } else { e.end_point() }).collect();
+            // A closed subpath whose last segment ends back on its start lists that vertex twice.
+            let mut verts: Vec<Point> = Vec::new();
+            let mut first = 0;
+            for e in p.elements() {
+                match *e {
+                    PathEl::MoveTo(q) => {
+                        first = verts.len();
+                        verts.push(q);
+                    }
+                    PathEl::ClosePath => {
+                        if verts.len() > first + 1 && verts.last().is_some_and(|l| l.distance(verts[first]) <= 1e-9) {
+                            verts.pop();
+                        }
+                    }
+                    _ => verts.extend(e.end_point()),
+                }
+            }
             if verts.is_empty() {
                 return p.clone();
             }

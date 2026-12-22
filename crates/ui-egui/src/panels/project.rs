@@ -198,7 +198,7 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
     let (rev, current) = thumbnail_key(app, ctx, it, t);
     let cached: Option<Thumb> = ctx.data(|d| d.get_temp(key));
     let mut tex = cached.as_ref().map(|Thumb(_, t)| t.clone());
-    let have = cached.as_ref().map(|Thumb(r, _)| *r);
+    let mut have = cached.as_ref().map(|Thumb(r, _)| *r);
     // A finished render: upload it.
     let pending: Option<PendingThumb> = ctx.data(|d| d.get_temp(pkey));
     if let Some(PendingThumb(prev, slot)) = &pending {
@@ -212,9 +212,9 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
                     d.remove::<PendingThumb>(pkey);
                 });
                 tex = Some(t);
-                if *prev == rev {
-                    return tex;
-                }
+                // The check below is of what shows now, this render: the key may have gone back
+                // to the thumbnail it replaced, which must then be rendered again.
+                have = Some(*prev);
             }
             Some(None) => {
                 ctx.data_mut(|d| d.remove::<PendingThumb>(pkey));
@@ -232,24 +232,36 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
         return tex;
     }
     let job = app.session.thumbnail_job(it.id, t, THUMB_SIDE)?;
-    let slot: Arc<Mutex<Option<Option<(u32, u32, Vec<u8>)>>>> = Arc::default();
+    let slot: ThumbSlot = Arc::default();
     if cfg!(target_arch = "wasm32") {
         *slot.lock().ok()? = Some(job());
-    } else {
-        let s = slot.clone();
-        let spawned = std::thread::Builder::new().name("proj-thumb".into()).spawn(move || {
-            let r = job();
-            if let Ok(mut s) = s.lock() {
-                *s = Some(r);
-            }
-        });
-        if spawned.is_err() {
-            return tex;
-        }
+    } else if !spawn_thumb_worker(ctx, job, slot.clone()) {
+        return tex;
     }
     ctx.data_mut(|d| d.insert_temp(pkey, PendingThumb(rev, slot)));
     ctx.request_repaint();
     tex
+}
+
+/// The result of a thumbnail render, shared between the worker thread and the panel.
+type ThumbSlot = Arc<Mutex<Option<Option<(u32, u32, Vec<u8>)>>>>;
+
+/// Run `job` on a `proj-thumb` thread, store its result in `slot` and then ask the viewport
+/// that started it to repaint, so the panel picks the result up without waiting for input or
+/// the next poll. `false` when the thread could not start.
+fn spawn_thumb_worker(ctx: &egui::Context, job: effectcraft_engine::ThumbnailJob, slot: ThumbSlot) -> bool {
+    let wake = ctx.clone();
+    let viewport = ctx.viewport_id();
+    std::thread::Builder::new()
+        .name("proj-thumb".into())
+        .spawn(move || {
+            let r = job();
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(r);
+            }
+            wake.request_repaint_of(viewport);
+        })
+        .is_ok()
 }
 
 fn fit(r: Rect, w: f32, h: f32) -> Rect {
@@ -549,8 +561,13 @@ fn details_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
             let fps = it.frame_rate().map(|r| r.as_f64()).unwrap_or(30.0);
             lines.push(format!("Δ {}, {:.2} fps", fmt_dur(d.seconds(), fps), fps));
         }
+        // The codec, and the Dolby Vision configuration a movie carries on the same line: the
+        // header has room for three.
         if let ItemKind::Footage(f) = &it.kind {
-            lines.push(f.codec.clone());
+            lines.push(match &f.dolby_vision {
+                Some(dv) => format!("{}, {}", f.codec, effectcraft_engine::project::dolby_vision::captioned(dv, |base| crate::i18n::tr(base).to_owned())),
+                None => f.codec.clone(),
+            });
         }
         for (i, l) in lines.iter().enumerate() {
             let r = widgets::text_fit(p, pos2(tx, thumb.min.y + 22.0 + 13.0 * i as f32), Align2::LEFT_CENTER, l, Tokens::ui(11.0), max_w, t.text_dim);
@@ -585,6 +602,15 @@ impl Columns {
 
 /// Narrowest Name column (points).
 const MIN_NAME_W: f32 = 120.0;
+/// Narrowest an edge drag leaves an optional column (points).
+const MIN_OPT_W: f32 = 30.0;
+/// Widest an optional column gets (points): the widths are summed, so none may reach infinity.
+const MAX_OPT_W: f32 = 10_000.0;
+
+/// An optional column's width: as dragged at its header's edge, else its default.
+fn opt_width(app: &EffectcraftApp, key: &str, default: f32) -> f32 {
+    app.ui.project_col_widths.get(key).copied().filter(|w| w.is_finite()).unwrap_or(default).clamp(MIN_OPT_W, MAX_OPT_W)
+}
 
 /// The Name column width that shows every listed name in full: indent, twirl and icon, the
 /// name, and room for a problem marker.
@@ -627,14 +653,16 @@ fn layout_columns(app: &mut EffectcraftApp, rect: Rect, fit: f32) -> Columns {
     // Optional columns wider than the panel scroll horizontally under the frozen Name and Label
     // columns (Shift+wheel / trackpad over the list, or the scroll bar under it).
     let opt_x0 = label_x + 16.0;
-    let natural_end = opt_x0 + app.ui.project_columns.iter().filter_map(|k| COLUMNS.iter().find(|c| c.0 == k)).map(|c| c.2 + 4.0).sum::<f32>();
+    let opt_w: f32 = app.ui.project_columns.iter().filter_map(|k| COLUMNS.iter().find(|c| c.0 == k)).map(|c| opt_width(app, c.0, c.2) + 4.0).sum();
+    let natural_end = opt_x0 + opt_w;
     let overflow = (natural_end - rect.max.x + 4.0).max(0.0);
     app.ui.project_hscroll = app.ui.project_hscroll.clamp(0.0, overflow);
     let hscroll = app.ui.project_hscroll;
     let mut x = opt_x0 - hscroll;
     for key in app.ui.project_columns.clone() {
         if let Some((k, l, w)) = COLUMNS.iter().find(|c| c.0 == key) {
-            cols.push((k, l, x, *w));
+            let w = opt_width(app, k, *w);
+            cols.push((k, l, x, w));
             x += w + 4.0;
         }
     }
@@ -647,33 +675,52 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
     let Columns { cols, label_x, end_x, .. } = cl;
     let (label_x, end_x) = (*label_x, *end_x);
     let hp = p.with_clip_rect(hdr);
+    let shown: Vec<_> = cols.iter().skip(2).map(|col| col.0).collect();
     for (key, label, x, w) in cols {
-        let hr = Rect::from_min_size(pos2(x - 4.0, hdr.min.y), vec2(*w, hdr.height()));
-        let hr = if matches!(*key, "name" | "label") { hr } else { cl.opt_clip(hr) };
-        if hr.width() <= 0.0 {
-            continue;
+        let optional = !matches!(*key, "name" | "label");
+        let id = egui::Id::unique(("proj-sort", *key));
+        let full = Rect::from_min_size(pos2(x - 4.0, hdr.min.y), vec2(*w, hdr.height()));
+        let hr = if optional { cl.opt_clip(full) } else { full };
+        let hit = hr.intersect(hdr);
+        let visible = hit.is_positive();
+        // Register clipped columns in the same Tab order with an empty pointer hit target.
+        let bounds = if visible { hit } else { Rect::from_min_max(full.max, full.min) };
+        let sense = if optional { Sense::click_and_drag() } else { Sense::click() };
+        let resp = ui.interact(bounds, id, sense);
+        if optional && resp.has_focus() {
+            let clip = cl.opt_clip(hdr);
+            let scroll = if resp.gained_focus() {
+                widgets::reveal_column(full, clip, cl.hscroll, cl.overflow)
+            } else {
+                widgets::reveal_moved_column(ui, id, full, clip, cl.hscroll, cl.overflow)
+            };
+            if scroll != cl.hscroll {
+                app.ui.project_hscroll = scroll;
+                ui.ctx().request_repaint();
+            }
         }
-        let resp = ui.interact(hr.intersect(hdr), egui::Id::unique(("proj-sort", *key)), Sense::click());
-        hp.with_clip_rect(hr).text(
-            pos2(*x, hdr.center().y),
-            Align2::LEFT_CENTER,
-            crate::i18n::tr(label),
-            Tokens::ui(11.0),
-            if resp.hovered() { t.text } else { t.text_dim },
-        );
-        if *key == "label" {
-            icons::paint(&hp, Rect::from_center_size(pos2(label_x, hdr.center().y), vec2(10.0, 10.0)), Icon::Keyframe, t.text_dim);
+        if visible {
+            hp.with_clip_rect(hr).text(
+                pos2(*x, hdr.center().y),
+                Align2::LEFT_CENTER,
+                crate::i18n::tr(label),
+                Tokens::ui(11.0),
+                if resp.hovered() { t.text } else { t.text_dim },
+            );
+            if *key == "label" {
+                icons::paint(&hp, Rect::from_center_size(pos2(label_x, hdr.center().y), vec2(10.0, 10.0)), Icon::Keyframe, t.text_dim);
+            }
+            if app.ui.project_sort == *key {
+                let c = pos2(hr.max.x - 10.0, hdr.center().y);
+                let d = if app.ui.project_sort_desc { 1.0 } else { -1.0 };
+                hp.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x - 4.0, c.y - 2.0 * d), pos2(c.x + 4.0, c.y - 2.0 * d), pos2(c.x, c.y + 2.5 * d)],
+                    t.text_dim,
+                    Stroke::NONE,
+                ));
+            }
+            app.auto.add(&format!("project.sort.{key}"), hr, if label.is_empty() { "Label" } else { label });
         }
-        if app.ui.project_sort == *key {
-            let c = pos2(hr.max.x - 10.0, hdr.center().y);
-            let d = if app.ui.project_sort_desc { 1.0 } else { -1.0 };
-            hp.add(egui::Shape::convex_polygon(
-                vec![pos2(c.x - 4.0, c.y - 2.0 * d), pos2(c.x + 4.0, c.y - 2.0 * d), pos2(c.x, c.y + 2.5 * d)],
-                t.text_dim,
-                Stroke::NONE,
-            ));
-        }
-        app.auto.add(&format!("project.sort.{key}"), hr, if label.is_empty() { "Label" } else { label });
         let column = crate::i18n::tr(if label.is_empty() { "Label" } else { label });
         let order = (app.ui.project_sort == *key).then(|| crate::i18n::tr(if app.ui.project_sort_desc { "descending" } else { "ascending" }));
         resp.widget_info(|| {
@@ -683,6 +730,10 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
             };
             egui::WidgetInfo::labeled(egui::Role::Button, true, name)
         });
+        if !visible {
+            // Out of the header: no pointer hits, but a place for assistive technology.
+            widgets::offscreen_bounds(ui, id, full, cl.opt_clip(hdr));
+        }
         if resp.clicked() {
             if app.ui.project_sort == *key {
                 app.ui.project_sort_desc = !app.ui.project_sort_desc;
@@ -691,26 +742,111 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
                 app.ui.project_sort_desc = false;
             }
         }
-        column_menu(app, &resp);
+        if visible {
+            column_menu(app, &resp);
+        }
+        if optional {
+            if let Some(before) = widgets::column_move_by_keys(ui, &resp, &shown, &|_| true, key, &t)
+                && let Err(e) = crate::menus::invoke(app, ui.ctx(), "project.moveColumn", json!({"column": key, "before": before}))
+            {
+                app.ui.status = e;
+            }
+            if visible || resp.dragged() || resp.drag_stopped() {
+                column_drag(app, ui, &hp, &resp, key, cl);
+            }
+        }
     }
     let hresp = ui.interact(Rect::from_min_max(pos2(end_x, hdr.min.y), hdr.max), egui::Id::unique("proj-hdr-rest"), Sense::CLICK);
     column_menu(app, &hresp);
-    // The Name column's right edge: drag to resize it, double-click to fit the names again.
+    name_edge(app, ui, &hp, hdr, cl);
+    opt_edges(app, ui, &hp, hdr, cl);
+    app.auto.add("project.columns", hdr, "Columns (right-click to show or hide)");
+}
+
+/// An optional column's header dragged sideways: the accent line shows where the column goes
+/// (before the column whose left half the pointer is over; the columns under the frozen Name and
+/// Label columns are out of reach), and the drop moves it there. Released outside the header, the
+/// drag moves nothing.
+fn column_drag(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, resp: &egui::Response, key: &'static str, cl: &Columns) {
+    let dropped = resp.drag_stopped_by(egui::PointerButton::Primary);
+    if !resp.dragged_by(egui::PointerButton::Primary) && !dropped {
+        return;
+    }
+    let Some(pos) = ui.input(|i| i.pointer.latest_pos()) else { return };
+    let over = hp.clip_rect().contains(pos);
+    let from = cl.opt_x0 - 4.0;
+    let opt: Vec<(&'static str, f32, f32)> = cl.cols.iter().skip(2).map(|(k, _, x, w)| (*k, *x, *w)).collect();
+    let (before, line_x) = opt
+        .iter()
+        .filter(|(_, x, w)| x - 4.0 + w > from)
+        .find(|(_, x, w)| pos.x < x - 4.0 + w / 2.0)
+        .map_or((None, cl.end_x - 4.0), |(k, x, _)| (Some(*k), (x - 4.0).max(from)));
+    if !dropped {
+        ui.ctx().set_cursor_icon(if over { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NotAllowed });
+        if over {
+            let r = hp.clip_rect();
+            hp.with_clip_rect(cl.opt_clip(r)).line_segment([pos2(line_x, r.min.y + 1.0), pos2(line_x, r.max.y - 1.0)], Stroke::new(2.0, app.tokens.accent));
+        }
+    }
+    // Dropped where it already is (on itself or the column after it): nothing moves.
+    let next = opt.iter().position(|c| c.0 == key).and_then(|i| opt.get(i + 1)).map(|c| c.0);
+    if dropped
+        && over
+        && before != Some(key)
+        && before != next
+        && let Err(e) = move_column(&mut app.ui.project_columns, key, before)
+    {
+        app.ui.status = e;
+    }
+}
+
+/// The Name column's right edge: drag to resize it, double-click (or Enter, focused) to fit the
+/// names again; focused, Left / Right Arrow narrow or widen it. A right-click opens the Columns menu.
+fn name_edge(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, hdr: Rect, cl: &Columns) {
     let edge = Rect::from_center_size(pos2(hdr.min.x + cl.name_w + 5.0, hdr.center().y), vec2(8.0, hdr.height()));
     let eresp = ui.interact(edge, egui::Id::unique("proj-name-edge"), Sense::click_and_drag());
     app.auto.add("project.nameColumn.edge", edge, "Drag to resize the Name column; double-click to fit the names");
-    if eresp.hovered() || eresp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-        hp.line_segment([pos2(edge.center().x, hdr.min.y + 3.0), pos2(edge.center().x, hdr.max.y - 3.0)], Stroke::new(1.0, t.text_dim));
-    }
-    if eresp.double_clicked() {
+    crate::widgets::resize_edge_cue(ui, hp, &eresp, edge, edge.center().x, (hdr.min.y + 3.0, hdr.max.y - 3.0), &app.tokens);
+    column_menu(app, &eresp);
+    let width = crate::widgets::resize_edge_width(ui, &eresp, cl.name_w);
+    if crate::widgets::resize_edge_reset(ui, &eresp) {
         app.ui.project_name_w = None;
-    } else if eresp.dragged() {
-        let max_w = name_max_w(app, hdr.width());
-        app.ui.project_name_w = Some((app.ui.project_name_w.unwrap_or(cl.name_w).min(max_w) + eresp.drag_delta().x).clamp(MIN_NAME_W, max_w));
+    } else if let Some(width) = width {
+        app.ui.project_name_w = Some(width.clamp(MIN_NAME_W, name_max_w(app, hdr.width())));
     }
-    eresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Resize the Name column")));
-    app.auto.add("project.columns", hdr, "Columns (right-click to show or hide)");
+    crate::widgets::resize_edge_info(&eresp, crate::i18n::tr("Resize the Name column"), cl.name_w);
+}
+
+/// The optional columns' right edges in the header: drag one to resize its column, double-click
+/// it (or press Enter, focused) for the column's default width; focused, Left / Right Arrow
+/// narrow or widen it, and the header scrolls to keep it in view.
+fn opt_edges(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, hdr: Rect, cl: &Columns) {
+    for (key, label, x, w) in cl.cols.iter().skip(2) {
+        // In the gap before the next column.
+        let full = Rect::from_center_size(pos2(x + w - 2.0, hdr.center().y), vec2(8.0, hdr.height()));
+        let clip = cl.opt_clip(hdr);
+        let (eresp, edge) = crate::widgets::resize_edge(ui, full, clip, egui::Id::unique(("proj-col-edge", *key)));
+        let scroll = crate::widgets::reveal_resize_edge(ui, &eresp, full, clip, cl.hscroll, cl.overflow);
+        if scroll != cl.hscroll {
+            app.ui.project_hscroll = scroll;
+            ui.ctx().request_repaint();
+        }
+        if edge.is_positive() {
+            app.auto.add(&format!("project.column.{key}.edge"), edge, "Drag to resize the column; double-click for its default width");
+        }
+        crate::widgets::resize_edge_cue(ui, hp, &eresp, edge, full.center().x, (hdr.min.y + 3.0, hdr.max.y - 3.0), &app.tokens);
+        // A right-click on the edge opens the header's Columns menu.
+        column_menu(app, &eresp);
+        let width = crate::widgets::resize_edge_width(ui, &eresp, *w);
+        let width = if crate::widgets::resize_edge_reset(ui, &eresp) { Some(None) } else { width.map(Some) };
+        if let Some(width) = width
+            && let Err(e) = set_column_width(&mut app.ui, key, width)
+        {
+            app.ui.status = e;
+        }
+        let column = crate::i18n::tr(label);
+        crate::widgets::resize_edge_info(&eresp, &crate::i18n::tr_args("Resize the {} column", &[&column]), *w);
+    }
 }
 
 /// An item row's context menu: Composition Settings, Delete, Rename, Duplicate, labels and the
@@ -1335,7 +1471,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let content = if gutter { Rect::from_min_max(rect.min, pos2((rect.max.x - widgets::SCROLL_GUTTER).max(rect.min.x), rect.max.y)) } else { rect };
     let fit = auto_name_fit(app, &p);
     let cl = layout_columns(app, content, fit);
-    let (name_w, label_x, opt_x0, overflow, hscroll) = (cl.name_w, cl.label_x, cl.opt_x0, cl.overflow, cl.hscroll);
+    let (name_w, label_x, opt_x0, overflow) = (cl.name_w, cl.label_x, cl.opt_x0, cl.overflow);
     draw_header(app, ui, &p, hdr, &cl);
     // Rows.
     let footer_h = 28.0;
@@ -1484,7 +1620,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // The scroll bars, over the rows (which would take their presses otherwise).
     if overflow > 0.0 {
         let track = Rect::from_min_max(pos2(opt_x0, list.max.y - 5.0), pos2(rect.max.x - 4.0, list.max.y - 1.0));
-        app.ui.project_hscroll = widgets::scroll_bar(ui, &mut app.auto, "project.hscroll", track, hscroll, overflow, &t);
+        app.ui.project_hscroll = widgets::scroll_bar(ui, &mut app.auto, "project.hscroll", track, app.ui.project_hscroll, overflow, &t);
     }
     if max_scroll > 0.0 {
         let track = Rect::from_min_max(pos2(rect.max.x - 6.0, list.min.y + 1.0), pos2(rect.max.x - 2.0, list.max.y - 7.0));
@@ -1539,13 +1675,53 @@ fn column_menu(app: &mut EffectcraftApp, resp: &egui::Response) {
     });
 }
 
-/// Show or hide a column, keeping the canonical column order.
+/// Show or hide a column. A column shown again goes before the first shown column that comes
+/// after it in the canonical order, so a dragged order stays as it is.
 pub fn set_column(cols: &mut Vec<String>, key: &str, on: bool) {
-    cols.retain(|c| c != key);
-    if on {
-        cols.push(key.to_string());
-        cols.sort_by_key(|c| COLUMNS.iter().position(|x| x.0 == c).unwrap_or(usize::MAX));
+    if !on {
+        cols.retain(|c| c != key);
+        return;
     }
+    if cols.iter().any(|c| c == key) {
+        return;
+    }
+    let rank = |c: &str| COLUMNS.iter().position(|x| x.0 == c).unwrap_or(usize::MAX);
+    let at = cols.iter().position(|c| rank(c) > rank(key)).unwrap_or(cols.len());
+    cols.insert(at, key.to_string());
+}
+
+/// Moves shown optional column `key` to just before shown column `before` (`None`: to the end).
+pub fn move_column(cols: &mut Vec<String>, key: &str, before: Option<&str>) -> Result<(), String> {
+    for c in std::iter::once(key).chain(before) {
+        if !cols.iter().any(|s| s == c) {
+            return Err(format!("`{c}` is not a shown Project column (shown: {})", cols.join(", ")));
+        }
+    }
+    if before == Some(key) {
+        return Ok(());
+    }
+    cols.retain(|c| c != key);
+    let at = before.and_then(|b| cols.iter().position(|c| c == b)).unwrap_or(cols.len());
+    cols.insert(at, key.to_string());
+    Ok(())
+}
+
+/// Sets an optional column's width (at least [`MIN_OPT_W`], at most [`MAX_OPT_W`]), or with `None`
+/// gives it its default width again. Returns the width it now has.
+pub fn set_column_width(ui: &mut crate::state::UiState, key: &str, width: Option<f32>) -> Result<f32, String> {
+    let Some((_, _, default)) = COLUMNS.iter().find(|c| c.0 == key) else {
+        return Err(format!("unknown Project column `{key}` (one of: {})", COLUMNS.map(|c| c.0).join(", ")));
+    };
+    match width {
+        Some(w) if !w.is_finite() => return Err("the width must be a finite number".into()),
+        Some(w) => {
+            ui.project_col_widths.insert(key.to_string(), w.clamp(MIN_OPT_W, MAX_OPT_W));
+        }
+        None => {
+            ui.project_col_widths.remove(key);
+        }
+    }
+    Ok(ui.project_col_widths.get(key).copied().unwrap_or(*default).clamp(MIN_OPT_W, MAX_OPT_W))
 }
 
 #[cfg(test)]
@@ -1577,6 +1753,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A background thumbnail render that ends wakes the viewport that started it at once, with
+    /// the result already in the slot, so a Project panel in a native window refreshes with no
+    /// input and without waiting for a poll tick. The render is held on a channel until the
+    /// test lets it go, so the order of the steps is fixed.
+    #[test]
+    fn a_finished_thumbnail_render_wakes_the_viewport_that_started_it() {
+        use std::sync::mpsc;
+        let ctx = egui::Context::default();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        ctx.set_repaint_observer(move |info| {
+            let _ = wake_tx.send((info.viewport_id, info.delay));
+        });
+        let window = egui::ViewportId::from_hash_of("thumbnail test window");
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut job: Option<effectcraft_engine::ThumbnailJob> = Some(Box::new(move || {
+            go_rx.recv().ok()?;
+            Some((1, 1, vec![1, 2, 3, 4]))
+        }));
+        let slot = ThumbSlot::default();
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(window, egui::ViewportInfo::default());
+        let raw = egui::RawInput { viewport_id: window, viewports, ..Default::default() };
+        let mut spawned = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            spawned = spawn_thumb_worker(ui.ctx(), job.take().unwrap(), slot.clone());
+        });
+        out.textures_delta.clear();
+        assert!(spawned);
+        // Still rendering: no result and no wake yet (drop the ones the pass itself made).
+        while wake_rx.try_recv().is_ok() {}
+        assert!(slot.lock().unwrap().is_none());
+
+        go_tx.send(()).unwrap();
+        // The recv only ends a hang; it is not a timing assertion.
+        let (viewport, delay) = wake_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker wakes the UI when it ends");
+        assert_eq!(viewport, window);
+        assert_eq!(delay, std::time::Duration::ZERO);
+        assert_eq!(slot.lock().unwrap().clone(), Some(Some((1, 1, vec![1, 2, 3, 4]))));
     }
 
     /// #2042: closing the project drops the Project panel's thumbnails (and renders in flight),
@@ -1654,6 +1870,65 @@ mod tests {
         thumbnail(&app, &ctx, &it);
         assert!(ctx.data(|d| d.get_temp::<PendingThumb>(pkey)).is_some(), "a current key: rendered");
         app.session.execute("file.closeProject", serde_json::json!({})).unwrap();
+    }
+
+    /// A render that lands after the item's key went back to the thumbnail it replaces leaves
+    /// that thumbnail to be rendered again in the same frame, so the panel doesn't show the
+    /// landed picture under the key it replaced. Converted HLG footage's key follows the Working
+    /// Gamma, and a comp's its current time.
+    #[test]
+    fn a_render_landing_after_the_key_went_back_renders_the_replaced_thumbnail_again() {
+        use effectcraft_engine::project::ColorSpace;
+        let mut s = effectcraft_engine::Session::default();
+        let footage = Footage {
+            path: "/hlg.mov".into(),
+            has_video: true,
+            width: 8,
+            height: 6,
+            color_profile: Some(ColorSpace::Rec2100Hlg),
+            tone_map_hdr: true,
+            ..Default::default()
+        };
+        let hlg = Arc::make_mut(&mut s.project).add_item("hlg.mov", Label::Aqua, None, ItemKind::Footage(footage));
+        let mut app = EffectcraftApp::new(s);
+        let comp = ItemId(app.session.execute("comp.new", json!({"name": "C", "width": 8, "height": 6, "duration": 4})).unwrap()["comp"].as_u64().unwrap());
+        // Each item, with an edit that moves its key away (`true`) and back (`false`).
+        let gamma = |app: &mut EffectcraftApp, away: bool| {
+            app.session.execute("file.projectSettings", json!({"workingGamma": if away { 2.4 } else { 2.2 }})).unwrap();
+        };
+        let time = |app: &mut EffectcraftApp, away: bool| app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(if away { 1.0 } else { 0.0 }));
+        let edits: [(ItemId, &str, &dyn Fn(&mut EffectcraftApp, bool)); 2] = [(hlg, "converted HLG", &gamma), (comp, "a comp", &time)];
+        for (item, what, edit) in edits {
+            let ctx = egui::Context::default();
+            let it = app.session.project.item(item).unwrap().clone();
+            let (key, pkey, kkey) =
+                (egui::Id::unique(("proj-thumb", item.0)), egui::Id::unique(("proj-thumb-pending", item.0)), egui::Id::unique(("proj-thumb-key", item.0)));
+            // The key worked out again, as once its throttle has passed.
+            let key_now = |app: &EffectcraftApp| {
+                ctx.data_mut(|d| d.remove::<ThumbKey>(kkey));
+                thumbnail_key(app, &ctx, &it, app.session.state.times.get(&item).copied().unwrap_or_default()).0
+            };
+            edit(&mut app, false);
+            let b = key_now(&app);
+            let tex = ctx.load_texture("b", egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255; 4]), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(key, Thumb(b, tex)));
+            edit(&mut app, true);
+            let c = key_now(&app);
+            assert_ne!(c, b, "{what}: the edit kept the key");
+            // C's render, which lands once the key is back at B.
+            let landed = Arc::new(Mutex::new(Some(Some((1, 1, vec![0; 4])))));
+            ctx.data_mut(|d| d.insert_temp(pkey, PendingThumb(c, landed)));
+            edit(&mut app, false);
+            assert_eq!(key_now(&app), b, "{what}: the key didn't go back");
+            thumbnail(&app, &ctx, &it);
+            assert_eq!(ctx.data(|d| d.get_temp::<Thumb>(key)).map(|Thumb(k, _)| k), Some(c), "{what}: the landed render isn't kept");
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<PendingThumb>(pkey)).map(|PendingThumb(k, _)| k),
+                Some(b),
+                "{what}: the thumbnail the landed render replaced isn't rendered again"
+            );
+        }
+        app.session.execute("file.closeProject", json!({})).unwrap();
     }
 
     /// Long names show in full: the Name column fits them (it stopped at 260 points with "…")

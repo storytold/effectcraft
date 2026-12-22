@@ -2,7 +2,7 @@
 //! undo/redo and serde round-trips).
 
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{LayerId, Node, Project, PropGroup};
+use effectcraft_project::{GroupKind, LayerId, MaskMode, Node, Project, PropGroup};
 use serde_json::json;
 
 use crate::Session;
@@ -235,4 +235,61 @@ fn duplicate_copies_selected_text_selector_not_the_layer() {
     s.execute("edit.duplicate", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.len(), 1);
     assert_eq!(anims(&s).groups().count(), 2, "the animator is copied");
+}
+
+/// A text layer with two closed masks, both in the default Add mode.
+fn text_with_two_closed_masks() -> (Session, u64) {
+    let (mut s, t) = session();
+    let ring = json!([[0, -100], [100, 0], [0, 100], [-100, 0]]);
+    s.execute("mask.new", json!({"layer": t, "vertices": ring, "closed": true})).unwrap();
+    s.execute("mask.new", json!({"layer": t, "vertices": ring, "closed": true})).unwrap();
+    (s, t)
+}
+
+fn mask_modes(s: &Session, t: u64) -> Vec<MaskMode> {
+    let l = s.active_comp().unwrap().layer(LayerId(t)).unwrap();
+    l.masks()
+        .unwrap()
+        .groups()
+        .map(|g| match g.kind {
+            GroupKind::Mask { mode, .. } => mode,
+            _ => panic!("not a mask"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_mask_chosen_as_the_text_path_stops_clipping_the_text() {
+    let (mut s, t) = text_with_two_closed_masks();
+    let modes = |s: &Session| mask_modes(s, t);
+    let path = |s: &Session| text_group(s).prop("pathOptions/path").unwrap().value.as_enum();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::Add]);
+
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 2})).unwrap();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::None], "the chosen mask stops clipping, the other is untouched");
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((path(&s), modes(&s)), (0, vec![MaskMode::Add, MaskMode::Add]), "one undo step restores both");
+    s.execute("edit.redo", json!({})).unwrap();
+
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 0})).unwrap();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::None], "back to no path leaves the mask as it is");
+}
+
+#[test]
+fn unrelated_property_edits_leave_mask_modes_alone() {
+    let (mut s, t) = text_with_two_closed_masks();
+    // Values that would read as a mask index if the edit were mistaken for the Path choice.
+    let unrelated = |s: &mut Session| {
+        s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/firstMargin", "value": 2})).unwrap();
+        s.execute("prop.set", json!({"layer": t, "path": "transform/opacity", "value": 1})).unwrap();
+    };
+    unrelated(&mut s);
+    assert_eq!(mask_modes(&s, t), [MaskMode::Add, MaskMode::Add], "no mask is the text's path");
+
+    // With Mask 2 as the path and switched back to Add by hand, later edits keep the user's mode.
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 2})).unwrap();
+    s.execute("layer.mask.mode", json!({"layer": t, "mode": "Add"})).unwrap();
+    unrelated(&mut s);
+    assert_eq!(mask_modes(&s, t), [MaskMode::Add, MaskMode::Add], "only a change of Path switches a mask to None");
 }

@@ -103,7 +103,7 @@ impl Session {
                     if closed.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let src = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone() };
+                    let src = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone(), pictured: None };
                     let mut r = Renderer::new(&project, &src, opts);
                     r.expr = expr.as_deref();
                     r.cache = Some(&cache);
@@ -118,20 +118,28 @@ impl Session {
             }
             effectcraft_project::ItemKind::Footage(f) if f.has_video => {
                 let f = f.clone();
+                // As the Footage panel draws it.
+                let view = effectcraft_render::FootageView::of(&self.project.settings, item, &f);
                 Some(Box::new(move || {
                     if closed.load(Ordering::SeqCst) {
                         return None;
                     }
-                    // Vector footage is drawn at the thumbnail's size: its declared size can be a
-                    // 16384² canvas, gigabytes of pixels to point-sample down to a few dozen.
+                    // Vector footage, and footage rendered as a comp shows it, are drawn at the
+                    // thumbnail's size: a vector file's declared size can be a 16384² canvas,
+                    // gigabytes of pixels to point-sample down to a few dozen.
                     let scale = (max_side.max(1) as f64 / f.width.max(f.height).max(1) as f64).min(1.0);
-                    let read = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone() };
-                    let src = read.vector_frame(item, &f, scale).or_else(|| read.frame(item, &f, Tick(0)));
+                    let read = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone(), pictured: None };
+                    let src = match &view {
+                        Some(view) => view.frame(&read, Tick(0), scale),
+                        None => {
+                            read.vector_frame(item, &f, scale).or_else(|| read.frame(item, &f, Tick(0))).map(|img| effectcraft_render::cineon_frame(img, &f))
+                        }
+                    };
                     if closed.load(Ordering::SeqCst) {
                         forget_files(footage.as_ref(), &f);
                         return None;
                     }
-                    let img = effectcraft_render::cineon_frame(src?, &f);
+                    let img = src?;
                     // Point-sample down to at most `max_side` on the long side (a drawn size one
                     // pixel over it, from rounding, is shrunk by that pixel, not halved).
                     let (long, max) = (u64::from(img.width.max(img.height)), u64::from(max_side.max(1)));
@@ -155,8 +163,10 @@ impl Session {
 
     /// What a Project panel thumbnail of `item` at `t` (longest side `max_side`) shows depends
     /// on, as a key (#3271): a comp's content as the disk cache keys frames
-    /// ([`effectcraft_render::disk_cache::comp_content_key`]), footage's item and settings, the
-    /// time, the size, the render switches the thumbnail uses and the footage reloads so far.
+    /// ([`effectcraft_render::disk_cache::comp_content_key`]), footage's item and settings (and
+    /// for footage drawn as a comp shows it, that comp's content:
+    /// [`effectcraft_render::FootageView::key`]), the time, the size, the render switches the
+    /// thumbnail uses and the footage reloads so far.
     /// An edit that doesn't change the picture (a selection, another comp, a marker) keeps it, so
     /// the thumbnail isn't rendered again. `None` for items without pixels.
     pub fn thumbnail_key(&self, item: ItemId, t: Tick, max_side: u32) -> Option<u128> {
@@ -176,6 +186,9 @@ impl Session {
                 h.write_u64(2);
                 h.write_u64(item.0);
                 h.write(format!("{f:?}").as_bytes());
+                if let Some(view) = effectcraft_render::FootageView::of(&self.project.settings, item, f) {
+                    h.write(&view.key().to_le_bytes());
+                }
             }
             _ => return None,
         }
@@ -201,9 +214,23 @@ impl Session {
     /// files (it keys frames by path, so an overwritten file would keep showing its old pixels).
     pub(crate) fn forget_decoded(&self, footage: &effectcraft_project::Footage) {
         self.footage_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.note_reloaded(std::iter::once(&footage.path).chain(&footage.sequence));
         forget_files(self.footage.as_ref(), footage);
         self.layer_cache.clear();
         self.drop_crypto_probe();
+    }
+
+    /// Record the footage paths a reload forgot, for [`Session::take_reloaded_paths`].
+    pub(crate) fn note_reloaded<'a>(&self, paths: impl IntoIterator<Item = &'a String>) {
+        let mut noted = self.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner());
+        noted.extend(paths.into_iter().cloned());
+    }
+
+    /// The footage paths forgotten since the last call (empties the record). A frontend takes
+    /// them when it handles [`crate::Event::PurgeCaches`], to refresh only the clips that read
+    /// those files.
+    pub fn take_reloaded_paths(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut *self.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Tell the footage source which files effects read the channels of ([`aux_footage`]), so

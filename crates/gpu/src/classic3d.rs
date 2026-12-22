@@ -193,7 +193,7 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
         let flags = p.draw as u32 | (p.preserve as u32) << 1 | (p.mat.accepts_lights as u32) << 2;
         planes.u([n_geos, p.geos.len() as u32, flags, mode_id(p.mode)]);
         planes.u([p.mat.casts_shadows, p.mat.accepts_shadows, p.layer_id, p.order as u32]);
-        planes.u([matte, run.seed ^ p.layer_id, 0, 0]);
+        planes.u([matte, run.seed ^ p.layer_id, p.samples.max(p.geos.len()) as u32, 0]);
         for g in &p.geos {
             write_geo(&mut geos, g);
         }

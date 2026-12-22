@@ -298,7 +298,7 @@ fn channel_reads_are_called_off_with_the_render() {
     }
     let inner = Channels::default();
     let cancel = Arc::new(AtomicBool::new(false));
-    let src = crate::CancellableFootage { inner: &inner, cancel: cancel.clone() };
+    let src = crate::CancellableFootage { inner: &inner, cancel: cancel.clone(), pictured: None };
     let f = Footage { width: 4, height: 2, ..Default::default() };
     let need = effectcraft_raster::channels3d::AuxNeed::Lookups(vec![]);
     assert!(src.aux_for(ItemId(1), &f, Tick::ZERO, &need).is_some());

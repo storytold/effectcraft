@@ -166,6 +166,17 @@ fn index_file(src: &mut dyn ReadSeek) -> Result<seek::Index, seek::Error> {
     seek::Index::build(src, &limits(), &|| false)
 }
 
+/// The `chromaticities` attribute (red, green, blue, white in CIE xy) of the OpenEXR `bytes`, read
+/// from the headers alone with this reader's limits. `None` when the file has no such attribute,
+/// can't be read, or isn't a single flat scanline part (multi-part, tiled and deep files).
+pub(crate) fn single_part_chromaticities(bytes: &[u8]) -> Option<[[f32; 2]; 4]> {
+    let index = index_file(&mut std::io::Cursor::new(bytes)).ok()?;
+    match index.parts() {
+        [part] if !part.deep && !part.tiled => index.chromaticities(),
+        _ => None,
+    }
+}
+
 /// The headers of the OpenEXR `bytes` are safe to hand to a decoder (the `image` crate, which
 /// allocates every block by its header): they can be read, no part's data window is larger than
 /// this reader takes, and no block is larger than its chunk can decompress to ([`limits`])

@@ -71,6 +71,30 @@ fn one_picked_numbered_file_imports_its_run_as_one_sequence() {
     assert!(w.contains("previous frame is held") && !w.contains("placeholder"), "{w}");
 }
 
+/// #3569: a folder of links to frames is a sequence, numbered by the links' own names, also when
+/// the files they point to sit in another folder under other names. The frames are read through
+/// the links. A dangling link and a link to a folder stay out of the run.
+#[cfg(unix)]
+#[test]
+fn a_folder_of_links_to_frames_imports_as_one_sequence() {
+    let real = folder(&["take-a.png", "take-b.png", "take-c.png"]);
+    let dir = folder(&[]);
+    for (link, target) in [("shot_0001.png", "take-a.png"), ("shot_0002.png", "take-b.png"), ("shot_0003.png", "take-c.png"), ("shot_0004.png", "gone.png")] {
+        std::os::unix::fs::symlink(at(&real, target), at(&dir, link)).unwrap();
+    }
+    std::os::unix::fs::symlink(&real, at(&dir, "shot_0005.png")).unwrap();
+    let links: Vec<String> = ["shot_0001.png", "shot_0002.png", "shot_0003.png"].iter().map(|n| at(&dir, n)).collect();
+    let mut s = session();
+    let r = s.execute("file.import", json!({"paths": [at(&dir, "shot_0002.png")], "sequence": true})).unwrap();
+    let (name, f) = footage(&s, &r["items"][0]);
+    assert_eq!((name.as_str(), f.kind), ("shot_[0001-0003].png", FootageKind::Sequence), "{r}");
+    assert_eq!(f.sequence, links);
+    // A picked folder of links imports its run too.
+    let r = s.execute("file.import", json!({"paths": [dir], "sequence": true})).unwrap();
+    let (name, f) = footage(&s, &r["items"][0]);
+    assert_eq!((name.as_str(), f.sequence), ("shot_[0001-0003].png", links), "{r}");
+}
+
 /// Picking every frame of a sequence used to make one item per frame (each a whole sequence on
 /// the desktop, a still in the browser).
 #[test]
@@ -137,6 +161,32 @@ fn force_alphabetical_order_takes_every_image_of_the_type() {
 }
 
 #[test]
+fn alphabetical_import_can_keep_collapsed_runs_separate() {
+    let names = ["left_2.png", "left_10.png", "right_2.png", "right_10.png"];
+    let dir = folder(&names);
+    let paths: Vec<_> = names.iter().map(|name| at(&dir, name)).collect();
+    let mut s = session();
+    let result = s
+        .execute(
+            "file.import",
+            json!({
+                "paths": paths,
+                "sequence": true,
+                "alphabetical": true,
+                "preserveSequenceRuns": true,
+            }),
+        )
+        .unwrap();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{result}");
+    for (item, expected) in items.iter().zip([["left_10.png", "left_2.png"], ["right_10.png", "right_2.png"]]) {
+        let (_, footage) = footage(&s, item);
+        assert!(footage.alphabetical);
+        assert_eq!(footage.sequence.iter().map(|p| crate::sequence::file_name(p)).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
 fn interpret_footage_start_timecode_relabels_source_time() {
     let dir = folder(&RUN);
     let mut s = session();
@@ -193,6 +243,23 @@ fn replace_footage_keeps_a_still_a_still() {
     s.execute("file.replaceFootage", json!({"path": at(&dir, "shot_0004.png"), "sequence": true})).unwrap();
     let (name, f) = footage(&s, &item);
     assert_eq!((name.as_str(), f.kind, f.sequence.len()), ("shot_[0001-0005].png", FootageKind::Sequence, 4));
+}
+
+/// `sequence: true` keeps a one-frame sequence only for a numbered file whose run collapsed to it;
+/// a file with no frame number was never part of a run and stays a still.
+#[test]
+fn replace_footage_asking_for_a_sequence_keeps_an_unnumbered_file_a_still() {
+    let dir = folder(&["shot_0001.png", "solo_0007.png", "cover.png"]);
+    let mut s = session();
+    let item = s.execute("file.import", json!({"paths": [at(&dir, "shot_0001.png")], "sequence": false})).unwrap()["items"][0].clone();
+    s.state.project_selection = vec![ItemId(item.as_u64().unwrap())];
+    s.execute("file.replaceFootage", json!({"path": at(&dir, "cover.png"), "sequence": true})).unwrap();
+    let (name, f) = footage(&s, &item);
+    assert_eq!((name.as_str(), f.kind, f.sequence.len()), ("cover.png", FootageKind::Still, 0));
+    // A numbered file alone in its run is the collapsed run: a one-frame sequence.
+    s.execute("file.replaceFootage", json!({"path": at(&dir, "solo_0007.png"), "sequence": true})).unwrap();
+    let (name, f) = footage(&s, &item);
+    assert_eq!((name.as_str(), f.kind, f.sequence.len()), ("solo_0007.png", FootageKind::Sequence, 1));
 }
 
 #[test]
@@ -285,4 +352,22 @@ fn edits_do_no_disk_cache_file_work() {
     assert!(attached(&s), "attached all along");
     assert_eq!(dc.file_checks(), 0, "no file looked at for the disk cache");
     let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn migration_tiny_sequence_rate_survives_interpret_save_and_reopen() {
+    let dir = folder(&RUN);
+    let mut s = session();
+    let item = s.execute("file.import", json!({"paths":[at(&dir, "shot_0001.png")], "sequence":true, "frameRate":0.0001})).unwrap()["items"][0].clone();
+    let rate = FrameRate::new(1, 1000);
+    assert_eq!(footage(&s, &item).1.frame_rate, rate);
+    s.execute("file.interpretFootage", json!({"items":[item],"frameRate":24})).unwrap();
+    s.execute("file.interpretFootage", json!({"items":[item],"frameRate":0.0001})).unwrap();
+    assert_eq!(footage(&s, &item).1.frame_rate, rate);
+    let path = at(&dir, "sequence.ecproj");
+    s.execute("file.save", json!({"path":path})).unwrap();
+    let mut reopened = session();
+    reopened.execute("file.open", json!({"path":path})).unwrap();
+    assert_eq!(footage(&reopened, &item).1.frame_rate, rate);
+    std::fs::remove_dir_all(dir).unwrap();
 }
