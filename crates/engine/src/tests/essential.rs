@@ -331,6 +331,7 @@ fn a_failed_media_write_fails_the_import_and_removes_what_it_wrote() {
     let e = t.execute("essential.importTemplate", json!({"path": t1.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("cannot extract"), "{e}");
     assert!(!dir.join("Broken Media/0/first.png").exists(), "the file this import wrote is removed");
+    assert!(!dir.join("Broken Media/0").exists(), "the folder this import made is removed");
     assert_eq!(std::fs::read(dir.join("Broken Media/1")).unwrap(), b"in the way", "what was there stays");
     assert_eq!(t.project.items.len(), items);
 }

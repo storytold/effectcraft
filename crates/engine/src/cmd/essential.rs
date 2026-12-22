@@ -935,14 +935,57 @@ fn no_links(base: &std::path::Path, out: &std::path::Path) -> std::io::Result<()
 }
 
 /// Write one extracted media file at `out` (inside `base`), refusing symbolic links on the way.
-fn write_media(s: &Session, base: &std::path::Path, out: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+/// The folders it creates (inside `base`, `base` included) are added to `folders`, outermost
+/// first, even when the write then fails.
+fn write_media(s: &Session, base: &std::path::Path, out: &std::path::Path, data: &[u8], folders: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
     no_links(base, out)?;
     if let Some(parent) = out.parent() {
+        let mut missing = vec![];
+        let mut at = Some(parent);
+        while let Some(d) = at
+            && d.starts_with(base)
+            && std::fs::symlink_metadata(d).is_err()
+        {
+            missing.push(d.to_path_buf());
+            at = d.parent();
+        }
         // Not a real file system (the web app): the services decide where files go.
         let _ = std::fs::create_dir_all(parent);
+        folders.extend(missing.into_iter().rev().filter(|d| d.is_dir()));
     }
     no_links(base, out)?;
     s.services.write_file(&out.to_string_lossy(), data)
+}
+
+/// What a failed template import undoes (#2121): the files it created, the original bytes of
+/// the ones it overwrote, and the folders it created that are empty again.
+#[derive(Default)]
+struct MediaUndo {
+    created: Vec<std::path::PathBuf>,
+    overwritten: Vec<(std::path::PathBuf, Vec<u8>)>,
+    folders: Vec<std::path::PathBuf>,
+}
+
+impl MediaUndo {
+    /// Undo, newest first. Returns what could not be undone, for the error (empty when all was).
+    fn run(&self, s: &Session) -> String {
+        let mut failed = vec![];
+        for f in self.created.iter().rev() {
+            if let Err(e) = std::fs::remove_file(f) {
+                failed.push(format!("could not remove {}: {e}", f.display()));
+            }
+        }
+        for (f, b) in self.overwritten.iter().rev() {
+            if let Err(e) = s.services.write_file(&f.to_string_lossy(), b) {
+                failed.push(format!("could not restore {}: {e}", f.display()));
+            }
+        }
+        // A folder that holds anything else now is left as it is.
+        for d in self.folders.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+        if failed.is_empty() { String::new() } else { format!("; rollback incomplete: {}", failed.join("; ")) }
+    }
 }
 
 /// Where a template's `media/<item>/<file>` entry is written: `<media_dir>/<item>/<file>`.
@@ -996,51 +1039,33 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         no_links(&media_dir, out).map_err(|e| bad(C, format!("cannot extract `{k}` to {}: {e}", out.display())))?;
     }
     let mut written = std::collections::HashMap::new();
-    // What a failed write undoes: the files this import created, and the original bytes of the
-    // ones it overwrote (#2121).
-    let mut created: Vec<std::path::PathBuf> = vec![];
-    let mut overwritten: Vec<(std::path::PathBuf, Vec<u8>)> = vec![];
+    // What a failed write undoes (#2121).
+    let mut undo = MediaUndo::default();
     for (k, out, v) in plan {
         let before = std::fs::symlink_metadata(&out).ok();
         let original = match &before {
             Some(m) if m.is_file() => match std::fs::read(&out) {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    for f in &created {
-                        let _ = std::fs::remove_file(f);
-                    }
-                    for (f, b) in overwritten.iter().rev() {
-                        let _ = s.services.write_file(&f.to_string_lossy(), b);
-                    }
-                    return Err(bad(C, format!("cannot extract `{k}` to {}: {e}", out.display())));
+                    let rollback = undo.run(s);
+                    return Err(bad(C, format!("cannot extract `{k}` to {}: {e}{rollback}", out.display())));
                 }
             },
             _ => None,
         };
-        if let Err(e) = write_media(s, &media_dir, &out, v) {
+        if let Err(e) = write_media(s, &media_dir, &out, v, &mut undo.folders) {
             // The file that failed may be partly written.
             if let Some(b) = &original {
                 let _ = s.services.write_file(&out.to_string_lossy(), b);
             } else if before.is_none() {
                 let _ = std::fs::remove_file(&out);
             }
-            let mut rollback = vec![];
-            for f in &created {
-                if let Err(e) = std::fs::remove_file(f) {
-                    rollback.push(format!("could not remove {}: {e}", f.display()));
-                }
-            }
-            for (f, b) in overwritten.iter().rev() {
-                if let Err(e) = s.services.write_file(&f.to_string_lossy(), b) {
-                    rollback.push(format!("could not restore {}: {e}", f.display()));
-                }
-            }
-            let rollback = if rollback.is_empty() { String::new() } else { format!("; rollback incomplete: {}", rollback.join("; ")) };
+            let rollback = undo.run(s);
             return Err(bad(C, format!("cannot extract `{k}` to {}: {e}{rollback}", out.display())));
         }
         match original {
-            Some(b) => overwritten.push((out.clone(), b)),
-            None if before.is_none() => created.push(out.clone()),
+            Some(b) => undo.overwritten.push((out.clone(), b)),
+            None if before.is_none() => undo.created.push(out.clone()),
             None => {}
         }
         written.insert(k.clone(), out.to_string_lossy().to_string());
