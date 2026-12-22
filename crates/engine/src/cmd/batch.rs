@@ -175,7 +175,14 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
                     finish(s, &snap);
-                    if i == 0 { "; no step was applied".to_string() } else { format!("; steps 1–{i} were applied") }
+                    // The failing command can have partial effects (a multi-layer command that
+                    // failed after converting the first layer), so only the steps before it are
+                    // known to have completed.
+                    if i == 0 {
+                        "; no step completed (the failing step may have had partial effects)".to_string()
+                    } else {
+                        format!("; steps 1–{i} completed (the failing step may have had partial effects)")
+                    }
                 };
                 return Err(EngineError::Other(format!("step {} ({id}): {e}{note}", i + 1)));
             }
@@ -350,13 +357,14 @@ mod tests {
         assert_eq!(s.history.undo.len(), steps_before, "the edit merged into the one before the batches");
     }
 
-    /// When the first step fails nothing was applied, and the error says so.
+    /// When the first step fails no step completed, and the error says so without claiming the
+    /// failing command changed nothing.
     #[test]
     fn a_non_atomic_batch_whose_first_step_fails_says_nothing_was_applied() {
         let mut s = Session::default();
         s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
         let e = s.execute_checked("engine.batch", json!({"atomic": false, "steps": [{"command": "edit.undo", "params": {}}]})).unwrap_err().to_string();
-        assert!(e.starts_with("step 1 (edit.undo)") && e.contains("no step was applied") && !e.contains("1–0"), "{e}");
+        assert!(e.starts_with("step 1 (edit.undo)") && e.contains("no step completed") && e.contains("partial effects") && !e.contains("1–0"), "{e}");
         let e = s
             .execute_checked(
                 "engine.batch",
@@ -364,7 +372,7 @@ mod tests {
             )
             .unwrap_err()
             .to_string();
-        assert!(e.contains("steps 1–1 were applied"), "{e}");
+        assert!(e.contains("steps 1–1 completed") && e.contains("partial effects"), "{e}");
     }
 
     /// A purge would clear the history the batch folds onto, so it is refused like a nested batch.
