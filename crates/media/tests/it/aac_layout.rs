@@ -240,7 +240,7 @@ fn every_aac_layout_mixes_by_speaker_in_mp4() {
 
 #[test]
 fn matroska_aac_layouts_mix_by_speaker() {
-    for case in cases().into_iter().filter(|c| matches!(c.name, "config12" | "pce61-centre-first" | "pce61-ffmpeg")) {
+    for case in cases().into_iter().filter(|c| matches!(c.name, "config7" | "config12" | "pce61-centre-first" | "pce61-ffmpeg")) {
         let (asc, units) = encode_case(&case);
         let p = write(&format!("{}.mkv", case.name), &mkv(asc, case.content.len() as u32, &units));
         check(case.name, case.content, &mix(&MediaPool::new(), &probe(&p).expect("probe")));
