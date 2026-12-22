@@ -536,7 +536,8 @@ impl<'a> Renderer<'a> {
         // The nested comp follows this comp's Enable Motion Blur switch as a flattened one does
         // (`nested_through`); the quality the layers inherit stays this comp's.
         let inherited = self.inherited_into(ctx);
-        let sub = Renderer { opts: self.nested_opts(), depth: self.depth + 1, outer, opacity_mul: opacity, collapse3d: Some(c3), through, through_lost, ..*self };
+        let sub =
+            Renderer { opts: self.nested_opts(), depth: self.depth + 1, outer, opacity_mul: opacity, collapse3d: Some(c3), through, through_lost, ..*self };
         Some((Renderer { inherited, ..sub }, nctx))
     }
 
@@ -545,11 +546,7 @@ impl<'a> Renderer<'a> {
     /// on, this comp's inherited quality (Best: no limit) and its Enable Motion Blur switch in
     /// effect; otherwise what this comp inherited.
     pub(crate) fn inherited_into(&self, ctx: &EvalCtx) -> Option<(Quality, bool)> {
-        if self.opts.nested_switches {
-            Some((self.inherited.map_or(Quality::Best, |(q, _)| q), self.comp_motion_blur(ctx)))
-        } else {
-            self.inherited
-        }
+        if self.opts.nested_switches { Some((self.inherited.map_or(Quality::Best, |(q, _)| q), self.comp_motion_blur(ctx))) } else { self.inherited }
     }
 
     pub(crate) fn opacity_mul(&self) -> f32 {
