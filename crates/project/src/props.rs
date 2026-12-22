@@ -1,5 +1,7 @@
 //! The property tree: groups and properties with stable uids and match ids, addressed by paths.
 
+use std::fmt;
+
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
@@ -254,7 +256,7 @@ impl MaskMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PropGroup {
     pub uid: Uid,
     #[serde(rename = "match")]
@@ -269,8 +271,32 @@ pub struct PropGroup {
     /// `None` is unlabelled. Absent in older projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<effectcraft_color::Label>,
+    /// Original Type for modified-property comparisons. Older Polystars lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polystar_created_as_star: Option<bool>,
+    /// Original Merge Paths Mode for modified-property comparisons. Scripts start in Merge, the Add menu in Add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_created_as_add: Option<bool>,
     #[serde(default)]
     pub children: Vec<Node>,
+}
+
+impl fmt::Debug for PropGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Roto Brush keys in 0.22–0.24 include the Debug text of mask and effect groups.
+        // Keep their original field order. The Polystar and Merge creation metadata is UI-only
+        // and must not affect Debug-based render and disk cache keys.
+        let Self { uid, match_id, name, kind, enabled, label, polystar_created_as_star: _, merge_created_as_add: _, children } = self;
+        f.debug_struct("PropGroup")
+            .field("uid", uid)
+            .field("match_id", match_id)
+            .field("name", name)
+            .field("kind", kind)
+            .field("enabled", enabled)
+            .field("label", label)
+            .field("children", children)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -393,7 +419,17 @@ impl PropGroup {
     }
 
     pub fn new(uid: Uid, match_id: &str, name: &str) -> PropGroup {
-        PropGroup { uid, match_id: match_id.into(), name: name.into(), kind: GroupKind::Plain, enabled: true, label: None, children: vec![] }
+        PropGroup {
+            uid,
+            match_id: match_id.into(),
+            name: name.into(),
+            kind: GroupKind::Plain,
+            enabled: true,
+            label: None,
+            polystar_created_as_star: None,
+            merge_created_as_add: None,
+            children: vec![],
+        }
     }
     pub fn with(mut self, n: impl Into<Node>) -> PropGroup {
         self.children.push(n.into());

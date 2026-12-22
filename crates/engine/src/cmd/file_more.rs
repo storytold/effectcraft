@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use effectcraft_color::Label;
-use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Solid, limits};
+use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerSource, Project, Solid, limits};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p};
+use super::{CommandSpec, always, b_p, bad, f_p, given_items, has_comp, has_project_selection, item_ids, str_p, uint_fit, uint_of, uint_p};
 use crate::sequence::SequenceOptions;
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -51,23 +51,27 @@ fn selected_footage(s: &Session) -> Vec<ItemId> {
     v
 }
 
-fn items_p(s: &Session, p: &Value) -> Vec<ItemId> {
-    match p.get("items").or(p.get("item")) {
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).map(ItemId).collect(),
-        Some(Value::Number(n)) => n.as_u64().map(ItemId).into_iter().collect(),
-        _ => selected_footage(s),
+/// `items` (a list of item ids) or `item` (one id), else the footage selection. An id takes `2`
+/// and `2.0`; anything else that is not `null` (`2.5`, `"2"`, a `null` in the list) is refused
+/// rather than dropped or replaced by the selection.
+fn items_p(s: &Session, p: &Value) -> Result<Vec<ItemId>> {
+    match given_items(p) {
+        Some((_, Value::Array(a))) => item_ids(a),
+        Some((k, v)) => Ok(uint_of(Some(v), k)?.map(ItemId).into_iter().collect()),
+        None => Ok(selected_footage(s)),
     }
 }
 
 /// The items `file.interpretFootage` changes for parameters `p` (with `proxy`, the items whose
 /// proxy `file.interpretProxy` changes): `items`/`item`, else the selection, keeping only
 /// footage (items with a proxy), as the commands skip the rest. The Interpret Footage dialog
-/// shows the first one, so OK writes its settings back to the footage they came from.
+/// shows the first one, so OK writes its settings back to the footage they came from. Parameters
+/// the commands refuse give no targets.
 pub fn interpretation_targets(s: &Session, p: &Value, proxy: bool) -> Vec<ItemId> {
     if proxy {
-        return super::proxy::proxied(s, p);
+        return super::proxy::proxied(s, p).unwrap_or_default();
     }
-    items_p(s, p).into_iter().filter(|i| is_footage(s, *i)).collect()
+    items_p(s, p).unwrap_or_default().into_iter().filter(|i| is_footage(s, *i)).collect()
 }
 
 /// `project.newFolder {name?, parent?, items?}`. With `items` (ids or names), they move into the
@@ -76,7 +80,7 @@ pub fn interpretation_targets(s: &Session, p: &Value, proxy: bool) -> Vec<ItemId
 fn new_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.newFolder";
     let name = str_p(p, "name").unwrap_or("Untitled Folder").to_string();
-    let parent = p.get("parent").and_then(Value::as_u64).map(ItemId).filter(|i| s.project.item(*i).is_some_and(|x| x.is_folder()));
+    let parent = uint_p(p, "parent")?.map(ItemId).filter(|i| s.project.item(*i).is_some_and(|x| x.is_folder()));
     let mut items: Vec<ItemId> = vec![];
     if let Some(v) = p.get("items") {
         let Value::Array(a) = v else { return Err(bad(c, "`items` must be an array of item ids or names")) };
@@ -133,10 +137,10 @@ fn rate_of(p: &Value) -> FrameRate {
     f_p(p, "frameRate").map(|f| limits::frame_rate(limits::decimal_rate(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
 }
 
-fn placeholder_footage(p: &Value) -> Footage {
-    let w = p.get("width").and_then(Value::as_u64).map_or(1920, limits::size);
-    let h = p.get("height").and_then(Value::as_u64).map_or(1080, limits::size);
-    Footage {
+fn placeholder_footage(p: &Value) -> Result<Footage> {
+    let w = uint_p(p, "width")?.map_or(1920, limits::size);
+    let h = uint_p(p, "height")?.map_or(1080, limits::size);
+    Ok(Footage {
         path: String::new(),
         kind: FootageKind::Video,
         width: w,
@@ -155,12 +159,12 @@ fn placeholder_footage(p: &Value) -> Footage {
         sequence: vec![],
         color_profile: None,
         ..Default::default()
-    }
+    })
 }
 
 fn import_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_p(p, "name").unwrap_or("Placeholder").to_string();
-    let f = placeholder_footage(p);
+    let f = placeholder_footage(p)?;
     let id = s.edit("Import Placeholder", None, |proj, st| {
         let id = proj.add_item(&name, Label::Aqua, None, ItemKind::Footage(f));
         st.project_selection = vec![id];
@@ -169,7 +173,7 @@ fn import_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"item": id.0}))
 }
 
-fn solid_from(p: &Value, s: &Session) -> Solid {
+fn solid_from(p: &Value, s: &Session) -> Result<Solid> {
     let (cw, ch) = s.active_comp().map(|c| (c.width, c.height)).unwrap_or((1920, 1080));
     let color = match p.get("color") {
         Some(Value::String(h)) => effectcraft_color::Rgba::from_hex(h).map(|c| [c.r, c.g, c.b]),
@@ -177,16 +181,16 @@ fn solid_from(p: &Value, s: &Session) -> Solid {
         _ => None,
     }
     .unwrap_or([0.5, 0.5, 0.5]);
-    Solid {
+    Ok(Solid {
         color,
-        width: p.get("width").and_then(Value::as_u64).map(limits::size).unwrap_or(cw).max(1),
-        height: p.get("height").and_then(Value::as_u64).map(limits::size).unwrap_or(ch).max(1),
+        width: uint_p(p, "width")?.map(limits::size).unwrap_or(cw).max(1),
+        height: uint_p(p, "height")?.map(limits::size).unwrap_or(ch).max(1),
         pixel_aspect: 1.0,
-    }
+    })
 }
 
 fn import_solid(s: &mut Session, p: &Value) -> Result<Value> {
-    let so = solid_from(p, s);
+    let so = solid_from(p, s)?;
     let name = str_p(p, "name").unwrap_or("Solid").to_string();
     let id = s.edit("Import Solid", None, |proj, st| {
         let folder = proj.folder_named("Solids").unwrap_or_else(|| proj.add_item("Solids", Label::Yellow, None, ItemKind::Folder));
@@ -211,7 +215,7 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.newCompFromSelection", "select footage in the Project panel"));
     }
     let single = b_p(p, "single").unwrap_or(false) && items.len() > 1;
-    let from = p.get("dimensionsFrom").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let from = uint_fit::<usize>(p, "dimensionsFrom")?.unwrap_or(0);
     if single && from >= items.len() {
         return Err(bad("file.newCompFromSelection", format!("`dimensionsFrom` must be below {}", items.len())));
     }
@@ -428,6 +432,8 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = str_p(p, "folder").ok_or_else(|| bad("file.collectFiles", "missing `folder`"))?.trim_end_matches('/').to_string();
+    // Refused before any file is copied: the project file written below must open again.
+    s.project.check_next_id_savable()?;
     let stem = s
         .path
         .as_deref()
@@ -516,7 +522,7 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_script(s: &mut Session, p: &Value) -> Result<Value> {
     // File ▸ Scripts ▸ Recent Script Files ▸ <script> (0 is the most recent).
     if let Some(i) = p.get("recent") {
-        let i = i.as_u64().ok_or_else(|| bad("file.runScript", format!("`recent` must be an index, not {i}")))?;
+        let i = uint_of(Some(i), "recent")?.ok_or_else(|| bad("file.runScript", "`recent` must be an index, not null"))?;
         let script = match s.prefs.recent_scripts.get(usize::try_from(i).unwrap_or(usize::MAX)) {
             Some(x) => x.clone(),
             None if s.prefs.recent_scripts.is_empty() => return Err(bad("file.runScript", "no recent script files")),
@@ -1034,7 +1040,7 @@ pub(crate) fn guess_alpha(s: &Session, item: ItemId, f: &Footage) -> Option<(Alp
 }
 
 fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
-    let items = items_p(s, p);
+    let items = items_p(s, p)?;
     if items.is_empty() {
         return Err(bad("file.interpretFootage", "select footage"));
     }
@@ -1088,7 +1094,7 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn remember_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.rememberInterpretation", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.rememberInterpretation", "select footage"))?;
     if let Some(ItemKind::Footage(f)) = s.project.item(item).map(|x| &x.kind) {
         s.state.interpretation = Some(f.clone());
     }
@@ -1097,7 +1103,7 @@ fn remember_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
     let src = s.state.interpretation.clone().ok_or_else(|| bad("file.applyInterpretation", "no interpretation remembered"))?;
-    let items = items_p(s, p);
+    let items = items_p(s, p)?;
     s.edit("Apply Interpretation", None, |proj, _| {
         for i in &items {
             if let Some(ItemKind::Footage(f)) = proj.item_mut(*i).map(|x| &mut x.kind) {
@@ -1137,28 +1143,59 @@ fn confirmed_non_mpeg(f: &Footage) -> bool {
     f.codec != "MPEG-2" && !(matches!(f.kind, FootageKind::Video | FootageKind::Audio) && f.codec.is_empty())
 }
 
-fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
-    use super::relink_moved::Candidate;
-    let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
-    let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
-    // Replacing a still keeps it a still; replacing a sequence keeps bringing the new file's run.
-    // `sequence`/`alphabetical` override that (#2073).
-    let existing = s.project.item(item).map(|it| &it.kind);
+/// How Replace Footage groups the new file for the item it replaces, `existing`: replacing a
+/// still keeps it a still; replacing a sequence keeps bringing the new file's run.
+/// `sequence`/`alphabetical` override that (#2073).
+fn replace_options(p: &Value, existing: Option<&ItemKind>) -> SequenceOptions {
     let previous = match existing {
         Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence => (true, true, f.alphabetical),
         _ => (false, false, false),
     };
     // Only `sequence` decides whether the item keeps its kind; `alphabetical` is a sequence
     // modifier, not a request to make one.
-    let inherited = b_p(p, "sequence").is_none();
     let mut opts = SequenceOptions::from_params(p);
-    if inherited {
+    if b_p(p, "sequence").is_none() {
         (opts.sequence, opts.folders) = (previous.0, previous.1);
         if previous.0 && b_p(p, "alphabetical").is_none() {
             opts.alphabetical = previous.2;
         }
     }
+    opts
+}
+
+/// `footage.folderReads`: the files whose folders `command` would list to find their run, taken
+/// from what the project holds (or a timeline names), and how it would group each. A confined
+/// `mcp` asks before it forwards the command over the bridge: this app doesn't know its roots.
+fn folder_reads(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "footage.folderReads";
+    let command = str_p(p, "command").ok_or_else(|| bad(C, "missing `command`"))?;
+    let params = p.get("params").unwrap_or(&Value::Null);
+    let by_default = |paths: Vec<String>| paths.into_iter().map(|path| (path, SequenceOptions::default())).collect();
+    let reads: Vec<(String, SequenceOptions)> = match command {
+        "file.reloadFootage" => by_default(crate::footage_reload::run_paths(s, &items_p(s, params)?)),
+        "footage.reloadChanged" => by_default(crate::footage_reload::changed_run_paths(s)),
+        "footage.check" => by_default(crate::footage_check::run_paths(s, crate::footage_check::requested(params))),
+        "file.importTimeline" => by_default(super::timeline::media_paths(s, params)?),
+        "file.replaceFootage" => str_p(params, "path")
+            .zip(items_p(s, params)?.first())
+            .map(|(path, item)| (path.to_string(), replace_options(params, s.project.item(*item).map(|it| &it.kind))))
+            .into_iter()
+            .collect(),
+        other => return Err(bad(C, format!("`{other}` is not a command that reads footage folders"))),
+    };
+    let reads: Vec<Value> = reads.into_iter().map(|(path, o)| json!({"path": path, "sequence": o.sequence, "alphabetical": o.alphabetical})).collect();
+    Ok(json!({"reads": reads}))
+}
+
+fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::relink_moved::Candidate;
+    let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
+    let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
+    let was_sequence = matches!(s.project.item(item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence);
+    let existing = s.project.item(item).map(|it| &it.kind);
+    let inherited = b_p(p, "sequence").is_none();
+    let opts = replace_options(p, existing);
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
     // Companion checks may take long enough for the selected file to
     // change. Metadata is only valid for the version we probed.
@@ -1257,9 +1294,12 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut selected = selected.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
-    // A single-file source comes back as a still; an inherited sequence kind keeps it a
-    // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
-    if inherited && previous.0 && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
+    // A single-file source comes back as a still; an inherited sequence kind, or asking for a
+    // sequence whose run has collapsed to this numbered file, keeps it a one-frame sequence, so a
+    // later default replacement still brings numbered runs (#2073). A file with no frame number
+    // was never part of a run: asking for a sequence of it leaves a still.
+    let collapsed_run = b_p(p, "sequence") == Some(true) && effectcraft_project::sequence::frame_number(src.path()).is_some();
+    if (inherited && was_sequence || collapsed_run) && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
         f.kind = FootageKind::Sequence;
         f.sequence = vec![f.path.clone()];
         f.alphabetical = opts.alphabetical;
@@ -1312,20 +1352,52 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
         std::iter::once(selected.committed_candidate()).chain(moved.iter().map(|(_, _, committed)| committed.clone())).collect();
     let replaced: Vec<effectcraft_project::Footage> = std::iter::once(f.clone()).chain(moved.iter().map(|(_, nf, _)| nf.clone())).collect();
-    // Model footage uses the 3D source path, even in projects saved with the old Footage link.
-    let replacing_model = f.kind == FootageKind::Model && matches!(existing, Some(ItemKind::Footage(previous)) if previous.kind == FootageKind::Model);
-    s.edit("Replace Footage", None, |proj, _| {
+    // Model footage uses the 3D source path whatever the item was before, even in projects saved
+    // with the old Footage link; footage that is no longer a model leaves it (#5202).
+    let model = f.kind == FootageKind::Model;
+    let has_audio = f.has_audio;
+    // Default anchors are source centres; reshaping moves only an anchor still at the old one.
+    let centres = (
+        match existing {
+            Some(ItemKind::Footage(old)) => Some([old.width as f64 / 2.0, old.height as f64 / 2.0, 0.0]),
+            _ => None,
+        },
+        [f.width as f64 / 2.0, f.height as f64 / 2.0, 0.0],
+    );
+    // A layer that becomes a model layer is fitted like a new one (`layer.newModel`): its
+    // largest extent at half the comp height, with the file's animation clips listed.
+    if model {
+        // The file may have changed since it was last decoded; fit the one just probed.
+        s.forget_decoded(&f);
+    }
+    let fit = model.then(|| {
+        s.footage.model(item, &f).map(|m| {
+            let ext = m.bounds().map_or(1.0, |(lo, hi)| (0..3).map(|k| hi[k] - lo[k]).fold(0.0f64, f64::max));
+            let clips = m
+                .animations
+                .iter()
+                .enumerate()
+                .map(|(i, a)| if a.name.is_empty() { format!("Animation {}", i + 1) } else { a.name.clone() })
+                .collect::<Vec<_>>();
+            (ext, clips)
+        })
+    });
+    let switched = s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
         it.kind = ItemKind::Footage(f);
-        retarget_layers(proj, item, |_| if replacing_model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
+        retarget_layers(proj, item, |_| if model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
+        let switched = reshape_layers(proj, item, model, has_audio, fit.as_ref().and_then(|f| f.as_ref()), centres);
         for (id, nf, _) in moved {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
             }
         }
-        Ok(())
+        Ok(switched)
     })?;
+    for cid in switched {
+        super::model3d::report_switch(s, cid, true, "which draws 3D models");
+    }
     super::relink_moved::notify_committed(Some(importer.as_ref()), committed);
     // Identical metadata adds no revision, so forget decoded frames and purge
     // explicitly or the viewer keeps showing the previous revision's pixels.
@@ -1354,8 +1426,114 @@ fn retarget_layers(proj: &mut Project, item: ItemId, src: impl Fn(&LayerSource) 
     }
 }
 
+/// Give every layer using `item` the property groups of its new source, as `build::layer` makes
+/// them (#5202). A model layer has Geometry and model Material Options and no masks, effects,
+/// audio or Time Remap, and is never an Environment layer; a footage layer has masks, effects and
+/// the 2D Material Options instead. Groups already in the right shape keep their values, so
+/// replacing a model with a placeholder and back (which only changes the source) keeps the
+/// model's settings. A comp with a layer that becomes a model layer switches to the Advanced 3D
+/// renderer, as adding a model layer does (a model replaced by another model leaves the renderer
+/// alone); the comps that switched come back for the toast.
+fn reshape_layers(
+    proj: &mut Project,
+    item: ItemId,
+    model: bool,
+    has_audio: bool,
+    fit: Option<&(f64, Vec<String>)>,
+    centres: (Option<[f64; 3]>, [f64; 3]),
+) -> Vec<ItemId> {
+    use effectcraft_project::build::{self, Ids};
+    fn model_materials(l: &Layer) -> bool {
+        l.props.sub("materialOptions").is_some_and(|g| g.get("appearsInReflections").is_some())
+    }
+    fn model_geometry(l: &Layer) -> bool {
+        l.props.sub("geometryOptions").is_some_and(|g| g.get("unitScale").is_some())
+    }
+    fn after(l: &Layer, id: &str) -> Option<usize> {
+        l.props.children.iter().position(|c| c.match_id() == id).map(|i| i + 1)
+    }
+    let comps: Vec<ItemId> = proj.comps().map(|(id, _)| *id).collect();
+    let mut next = proj.next_id;
+    let mut switched = vec![];
+    for cid in comps.iter().copied() {
+        let Some(c) = proj.comp_mut(cid) else { continue };
+        let height = c.height as f64;
+        let mut gains_model = false;
+        for l in c.layers.iter_mut().filter(|l| l.source.item() == Some(item)) {
+            // Only a layer that changes shape counts: a model replaced by another model leaves
+            // the comp's renderer alone.
+            gains_model |= model && !(model_geometry(l) && model_materials(l));
+            let mut ids = Ids(&mut next);
+            if model {
+                // A model layer has no masks, effects, audio or Time Remap.
+                l.props.children.retain(|c| !matches!(c.match_id(), "masks" | "effects" | "audio" | "timeRemap"));
+                if !model_geometry(l) {
+                    // A footage layer's default anchor is its source centre; a model's is its
+                    // origin, so keeping the centre anchor would push the model off the comp.
+                    // A custom, animated or expressed anchor is the user's, and stays.
+                    if let Some(anchor) = l.props.prop_mut("transform/anchor")
+                        && anchor.keys.is_empty()
+                        && anchor.expr.is_none()
+                        && centres.0.is_some_and(|c| anchor.value == effectcraft_keyframe::Value::Vec3(c))
+                    {
+                        anchor.value = effectcraft_keyframe::Value::Vec3([0.0; 3]);
+                    }
+                    let (scale, clips) = match fit {
+                        Some((ext, clips)) if *ext > 1e-9 => (height * 0.5 / ext, clips.as_slice()),
+                        Some((_, clips)) => (100.0, clips.as_slice()),
+                        None => (100.0, &[][..]),
+                    };
+                    l.props.children.retain(|c| c.match_id() != "geometryOptions");
+                    let at = after(l, "transform").unwrap_or(l.props.children.len());
+                    l.props.children.insert(at, build::model_geometry_options(&mut ids, scale, clips).into());
+                }
+                if !model_materials(l) {
+                    l.props.children.retain(|c| c.match_id() != "materialOptions");
+                    let at = after(l, "geometryOptions").unwrap_or(l.props.children.len());
+                    l.props.children.insert(at, build::model_material_options(&mut ids, false).into());
+                }
+                l.switches.three_d = true;
+                // Renders skip an Environment layer, and `layer.environment` refuses model layers;
+                // a backdrop layer draws its image, not a model. Both are footage-only flags.
+                l.environment = false;
+                l.environment_background = false;
+            } else if l.props.sub("masks").is_none() || model_geometry(l) || model_materials(l) {
+                // A layer that was a model; a footage layer keeps its own 3D switch. Its
+                // default origin anchor becomes the new source's centre.
+                if let Some(anchor) = l.props.prop_mut("transform/anchor")
+                    && anchor.keys.is_empty()
+                    && anchor.expr.is_none()
+                    && anchor.value == effectcraft_keyframe::Value::Vec3([0.0; 3])
+                {
+                    anchor.value = effectcraft_keyframe::Value::Vec3(centres.1);
+                }
+                l.props.children.retain(|c| !matches!(c.match_id(), "geometryOptions" | "materialOptions"));
+                // Masks then Effects, above Transform.
+                let at = l.props.children.iter().position(|c| c.match_id() == "transform").unwrap_or(0);
+                if l.props.sub("effects").is_none() {
+                    l.props.children.insert(at, build::effects(&mut ids).into());
+                }
+                if l.props.sub("masks").is_none() {
+                    l.props.children.insert(at, build::masks(&mut ids).into());
+                }
+                let at = after(l, "transform").unwrap_or(l.props.children.len());
+                l.props.children.insert(at, build::material_options(&mut ids).into());
+            }
+            if !model && has_audio && l.props.sub("audio").is_none() {
+                l.props.children.push(build::audio(&mut ids).into());
+            }
+        }
+        if gains_model {
+            switched.push(cid);
+        }
+    }
+    proj.next_id = next;
+    switched.retain(|cid| super::model3d::use_advanced_3d(proj, *cid).unwrap_or(false));
+    switched
+}
+
 fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceWithPlaceholder", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceWithPlaceholder", "select footage"))?;
     let base = match s.project.item(item).map(|x| &x.kind) {
         Some(ItemKind::Footage(f)) => json!({"width": f.width, "height": f.height, "frameRate": f.frame_rate.as_f64(), "duration": f.duration.seconds()}),
         _ => json!({}),
@@ -1366,7 +1544,7 @@ fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
             m.insert(k.clone(), v.clone());
         }
     }
-    let f = placeholder_footage(&merged);
+    let f = placeholder_footage(&merged)?;
     s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceWithPlaceholder", "no such item"))?;
         it.kind = ItemKind::Footage(f);
@@ -1377,8 +1555,8 @@ fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceWithSolid", "select footage"))?;
-    let mut so = solid_from(p, s);
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceWithSolid", "select footage"))?;
+    let mut so = solid_from(p, s)?;
     if let Some((w, h)) = s.project.item(item).and_then(|x| x.dimensions())
         && p.get("width").is_none()
     {
@@ -1395,13 +1573,13 @@ fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
-    let items = items_p(s, p);
+    let items = items_p(s, p)?;
     let n = crate::footage_reload::reload_items(s, &items)?;
     Ok(json!({"reloaded": n}))
 }
 
 fn reveal_in_finder(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p).first().ok_or_else(|| bad("file.revealInFinder", "select footage"))?;
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.revealInFinder", "select footage"))?;
     let path = match s.project.item(item).map(|x| &x.kind) {
         Some(ItemKind::Footage(f)) if !f.path.is_empty() => f.path.clone(),
         _ => return Err(bad("file.revealInFinder", "the item is not a file")),
@@ -1482,6 +1660,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} — reload the footage whose file changed on disk since it was last seen (size or modification time; Settings ▸ Import ▸ Automatically Reload Footage runs this in the background; image sequences only with All Footage); files seen for the first time are only remembered. Returns {files, reloaded}",
             has_items,
             crate::footage_reload::command
+        ),
+        query!(
+            "footage.folderReads",
+            "Footage Folder Reads",
+            "{command, params?} → {reads: [{path, sequence, alphabetical}]}: the files whose folders file.reloadFootage, footage.reloadChanged, footage.check, file.importTimeline or file.replaceFootage would list with those params, and how it would group each",
+            folder_reads
         ),
         cmd!(
             "file.runScript",

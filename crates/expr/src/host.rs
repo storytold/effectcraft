@@ -11,6 +11,7 @@ use effectcraft_effects::migrate::PARAM_ID_ALIASES;
 use effectcraft_geom::{Mat3, Mat4};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ae_order::{self, AeChild};
+use effectcraft_project::matchnames;
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, PropGroup, Property};
 use effectcraft_render::EvalCtx;
 use effectcraft_time::Tick;
@@ -31,7 +32,8 @@ pub fn secs(t: f64) -> Secs {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Req {
-    /// `[name, width, height, duration, frameDuration, numLayers, pixelAspect, displayStart, bgColor]`.
+    /// `[name, width, height, duration, frameDuration, numLayers, pixelAspect, displayStart, bgColor,
+    /// shutterAngle, shutterPhase]`.
     CompInfo { comp: u64 },
     /// Comp item id or null.
     CompByName { name: String },
@@ -60,6 +62,8 @@ pub enum Req {
     /// A Source Text value as JSON `{doc, text, runs: [{len, style}], paras}` (styles as
     /// `layer.setText` keys), or null for other properties.
     Doc { comp: u64, layer: u64, path: String, t: Secs, pre: bool },
+    /// The layout flags of a Source Text document, `[has a text box, vertical]`, without the document.
+    DocLayout { comp: u64, layer: u64, path: String, t: Secs, pre: bool },
     /// `footage(name)`: `[name, width, height, duration, frameDuration, pixelAspect, kind,
     /// sourceText|null, dataFormat|null]` or null.
     Footage { name: String },
@@ -274,6 +278,30 @@ fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize) -> Resp {
     ])
 }
 
+/// A child of `g` (a group of `l`) by its After Effects match name (`("ADBE Scale")`,
+/// `("ADBE Vector Shape - Rect")`, `("ADBE Gaussian Blur 2")`), as scripting names them
+/// (`effectcraft_project::matchnames`). Rigs write match names so they work in any UI language.
+/// A legacy name (`("ADBE Noise")`, `("ADBE Noise-0001")`) is tried after the current ones, as in
+/// scripting, and a name that differs from a current one only in case (`("ADBE Ellipse")`) after
+/// that.
+fn by_ae_match_name<'l>(l: &'l Layer, g: &'l PropGroup, key: &Key) -> Option<&'l Node> {
+    let Key::Name(name) = key else { return None };
+    // The chain down to `g` is the same for every child, so find it once (empty at the layer's root).
+    let mut chain = if std::ptr::eq(g, &l.props) { Vec::new() } else { l.props.node_chain(g.uid)? };
+    let mut ae_name = |n: &'l Node| {
+        chain.push(n);
+        let m = matchnames::node(&chain);
+        chain.pop();
+        m
+    };
+    g.children
+        .iter()
+        .find(|n| ae_name(n) == *name)
+        .or_else(|| matchnames::current_name(name).and_then(|m| g.children.iter().find(|n| ae_name(n) == m)))
+        // Match names that changed only in case (`ADBE Ellipse` is now `ADBE ELLIPSE`), last, as in scripting.
+        .or_else(|| g.children.iter().find(|n| ae_name(n).eq_ignore_ascii_case(name)))
+}
+
 fn find_child<'g>(g: &'g PropGroup, key: &Key) -> Option<&'g Node> {
     match key {
         Key::Index(i) => usize::try_from(*i).ok().filter(|i| *i >= 1).and_then(|i| g.children.get(i - 1)),
@@ -387,7 +415,7 @@ impl<'a> Resolver<'a> {
             });
         }
         let g = if group.is_empty() { &l.props } else { l.props.group(group)? };
-        let n = find_child(g, key)?;
+        let n = find_child(g, key).or_else(|| by_ae_match_name(l, g, key))?;
         let index = if group.is_empty() { ae_order::ae_index(l, n.match_id()) } else { None }
             .unwrap_or_else(|| g.children.iter().position(|c| c.uid() == n.uid()).unwrap_or(0) + 1);
         let path = if group.is_empty() { format!("@{}", n.uid()) } else { format!("{group}/@{}", n.uid()) };
@@ -410,6 +438,8 @@ impl<'a> Resolver<'a> {
                     Resp::Num(c.pixel_aspect),
                     Resp::Num(c.display_start.seconds()),
                     Resp::nums([c.background[0] as f64, c.background[1] as f64, c.background[2] as f64, 1.0]),
+                    Resp::Num(c.shutter_angle),
+                    Resp::Num(c.shutter_phase),
                 ])
             }
             Req::CompByName { name } => {
@@ -485,12 +515,15 @@ impl<'a> Resolver<'a> {
                 let v = if *pre { ctx.effective_property(l, p).value_at(l.layer_time(Tick::from_seconds_f64(t))) } else { ctx.value(l, p) };
                 value_resp(&v, prop_dims(l, p))
             }
-            Req::Doc { comp, layer, path, t, pre } => {
+            Req::Doc { comp, layer, path, t, pre } | Req::DocLayout { comp, layer, path, t, pre } => {
                 let (l, p) = self.prop(*comp, *layer, path)?;
                 let t = f64::from_bits(*t);
                 let ctx = self.ctx_at(*comp, t)?;
                 let v = if *pre { ctx.effective_property(l, p).value_at(l.layer_time(Tick::from_seconds_f64(t))) } else { ctx.value(l, p) };
+                let layout = matches!(req, Req::DocLayout { .. });
                 match v {
+                    Value::Text(d) if layout => Resp::List(vec![Resp::Bool(d.box_size.is_some()), Resp::Bool(d.vertical)]),
+                    Value::Str(_) if layout => Resp::List(vec![Resp::Bool(false), Resp::Bool(false)]),
                     Value::Text(d) => Resp::Str(doc_json(&d)),
                     Value::Str(s) => Resp::Str(doc_json(&effectcraft_keyframe::TextDoc::plain(&s))),
                     _ => Resp::Null,

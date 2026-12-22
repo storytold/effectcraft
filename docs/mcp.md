@@ -26,7 +26,24 @@ Queue are checked against the files they write (the open project's, the queued o
 `renderQueue.add`, `render.preRender` and `file.createProxy` without an output file need a saved
 project, since an unsaved one's default output would go to the home folder (#2479). In a headless
 session the footage a project names, and what an imported file pulls in, is read only inside the
-roots too: footage outside them shows as missing (#2131). Scripts
+roots too: footage outside them shows as missing (#2131). Importing a folder, or a still's
+sequence, takes only the files that are inside the roots with symbolic links resolved. A headless
+session leaves the others out, and doesn't follow a link once it leads away from the roots (a
+link may spell its target through a root as it was given or as it resolves, in the same case).
+Over the bridge, where the desktop app lists the folder, a command that would take such a file is
+refused: an import, a timeline's import, setting a proxy and File Info. Replace Footage and the
+commands that read footage again (`file.reloadFootage`, `footage.reloadChanged`,
+`footage.check`) are refused outright there: run them in a `--headless` session. The timeline
+import also runs on its own, not in a batch.
+`prefs.set` can't turn on Automatically Reload Footage ▸ All Footage there. The app's own
+automatic reload and its check after opening a project are not checked. Those refusals rest on
+a listing `mcp` makes just before it forwards the command; the app lists the folder again when it
+runs it, and nothing ties the two together, so a link another process adds or points elsewhere in
+between is not caught. A Post-Render Action (import, Import & Replace Usage, Set Proxy: queued by
+`render.preRender`, `file.createProxy` or `renderQueue.setOutputModule`) imports the rendered
+file's run from the output folder when the render ends. Starting the render
+(`renderQueue.render`) is refused while that folder holds a link that leads outside the write
+roots, but a link added during the render is not caught either. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Only the deprecated `--bridge`

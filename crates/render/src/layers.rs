@@ -417,31 +417,34 @@ impl<'a> Renderer<'a> {
     pub(crate) fn content_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
         let k = self.mask_gate_key(ctx, layer, key)?;
         // A layer that reads other layers through its effects' layer parameters gets them drawn
-        // by this renderer: the switches it passes down (Switches Affect Nested Comps, the
-        // precomp layers above, motion blur on) change those pixels, not just the layers' own.
+        // by this renderer: the switches it passes down (Switches Affect Nested Comps, what the
+        // comps above pass down, motion blur on) change those pixels, not just the layers' own.
         let k = if cache::reads_layers(ctx, layer) { cache::derive(k, self.nested_look()) } else { k };
         let Some(times) = self.effect_source_times(ctx, layer) else { return Some(k) };
         times.iter().try_fold(cache::derive(k, 0x6d62_6c72), |d, t| Some(cache::derive(d, cache::layer_key(&ctx.at(*t), layer, 1.0, false, false)?)))
     }
 
-    /// Whether a layer is motion blurred: the render options, the comp's switch and the layer's
-    /// switch (limited by the precomp layers above when switches affect nested comps). Layer
-    /// motion, mask motion blur, effects that read the shutter and Advanced 3D all ask this.
+    /// Whether a layer is motion blurred: the render options, the comp's Enable Motion Blur
+    /// switch in effect ([`Self::comp_motion_blur`]: a nested comp follows the comp it is
+    /// rendered in when switches affect nested comps) and the layer's own switch. Layer motion,
+    /// mask motion blur, effects that read the shutter and 3D all ask this.
     pub(crate) fn mb_on(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
-        self.opts.motion_blur && ctx.comp.enable_motion_blur && self.layer_motion_blur(layer)
+        self.opts.motion_blur && self.comp_motion_blur(ctx) && layer.switches.motion_blur
     }
 
-    /// What a layer's mask motion blur may do in this render (see [`masks::MaskBlur`]).
+    /// What a layer's mask motion blur may do in this render (see [`masks::MaskBlur`]): gated
+    /// like [`Self::mb_on`] by the render options and the comp's switch in effect.
     pub(crate) fn mask_blur(&self, ctx: &EvalCtx, layer: &Layer) -> masks::MaskBlur {
         masks::MaskBlur {
-            allowed: self.opts.motion_blur && ctx.comp.enable_motion_blur && self.inherited.is_none_or(|(_, mb)| mb),
-            layer: self.layer_motion_blur(layer),
+            allowed: self.opts.motion_blur && self.comp_motion_blur(ctx),
+            layer: layer.switches.motion_blur,
             samples: if self.opts.draft { 4 } else { ctx.comp.motion_blur_samples as usize },
         }
     }
 
     /// A cache key of a masked layer's buffer, told apart when mask motion blur can't run at all
-    /// in this render ([`Self::mask_blur`]'s gate: the render options, the precomp layers above).
+    /// in this render ([`Self::mask_blur`]'s gate: the render options, the comp's switch in
+    /// effect, which for a nested comp is not its own).
     /// The key has the layer's own motion blur state, but a mask set to On blurs without it.
     pub(crate) fn mask_gate_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
         // Queue jobs share this cache but may override Proxy Use differently. The item's

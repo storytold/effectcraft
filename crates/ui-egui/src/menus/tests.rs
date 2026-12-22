@@ -1,4 +1,156 @@
 use super::*;
+use crate::ClipboardSvgOffer;
+
+#[test]
+fn paste_turns_the_native_svg_offer_into_a_shape_layer() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    let disabled_menu_key = crate::native_menu::state_key(&app);
+    app.hooks.clipboard_svg_offered = true;
+    assert!(menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert_ne!(crate::native_menu::state_key(&app), disabled_menu_key);
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |text, _| {
+        assert!(text.is_none());
+        receive.take()
+    }));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(String::new()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let undo = menu_items(&app).into_iter().find(|item| item.id == "edit.undo").unwrap();
+    assert!(undo.enabled);
+    assert_eq!(undo.label, "Cancel Paste");
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert!(invoke(&mut app, &ctx, "edit.paste", json!({})).is_err());
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    app.session.execute("edit.copy", json!({})).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { changed: true, ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    assert!(app.ui.status.contains("system clipboard changed"));
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    invoke(&mut app, &ctx, "edit.undo", json!({})).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_distinguishes_seek_from_preview_playback() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.5));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let before = app.session.time();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.75));
+    app.pending_svg_paste.as_mut().unwrap().advance_preview_time(before, app.session.time());
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_tries_svg_text_and_respects_a_copy_in_the_same_frame() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    let native_reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = native_reads.clone();
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| {
+        seen.set(seen.get() + 1);
+        None
+    }));
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let ctx = ui.ctx();
+        invoke(&mut app, ctx, "edit.copy", json!({})).unwrap();
+        ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+        invoke(&mut app, ctx, "edit.paste", json!({})).unwrap();
+    });
+    output.textures_delta.clear();
+    assert_eq!(native_reads.get(), 0);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 2);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+}
+
+#[test]
+fn image_paste_can_find_native_svg_without_pasting_the_internal_clipboard() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    app.ui.start_screen = false;
+    assert!(chord_matches(&app.session, "edit.paste", egui::Key::V, egui::Modifiers::COMMAND));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    for native_offer in [
+        ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() },
+        ClipboardSvgOffer::default(),
+        ClipboardSvgOffer { error: Some("SVG exceeds the clipboard limit".into()), ..Default::default() },
+    ] {
+        let image = std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE));
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut receive = Some(receive);
+        app.hooks.clipboard_svg = Some(Box::new(move |_, bitmap| {
+            assert!(bitmap.is_some());
+            receive.take()
+        }));
+        app.forwarded.clips.push(egui::Event::PasteImage(image));
+        ctx.run_ui(Default::default(), |ui| handle_shortcuts(&mut app, ui.ctx())).textures_delta.clear();
+        assert!(app.pending_svg_paste.is_some(), "bitmap paste should request SVG: {}", app.ui.status);
+        send.send(native_offer).unwrap();
+        clipboard::poll(&mut app, &ctx);
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+        app.session.execute("edit.copy", json!({})).unwrap();
+    }
+    assert_eq!(app.ui.status, "SVG exceeds the clipboard limit");
+}
 
 /// #882: at 125 % / 150 % display scaling Zoom In reaches 100 % (one comp pixel per screen
 /// pixel), not 100 % in points (125 % / 150 % on screen).
@@ -877,6 +1029,29 @@ fn a_menu_command_that_opens_a_composition_leaves_the_home_screen() {
     assert!(app.ui.start_screen);
 }
 
+#[test]
+fn applying_cursor_preset_again_adds_a_second_animator_pair() {
+    let ctx = egui::Context::default();
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"name": "Expression", "width": 64, "height": 36, "duration": 4})).unwrap();
+    let layer = session.execute("layer.newText", json!({"text": "Score"})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("prop.setExpression", json!({"layer": layer, "path": "text/sourceText", "expression": "value + \"!\""})).unwrap();
+    let mut app = EffectcraftApp::new(session);
+
+    run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    let source = app.session.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
+    let expression = &source.expr.as_ref().unwrap().text;
+    assert!(expression.contains("eval(\"__add(value,"), "{expression}");
+    assert!(expression.contains("source=76616c7565202b20222122"), "{expression}");
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 2);
+
+    app.session.execute("time.set", json!({"time": 1.0})).unwrap();
+    let result = run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(result["animators"].as_array().unwrap().len(), 2);
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 4);
+    assert!(app.error_toasts.is_empty(), "a successful second application is not reported as a conflict");
+}
+
 /// Opening a project leaves the Home screen also when its composition has the id of the one open
 /// before (the project changed, the id did not), from the menu and from a file dialog's answer.
 #[test]
@@ -1180,6 +1355,53 @@ fn only_the_import_dialogs_offer_projects() {
         assert_eq!(projects.iter().all(|p| exts.iter().any(|e| e == p)), offered, "{id}: {exts:?}");
         assert!(offered || !projects.iter().any(|p| exts.iter().any(|e| e == p)), "{id} offers no project: {exts:?}");
     }
+}
+
+/// #5198: File ▸ Replace Footage ▸ File… with a numbered still asks whether to bring its image
+/// sequence, starting as the replaced item is (#2073); a file that isn't part of a run doesn't ask.
+#[test]
+fn replace_footage_with_a_numbered_still_asks_about_its_sequence() {
+    use effectcraft_engine::project::{Footage, FootageKind, ItemKind};
+    let dir = tempfile::tempdir().unwrap();
+    for n in ["shot_0001.png", "shot_0002.png", "shot_0003.png", "cover.png"] {
+        std::fs::write(dir.path().join(n), b"").unwrap();
+    }
+    let at = |n: &str| dir.path().join(n).to_string_lossy().to_string();
+    /// Every picked file is a 64×32 still.
+    struct Stills;
+    impl effectcraft_engine::Importer for Stills {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.importer = Some(std::sync::Arc::new(Stills));
+    let project = std::sync::Arc::make_mut(&mut app.session.project);
+    let footage = |kind, alphabetical| ItemKind::Footage(Footage { path: "/old/a_0001.png".into(), kind, alphabetical, ..Default::default() });
+    let still = project.add_item("a.png", Default::default(), None, footage(FootageKind::Still, false));
+    let run = project.add_item("a_[0001-0002].png", Default::default(), None, footage(FootageKind::Sequence, true));
+    let replace = |app: &mut EffectcraftApp, path: String| {
+        app.dialog = None;
+        let answer = crate::DialogAnswer { command: "file.replaceFootage".into(), key: "path", params: json!({}), paths: Ok(vec![path]) };
+        super::frontend::dialog_answered(app, answer);
+    };
+    for (item, ticked) in [(still, false), (run, true)] {
+        app.session.state.project_selection = vec![item];
+        replace(&mut app, at("shot_0002.png"));
+        assert_eq!(app.dialog, Some(crate::Dialog::Form), "{item:?}");
+        let form = &app.dialog_state.form;
+        assert_eq!(form.command, "file.replaceFootage");
+        let params = form.params();
+        assert_eq!(params["path"], json!(at("shot_0002.png")));
+        assert_eq!((&params["sequence"], &params["alphabetical"]), (&json!(ticked), &json!(ticked)), "{params}");
+    }
+    // A file with no frame number replaces the still without asking. With Force Alphabetical
+    // Order on (the sequence item), it would bring its whole folder, so the still is selected.
+    app.session.state.project_selection = vec![still];
+    replace(&mut app, at("cover.png"));
+    assert_ne!(app.dialog, Some(crate::Dialog::Form), "a lone still replaces without asking");
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert_eq!(app.session.project.item(still).unwrap().name, "cover.png");
 }
 
 /// Picked After Effects projects that cannot be imported keep their errors next to the other
