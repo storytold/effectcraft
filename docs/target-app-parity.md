@@ -938,7 +938,7 @@ XML; a file that isn't a project says so by name. A corrupt or hostile project o
 limits the commands use (#788): compositions, solids and footage at most 30,000 × 30,000 px (as in
 After Effects), frame rates 0.001–1000 fps, pixel aspect 0.1–10, compositions at least one frame
 long and 2–64 motion-blur samples, and saved 3D view cameras at most 1e6 in any coordinate or
-perspective zoom and 1e3 in orthographic scale (one that can't be drawn opens at its default);
+perspective zoom and 3e4 in orthographic scale (one that can't be drawn opens at its default);
 `file.open` lists what it corrected (`repaired`) and a toast names it.
 
 ### Update: M3.13 menu bar

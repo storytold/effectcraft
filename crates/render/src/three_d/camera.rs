@@ -508,12 +508,13 @@ pub struct ViewCam {
 /// enough that the view matrix, the projection and a layer plane's homography stay finite.
 pub const MAX_VIEW_CAM: f64 = 1e6;
 
-/// The largest orthographic scale of a [`ViewCam`] that is kept as it is (the zoom tool stops at
-/// 100). The compositor skips a layer whose plane homography is edge-on within 1e-10, which for an
-/// orthographic view happens once the scale times the layer's distance from the view's centre (in
-/// comp pixels) nears 1e10; with coordinates within [`MAX_VIEW_CAM`] and layers within a comp's
-/// size, this scale keeps that product about ten times short of it.
-pub const MAX_ORTHO_SCALE: f64 = 1e3;
+/// The largest orthographic scale of a [`ViewCam`] that is kept as it is: twice the scale at which
+/// Look At frames the smallest layer (1 px) of the largest comp (30,000 px: 30,000 / 2.2, about
+/// 13,600), so a view the app framed reopens as it was. The compositor skips a layer whose plane
+/// homography is edge-on within 1e-10, which for an orthographic view happens once the scale times
+/// the layer origin's distance from the view's centre (in comp pixels) nears 1e10; for a layer
+/// within a comp's size, this scale keeps that product some ten times short of it.
+pub const MAX_ORTHO_SCALE: f64 = 3e4;
 
 impl ViewCam {
     pub fn state(&self) -> CameraState {
