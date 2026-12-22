@@ -575,14 +575,15 @@ struct Code {
     /// For each `${` that is open, how many `{` are open in it.
     substitutions: Vec<usize>,
     in_template: bool,
-    /// Whether a `/` after `)`, `}`, `++` or `--` starts a regular expression (`if (a) /b/.test(c)`)
-    /// and divides nothing: only a parser can tell, so the calls of both readings count.
-    prefer_regex: bool,
+    /// For each `(` that is open, whether it is the one of an `if`, `while`, `for` or `with`, and the
+    /// same of the last one closed: a statement comes after that, and an operator after any other.
+    headers: Vec<bool>,
+    after_header: bool,
 }
 
 impl Code {
-    fn of(mut rest: &str, prefer_regex: bool) -> Self {
-        let mut code = Self { prefer_regex, ..Self::default() };
+    fn of(mut rest: &str) -> Self {
+        let mut code = Self::default();
         while let Some(c) = rest.chars().next() {
             let len = if code.in_template { code.template_text(rest, c) } else { code.token(rest, c) };
             rest = rest.get(len..).unwrap_or("");
@@ -630,6 +631,8 @@ impl Code {
         let mut shown = c;
         match (c, self.substitutions.last_mut()) {
             ('`', _) => self.in_template = true,
+            ('(', _) => self.headers.push(matches!(last_word(&self.text), "if" | "while" | "for" | "with")),
+            (')', _) => self.after_header = self.headers.pop().unwrap_or(false),
             ('{', Some(open)) => *open += 1,
             ('}', Some(0)) => {
                 self.substitutions.pop();
@@ -643,17 +646,22 @@ impl Code {
         c.len_utf8()
     }
 
-    /// Whether a value comes next, so that a `/` starts a regular expression and divides nothing.
+    /// Whether a value or statement comes next, so that a `/` starts a regular expression and
+    /// divides nothing. (Nothing divides a block, a function or an object.)
     fn at_operand(&self) -> bool {
         let before = self.text.trim_end();
-        let word = before.rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).next().unwrap_or("");
-        match before.chars().next_back() {
-            _ if !word.is_empty() => matches!(word, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "do" | "else" | "yield" | "await"),
-            Some(')' | '}') => self.prefer_regex,
-            Some('+' | '-') if before.ends_with("++") || before.ends_with("--") => self.prefer_regex,
-            last => !matches!(last, Some(']' | '"' | '\'' | '`')),
+        match (last_word(before), before.chars().next_back()) {
+            ("", Some(')')) => self.after_header,
+            ("", Some('+' | '-')) => !before.ends_with("++") && !before.ends_with("--"),
+            ("", last) => !matches!(last, Some(']' | '"' | '\'' | '`')),
+            (word, _) => matches!(word, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "do" | "else" | "yield" | "await"),
         }
     }
+}
+
+/// The name, keyword or number `code` ends with.
+fn last_word(code: &str) -> &str {
+    code.trim_end().rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).next().unwrap_or("")
 }
 
 const LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
@@ -692,10 +700,7 @@ fn regex_len(text: &str) -> Option<usize> {
 
 /// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
-    [false, true].into_iter().flat_map(|prefer_regex| calls_in(&Code::of(text, prefer_regex))).collect()
-}
-
-fn calls_in(Code { text: code, strings, .. }: &Code) -> Vec<(On, LayerArg)> {
+    let Code { text: code, strings, .. } = Code::of(text);
     let call = |at: usize| {
         let end = at + "layer".len();
         let (owner, rest) = match strings.iter().find(|r| r.contains(&at)) {
@@ -715,8 +720,9 @@ fn calls_in(Code { text: code, strings, .. }: &Code) -> Vec<(On, LayerArg)> {
         };
         let Some(rest) = rest.trim_start().strip_prefix('(').map(str::trim_start) else {
             // The method itself (`thisComp.layer.call(…)`) can be called with anything, by any name;
-            // a longer name (`thisComp.layers`) or a variable is no such method.
-            let method = owner.is_some() && !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+            // a longer name (`thisComp.layers`), a variable or a value to work with is no method.
+            let longer = rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+            let method = owner.is_some() && !longer && !rest.trim_start().starts_with(['+', '-', '*', '/', '%', '<', '>', '=']);
             return method.then_some((on, LayerArg::Computed));
         };
         let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');

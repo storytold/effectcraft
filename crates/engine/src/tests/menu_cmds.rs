@@ -3024,6 +3024,10 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("if (true) /\"/.test(name); comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
         ("var n = 4; n++ / comp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer.call(comp(\"Main\"), \"Other\")", "picks a layer by a computed value"),
+        ("if ((true)) /\"/.test(0); (4) / comp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
+        ("(4) / 2; if (true) /\"/.test(0); comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
+        ("if (true) { 1 } /\"/.test(0); comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
+        ("var c = comp(\"Main\"), f = c.layer; f.call(c, \"Other\")", "picks a layer by a computed value"),
         ("(4) / comp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
         ("var half = 4 / 2; // \"\rcomp(\"Main\").layer(2) / 2", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
@@ -3070,6 +3074,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         "`comp(\"Main\").layer(\"Other\")`.length",
         "/comp(\"Main\").layer(\"Other\")/.source.length",
         "var layer = 1, o = {layers: 100}; o.layers * layer",
+        "var a = {layer: 2}; a.layer + 1",
         "/*/ comp(\"Main\").layer(\"Other\") */ 100",
     ] {
         let (mut s, pre, other) = with_other(text);
