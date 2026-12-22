@@ -697,7 +697,8 @@ fn malformed_input() {
     assert!(parse(b"not xml").is_err());
     let d = parse(b"<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0 L 10'/><rect width='-5' height='5'/><text>hi</text></svg>").unwrap();
     assert_eq!(d.pixel_size(), (300, 150));
-    assert_eq!(d.skipped, vec!["text".to_string()]);
+    assert_eq!(d.flatten().iter().map(|(_, _, s)| s.name.as_str()).collect::<Vec<_>>(), ["path", "text"]);
+    assert!(d.skipped.is_empty());
     assert!(looks_like_svg(BASIC));
     assert!(!looks_like_svg(b"\x89PNG"));
     // The first element must be the `svg`: an HTML page with an inline SVG is not one.
@@ -911,7 +912,7 @@ fn font_size_percentage_resolves_against_the_parent_font_size() {
 fn sparse_doc(w: f64, h: f64, nodes: Vec<Node>) -> Doc {
     let mut root = Group::new("root");
     root.children = nodes;
-    Doc { width: w, height: h, root, skipped: Vec::new() }
+    Doc { width: w, height: h, root, skipped: Vec::new(), fonts: Default::default() }
 }
 
 /// A tiny image on a large canvas is still drawn.
@@ -1083,7 +1084,7 @@ fn nested_knockout_groups_stop_at_the_draw_budget() {
         p.children.push(Node::Group(g));
         g = p;
     }
-    let doc = Doc { width: 4.0, height: 4.0, root: g, skipped: vec![] };
+    let doc = Doc { width: 4.0, height: 4.0, root: g, skipped: vec![], fonts: Default::default() };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(rasterize(&doc, 4, 4, 1.0).width).ok());
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(120)).expect("rendering finishes"), 4);
@@ -1114,7 +1115,7 @@ fn clip_group(r: kurbo::Rect, children: Vec<Node>) -> Node {
 fn doc_of(w: f64, h: f64, children: Vec<Node>) -> Doc {
     let mut root = Group::new("page");
     root.children = children;
-    Doc { width: w, height: h, root, skipped: vec![] }
+    Doc { width: w, height: h, root, skipped: vec![], fonts: Default::default() }
 }
 
 /// Nested clipping groups over a backdrop: the content shows where every clip covers, half
@@ -1539,4 +1540,244 @@ fn paint_references_gradients_fallbacks_and_stroke_styles_parity() {
     // Dashed stroke (6 on, 8 off, square cap extends each end by 2): on at x=43, gap at x=50.
     assert!(near(px(&img, 43, 30), [1.0, 1.0, 1.0, 1.0], 1e-3));
     assert_eq!(px(&img, 50, 30)[3], 0.0);
+}
+
+/// Parse `body` in a 400×200 document.
+fn text_doc(body: &str) -> Doc {
+    parse(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">{body}</svg>"#).as_bytes()).unwrap()
+}
+
+/// The ink bounds of each shape in the document, in paint order.
+fn inks(d: &Doc) -> Vec<kurbo::Rect> {
+    d.flatten().iter().map(|(m, _, s)| (*m * s.geom.to_path()).bounding_box()).collect()
+}
+
+fn ink(body: &str) -> kurbo::Rect {
+    inks(&text_doc(body)).into_iter().reduce(|a, b| a.union(b)).unwrap()
+}
+
+fn close(a: kurbo::Rect, b: kurbo::Rect) -> bool {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.01)
+}
+
+#[test]
+fn text_stands_on_its_position_at_its_font_size() {
+    let r = ink(r#"<text x="50" y="120" font-size="40">H</text>"#);
+    assert!((r.y1 - 120.0).abs() < 0.5, "the baseline is at y: {r:?}");
+    assert!(r.x0 >= 50.0 && r.x0 < 60.0, "it starts at x: {r:?}");
+    assert!(r.height() > 20.0 && r.height() < 40.0, "a capital is shorter than the em: {r:?}");
+    let twice = ink(r#"<text x="25" y="60" font-size="20" transform="scale(2)">H</text>"#);
+    assert!(close(r, twice), "{r:?} {twice:?}");
+}
+
+#[test]
+fn a_font_reads_the_same_from_attributes_css_and_ancestors() {
+    let want = ink(r#"<text y="50" font-family="monospace" font-size="16pt" font-weight="bold" font-style="italic">ab</text>"#);
+    for body in [
+        r#"<text y="50" style="font: italic 700 16pt/1.5 'JetBrains Mono', Arial">ab</text>"#,
+        r#"<style>.t { font-family: monospace; font-size: 200%; font-weight: bolder; font-style: italic }</style>
+           <g font-size="8pt"><text y="50" class="t" font-family="serif">ab</text></g>"#,
+        r##"<defs><text id="t" y="50">ab</text></defs>
+           <use href="#t" font-family="monospace" font-size="16pt" font-weight="bold" font-style="italic"/>"##,
+    ] {
+        assert!(close(ink(body), want), "{body}");
+    }
+    assert!(!close(ink(r#"<text y="50" font-size="16pt">ab</text>"#), want));
+    let root = br#"<svg xmlns="http://www.w3.org/2000/svg" font-size="20"><g font-size="7"><text y="50" font-size="2rem">ab</text></g></svg>"#;
+    assert!(close(inks(&parse(root).unwrap())[0], ink(r#"<text y="50" font-size="40">ab</text>"#)), "`rem` is the root's size");
+}
+
+#[test]
+fn letters_kern_and_join_across_elements_in_the_same_font() {
+    for (whole, parts) in [("AVA", "A<tspan>V</tspan><tspan>A</tspan>"), ("ffi", "f<tspan>f</tspan><tspan>i</tspan>")] {
+        let set = |text: &str| ink(&format!(r#"<text y="50" font-family="serif">{text}</text>"#));
+        assert!(close(set(whole), set(parts)), "{whole}: {:?} {:?}", set(whole), set(parts));
+    }
+}
+
+#[test]
+fn a_tspan_multiplies_the_opacity_around_it() {
+    let d = text_doc(r#"<text y="50" opacity="0.5">a<tspan opacity="0.5">b<tspan opacity="0.5">c</tspan></tspan></text>"#);
+    assert_eq!(d.flatten().iter().map(|(_, opacity, _)| *opacity).collect::<Vec<_>>(), [0.5, 0.25, 0.125]);
+}
+
+#[test]
+fn a_tspan_continues_at_the_current_text_position() {
+    let whole = ink(r#"<text x="20" y="50">one two</text>"#);
+    let d = text_doc(r##"<text x="20" y="50">one<tspan id="b" fill="#ff0000"> two</tspan></text>"##);
+    let (parts, shapes) = (inks(&d), d.flatten());
+    assert!(close(parts[0].union(parts[1]), whole), "{parts:?} {whole:?}");
+    assert!(parts[0].x1 < parts[1].x0);
+    assert_eq!((shapes[1].2.name.as_str(), &shapes[1].2.fill), ("b", &Some(Paint::Color([1.0, 0.0, 0.0]))));
+    // `dy` moves the position for what follows too.
+    let moved = inks(&text_doc(r#"<text x="20" y="50">H<tspan dy="10">H</tspan>H</text>"#));
+    assert!((moved[1].y1 - moved[0].y1 - 10.0).abs() < 0.01 && (moved[2].y1 - moved[1].y1).abs() < 0.01, "{moved:?}");
+}
+
+#[test]
+fn text_anchor_aligns_each_chunk_at_its_own_position() {
+    // `H` has the same room on both sides.
+    let r = ink(r#"<text x="200" y="50" text-anchor="middle">HOH</text>"#);
+    assert!((r.center().x - 200.0).abs() < 0.1, "{r:?}");
+    let lines = inks(&text_doc(r#"<text x="200" y="50" text-anchor="middle"><tspan>H</tspan><tspan x="200" dy="1.5em">HHHH</tspan></text>"#));
+    assert!(lines.iter().all(|r| (r.center().x - 200.0).abs() < 0.1), "{lines:?}");
+    assert!((lines[1].y1 - lines[0].y1 - 24.0).abs() < 0.01, "the second line is 1.5 em lower: {lines:?}");
+    let end = ink(r#"<text x="200" y="50" text-anchor="end">HOH</text>"#);
+    let start = ink(r#"<text x="200" y="50">HOH</text>"#);
+    assert!((200.0 - end.x1 - (start.x0 - 200.0)).abs() < 0.1, "{start:?} {end:?}");
+    // Spacing that takes the pen back past the letter: the letter's own position is the end.
+    let back = ink(r#"<text x="200" y="50" text-anchor="end" letter-spacing="-50">H</text>"#);
+    assert!(close(back, ink(r#"<text x="200" y="50">H</text>"#)), "{back:?}");
+}
+
+#[test]
+fn right_to_left_text_starts_at_its_right_edge() {
+    // (an override, as the bundled fonts have no right-to-left letters)
+    let set = |attrs: &str, dx: f64| {
+        inks(&text_doc(&format!(r##"<text x="200" y="50" direction="rtl" {attrs}>&#x202e;H<tspan dx="{dx}" fill="#ff0000">O</tspan></text>"##)))
+    };
+    let plain = set("", 0.0);
+    assert!(plain[0].x1 <= 200.0 && plain[0].x1 > 195.0 && plain[1].x1 < plain[0].x0, "{plain:?}");
+    // `dx` still moves to the right, and only what follows.
+    let moved = set("", 3.0);
+    assert!(close(moved[0], plain[0]) && close(moved[1], plain[1] + kurbo::Vec2::new(3.0, 0.0)), "{plain:?} {moved:?}");
+    let end = set(r#"text-anchor="end""#, 0.0);
+    assert!(end[1].x0 >= 200.0 && end[1].x0 < 205.0 && end[0].x0 > end[1].x1, "{end:?}");
+}
+
+#[test]
+fn a_position_list_places_characters_one_by_one() {
+    let d = text_doc(r#"<text y="50" x="10 60,110" rotate="0 90"><tspan>H</tspan><tspan>H</tspan><tspan>H</tspan><tspan>H</tspan></text>"#);
+    let r = inks(&d);
+    let upright = r[0];
+    assert!(r[1].width() > r[1].height() && upright.height() > upright.width(), "the second is turned: {r:?}");
+    assert!((r[2].x0 - r[1].x0 - 50.0).abs() < 0.01, "{r:?}");
+    // Past the lists the text runs on, turned as the last angle says.
+    assert!(r[3].x0 > r[2].x0 && r[3].x0 - r[2].x0 < 20.0 && r[3].width() > r[3].height(), "{r:?}");
+}
+
+#[test]
+fn a_mark_stands_over_its_letter() {
+    // The circumflex is wider than the letter, and the font raises it over a tall one.
+    let [bare, marked] = ["l", "l&#x302;"].map(|text| ink(&format!(r#"<text x="50" y="150" font-size="100">{text}</text>"#)));
+    assert!((marked.center().x - bare.center().x).abs() < 1.0, "{marked:?} {bare:?}");
+    assert!(marked.y0 < bare.y0 - 15.0 && (marked.y1 - bare.y1).abs() < 0.01, "{marked:?} {bare:?}");
+}
+
+#[test]
+fn a_letter_turns_with_its_marks_and_without_its_neighbours() {
+    let marked = ink(r#"<text x="50" y="50" rotate="90">x&#x302;</text>"#);
+    let whole = ink(r#"<text x="50" y="50" transform="rotate(90 50 50)">x&#x302;</text>"#);
+    assert!(close(marked, whole), "{marked:?} {whole:?}");
+    // (the serif font joins `ffi`)
+    let r = inks(&text_doc(r#"<text y="50" font-family="serif"><tspan rotate="90">f</tspan>fi</text>"#));
+    assert!(r[0].width() > r[0].height() && r[1].height() > r[1].width(), "{r:?}");
+}
+
+#[test]
+fn white_space_between_tspans_collapses_unless_preserved() {
+    let spaced = "<tspan>a</tspan>\n      <tspan>  b </tspan>\n   ";
+    let end = |attrs: &str| ink(&format!("<text y=\"50\" text-anchor=\"end\" {attrs}>\n   {spaced}</text>"));
+    assert!(close(end(""), ink(r#"<text y="50" text-anchor="end">a b</text>"#)));
+    assert!(end(r#"xml:space="preserve""#).width() > end("").width());
+}
+
+#[test]
+fn letter_and_word_spacing_widen_text() {
+    let plain = ink(r#"<text y="50">ab cd</text>"#);
+    let wide = ink(r#"<text y="50" letter-spacing="3" word-spacing="10">ab cd</text>"#);
+    assert!((wide.width() - plain.width() - (4.0 * 3.0 + 10.0)).abs() < 0.01, "{plain:?} {wide:?}");
+}
+
+#[test]
+fn a_gradient_runs_across_the_whole_text() {
+    // Letters in elements of their own, and letters joined in one glyph.
+    for text in ["I<tspan>I</tspan><tspan>I</tspan>", r#"<tspan font-family="serif">ffi</tspan>"#] {
+        let d = text_doc(&format!(
+            r##"<linearGradient id="g"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient>
+               <text x="0" y="150" font-size="100" fill="url(#g)">{text}</text>"##
+        ));
+        let img = rasterize(&d, 400, 200, 1.0);
+        let solid: Vec<_> = (0..400).map(|x| px(&img, x, 120)).filter(|c| c[3] > 0.99).collect();
+        let [first, middle, last] = [0, solid.len() / 2, solid.len() - 1].map(|i| solid[i]);
+        assert!(first[0] > middle[0] && middle[0] > last[0] && last[2] > middle[2] && middle[2] > first[2], "{text}: {first:?} {middle:?} {last:?}");
+    }
+}
+
+#[test]
+fn a_family_without_a_bold_face_is_emboldened() {
+    let set = |style: &str, text: &str| inks(&text_doc(&format!(r#"<text y="50" font-family="serif" style="{style}">{text}</text>"#)));
+    assert!(set("font-weight: bold", "l")[0].width() > set("", "l")[0].width());
+    let mixed = set("font-weight: bold", r#"l<tspan font-style="italic">l</tspan>"#);
+    let italic = set("font: italic bold 16px serif", "l")[0];
+    assert!((mixed[1].width() - italic.width()).abs() < 0.01 && mixed[0].width() < italic.width(), "{mixed:?} {italic:?}");
+}
+
+#[test]
+fn text_features_that_are_not_applied_are_named() {
+    let d = text_doc(
+        r##"<path id="p" d="M0 50 H400"/><text writing-mode="tb" y="50">a<textPath href="#p">b</textPath><tspan style="text-decoration: none">c</tspan></text>
+           <text y="50" font-family="No Such Family">d</text>"##,
+    );
+    assert_eq!(d.skipped, ["textPath", "writing-mode", "font-family"]);
+    assert_eq!(d.flatten().len(), 4, "the path, `a`, `c` and `d`");
+    assert!(text_doc(r#"<text y="50" font-family="No Such Family, sans-serif">e</text>"#).skipped.is_empty(), "one of the list is there");
+}
+
+#[test]
+fn absurd_text_values_do_not_draw_non_finite_shapes() {
+    for attrs in
+        [r#"font-size="1e300""#, r#"font-size="1e-300""#, r#"font-size="0""#, r#"font-size="-5""#, r#"x="1e308" dx="1e308""#, r#"letter-spacing="1e308""#]
+    {
+        let d = text_doc(&format!("<text y=\"50\" {attrs}>ab<tspan dx=\"NaN\" rotate=\"1e308\">cd</tspan></text>"));
+        assert!(inks(&d).iter().all(kurbo::Rect::is_finite), "{attrs}");
+    }
+    let a = ink(r#"<text y="50">a</text>"#);
+    for attrs in [r#"letter-spacing="1e308""#, r#"dx="0 1e308""#, r#"dy="0 1e308""#, r#"rotate="0 1e308""#] {
+        let first = ink(&format!("<text y=\"50\" {attrs}>ab</text>"));
+        assert!(close(first.intersect(a), a), "the letter before it stays with {attrs}: {first:?}");
+    }
+}
+
+#[test]
+fn text_is_drawn_or_refused_but_never_disappears() {
+    let nested = format!(r#"<text y="50">{}a{}</text>"#, "<tspan>".repeat(100), "</tspan>".repeat(100));
+    assert_eq!(text_doc(&nested).flatten().len(), 1);
+    // Too many letters to lay out, and too many copies of a dash list, a paint reference or a name.
+    let letters = format!("<text>{}</text>", "a".repeat(crate::text::MAX_TEXT_WORK / 256));
+    let (long, copies) = ("x".repeat(1 << 20), MAX_RETAINED / (1 << 17) + 1);
+    let dashes = format!(r#"<text stroke-dasharray="{}">{}</text>"#, "1 ".repeat(1 << 17), "<tspan>a</tspan>".repeat(copies));
+    let paints = format!(r#"<text fill="url(#{long})">{}</text>"#, "<tspan>a</tspan>".repeat(copies));
+    let names = format!(r##"<defs><g id="g"><text id="{long}">a</text></g></defs>{}"##, r##"<use href="#g"/>"##.repeat(copies));
+    for body in [letters, dashes, paints, names] {
+        assert!(parse(format!("<svg xmlns='http://www.w3.org/2000/svg'>{body}</svg>").as_bytes()).is_err(), "{}…", &body[..40]);
+    }
+}
+
+#[test]
+fn a_bounding_box_paint_looks_the_same_in_user_space() {
+    for units in ["objectBoundingBox", "userSpaceOnUse"] {
+        for content in ["objectBoundingBox", "userSpaceOnUse"] {
+            let scale = |u: &str, boxed: f64, user: f64| if u == "objectBoundingBox" { boxed } else { user };
+            // The circle stands at the box's corner, where a tile starts, in the content's own units.
+            let (w, r, cx, cy) = (scale(units, 0.27, 21.5), scale(content, 0.1, 8.0), scale(content, 0.0, 10.0), scale(content, 0.0, 20.0));
+            let mut d = text_doc(&format!(
+                r##"<pattern id="p" patternUnits="{units}" patternContentUnits="{content}" width="{w}" height="{w}" patternTransform="rotate(20)">
+                      <circle cx="{cx}" cy="{cy}" r="{r}" fill="#ff0000"/></pattern>
+                    <rect x="10" y="20" width="80" height="60" fill="url(#p)"/>"##
+            ));
+            let inside = |d: &Doc| {
+                let img = rasterize(d, 400, 200, 1.0);
+                (20..80).flat_map(|y| (10..90).map(move |x| (x, y))).map(|(x, y)| px(&img, x, y)[3]).collect::<Vec<_>>()
+            };
+            let want = inside(&d);
+            let Some(Node::Shape(s)) = d.root.children.last_mut() else { panic!("a shape") };
+            s.fill = s.fill.take().map(|p| crate::text::in_user_space(p, kurbo::Rect::new(10.0, 20.0, 90.0, 80.0)));
+            // The paint stays in place on a shape with another box.
+            s.geom = Geom::Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0, rx: 0.0, ry: 0.0 };
+            let off: f32 = want.iter().zip(inside(&d)).map(|(a, b)| (a - b).abs()).sum();
+            let ink: f32 = want.iter().sum();
+            assert!(off < 0.01 * ink, "{units}, {content}: {off} of {ink}");
+        }
+    }
 }

@@ -204,7 +204,7 @@ fn finish(nodes: Vec<Node>, flags: Vec<bool>, skipped: Vec<String>, width: f64, 
     let mut root = Group::new("page");
     root.transform = to_doc;
     root.children = layers;
-    Doc { width, height, root, skipped }
+    Doc { width, height, root, skipped, fonts: Default::default() }
 }
 
 /// Page `index` of a PDF framed as `framing` says, as a document in points (y down).

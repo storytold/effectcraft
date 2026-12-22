@@ -292,6 +292,40 @@ pub struct Layout {
     pub text_len: usize,
 }
 
+/// The fonts text is drawn with, for whoever keeps what was drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FontUse {
+    /// Each face once.
+    pub faces: Vec<FaceId>,
+    /// Another installed font could change the text: a family is not installed, or a character is
+    /// drawn with a fallback face or with none.
+    pub unsettled: bool,
+}
+
+impl FontUse {
+    /// Adds what `layout` is drawn with. Its glyphs' runs index `fonts`, the family and style each
+    /// run asks for.
+    pub fn add<'a>(&mut self, fonts: impl IntoIterator<Item = (&'a str, &'a str)>, layout: &Layout) {
+        let resolved: Vec<Resolved> = fonts.into_iter().map(|(family, style)| fonts::resolve(family, style)).collect();
+        // Each run's face, glyphs or not: an empty paragraph's face sets its line's metrics (in a
+        // box, the first baseline that places every later line).
+        for r in &resolved {
+            self.unsettled |= r.missing;
+            self.add_face(r.face);
+        }
+        for g in &layout.glyphs {
+            self.unsettled |= g.id == 0 || resolved.get(g.run).is_none_or(|r| r.face != g.face);
+            self.add_face(g.face);
+        }
+    }
+
+    fn add_face(&mut self, face: FaceId) {
+        if !self.faces.contains(&face) {
+            self.faces.push(face);
+        }
+    }
+}
+
 impl Layout {
     /// Line index for a caret at byte `pos`.
     pub fn line_of(&self, pos: usize) -> usize {
