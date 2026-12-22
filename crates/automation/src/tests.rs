@@ -481,6 +481,11 @@ fn fake_app() -> u16 {
 
 /// [`fake_app`], answering `render.frame` with `render_frame`.
 fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
+    fake_app_logged(render_frame, None)
+}
+
+/// [`fake_app_with`], appending every request it receives (`{id, method, params}`) to `log`.
+fn fake_app_logged(render_frame: fn(&Session, &Value) -> Value, log: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -489,6 +494,9 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
         let mut session = Session::default();
         for line in BufReader::new(stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if let Some(log) = &log {
+                log.lock().unwrap().push(msg.clone());
+            }
             let p = &msg["params"];
             let reply = match msg["method"].as_str().unwrap() {
                 "engine.execute" => match session.execute(p["command"].as_str().unwrap(), p["params"].clone()) {
@@ -968,6 +976,52 @@ fn autosave_isolation_also_applies_to_engine_autosaves_and_preference_changes() 
     assert_eq!(recovery["folder"], status["folder"]);
     assert_eq!(std::fs::read_to_string(desktop.join("Untitled Project auto-save 1.ecproj")).unwrap(), "desktop backup");
     assert_eq!(std::fs::read_dir(&desktop).unwrap().count(), 2, "only the original desktop file and the MCP subfolder");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #4364: a session confined to a write root keeps its checkpoints inside it, also when the
+/// Auto-Save preferences name a custom folder elsewhere, and writes nothing into the settings
+/// folder.
+#[test]
+fn a_confined_session_keeps_its_checkpoints_inside_its_write_root() {
+    let dir = autosave_test_dir("confined");
+    let (settings, write_root, custom) = (dir.join("settings"), dir.join("write-root"), dir.join("custom"));
+    for d in [&settings, &write_root, &custom] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut session = Session::default();
+    session.prefs.auto_save.location = "custom".into();
+    session.prefs.auto_save.folder = custom.to_string_lossy().into_owned();
+    let mut backend = Backend::headless(session);
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let mut s = McpServer::new(backend).with_autosave(&settings).unwrap();
+    // Each tool call that leaves unsaved work is checkpointed before its reply.
+    call_json(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"Confined"}}));
+    let inside = |p: &str| std::path::Path::new(p).canonicalize().unwrap().starts_with(write_root.canonicalize().unwrap());
+    let status = autosave_status(&mut s);
+    assert!(inside(status["folder"].as_str().unwrap()), "{status}");
+    assert!(inside(status["latestPath"].as_str().expect("a checkpoint")), "{status}");
+    let empty = |d: &std::path::Path| std::fs::read_dir(d).unwrap().next().is_none();
+    assert!(empty(&settings) && empty(&custom), "nothing is written outside the write root");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// CodeRabbit on #4704: an `EffectCraft Auto-Save` link in the write root that leads outside it is
+/// refused, so a confined session writes no checkpoint through it.
+#[cfg(unix)]
+#[test]
+fn a_confined_autosave_folder_linked_outside_the_write_root_is_refused() {
+    let dir = autosave_test_dir("confined-link");
+    let (settings, write_root, outside) = (dir.join("settings"), dir.join("write-root"), dir.join("outside"));
+    for d in [&settings, &write_root, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, write_root.join(effectcraft_engine::autosave::AUTOSAVE_FOLDER)).unwrap();
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let refused = McpServer::new(backend).with_autosave(&settings);
+    assert!(refused.is_err(), "the auto-save folder leads outside the write root");
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing is written outside the write root");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2215,4 +2269,214 @@ fn the_missing_footage_default_holds_for_reference_params_and_null() {
     assert!(e.contains("allowMissing"), "{e}");
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `undo` and `redo` declare `steps` as an integer, which JSON Schema satisfies with `2.0`; a
+/// count the tool cannot read is refused, not read as one step (and `get_layer`'s `depth` the same).
+#[test]
+fn whole_number_arguments_written_as_doubles_are_read_as_integers() {
+    let mut s = server();
+    let exec = |s: &mut McpServer, command: &str, params: Value| call_json(s, "execute_command", json!({"command": command, "params": params}));
+    exec(&mut s, "comp.new", json!({"name": "Main"}));
+    let layer = exec(&mut s, "layer.newSolid", json!({"name": "one"}))["layer"].clone();
+    exec(&mut s, "layer.newSolid", json!({"name": "two"}));
+    exec(&mut s, "layer.newSolid", json!({"name": "three"}));
+    let undo_stack = |s: &mut McpServer| call_json(s, "get_project", json!({}))["undo"].as_array().unwrap().len();
+    let before = undo_stack(&mut s);
+
+    let u = call_json(&mut s, "undo", json!({"steps": 2.0}));
+    assert_eq!(u["steps"], 2);
+    assert_eq!(undo_stack(&mut s), before - 2);
+    let r = call_json(&mut s, "redo", json!({"steps": 2.0}));
+    assert_eq!(r["steps"], 2);
+    assert_eq!(undo_stack(&mut s), before);
+
+    for bad in [json!(0), json!(0.0), json!(2.5), json!(-1), json!("2"), json!(true)] {
+        for tool in ["undo", "redo"] {
+            let (content, err) = call(&mut s, tool, json!({"steps": bad}));
+            let text = content[0]["text"].as_str().unwrap();
+            assert!(err && text.contains("`steps`"), "{tool} {bad}: {text}");
+        }
+        assert_eq!(undo_stack(&mut s), before, "a refused call changes nothing");
+    }
+
+    let whole = call_json(&mut s, "get_layer", json!({"layer": layer, "depth": 1}));
+    let double = call_json(&mut s, "get_layer", json!({"layer": layer, "depth": 1.0}));
+    assert_eq!(whole["properties"], double["properties"]);
+    let (content, err) = call(&mut s, "get_layer", json!({"layer": layer, "depth": 1.5}));
+    assert!(err && content[0]["text"].as_str().unwrap().contains("`depth`"), "{content:?}");
+}
+
+/// `max_side` is a size in 32 bits. One beyond `u32::MAX` is refused, in either spelling, before
+/// anything renders or is written; it used to wrap (`2^32` to `0`, which is full size, and
+/// `2^32 + 960` to `960`). `u32::MAX` and an explicit `0` (full size) keep working.
+#[test]
+fn render_frame_refuses_a_max_side_beyond_u32_before_rendering() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-max-side-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Wide", "width": 1200, "height": 8}}));
+    let width = |s: &mut McpServer, args: Value| {
+        let (c, err) = call(s, "render_frame", args.clone());
+        assert!(!err, "{args}: {c:?}");
+        png_size(&base64::decode(c[0]["data"].as_str().unwrap()).unwrap()).unwrap().0
+    };
+    let max = u64::from(u32::MAX);
+    assert_eq!(width(&mut s, json!({})), 960, "the default limit");
+    for max_side in [json!(0), json!(0.0), json!(max), json!(max as f64)] {
+        assert_eq!(width(&mut s, json!({"max_side": max_side})), 1200, "{max_side} is no limit");
+    }
+    for max_side in [json!(max + 1), json!((max + 1) as f64), json!(max + 961), json!((max + 961) as f64)] {
+        let out = dir.join("frame.png");
+        let text = error_text(&mut s, "render_frame", json!({"max_side": max_side, "path": out, "inline": false}));
+        assert!(text.contains("`max_side`") && text.contains("4294967295"), "{max_side}: {text}");
+        assert!(!out.exists(), "{max_side}: nothing was written");
+        let text = error_text(&mut s, "render_frame", json!({"max_side": max_side, "times": [0, 1]}));
+        assert!(text.contains("`max_side`"), "{max_side}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `screenshot` reads `max_side` the same way: beyond `u32::MAX` is refused before the app is
+/// asked to capture anything, `u32::MAX` and `0` still work.
+#[test]
+fn screenshot_refuses_a_max_side_beyond_u32_before_capturing() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-shot-max-side-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = fake_app();
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
+    let max = u64::from(u32::MAX);
+    for max_side in [json!(0), json!(0.0), json!(max), json!(max as f64)] {
+        let (c, err) = call(&mut s, "screenshot", json!({"max_side": max_side}));
+        assert!(!err, "{max_side}: {c:?}");
+        assert_eq!(png_size(&base64::decode(c[0]["data"].as_str().unwrap()).unwrap()), Some((8, 8)), "{max_side}");
+    }
+    for max_side in [json!(max + 1), json!((max + 1) as f64), json!(max + 5), json!((max + 5) as f64)] {
+        let out = dir.join("shot.png");
+        let text = error_text(&mut s, "screenshot", json!({"max_side": max_side, "path": out}));
+        assert!(text.contains("`max_side`") && text.contains("4294967295"), "{max_side}: {text}");
+        assert!(!out.exists(), "{max_side}: nothing was captured");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `undo`, `redo` and `history` tools pass `expect` on: a state id that is not the current
+/// one is refused, naming both ids and changing nothing; the current one works as without it.
+#[test]
+fn undo_redo_and_history_tools_refuse_a_wrong_expect() {
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    let current = |s: &mut McpServer| -> String {
+        let h = call_json(s, "history", json!({}));
+        h["states"].as_array().unwrap().iter().find(|n| n["current"] == true).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let solid = |s: &mut McpServer, name: &str| {
+        call_json(s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#ff0000", "width": 10, "height": 10}}));
+    };
+    solid(&mut s, "A");
+    let a = current(&mut s);
+    solid(&mut s, "B");
+    let b = current(&mut s);
+
+    let (c, err) = call(&mut s, "undo", json!({"expect": a}));
+    let text = c[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{a}`")) && text.contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), b, "a refused undo changes nothing");
+    call_json(&mut s, "undo", json!({"expect": b}));
+    assert_eq!(current(&mut s), a);
+
+    let (c, err) = call(&mut s, "redo", json!({"expect": b}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), a);
+    call_json(&mut s, "redo", json!({"expect": a}));
+    assert_eq!(current(&mut s), b);
+
+    let (c, err) = call(&mut s, "history", json!({"goto": a, "expect": a}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), b);
+    call_json(&mut s, "history", json!({"goto": a, "expect": b}));
+    assert_eq!(current(&mut s), a);
+}
+
+/// The id of the current state in the `history` tool's listing.
+fn current_state(s: &mut McpServer) -> String {
+    let h = call_json(s, "history", json!({}));
+    h["states"].as_array().unwrap().iter().find(|n| n["current"] == true).unwrap()["id"].as_str().unwrap().to_string()
+}
+
+fn new_solid(s: &mut McpServer, name: &str) {
+    call_json(s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#ff0000", "width": 10, "height": 10}}));
+}
+
+/// Several steps with `expect` are one guarded call: a wrong id refuses all of them, an id read
+/// before another controller's edit refuses the next call and leaves that edit alone, and when the
+/// history runs out `steps` in the answer says how many were taken.
+#[test]
+fn multi_step_undo_and_redo_are_guarded_as_one_call() {
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    new_solid(&mut s, "A");
+    let a = current_state(&mut s);
+    new_solid(&mut s, "B");
+    new_solid(&mut s, "C");
+    let c = current_state(&mut s);
+
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": a}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{a}`")) && text.contains(&format!("`{c}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), c, "a refused call takes back no step");
+
+    let done = call_json(&mut s, "undo", json!({"steps": 2, "expect": c}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(current_state(&mut s), a);
+    // Only two steps can be put back: the answer counts them.
+    let done = call_json(&mut s, "redo", json!({"steps": 5, "expect": a}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(current_state(&mut s), c);
+
+    // Another controller edits after the id was read: the guarded call is refused and the edit
+    // stays, instead of being the target of a later step.
+    call_json(&mut s, "undo", json!({"expect": c}));
+    let held = current_state(&mut s);
+    new_solid(&mut s, "D");
+    let d = current_state(&mut s);
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": held}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{held}`")) && text.contains(&format!("`{d}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), d);
+}
+
+/// Bridged, the tool sends one `engine.execute` for all steps, carrying `steps` and the guard, so
+/// an edit by the window or another controller cannot fall between two requests; an id that is no
+/// longer current comes back as the app's refusal and nothing is taken back.
+#[test]
+fn bridged_multi_step_undo_is_one_guarded_request() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let port = fake_app_logged(fake_render_frame, Some(log.clone()));
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    for name in ["A", "B", "C"] {
+        new_solid(&mut s, name);
+    }
+    let c = current_state(&mut s);
+    let requests = |command: &str| -> Vec<Value> {
+        let log = log.lock().unwrap();
+        log.iter().filter(|m| m["method"] == "engine.execute" && m["params"]["command"] == command).map(|m| m["params"]["params"].clone()).collect()
+    };
+
+    let done = call_json(&mut s, "undo", json!({"steps": 2, "expect": c}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(requests("edit.undo"), [json!({"steps": 2, "expect": c})], "one request for both steps");
+
+    // The id read before another controller's edit no longer matches: the app refuses the request.
+    let held = current_state(&mut s);
+    new_solid(&mut s, "D");
+    let d = current_state(&mut s);
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": held}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{held}`")) && text.contains(&format!("`{d}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), d, "the other edit was not taken back");
+    assert_eq!(requests("edit.undo").len(), 2, "the refused call was one request too");
 }

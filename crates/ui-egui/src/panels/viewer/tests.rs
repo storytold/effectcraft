@@ -350,3 +350,161 @@ fn liquify_drag_in_the_viewer_strokes_instead_of_moving_the_layer() {
     assert_ne!(position(&h), before, "with nothing selected the drag moves the layer");
     assert!(strokes(&h).is_empty(), "and paints nothing");
 }
+
+#[test]
+fn every_pen_edit_shows_a_cursor_unlike_drawing() {
+    use pen::{PenAction, PenCursor, PenHit, PenMod, action};
+    let vertex = VertexHit { layer: LayerId(1), mask: 2, index: 0, pos: Pos2::ZERO, tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let frame = ov::PathFrame { layer: LayerId(1), prop: 3, time: Tick::from_seconds_f64(0.5), pos: Pos2::ZERO, axes: None };
+    let hits = [
+        PenHit::CloseCurrent(None),
+        PenHit::CloseCurrent(Some(vertex)),
+        PenHit::Tangent(VertexHit { tangent: Some(true), ..vertex }),
+        PenHit::Vertex { hit: vertex, open_end: false },
+        PenHit::Vertex { hit: vertex, open_end: true },
+        PenHit::MotionTangent,
+        PenHit::MotionKey(key),
+        PenHit::Segment { layer: LayerId(1), mask: 2, segment: 0, t: 0.5 },
+        PenHit::MotionFrame(frame),
+        PenHit::Empty,
+    ];
+    for (i, hit) in hits.into_iter().enumerate() {
+        for drawing in [false, true] {
+            for m in [PenMod::None, PenMod::Alt, PenMod::Command, PenMod::Shift] {
+                let a = action(hit, drawing, m);
+                let case = format!("hit {i}, drawing {drawing}, {m:?}");
+                let draws = matches!(a, PenAction::NewPath | PenAction::Append | PenAction::Close);
+                let moves = matches!(
+                    a,
+                    PenAction::SelectMoveVertex { .. }
+                        | PenAction::DragTangent { one_side: false, .. }
+                        | PenAction::MotionKey { .. }
+                        | PenAction::DragMotionTangent
+                );
+                assert_eq!(a.cursor() == PenCursor::Glyph(crate::icons::Icon::Pen), draws, "{case}: the plain pen exactly when it draws");
+                assert_eq!(a.cursor() == PenCursor::System(egui::CursorIcon::Move), moves, "{case}: the move pointer exactly when it moves");
+                let on_point = matches!(hit, PenHit::Vertex { .. });
+                let on_any_point = on_point || matches!(hit, PenHit::CloseCurrent(Some(_)));
+                if drawing && !(on_any_point && matches!(m, PenMod::Alt | PenMod::Command)) {
+                    assert!(draws, "{case}: while drawing, the press keeps drawing");
+                }
+                if !drawing && on_point {
+                    let expected = match m {
+                        PenMod::Alt => matches!(a, PenAction::ConvertVertex(_)),
+                        PenMod::Command => matches!(a, PenAction::DeleteVertex(_)),
+                        PenMod::None | PenMod::Shift => matches!(a, PenAction::SelectMoveVertex { .. }),
+                    };
+                    assert!(expected, "{case}: a point is edited, not drawn on");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn each_pen_edit_shows_its_own_glyph() {
+    use pen::{PenCursor, PenHit, PenMod, action};
+    let vertex = VertexHit { layer: LayerId(1), mask: 2, index: 0, pos: Pos2::ZERO, tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let frame = ov::PathFrame { layer: LayerId(1), prop: 3, time: Tick::from_seconds_f64(0.5), pos: Pos2::ZERO, axes: None };
+    let glyph = |hit: PenHit, m: PenMod| match action(hit, false, m).cursor() {
+        PenCursor::Glyph(icon) => Some(icon),
+        PenCursor::System(_) => None,
+    };
+    let point = PenHit::Vertex { hit: vertex, open_end: false };
+    let handle = PenHit::Tangent(VertexHit { tangent: Some(true), ..vertex });
+    let segment = PenHit::Segment { layer: LayerId(1), mask: 2, segment: 0, t: 0.5 };
+    assert_eq!(glyph(point, PenMod::Alt), Some(crate::icons::Icon::PenConvert), "Alt on a point converts it");
+    assert_eq!(glyph(point, PenMod::Command), Some(crate::icons::Icon::PenDelete), "Ctrl/Cmd on a point deletes it");
+    assert_eq!(glyph(handle, PenMod::Alt), Some(crate::icons::Icon::PenConvert), "Alt on a handle breaks it");
+    assert_eq!(glyph(handle, PenMod::None), None, "a handle is dragged, not marked with a glyph");
+    assert_eq!(glyph(segment, PenMod::None), Some(crate::icons::Icon::PenAdd), "a press on a segment adds a point");
+    assert_eq!(glyph(PenHit::MotionKey(key), PenMod::Command), Some(crate::icons::Icon::PenDelete), "Ctrl/Cmd on a motion key deletes it");
+    assert_eq!(glyph(PenHit::MotionFrame(frame), PenMod::None), Some(crate::icons::Icon::PenAdd), "a press on a motion path adds a key");
+}
+
+#[test]
+fn alt_on_a_separated_motion_key_moves_it_as_without_alt() {
+    use pen::{PenAction, PenCursor, PenHit, PenMod, action};
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let separated = ov::KeyHit { axes: Some([(4, true), (5, true)]), ..key };
+    assert!(matches!(action(PenHit::MotionKey(key), false, PenMod::Alt), PenAction::ConvertMotionKey(_)));
+    let a = action(PenHit::MotionKey(separated), false, PenMod::Alt);
+    assert!(matches!(a, PenAction::MotionKey { add: false, .. }), "separated X and Y have no spatial interpolation to convert");
+    assert_eq!(a.cursor(), PenCursor::System(egui::CursorIcon::Move));
+}
+
+#[test]
+fn the_pen_picks_the_nearest_point_and_the_topmost_on_a_tie() {
+    use pen::{PenAction, PenScene};
+    let path = |uid: u64, closed: bool| ov::PathInfo {
+        layer: LayerId(1),
+        uid,
+        m: Mat3::IDENTITY,
+        sp: effectcraft_engine::keyframe::ShapePath {
+            vertices: vec![[0.0; 2]; 2],
+            in_tangents: vec![[0.0; 2]; 2],
+            out_tangents: vec![[0.0; 2]; 2],
+            closed,
+            feather: Vec::new(),
+        },
+        is_mask: true,
+        locked: false,
+        feather: Vec::new(),
+    };
+    let point =
+        |mask: u64, x: f32| VertexHit { layer: LayerId(1), mask, index: 1, pos: Pos2::new(x, 0.0), tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
+    let picked = |hits: &[VertexHit], paths: &[ov::PathInfo]| {
+        let scene = PenScene { map, vertex_hits: hits, handles: &[], key_hits: &[], motion_frames: &[], paths, current: None };
+        match scene.action(Pos2::ZERO, egui::Modifiers::NONE) {
+            PenAction::SelectMoveVertex { hit, resume, .. } => Some((hit.mask, resume)),
+            _ => None,
+        }
+    };
+    let (b, a, c) = (1, 2, 3);
+    let paths = [path(b, true), path(a, false), path(c, true)];
+    assert_eq!(picked(&[point(b, 1.0), point(a, 2.0), point(c, 3.0)], &paths), Some((b, false)), "the nearest point, not the open end");
+    let ends = [path(b, false), path(a, false)];
+    for x in [2.0, 7.0] {
+        assert_eq!(picked(&[point(b, x), point(a, x)], &ends), Some((a, true)), "{x} pt: overlapping ends resume the topmost");
+    }
+    assert_eq!(picked(&[point(a, 7.0)], &ends), Some((a, true)), "a lone end 7 pt away resumes");
+    assert_eq!(picked(&[point(c, 7.0)], &paths), None, "a point that is not an open end has the normal reach");
+}
+
+#[test]
+fn a_point_of_a_layer_scaled_to_nothing_has_no_tangent_to_drag() {
+    let point = |l2c: Mat3| VertexHit { layer: LayerId(1), mask: 1, index: 0, pos: Pos2::ZERO, tangent: Some(true), vertex: [10.0, 20.0], l2c };
+    let drags = |l2c: Mat3| [tangent_drag(&point(l2c), false).is_some(), pull_tangents(&point(l2c), Pos2::ZERO).is_some()];
+    assert_eq!(drags(Mat3::IDENTITY), [true, true]);
+    assert_eq!(drags(Mat3::scale(gv2(0.0, 1.0))), [false, false], "no pointer position maps back to the path");
+}

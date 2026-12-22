@@ -9,6 +9,13 @@ fn demo() -> Session {
 }
 
 #[test]
+fn capabilities_summary_matches_the_registered_effect_count() {
+    let info = Session::default().execute("app.capabilities", json!({})).unwrap();
+    let count = info["effects"]["total"].as_u64().unwrap();
+    assert!(info["parity"]["summary"].as_str().unwrap().contains(&format!("({count} registered)")));
+}
+
+#[test]
 fn demo_opens_at_the_first_frame_and_renders() {
     let s = demo();
     assert_eq!(s.time(), effectcraft_time::Tick::ZERO);
@@ -566,6 +573,10 @@ fn time_navigation() {
     assert!(r["time"].as_f64().unwrap() > 0.0);
     s.execute("time.set", json!({"frame": 45})).unwrap();
     assert_eq!(s.execute("time.step", json!({"frames": 5})).unwrap()["frame"], 50);
+    // A step past the largest frame number lands on the last frame instead of overflowing.
+    let last = s.execute("time.end", json!({})).unwrap()["frame"].clone();
+    s.execute("time.set", json!({"frame": 10})).unwrap();
+    assert_eq!(s.execute("time.step", json!({"frames": i64::MAX})).unwrap()["frame"], last);
 }
 
 #[test]
@@ -678,13 +689,13 @@ fn params_docs_parse() {
 fn execute_checked_rejects_unknown_params() {
     let mut s = demo();
     let e = s.execute_checked("layer.select", json!({"index": 2})).unwrap_err().to_string();
-    assert!(e.contains("`index`") && e.contains("layers, add, toggle"), "{e}");
+    assert!(e.contains("`index`") && e.contains("layers, add, toggle, keepProperties"), "{e}");
     s.execute_checked("layer.select", json!({"layers": ["#2"]})).unwrap();
     assert_eq!(s.state.selected_layers.len(), 1);
     // Aliases and always-accepted keys.
     s.execute_checked("layer.select", json!({"layer": "#1", "comp": s.active_comp_id().unwrap().0})).unwrap();
     s.execute_checked("time.set", json!({"frame": 3})).unwrap();
-    assert!(s.execute_checked("edit.undo", json!({"steps": 2})).is_err());
+    assert!(s.execute_checked("edit.undo", json!({"count": 2})).is_err());
     // Non-object params are not validated; the unchecked path stays lenient.
     s.execute("layer.select", json!({"layers": ["#1"], "index": 2})).unwrap();
 }

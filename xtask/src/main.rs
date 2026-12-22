@@ -120,7 +120,11 @@ fn layer_of(name: &str) -> Option<u8> {
 }
 
 fn metadata() -> Result<Value, String> {
-    let out = Command::new(env!("CARGO")).args(["metadata", "--format-version", "1", "--no-deps"]).output().map_err(|e| e.to_string())?;
+    metadata_at(std::path::Path::new("."))
+}
+
+fn metadata_at(dir: &std::path::Path) -> Result<Value, String> {
+    let out = Command::new(env!("CARGO")).current_dir(dir).args(["metadata", "--format-version", "1", "--no-deps"]).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into());
     }
