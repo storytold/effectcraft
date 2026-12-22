@@ -1567,6 +1567,60 @@ fn a_display_frame_runs_the_cameras_expressions_once_per_sample() {
     assert_eq!(runs(true, &display), runs(true, &read_back), "the cameras of the motion blur's samples, as in a frame that is read back");
 }
 
+/// The H.264 export's planes are drawn without reading a frame back, so they open the memo too.
+#[test]
+fn a_yuv420_frame_runs_the_cameras_expressions_once_per_sample() {
+    use effectcraft_render::{Accelerator, EvalCtx, ExprHost};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    /// Counts the expressions run on camera layers.
+    struct Counting(AtomicUsize);
+    impl ExprHost for Counting {
+        fn eval(&self, _: &EvalCtx, layer: &Layer, _: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+            self.0.fetch_add(usize::from(layer.is_camera()), Relaxed);
+            Ok(value.clone())
+        }
+    }
+    let Some(g) = gpu() else { return };
+    let mut s = Scene::new(BitDepth::Bpc8);
+    // the planes need even sides
+    let c = s.p.comp_mut(s.cid).unwrap();
+    (c.width, c.height) = (96, 60);
+    s.comp = c.clone();
+    for i in 0..5 {
+        let mut l = s.solid([0.2 * i as f32, 0.5, 0.5], 20, 20);
+        l.switches.three_d = true;
+        s.push(l);
+    }
+    let mut cam = build::layer(&mut s.p, &s.comp, "Camera", LayerSource::Camera, (s.comp.width, s.comp.height), None);
+    cam.props.prop_mut("transform/position").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    s.push(cam);
+    let host = Counting(AtomicUsize::new(0));
+    let runs = |blurred: bool, draw: &dyn Fn(&Renderer)| {
+        let mut p = s.p.clone();
+        let c = p.comp_mut(s.cid).unwrap();
+        c.enable_motion_blur = blurred;
+        c.layers.iter_mut().for_each(|l| l.switches.motion_blur = blurred);
+        let mut r = Renderer::new(&p, &Pattern, opts());
+        r.accel = Some(g);
+        r.expr = Some(&host);
+        draw(&r);
+        host.0.swap(0, Relaxed)
+    };
+    let yuv = |r: &Renderer| drop(r.accel.expect("gpu").comp_frame_yuv420(r, s.cid, Tick::ZERO, [0.0; 3]).expect("yuv420 frame"));
+    let read_back = |r: &Renderer| drop(r.comp_frame(s.cid, Tick::ZERO));
+    assert_eq!(runs(false, &yuv), 1, "one camera for five layers");
+    assert_eq!(runs(true, &yuv), runs(true, &read_back), "the cameras of the motion blur's samples, as in a frame that is read back");
+
+    // the planes are those of the same comp without the expression (it gives the keyframed value)
+    let planes = |expr: Option<&dyn ExprHost>| {
+        let mut r = Renderer::new(&s.p, &Pattern, opts());
+        r.accel = Some(g);
+        r.expr = expr;
+        g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.0; 3]).expect("yuv420 frame")
+    };
+    assert!(planes(Some(&host)) == planes(None), "the picture is the same");
+}
+
 /// The display texture carries a full mip chain, each level the 2 × 2 mean of the one above, so the
 /// viewer minifies a frame without aliasing (#417).
 #[test]

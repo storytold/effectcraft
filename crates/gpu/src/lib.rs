@@ -425,6 +425,7 @@ impl Accelerator for Gpu {
             return None;
         }
         let yp = self.ctx.yuv_pipe()?;
+        let _memo = r.frame_memo(comp, t);
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
         let planes = yuv::convert(&mut e, yp, &img, bg)?;
