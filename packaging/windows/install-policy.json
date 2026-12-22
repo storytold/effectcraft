@@ -38,6 +38,12 @@
       "Software\\EffectCraft",
       "DesktopShortcut",
       "1"
+    ],
+    [
+      "1",
+      "Software\\EffectCraft",
+      "StartMenuShortcut",
+      "1"
     ]
   ],
   "mode": "dualScope"
