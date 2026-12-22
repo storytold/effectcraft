@@ -358,7 +358,11 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
 
 Headless MCP clients can opt in with `effectcraft-cli mcp --autosave`. Unlike the desktop's
 interval, this writes changed dirty projects before sending each tool reply, with separate
-version slots per server under `EffectCraft Auto-Save/MCP/` (or the custom folder's `MCP/`).
+version slots per server under `EffectCraft Auto-Save/MCP/` (or the custom folder's `MCP/`). A
+session given `--automation-write-root` keeps them under `<first write root>/EffectCraft Auto-Save/MCP/`
+instead and lists only earlier checkpoints inside its roots, so checkpoints an unconfined session
+left in the settings folder are not offered there; with only `--automation-read-root`, `--autosave`
+is refused.
 It reads settings without sharing the desktop's writable settings store or `session.lock`.
 See [headless recovery](agents.md#keeping-headless-work-across-restarts) for how to reopen a
 checkpoint after a client restart.

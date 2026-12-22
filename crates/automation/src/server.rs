@@ -51,13 +51,23 @@ impl McpServer {
             },
             None => None,
         };
+        let confinement = self.backend.confinement().cloned();
         let s = self.backend.session().ok_or_else(|| crate::Error::BadArgs("--autosave is for headless MCP; the bridged app owns its auto-saves".into()))?;
         s.autosave.background = false;
         let base = match confined_base {
             Some(base) => base,
             None => crate::autosave::base_folder(root, &s.prefs),
         };
-        let autosave = AutoSave::in_folder(&base).map_err(|e| crate::Error::Other(format!("MCP auto-save: {e}")))?;
+        // Read roots alone: the settings folder's checkpoints are kept only where the roots let the
+        // session in (as `effectcraft-cli mcp` grants its own auto-save folder); anywhere else it
+        // would write outside them, so that is refused.
+        if let Some(c) = &confinement
+            && c.write_roots().is_empty()
+            && base.to_str().is_none_or(|b| c.check(b, crate::confine::Access::Read).is_err())
+        {
+            return Err(crate::Error::BadArgs("--autosave writes checkpoints: give an automation write root to keep them in".into()));
+        }
+        let autosave = AutoSave::in_folder(&base, confinement.as_ref()).map_err(|e| crate::Error::Other(format!("MCP auto-save: {e}")))?;
         s.autosave_folder_override = Some(autosave.folder().to_path_buf());
         self.autosave = Some(autosave);
         Ok(self)
