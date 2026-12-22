@@ -125,11 +125,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 /// The prompt's answer: Cancel (`false`) drops the unpack, Unpack Anyway runs it with `force`.
 fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
     app.dialog = None;
+    let asked_about = app.dialog_state.unprecompose.project.take();
     let Some((params, _)) = app.dialog_state.unprecompose.command.take() else { return };
     if go {
         // The answer is about the project as it was. After an edit the prompt opens again with the
         // reasons there are now.
-        let same = app.dialog_state.unprecompose.project.take().is_some_and(|p| std::sync::Arc::ptr_eq(&p, &app.session.project));
+        let same = asked_about.is_some_and(|p| std::sync::Arc::ptr_eq(&p, &app.session.project));
         if !same && guard(app, COMMAND, &params) == Ok(true) {
             return;
         }
@@ -274,6 +275,11 @@ mod tests {
         opacity(&mut app, two);
         finish(&mut app, &ctx, true);
         assert_eq!((app.dialog, layer_count(&app.session)), (Some(Dialog::Unprecompose), 2), "asked again, nothing changed");
+        // Cancel lets go of the project the prompt was about.
+        let answers = (app.dialog, app.dialog_state.unprecompose.command.clone());
+        finish(&mut app, &ctx, false);
+        assert!(app.dialog.is_none() && app.dialog_state.unprecompose.project.is_none());
+        (app.dialog, app.dialog_state.unprecompose.command) = answers;
         assert_eq!(app.dialog_state.unprecompose.command.as_ref().unwrap().1.len(), 2);
         app.session.execute("edit.clear", json!({"layers": [two]})).unwrap();
         finish(&mut app, &ctx, true);

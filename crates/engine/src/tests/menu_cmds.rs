@@ -2970,18 +2970,34 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     let warnings = |s: &mut Session, layers: &[u64]| {
         s.execute("layer.unprecompose", json!({"layers": layers, "dryRun": true})).unwrap()["warnings"].as_array().unwrap().clone()
     };
-    let by_name = "thisComp .layer (\"A\").transform.opacity";
-    // Alone it keeps its names.
-    let (mut s, pre) = scene(by_name);
-    assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
-    // Two instances: the second one's A is “A 2”.
+    let by_name = "thisComp.layer(\"A\").transform.opacity";
+    for text in [by_name, "thisComp .layer (\"A\").transform.opacity"] {
+        // Alone it keeps its names.
+        let (mut s, pre) = scene(text);
+        assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
+        // Two instances: the second one's A is “A 2”.
+        s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
+        let copy = s.state.selected_layers[0].0;
+        let w = warnings(&mut s, &[pre, copy]);
+        assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “B” Opacity has an expression that refers to “A”, which is named “A 2” here"), "{w:?}");
+        let r = s.execute("layer.unprecompose", json!({"layers": [pre, copy]})).unwrap();
+        assert!(r["skipped"].to_string().contains("which is named “A 2” here") && r["layers"].as_array().unwrap().len() == 2, "{r}");
+        s.undo();
+        // The upper one is left alone for a reason of its own: the other keeps its names then.
+        let upper = s.active_comp().unwrap().layers[0].id.0;
+        s.execute("prop.set", json!({"layer": upper, "path": "transform/opacity", "value": 50})).unwrap();
+        let r = s.execute("layer.unprecompose", json!({"layers": [pre, copy]})).unwrap();
+        assert!(r["skipped"].as_array().unwrap().len() == 1 && r["layers"].as_array().unwrap().len() == 2, "{r}");
+    }
+    // An expression in one names the other through its composition.
+    let (mut s, pre) = scene("comp(\"Outer\").layer(\"Other\").transform.opacity");
     s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
-    let copy = s.state.selected_layers[0].0;
-    let w = warnings(&mut s, &[pre, copy]);
-    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “B” Opacity has an expression that refers to “A”, which is named “A 2” here"), "{w:?}");
-    let r = s.execute("layer.unprecompose", json!({"layers": [pre, copy]})).unwrap();
-    assert!(r["skipped"].to_string().contains("which is named “A 2” here") && r["layers"].as_array().unwrap().len() == 2, "{r}");
-    s.undo();
+    let other = s.state.selected_layers[0].0;
+    s.execute("layer.rename", json!({"layer": other, "name": "Other"})).unwrap();
+    let w = warnings(&mut s, &[pre, other]);
+    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("“Other”: layer “B” Opacity has an expression that refers to “Other”"), "{w:?}");
+    let r = s.execute("layer.unprecompose", json!({"layers": [pre, other]})).unwrap();
+    assert!(r["layers"].as_array().unwrap().len() == 2 && layer(&s, other).name == "Other", "{r}");
     // The same name in the composition the pre-comp layer shows is another matter: it stays there.
     let (mut s, pre) = scene("comp(\"Inner\").layer(\"A\").transform.opacity + comp(\"Inner\").layer(1).transform.opacity");
     s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();

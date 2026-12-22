@@ -505,6 +505,28 @@ fn inner_expression_warnings(nested: &effectcraft_project::Comp, after: &effectc
     out
 }
 
+/// One warning per property in `others`, the compositions expanded together with `layer`, whose
+/// expression names `layer` from there (`comp("Main").layer("Pre")`). Detection is by text, as in
+/// [`expression_warnings`].
+fn cross_expression_warnings<'a>(layer: &Layer, others: impl Iterator<Item = &'a effectcraft_project::Comp>) -> Vec<String> {
+    let mut out = vec![];
+    for nested in others {
+        // One of the same name beside it is what a call on its own comp finds.
+        let beside = nested.layers.iter().any(|l| l.name == layer.name);
+        for o in nested.layers.iter() {
+            o.props.walk("", &mut |_, p| {
+                let calls = p.expr.as_ref().map(|e| layer_calls(&e.text)).unwrap_or_default();
+                let names_it = calls.iter().any(|(on_other, arg)| (*on_other || !beside) && *arg == LayerArg::Name(&layer.name));
+                let why = format!("layer “{}” {} has an expression that refers to “{}” (it will no longer find it)", o.name, p.name, layer.name);
+                if names_it && !out.contains(&why) {
+                    out.push(why);
+                }
+            });
+        }
+    }
+    out
+}
+
 /// What an expression's `layer(…)` names a layer of its own comp by.
 #[derive(PartialEq)]
 enum LayerArg<'a> {
@@ -514,28 +536,34 @@ enum LayerArg<'a> {
     Computed,
 }
 
-/// What expression `text` calls `layer(…)` with (spaces allowed) on this comp: bare,
-/// `thisComp.layer(…)`, not `comp("Other").layer(…)` or `thisLayer(…)`.
+/// What expression `text` calls `layer(…)` with (spaces allowed) on this comp: bare or
+/// `thisComp.layer(…)`.
 fn layer_args(text: &str) -> Vec<LayerArg<'_>> {
+    layer_calls(text).into_iter().filter(|(on_other, _)| !on_other).map(|(_, arg)| arg).collect()
+}
+
+/// Each `layer(…)` call of expression `text`, with whether it is on another comp
+/// (`comp("Other").layer(…)`).
+fn layer_calls(text: &str) -> Vec<(bool, LayerArg<'_>)> {
     text.match_indices("layer")
         .filter_map(|(at, word)| {
             let rest = text.get(at + word.len()..).unwrap_or("").trim_start().strip_prefix('(')?.trim_start();
             let before = text.get(..at).unwrap_or("");
             let on_other = match before.trim_end().strip_suffix('.') {
                 Some(owner) => owner.trim_end().ends_with(')'),
-                None => before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_'),
+                // Another word's end (`player(…)`) is no such call.
+                None if before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') => return None,
+                None => false,
             };
-            if on_other {
-                return None;
-            }
             let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');
             if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
                 let name = rest.get(1..).unwrap_or("").split(quote).next().unwrap_or("");
                 let plain = !name.contains('\\') && ends(name.len() + 2);
-                return Some(if plain { LayerArg::Name(name) } else { LayerArg::Computed });
+                return Some((on_other, if plain { LayerArg::Name(name) } else { LayerArg::Computed }));
             }
             let digits = rest.chars().take_while(char::is_ascii_digit).count();
-            Some(rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits)).map_or(LayerArg::Computed, LayerArg::Index))
+            let index = rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits));
+            Some((on_other, index.map_or(LayerArg::Computed, LayerArg::Index)))
         })
         .collect()
 }
@@ -645,22 +673,28 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         let warnings: Vec<String> = targets.iter().zip(reasons).flat_map(|((l, _), why)| named(l, why)).collect();
         return Ok(json!({"dryRun": true, "precomps": precomps, "warnings": warnings, "skipped": skipped}));
     }
-    // Without `force` the layers with a reason are left alone, which can give the others new ones
-    // (a name that stays taken).
-    let force = b_p(p, "force").unwrap_or(false);
+    // Without `force` the layers with a reason are left alone. That can free another of its reason
+    // or give it one (a name that is taken), so those with one of their own go first, and then one
+    // at a time.
     let (mut held, mut held_names) = (vec![], vec![]);
-    while !force && reasons.iter().any(|why| !why.is_empty()) {
-        let (mut rest, checked) = (vec![], std::mem::take(&mut targets));
+    if !b_p(p, "force").unwrap_or(false) {
+        let mut hold = |layer: &Layer, why: Vec<String>| {
+            held_names.push(format!("“{}”", layer.name));
+            held.extend(named(layer, why));
+        };
+        let checked = std::mem::take(&mut targets);
         for (target, why) in checked.into_iter().zip(reasons) {
-            if why.is_empty() {
-                rest.push(target);
+            if unprecompose_warnings(&comp, target.0, &target.1).is_empty() {
+                targets.push(target);
             } else {
-                held_names.push(format!("“{}”", target.0.name));
-                held.extend(named(target.0, why));
+                hold(target.0, why);
             }
         }
-        targets = rest;
         reasons = unprecompose_reasons(&s.project, cid, &targets)?;
+        while let Some(at) = reasons.iter().position(|why| !why.is_empty()) {
+            hold(targets.remove(at).0, reasons.remove(at));
+            reasons = unprecompose_reasons(&s.project, cid, &targets)?;
+        }
     }
     if targets.is_empty() {
         let (names, them, why) = (held_names.join(", "), if held_names.len() > 1 { "them" } else { "it" }, held.join("; "));
@@ -698,6 +732,8 @@ fn unprecompose_reasons(
     let reasons = targets.iter().zip(&copies).map(|((layer, nested), made)| {
         let mut why = unprecompose_warnings(comp, layer, nested);
         why.extend(inner_expression_warnings(nested, after, made));
+        let others = targets.iter().filter(|(o, _)| o.id != layer.id).map(|(_, nested)| nested);
+        why.extend(cross_expression_warnings(layer, others));
         why
     });
     Ok(reasons.collect())
