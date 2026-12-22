@@ -21,6 +21,9 @@ const COMMAND: &str = "layer.unprecompose";
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub command: Option<(Value, Vec<String>)>,
+    /// The project the reasons are about: when it has changed by the time of the answer, they are
+    /// worked out again.
+    project: Option<std::sync::Arc<effectcraft_engine::project::Project>>,
     /// Whether it unpacks more than one pre-comp layer.
     pub several: bool,
 }
@@ -50,8 +53,9 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     if let Some(comp) = app.session.active_comp_id().filter(|_| !pinned.contains_key("comp")) {
         pinned.insert("comp".into(), json!(comp.0));
     }
-    app.dialog_state.unprecompose =
-        Pending { command: Some((Value::Object(pinned), warnings)), several: r["precomps"].as_array().is_some_and(|l| l.len() > 1) };
+    let several = r["precomps"].as_array().is_some_and(|l| l.len() > 1);
+    let project = Some(app.session.project.clone());
+    app.dialog_state.unprecompose = Pending { command: Some((Value::Object(pinned), warnings)), project, several };
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
 }
@@ -121,16 +125,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 /// The prompt's answer: Cancel (`false`) drops the unpack, Unpack Anyway runs it with `force`.
 fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
     app.dialog = None;
-    let Some((params, asked)) = app.dialog_state.unprecompose.command.take() else { return };
+    let Some((params, _)) = app.dialog_state.unprecompose.command.take() else { return };
     if go {
-        // A reason that came up since the prompt opened is asked about too.
-        let mut dry = params.clone();
-        dry["dryRun"] = json!(true);
-        if let Ok(r) = app.session.execute(COMMAND, dry)
-            && texts(&r["warnings"]).iter().any(|w| !asked.contains(w))
-        {
-            app.dialog_state.unprecompose.command = Some((params, texts(&r["warnings"])));
-            app.dialog = Some(Dialog::Unprecompose);
+        // The answer is about the project as it was. After an edit the prompt opens again with the
+        // reasons there are now.
+        let same = app.dialog_state.unprecompose.project.take().is_some_and(|p| std::sync::Arc::ptr_eq(&p, &app.session.project));
+        if !same && guard(app, COMMAND, &params) == Ok(true) {
             return;
         }
         // An error is already in the status bar.
@@ -254,11 +254,13 @@ mod tests {
         assert!(app.ui.status.contains("locked"), "{}", app.ui.status);
         app.session.execute("layer.setSwitch", json!({"layers": [two], "switch": "lock", "value": false})).unwrap();
         finish(&mut app, &ctx, true);
+        assert_eq!((app.dialog, layer_count(&app.session)), (Some(Dialog::Unprecompose), 2), "the project changed: asked again");
+        finish(&mut app, &ctx, true);
         assert_eq!(layer_count(&app.session), 3, "two solids and the other pre-comp layer");
     }
 
-    /// The answer covers the reasons the prompt listed: a new one is asked about again. A listed
-    /// layer that is deleted meanwhile is an error, not another layer.
+    /// The answer covers the project the prompt was about: after an edit it asks again, with a
+    /// reason that came up. A listed layer that is deleted meanwhile is an error, not another layer.
     #[test]
     fn a_reason_that_comes_up_while_the_prompt_is_open_is_asked_about() {
         let (ctx, mut app) = fresh();

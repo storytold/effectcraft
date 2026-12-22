@@ -495,7 +495,8 @@ fn inner_expression_warnings(nested: &effectcraft_project::Comp, after: &effectc
             for (old, new) in renamed.iter().filter(|(old, _)| args.contains(&LayerArg::Name(old))) {
                 out.push(format!("layer “{}” {} has an expression that refers to “{old}”, which is named “{new}” here", l.name, p.name));
             }
-            let computed = args.contains(&LayerArg::Computed) && (moved || !renamed.is_empty());
+            // (A computed value can also come from the number of layers.)
+            let computed = args.contains(&LayerArg::Computed) && (moved || !renamed.is_empty() || after.layers.len() != nested.layers.len());
             if computed || (moved && args.iter().any(|a| matches!(a, LayerArg::Index(_)))) {
                 out.push(format!("layer “{}” {} names a layer by number or a computed value, and the layers have other numbers or names here", l.name, p.name));
             }
@@ -516,14 +517,17 @@ enum LayerArg<'a> {
 /// What expression `text` calls `layer(…)` with (spaces allowed) on this comp: bare,
 /// `thisComp.layer(…)`, not `comp("Other").layer(…)` or `thisLayer(…)`.
 fn layer_args(text: &str) -> Vec<LayerArg<'_>> {
-    text.match_indices("layer(")
-        .filter_map(|(at, _)| {
+    text.match_indices("layer")
+        .filter_map(|(at, word)| {
+            let rest = text.get(at + word.len()..).unwrap_or("").trim_start().strip_prefix('(')?.trim_start();
             let before = text.get(..at).unwrap_or("");
-            let on_other = before.ends_with(").") || before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
-            if on_other && !before.ends_with("thisComp.") {
+            let on_other = match before.trim_end().strip_suffix('.') {
+                Some(owner) => owner.trim_end().ends_with(')'),
+                None => before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_'),
+            };
+            if on_other {
                 return None;
             }
-            let rest = text.get(at + "layer(".len()..).unwrap_or("").trim_start();
             let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');
             if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
                 let name = rest.get(1..).unwrap_or("").split(quote).next().unwrap_or("");

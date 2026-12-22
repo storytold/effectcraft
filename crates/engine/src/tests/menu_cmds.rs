@@ -2970,7 +2970,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     let warnings = |s: &mut Session, layers: &[u64]| {
         s.execute("layer.unprecompose", json!({"layers": layers, "dryRun": true})).unwrap()["warnings"].as_array().unwrap().clone()
     };
-    let by_name = "thisComp.layer(\"A\").transform.opacity";
+    let by_name = "thisComp .layer (\"A\").transform.opacity";
     // Alone it keeps its names.
     let (mut s, pre) = scene(by_name);
     assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
@@ -3004,6 +3004,10 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         s.execute("layer.arrange", json!({"layers": [pre], "to": "back"})).unwrap();
         warned_then_forced(&mut s, pre, numbered);
     }
+    // At the top the numbers stay, but not how many layers there are.
+    let (mut s, pre) = scene("thisComp.layer(thisComp.numLayers).transform.opacity");
+    s.execute("layer.arrange", json!({"layers": [pre], "to": "front"})).unwrap();
+    warned_then_forced(&mut s, pre, numbered);
 }
 
 /// Expressions of other layers that name the pre-comp layer (in quotes, or by its index) would no
