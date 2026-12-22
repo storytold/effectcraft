@@ -2895,3 +2895,39 @@ fn a_camera_whose_focus_reads_its_own_to_world_is_still_remembered() {
     assert_eq!(faults(), at, "the second read ran no expression: nothing was cut again");
     assert_eq!(again.dof.map(|d| d.focus), Some(focus));
 }
+
+/// A cycle check asks for every read itself, also while a frame memo scope is open on the project
+/// (the viewer's and the render's are): a remembered value would answer without the check seeing
+/// the read. (A value that met a cycle is never remembered, so the first half holds by that rule
+/// too; the second pins that a watching host is answered nothing from the memo.)
+#[test]
+fn a_cycle_is_still_found_while_a_frame_memo_is_open() {
+    use effectcraft_render::ExprHost;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut f = fx();
+    f.set_expr(f.a, OPA, "thisComp.layer('B').transform.opacity + 1");
+    f.set_expr(f.b, OPA, "thisComp.layer('A').transform.opacity + 1");
+    let c = f.p.comp(f.cid).unwrap();
+    let ctx = EvalCtx::new(&f.p, f.cid, c, Tick::ZERO);
+    let a = c.layer(f.a).unwrap();
+    let opacity = a.props.prop(OPA).unwrap();
+    let watched = c.layer(f.b).unwrap().props.prop(OPA).unwrap().uid;
+    let _memo = effectcraft_render::three_d::EvalMemo::scope(&f.p);
+    let found = [0; 2].map(|_| Expressions.cycles_through(&ctx, a, opacity, watched));
+    assert_eq!(found, [Some(true); 2], "found, and found again");
+
+    // nor is a value that met no cycle answered from the memo
+    let watch = crate::Watch { watched, cycle: AtomicBool::new(false), failed: AtomicBool::new(false) };
+    let mut g = fx();
+    g.set_expr(g.a, OPA, "40 + 2");
+    let c = g.p.comp(g.cid).unwrap();
+    let ctx = EvalCtx { expr: Some(&watch), ..EvalCtx::new(&g.p, g.cid, c, Tick::ZERO) };
+    let a = c.layer(g.a).unwrap();
+    let _memo = effectcraft_render::three_d::EvalMemo::scope(&g.p);
+    let evaluations = || crate::runtime::EVALUATIONS.with(|e| e.get());
+    let before = evaluations();
+    let read = [0; 2].map(|_| ctx.value(a, a.props.prop(OPA).unwrap()).as_f64());
+    assert_eq!(read, [42.0; 2]);
+    assert_eq!(evaluations() - before, 2, "a watching host is asked for every read");
+    assert!(!watch.cycle.load(Ordering::Relaxed) && !watch.failed.load(Ordering::Relaxed));
+}

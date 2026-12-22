@@ -605,6 +605,7 @@ pub(crate) mod memo {
     }
 
     /// The key of `what` in `ctx`, or `None` when no scope is open for its project, or when
+    /// the host watches every read ([`crate::ExprHost::watches_reads`]), or
     /// Essential Property overrides apply: those live in short-lived lists, whose address a
     /// later list with other values can take. Only a comp the pinned project holds keeps its
     /// address for the whole scope; a comp made for the moment could be freed and its address
@@ -612,7 +613,7 @@ pub(crate) mod memo {
     /// look through its layers and their properties: it is asked only with a scope open, and once
     /// in it for each thing that is.
     fn key(ctx: &EvalCtx, what: What, own: impl FnOnce() -> bool) -> Option<(usize, Key)> {
-        if !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() {
+        if !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() || ctx.expr.is_some_and(|h| h.watches_reads()) {
             return None;
         }
         let project = addr(ctx.project);

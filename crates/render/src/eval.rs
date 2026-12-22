@@ -29,6 +29,11 @@ pub trait ExprHost: Send + Sync {
     fn faults(&self) -> Option<u64> {
         None
     }
+    /// Whether this host has to be asked for every read, because it watches what is asked for:
+    /// nothing is then answered from a frame memo ([`crate::three_d::EvalMemo`]) or kept in one.
+    fn watches_reads(&self) -> bool {
+        false
+    }
     /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) meets a cycle through
     /// the one of the property `watched`: one that needs its own value at the same time, `watched`
     /// or one that `watched` needs. `None` when it did not, but an expression on the way stopped with

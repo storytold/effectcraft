@@ -168,6 +168,19 @@ impl Watch {
 }
 
 impl ExprHost for Watch {
+    fn busy(&self) -> bool {
+        Expressions.busy()
+    }
+
+    fn faults(&self) -> Option<u64> {
+        Expressions.faults()
+    }
+
+    /// A read answered from a frame memo would skip [`Watch::look`], and a cycle with it.
+    fn watches_reads(&self) -> bool {
+        true
+    }
+
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
         self.look(ctx, layer, prop);
         match &prop.expr {
