@@ -1373,20 +1373,27 @@ fn begin_liquify(app: &EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> Option<
         if !layer_hit(ectx, *lid, cpt) {
             return None;
         }
-        // An adjustment layer's effects run on the comp below, in comp coordinates (as the
-        // renderer does). 2D shape effects run in comp space too. For 3D, use the viewer's camera.
-        let inv = if layer.switches.adjustment {
-            Mat3::IDENTITY
-        } else if layer.is_3d() {
-            fx2c(ectx, layer)
-        } else {
-            ectx.effect_to_comp(layer)
-        }
-        .inverse()?;
-        // Effect-space points; release moves them into mesh space with the offset evaluated then.
-        let p = inv.apply(gv2(cpt[0], cpt[1]));
-        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, inv, points: vec![[p.x, p.y]] })
+        // A layer with no comp → effect mapping now takes no stroke.
+        liquify_comp_to_effect(ectx, layer)?;
+        // Comp-space points; release maps them into mesh space with the layer's transform and
+        // the offset as evaluated then.
+        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, points: vec![cpt] })
     })
+}
+
+/// Comp → effect space for a Liquify stroke on `layer` at `ectx`'s time, `None` when the
+/// mapping is singular. An adjustment layer's effects run on the comp below, in comp
+/// coordinates (as the renderer does). 2D shape effects run in comp space too. For 3D, use the
+/// viewer's camera.
+fn liquify_comp_to_effect(ectx: &EvalCtx, layer: &Layer) -> Option<Mat3> {
+    if layer.switches.adjustment {
+        Mat3::IDENTITY
+    } else if layer.is_3d() {
+        fx2c(ectx, layer)
+    } else {
+        ectx.effect_to_comp(layer)
+    }
+    .inverse()
 }
 
 /// The merge key of the drag in progress: every step it writes folds into one undo step.
@@ -1861,16 +1868,13 @@ fn set_move_positions(app: &mut EffectcraftApp, layers: &[MoveLayer], d: [f64; 2
     }
 }
 
-/// A Liquify drag step: the pointer's point (effect space) joins the stroke, drawn as it goes
+/// A Liquify drag step: the pointer's point (comp space) joins the stroke, drawn as it goes
 /// where the pointer went, which is where the deformation shows.
-fn liquify_step(painter: &egui::Painter, map: &ViewerMap, color: Color32, inv: &Mat3, points: &mut Vec<[f64; 2]>, cpt: [f64; 2]) {
-    let p = inv.apply(gv2(cpt[0], cpt[1]));
-    let p = [p.x, p.y];
-    if points.last() != Some(&p) {
-        points.push(p);
+fn liquify_step(painter: &egui::Painter, map: &ViewerMap, color: Color32, points: &mut Vec<[f64; 2]>, cpt: [f64; 2]) {
+    if points.last() != Some(&cpt) {
+        points.push(cpt);
     }
-    let fm = inv.inverse().unwrap_or(Mat3::IDENTITY);
-    let line: Vec<Pos2> = points.iter().map(|q| fm.apply(gv2(q[0], q[1]))).map(|c| map.to_screen([c.x, c.y])).collect();
+    let line: Vec<Pos2> = points.iter().map(|&c| map.to_screen(c)).collect();
     painter.add(egui::Shape::line(line, Stroke::new(1.5, color)));
 }
 
@@ -2111,9 +2115,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let _ = app.session.execute("track.setPoint", q);
             }
             Gesture::ObjectMatteBox { start } => super::object_matte_tool::draw_box(app, &painter, start, pos),
-            Gesture::Liquify { layer, effect, inv, mut points } => {
-                liquify_step(&painter, &map, t.accent, &inv, &mut points, cpt);
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, inv, points }));
+            Gesture::Liquify { layer, effect, mut points } => {
+                liquify_step(&painter, &map, t.accent, &mut points, cpt);
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, points }));
             }
             Gesture::Marquee { start } | Gesture::PinMarquee { start } => {
                 let r = Rect::from_two_pos(start, pos);
@@ -2189,21 +2193,24 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                 }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
                 // One stroke, one undo step; the effect's Tool, Brush Size and Pressure apply.
-                Gesture::Liquify { layer, effect, inv, mut points } => {
+                Gesture::Liquify { layer, effect, mut points } => {
                     let c = map.to_comp(pos);
-                    let p = inv.apply(gv2(c[0], c[1]));
-                    let p = [p.x, p.y];
-                    if points.last() != Some(&p) {
-                        points.push(p);
+                    if points.last() != Some(&c) {
+                        points.push(c);
                     }
-                    if let Some(l) = comp.layer(layer) {
+                    // The layer's comp → effect mapping now, as the brush controls and offset
+                    // below are evaluated now, so the stroke lands where the frame shown deforms
+                    // even if time or the transform changed during the drag. A singular mapping
+                    // takes no stroke.
+                    if let Some((l, inv)) = comp.layer(layer).and_then(|l| Some((l, liquify_comp_to_effect(ectx, l)?))) {
                         // The brush controls as evaluated now, so animated ones apply as seen.
                         let val = |id: &str| l.props.find_group(effect).and_then(|g| g.get(id)).map(|p| ectx.value(l, p));
                         // The renderer samples the mesh at effect point − Distortion Mesh Offset,
                         // so the stroke lands in mesh space with the offset at this time.
                         let off = val("distortionMeshOffset").map(|v| v.as_vec2()).unwrap_or([0.0; 2]);
                         for q in &mut points {
-                            *q = [q[0] - off[0], q[1] - off[1]];
+                            let p = inv.apply(gv2(q[0], q[1]));
+                            *q = [p.x - off[0], p.y - off[1]];
                         }
                         let tool = val("tool").map(|v| v.as_enum()).unwrap_or(0);
                         let tool = effectcraft_engine::effects::distort4::LIQUIFY_TOOLS.get(tool as usize).copied().unwrap_or("warp");
