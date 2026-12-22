@@ -371,7 +371,7 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let er = Rect::from_min_size(pos2(fs.max.x + 4.0, y + 1.0), vec2(18.0, 18.0));
         let active = app.ui.text_color_pick.as_ref().is_some_and(|pick| pick.layer == target.as_ref().map_or(0, |tt| tt.layer) && pick.field == key);
         let eye = super::fx_widgets::eyedropper_button(ui, er, active, egui::Id::unique(("char-eye", key)), &t)
-            .on_hover_text(tr("Eyedropper: click, then click in the Composition panel"));
+            .on_hover_text(tr("Eyedropper: click, then click in the Composition or Layer panel"));
         app.auto.add(&format!("character.{key}.eyedropper"), er, &format!("{label} eyedropper"));
         if eye.clicked() {
             if active {
@@ -380,7 +380,7 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             } else if let Some(tt) = &target {
                 app.ui.fx_pick = None;
                 app.ui.text_color_pick = Some(TextColorPick { layer: tt.layer, field: key.into(), range: tt.range, layers: pick_layers(app, tt) });
-                app.ui.status = crate::i18n::tr_args("Click in the Composition panel to sample text {}", &[&label]);
+                app.ui.status = crate::i18n::tr_args("Click in the Composition or Layer panel to sample text {}", &[&label]);
             }
         }
         p.text(pos2(er.max.x + 6.0, y + 10.0), Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);

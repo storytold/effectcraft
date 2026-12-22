@@ -10,6 +10,9 @@
 //! With a Roto Brush & Refine Edge effect the panel shows the effect's input with the matte
 //! overlay, the segmentation span bar and the view / Freeze buttons; the Roto Brush and Refine
 //! Edge tools paint their strokes here (see [`super::roto_tool`]).
+//!
+//! The colour eyedroppers sample the picture here as they do in the Composition panel (see
+//! [`super::effect_controls::layer_panel_hook`]).
 
 use std::sync::Arc;
 
@@ -37,6 +40,8 @@ struct Drag {
 #[derive(Clone)]
 struct Tex {
     tex: egui::TextureHandle,
+    /// The pixels of the image, which the eyedroppers sample.
+    pixels: Arc<egui::ColorImage>,
     /// Layer-space rect of the image `[x0, y0, x1, y1]`.
     rect: [f64; 4],
 }
@@ -82,7 +87,11 @@ impl Slot {
     /// Uploads a finished render and keeps it as the panel's last one. An empty render is kept
     /// too, under its key, so a layer with no pixels is not rendered again every frame.
     fn keep(&mut self, ctx: &egui::Context, key: TexKey, r: Render) {
-        let tex = r.map(|(img, rect)| Tex { tex: crate::frames::load_fitted(ctx, "layer-panel", img, egui::TextureOptions::LINEAR), rect });
+        let tex = r.map(|(img, rect)| {
+            let pixels = Arc::new(img);
+            let fitted = crate::frames::fit_shared_texture_by(&pixels, crate::frames::max_texture_side(ctx), 1);
+            Tex { tex: ctx.load_texture("layer-panel", fitted, egui::TextureOptions::LINEAR), pixels, rect }
+        });
         self.shown = Some((key, tex));
     }
 
@@ -425,6 +434,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     painter.rect_stroke(frame, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
     app.auto.add("layerPanel.canvas", frame, &layer.name);
     app.auto.add("layerPanel.area", area, "Layer panel");
+    let pixels = tex.as_ref().map(|tx| {
+        let [x0, y0, x1, y1] = tx.rect;
+        (&*tx.pixels, [x0, y0, x1 - x0, y1 - y0])
+    });
+    let picture = super::effect_controls::LayerPicture { layer: &layer, comp: &comp, area, to_layer: &to_layer, pixels };
+    let picking = super::effect_controls::layer_panel_hook(app, ui, &painter, &picture);
 
     // Navigation (as the Composition panel): the wheel / pinch zooms around the pointer and a
     // two-finger trackpad scroll pans with any tool; the Hand tool or Space-drag pans and the
@@ -448,6 +463,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             app.ui.layer_pan = [pan.x + d.x, pan.y + d.y];
         }
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        return;
+    }
+    // An armed eyedropper has the click, whatever the tool.
+    if picking {
         return;
     }
     let space = super::space_hand(&ctx);
