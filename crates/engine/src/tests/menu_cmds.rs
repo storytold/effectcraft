@@ -3091,9 +3091,15 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     let mut s = precomp_scene();
     let (a, c) = (id_named(&s, "A"), id_named(&s, "C"));
     let one = s.execute("layer.precompose", json!({"layers": [c], "name": "One"})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "thisComp.layer(4 - index).index"})).unwrap();
-    let w = warnings(&mut s, &[one]);
-    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “A” Opacity picks a layer by a computed value"), "{w:?}");
+    for text in [
+        "thisComp.layer(4 - index).index",
+        r#"Function("return thisComp")()[`layer`]("One").transform.opacity"#,
+        r#"Function(`return thisComp`)()[`layer`]("One").transform.opacity"#,
+    ] {
+        s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": text})).unwrap();
+        let w = warnings(&mut s, &[one]);
+        assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “A” Opacity picks a layer by a computed value"), "{text}: {w:?}");
+    }
     for text in [
         // Another composition's “Other”.
         "comp(\"Plain\").layer(\"Other\").transform.opacity",
@@ -3111,6 +3117,8 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         "'a[b](c)'.length",
         "var o = {comp: 1}; comp(\"Plain\").layer(\"Other\").transform.opacity",
         "var x = {} / 2; \"layer\"",
+        "function f(){return function(){} / 2}; \"layer\"",
+        "function f(){return waves[i](time)}",
         "var r = function named() {} / 2; \"layer\"",
         "label: { if (thisComp) {} } thisComp.layer(\"Other\").transform.opacity",
         "try { 1 } catch { if (thisComp) {} } thisComp.layer(\"Other\").transform.opacity",

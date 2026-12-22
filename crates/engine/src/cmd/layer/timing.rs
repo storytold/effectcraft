@@ -732,7 +732,10 @@ impl Code {
         // With a name of its own or without.
         let named = head.trim_end_matches(name).trim_end();
         let function = [head, named].into_iter().find_map(|h| h.trim_end_matches('*').trim_end().strip_suffix("function"));
-        function.is_some_and(|before| before.trim_end().ends_with(['=', '(', ',', '[', '?']))
+        function.is_some_and(|before| {
+            let prefix = before.trim_end();
+            prefix.ends_with(['=', '(', ',', '[', '?']) || (ends_in_word(prefix, "return") && !before[prefix.len()..].contains(LINE_ENDS))
+        })
     }
 
     /// Whether a `{` that comes next opens a block or a body, and no object.
@@ -903,7 +906,8 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
     // `thisComp[key](…)` can be one too, unless the key is a number or written out as it is, or the
     // expression names nothing that leads to a composition (`waves[i](time)`).
     let lower = code.to_lowercase();
-    let leads_to_comp = ["comp", "source", "this", "layer", "parent", "group", "eval"].iter().any(|w| lower.contains(w));
+    let leads_to_comp =
+        words("Function", 0..code.len()).next().is_some() || ["comp", "source", "this", "layer", "parent", "group", "eval"].iter().any(|w| lower.contains(w));
     let by_key = |at: usize| {
         if !leads_to_comp || quoted(at) {
             return None;
