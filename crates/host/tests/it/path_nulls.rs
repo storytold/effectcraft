@@ -418,21 +418,68 @@ fn a_null_says_so_and_goes_back_when_the_path_it_follows_moves_to_another_group(
     for (cmd, in_group) in [("paths.nullsFollowPoints", true), ("paths.nullsFollowPoints", false), ("paths.tracePath", true), ("paths.tracePath", false)] {
         let (mut s, l, item, contents, path) = path_and_a_second_group(in_group);
         let r = s.execute(cmd, json!({"layer": l, "path": path})).unwrap();
-        let n = r["null"].as_u64().unwrap_or_else(|| ids(&r["nulls"])[0]);
-        let start = drawn(&s, l)[0];
-        assert!(near(following(&mut s, n), start), "{cmd}, in a group: {in_group}");
-        // The path changes after the null was made, so where it follows to is not where it started.
+        // One null per vertex, or the one null of Trace Path (which starts on the first vertex).
+        let nulls = if cmd == "paths.tracePath" { vec![r["null"].as_u64().unwrap()] } else { ids(&r["nulls"]) };
+        assert_eq!(nulls.len(), if cmd == "paths.tracePath" { 1 } else { 3 }, "{cmd}, in a group: {in_group}");
+        let start = drawn(&s, l);
+        for (n, v) in nulls.iter().zip(&start) {
+            assert!(near(following(&mut s, *n), *v), "{cmd}, in a group: {in_group}");
+        }
+        // The path changes after the nulls were made, every vertex, so where each follows to is not
+        // where it started.
         let corners = [[0, 0], [0, 0], [0, 0]];
-        let edited = json!({"vertices": [[12, 9], [30, 0], [30, 20]], "in_tangents": corners, "out_tangents": corners, "closed": true});
+        let edited = json!({"vertices": [[12, 9], [40, 6], [22, 31]], "in_tangents": corners, "out_tangents": corners, "closed": true});
         s.execute("prop.set", json!({"layer": l, "path": path, "value": edited})).unwrap();
-        let last = drawn(&s, l)[0];
-        assert!(!near(last, start) && near(following(&mut s, n), last), "{cmd}, in a group: {in_group}: it follows the edit");
+        let last = drawn(&s, l);
+        for (n, (v, w)) in nulls.iter().zip(last.iter().zip(&start)) {
+            assert!(!near(*v, *w) && near(following(&mut s, *n), *v), "{cmd}, in a group: {in_group}: it follows the edit");
+        }
         s.execute("prop.moveGroup", json!({"layer": l, "prop": item, "parent": contents, "index": 1})).unwrap();
-        let v = s.execute("prop.get", json!({"layer": n, "path": "transform/position"})).unwrap();
-        assert!(v["expressionError"].is_string(), "{cmd}, in a group: {in_group}: {v}");
-        let at = [v["evaluated"][0].as_f64().unwrap(), v["evaluated"][1].as_f64().unwrap()];
-        assert!(near(at, start), "{cmd}, in a group: {in_group}: back at {start:?}, not {at:?}");
+        for (n, w) in nulls.iter().zip(&start) {
+            let v = s.execute("prop.get", json!({"layer": *n, "path": "transform/position"})).unwrap();
+            assert!(v["expressionError"].is_string(), "{cmd}, in a group: {in_group}: {v}");
+            let at = [v["evaluated"][0].as_f64().unwrap(), v["evaluated"][1].as_f64().unwrap()];
+            assert!(near(at, *w), "{cmd}, in a group: {in_group}: back at {w:?}, not {at:?}");
+        }
         s.undo();
-        assert!(near(following(&mut s, n), last), "{cmd}, in a group: {in_group}: undone");
+        for (n, v) in nulls.iter().zip(&last) {
+            assert!(near(following(&mut s, *n), *v), "{cmd}, in a group: {in_group}: undone");
+        }
     }
+}
+
+/// A group whose Position is `text`, and its path.
+fn group_driven_by(text: &str) -> (Session, u64, String) {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "Paths", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": group["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let triangle =
+        json!({"vertices": [[0, 0], [30, 0], [30, 20]], "in_tangents": [[0, 0], [0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0], [0, 0]], "closed": true});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": triangle})).unwrap();
+    let position = format!("{}/transform/position", group["path"].as_str().unwrap());
+    s.execute("prop.setExpression", json!({"layer": l, "path": position, "expression": text})).unwrap();
+    let v = s.execute("prop.get", json!({"layer": l, "path": position})).unwrap();
+    assert!(v.get("expressionError").is_none(), "{v}");
+    (s, l, path)
+}
+
+/// A group whose Position reads the path would read the rig's path, which reads the group: Points
+/// Follow Nulls refuses it and adds nothing, while a group driven by an expression that does not
+/// read the path is rigged.
+#[test]
+fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
+    let (mut s, l, path) = group_driven_by("var p = content(1).content(1).path.points()[0];\n[50 + p[0] * 0.1, p[1] * 0.1]");
+    let layers = s.active_comp().unwrap().layers.len();
+    let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+    assert!(e.contains("reads the path"), "{e}");
+    assert_eq!(s.active_comp().unwrap().layers.len(), layers, "the refused rig left nulls behind");
+    // The forward rigs read the group without the path reading it back: no cycle.
+    assert!(s.execute("paths.nullsFollowPoints", json!({"layer": l, "path": path})).is_ok());
+
+    let (mut s, l, path) = group_driven_by("[50 + time * 0, 10]");
+    let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    assert_eq!(nulls.len(), 3, "one null per vertex");
 }

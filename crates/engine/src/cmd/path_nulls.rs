@@ -6,8 +6,9 @@
 //!   into the path's layer with `fromComp`), so moving a null moves its vertex. A shape path's
 //!   vertices pass through its groups' inverse matrix after `fromComp`, the groups being those the
 //!   path lies in when the expression runs; the command refuses a path whose group is scaled to 0
-//!   (or whose groups' matrix has no inverse), and an installed rig keeps the shape it was made
-//!   with while its groups' matrix has none.
+//!   (or whose groups' matrix has no inverse) or has a group transform that reads the path (the
+//!   path would read it back), and an installed rig keeps the shape it was made with while its
+//!   groups' matrix has no inverse.
 //! - **Nulls Follow Points** (`paths.nullsFollowPoints`): one null per vertex whose Position
 //!   expression follows the vertex (`toComp(path.points()[i])`; for a shape path, the vertex passes
 //!   through the matrix of the groups the path lies in first), for attaching things to an animated
@@ -179,6 +180,66 @@ fn has_inverse(m: &Mat3) -> bool {
     let m = &m.0;
     let (ad, bc) = (m[0][0] * m[1][1], m[1][0] * m[0][1]);
     (ad - bc).abs() > 1e-12 * (ad.abs() + bc.abs())
+}
+
+/// Whether a transform of the shape groups `uid` lies in reads the path itself. Points Follow Nulls
+/// makes the path read those transforms, so such a transform and the path would read each other:
+/// the runtime stops the cycle by giving each the other's keyframed value, and the path would
+/// disagree with what is drawn. Found as the runtime sees it: the path is made a plain value
+/// (without its keys and expression), changed in every part, and the transforms with expressions
+/// are evaluated for each; one that changes reads the path. Without an expression engine nothing
+/// reads anything.
+fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, path: &effectcraft_keyframe::ShapePath) -> bool {
+    if s.expr.is_none() {
+        return false;
+    }
+    let Some(layer) = s.project.comp(cid).and_then(|c| c.layer(lid)) else { return false };
+    let mut driven = vec![];
+    for g in enclosing_groups(layer, uid) {
+        if let Some(tr) = g.sub("transform") {
+            tr.walk("", &mut |_, pr| {
+                if pr.has_expression() {
+                    driven.push(pr.uid);
+                }
+            });
+        }
+    }
+    if driven.is_empty() {
+        return false;
+    }
+    let values = |changed: bool| -> Option<Vec<Vec<f64>>> {
+        let mut shape = path.clone();
+        if changed {
+            let nudge = |v: &mut [[f64; 2]], by: [f64; 2]| v.iter_mut().for_each(|p| *p = [p[0] + by[0], p[1] + by[1]]);
+            nudge(&mut shape.vertices, [13.0, -7.0]);
+            nudge(&mut shape.in_tangents, [3.0, 5.0]);
+            nudge(&mut shape.out_tangents, [-4.0, 2.0]);
+            shape.closed = !shape.closed;
+        }
+        let mut project = (*s.project).clone();
+        let pr = project.comp_mut(cid)?.layer_mut(lid)?.props.find_mut(uid)?;
+        (pr.expr, pr.keys, pr.value) = (None, vec![], KV::Path(shape));
+        let comp = project.comp(cid)?;
+        let layer = comp.layer(lid)?;
+        let ctx = effectcraft_render::EvalCtx {
+            project: &project,
+            comp_id: cid,
+            comp,
+            time: s.time_of(cid),
+            expr: s.expr.as_deref(),
+            footage: Some(s.footage.as_ref()),
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        driven.iter().map(|u| Some(ctx.value(layer, layer.props.find(*u)?).components())).collect()
+    };
+    match (values(false), values(true)) {
+        (Some(a), Some(b)) => {
+            a.len() != b.len() || a.iter().zip(&b).any(|(x, y)| x.len() != y.len() || x.iter().zip(y).any(|(p, q)| (p - q).abs() > 1e-9 * (1.0 + p.abs())))
+        }
+        _ => false,
+    }
 }
 
 /// The shape groups `uid` lies in, outermost first: their transforms carry it into layer space, as
@@ -382,6 +443,9 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !has_inverse(&pi.group_m) {
         return Err(bad(C, "the groups of that path flatten it (their transform has no inverse): change their scale, skew or rotation first"));
+    }
+    if pi.own_groups.is_some() && groups_read_the_path(s, cid, lid, uid, &pi.path) {
+        return Err(bad(C, "a transform of a group of that path reads the path itself: the path and the group would read each other"));
     }
     let nulls = super::app_more::grouped(s, "Points Follow Nulls", |s| {
         let mut out = vec![];
