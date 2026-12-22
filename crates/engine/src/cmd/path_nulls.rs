@@ -3,10 +3,13 @@
 //!
 //! - **Points Follow Nulls** (`paths.pointsFollowNulls`): one null per vertex, placed on it; the
 //!   path's expression rebuilds it from the nulls (`createPath` of each null's position brought
-//!   into the path's layer with `fromComp`), so moving a null moves its vertex.
+//!   into the path's layer with `fromComp`), so moving a null moves its vertex. A shape path's
+//!   vertices pass through its groups' inverse matrix after `fromComp`; the command refuses a path
+//!   whose group is scaled to 0 (or whose groups' matrix has no inverse), and an installed rig
+//!   keeps the shape it was made with while its groups' matrix has none.
 //! - **Nulls Follow Points** (`paths.nullsFollowPoints`): one null per vertex whose Position
-//!   expression follows the vertex (`toComp(path.points()[i])`), for attaching things to an
-//!   animated path.
+//!   expression follows the vertex (`toComp(path.points()[i])`; for a shape path in groups, the
+//!   vertex passes through the groups' matrix first), for attaching things to an animated path.
 //! - **Trace Path** (`paths.tracePath`): one null with a Progress slider (keyframed 0 → 100 % over
 //!   the layer's span, optionally looping) whose Position follows `pointOnPath(progress)`.
 //!
@@ -169,8 +172,18 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
     })
 }
 
+/// Whether the groups' matrix can be inverted: its determinant stands clear of the rounding error
+/// of its own two terms, `|a·d − b·c| > 1e-12 · (|a·d| + |b·c|)`, so a matrix of small but nonzero
+/// scales is still invertible. Not finite, or all zero, is not. `gmInvert` in [`group_matrix_js`]
+/// applies the same rule.
+fn has_inverse(m: &Mat3) -> bool {
+    let m = &m.0;
+    let (ad, bc) = (m[0][0] * m[1][1], m[1][0] * m[0][1]);
+    (ad - bc).abs() > 1e-12 * (ad.abs() + bc.abs())
+}
+
 /// The shape groups `uid` lies in, outermost first: their transforms carry it into layer space, as
-/// in `effectcraft_render::shapes::item_matrix`. None for a mask.
+/// in `effectcraft_render::shapes::item_matrix`. Empty for a mask.
 fn enclosing_groups(layer: &Layer, uid: Uid) -> Vec<&PropGroup> {
     let chain = layer.props.node_chain(uid).unwrap_or_default();
     chain
@@ -187,7 +200,7 @@ fn enclosing_groups(layer: &Layer, uid: Uid) -> Vec<&PropGroup> {
 /// transforms through `reference`, so the rig keeps up with an animated group. It is the product
 /// `item_matrix` draws the path with: position · rotation · skew · scale · −anchor per group, the
 /// skew as `Mat3::skew_deg(-skew, skewAxis)`. Also defines `gmApply(m, point)` and `gmInvert(m)`,
-/// which is `null` for a singular matrix, and sets `gmFlat` when a group's scale is 0 on an axis
+/// which is `null` for a matrix [`has_inverse`] refuses, and sets `gmFlat` when a group's scale is 0 on an axis
 /// (rounding can leave such a product's determinant away from 0, so the inverse must not be trusted).
 /// `None` when a transform property can't be referenced.
 fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<String>) -> Option<String> {
@@ -213,7 +226,7 @@ fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<Stri
          function gmGroup(a, p, s, r, k, ax) {{ if (s[0] === 0 || s[1] === 0) gmFlat = true; var t = Math.tan(degreesToRadians(-k)); \
          return [[1, 0, 0, 1, p[0], p[1]], gmRot(r), gmRot(ax), [1, 0, t, 1, 0, 0], gmRot(-ax), [s[0] / 100, 0, 0, s[1] / 100, 0, 0], [1, 0, 0, 1, -a[0], -a[1]]].reduce(gmMul); }}\n\
          function gmApply(m, v) {{ return [m[0] * v[0] + m[2] * v[1] + m[4], m[1] * v[0] + m[3] * v[1] + m[5]]; }}\n\
-         function gmInvert(m) {{ var d = m[0] * m[3] - m[1] * m[2]; if (!(Math.abs(d) > 1e-12)) return null; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }}\n\
+         function gmInvert(m) {{ var ad = m[0] * m[3]; var bc = m[1] * m[2]; var d = ad - bc; if (!(Math.abs(d) > 1e-12 * (Math.abs(ad) + Math.abs(bc)))) return null; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }}\n\
          var M = [{}].reduce(gmMul);\n",
         calls.join(", ")
     ))
@@ -372,10 +385,12 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     let pi = info(s, cid, lid, uid, C)?;
     // Scaled flat, a group drops a coordinate of every vertex: nulls placed now could not give the
     // path back its shape. A zero scale is caught by itself, as rounding can leave the product's
-    // determinant well away from 0; the determinant guards the rest.
-    let det = pi.group_m.determinant().abs();
-    if pi.flat_group || det.is_nan() || det <= 1e-12 {
+    // determinant well away from 0; the determinant, relative to the size of its terms, guards the rest.
+    if pi.flat_group {
         return Err(bad(C, "a group of that path is scaled to 0: give it a scale first"));
+    }
+    if !has_inverse(&pi.group_m) {
+        return Err(bad(C, "the groups of that path flatten it (their transform has no inverse): change their scale, skew or rotation first"));
     }
     let nulls = super::app_more::grouped(s, "Points Follow Nulls", |s| {
         let mut out = vec![];

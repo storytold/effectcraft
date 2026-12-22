@@ -77,6 +77,7 @@ fn near(a: [f64; 2], b: [f64; 2]) -> bool {
 fn nulls_follow_a_grouped_shape_path_as_drawn() {
     let (mut s, l, inner, path) = grouped_path();
     let nulls = ids(&s.execute("paths.nullsFollowPoints", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    assert_eq!(nulls.len(), 3, "one null per vertex");
     let at = drawn(&s, l);
     for (n, v) in nulls.iter().zip(&at) {
         let now = following(&mut s, *n);
@@ -107,6 +108,7 @@ fn a_grouped_shape_path_follows_its_nulls_without_moving() {
     let (mut s, l, _, path) = grouped_path();
     let before = drawn(&s, l);
     let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    assert_eq!(nulls.len(), 3, "one null per vertex");
     let rigged = drawn(&s, l);
     assert!(rigged.iter().zip(&before).all(|(a, b)| near(*a, *b)), "rigging moved the path: {rigged:?}, was {before:?}");
     // A moved null takes its vertex with it, and only that one.
@@ -268,6 +270,25 @@ fn points_follow_nulls_sees_a_flat_group_whatever_the_determinant() {
     s.execute("prop.set", json!({"layer": l, "path": scale, "value": [100, 80]})).unwrap();
     let back = drawn(&s, l);
     assert!(back.iter().zip(&before).all(|(a, b)| near(*a, *b)), "the path is at {back:?}, was {before:?}");
+    let to = [before[0][0] + 7.0, before[0][1] - 3.0];
+    s.execute("prop.set", json!({"layer": nulls[0], "path": "transform/position", "value": to})).unwrap();
+    let after = drawn(&s, l);
+    assert!(near(after[0], to), "vertex at {:?}, its null at {to:?}", after[0]);
+    assert!(near(after[1], before[1]) && near(after[2], before[2]));
+}
+
+/// Groups scaled small but not to 0 (0.01 % each, a determinant of 1e-16 for the two) are not
+/// flat: the rig is made, and a moved null still moves its vertex, so the installed inverse is live.
+#[test]
+fn points_follow_nulls_works_through_small_group_scales() {
+    let (mut s, l, inner, path) = grouped_path();
+    let outer = inner.strip_suffix("/contents/group").unwrap().to_string();
+    for g in [&outer, &inner] {
+        s.execute("prop.set", json!({"layer": l, "path": format!("{g}/transform/scale"), "value": [0.01, 0.01]})).unwrap();
+    }
+    let before = drawn(&s, l);
+    let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    assert_eq!(nulls.len(), 3, "one null per vertex");
     let to = [before[0][0] + 7.0, before[0][1] - 3.0];
     s.execute("prop.set", json!({"layer": nulls[0], "path": "transform/position", "value": to})).unwrap();
     let after = drawn(&s, l);
