@@ -4,12 +4,14 @@
 //! - **Points Follow Nulls** (`paths.pointsFollowNulls`): one null per vertex, placed on it; the
 //!   path's expression rebuilds it from the nulls (`createPath` of each null's position brought
 //!   into the path's layer with `fromComp`), so moving a null moves its vertex. A shape path's
-//!   vertices pass through its groups' inverse matrix after `fromComp`; the command refuses a path
-//!   whose group is scaled to 0 (or whose groups' matrix has no inverse), and an installed rig
-//!   keeps the shape it was made with while its groups' matrix has none.
+//!   vertices pass through its groups' inverse matrix after `fromComp`, the groups being those the
+//!   path lies in when the expression runs; the command refuses a path whose group is scaled to 0
+//!   (or whose groups' matrix has no inverse), and an installed rig keeps the shape it was made
+//!   with while its groups' matrix has none.
 //! - **Nulls Follow Points** (`paths.nullsFollowPoints`): one null per vertex whose Position
-//!   expression follows the vertex (`toComp(path.points()[i])`; for a shape path in groups, the
-//!   vertex passes through the groups' matrix first), for attaching things to an animated path.
+//!   expression follows the vertex (`toComp(path.points()[i])`; for a shape path, the vertex passes
+//!   through the matrix of the groups the path lies in first), for attaching things to an animated
+//!   path.
 //! - **Trace Path** (`paths.tracePath`): one null with a Progress slider (keyframed 0 → 100 % over
 //!   the layer's span, optionally looping) whose Position follows `pointOnPath(progress)`.
 //!
@@ -86,10 +88,10 @@ struct PathInfo {
     comp_pts: Vec<[f64; 2]>,
     path: effectcraft_keyframe::ShapePath,
     reference: String,
-    /// For a shape path inside transformed groups, expression code setting `M` to their matrix as
-    /// the nulls see it (see [`group_matrix_js`]); `None` for a mask or a path in no group.
+    /// For a shape path, expression code setting `M` to the matrix of the groups it lies in, found
+    /// from the path as the nulls reference it (see [`group_matrix_js`]); `None` for a mask.
     groups: Option<String>,
-    /// The same, as the path's own layer sees it (for the path's own expression).
+    /// The same, found from the path's own property (for the path's own expression).
     own_groups: Option<String>,
     /// The groups' matrix now (identity for a mask or a path in no group).
     group_m: Mat3,
@@ -149,15 +151,11 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
         let scale = ctx.v2(layer, tr, "scale", [100.0; 2]);
         scale[0] == 0.0 || scale[1] == 0.0
     });
-    let no_group_ref = || bad(cmd, "can't reference the transform of that path's group");
-    let (own_groups, groups) = if groups.is_empty() {
-        (None, None)
-    } else {
-        (
-            Some(group_matrix_js(&groups, |u| super::link::reference_distinct(comp, layer, layer, u)).ok_or_else(no_group_ref)?),
-            Some(group_matrix_js(&groups, |u| from_other_layer(comp, layer, u)).ok_or_else(no_group_ref)?),
-        )
-    };
+    // A shape path's groups are read from where the path is when the expression runs, not fixed
+    // now: moving the path to another group (or out of its groups) must not leave the rig adjusting
+    // for the old one. A path in no group gets the code too, for when it is moved into one.
+    let in_shape = layer.props.node_chain(uid).is_some_and(|c| c.iter().any(|n| n.match_id() == "contents"));
+    let (own_groups, groups) = if in_shape { (Some(group_matrix_js("thisProperty")), Some(group_matrix_js(&reference))) } else { (None, None) };
     let prop_name = layer.props.name_path_of(uid).and_then(|n| n.split('/').rev().nth(1).map(str::to_string)).unwrap_or_else(|| pr.name.clone());
     Ok(PathInfo {
         comp_pts,
@@ -196,30 +194,18 @@ fn enclosing_groups(layer: &Layer, uid: Uid) -> Vec<&PropGroup> {
         .collect()
 }
 
-/// Expression code that sets `M` to the matrix of `groups` (outermost first) as
-/// `[a, b, c, d, e, f]` (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`), read live from their
-/// transforms through `reference`, so the rig keeps up with an animated group. It is the product
-/// `item_matrix` draws the path with: position · rotation · skew · scale · −anchor per group, the
-/// skew as `Mat3::skew_deg(-skew, skewAxis)`. Also defines `gmApply(m, point)` and `gmInvert(m)`,
-/// which is `null` for a matrix [`has_inverse`] refuses, and sets `gmFlat` when a group's scale is 0 on an axis
-/// (rounding can leave such a product's determinant away from 0, so the inverse must not be trusted).
-/// `None` when a transform property can't be referenced.
-fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<String>) -> Option<String> {
-    const PARTS: [(&str, &str); 6] =
-        [("anchor", "[0, 0]"), ("position", "[0, 0]"), ("scale", "[100, 100]"), ("rotation", "0"), ("skew", "0"), ("skewAxis", "0")];
-    let mut calls = vec![];
-    for g in groups {
-        let tr = g.sub("transform");
-        let mut args = vec![];
-        for (name, default) in PARTS {
-            args.push(match tr.and_then(|t| t.get(name)) {
-                Some(pr) => reference(pr.uid)?,
-                None => default.to_string(),
-            });
-        }
-        calls.push(format!("gmGroup({})", args.join(", ")));
-    }
-    Some(format!(
+/// Expression code that sets `M` to the matrix of the shape groups the property `path` (an
+/// expression for a path property) lies in, outermost first, as `[a, b, c, d, e, f]`
+/// (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`). The groups are found when the expression runs, by
+/// walking up from the path with `propertyGroup`, and their transforms are read live, so the rig
+/// keeps up with an animated group and with the path being moved to another group. It is the
+/// product `item_matrix` draws the path with: position · rotation · skew · scale · −anchor per
+/// group, the skew as `Mat3::skew_deg(-skew, skewAxis)`. Also defines `gmApply(m, point)` and
+/// `gmInvert(m)`, which is `null` for a matrix [`has_inverse`] refuses, and sets `gmFlat` when a
+/// group's scale is 0 on an axis (rounding can leave such a product's determinant away from 0, so
+/// the inverse must not be trusted).
+fn group_matrix_js(path: &str) -> String {
+    format!(
         "function gmMul(m, n) {{ return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], \
          m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]; }}\n\
          function gmRot(d) {{ var r = degreesToRadians(d); return [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]; }}\n\
@@ -228,9 +214,13 @@ fn group_matrix_js(groups: &[&PropGroup], reference: impl Fn(Uid) -> Option<Stri
          return [[1, 0, 0, 1, p[0], p[1]], gmRot(r), gmRot(ax), [1, 0, t, 1, 0, 0], gmRot(-ax), [s[0] / 100, 0, 0, s[1] / 100, 0, 0], [1, 0, 0, 1, -a[0], -a[1]]].reduce(gmMul); }}\n\
          function gmApply(m, v) {{ return [m[0] * v[0] + m[2] * v[1] + m[4], m[1] * v[0] + m[3] * v[1] + m[5]]; }}\n\
          function gmInvert(m) {{ var ad = m[0] * m[3]; var bc = m[1] * m[2]; var d = ad - bc; if (!(Math.abs(d) > 1e-12 * (Math.abs(ad) + Math.abs(bc)))) return null; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }}\n\
-         var M = [{}].reduce(gmMul);\n",
-        calls.join(", ")
-    ))
+         var gmP = {path};\n\
+         var gmList = [];\n\
+         for (var gmK = 1; ; gmK++) {{ var gmG = gmP.propertyGroup(gmK); if (gmG.matchName === undefined) break; \
+         if (gmG.matchName === \"group\") {{ var gmT = gmG.transform; \
+         gmList.unshift(gmGroup(gmT.anchor.value, gmT.position.value, gmT.scale.value, gmT.rotation.value, gmT.skew.value, gmT.skewAxis.value)); }} }}\n\
+         var M = gmList.reduce(gmMul, [1, 0, 0, 1, 0, 0]);\n"
+    )
 }
 
 /// An expression reference to `uid` of `layer` as another layer (the nulls) sees it. A shape

@@ -343,3 +343,68 @@ fn a_rig_reads_a_group_named_after_its_kind() {
         }
     }
 }
+
+/// A layer with two groups, the first moved and rotated, the second moved and scaled, and a
+/// triangle in the first (`in_group`) or beside them in Contents. Returns the session, the layer,
+/// the triangle's item uid, the second group's Contents uid and the triangle's path.
+fn path_and_a_second_group(in_group: bool) -> (Session, u64, u64, u64, String) {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "Paths", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
+    let first = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let second = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let item = if in_group {
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": first["uid"]})).unwrap()
+    } else {
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path"})).unwrap()
+    };
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let triangle =
+        json!({"vertices": [[0, 0], [30, 0], [30, 20]], "in_tangents": [[0, 0], [0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0], [0, 0]], "closed": true});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": triangle})).unwrap();
+    for (group, parts) in
+        [(&first, vec![("position", json!([50, 0])), ("rotation", json!(20))]), (&second, vec![("position", json!([-20, 30])), ("scale", json!([120, 90]))])]
+    {
+        for (k, v) in parts {
+            s.execute("prop.set", json!({"layer": l, "path": format!("{}/transform/{k}", group["path"].as_str().unwrap()), "value": v})).unwrap();
+        }
+    }
+    let contents = s
+        .project
+        .comp(s.active_comp_id().unwrap())
+        .unwrap()
+        .layer(effectcraft_project::LayerId(l))
+        .unwrap()
+        .props
+        .find_group(second["uid"].as_u64().unwrap())
+        .unwrap()
+        .sub("contents")
+        .unwrap()
+        .uid;
+    (s, l, item["uid"].as_u64().unwrap(), contents, path)
+}
+
+/// A path that follows its nulls and is moved to another group (or into one from none) is read
+/// through its new groups: it stays where its nulls are, not offset by the group it left.
+#[test]
+fn a_path_moved_to_another_group_still_follows_its_nulls_in_place() {
+    for in_group in [true, false] {
+        let (mut s, l, item, contents, path) = path_and_a_second_group(in_group);
+        let before = drawn(&s, l);
+        let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+        assert_eq!(nulls.len(), 3, "one null per vertex");
+        s.execute("prop.moveGroup", json!({"layer": l, "prop": item, "parent": contents, "index": 1})).unwrap();
+        let after = drawn(&s, l);
+        assert_eq!(after.len(), 3);
+        assert!(
+            after.iter().zip(&before).all(|(a, b)| near(*a, *b)),
+            "in a group: {in_group}: the path moved to {after:?} when it changed group, was {before:?}"
+        );
+        // A moved null still takes its vertex with it, to the null.
+        let to = [before[0][0] + 7.0, before[0][1] - 3.0];
+        s.execute("prop.set", json!({"layer": nulls[0], "path": "transform/position", "value": to})).unwrap();
+        let moved = drawn(&s, l);
+        assert!(near(moved[0], to), "in a group: {in_group}: vertex at {:?}, its null at {to:?}", moved[0]);
+        assert!(near(moved[1], before[1]) && near(moved[2], before[2]));
+    }
+}
