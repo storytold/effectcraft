@@ -183,7 +183,7 @@ pub(super) fn continues_layer_number(app: &EffectcraftApp) -> bool {
 }
 
 /// The most digits a typed layer number has.
-const LAYER_NUMBER_DIGITS: usize = 4;
+const LAYER_NUMBER_DIGITS: usize = 3;
 
 /// Layer numbers are typed in the Timeline or a Composition viewer.
 pub(super) fn layer_numbers_focused(app: &EffectcraftApp) -> bool {

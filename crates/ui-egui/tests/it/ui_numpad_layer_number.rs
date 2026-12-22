@@ -80,10 +80,16 @@ fn keypad_digits_select_layers_by_number() {
     press(&mut h, Key::Num4, Key::Numpad4);
     assert_eq!(selected(h.state()), [layer_id(h.state(), 9)]);
 
-    // A number at its longest takes no more digits: numpad 0 after it is Preview again.
+    // A number at its longest (three digits, layers 1–999) takes no more digits: a fourth digit
+    // 1–9 starts a new number, and numpad 0 after it is Preview again.
     h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
     let_window_pass(&mut h);
-    for k in [(Key::Num1, Key::Numpad1), (Key::Num2, Key::Numpad2), (Key::Num3, Key::Numpad3), (Key::Num4, Key::Numpad4)] {
+    for k in [(Key::Num1, Key::Numpad1), (Key::Num2, Key::Numpad2), (Key::Num3, Key::Numpad3), (Key::Num5, Key::Numpad5)] {
+        press(&mut h, k.0, k.1);
+    }
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 5)], "the fourth digit starts a new number");
+    let_window_pass(&mut h);
+    for k in [(Key::Num1, Key::Numpad1), (Key::Num2, Key::Numpad2), (Key::Num3, Key::Numpad3)] {
         press(&mut h, k.0, k.1);
     }
     h.state_mut().ui.status.clear();
