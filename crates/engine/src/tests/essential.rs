@@ -297,41 +297,16 @@ fn with_media(template: &str, out: &std::path::Path, media: &[(&str, &[u8])]) {
 }
 
 #[test]
-fn template_media_that_would_land_outside_its_folder_is_refused_before_anything_is_written() {
+fn template_media_extracts_only_a_bare_file_in_an_item_folder() {
+    // Hostile entry names (`../`, absolute, drive) are covered by
+    // `template_import_writes_media_only_into_its_media_folder`; the shared archive writer
+    // refuses to build those fixtures here.
     let dir = out_dir("ectemplate-media-paths");
     let (mut s, card, _, _) = card();
     let good = dir.join("Card.ectemplate").to_string_lossy().to_string();
     s.execute("essential.exportTemplate", json!({"comp": card.0, "path": good})).unwrap();
-    // A file next to the templates that an escaping entry would overwrite (#1227).
-    let sentinel = dir.join("sentinel.txt");
-    std::fs::write(&sentinel, b"keep").unwrap();
     let mut t = Session::default();
     t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
-    fn files(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for e in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
-            if e.is_dir() { files(&e, out) } else { out.push(e) }
-        }
-    }
-    for (i, name) in
-        ["media/../sentinel.txt", "media/1/../../sentinel.txt", "media/..\\sentinel.txt", "media//etc/passwd", "media/C:/x.png", "media/1/./a.png", "media/"]
-            .into_iter()
-            .enumerate()
-    {
-        let bad = dir.join(format!("bad{i}.ectemplate"));
-        // The archive reader drops `..` and a drive prefix. Import writes only
-        // `media/<digits>/<bare file>`, so the hostile entry is never extracted and the
-        // ordinary file still is.
-        with_media(&good, &bad, &[("media/1/ok.png", b"fine"), (name, b"overwritten")]);
-        t.execute("essential.importTemplate", json!({"path": bad.to_string_lossy()})).unwrap();
-        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep", "{name}");
-        let media = dir.join(format!("bad{i} Media"));
-        let mut found = vec![];
-        files(&media, &mut found);
-        let mut rel: Vec<String> = found.iter().map(|f| f.strip_prefix(&media).unwrap().to_string_lossy().replace('\\', "/")).collect();
-        rel.sort();
-        assert_eq!(rel, ["1/ok.png"], "{name}: {rel:?}");
-        assert_eq!(std::fs::read(media.join("1/ok.png")).unwrap(), b"fine", "{name}");
-    }
     // A bare file extracts. An extra directory under the item does not.
     let nested = dir.join("Nested.ectemplate");
     with_media(&good, &nested, &[("media/7/clip.png", b"data"), ("media/7/sub/clip.png", b"deep")]);

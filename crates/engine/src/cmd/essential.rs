@@ -979,6 +979,12 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(out) = template_media_path(&media_dir, k) else { continue };
         plan.push((k, out, v));
     }
+    // One write per destination (the last entry for it wins, as sequential writes would), so
+    // rollback records each destination's original state exactly once.
+    plan.reverse();
+    let mut seen = std::collections::HashSet::new();
+    plan.retain(|(_, out, _)| seen.insert(out.clone()));
+    plan.reverse();
     // A symbolic link anywhere on the way to any destination refuses the whole import before
     // anything is written (#2121).
     for (k, out, _) in &plan {
