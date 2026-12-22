@@ -186,7 +186,8 @@ mod tests {
         let mut silent = Footage::open_trusted(&path, id, &std::fs::read(&path)?)?;
         assert!(!silent.has_audio());
         crate::assert_proxy_picture(&silent.render_cpu(Tick::ZERO)?);
-        crate::proxied_project(dir, original(true, true))?;
+        // The audio group takes ids of its own, so this composition has another one.
+        let (path, id) = crate::proxied_project(dir, original(true, true))?;
         let saved = std::fs::read(&path)?;
         let error = validate_trusted_selection(&path, &[id], &saved).expect_err("offline sound was dropped");
         assert!(error.contains("offline.mov"), "{error}");
