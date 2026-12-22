@@ -649,7 +649,9 @@ space when the project is colour managed) into the linked value, so nothing at r
 swatch table: the render caches and the disk cache key already see the value. A value, keyframes
 or an expression written while the link stayed unlink it (a value counts as written even when it equals the swatch's new colour); a link to a swatch that is gone is dropped and the value keeps
 its colour. Swatch ids are local to a project: animation presets drop their links
-(`swatches::unlink_group`), and templates and Import Project remap them (`swatches::relink`).
+(`swatches::unlink_group`), and templates and Import Project remap them (`swatches::relink`). A
+paste drops links to swatches the project no longer has (`swatches::unlink_missing`), so in a
+project without swatches the sync does nothing.
 Palette, theme and swatch ids come from `Project::next_id`, so
 `essential::offset_ids` shifts them and `Project::fix_next_id` counts them. `swatches::absorb` merges
 another project's or a template's swatches by key, then by palette, name and colours, and

@@ -714,7 +714,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return super::prop_groups::paste_masks(s, p);
     }
     let cid = super::comp_id(s, p)?;
-    let clip = s.state.clipboard.clone();
+    let mut clip = s.state.clipboard.clone();
+    // A layer copied before its swatch was deleted keeps its colour but not the link (#3362).
+    for l in &mut clip {
+        effectcraft_project::swatches::unlink_missing(&s.project.swatches, &mut l.props);
+    }
     let new = s.edit("Paste", None, |proj, st| {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
