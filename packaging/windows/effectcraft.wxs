@@ -67,7 +67,6 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="DesktopFolder" />
-    <StandardDirectory Id="CommonDesktopFolder" />
 
     <Feature Id="Main" Title="EffectCraft" Level="1">
       <ComponentGroupRef Id="EffectcraftFiles" />
@@ -96,15 +95,11 @@
         <File Id="EffectcraftCliExe" Source="$(var.BinDir)\effectcraft-cli.exe" KeyPath="yes" />
       </Component>
 
-      <!-- The desktop shortcut is one component per scope, so each has a key path in its own hive (ICE57):
-           the user's desktop with HKCU, the all-users desktop with HKLM. Only one installs, by ALLUSERS. -->
-      <Component Id="DesktopShortcutUser" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot; AND ALLUSERS &lt;&gt; 1">
-        <Shortcut Id="DesktopShortcutUser" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
+      <!-- The desktop shortcut. Its key path must be HKCU: a component in DesktopFolder with an HKLM key
+           path fails ICE38, and WiX v5 has no all-users desktop folder to use instead (ICE57, #5221). -->
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopShortcut" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
         <RegistryValue Root="HKCU" Key="Software\EffectCraft" Name="DesktopShortcut" Value="1" Type="string" KeyPath="yes" />
-      </Component>
-      <Component Id="DesktopShortcutMachine" Directory="CommonDesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot; AND ALLUSERS = 1">
-        <Shortcut Id="DesktopShortcutMachine" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
-        <RegistryValue Root="HKLM" Key="Software\EffectCraft" Name="DesktopShortcut" Value="1" Type="string" KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Fragment>
