@@ -43,22 +43,21 @@ fn demo(s: &mut Session, _: &Value) -> Result<Value> {
 /// The bytes of the project file at `path`, the document its relative footage is taken from
 /// ([`crate::doc_path::document_of`]) and the file's stamp, as one observation. If another process
 /// writes the project while we read, this retries instead of recording that later stamp as the
-/// identity of the bytes we loaded — otherwise the watcher would miss the external edit. A link at
-/// `path` that was pointed elsewhere during the read is retried too: the footage is resolved beside
-/// the file the bytes came from. `cannot_read` starts the error when the file can't be read. File ▸
-/// Open, the New Project template and Import Project all read this way.
+/// identity of the bytes we loaded — otherwise the watcher would miss the external edit. The link
+/// at `path` is resolved once per attempt and the bytes and the stamp are those of the file it led
+/// to, read by that name: a link pointed elsewhere during the read (even to another file and back)
+/// can't give the bytes of one file and the footage folder of another. `cannot_read` starts the
+/// error when the file can't be read. File ▸ Open, the New Project template and Import Project all
+/// read this way.
 pub(crate) fn read_document(s: &Session, path: &str, cannot_read: &str) -> Result<(Vec<u8>, String, Option<(u64, u128)>)> {
-    let observe = || -> Result<(String, Option<(u64, u128)>)> {
-        let document = crate::doc_path::document_of(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-        Ok((document, s.services.stamp(path)))
-    };
     let mut attempts = 0;
     loop {
-        let before = observe()?;
-        let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("{cannot_read}: {e}")))?;
-        let after = observe()?;
+        let document = crate::doc_path::document_of(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+        let before = s.services.stamp(&document);
+        let bytes = s.services.read_file(&document).map_err(|e| EngineError::Other(format!("{cannot_read}: {e}")))?;
+        let after = s.services.stamp(&document);
         if before == after {
-            return Ok((bytes, after.0, after.1));
+            return Ok((bytes, document, after));
         }
         attempts += 1;
         if attempts == 3 {
@@ -174,7 +173,13 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
 fn increment_save(s: &mut Session, _: &Value) -> Result<Value> {
     let cur = s.path.clone().ok_or_else(|| bad("file.incrementAndSave", "save the project first"))?;
     // After Effects: `Intro.aep` → `Intro 2.aep` → `Intro 3.aep`.
-    let next = crate::autosave::increment_path(&cur, |p| s.file_ops().is_file(std::path::Path::new(p)));
+    // A name is taken by any entry there, not only a file: a link (even to nothing, or to
+    // something that isn't a regular file) is not a free name, since the save would follow it.
+    let taken = |p: &str| {
+        let p = std::path::Path::new(p);
+        s.file_ops().is_file(p) || std::fs::symlink_metadata(p).is_ok()
+    };
+    let next = crate::autosave::increment_path(&cur, taken);
     save_to(s, &next, false)
 }
 

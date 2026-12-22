@@ -355,7 +355,8 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   now leads to another file than the one it was opened from or last saved to (a link pointed
   elsewhere, or put where the file was); File ▸ Save As to that path writes the file it now leads
   to. An export, Save a Copy or Collect Files is refused onto the project's path, the file it
-  leads to and every link on the way.
+  leads to, every link on the way, and the file it led to when the project was opened or last
+  saved.
 - A project opened, imported or used as the New Project template through a symbolic link takes its
   relative footage paths, and looks for footage moved with it, from the folder of the file the link
   points to, not the link's folder, so a save through the link keeps them pointing at the same

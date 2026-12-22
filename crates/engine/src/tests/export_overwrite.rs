@@ -243,6 +243,17 @@ fn a_project_opened_through_a_link_is_not_exported_over() {
     }
     assert!(std::fs::symlink_metadata(f.path("hops/Hop.ecproj")).unwrap().file_type().is_symlink(), "the link in the middle is still there");
     assert_eq!(f.read("Project.ecproj"), project, "the project file is as it was");
+    // A link pointed elsewhere since the project was opened: the file it led to then still holds
+    // the project as it was saved, and an export may not replace it either.
+    f.s.execute("file.open", json!({"path": f.text("links/Project.ecproj")})).unwrap();
+    std::fs::write(f.path("Elsewhere.ecproj"), b"another project").unwrap();
+    std::fs::remove_file(f.path("links/Project.ecproj")).unwrap();
+    std::os::unix::fs::symlink("../Elsewhere.ecproj", f.path("links/Project.ecproj")).unwrap();
+    for (command, params) in [("file.saveCopy", json!({"path": f.text("Project.ecproj")})), ("file.saveCopyAsXml", json!({"path": f.text("Project.ecproj")}))] {
+        let e = f.s.execute(command, params.clone()).expect_err(&format!("{command} {params} wrote over the saved project")).to_string();
+        assert!(e.contains("Project.ecproj") && e.contains("project"), "{e}");
+    }
+    assert_eq!(f.read("Project.ecproj"), project, "the project file is as it was");
 }
 
 #[test]

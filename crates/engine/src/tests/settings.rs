@@ -1021,6 +1021,46 @@ fn a_linked_project_keeps_its_footage_beside_the_file() {
     r.execute("footage.check", json!({"wait": true})).unwrap();
     assert_eq!(paths(&r), [gone2.to_str().unwrap()], "footage of another project's folder was adopted");
 
+    // The bytes and the folder their footage is taken from are of one file: a link that is pointed
+    // at another project and back while the file is read can't give one project's bytes and the
+    // other's footage folder.
+    struct Flips {
+        link: String,
+        other: PathBuf,
+        back: PathBuf,
+    }
+    impl crate::Services for Flips {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path != self.link {
+                return std::fs::read(path);
+            }
+            let point = |to: &PathBuf| -> std::io::Result<()> {
+                std::fs::remove_file(path)?;
+                symlink(to, path)
+            };
+            point(&self.other)?;
+            let bytes = std::fs::read(path);
+            point(&self.back)?;
+            bytes
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)
+        }
+    }
+    let mut b = Session::default();
+    let f = Footage { path: "b.png".into(), width: 64, height: 48, has_video: true, ..Default::default() };
+    Arc::make_mut(&mut b.project).add_item("from-b", Default::default(), None, ItemKind::Footage(f));
+    let (b_file, flip) = (d.join("b.ecproj"), d.join("flip.ecproj"));
+    b.execute("file.saveAs", json!({"path": b_file})).unwrap();
+    symlink(&real, &flip).unwrap();
+    let services = Flips { link: flip.to_str().unwrap().into(), other: b_file, back: real.clone() };
+    let mut flipped = Session { services: Arc::new(services), ..Default::default() };
+    flipped.execute("file.open", json!({"path": flip})).unwrap();
+    assert!(
+        flipped.project.items.values().any(|i| i.name == "clip") && !flipped.project.items.values().any(|i| i.name == "from-b"),
+        "the project read is not the file its footage folder came from"
+    );
+
     // A link to a path that isn't Unicode has no folder footage paths can be taken from, and the
     // link's folder is not a substitute: nothing is read.
     // (a file system that refuses such a name, macOS's, has nothing to test)
@@ -1506,6 +1546,17 @@ fn open_recent_increment_and_revert() {
     s.execute("file.openRecent", json!({"index": 2})).unwrap();
     assert!(s.path.as_deref().unwrap().ends_with("A.ecproj"));
     assert!(s.prefs.recent_projects[0].ends_with("A.ecproj"));
+    // A name held by a link is taken, whatever the link leads to: Increment and Save writes
+    // through links, so it never picks one (a link to nothing, to a folder).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(d.join("nothing.ecproj"), d.join("A 4.ecproj")).unwrap();
+        std::os::unix::fs::symlink(&d, d.join("A 5.ecproj")).unwrap();
+        let r = s.execute("file.incrementAndSave", json!({})).unwrap();
+        assert!(r["path"].as_str().unwrap().ends_with("A 6.ecproj"), "{r}");
+        assert!(std::fs::symlink_metadata(d.join("A 4.ecproj")).unwrap().file_type().is_symlink());
+        assert!(!d.join("nothing.ecproj").exists());
+    }
     s.execute("file.clearRecent", json!({})).unwrap();
     assert!(!s.is_enabled("file.openRecent"));
     assert_eq!(std::path::PathBuf::from(autosave::increment_path("/x/Intro 9.ecproj", |_| false)), std::path::PathBuf::from("/x/Intro 10.ecproj"));
