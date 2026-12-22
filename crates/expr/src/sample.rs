@@ -40,6 +40,15 @@ thread_local! {
     static DEPTH: RefCell<usize> = const { RefCell::new(0) };
 }
 
+/// Run `f` with no sampled buffers from before, and forget those it makes: for a project that may
+/// be taken back, whose address the one that is put in its place can get.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    let kept = CACHE.take();
+    let out = f();
+    CACHE.replace(kept);
+    out
+}
+
 const MAX_CACHE: usize = 32;
 const MAX_DEPTH: usize = 2;
 

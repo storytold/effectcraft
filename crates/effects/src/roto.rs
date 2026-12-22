@@ -378,6 +378,67 @@ pub struct TrackSummary {
     pub min_confidence: f32,
 }
 
+/// How far a tracking pass is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackProgress {
+    /// Before the first frame is followed.
+    Preparing(Preparing),
+    /// Frames followed so far.
+    Tracked(usize),
+}
+
+/// How far the work before the first followed frame is: `done` of `total` in `step` 1 or 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Preparing {
+    /// 1: the mattes the prompts are boxed from are carried out to the stroked frames (counted in frames).
+    /// 2: the tracker works through its prompts (counted as [`effectcraft_segment::ObjectTracker::track_reporting`] does).
+    pub step: u8,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Counts the frames covered while the prompts of a tracking pass are prepared: every object's matte is carried from the
+/// base frame out to its farthest stroked frame on each side.
+struct Prepared {
+    base: i64,
+    /// How many frames each object's carry covers: from the base on, and before it.
+    goals: Vec<[usize; 2]>,
+    /// Objects begun.
+    begun: usize,
+    /// Frames covered for the object being prepared.
+    reached: [usize; 2],
+}
+
+impl Prepared {
+    /// `prompted`: each object's frames to prompt on.
+    fn new(base: i64, prompted: &[Vec<i64>]) -> Prepared {
+        let goal = |frames: &Vec<i64>, side: usize| frames.iter().map(|f| Self::covered(base, *f)).filter(|c| c.0 == side).map(|c| c.1).max().unwrap_or(0);
+        Prepared { base, goals: prompted.iter().map(|f| [goal(f, 0), goal(f, 1)]).collect(), begun: 0, reached: [0, 0] }
+    }
+
+    /// The side of the base `f` is on and how many frames lead to it.
+    fn covered(base: i64, f: i64) -> (usize, usize) {
+        let away = f.abs_diff(base) as usize;
+        if f < base { (1, away) } else { (0, away + 1) }
+    }
+
+    fn next_object(&mut self) {
+        self.begun += 1;
+        self.reached = [0, 0];
+    }
+
+    /// The progress once frame `g` has been reached for the object being prepared.
+    fn at(&mut self, g: i64) -> TrackProgress {
+        let (side, n) = Self::covered(self.base, g);
+        self.reached[side] = self.reached[side].max(n);
+        let sum = |goals: &[[usize; 2]]| goals.iter().flatten().sum::<usize>();
+        let (before, rest) = self.goals.split_at(self.begun.saturating_sub(1).min(self.goals.len()));
+        let goal = rest.first().copied().unwrap_or_default();
+        let done = sum(before) + self.reached[0].min(goal[0]) + self.reached[1].min(goal[1]);
+        TrackProgress::Preparing(Preparing { step: 1, done, total: sum(&self.goals) })
+    }
+}
+
 /// Everything needed to compute an instance's segmentations.
 pub struct Chain {
     pub data: Arc<RotoData>,
@@ -670,12 +731,12 @@ impl Chain {
     /// changes, tracked on from the nearest prompted frame), and cache every frame's segmentation (under the tracker's keys, with its
     /// confidence). The strokes stay hard constraints and the edges are refined at full
     /// resolution; frames the tracker can't give are left to [`Chain::ensure`]'s classic engine.
-    /// `progress` gets the number of frames finished. `Ok(None)`: no tracker, nothing done.
+    /// `progress` gets how far it is ([`TrackProgress`]). `Ok(None)`: no tracker, nothing done.
     pub fn track(
         &self,
         frame: &mut dyn FnMut(i64) -> Option<Arc<Image>>,
         cancel: &dyn Fn() -> bool,
-        progress: &mut dyn FnMut(usize),
+        progress: &mut dyn FnMut(TrackProgress),
     ) -> Result<Option<TrackSummary>, String> {
         self.track_frames(None, frame, cancel, progress)
     }
@@ -687,7 +748,7 @@ impl Chain {
         wanted: Option<&[i64]>,
         frame: &mut dyn FnMut(i64) -> Option<Arc<Image>>,
         cancel: &dyn Fn() -> bool,
-        progress: &mut dyn FnMut(usize),
+        progress: &mut dyn FnMut(TrackProgress),
     ) -> Result<Option<TrackSummary>, String> {
         self.track_with_pending_limit(wanted, frame, cancel, progress, pending::MAX_PENDING_BYTES)
     }
@@ -697,7 +758,7 @@ impl Chain {
         wanted: Option<&[i64]>,
         frame: &mut dyn FnMut(i64) -> Option<Arc<Image>>,
         cancel: &dyn Fn() -> bool,
-        progress: &mut dyn FnMut(usize),
+        progress: &mut dyn FnMut(TrackProgress),
         max_pending_bytes: usize,
     ) -> Result<Option<TrackSummary>, String> {
         let Some(tracker) = self.model.as_ref().and_then(|m| m.tracker()) else { return Ok(None) };
@@ -720,26 +781,35 @@ impl Chain {
         // part of an object still boxes all of it. Those per-object mattes are not cached: their keys mean tracked results.
         let objects = self.data.objects();
         let several = objects.len() > 1;
+        // from the base outwards on each side, so each carry goes on from the one before
+        let prompted = |obj: u32| -> Vec<i64> {
+            let fg = |f: i64| self.data.strokes_of(f, obj).iter().any(|s| s.kind == StrokeKind::Fg);
+            let mut frames: Vec<i64> = self.data.stroke_frames().into_iter().filter(|f| self.data.in_span(*f) && fg(*f)).collect();
+            frames.sort_by_key(|f| (*f < base, f.abs_diff(base)));
+            frames
+        };
+        let prompted: Vec<Vec<i64>> = objects.iter().map(|o| prompted(*o)).collect();
+        let mut prepared = Prepared::new(base, &prompted);
         let mut by_object: Vec<Vec<(i64, effectcraft_segment::Prompt)>> = vec![];
-        for &obj in &objects {
+        for (&obj, frames) in objects.iter().zip(prompted) {
             let mut prompts = vec![];
             let mut carried: Option<(i64, Arc<FrameSeg>)> = None;
-            // from the base outwards on each side, so each carry goes on from the one before
-            let mut frames: Vec<i64> = self.data.stroke_frames().into_iter().filter(|f| self.data.in_span(*f)).collect();
-            frames.sort_by_key(|f| (*f < base, f.abs_diff(base)));
+            prepared.next_object();
             for f in frames {
                 let strokes = self.data.strokes_of(f, obj);
-                if !strokes.iter().any(|s| s.kind == StrokeKind::Fg) {
-                    continue;
-                }
+                // the carry reads every frame on its way to `f`
+                let mut frame = |g: i64| {
+                    progress(prepared.at(g));
+                    frame(g)
+                };
                 let own = if several {
                     // a later correction frame carries on from the one before it (only the last can be on its way)
                     let lookup = |g| self.object_seg(g, obj).or_else(|| carried.as_ref().filter(|(k, _)| *k == g).map(|(_, s)| s.clone()));
-                    let own = self.carry(f, Some(obj), &mut *frame, cancel, &lookup, &mut |_, _| Some(()));
+                    let own = self.carry(f, Some(obj), &mut frame, cancel, &lookup, &mut |_, _| Some(()));
                     carried = own.clone().map(|s| (f, s));
                     own
                 } else {
-                    self.ensure(f, &mut *frame, cancel)
+                    self.ensure(f, &mut frame, cancel)
                 };
                 let matte = match own {
                     Some(own) => own,
@@ -749,6 +819,7 @@ impl Chain {
                         None => return Err(format!("cannot read Roto Brush prompt frame {f}")),
                     },
                 };
+                progress(prepared.at(f));
                 let p = rb::tracker_prompt_boxed(&strokes, self.opts.scale, &matte);
                 if p.points.iter().any(|(_, fg)| *fg) {
                     prompts.push((f, p));
@@ -777,7 +848,7 @@ impl Chain {
         let mut summary = TrackSummary::default();
         // A frame is finished when every object has reported it (the objects' mattes are united).
         let mut pending = pending::PendingMasks::new(objects.len(), max_pending_bytes);
-        let finish = |g: i64, parts: Vec<Option<effectcraft_segment::TrackedFrame>>, summary: &mut TrackSummary, progress: &mut dyn FnMut(usize)| {
+        let finish = |g: i64, parts: Vec<Option<effectcraft_segment::TrackedFrame>>, summary: &mut TrackSummary, progress: &mut dyn FnMut(TrackProgress)| {
             if !wanted.is_none_or(|w| w.contains(&g)) {
                 return;
             }
@@ -813,17 +884,19 @@ impl Chain {
             summary.frames += 1;
             summary.occluded += usize::from(occluded);
             summary.min_confidence = if summary.frames == 1 { confidence } else { summary.min_confidence.min(confidence) };
-            progress(summary.frames);
+            progress(TrackProgress::Tracked(summary.frames));
         };
         let pending_failed = std::cell::Cell::new(false);
         let mut pending_error = None;
-        let result = tracker.track(
+        let progress = std::cell::RefCell::new(progress);
+        let result = tracker.track_reporting(
             &req,
             &mut |g| {
                 let img = (frame.borrow_mut())(g)?;
                 Some(Arc::new(ClipFrame { rgb: rb::rgb_of(&img), w: img.width as usize, h: img.height as usize }))
             },
             &|| cancel() || pending_failed.get(),
+            &mut |done, total| (progress.borrow_mut())(TrackProgress::Preparing(Preparing { step: 2, done, total })),
             &mut |o, g, t| {
                 // A tracker that reports object-by-object can otherwise retain a full clip of
                 // probability maps. Stop buffering immediately, even if it ignores cancellation.
@@ -831,7 +904,7 @@ impl Chain {
                     return;
                 }
                 match pending.insert(o, g, t) {
-                    Ok(Some(parts)) => finish(g, parts, &mut summary, progress),
+                    Ok(Some(parts)) => finish(g, parts, &mut summary, &mut **progress.borrow_mut()),
                     Ok(None) => {}
                     Err(e) => {
                         pending_error = Some(e);
@@ -846,7 +919,7 @@ impl Chain {
         result?;
         // frames some object never reported (it was not followed there): united from the rest
         for (g, parts) in pending.into_incomplete() {
-            finish(g, parts, &mut summary, progress);
+            finish(g, parts, &mut summary, &mut **progress.borrow_mut());
         }
         Ok(Some(summary))
     }
@@ -1513,6 +1586,18 @@ mod tests {
             }
             Ok(())
         }
+
+        fn track_reporting(
+            &self,
+            req: &effectcraft_segment::TrackRequest,
+            frames: &mut dyn FnMut(i64) -> Option<Arc<ClipFrame>>,
+            cancel: &dyn Fn() -> bool,
+            preparing: &mut dyn FnMut(usize, usize),
+            out: &mut dyn FnMut(usize, i64, effectcraft_segment::TrackedFrame),
+        ) -> effectcraft_segment::Result<()> {
+            preparing(1, 2);
+            self.track(req, frames, cancel, out)
+        }
     }
 
     /// The ordering SAM 2 uses when objects are first prompted on different frames: each object
@@ -1846,7 +1931,12 @@ mod tests {
         let mut get = |f: i64| Some(Arc::new(frame(f as f64 / 25.0)));
         let mut completed = 0;
         // Each map takes 32,000 bytes; two incomplete frames exceed this small test budget.
-        let error = chain.track_with_pending_limit(None, &mut get, &|| false, &mut |n| completed = n, 64_000).unwrap_err();
+        let mut report = |p| {
+            if let TrackProgress::Tracked(n) = p {
+                completed = n;
+            }
+        };
+        let error = chain.track_with_pending_limit(None, &mut get, &|| false, &mut report, 64_000).unwrap_err();
         assert!(error.contains("pending object masks") && error.contains("memory budget"), "{error}");
         assert!(fake.cancelled.load(Relaxed), "the model must see cancellation before allocating the rest of the clip");
         assert_eq!(fake.emitted.load(Relaxed), 2);
@@ -2002,10 +2092,55 @@ mod tests {
         let mut get = |f: i64| Some(Arc::new(frame(f as f64 / 25.0)));
         let forward: Vec<i64> = (12..=24).collect();
         let mut last = 0;
-        let summary = chain.track_frames(Some(&forward), &mut get, &|| false, &mut |n| last = n).unwrap().unwrap();
+        let mut report = |p| {
+            if let TrackProgress::Tracked(n) = p {
+                last = n;
+            }
+        };
+        let summary = chain.track_frames(Some(&forward), &mut get, &|| false, &mut report).unwrap().unwrap();
         assert_eq!((summary.frames, last), (forward.len(), forward.len()), "progress never exceeds the frames asked for");
         let _ = chain.ensure(5, &mut get, &|| false);
         assert!(tracks_of(&chain).is_none_or(|t| t.frames.keys().all(|f| *f >= 12)), "earlier frames were not tracked");
+    }
+
+    /// Before the tracker starts, the mattes for the prompts are carried through every frame out to the last stroked
+    /// one, which takes minutes on a long clip: it reports as it goes, also between two stroked frames far apart.
+    #[test]
+    fn preparing_the_prompts_reports_each_frame_on_the_way() {
+        let stroke = |frame, x: f64, object| Stroke { kind: StrokeKind::Fg, frame, radius: 3.0, points: vec![[x, 40.0]], object };
+        // one object stroked on both sides of the base, and two objects of which the second is stroked on one side only
+        let one = vec![stroke(10, 60.0, 0), stroke(22, 84.0, 0), stroke(4, 48.0, 0)];
+        let two = vec![stroke(10, 60.0, 0), stroke(20, 80.0, 0), stroke(10, 12.0, 1), stroke(3, 12.0, 1)];
+        for (name, strokes) in [("one", one), ("two", two)] {
+            let mut d = RotoData::default();
+            for s in strokes {
+                d.add(s, 12, [0, 24]);
+            }
+            let mut params = params_with(&d);
+            params.values.insert(INPUT_KEY.into(), Value::Str(format!("prepare-progress-{name}")));
+            let mut chain = Chain::new(&params, [100.0, 80.0], 25.0, 1.0);
+            chain.model = Some(Arc::new(TwoObjects(Default::default())));
+            let mut seen = vec![];
+            chain.track(&mut |f| Some(Arc::new(frame(f as f64 / 25.0))), &|| false, &mut |p| seen.push(p)).unwrap();
+            let first_tracked = seen.iter().position(|p| matches!(p, TrackProgress::Tracked(_))).expect("the tracker ran");
+            let (preparing, tracked) = seen.split_at(first_tracked);
+            assert!(tracked.iter().all(|p| matches!(p, TrackProgress::Tracked(_))), "{name}: preparing ends when tracking starts");
+            let steps: Vec<(u8, usize, usize)> = preparing
+                .iter()
+                .filter_map(|p| match p {
+                    TrackProgress::Preparing(p) => Some((p.step, p.done, p.total)),
+                    TrackProgress::Tracked(_) => None,
+                })
+                .collect();
+            let (carried, prompting) = steps.split_at(steps.iter().position(|s| s.0 == 2).expect("the tracker's own preparation is passed on"));
+            assert!(prompting.iter().all(|s| s.0 == 2), "{name}: the steps follow each other: {steps:?}");
+            let steps: Vec<(usize, usize)> = carried.iter().map(|s| (s.1, s.2)).collect();
+            let total = steps[0].1;
+            assert!(steps.iter().all(|s| s.1 == total), "{name}: the total is known from the start: {steps:?}");
+            assert_eq!(steps.last().unwrap().0, total, "{name}: it ends complete: {steps:?}");
+            // it never goes back, and a second object only ever skips ahead to its own first stroke
+            assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0 && w[1].0 <= w[0].0 + 1), "{name}: one frame at a time: {steps:?}");
+        }
     }
 
     #[test]
@@ -2084,7 +2219,12 @@ mod tests {
             Some(Arc::new(img))
         };
         let mut seen = 0;
-        let summary = chain.track(&mut get, &|| false, &mut |n| seen = n).unwrap().unwrap();
+        let mut report = |p| {
+            if let TrackProgress::Tracked(n) = p {
+                seen = n;
+            }
+        };
+        let summary = chain.track(&mut get, &|| false, &mut report).unwrap().unwrap();
         // one request for both objects; object 0 has its foreground and background prompt on the frame, object 1 its own
         assert_eq!(fake.0.lock().unwrap().len(), 1);
         assert_eq!(fake.0.lock().unwrap()[0], vec![1, 1]);

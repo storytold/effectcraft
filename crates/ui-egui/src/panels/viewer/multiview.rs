@@ -322,7 +322,7 @@ mod tests {
     /// frames: they lost them on every frame, and in a full cache each landed frame went at once.
     #[test]
     fn a_viewer_in_a_floating_window_keeps_its_side_panes_frames() {
-        use crate::frames::{FrameKey, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob};
+        use crate::frames::{FrameKey, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels};
         /// A frame renderer that hands every frame back at once.
         struct Lands;
         impl RemoteFrames for Lands {
@@ -330,7 +330,7 @@ mod tests {
                 1
             }
             fn start(&self, _: RemoteJob, done: RemoteDone) {
-                done(Ok(RemoteFrame { width: 2, height: 2, rgba: vec![0; 16], ms: 0.0 }));
+                done(Ok(RemoteFrame { width: 2, height: 2, pixels: RemotePixels::Rgba8(vec![0; 16]), ms: 0.0 }));
             }
         }
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
