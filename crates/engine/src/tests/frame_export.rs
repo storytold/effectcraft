@@ -372,8 +372,8 @@ fn proexr_writes_the_output_spaces_chromaticities() {
 
 #[test]
 fn queued_save_frame_ignores_the_template_frame_rate_override() {
-    use effectcraft_time::FrameRate;
     use effectcraft_project::render_templates::{TemplateKind, TemplateSlot};
+    use effectcraft_time::FrameRate;
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Comp", "width": 32, "height": 32, "frameRate": 24, "duration": 1})).unwrap();
     let mut project = (*s.project).clone();
