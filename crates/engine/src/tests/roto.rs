@@ -452,7 +452,8 @@ fn propagate_retries_a_frame_read_that_fails_with_an_io_error() {
     // The read recovers only after the tracker gave up on it: the classic engine finishes the run.
     let (ok, tracked, said) = run("network-gone.mov", 4);
     assert!(ok && !tracked, "{said:?}");
-    assert!(said.iter().any(|(m, _)| m.contains("frame 2 could not be read") && m.contains("os error 59")), "the job did not say what failed: {said:?}");
+    let named = |(m, error): &(String, bool)| m.contains("frame 2 could not be read") && m.contains("os error 59") && !error;
+    assert!(said.iter().any(named), "the job did not say what failed, or called a finished run an error: {said:?}");
 }
 
 /// Wait for the running job and take its result: its worker is joined, then polled, as each frame

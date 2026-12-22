@@ -620,6 +620,8 @@ impl<'a> FrameSource<'a> {
     /// drive that drops out for a moment) is tried again after each of [`READ_RETRY_WAITS`]. When
     /// the last try fails too, `unread` says which frame it was and why.
     fn get_retrying(&mut self, f: i64, cancel: &dyn Fn() -> bool, unread: &mut Option<String>) -> Option<Arc<Image>> {
+        // An error an earlier read left (the viewer's, say) is not this frame's.
+        self.take_read_error();
         let mut waits = READ_RETRY_WAITS.iter();
         loop {
             if let Some(img) = self.get(f) {
@@ -1095,7 +1097,8 @@ impl Session {
                 if let Some(note) = &st.tracker_note {
                     msg = format!("{msg} ({note})");
                 }
-                self.events.push(Event::Toast { message: msg, error: st.tracker_note.is_some() });
+                // (not an error, even with a note: the run finished, and a worker reads an error as a failed job)
+                self.events.push(Event::Toast { message: msg, error: false });
                 // Rendered frames depend on the cache: redraw.
                 self.bump();
             }

@@ -1249,7 +1249,13 @@ impl MediaPool {
             // (a movie's failure is logged once per file and clock, when it is recorded)
             Err(e) => {
                 if matches!(e, MediaError::Io(_)) {
-                    lock(&self.inner.sources).findings.read_errors.insert(footage.path.clone(), e.to_string());
+                    let findings = &mut lock(&self.inner.sources).findings;
+                    // (a movie its last open refused also ends here, as "cannot open": reading it
+                    // again won't help)
+                    let refused = findings.problems[usize::from(footage.mpeg_picture_clock)].get(footage.path.as_str()).is_some_and(|p| p.open.is_some());
+                    if !refused {
+                        findings.read_errors.insert(footage.path.clone(), e.to_string());
+                    }
                 }
                 if !lock(&self.inner.sources).findings.problems[usize::from(footage.mpeg_picture_clock)].contains_key(footage.path.as_str()) {
                     log::warn!("media: frame of {} at {:?}: {e}", footage.path, t);
@@ -4044,7 +4050,7 @@ mod tests {
     }
 
     /// #5145: a frame read that failed with an I/O error hands the error over once, and the next
-    /// read tries the file again; a decode error is no reason to try again.
+    /// read tries the file again; a decode error or a refused movie is no reason to try again.
     #[test]
     fn an_io_error_is_handed_over_once_and_the_frame_reads_again() {
         let pool = MediaPool::new();
@@ -4059,6 +4065,12 @@ mod tests {
         assert_eq!(pool.take_read_error(&f), None);
         *lock(&pool.inner.gate) = None;
         assert!(read().is_some());
+        // A movie that opening refused fails its reads as "cannot open".
+        let refused = plate(&pool, "/share/refused.exr");
+        lock(&pool.inner.sources).findings.failed(&refused.path.as_str().into(), Work::Open, refused.mpeg_picture_clock, "not supported".into());
+        gate(&pool, 0, || Some(Err(MediaError::Io("cannot open".into()))));
+        assert!(FootageSource::frame(&pool, ItemId(2), &refused, Tick::ZERO).is_none());
+        assert_eq!(pool.take_read_error(&refused), None);
     }
 
     /// #3270 review: a request made after a file was forgotten (it changed on disk) while its
