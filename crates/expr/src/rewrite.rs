@@ -1338,6 +1338,14 @@ mod tests {
         assert_eq!(n(&rewrite("2 ** 3 * 2")), n("__mul(2 ** 3,  2)"));
     }
 
+    #[test]
+    fn yield_is_a_name_outside_a_generator() {
+        assert_eq!(n(&rewrite("x += yield\n+ y")), n("x = __add(x, (__add(yield,\ny)))"));
+        assert_eq!(n(&rewrite("function* g() { h = () => { x += yield\n.p } }")), n("function* g() { h = () => { x = __add(x, (yield\n.p)) } }"));
+        assert_eq!(n(&rewrite("function* g() {} x += yield\n[0]")), n("function* g() {} x = __add(x, (yield\n[0]))"));
+        assert_eq!(n(&rewrite("o = { *g() { x += yield\n[0] } }")), n("o = { *g() { x = __add(x, (yield));\n[0] } }"));
+    }
+
     /// The right side of a compound assignment ends where JavaScript ends it, not at every line
     /// break: a line that starts with an operator, a `.`, a `(` or a `[` continues it.
     #[test]
@@ -1371,11 +1379,6 @@ mod tests {
         assert_eq!(n(&rewrite("x += a\n`b`")), n("x = __add(x, (a\n`b`))"));
         assert_eq!(n(&rewrite("c ? x += d ? yield\n: 1 : 2")), n("c ? x = __add(x, (d ? yield\n: 1)) : 2"));
         assert_eq!(n(&rewrite("c ? x += yield\n: y")), n("c ? x = __add(x, (yield))\n: y"));
-        // Outside a generator `yield` is a name.
-        assert_eq!(n(&rewrite("x += yield\n+ y")), n("x = __add(x, (__add(yield,\ny)))"));
-        assert_eq!(n(&rewrite("function* g() { h = () => { x += yield\n.p } }")), n("function* g() { h = () => { x = __add(x, (yield\n.p)) } }"));
-        assert_eq!(n(&rewrite("function* g() {} x += yield\n[0]")), n("function* g() {} x = __add(x, (yield\n[0]))"));
-        assert_eq!(n(&rewrite("o = { *g() { x += yield\n[0] } }")), n("o = { *g() { x = __add(x, (yield));\n[0] } }"));
         assert_eq!(n(&rewrite("x += class {}\n-y; 7")), n("x = __add(x, (__sub(class {},\ny))); 7"));
         assert_eq!(n(&rewrite("x += a\n(2)")), n("x = __add(x, (a\n(2)))"));
         assert_eq!(n(&rewrite("x += ++\ni")), n("x = __add(x, (++\ni))"));
