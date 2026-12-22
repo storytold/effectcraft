@@ -36,8 +36,10 @@ pub mod rewrite;
 mod runtime;
 mod sample;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use effectcraft_keyframe::Value;
-use effectcraft_project::{ItemId, Layer, LayerId, Project, Property};
+use effectcraft_project::{ItemId, Layer, LayerId, Project, Property, Uid};
 use effectcraft_render::{EvalCtx, ExprHost};
 use effectcraft_time::Tick;
 
@@ -88,6 +90,13 @@ impl ExprHost for Expressions {
         }
     }
 
+    fn reads(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> bool {
+        let watch = Watch { watched, read: AtomicBool::new(false) };
+        // Its own value and errors don't matter, only what it asks for on the way.
+        let _ = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
+        watch.read.into_inner()
+    }
+
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
         let Some(e) = prop.expr.as_ref().filter(|_| prop.has_expression()) else {
             let v = prop.value_at(layer.layer_time(ctx.time)).components();
@@ -110,6 +119,24 @@ impl ExprHost for Expressions {
         match r {
             [Some(a), Some(b), Some(c)] if a.is_finite() && b.is_finite() && c.is_finite() => Ok([a, b, c]),
             _ => Err("Error: expression selector amount must be a number or an array of numbers".into()),
+        }
+    }
+}
+
+/// [`Expressions`] that notes when the expression of the property `watched` is evaluated.
+struct Watch {
+    watched: Uid,
+    read: AtomicBool,
+}
+
+impl ExprHost for Watch {
+    fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
+        if prop.uid == self.watched {
+            self.read.store(true, Ordering::Relaxed);
+        }
+        match &prop.expr {
+            Some(e) => evaluate(self, ctx, layer, prop, value, &e.text),
+            None => Ok(value.clone()),
         }
     }
 }

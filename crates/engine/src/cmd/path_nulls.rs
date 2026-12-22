@@ -28,8 +28,8 @@
 
 use effectcraft_effects::puppet::PinKind;
 use effectcraft_geom::{Mat3, vec2};
-use effectcraft_keyframe::{ShapePath, Value as KV};
-use effectcraft_project::{Comp, ItemId, Layer, LayerId, Node, PropGroup, Uid};
+use effectcraft_keyframe::Value as KV;
+use effectcraft_project::{Comp, Expression, ItemId, Layer, LayerId, Node, PropGroup, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -189,70 +189,47 @@ const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "sk
 /// Whether a transform of the shape groups `uid` lies in reads the path itself. Points Follow Nulls
 /// makes the path read those transforms, so such a transform and the path would read each other:
 /// the runtime stops the cycle by giving each the other's keyframed value, and the path would
-/// disagree with what is drawn. Found as the runtime sees it: the path is made a plain value
-/// (without its keys and expression), changed in every part, and the transforms with expressions
-/// are evaluated for each at the layer's frames; one that changes reads the path. Without an
-/// expression engine nothing reads anything.
-/// Known limit: this is about the project as it is. An expression that reads the path only once
-/// another value changes is found no more than one written later. Of a layer longer than
-/// [`CYCLE_FRAMES`] frames, that many are looked at, spread evenly.
-fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, path: &ShapePath) -> bool {
-    if s.expr.is_none() {
-        return false;
-    }
-    let Some(comp) = s.project.comp(cid) else { return false };
+/// disagree with what is drawn. The expression engine tells: the path gets an expression on a copy
+/// of the project, and the transforms are evaluated to see whether they ask for it, whatever they
+/// make of it. Without an expression engine nothing reads anything.
+/// Known limit: a read that depends on the time is found at the frames looked at (the current one,
+/// then the layer's until [`CYCLE_TIME`] is up), and one that depends on a value changed later is
+/// found no more than an expression written later.
+fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> bool {
+    let Some(expr) = s.expr.as_deref() else { return false };
+    let mut trial = (*s.project).clone();
+    let Some(path) = trial.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_mut(uid)) else { return false };
+    path.expr = Some(Expression { text: "value".into(), enabled: true });
+    let Some(comp) = trial.comp(cid) else { return false };
     let Some(layer) = comp.layer(lid) else { return false };
     let groups = enclosing_groups(layer, uid);
     let inputs = groups.iter().filter_map(|g| g.sub("transform")).flat_map(|tr| MATRIX_INPUTS.iter().filter_map(|id| tr.get(id)));
-    let driven: Vec<Uid> = inputs.filter(|pr| pr.has_expression()).map(|pr| pr.uid).collect();
+    let driven: Vec<_> = inputs.filter(|pr| pr.has_expression()).collect();
     if driven.is_empty() {
         return false;
     }
-    // Each point moves by an amount of its own, so what an expression makes of two of them (their
-    // distance) changes as well.
-    let mut changed = path.clone();
-    for (k, points) in [&mut changed.vertices, &mut changed.in_tangents, &mut changed.out_tangents].into_iter().enumerate() {
-        for (i, p) in points.iter_mut().enumerate() {
-            let n = (3 * i + k + 1) as f64;
-            *p = [p[0] + 13.0 + n * n * 0.37, p[1] - 7.0 - n * n * 0.61];
-        }
-    }
-    changed.closed = !changed.closed;
-    let with = |shape: ShapePath| -> Option<effectcraft_project::Project> {
-        let mut project = (*s.project).clone();
-        let pr = project.comp_mut(cid)?.layer_mut(lid)?.props.find_mut(uid)?;
-        (pr.expr, pr.keys, pr.value) = (None, vec![], KV::Path(shape));
-        Some(project)
-    };
-    let (Some(before), Some(after)) = (with(path.clone()), with(changed)) else { return false };
-    let values = |project: &effectcraft_project::Project, time: Tick| -> Option<Vec<f64>> {
-        let comp = project.comp(cid)?;
-        let layer = comp.layer(lid)?;
+    let read_at = |time: Tick| {
         let ctx = effectcraft_render::EvalCtx {
-            project,
+            project: &trial,
             comp_id: cid,
             comp,
             time,
-            expr: s.expr.as_deref(),
+            expr: Some(expr),
             footage: Some(s.footage.as_ref()),
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
         };
-        Some(driven.iter().filter_map(|u| layer.props.find(*u)).flat_map(|pr| ctx.value(layer, pr).components()).collect())
-    };
-    let reads_at = |time: Tick| match (values(&before, time), values(&after, time)) {
-        (Some(a), Some(b)) => a.len() != b.len() || a.iter().zip(&b).any(|(p, q)| (p - q).abs() > 1e-9 * (1.0 + p.abs())),
-        _ => false,
+        driven.iter().any(|pr| expr.reads(&ctx, layer, pr, uid))
     };
     let (first, step) = (layer.in_point.max(Tick::ZERO), comp.frame_duration());
     let frames = ((layer.out_point.min(comp.duration) - first).0 / step.0.max(1)).max(0);
-    let stride = (frames / CYCLE_FRAMES).max(1);
-    reads_at(s.time_of(cid)) || (0..frames).step_by(stride as usize).any(|n| reads_at(Tick(first.0 + n * step.0)))
+    let started = web_time::Instant::now();
+    read_at(s.time_of(cid)) || (0..frames).take_while(|_| started.elapsed() < CYCLE_TIME).any(|n| read_at(Tick(first.0 + n * step.0)))
 }
 
-/// How many of a layer's frames [`groups_read_the_path`] looks at, at most twice this.
-const CYCLE_FRAMES: i64 = 3000;
+/// How long [`groups_read_the_path`] goes on with another frame.
+const CYCLE_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The shape groups `uid` lies in, outermost first: their transforms carry it into layer space, as
 /// in `effectcraft_render::shapes::item_matrix`. Empty for a mask.
@@ -456,7 +433,7 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_inverse(&pi.group_m) {
         return Err(bad(C, "the groups of that path flatten it (their transform has no inverse): change their scale, skew or rotation first"));
     }
-    if pi.own_groups.is_some() && groups_read_the_path(s, cid, lid, uid, &pi.path) {
+    if pi.own_groups.is_some() && groups_read_the_path(s, cid, lid, uid) {
         return Err(bad(C, "a transform of a group of that path reads the path itself: the path and the group would read each other"));
     }
     let nulls = super::app_more::grouped(s, "Points Follow Nulls", |s| {

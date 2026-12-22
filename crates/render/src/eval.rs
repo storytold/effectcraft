@@ -7,13 +7,18 @@ use std::borrow::Cow;
 
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec2, vec3};
 use effectcraft_keyframe::{Value, evaluate, evaluate_orientation};
-use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property};
+use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
 
 /// Expression evaluation hook (implemented by `effectcraft-expr`).
 pub trait ExprHost: Send + Sync {
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
+    /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) evaluates the one of
+    /// the property `watched`, by itself or through other expressions.
+    fn reads(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> bool {
+        false
+    }
     /// Evaluate a text Expression Selector's Amount expression (on `prop`) for one unit:
     /// `textIndex` (1-based), `textTotal` and `selectorValue` (percent, per dimension) are
     /// defined. Returns the amount in percent per dimension.
