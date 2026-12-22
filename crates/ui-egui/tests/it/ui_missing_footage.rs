@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_engine::project::{Footage, FootageKind, ItemKind};
 use effectcraft_engine::{FsServices, Services, Session};
+use effectcraft_ui_egui::dock::PanelKind;
+use effectcraft_ui_egui::state::Tool;
 use effectcraft_ui_egui::{Dialog, DialogDone, EffectcraftApp};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
@@ -614,6 +616,77 @@ fn the_window_waits_for_an_open_menu_or_list() {
     }
 }
 
+/// The same for a popup that is neither a menu nor a list: `open_it` opens it, and the automation target `part` is there
+/// only while it is open.
+fn waits_for_a_popup(part: &str, open_it: impl Fn(&mut Harness<'_, EffectcraftApp>)) {
+    let (_dir, path) = unplugged_with(|s, _| {
+        s.execute("layer.newText", json!({"text": "Title"})).unwrap();
+    });
+    let disk = Disk::new(true);
+    let mut h = open_on(&path, &disk);
+    open_it(&mut h);
+    h.run_steps(3);
+    let open = |h: &Harness<'_, EffectcraftApp>| h.state().auto.find(part).is_some();
+    assert!(open(&h), "setup: the popup is open");
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1);
+    assert!(!showing(&h), "no window over the popup");
+    h.key_press(Key::Escape);
+    assert!(wait_for(&mut h, 10, showing), "closed: the window opens");
+    h.run_steps(5);
+    assert!(showing(&h) && !open(&h), "the Escape closed the popup and did not dismiss the window");
+}
+
+#[test]
+fn the_window_waits_for_open_fill_and_stroke_options() {
+    for key in ["fill", "stroke"] {
+        waits_for_a_popup(&format!("header.{key}Options.radial"), |h| {
+            h.state_mut().ui.tool = Tool::Ellipse;
+            h.run_steps(2);
+            click(h, &format!("header.{key}Options"));
+        });
+    }
+}
+
+#[test]
+fn the_window_waits_for_the_open_opentype_popup() {
+    waits_for_a_popup("character.opentype.swash", |h| {
+        let app = h.state_mut();
+        let text = app.session.active_comp().unwrap().layers.iter().find(|l| l.name == "Title").unwrap().id;
+        app.session.state.selected_layers = vec![text];
+        app.show_panel(PanelKind::Character);
+        app.toggle_maximize(PanelKind::Character);
+        h.run_steps(4);
+        click(h, "character.opentype");
+    });
+}
+
+#[test]
+fn the_window_waits_for_the_open_mini_flowchart() {
+    waits_for_a_popup("flowchart.mini.focus", |h| {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &egui::Context::default(), "comp.miniFlowchart", json!({})).unwrap();
+    });
+}
+
+/// A popup left open in a panel that is no longer drawn is not in the way.
+#[test]
+fn an_options_popup_that_is_not_drawn_does_not_hold_the_window_back() {
+    let (_dir, path) = unplugged();
+    let disk = Disk::new(true);
+    let mut h = open_on(&path, &disk);
+    h.state_mut().ui.tool = Tool::Ellipse;
+    h.run_steps(2);
+    click(&mut h, "header.fillOptions");
+    assert!(h.state().auto.find("header.fillOptions.radial").is_some(), "setup: Fill Options is open");
+    h.state_mut().ui.tool = Tool::Selection;
+    h.run_steps(2);
+    assert!(h.state().auto.find("header.fillOptions.radial").is_none(), "setup: the toolbar no longer shows it");
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, showing), "the window opens");
+}
+
 /// The same for a colour picker, whose colour an Escape meant for the window would take back.
 #[test]
 fn the_window_waits_for_an_open_colour_picker() {
@@ -638,8 +711,8 @@ fn the_window_waits_for_an_open_colour_picker() {
     let colour =
         |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find(uid).unwrap().value.as_color();
     h.state_mut().session.state.selected_layers = vec![LayerId(layer)];
-    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::EffectControls);
-    h.state_mut().toggle_maximize(effectcraft_ui_egui::dock::PanelKind::EffectControls);
+    h.state_mut().show_panel(PanelKind::EffectControls);
+    h.state_mut().toggle_maximize(PanelKind::EffectControls);
     h.run_steps(4);
     let before = colour(&h);
     click(&mut h, &format!("effectControls.prop.{uid}.value"));

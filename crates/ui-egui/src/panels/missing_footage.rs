@@ -47,8 +47,8 @@ pub(crate) enum InUse {
     No,
     /// A text field has the keyboard.
     Typing,
-    /// A menu, a popup list or a colour picker is open, a mouse button is down or was just released, or Escape was
-    /// just pressed.
+    /// A menu or a popup (a list, a colour picker, tool options, the Mini-Flowchart) is open, a mouse button is down or
+    /// was just released, or Escape was just pressed.
     Holding,
 }
 
@@ -58,6 +58,7 @@ pub(crate) fn in_use(ctx: &egui::Context) -> InUse {
     let popup = egui::Popup::is_any_open(ctx)
         || crate::menu_keys::active(ctx)
         || crate::widgets::popup_list_drawn(ctx)
+        || crate::widgets::options_popup_drawn(ctx)
         || crate::color_picker::drawn(ctx)
         || ctx.data(|d| d.get_temp::<super::OpenPanelMenu>(egui::Id::unique("panel-menu"))).is_some();
     // An Escape that ended the typing or closed a menu would dismiss the window in the same pass.

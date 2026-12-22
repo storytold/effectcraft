@@ -697,6 +697,7 @@ fn paint_options_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, shape_layers
             }
         });
     });
+    widgets::note_options_popup(ui.ctx());
     // The blend modes in the Layer ▸ Blending Mode menu's groups, over the options.
     let modes: Vec<String> =
         BlendMode::ALL.iter().flat_map(|m| std::iter::once(m.label().to_string()).chain(m.ends_group().then(|| "-".to_string()))).collect();

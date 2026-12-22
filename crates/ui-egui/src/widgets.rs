@@ -1215,6 +1215,23 @@ pub(crate) fn popup_list_drawn(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp(popup_list_pass_id())) == Some(ctx.cumulative_pass_nr())
 }
 
+/// Note that a popup which is neither a menu nor a [`popup_list`] (tool options, the Mini-Flowchart) is drawn in this
+/// pass. Unlike [`note_open_popup_list`] this holds no app shortcuts back.
+pub(crate) fn note_options_popup(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(options_popup_pass_id(), pass));
+}
+
+/// The pass a popup was last noted in by [`note_options_popup`].
+fn options_popup_pass_id() -> egui::Id {
+    egui::Id::unique("options-popup-pass")
+}
+
+/// Whether the running pass of this window drew a popup noted by [`note_options_popup`].
+pub(crate) fn options_popup_drawn(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(options_popup_pass_id())) == Some(ctx.cumulative_pass_nr())
+}
+
 /// Whether a menu, context menu or popup list is open, or the menu bar has the keyboard (as of
 /// the last frame): the app's keyboard shortcuts wait until it closes (#279).
 pub fn any_menu_open(ctx: &egui::Context) -> bool {
