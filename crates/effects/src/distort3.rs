@@ -901,7 +901,8 @@ fn upscale(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if !bilinear_alpha {
             return p;
         }
-        let a = img.sample_bilinear_clamped(x, y)[3];
+        // (Reduce Noise's blur leaves transparent pixels a rounding below zero)
+        let a = img.sample_bilinear_clamped(x, y)[3].max(0.0);
         let k = if p[3] > 1e-6 { a / p[3] } else { 0.0 };
         [p[0] * k, p[1] * k, p[2] * k, a]
     };
