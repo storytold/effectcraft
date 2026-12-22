@@ -908,8 +908,16 @@ fn a_click_on_a_ring_or_a_scale_handle_keeps_the_selection() {
         h.state_mut().ui.viewer.zoom = Some(1.0);
         settle(&mut h);
         let at = centre(&h, &format!("viewer.gizmo.{solid}.{part}"));
-        click_at(&mut h, at, Modifiers::NONE);
-        click_at(&mut h, at, Modifiers::NONE);
+        h.run_steps(40);
+        h.event(Event::PointerMoved(at));
+        h.step();
+        // Two clicks a frame apart make a double-click ([`click_at`] takes too long for that).
+        for _ in 0..2 {
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.input_mut().events.extend([button(true), button(false)]);
+            h.step();
+        }
+        h.run_steps(3);
         assert_eq!(h.state().session.active_comp_id().map(|c| c.0), Some(main), "{mode} {tool:?}: a double-click opens nothing");
         assert_eq!(selected(&h), [solid], "{mode} {tool:?}: over another layer");
         h.run_steps(40); // (no double-click)
