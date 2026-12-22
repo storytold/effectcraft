@@ -121,7 +121,8 @@ fn rows(app: &mut EffectcraftApp) -> Arc<[Row]> {
 }
 
 /// Open the window when it is due and nothing is in its way: its project's footage check, a search for the files or an
-/// import still running (an import can end with a question of its own, which is not asked over a dialog), another
+/// import still running (an import can end with a question of its own, which is not asked over a dialog), a command for
+/// the interface that is queued but not run yet (that question, when the import ended later in this pass), another
 /// dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its answer), or something its
 /// user is in the middle of ([`InUse`]) in the main window or in a panel's own OS window, which takes no input either
 /// while a dialog is up. A window whose project was replaced closes without a word.
@@ -148,6 +149,11 @@ pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
         || app.session.tasks.iter().any(|t| matches!(t.kind, "footageCheck" | "relink" | "import"))
         || app.session.state.text_edit.is_some()
     {
+        return;
+    }
+    if app.session.events.iter().any(|e| matches!(e, effectcraft_engine::Event::Frontend { .. })) {
+        // The next pass runs it.
+        ctx.request_repaint();
         return;
     }
     // A field left with the focus in a panel's window is not typed in once the main window has the keyboard.
@@ -305,5 +311,42 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         }
         Some(Answer::Close) => dismiss(app),
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effectcraft_engine::project::Footage;
+
+    /// The Progress panel applies a finished import while it is drawn, after the pass has handled its events: the import
+    /// is over, its question about unlabeled alpha is not asked yet.
+    #[test]
+    fn the_window_waits_for_a_question_queued_later_in_the_pass() {
+        let mut session = effectcraft_engine::Session { check_footage_on_open: true, ..Default::default() };
+        let project = Arc::make_mut(&mut session.project);
+        let still = |path: &str, missing| {
+            ItemKind::Footage(Footage { path: path.into(), kind: FootageKind::Still, width: 4, height: 4, has_video: true, missing, ..Default::default() })
+        };
+        project.add_item("Lost plate", Default::default(), None, still("/gone.png", true));
+        let matte = project.add_item("Matte", Default::default(), None, still("/matte.tga", false));
+        let mut app = EffectcraftApp::new(session);
+        let ctx = egui::Context::default();
+        app.handle_events(&ctx);
+        assert_eq!(app.dialog, None);
+        assert!(app.session.tasks.is_empty());
+
+        let params = json!({"item": matte.0, "reason": "unlabeledAlpha"});
+        app.session.events.push(effectcraft_engine::Event::Frontend { command: "file.interpretFootage".into(), params });
+        offer(&mut app, &ctx);
+        assert_eq!(app.dialog, None, "the question comes first");
+
+        app.handle_events(&ctx);
+        assert_eq!(app.dialog, Some(Dialog::Form), "the question is asked");
+        offer(&mut app, &ctx);
+        assert_eq!(app.dialog, Some(Dialog::Form));
+        app.dialog = None;
+        offer(&mut app, &ctx);
+        assert_eq!(app.dialog, Some(Dialog::MissingFootage), "answered: the window opens");
     }
 }
