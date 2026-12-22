@@ -198,8 +198,9 @@ const FAILED_FRAMES: usize = 3;
 /// path reads those transforms, so such a transform and the path would read each other: the runtime
 /// stops the cycle by giving each the other's keyframed value, and the path would disagree with
 /// what is drawn. The expression engine tells: the transforms are evaluated, with the nulls and the
-/// path's expression in place (an expression can count the layers), to see whether they ask for the
-/// path, whatever they make of it. Without an expression engine nothing reads anything.
+/// path's expression in place (an expression can count the layers), to see whether they need
+/// themselves through the path, whatever they make of it. A read of the path at another time, when
+/// the transform does not read it, is fine. Without an expression engine nothing reads anything.
 ///
 /// A read can depend on the time, so the frames of the layer are looked at, up to [`EVALUATIONS`].
 /// `None` when that did not reach every frame, or an expression stopped with an error on one, and no
@@ -229,7 +230,7 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
         };
         let mut read = Some(false);
         for pr in &driven {
-            match expr.reads(&ctx, layer, pr, uid) {
+            match expr.cycles_through(&ctx, layer, pr, uid) {
                 Some(false) => {}
                 Some(true) => return Some(true),
                 None => read = None,

@@ -529,6 +529,16 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
     let rig = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
     assert_eq!(rig["warnings"], json!([]));
 
+    // Nor is a read of the path at an earlier time, when the group doesn't read it. One that goes
+    // round at that time is.
+    for (earlier, cycle) in [("0", false), ("0.6", true)] {
+        let read = format!("content(1).content(1).path.points({earlier})[0][0]");
+        let (mut s, l, path) = group_driven_by(&format!("time > 0.5 ? [50 + {read} * 0, 10] : [50, 10]"));
+        let rig = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path}));
+        assert_eq!(rig.is_err(), cycle, "{earlier}: {rig:?}");
+        assert!(rig.is_err() || rig.unwrap()["warnings"] == json!([]), "{earlier}");
+    }
+
     let (mut s, l, path) = group_driven_by("[50 + time * 0, 10]");
     let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
     assert_eq!(nulls.len(), 3, "one null per vertex");
@@ -583,11 +593,16 @@ fn points_follow_nulls_says_when_a_group_could_not_be_checked() {
         } else {
             let rig = r.unwrap();
             assert!(rig["warnings"][0].as_str().unwrap().contains("not every frame"), "{position}");
-            // It is a whole rig: the path follows its nulls.
-            let (first, at) = (ids(&rig["nulls"])[0], drawn(&s, l)[0]);
-            let to = [at[0] + 7.0, at[1] - 3.0];
-            s.execute("prop.set", json!({"layer": first, "path": "transform/position", "value": to})).unwrap();
-            assert!(near(drawn(&s, l)[0], to), "{position}: {:?}, not {to:?}", drawn(&s, l)[0]);
+            // It is a whole rig: each null moves its own vertex.
+            let nulls = ids(&rig["nulls"]);
+            let mut points = drawn(&s, l);
+            assert_eq!((nulls.len(), points.len()), (3, 3), "{position}");
+            for (n, null) in nulls.iter().enumerate() {
+                points[n] = [points[n][0] + 7.0, points[n][1] - 3.0];
+                s.execute("prop.set", json!({"layer": *null, "path": "transform/position", "value": points[n]})).unwrap();
+                let now = drawn(&s, l);
+                assert!(now.iter().zip(&points).all(|(a, b)| near(*a, *b)), "{position}, null {n}: {now:?}, not {points:?}");
+            }
         }
     }
 }

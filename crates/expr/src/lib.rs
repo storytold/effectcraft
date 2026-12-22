@@ -90,12 +90,12 @@ impl ExprHost for Expressions {
         }
     }
 
-    fn reads(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
-        let watch = Watch { watched, read: AtomicBool::new(false), failed: AtomicBool::new(false) };
+    fn cycles_through(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
+        let watch = Watch { watched, cycle: AtomicBool::new(false), failed: AtomicBool::new(false) };
         // Its own value doesn't matter, only what it asks for on the way.
         let _ = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
-        let read = watch.read.into_inner();
-        (read || !watch.failed.into_inner()).then_some(read)
+        let cycle = watch.cycle.into_inner();
+        (cycle || !watch.failed.into_inner()).then_some(cycle)
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
@@ -130,11 +130,11 @@ fn text_selector(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Prope
     }
 }
 
-/// [`Expressions`] that notes when the expression of the property `watched` is evaluated, and when
+/// [`Expressions`] that notes when one needs its own value through the property `watched`, and when
 /// one stops with an error: who asked for that one gets its keyframed value and goes on.
 struct Watch {
     watched: Uid,
-    read: AtomicBool,
+    cycle: AtomicBool,
     failed: AtomicBool,
 }
 
@@ -147,9 +147,13 @@ impl Watch {
 
 impl ExprHost for Watch {
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
-        if prop.uid == self.watched {
-            self.read.store(true, Ordering::Relaxed);
-        }
+        let cycle = FRAMES.with(|f| {
+            let f = f.borrow();
+            let owners = || f.iter().filter_map(|fr| fr.owner.as_ref());
+            let mut since = owners().skip_while(|o| (o.comp, o.layer, o.uid, o.time) != (ctx.comp_id.0, layer.id.0, prop.uid, ctx.time));
+            since.any(|o| o.uid == self.watched)
+        });
+        self.cycle.fetch_or(cycle, Ordering::Relaxed);
         match &prop.expr {
             Some(e) => self.note(evaluate(self, ctx, layer, prop, value, &e.text)),
             None => Ok(value.clone()),

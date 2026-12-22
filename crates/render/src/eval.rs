@@ -14,10 +14,11 @@ use effectcraft_time::Tick;
 pub trait ExprHost: Send + Sync {
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
-    /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) evaluates the one of
-    /// the property `watched`, by itself or through other expressions. `None` when it did not, but one
-    /// of them stopped with an error (out of time, for one), or this host can't tell.
-    fn reads(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> Option<bool> {
+    /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) meets a cycle through
+    /// the one of the property `watched`: one that needs its own value at the same time, `watched`
+    /// or one that `watched` needs. `None` when it did not, but an expression on the way stopped with
+    /// an error (out of time, for one), or this host can't tell.
+    fn cycles_through(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> Option<bool> {
         None
     }
     /// Evaluate a text Expression Selector's Amount expression (on `prop`) for one unit:
