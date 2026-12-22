@@ -76,7 +76,10 @@ impl MediaSource {
         let MediaSource::Film(s) = self else { return None };
         let info = s.info();
         let sound = info.audio()?;
-        if !matches!(s.audio(0, 1, sound.sample_rate), Err(filmcraft_media::MediaError::Unsupported(_))) {
+        // A reader looks for a decoder at the first packet it reads. At the end of the file that is
+        // the last one. At the start there is none yet if the sound starts late.
+        let end = (info.duration.seconds() * f64::from(sound.sample_rate)) as i64;
+        if !matches!(s.audio(end, 1, sound.sample_rate), Err(filmcraft_media::MediaError::Unsupported(_))) {
             return None;
         }
         let codec = match sound.codec.trim_end_matches(" (unsupported)") {
