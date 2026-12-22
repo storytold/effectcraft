@@ -46,6 +46,7 @@ use effectcraft_gpu::{ChainCaller, DisplayFrame, FrameError, Gpu};
 use rayon::prelude::*;
 
 mod spill;
+pub(crate) use spill::poll as poll_spill;
 
 /// Comp identities (and the project snapshots behind them) the RAM preview keeps frames of.
 const MAX_KEEPERS: usize = 64;

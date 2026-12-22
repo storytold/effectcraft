@@ -313,6 +313,9 @@ impl EffectcraftApp {
         // The compositor exists before the first paint and while hidden (device-loss handling
         // must run there too).
         self.init_gpu(ctx, frame);
+        if let Some(gpu) = &self.gpu {
+            crate::frames::poll_spill(gpu, ctx);
+        }
         self.apply_gpu_failure(ctx);
         if self.gpu_failure_applied == Some(true) {
             self.close_after_device_loss(ctx);

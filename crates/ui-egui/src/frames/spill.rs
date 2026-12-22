@@ -17,6 +17,21 @@ pub(super) fn stats() -> serde_json::Value {
     })
 }
 
+/// Drive an unfinished copy from the app's tick. A hidden window paints nothing, so with idle
+/// workers no other call polls the device, and a copy left past the readback deadline retires
+/// the GPU preview. The worker takes the permit before it wakes the app for the finished frame,
+/// so that tick already sees the copy as pending.
+pub(crate) fn poll(gpu: &super::Gpu, ctx: &egui::Context) {
+    poll_while(BUSY.load(Ordering::Acquire), || gpu.poll(), ctx);
+}
+
+fn poll_while(pending: bool, poll: impl FnOnce(), ctx: &egui::Context) {
+    if pending {
+        poll();
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Slot {
     // At most one outstanding copy across preview caches. Invalidation clears
@@ -337,9 +352,10 @@ mod native {
             }
             drop(c);
             frames.worker().finish_key(FrameKey { frame: 12, ..key }, false, false, image, None, None, web_time::Instant::now());
-            gpu.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let ctx = egui::Context::default();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while BUSY.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                super::super::poll(&gpu, &ctx);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let Some(FrameImage::Cpu(img)) = frames.get(&key) else { panic!("missing evicted picture") };
@@ -347,6 +363,21 @@ mod native {
             let c = frames.cache.lock().unwrap();
             assert_eq!(c.bytes - c.gpu_bytes, rgba.len());
             assert!(c.gpu_bytes <= c.gpu_budget);
+        }
+
+        #[test]
+        fn a_pending_copy_is_polled_and_wakes_the_app_again() {
+            let ctx = egui::Context::default();
+            let delays = Arc::new(Mutex::new(Vec::new()));
+            let requested = delays.clone();
+            ctx.set_request_repaint_callback(move |info| requested.lock().unwrap().push(info.delay));
+            let mut polls = 0;
+            super::super::poll_while(false, || polls += 1, &ctx);
+            assert!(polls == 0 && delays.lock().unwrap().is_empty(), "nothing pending lets the app sleep");
+            super::super::poll_while(true, || polls += 1, &ctx);
+            assert_eq!(polls, 1);
+            // Well before the ten-second readback deadline.
+            assert!(delays.lock().unwrap().iter().any(|delay| *delay < std::time::Duration::from_secs(1)));
         }
 
         #[test]
