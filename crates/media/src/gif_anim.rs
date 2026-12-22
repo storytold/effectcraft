@@ -192,6 +192,17 @@ mod tests {
     }
 
     #[test]
+    fn refused_replacement_bytes_leave_the_pools_source_in_place() {
+        let bytes = gif(&[(RED, 5), (GREEN, 10)]);
+        let pool = MediaPool::new();
+        let (f, _) = pool.probe_and_add_bytes("a.gif", bytes.into(), false).unwrap();
+        assert_eq!(colour_at(&pool, &f, 0.01), [1.0, 0.0, 0.0]);
+        // A browser Store replacement the probe refuses must not displace what items play.
+        assert!(pool.probe_and_add_bytes("a.gif", std::sync::Arc::from(&b"not a gif"[..]), false).is_err());
+        assert_eq!(colour_at(&pool, &f, 0.01), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn an_animated_gif_is_a_movie_with_the_files_timing() {
         let bytes = gif(&[(RED, 5), (GREEN, 10), (BLUE, 5)]);
         let f = probe_bytes("a.gif", bytes.clone().into()).unwrap();
@@ -221,6 +232,32 @@ mod tests {
         bytes.extend([0x2c, 0, 0, 0, 0, 0x20, 0x4e, 0x20, 0x4e, 0, 2, 0]);
         let e = crate::gif_anim::Anim::load(&bytes).err().expect("refused").to_string();
         assert!(e.to_lowercase().contains("memory"), "{e}");
+    }
+
+    #[test]
+    fn gif_probe_and_playback_respect_text_control_scope() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = gif::Encoder::new(&mut bytes, 2, 2, &[255, 0, 0, 0, 0, 255]).unwrap();
+            for (index, delay, transparent) in [(0, 23, Some(0)), (1, 7, None)] {
+                let frame = gif::Frame { width: 2, height: 2, delay, transparent, buffer: vec![index; 4].into(), ..gif::Frame::default() };
+                encoder.write_frame(&frame).unwrap();
+            }
+        }
+        let offset = craft_gif::scan(&bytes, 1).unwrap().frames[0].offset;
+        // A text grid consumes the first Graphic Control Extension. The first
+        // image then uses the app's default display delay of 100 ms.
+        let text = [0x21, 0x01, 12, 0, 0, 0, 0, 2, 0, 2, 0, 1, 1, 1, 0, 1, b'X', 0];
+        bytes.splice(offset..offset, text);
+        let bytes: std::sync::Arc<[u8]> = bytes.into();
+        let footage = probe_bytes("text-control.gif", bytes.clone()).unwrap();
+        let pool = MediaPool::new();
+        pool.add_bytes("text-control.gif", bytes);
+
+        assert_eq!(
+            (footage.duration, colour_at(&pool, &footage, 0.09), colour_at(&pool, &footage, 0.11)),
+            (Tick::from_units(17, 100), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        );
     }
 
     #[test]

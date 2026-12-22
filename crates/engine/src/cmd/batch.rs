@@ -14,12 +14,13 @@ use crate::{EngineError, Result, Session};
 ///
 /// The project-replacing commands (`file.*`, `templates.create`) reset history
 /// ([`crate::Session::replace_project`]) and with it the anchor the batch folds its steps onto.
-/// `edit.undo` and `edit.history.goto` walk the project across the undo line, which moves that
-/// anchor out of `History::undo` before `fold` runs.
+/// `edit.undo`, `edit.history` (its `steps`) and `edit.history.goto` walk the project across the
+/// undo line, which moves that anchor out of `History::undo` before `fold` runs.
 const NOT_IN_BATCH: &[&str] = &[
     "engine.batch",
     "edit.purgeUndo",
     "edit.undo",
+    "edit.history",
     "edit.history.goto",
     "file.newProject",
     "file.open",
@@ -73,7 +74,10 @@ fn substitute(v: &Value, results: &[Value]) -> Result<Value> {
 /// `$N` / `$N.key.0` strings in each step's params with earlier results, and returns
 /// `{steps, results}`.
 ///
-/// `engine.batch`, `file.runScript` and `script.run` are refused inside a batch. Successful
+/// Refused inside a batch: a nested `engine.batch`, the commands that run scripts
+/// ([`super::scripts::RUNS_SCRIPTS`]), and the commands that clear, navigate or replace the
+/// history the batch folds onto ([`NOT_IN_BATCH`]: purge, undo, history jumps, opening, closing
+/// or reverting a project, and creating one from a template). Successful
 /// steps are folded into one undo step named `label` (default "Batch"). With the default
 /// `atomic: true`, a failing step restores the project, history and editor state, drops the
 /// events the batch published, sanitizes the editor against the failing intermediate state (so
@@ -85,9 +89,17 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
+    let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
+    // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
+    // step that replaces the project without an undo step (a plug-in load upgrading the project's
+    // plug-in instances) moves it along.
+    let mut snap = project.clone();
+    let undo_top = |s: &Session| (s.history.undo.len(), s.history.undo.last().map(|(_, p)| Arc::as_ptr(p)));
+    let top_before = undo_top(s);
     // The batch is one undo level however many steps it has: while it runs, its steps record
     // without trimming, so the pre-batch state stays reachable as `fold`'s anchor (a batch larger
-    // than the undo limit would otherwise stay separate steps). `close_batch` trims once.
+    // than the undo limit would otherwise stay separate steps). `close_batch` trims once. The
+    // atomic rollback restores `history`, cloned above before this increment, which resets it.
     s.history.batch_depth += 1;
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
@@ -107,7 +119,12 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute_checked(id, params)
         };
         match run(s, &results) {
-            Ok(r) => results.push(r),
+            Ok(r) => {
+                results.push(r);
+                if undo_top(s) == top_before {
+                    snap = s.project.clone();
+                }
+            }
             Err(e) => {
                 let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?");
                 let note = if atomic {
@@ -120,23 +137,29 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     // failed batch did not advance it, so its value stays exactly as it was.
                     let edited = crate::commands::text_edit::active_editor_snapshot(s);
                     let interim_revision = s.ime_revision;
+                    // Undo in-memory adaptations of the saved snapshot. A save inside the
+                    // batch wrote to disk, so its baseline still applies after rollback.
+                    if s.saved_baseline_generation == saved_generation {
+                        s.saved_project = saved;
+                    }
                     s.project = project;
                     s.history = history;
                     s.state = state;
                     s.events.truncate(event_mark);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
+                    s.plugin_instances_stale();
                     s.bump();
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
-                    close_batch(s, &project, &label);
+                    close_batch(s, &snap, &label);
                     format!("; steps 1–{i} were applied")
                 };
                 return Err(EngineError::Other(format!("step {} ({id}): {e}{note}", i + 1)));
             }
         }
     }
-    close_batch(s, &project, &label);
+    close_batch(s, &snap, &label);
     Ok(json!({"steps": results.len(), "results": results}))
 }
 
@@ -295,7 +318,7 @@ mod tests {
     /// anchor out of `History::undo` before `fold` runs, so they are refused too.
     #[test]
     fn a_batch_refuses_history_navigation() {
-        for (id, params) in [("edit.undo", json!({})), ("edit.history.goto", json!({"steps": -1}))] {
+        for (id, params) in [("edit.undo", json!({})), ("edit.history", json!({"steps": 1})), ("edit.history.goto", json!({"steps": -1}))] {
             let mut s = Session::default();
             s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
             s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap();

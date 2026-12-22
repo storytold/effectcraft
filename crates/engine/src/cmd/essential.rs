@@ -18,7 +18,7 @@ use effectcraft_project::{GroupKind, ItemId, ItemKind, LayerId, LayerSource, Par
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, has_comp, layer_p, selected_leaf_props, str_p};
+use super::{CommandSpec, b_p, bad, comp_id, has_comp, item_p, layer_p, selected_leaf_props, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// Format id written into template manifests.
@@ -97,8 +97,8 @@ fn add_property(s: &mut Session, p: &Value) -> Result<Value> {
     if targets.is_empty() {
         return Err(bad(C, "select a property in the timeline (or give `layer` and `path`)"));
     }
-    let group = p.get("group").and_then(Value::as_u64);
-    let index = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let group = uint_p(p, "group")?;
+    let index = uint_fit::<usize>(p, "index")?;
     let rename = str_p(p, "name").map(str::to_string);
     // `as`: show the property as another control (Source Text as `font`, Scale as `scale`).
     let as_type = match str_p(p, "as") {
@@ -149,7 +149,7 @@ fn add_property(s: &mut Session, p: &Value) -> Result<Value> {
             let id = proj.alloc();
             let eg = eg_of(proj, *cid)?;
             let ctl = EgControl { id, name: name.clone(), kind: kind.clone(), as_type: *as_type };
-            insert(eg, ctl, group, index.map(|i| i + k), C)?;
+            insert(eg, ctl, group, index.map(|i| i.saturating_add(k)), C)?;
             ids.push(id);
         }
         Ok(ids)
@@ -167,8 +167,8 @@ fn add_mirror(s: &mut Session, p: &Value) -> Result<Value> {
         eg.resolve(of).filter(|c| matches!(c.kind, EgKind::Property { .. })).ok_or_else(|| bad(C, format!("control {of} is not a property control")))?;
     let (of, master_name) = (master.id, master.name.clone());
     let name = str_p(p, "name").map(str::to_string).unwrap_or(master_name);
-    let group = p.get("group").and_then(Value::as_u64);
-    let index = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let group = uint_p(p, "group")?;
+    let index = uint_fit::<usize>(p, "index")?;
     let id = s.edit("Add Mirror to Essential Graphics", None, |proj, _| {
         let id = proj.alloc();
         insert(eg_of(proj, cid)?, EgControl { id, name, kind: EgKind::Mirror { of }, as_type: None }, group, index, C)?;
@@ -289,7 +289,7 @@ fn add_media(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "Media Replacement needs a footage layer"));
     }
     let name = str_p(p, "name").map(str::to_string).unwrap_or_else(|| format!("{} (Media)", l.name));
-    let group = p.get("group").and_then(Value::as_u64);
+    let group = uint_p(p, "group")?;
     let id = s.edit("Add Media Replacement", None, |proj, st| {
         st.essential_primary.get_or_insert(cid);
         let id = proj.alloc();
@@ -306,7 +306,7 @@ fn add_media(s: &mut Session, p: &Value) -> Result<Value> {
 fn add_group(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = eg_comp(s, p)?;
     let name = str_p(p, "name").unwrap_or("Group").to_string();
-    let index = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let index = uint_fit::<usize>(p, "index")?;
     let id = s.edit("Add Essential Graphics Group", None, |proj, st| {
         st.essential_primary.get_or_insert(cid);
         let id = proj.alloc();
@@ -319,7 +319,7 @@ fn add_group(s: &mut Session, p: &Value) -> Result<Value> {
 fn add_comment(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = eg_comp(s, p)?;
     let text = str_p(p, "text").unwrap_or("Comment").to_string();
-    let group = p.get("group").and_then(Value::as_u64);
+    let group = uint_p(p, "group")?;
     let id = s.edit("Add Essential Graphics Comment", None, |proj, st| {
         st.essential_primary.get_or_insert(cid);
         let id = proj.alloc();
@@ -373,8 +373,8 @@ fn move_control(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.move";
     let cid = eg_comp(s, p)?;
     let id = control_p(s, cid, p, C)?;
-    let group = p.get("group").and_then(Value::as_u64);
-    let index = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let group = uint_p(p, "group")?;
+    let index = uint_fit::<usize>(p, "index")?;
     if group == Some(id) {
         return Err(bad(C, "a group can't contain itself"));
     }
@@ -555,9 +555,31 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ------------------------------------------------------------------------------ instances
 
-/// The precomp layer (an instance) and its source comp.
+/// The composition and layer of the live instance `instance` names. An identity that names none
+/// (its project was replaced, an undo or history jump removed it, its layer was deleted) is
+/// refused with [`EngineError::InstanceGone`], and nothing changes.
+fn instance_place(s: &Session, v: &Value, cmd: &str) -> Result<(ItemId, LayerId)> {
+    let id = v.as_u64().ok_or_else(|| bad(cmd, "`instance` is the number that essential.importTemplate, essential.instance and comp.info answer"))?;
+    s.project
+        .instance_ids
+        .find(id)
+        .filter(|(c, l)| s.project.comp(*c).and_then(|c| c.layer(*l)).is_some_and(|l| essential::group(l).is_some()))
+        .ok_or_else(|| EngineError::InstanceGone(id.to_string()))
+}
+
+/// The precomp layer (an instance) and its source comp. `instance` (an identity) names the
+/// instance itself; without it `comp` and `layer` (or the selection) name it by its ids.
 fn instance(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, ItemId)> {
-    let (cid, lid) = layer_p(s, p, cmd)?;
+    let (cid, lid) = match p.get("instance").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let place = instance_place(s, v, cmd)?;
+            if p.get("layer").is_some_and(|l| !l.is_null()) && layer_p(s, p, cmd)? != place {
+                return Err(bad(cmd, "`instance` and `layer` name different layers"));
+            }
+            place
+        }
+        None => layer_p(s, p, cmd)?,
+    };
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
     match l.source {
         LayerSource::Comp { item } if essential::group(l).is_some() => Ok((cid, lid, item)),
@@ -613,7 +635,7 @@ fn instance_json(s: &mut Session, p: &Value) -> Result<Value> {
             "overridden": pr.as_ref().is_some_and(|x| over.contains(&x.uid)),
         }));
     }
-    Ok(json!({"layer": lid.0, "comp": src.0, "name": eg.name, "controls": out}))
+    Ok(json!({"layer": lid.0, "instance": s.project.instance_ids.get(cid, lid), "comp": src.0, "name": eg.name, "controls": out}))
 }
 
 /// Set an instance's value for a control (`value`, or `item` for Media Replacement).
@@ -622,12 +644,7 @@ fn set_override(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, src) = instance(s, p, C)?;
     let control = control_p(s, src, p, C)?;
     let uid = master_uid(s, cid, lid, control).ok_or_else(|| bad(C, format!("no control {control} on this instance")))?;
-    if let Some(item) = p.get("item") {
-        let item = match item {
-            Value::Number(n) => ItemId(n.as_u64().unwrap_or(0)),
-            Value::String(name) => s.project.find_by_name(name).map(|i| i.id).ok_or_else(|| bad(C, format!("no item `{name}`")))?,
-            _ => return Err(bad(C, "`item` is an item id or name")),
-        };
+    if let Some(item) = item_p(s, p, "item")? {
         if !matches!(s.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_video) {
             return Err(bad(C, "replacement media must be footage with video"));
         }
@@ -652,12 +669,12 @@ fn set_override(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Controls of an instance to act on: `control` or every overridden one.
-fn targets(s: &Session, cid: ItemId, lid: LayerId, p: &Value) -> Vec<(u64, Uid)> {
+fn targets(s: &Session, cid: ItemId, lid: LayerId, control: Option<u64>) -> Vec<(u64, Uid)> {
     let Some(l) = s.project.comp(cid).and_then(|c| c.layer(lid)) else { return vec![] };
     let over = essential::overridden(l);
     let Some(g) = essential::group(l) else { return vec![] };
     // A control, its master and the master's mirrors share one value: act on all of them.
-    let want: Option<Vec<u64>> = p.get("control").and_then(Value::as_u64).map(|w| {
+    let want: Option<Vec<u64>> = control.map(|w| {
         let src = match l.source {
             LayerSource::Comp { item } => s.project.comp(item).and_then(|c| c.essential.as_ref()),
             _ => None,
@@ -682,7 +699,7 @@ fn targets(s: &Session, cid: ItemId, lid: LayerId, p: &Value) -> Vec<(u64, Uid)>
 fn revert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.revert";
     let (cid, lid, _) = instance(s, p, C)?;
-    let ts = targets(s, cid, lid, p);
+    let ts = targets(s, cid, lid, uint_p(p, "control")?);
     if ts.is_empty() {
         return Ok(json!({"reverted": []}));
     }
@@ -711,7 +728,7 @@ fn revert(s: &mut Session, p: &Value) -> Result<Value> {
 fn push_to_comp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.pushToComp";
     let (cid, lid, src) = instance(s, p, C)?;
-    let ts = targets(s, cid, lid, p);
+    let ts = targets(s, cid, lid, uint_p(p, "control")?);
     let eg = s.project.comp(src).and_then(|c| c.essential.clone()).unwrap_or_default();
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).cloned().ok_or(EngineError::NoComp)?;
     let mut writes = vec![];
@@ -965,14 +982,20 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(ids)
     })?;
     let mut layer = Value::Null;
+    let mut instance = Value::Null;
     if let Some(cid) = target
         && s.project.comp(cid).is_some()
     {
         let r = s.execute("layer.addItem", json!({"comp": cid.0, "item": new_comp.0, "time": 0.0}))?;
         layer = r["layer"].clone();
+        instance = r["instance"].clone();
     }
     s.toast(format!("Imported template “{name}”"));
-    Ok(json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name}))
+    let mut out = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name});
+    if !instance.is_null() {
+        out["instance"] = instance;
+    }
+    Ok(out)
 }
 
 /// Read a template's manifest without importing it (Essential Graphics / agents).
@@ -1060,9 +1083,17 @@ pub fn specs() -> Vec<CommandSpec> {
             super::always,
             import_template
         ),
-        cmd!("essential.set", "Set Essential Property", [], None, "{layer, control: id|name, value | item (media)}", has_instance, set_override),
-        cmd!("essential.pushToComp", "Push Override Values to Source", [], None, "{layer, control? (default: all overridden)}", has_instance, push_to_comp),
-        cmd!("essential.revert", "Revert", [], None, "{layer, control? (default: all overridden)}", has_instance, revert),
+        cmd!("essential.set", "Set Essential Property", [], None, "{instance? | layer, control: id|name, value | item (media)}", has_instance, set_override),
+        cmd!(
+            "essential.pushToComp",
+            "Push Override Values to Source",
+            [],
+            None,
+            "{instance? | layer, control? (default: all overridden)}",
+            has_instance,
+            push_to_comp
+        ),
+        cmd!("essential.revert", "Revert", [], None, "{instance? | layer, control? (default: all overridden)}", has_instance, revert),
         cmd!("effect.editDropdown", "Edit Dropdown Menu", [], None, "{layer, path?|prop?, items: [string]}", has_comp, edit_dropdown),
         query!("essential.list", "Essential Graphics controls", "{comp?, supported?: bool}", list),
         query!("essential.canAdd", "Can Add Property to Essential Graphics", "{layer, path|prop, as?} → {ok, type?, reason?}", can_add),
@@ -1075,7 +1106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp,
             open_in_eg
         ),
-        query!("essential.instance", "Essential Properties of a precomp layer", "{layer}", instance_json),
+        query!("essential.instance", "Essential Properties of a precomp layer", "{instance? | layer}", instance_json),
         query!("essential.templateInfo", "Read a template's manifest", "{path}", template_info),
     ]
 }

@@ -87,6 +87,8 @@ var PropertyValueType = __enum("PropertyValueType", [
   "NO_VALUE", "ThreeD_SPATIAL", "ThreeD", "TwoD_SPATIAL", "TwoD", "OneD", "COLOR", "CUSTOM_VALUE", "MARKER",
   "LAYER_INDEX", "MASK_INDEX", "SHAPE", "TEXT_DOCUMENT"], 6412);
 var PropertyType = __enum("PropertyType", ["PROPERTY", "INDEXED_GROUP", "NAMED_GROUP"], 6212);
+// TextDocument.autoKernType (numbers as After Effects 26.3 gives them).
+var AutoKernType = __enum("AutoKernType", ["NO_AUTO_KERN", "METRIC_KERN", "OPTICAL_KERN"], 11412);
 var LayerQuality = __enum("LayerQuality", ["BEST", "DRAFT", "WIREFRAME"], 4612);
 var LayerSamplingQuality = __enum("LayerSamplingQuality", ["BILINEAR", "BICUBIC"], 4812);
 var FrameBlendingType = __enum("FrameBlendingType", ["NO_FRAME_BLEND", "FRAME_MIX", "PIXEL_MOTION"], 4012);
@@ -287,11 +289,23 @@ File.prototype = {
   copy: function (to) { return JSON.parse(__file("copy", this.__path, __str(to))); },
   rename: function () { throw __err("File.rename is not supported"); },
   execute: function () { return JSON.parse(__file("execute", this.__path)); },
-  openDlg: function () { return null; },
-  saveDlg: function () { return null; },
+  openDlg: function (prompt, filter, multiSelect) { return __pickFile("open", prompt, filter, multiSelect, this.__path); },
+  saveDlg: function (prompt, filter) { return __pickFile("save", prompt, filter, false, this.__path); },
 };
-File.openDialog = function () { return null; };
-File.saveDialog = function () { return null; };
+// The app's file dialog (#2778): a File (an array of them with multiSelect), a Folder for
+// "folder", or null when cancelled, and where no dialog can be shown (the Script Console, the
+// web, headless runs). Filters are strings ("*.jsx", "Audio:*.mp3;*.wav"); a function (macOS)
+// offers every file.
+function __pickFile(kind, prompt, filter, multiSelect, start) {
+  var opt = function (v) { return v === undefined || v === null ? null : __str(v); };
+  var r = JSON.parse(__fileDialog(kind, opt(prompt), typeof filter === "string" ? filter : null, !!multiSelect, opt(start)));
+  if (!r || !r.length) return null;
+  if (kind === "folder") return new Folder(r[0]);
+  if (kind === "open" && multiSelect) return r.map(function (p) { return new File(p); });
+  return new File(r[0]);
+}
+File.openDialog = function (prompt, filter, multiSelect) { return __pickFile("open", prompt, filter, multiSelect); };
+File.saveDialog = function (prompt, filter) { return __pickFile("save", prompt, filter, false); };
 File.decode = function (s) { return decodeURIComponent(s); };
 File.encode = function (s) { return encodeURIComponent(s); };
 File.fs = "EffectCraft";
@@ -354,9 +368,9 @@ Folder.prototype = {
     }
     return out;
   },
-  selectDlg: function () { return null; },
+  selectDlg: function (prompt) { return __pickFile("folder", prompt, null, false, this.__path); },
 };
-Folder.selectDialog = function () { return null; };
+Folder.selectDialog = function (prompt) { return __pickFile("folder", prompt, null, false); };
 Object.defineProperty(Folder, "current", { get: function () { var d = __get("app").projectDir; return d ? new Folder(d) : null; } });
 Object.defineProperty(Folder, "temp", { get: function () { return null; } });
 Object.defineProperty(Folder, "desktop", { get: function () { return null; } });
@@ -615,6 +629,26 @@ TextDocument.prototype = {
   set subscript(v) {
     if (v) this.__set("baseline", "subscript");
     else if (this.subscript) this.__set("baseline", "normal");
+  },
+  // Automatic kerning: `kerning` is "metrics", "optical" or a manual amount (no automatic kerning).
+  get autoKernType() {
+    var k = this.__style("kerning", "metrics");
+    if (k === "optical") return AutoKernType.OPTICAL_KERN;
+    if (k === "metrics") return AutoKernType.METRIC_KERN;
+    return AutoKernType.NO_AUTO_KERN;
+  },
+  set autoKernType(v) {
+    // "none" is decided per character by the document being written (`textdoc` in model.rs):
+    // manual amounts stay, metrics and optical become 0. A new layer reads it as 0.
+    var map = { 11412: "none", 11413: "metrics", 11414: "optical" };
+    if (typeof v !== "number" || !Object.prototype.hasOwnProperty.call(map, v)) throw __err("Bad AutoKernType value " + v);
+    var pending = this.__changed.kerning;
+    if (v === AutoKernType.NO_AUTO_KERN && pending !== undefined) {
+      // A pending mode already covers every character, so leaving it means 0 everywhere.
+      if (pending === "metrics" || pending === "optical") this.__set("kerning", 0);
+      return;
+    }
+    this.__set("kerning", map[v]);
   },
   get tsume() { return this.__style("tsume", 0); },
   set tsume(v) { this.__set("tsume", __num(v)); },
@@ -987,7 +1021,7 @@ Property.prototype.property = function () { return null; };
   P.setValueAtTime = function (t, v) {
     var info = this.__info();
     t = __num(t, "time");
-    __call("prop.addKey", this.__ref({ time: this.__layer.__layerTime(t), value: this.__toEngine(v, info, t) }));
+    __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false, value: this.__toEngine(v, info, t) }));
   };
   P.setValuesAtTimes = function (ts, vs) {
     if (!(ts instanceof Array) || !(vs instanceof Array) || ts.length !== vs.length) throw __err("setValuesAtTimes: times and values must be arrays of the same length");
@@ -999,8 +1033,7 @@ Property.prototype.property = function () { return null; };
   };
   P.addKey = function (t) {
     t = __num(t, "time");
-    __call("prop.addKey", this.__ref({ time: this.__layer.__layerTime(t) }));
-    return this.nearestKeyIndex(t);
+    return __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false })).index + 1;
   };
   P.nearestKeyIndex = function (t) {
     var k = this.__keys(), best = 0, d = Infinity;
@@ -1194,11 +1227,6 @@ Layer.prototype = {
     return o;
   },
   __switch: function (sw, v) { __call("layer.setSwitch", this.__p({ "switch": sw, value: !!v })); },
-  // Comp seconds → layer seconds (keyframe times are layer time).
-  __layerTime: function (t) {
-    var i = this.__info();
-    return (t - i.startTime) * 100 / (i.stretch || 100);
-  },
   toString: function () { return "[object " + this.__kind + "]"; },
   get id() { return this.__id; },
   get name() { return this.__info().name; },
@@ -1252,7 +1280,7 @@ Layer.prototype = {
   set selected(v) {
     var sel = this.containingComp.__info().selectedLayers;
     var on = sel.indexOf(this.__id) >= 0;
-    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true });
+    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true, keepProperties: true });
   },
   get selectedProperties() {
     var c = this.containingComp.__info().selectedProperties, out = [];
@@ -1262,10 +1290,16 @@ Layer.prototype = {
   get parent() { var p = this.__info().parent; return p === null ? null : __layer(this.__comp, p); },
   set parent(v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null })); },
   setParentWithJump: function (v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null, compensate: false })); },
-  get autoOrient() { return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: "CHARACTERS_TOWARD_CAMERA", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[this.__info().autoOrient]]; },
+  // CAMERA_OR_POINT_OF_INTEREST is Orient Towards Camera on a 3D layer and Orient Towards Point of Interest on a camera or light;
+  // a text layer in towards-camera mode reads back as CHARACTERS_TOWARD_CAMERA.
+  get autoOrient() {
+    var i = this.__info();
+    return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: i.kind === "text" ? "CHARACTERS_TOWARD_CAMERA" : "CAMERA_OR_POINT_OF_INTEREST", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[i.autoOrient]];
+  },
   set autoOrient(v) {
     var m = { 4212: "off", 4213: "alongPath", 4214: "towardsPointOfInterest", 4215: "towardsCamera" }[v];
     if (!m) throw __err("Bad AutoOrientType value " + v);
+    if (m === "towardsPointOfInterest") { var k = this.__info().kind; if (k !== "camera" && k !== "light") m = "towardsCamera"; }
     __call("layer.autoOrient", this.__p({ mode: m }));
   },
   get marker() { return new MarkerProperty(this.__comp, this); },
@@ -1667,6 +1701,8 @@ CompItem.prototype.constructor = CompItem;
   def("shutterAngle", function () { return this.__info().shutterAngle; }, function (v) { this.__settings({ shutterAngle: __num(v) }); });
   def("shutterPhase", function () { return this.__info().shutterPhase; }, function (v) { this.__settings({ shutterPhase: __num(v) }); });
   def("motionBlurSamplesPerFrame", function () { return this.__info().motionBlurSamplesPerFrame; }, function (v) { this.__settings({ motionBlurSamples: __num(v) }); });
+  // The Adaptive Sample Limit of Composition Settings ▸ Advanced (16 to 256; a value outside, a negative one too, is clamped here).
+  def("motionBlurAdaptiveSampleLimit", function () { return this.__info().motionBlurAdaptiveSampleLimit; }, function (v) { this.__settings({ adaptiveSampleLimit: Math.min(256, Math.max(16, Math.round(__num(v, "motionBlurAdaptiveSampleLimit")))) }); });
   def("preserveNestedFrameRate", function () { return this.__info().preserveNestedFrameRate; }, function (v) { this.__settings({ preserveFrameRate: !!v }); });
   def("preserveNestedResolution", function () { return this.__info().preserveNestedResolution; }, function (v) { this.__settings({ preserveResolution: !!v }); });
   def("renderer", function () { return this.__info().renderer; }, function (v) {
@@ -1763,6 +1799,12 @@ FootageSource.prototype = {
   get file() { var i = this.__info(); return i.kind !== "solid" && i.file ? new File(i.file) : null; },
   get missingFootagePath() { var i = this.__info(); return i.footageMissing ? i.file : ""; },
   get loop() { return this.__info().loop; },
+  // Interpret Footage ▸ Loop: how many times the footage plays in a row.
+  set loop(v) {
+    v = __num(v, "loop");
+    if (!Number.isFinite(v) || v < 1) throw __err("loop must be 1 or more");
+    __call("file.interpretFootage", { items: [this.__item.__id], loop: v });
+  },
   get hasAlpha() { return false; },
   get nativeFrameRate() { return this.__info().nativeFrameRate || 0; },
   get displayFrameRate() { return this.__info().frameRate; },
@@ -1791,7 +1833,7 @@ AVItem.prototype.setProxy = function (f) { __call("file.setProxy", { item: this.
 AVItem.prototype.setProxyWithSequence = function (f) { __call("file.setProxy", { item: this.__id, path: __str(f) }); };
 AVItem.prototype.setProxyToNone = function () { __call("file.setProxyNone", { item: this.__id }); };
 FootageItem.prototype.replaceWithSolid = function (color, name, w, h) {
-  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: w, height: h });
+  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h });
   if (name !== undefined) this.name = name;
 };
 FootageItem.prototype.openInViewer = function () { return null; };
@@ -2031,7 +2073,7 @@ Project.prototype = {
   },
   importFileWithDialog: function () { return null; },
   importPlaceholder: function (name, w, h, rate, dur) {
-    var r = __call("file.importPlaceholder", { name: String(name), width: w, height: h, frameRate: rate, duration: dur });
+    var r = __call("file.importPlaceholder", { name: String(name), width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h, frameRate: rate, duration: dur });
     var id = r && typeof r === "object" ? (r.item || r.id) : r;
     return __item(id);
   },
@@ -2094,7 +2136,7 @@ var app = {
   endUndoGroup: function () { __undo("end", ""); },
   beginSuppressDialogs: function () {},
   endSuppressDialogs: function () {},
-  purge: function () { __call("edit.purge", { what: "all" }); },
+  purge: function () { __call("edit.purge", { what: "all", wait: true }); },
   findMenuCommandId: function (name) {
     // Well-known After Effects ids must not shift when EffectCraft registers a command.
     if (String(name) === "Undo") return 16;

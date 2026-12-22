@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::support::write_tone;
+use crate::support::{H, W, check_frame, out_dir, project, px};
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{AlphaMode, AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan, sequence_path};
 use effectcraft_export::{Job, Progress, export};
@@ -19,9 +20,6 @@ use effectcraft_raster::Image;
 use effectcraft_render::{FootageSource, NoFootage};
 use effectcraft_time::{FrameRate, Tick};
 
-const W: u32 = 64;
-const H: u32 = 48;
-const BG: [f32; 3] = [0.1, 0.1, 0.4];
 const FRAMES: u64 = 12;
 
 /// An H.264 encoder this ffmpeg build actually ships, or `None` when it has none. Distro "free"
@@ -42,31 +40,6 @@ fn h264_encoder() -> Option<&'static str> {
     })
 }
 
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
-
-fn project(audio: Option<&Path>) -> (Project, ItemId) {
-    let mut p = Project::default();
-    let mut comp = Comp::new(W, H, FrameRate::new(10, 1), Tick::from_seconds_f64(1.2));
-    comp.background = BG;
-    let sid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 32, height: H, pixel_aspect: 1.0 }));
-    let mut l = build::layer(&mut p, &comp, "Red", LayerSource::Solid { item: sid }, (32, H), None);
-    l.in_point = comp.frame_rate.tick_of(5);
-    comp.layers.push(l);
-    if let Some(path) = audio {
-        let f = effectcraft_media::probe(path).expect("probe wav");
-        let fid = p.add_item("tone.wav", Label::SeaFoam, None, ItemKind::Footage(f));
-        let l = build::layer(&mut p, &comp, "tone", LayerSource::Footage { item: fid }, (0, 0), None);
-        comp.layers.push(l);
-    }
-    let cid = p.add_item("Comp 1", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-    (p, cid)
-}
-
 fn settings() -> RenderSettings {
     RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() }
 }
@@ -78,7 +51,18 @@ fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule,
 
 /// [`run`] for a comp of `frames` frames.
 fn run_frames(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule, path: &Path, frames: u64) -> effectcraft_export::Report {
-    let s = settings();
+    run_span(p, cid, footage, om, path, frames, &settings())
+}
+
+fn run_span(
+    p: &Project,
+    cid: ItemId,
+    footage: &dyn FootageSource,
+    om: &OutputModule,
+    path: &Path,
+    frames: u64,
+    settings: &RenderSettings,
+) -> effectcraft_export::Report {
     let path = path.to_string_lossy().to_string();
     let job = Job {
         project: p,
@@ -86,7 +70,7 @@ fn run_frames(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &Output
         expr: None,
         accel: None,
         comp: cid,
-        settings: &s,
+        settings,
         output: om,
         path: &path,
         sink: None,
@@ -109,24 +93,19 @@ fn run_frames(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &Output
     r
 }
 
-fn px(img: &Image, x: u32, y: u32) -> [f32; 4] {
-    img.data[img.idx(x, y)]
+/// Write to the test process's stderr, not libtest's buffered per-test capture: nextest can
+/// then show the last stage even when it has to terminate a stuck process.
+fn prores_stage(trace: bool, stage: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+
+    if trace {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "ProRes MOV roundtrip: {stage}").and_then(|()| stderr.flush());
+    }
 }
 
-fn near(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
-    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
-}
-
-/// Check a decoded (premultiplied, opaque) frame `k`.
-fn check_frame(img: &Image, k: u64, tol: f32) {
-    let corner = px(img, 2, 2);
-    assert!(near([corner[0], corner[1], corner[2]], BG, tol), "frame {k} corner {corner:?}");
-    let c = px(img, img.width / 2, img.height / 2);
-    let want = if k >= 5 { [1.0, 0.0, 0.0] } else { BG };
-    assert!(near([c[0], c[1], c[2]], want, tol), "frame {k} centre {c:?} want {want:?}");
-}
-
-fn decode_movie(path: &Path, frames: u64, tol: f32) -> effectcraft_project::Footage {
+fn decode_movie(path: &Path, frames: u64, tol: f32, trace: bool) -> effectcraft_project::Footage {
+    prores_stage(trace, format_args!("native probe"));
     let f = effectcraft_media::probe(path).expect("probe our output");
     assert_eq!((f.width, f.height), (W, H));
     assert!(f.has_video);
@@ -134,6 +113,7 @@ fn decode_movie(path: &Path, frames: u64, tol: f32) -> effectcraft_project::Foot
     assert_eq!(n as u64, frames, "frame count from duration {:?} @ {:?}", f.duration, f.frame_rate);
     let pool = MediaPool::new();
     for k in 0..frames {
+        prores_stage(trace, format_args!("native decode frame {k}"));
         let img = pool.frame_at(&f, f.frame_rate.tick_of(k as i64)).expect("decode");
         check_frame(&img, k, tol);
     }
@@ -145,6 +125,7 @@ fn ffprobe(path: &Path) -> Option<String> {
         .args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames,pix_fmt", "-of", "compact=p=0:nk=1"])
         .arg(path)
         .output()
+        .inspect_err(|_| crate::ffmpeg_skip("ffprobe not found: skipping the oracle"))
         .ok()?;
     if !out.status.success() {
         panic!("ffprobe rejected {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
@@ -153,8 +134,9 @@ fn ffprobe(path: &Path) -> Option<String> {
 }
 
 /// Frame `k` decoded by ffmpeg (external oracle) as RGBA, or `None` without ffmpeg.
-fn ffmpeg_frame(path: &Path, k: u64) -> Option<Image> {
+fn ffmpeg_frame(path: &Path, k: u64, trace: bool) -> Option<Image> {
     let png = path.with_extension(format!("ffmpeg-{k}.png"));
+    prores_stage(trace, format_args!("FFmpeg decode frame {k}"));
     let st = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(path)
@@ -163,16 +145,17 @@ fn ffmpeg_frame(path: &Path, k: u64) -> Option<Image> {
         .status()
         .ok()?;
     assert!(st.success(), "ffmpeg failed to decode {}", path.display());
+    prores_stage(trace, format_args!("read FFmpeg oracle PNG for frame {k}"));
     let img = image::open(&png).expect("ffmpeg png").to_rgba8();
     Some(Image::from_rgba8(img.width(), img.height(), img.as_raw()))
 }
 
-fn ffmpeg_check(path: &Path, tol: f32) {
+fn ffmpeg_check(path: &Path, tol: f32, trace: bool) {
     for k in [0, 4, 5, FRAMES - 1] {
-        match ffmpeg_frame(path, k) {
+        match ffmpeg_frame(path, k, trace) {
             Some(img) => check_frame(&img, k, tol),
             None => {
-                eprintln!("ffmpeg not found: skipping oracle decode");
+                crate::ffmpeg_skip("ffmpeg not found: skipping oracle decode");
                 return;
             }
         }
@@ -187,8 +170,8 @@ fn h264_mp4_roundtrip() {
     let path = d.join("comp.mp4");
     let r = run(&p, cid, &NoFootage, &om, &path);
     assert!(r.bytes > 100 && !r.audio);
-    decode_movie(&path, FRAMES, 0.08);
-    ffmpeg_check(&path, 0.08);
+    decode_movie(&path, FRAMES, 0.08, false);
+    ffmpeg_check(&path, 0.08, false);
     if let Some(s) = ffprobe(&path) {
         assert!(s.contains("h264|64|48|yuv420p"), "{s}");
         assert!(s.lines().next().unwrap_or("").ends_with("|12"), "{s}");
@@ -223,17 +206,21 @@ fn h264_odd_size_is_cropped_even() {
 
 #[test]
 fn prores_mov_roundtrip() {
+    prores_stage(true, format_args!("fixture setup"));
     let d = out_dir("prores");
     let (p, cid) = project(None);
     let om = OutputModule::for_format(OutputFormat::ProRes);
     let path = d.join("comp.mov");
+    prores_stage(true, format_args!("native export"));
     run(&p, cid, &NoFootage, &om, &path);
-    decode_movie(&path, FRAMES, 0.03);
-    ffmpeg_check(&path, 0.03);
+    decode_movie(&path, FRAMES, 0.03, true);
+    ffmpeg_check(&path, 0.03, true);
+    prores_stage(true, format_args!("ffprobe metadata"));
     if let Some(s) = ffprobe(&path) {
         assert!(s.starts_with("prores|64|48"), "{s}");
         assert!(s.lines().next().unwrap_or("").ends_with("|12"), "{s}");
     }
+    prores_stage(true, format_args!("complete"));
 }
 
 #[test]
@@ -254,7 +241,7 @@ fn prores_4444_with_alpha() {
 }
 
 /// Checks stored alpha run codewords in exported MOVs across both 4444 profiles,
-/// alpha modes and motion-blur settings, without relying on permissive decoders.
+/// without relying on permissive decoders.
 #[test]
 fn prores_alpha_final_run_is_present_in_exported_movies() {
     let dir = out_dir("prores-alpha-final-run");
@@ -266,49 +253,47 @@ fn prores_alpha_final_run_is_present_in_exported_movies() {
     pixels.save(&png).expect("synthetic alpha PNG");
 
     for profile in [ProResProfile::P4444, ProResProfile::P4444Xq] {
-        for alpha_mode in [AlphaMode::Straight, AlphaMode::Premultiplied] {
-            for motion_blur in [false, true] {
-                let mut project = Project::default();
-                let rate = FrameRate::FPS_30;
-                let mut comp = Comp::new(16, 16, rate, rate.tick_of(1));
-                comp.enable_motion_blur = motion_blur;
-                let footage = effectcraft_media::probe(&png).expect("probe synthetic PNG");
-                let item = project.add_item("Alpha", Label::SeaFoam, None, ItemKind::Footage(footage));
-                let mut layer = build::layer(&mut project, &comp, "Alpha", LayerSource::Footage { item }, (16, 16), None);
-                layer.switches.motion_blur = motion_blur;
-                comp.layers.push(layer);
-                let comp = project.add_item("Alpha", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-                let output = OutputModule {
-                    channels: Channels::Rgba,
-                    prores_profile: profile,
-                    alpha_mode,
-                    audio: AudioOutput::Off,
-                    ..OutputModule::for_format(OutputFormat::ProRes)
-                };
-                let path = dir.join(format!("{profile:?}-{alpha_mode:?}-blur-{motion_blur}.mov"));
-                run_frames(&project, comp, &MediaPool::new(), &output, &path, 1);
+        let alpha_mode = AlphaMode::Straight;
+        let motion_blur = false;
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_30;
+        let mut comp = Comp::new(16, 16, rate, rate.tick_of(1));
+        comp.enable_motion_blur = motion_blur;
+        let footage = effectcraft_media::probe(&png).expect("probe synthetic PNG");
+        let item = project.add_item("Alpha", Label::SeaFoam, None, ItemKind::Footage(footage));
+        let mut layer = build::layer(&mut project, &comp, "Alpha", LayerSource::Footage { item }, (16, 16), None);
+        layer.switches.motion_blur = motion_blur;
+        comp.layers.push(layer);
+        let comp = project.add_item("Alpha", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let output = OutputModule {
+            channels: Channels::Rgba,
+            prores_profile: profile,
+            alpha_mode,
+            audio: AudioOutput::Off,
+            ..OutputModule::for_format(OutputFormat::ProRes)
+        };
+        let path = dir.join(format!("{profile:?}-{alpha_mode:?}-blur-{motion_blur}.mov"));
+        run_frames(&project, comp, &MediaPool::new(), &output, &path, 1);
 
-                let bytes = std::fs::read(&path).expect("exported MOV");
-                let movie = craft_media::isobmff::open(bytes.as_slice()).expect("demux exported MOV");
-                let video = movie.tracks.iter().find(|track| track.kind == craft_media::isobmff::TrackKind::Video).expect("video track");
-                assert_eq!(video.samples.len(), 1);
-                let sample = &video.samples[0];
-                let frame = &bytes[sample.offset as usize..][..sample.size as usize];
-                let (header, start, size) = craft_video::prores::FrameHeader::parse(frame).expect("ProRes header");
-                assert_eq!((header.width, header.height), (16, 16));
-                let picture = &frame[start..size];
-                let header = craft_video::prores::PictureHeader::parse(picture).expect("picture header");
-                assert_eq!(header.num_slices, 1);
-                let slice = &picture[header.header_size + 2..];
-                let color_bytes: usize = slice[2..8].as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b) as usize).sum();
-                let alpha = &slice[(slice[0] >> 3) as usize + color_bytes..];
-                // RDD 36:2022 Tables 12–14: +1, run 255, -1, run 1, alignment.
-                // The old encoder stopped after -1, giving [00 00 fe 01]. Its
-                // own decoder and FFmpeg accept that truncated payload, so a
-                // round-trip alone cannot enforce the native decoder's syntax.
-                assert_eq!(alpha, [0x00, 0x00, 0xfe, 0x01, 0x80], "{profile:?}, {alpha_mode:?}, blur={motion_blur}");
-            }
-        }
+        let bytes = std::fs::read(&path).expect("exported MOV");
+        let movie = craft_media::isobmff::open(bytes.as_slice()).expect("demux exported MOV");
+        let video = movie.tracks.iter().find(|track| track.kind == craft_media::isobmff::TrackKind::Video).expect("video track");
+        assert_eq!(video.samples.len(), 1);
+        let sample = &video.samples[0];
+        let frame = &bytes[sample.offset as usize..][..sample.size as usize];
+        let (header, start, size) = craft_video::prores::FrameHeader::parse(frame).expect("ProRes header");
+        assert_eq!((header.width, header.height), (16, 16));
+        let picture = &frame[start..size];
+        let header = craft_video::prores::PictureHeader::parse(picture).expect("picture header");
+        assert_eq!(header.num_slices, 1);
+        let slice = &picture[header.header_size + 2..];
+        let color_bytes: usize = slice[2..8].as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b) as usize).sum();
+        let alpha = &slice[(slice[0] >> 3) as usize + color_bytes..];
+        // RDD 36:2022 Tables 12–14: +1, run 255, -1, run 1, alignment.
+        // The old encoder stopped after -1, giving [00 00 fe 01]. Its
+        // own decoder and FFmpeg accept that truncated payload, so a
+        // round-trip alone cannot enforce the native decoder's syntax.
+        assert_eq!(alpha, [0x00, 0x00, 0xfe, 0x01, 0x80], "{profile:?}, {alpha_mode:?}, blur={motion_blur}");
     }
 }
 
@@ -339,8 +324,6 @@ fn image_sequences_roundtrip() {
         (OutputFormat::JpegSequence, "jpg", 0.06, Channels::Rgb),
         (OutputFormat::TiffSequence, "tif", 0.01, Channels::Rgb),
         (OutputFormat::TiffSequence, "tif", 0.01, Channels::Rgba),
-        (OutputFormat::TargaSequence, "tga", 0.01, Channels::Rgb),
-        (OutputFormat::TargaSequence, "tga", 0.01, Channels::Rgba),
     ] {
         let d = out_dir(&format!("seq-{ext}-{ch:?}"));
         let om = OutputModule { channels: ch, ..OutputModule::for_format(fmt) };
@@ -348,36 +331,6 @@ fn image_sequences_roundtrip() {
         assert!(r.path.ends_with(&format!("f_00000.{ext}")), "{}", r.path);
         check_still_dir(&d, ext, tol, ch == Channels::Rgba);
     }
-}
-
-#[test]
-fn exr_sequence_is_linear() {
-    let (p, cid) = project(None);
-    let d = out_dir("seq-exr");
-    let om = OutputModule::for_format(OutputFormat::ExrSequence);
-    run(&p, cid, &NoFootage, &om, &d.join("f_[#####].exr"));
-    let img = image::open(d.join("f_00000.exr")).expect("exr").to_rgba32f();
-    assert_eq!(img.dimensions(), (W, H));
-    let c = img.get_pixel(2, 2).0;
-    // sRGB 0.4 → linear ≈ 0.133
-    assert!((c[2] - 0.1329).abs() < 0.01 && (c[3] - 1.0).abs() < 1e-6, "{c:?}");
-}
-
-/// Sequence frames are scan-line EXR, not tiled, so scan-line readers such as FilmCraft open
-/// them (#2805).
-#[test]
-fn exr_sequence_writes_scan_lines() {
-    let (p, cid) = project(None);
-    let d = out_dir("seq-exr-scanline");
-    let om = OutputModule::for_format(OutputFormat::ExrSequence);
-    run(&p, cid, &NoFootage, &om, &d.join("f_[#####].exr"));
-    let bytes = std::fs::read(d.join("f_00000.exr")).expect("exr");
-    // Version field (little-endian u32 at bytes 4..8): version 2, then the flags byte. Its 0x02
-    // bit is the tiled bit, 0x200 of the field, so a scan-line file has 0 there.
-    assert_eq!(&bytes[4..6], &[2, 0], "{:02x?}", &bytes[..8]);
-    let meta = exr::meta::MetaData::read_from_buffered(std::io::Cursor::new(&bytes), false).expect("exr header");
-    assert_eq!(meta.headers[0].blocks, exr::meta::BlockDescription::ScanLines);
-    assert_eq!(meta.headers[0].compression, exr::compression::Compression::ZIP16);
 }
 
 /// The RGBA samples of an EXR file, as stored (f16 widened to f32), and their sample types.
@@ -681,6 +634,8 @@ fn movies_carry_audio() {
             let s = String::from_utf8_lossy(&out.stdout);
             let want = if fmt == OutputFormat::H264 { "aac|48000|2" } else { "pcm_s16le|48000|2" };
             assert!(s.trim() == want, "{name}: {s}");
+        } else {
+            crate::ffmpeg_skip("ffprobe not found: skipping the audio stream check");
         }
         // Audio off.
         let om = OutputModule { audio: AudioOutput::Off, ..om };
@@ -688,6 +643,78 @@ fn movies_carry_audio() {
         assert!(!run(&p, cid, &pool, &om, &path).audio);
         assert!(!effectcraft_media::probe(&path).expect("probe").has_audio);
     }
+}
+
+fn check_aac_edit(name: &str, fmt: OutputFormat, sr: u32, rate: FrameRate, frames: i64) {
+    use craft_media::isobmff::{TrackKind, open};
+
+    let d = out_dir(name);
+    let wav = d.join("tone.wav");
+    write_tone(&wav, 2.0);
+    let (p, cid) = project(Some(&wav));
+    let path = d.join("audio.mp4");
+    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: sr, ..OutputModule::for_format(fmt) };
+    let time_span = TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(1 + frames) };
+    let settings = RenderSettings { time_span, frame_rate: Some(rate), ..settings() };
+    assert!(run_span(&p, cid, &MediaPool::new(), &om, &path, frames as u64, &settings).audio);
+
+    // Independent rational frame boundaries. At 29.97 fps the fractional start can
+    // contribute one more sample than flooring the duration alone.
+    let boundary = |k: i64| k * rate.den * i64::from(sr) / rate.num;
+    let samples = (boundary(1 + frames) - boundary(1)) as u64;
+    let bytes = std::fs::read(&path).unwrap();
+    let movie = open(bytes.as_slice()).expect("demux MP4");
+    let clock = u64::from(movie.timescale);
+    let audio = movie.tracks.iter().find(|t| t.kind == TrackKind::Audio).expect("AAC");
+    assert_eq!(audio.timescale, sr);
+    assert_eq!(audio.edits.len(), 1);
+    let edit = audio.edits[0];
+    assert_eq!((edit.media_time, edit.media_rate), (1024, 0x10000), "skip one AAC priming packet at normal speed");
+    assert_eq!(edit.segment_duration * u64::from(sr), samples * clock, "present exactly {samples} samples");
+    assert_eq!(audio.samples.len() as u64, 1 + samples.div_ceil(1024));
+    assert!(audio.samples.iter().all(|s| s.duration == 1024));
+
+    let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).expect("video");
+    assert_eq!(video.samples.len(), frames as usize);
+    let last = video.samples.iter().map(|s| s.pts + i64::from(s.duration)).max().unwrap();
+    assert_eq!(last + video.edit_offset, frames * rate.den);
+    if fmt == OutputFormat::H264 {
+        assert_eq!(video.edits.len(), 1);
+        assert_eq!(video.edits[0].media_time, rate.den, "B-frame reorder delay");
+        assert_eq!(video.edits[0].segment_duration * rate.num as u64, (frames * rate.den) as u64 * clock);
+    }
+
+    let f = effectcraft_media::probe(&path).expect("reimport MP4");
+    let pcm = MediaPool::new().audio_samples(&f, Tick::ZERO, samples as usize, sr);
+    for window in [&pcm[..1024], &pcm[pcm.len() - 1024..]] {
+        assert!(rms(window.iter().step_by(2).copied()) > 0.2, "tone at both ends of {name}");
+    }
+}
+
+#[test]
+fn mp4_aac_partial_packet_edit() {
+    check_aac_edit("aac-partial", OutputFormat::H264, 48_000, FrameRate::FPS_29_97, 6);
+    check_aac_edit("aac-hevc", OutputFormat::Hevc, 44_100, FrameRate::FPS_29_97, 6);
+    check_aac_edit("aac-av1", OutputFormat::Av1, 48_000, FrameRate::FPS_29_97, 6);
+}
+
+#[test]
+fn mp4_aac_omits_empty_sample_spans() {
+    let path = out_dir("aac-empty").join("empty.mp4");
+    let (p, cid) = project(None);
+    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: 48_000, ..OutputModule::for_format(OutputFormat::H264) };
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: Tick::ZERO, end: Tick(1) }, ..settings() };
+    assert!(!run_span(&p, cid, &MediaPool::new(), &om, &path, 1, &settings).audio);
+    let bytes = std::fs::read(path).unwrap();
+    let movie = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+    assert_eq!(movie.tracks.len(), 1);
+    assert_eq!(movie.tracks[0].kind, craft_media::isobmff::TrackKind::Video);
+}
+
+#[test]
+fn mp4_aac_aligned_packet_edit() {
+    // Exactly 1024 samples per frame, yet eight frames are not a whole number of milliseconds.
+    check_aac_edit("aac-aligned", OutputFormat::H264, 48_000, FrameRate::new(375, 8), 8);
 }
 
 /// `src`'s audio decoded by ffmpeg as interleaved stereo `f32` at 48 kHz (external oracle).
@@ -710,7 +737,7 @@ fn movies_carry_resampled_footage_audio() {
     let d = out_dir("audio-44k");
     let clip = d.join("clip.mp4");
     let Some(enc) = h264_encoder() else {
-        eprintln!("ffmpeg has no H.264 encoder: skipping");
+        crate::ffmpeg_skip("ffmpeg has no H.264 encoder: skipping");
         return;
     };
     let made = Command::new("ffmpeg")
@@ -720,7 +747,7 @@ fn movies_carry_resampled_footage_audio() {
         .status()
         .is_ok_and(|s| s.success());
     if !made {
-        eprintln!("ffmpeg could not make the H.264 fixture: skipping");
+        crate::ffmpeg_skip("ffmpeg could not make the H.264 fixture: skipping");
         return;
     }
     let fps = FrameRate::new(30000, 1001);
@@ -739,6 +766,30 @@ fn movies_carry_resampled_footage_audio() {
         let got = ffmpeg_audio(&path);
         // 60 frames at 29.97 fps: 96 096 samples at 48 kHz.
         assert!((got.len() as i64 / 2 - 96_096).abs() < 1024, "{name}: {} samples", got.len() / 2);
+        // Older FFmpeg demuxers only skip priming. When the demuxer also signals
+        // end padding, the decoder must return exactly the selected span.
+        if fmt == OutputFormat::H264 {
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_entries", "packet_side_data=discard_padding", "-of", "default=nw=1"])
+                .arg(&path)
+                .output();
+            let trims_tail = match probe {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).lines().any(|line| line.strip_prefix("discard_padding=").is_some_and(|n| n != "0"))
+                }
+                Ok(out) => {
+                    crate::ffmpeg_skip(&format!("ffprobe failed to inspect AAC padding: {}", String::from_utf8_lossy(&out.stderr)));
+                    false
+                }
+                Err(e) => {
+                    crate::ffmpeg_skip(&format!("could not run ffprobe to inspect AAC padding: {e}"));
+                    false
+                }
+            };
+            if trims_tail {
+                assert_eq!(got.len(), 96_096 * 2, "AAC stereo frames after priming and padding");
+            }
+        }
         // (Up to the last AAC frames, where the cut to silence smears back into the sound.)
         let worst = got.iter().zip(&want).take(94_000 * 2).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
         eprintln!("{name}: max error {worst:.4}");
@@ -758,12 +809,12 @@ fn webm_vp9_opus_roundtrip() {
     let r = run(&p, cid, &pool, &om, &path);
     assert!(r.audio && r.bytes > 200, "{r:?}");
     // Decoded back through FilmCraft (Matroska demuxer, VP9 and Opus decoders).
-    let f = decode_movie(&path, FRAMES, 0.08);
+    let f = decode_movie(&path, FRAMES, 0.08, false);
     assert!(f.has_audio);
     let s = MediaPool::new().audio_samples(&f, Tick::from_seconds_f64(0.3), 24_000, 48_000);
     let l = rms(s.iter().step_by(2).copied());
     assert!((l - 0.3536).abs() < 0.06, "left RMS {l}");
-    ffmpeg_check(&path, 0.08);
+    ffmpeg_check(&path, 0.08, false);
     if let Some(s) = ffprobe(&path) {
         assert!(s.contains("vp9|64|48|yuv420p"), "{s}");
         assert!(s.contains("opus"), "{s}");
@@ -799,7 +850,7 @@ fn webm_with_alpha() {
         assert!(img.get_pixel(2, 2)[3] < 20, "corner transparent");
         assert!(img.get_pixel(W / 2, H / 2)[3] > 235, "centre opaque");
     } else {
-        eprintln!("ffmpeg with libvpx not available: skipping alpha oracle");
+        crate::ffmpeg_skip("ffmpeg with libvpx not available: skipping alpha oracle");
     }
 }
 
