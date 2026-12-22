@@ -433,7 +433,10 @@ fn set_ui(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
     if let Some(th) = s("theme") {
         match crate::theme::ThemeKind::from_name(th) {
             Some(k) => app.set_theme(ctx, k),
-            None => return err("unknown theme (dark, darker, light)"),
+            None => {
+                let ids: Vec<&str> = effectcraft_engine::prefs::THEMES.iter().map(|(_, id)| *id).collect();
+                return err(format!("unknown theme ({})", ids.join(", ")));
+            }
         }
     }
     if let Some(f) = s("focused").and_then(PanelKind::from_name) {
@@ -1145,6 +1148,19 @@ mod tests {
         let reply = waiter.finish(&mut app);
         assert_eq!(reply["ok"], false, "an abandoned render cannot silently report a replacement project's queue");
         assert!(reply["error"].as_str().unwrap().contains("replaced before completion"));
+    }
+
+    /// The answer to an unknown theme names every Color Theme there is.
+    #[test]
+    fn an_unknown_theme_answer_lists_every_theme() {
+        let mut app = crate::EffectcraftApp::new(effectcraft_engine::Session::default());
+        let super::Outcome::Done(reply) = super::set_ui(&mut app, &egui::Context::default(), &serde_json::json!({"theme": "x"})) else {
+            panic!("ui.set answers at once");
+        };
+        let error = reply["error"].as_str().unwrap();
+        for (_, id) in effectcraft_engine::prefs::THEMES {
+            assert!(error.contains(id), "{id} is missing: {error}");
+        }
     }
 
     #[test]
