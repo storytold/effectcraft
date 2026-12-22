@@ -28,8 +28,9 @@
 
 use effectcraft_effects::puppet::PinKind;
 use effectcraft_geom::{Mat3, vec2};
-use effectcraft_keyframe::Value as KV;
+use effectcraft_keyframe::{ShapePath, Value as KV};
 use effectcraft_project::{Comp, ItemId, Layer, LayerId, Node, PropGroup, Uid};
+use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::link::quote;
@@ -182,65 +183,76 @@ fn has_inverse(m: &Mat3) -> bool {
     (ad - bc).abs() > 1e-12 * (ad.abs() + bc.abs())
 }
 
+/// The transform properties [`group_matrix_js`] reads: a group's Opacity is none of them.
+const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "skew", "skewAxis"];
+
 /// Whether a transform of the shape groups `uid` lies in reads the path itself. Points Follow Nulls
 /// makes the path read those transforms, so such a transform and the path would read each other:
 /// the runtime stops the cycle by giving each the other's keyframed value, and the path would
 /// disagree with what is drawn. Found as the runtime sees it: the path is made a plain value
 /// (without its keys and expression), changed in every part, and the transforms with expressions
-/// are evaluated for each; one that changes reads the path. Without an expression engine nothing
-/// reads anything.
-fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, path: &effectcraft_keyframe::ShapePath) -> bool {
+/// are evaluated for each at the layer's frames; one that changes reads the path. Without an
+/// expression engine nothing reads anything.
+/// Known limit: this is about the project as it is. An expression that reads the path only once
+/// another value changes is found no more than one written later. Of a layer longer than
+/// [`CYCLE_FRAMES`] frames, that many are looked at, spread evenly.
+fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, path: &ShapePath) -> bool {
     if s.expr.is_none() {
         return false;
     }
-    let Some(layer) = s.project.comp(cid).and_then(|c| c.layer(lid)) else { return false };
-    let mut driven = vec![];
-    for g in enclosing_groups(layer, uid) {
-        if let Some(tr) = g.sub("transform") {
-            tr.walk("", &mut |_, pr| {
-                if pr.has_expression() {
-                    driven.push(pr.uid);
-                }
-            });
-        }
-    }
+    let Some(comp) = s.project.comp(cid) else { return false };
+    let Some(layer) = comp.layer(lid) else { return false };
+    let groups = enclosing_groups(layer, uid);
+    let inputs = groups.iter().filter_map(|g| g.sub("transform")).flat_map(|tr| MATRIX_INPUTS.iter().filter_map(|id| tr.get(id)));
+    let driven: Vec<Uid> = inputs.filter(|pr| pr.has_expression()).map(|pr| pr.uid).collect();
     if driven.is_empty() {
         return false;
     }
-    let values = |changed: bool| -> Option<Vec<Vec<f64>>> {
-        let mut shape = path.clone();
-        if changed {
-            let nudge = |v: &mut [[f64; 2]], by: [f64; 2]| v.iter_mut().for_each(|p| *p = [p[0] + by[0], p[1] + by[1]]);
-            nudge(&mut shape.vertices, [13.0, -7.0]);
-            nudge(&mut shape.in_tangents, [3.0, 5.0]);
-            nudge(&mut shape.out_tangents, [-4.0, 2.0]);
-            shape.closed = !shape.closed;
+    // Each point moves by an amount of its own, so what an expression makes of two of them (their
+    // distance) changes as well.
+    let mut changed = path.clone();
+    for (k, points) in [&mut changed.vertices, &mut changed.in_tangents, &mut changed.out_tangents].into_iter().enumerate() {
+        for (i, p) in points.iter_mut().enumerate() {
+            let n = (3 * i + k + 1) as f64;
+            *p = [p[0] + 13.0 + n * n * 0.37, p[1] - 7.0 - n * n * 0.61];
         }
+    }
+    changed.closed = !changed.closed;
+    let with = |shape: ShapePath| -> Option<effectcraft_project::Project> {
         let mut project = (*s.project).clone();
         let pr = project.comp_mut(cid)?.layer_mut(lid)?.props.find_mut(uid)?;
         (pr.expr, pr.keys, pr.value) = (None, vec![], KV::Path(shape));
+        Some(project)
+    };
+    let (Some(before), Some(after)) = (with(path.clone()), with(changed)) else { return false };
+    let values = |project: &effectcraft_project::Project, time: Tick| -> Option<Vec<f64>> {
         let comp = project.comp(cid)?;
         let layer = comp.layer(lid)?;
         let ctx = effectcraft_render::EvalCtx {
-            project: &project,
+            project,
             comp_id: cid,
             comp,
-            time: s.time_of(cid),
+            time,
             expr: s.expr.as_deref(),
             footage: Some(s.footage.as_ref()),
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
         };
-        driven.iter().map(|u| Some(ctx.value(layer, layer.props.find(*u)?).components())).collect()
+        Some(driven.iter().filter_map(|u| layer.props.find(*u)).flat_map(|pr| ctx.value(layer, pr).components()).collect())
     };
-    match (values(false), values(true)) {
-        (Some(a), Some(b)) => {
-            a.len() != b.len() || a.iter().zip(&b).any(|(x, y)| x.len() != y.len() || x.iter().zip(y).any(|(p, q)| (p - q).abs() > 1e-9 * (1.0 + p.abs())))
-        }
+    let reads_at = |time: Tick| match (values(&before, time), values(&after, time)) {
+        (Some(a), Some(b)) => a.len() != b.len() || a.iter().zip(&b).any(|(p, q)| (p - q).abs() > 1e-9 * (1.0 + p.abs())),
         _ => false,
-    }
+    };
+    let (first, step) = (layer.in_point.max(Tick::ZERO), comp.frame_duration());
+    let frames = ((layer.out_point.min(comp.duration) - first).0 / step.0.max(1)).max(0);
+    let stride = (frames / CYCLE_FRAMES).max(1);
+    reads_at(s.time_of(cid)) || (0..frames).step_by(stride as usize).any(|n| reads_at(Tick(first.0 + n * step.0)))
 }
+
+/// How many of a layer's frames [`groups_read_the_path`] looks at, at most twice this.
+const CYCLE_FRAMES: i64 = 3000;
 
 /// The shape groups `uid` lies in, outermost first: their transforms carry it into layer space, as
 /// in `effectcraft_render::shapes::item_matrix`. Empty for a mask.

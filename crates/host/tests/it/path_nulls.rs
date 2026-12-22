@@ -479,6 +479,20 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
     // The forward rigs read the group without the path reading it back: no cycle.
     assert!(s.execute("paths.nullsFollowPoints", json!({"layer": l, "path": path})).is_ok());
 
+    // Neither what it makes of two points nor a read that starts later in the layer slips through.
+    let read = "var p = content(1).content(1).path.points();\n";
+    for value in ["[50 + p[1][0] - p[0][0], 0]", "time > 0.5 ? [p[0][0], 0] : [50, 0]"] {
+        let (mut s, l, path) = group_driven_by(&format!("{read}{value}"));
+        let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+        assert!(e.contains("reads the path"), "{value}: {e}");
+    }
+    // The rig reads no Opacity, so one that reads the path is no cycle.
+    let (mut s, l, path) = group_driven_by("[50, 10]");
+    let opacity = format!("{}/transform/opacity", path.rsplit_once("/contents/").unwrap().0);
+    let expression = format!("{read}50 + p[0][0] * 0.1");
+    s.execute("prop.setExpression", json!({"layer": l, "path": opacity, "expression": expression})).unwrap();
+    s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap();
+
     let (mut s, l, path) = group_driven_by("[50 + time * 0, 10]");
     let nulls = ids(&s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap()["nulls"]);
     assert_eq!(nulls.len(), 3, "one null per vertex");
