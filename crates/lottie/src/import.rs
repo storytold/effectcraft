@@ -12,7 +12,7 @@ use effectcraft_project::{
     AlphaMode, AutoOrient, Comp, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Marker, MatteKind, Node, ParamUi, Project,
     PropGroup, Property, Solid, TrackMatte,
 };
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::Tick;
 
 use crate::anim::{self, Im, import_animated, import_prop};
 use crate::export::{fx_by_id, fx_by_type, fx_params, mask_mode_from};
@@ -115,7 +115,7 @@ pub fn import(
     let doc = document(bytes)?;
     let (Some(w), Some(h)) = (doc.width, doc.height) else { return Err(LottieError::Parse("missing `w`/`h`".into())) };
     let fr = doc.frame_rate.filter(|v| *v > 0.0).unwrap_or(30.0);
-    let rate = FrameRate::from_f64(fr);
+    let rate = effectcraft_project::limits::decimal_rate(fr);
     let tb = Timebase { rate };
     let name = doc.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(fallback_name).to_string();
     let ip = doc.in_point.unwrap_or(0.0);
@@ -156,7 +156,7 @@ pub fn import(
             let layer = layer_sizes.get(id).copied();
             let aw = a.width.map(|v| v as u32).or(layer.map(|l| l.0)).unwrap_or(w);
             let ah = a.height.map(|v| v as u32).or(layer.map(|l| l.1)).unwrap_or(h);
-            let arate = a.frame_rate.map(FrameRate::from_f64).unwrap_or(rate);
+            let arate = a.frame_rate.map(effectcraft_project::limits::decimal_rate).unwrap_or(rate);
             let c = Comp::new(aw, ah, arate, duration);
             let nm = a.name.as_deref().unwrap_or(id).to_string();
             let item = project.add_item(&nm, Label::Sandstone, Some(folder), ItemKind::Comp(Arc::new(c)));
@@ -265,8 +265,8 @@ fn precomp_layer_sizes<'a>(top: &'a [LottieLayer], assets: &'a [Asset]) -> HashM
     out
 }
 
-fn transform(im: &Im, ks: &Transform, tr: &mut PropGroup, next: &mut u64) {
-    let set = |tr: &mut PropGroup, m: &str, j: Option<&Animated>, conv: &dyn Fn(&Json) -> Option<Value>| {
+fn transform(im: &mut Im, ks: &Transform, tr: &mut PropGroup, next: &mut u64) {
+    let mut set = |tr: &mut PropGroup, m: &str, j: Option<&Animated>, conv: &dyn Fn(&Json) -> Option<Value>| {
         if let Some(p) = tr.get_mut(m) {
             import_animated(im, j, p, conv);
         }
@@ -303,7 +303,7 @@ fn transform(im: &Im, ks: &Transform, tr: &mut PropGroup, next: &mut u64) {
     }
 }
 
-fn masks(im: &Im, ids: &mut Ids, list: &[Mask], g: &mut PropGroup) {
+fn masks(im: &mut Im, ids: &mut Ids, list: &[Mask], g: &mut PropGroup) {
     for (i, m) in list.iter().enumerate() {
         let mode = mask_mode_from(m.mode.as_deref().unwrap_or("a"));
         let name = m.name.clone().unwrap_or(format!("Mask {}", i + 1));
@@ -464,7 +464,7 @@ fn build_layers(cx: &mut Ctx, project: &mut Project, comp: &mut Comp, layers: &[
         }
         let mut next = project.next_id;
         if let (Some(ks), Some(tr)) = (&j.transform, l.props.sub_mut("transform")) {
-            transform(&cx.im, ks, tr, &mut next);
+            transform(&mut cx.im, ks, tr, &mut next);
         }
         let mut ids = Ids(&mut next);
         match (&source, &j.content) {
@@ -482,7 +482,7 @@ fn build_layers(cx: &mut Ctx, project: &mut Project, comp: &mut Comp, layers: &[
             (LayerSource::Comp { .. }, LayerContent::Precomp(p)) => {
                 if let Some(tm) = &p.time_remap {
                     let mut pr = ids.prop("timeRemap", "Time Remap", Value::Scalar(0.0)).with_ui(ParamUi::Number);
-                    import_prop(&cx.im, &tm.0, &mut pr, &anim::to_scalar);
+                    import_prop(&mut cx.im, &tm.0, &mut pr, &anim::to_scalar);
                     l.props.children.insert(0, Node::Prop(pr));
                 }
             }
@@ -491,7 +491,7 @@ fn build_layers(cx: &mut Ctx, project: &mut Project, comp: &mut Comp, layers: &[
         if let Some(list) = &j.masks
             && let Some(g) = l.props.sub_mut("masks")
         {
-            masks(&cx.im, &mut ids, list, g);
+            masks(&mut cx.im, &mut ids, list, g);
         }
         if let Some(list) = &j.effects
             && let Some(g) = l.props.sub_mut("effects")
