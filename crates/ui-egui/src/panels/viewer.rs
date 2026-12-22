@@ -1373,8 +1373,16 @@ fn begin_liquify(app: &EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> Option<
         if !layer_hit(ectx, *lid, cpt) {
             return None;
         }
-        // 2D shape effects run in comp space. For 3D, use the viewer's current camera.
-        let inv = if layer.is_3d() { fx2c(ectx, layer) } else { ectx.effect_to_comp(layer) }.inverse()?;
+        // An adjustment layer's effects run on the comp below, in comp coordinates (as the
+        // renderer does). 2D shape effects run in comp space too. For 3D, use the viewer's camera.
+        let inv = if layer.switches.adjustment {
+            Mat3::IDENTITY
+        } else if layer.is_3d() {
+            fx2c(ectx, layer)
+        } else {
+            ectx.effect_to_comp(layer)
+        }
+        .inverse()?;
         let p = inv.apply(gv2(cpt[0], cpt[1]));
         // The renderer samples the mesh at effect point − Distortion Mesh Offset.
         let off = fx.get("distortionMeshOffset").map(|q| ectx.value(layer, q).as_vec2()).unwrap_or([0.0; 2]);

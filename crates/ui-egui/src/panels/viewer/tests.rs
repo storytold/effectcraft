@@ -351,6 +351,48 @@ fn liquify_drag_in_the_viewer_strokes_instead_of_moving_the_layer() {
     assert!(strokes(&h).is_empty(), "and paints nothing");
 }
 
+/// An adjustment layer's Liquify runs on the comp below, in comp coordinates, whatever the layer's
+/// own transform: a stroke lands under the pointer, less the Distortion Mesh Offset.
+#[test]
+fn liquify_on_a_moved_adjustment_layer_strokes_in_comp_space() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"width": 320, "height": 180, "duration": 2})).unwrap();
+    let lid = session.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("layer.setSwitch", json!({"layers": [lid], "switch": "adjustment", "value": true})).unwrap();
+    session.execute("prop.set", json!({"layer": lid, "path": "transform/position", "value": [190, 110, 0]})).unwrap();
+    session.execute("effect.apply", json!({"layers": [lid], "effect": "Liquify"})).unwrap();
+    session.execute("prop.set", json!({"layer": lid, "path": "effects/#1/distortionMeshOffset", "value": [10, 5]})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    let a = super::comp_to_screen(&ctx, [120.0, 90.0]).unwrap();
+    let b = super::comp_to_screen(&ctx, [200.0, 90.0]).unwrap();
+    h.event(egui::Event::PointerMoved(a));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for i in 1..=8 {
+        h.event(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 8.0)));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    let c = h.state().session.active_comp().unwrap();
+    let fx = c.layer(LayerId(lid)).unwrap().effects().unwrap().groups().next().unwrap();
+    let s = match &fx.get("distortionMesh").unwrap().value {
+        effectcraft_engine::keyframe::Value::Str(s) => effectcraft_engine::effects::distort4::parse_strokes(s),
+        _ => vec![],
+    };
+    assert_eq!(s.len(), 1, "one stroke");
+    let (first, last) = (s[0].points.first().unwrap(), s[0].points.last().unwrap());
+    // Pointer minus offset, ignoring the layer's (190, 110) position.
+    assert!((first[0] - 110.0).abs() < 1.0 && (last[0] - 190.0).abs() < 1.0, "{:?}", s[0].points);
+    assert!((first[1] - 85.0).abs() < 1.0 && (last[1] - 85.0).abs() < 1.0, "{:?}", s[0].points);
+}
+
 #[test]
 fn every_pen_edit_shows_a_cursor_unlike_drawing() {
     use pen::{PenAction, PenCursor, PenHit, PenMod, action};
