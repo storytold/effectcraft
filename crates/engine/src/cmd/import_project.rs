@@ -63,16 +63,18 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sub, saved_by) = read_project(s, &path)?;
     // (channel selection can't be animated, as in After Effects: said with the import's warnings)
     let lost = crate::upgrade_effects(&mut sub);
+    // Refuse before anything of the session changes (its stored footage paths included). The file
+    // itself loaded, so its counter is in range: it is the open project that has no room left.
+    let base = s.project.next_id;
+    if sub.next_id.checked_add(base).is_none_or(|n| n > effectcraft_project::limits::MAX_NEXT_ID) {
+        return Err(bad(C, format!("{path} can't be imported: the open project has no room left for its ids (they would go out of range)")));
+    }
     let file = std::path::Path::new(&path);
     // Existing freezes can have been created with the stored path or its resolved form.
     let mut freezes = crate::roto::imported_object_matte_freezes(&sub);
     let missing = resolve_footage(s, &mut sub, &path);
     s.stored_paths.add(&sub, Some(&path));
     // The imported project's own render queue stays behind (as for templates).
-    let base = s.project.next_id;
-    if sub.next_id.checked_add(base).is_none() {
-        return Err(bad(C, format!("{path} has ids out of range")));
-    }
     freezes.extend(crate::roto::imported_object_matte_freezes(&sub));
     essential::offset_ids(&mut sub, base);
     let preserved = crate::roto::rekey_imported_object_mattes(&mut sub, base, freezes, s.expr.as_deref(), s.services.as_ref(), &s.stored_paths);

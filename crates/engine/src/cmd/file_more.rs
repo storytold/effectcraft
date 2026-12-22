@@ -432,6 +432,8 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = str_p(p, "folder").ok_or_else(|| bad("file.collectFiles", "missing `folder`"))?.trim_end_matches('/').to_string();
+    // Refused before any file is copied: the project file written below must open again.
+    s.project.check_next_id_savable()?;
     let stem = s
         .path
         .as_deref()
