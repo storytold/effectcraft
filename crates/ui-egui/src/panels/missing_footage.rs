@@ -121,9 +121,10 @@ fn rows(app: &mut EffectcraftApp) -> Arc<[Row]> {
 }
 
 /// Open the window when it is due and nothing is in its way: its project's footage check, a search for the files or an
-/// import still running (an import can end with a question of its own, which is not asked over a dialog), another dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its
-/// answer), or something its user is in the middle of ([`InUse`]) in the main window or in a panel's own OS window,
-/// which takes no input either while a dialog is up. A window whose project was replaced closes without a word.
+/// import still running (an import can end with a question of its own, which is not asked over a dialog), another
+/// dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its answer), or something its
+/// user is in the middle of ([`InUse`]) in the main window or in a panel's own OS window, which takes no input either
+/// while a dialog is up. A window whose project was replaced closes without a word.
 pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let seen = (app.session.script_ui.project_epoch, app.session.script_ui.opened_epoch);
     let state = &mut app.dialog_state.missing_footage;
