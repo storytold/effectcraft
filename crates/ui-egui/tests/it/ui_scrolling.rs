@@ -352,8 +352,19 @@ fn metadata_scrolls_to_the_end_of_a_long_comment() {
     app.show_panel(PanelKind::Metadata);
     app.ui.maximized = Some(PanelKind::Metadata);
     h.run_steps(3);
-    let (_, max) = scrolled(&h, "metadata.scroll");
-    assert!(max >= 1000.0 - 240.0, "the extent reaches the end of the field: {max}");
+    let field = |h: &Harness<'_, EffectcraftApp>| {
+        h.get_by(|n| n.role() == egui::accesskit::Role::MultilineTextInput && n.value().is_some_and(|v| v.contains("line 99"))).rect()
+    };
+    let bar = rect(&h, "metadata.scroll");
+    let top = field(&h);
+    assert!(top.height() > 1000.0, "the field holds every line: {top:?}");
+    wheel(&mut h, pos2(bar.min.x - 60.0, bar.center().y), -5000.0);
+    let (offset, max) = scrolled(&h, "metadata.scroll");
+    assert!(max > 0.0 && (offset - max).abs() < 0.01, "scrolled to the end: {offset} of {max}");
+    let end = field(&h);
+    assert!((top.min.y - end.min.y - offset).abs() < 0.5, "the field moves up with the panel: {top:?} to {end:?}");
+    let below = bar.max.y - end.max.y;
+    assert!((0.0..20.0).contains(&below), "its last line is in view, just above the panel's bottom: {end:?}, bar {bar:?}");
 }
 
 /// A window of `height` with one `panel` maximized, with rows to fill it: effects on the selected
