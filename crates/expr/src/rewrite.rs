@@ -1014,8 +1014,8 @@ fn for_target(head: &[Item], names: &mut Names) {
     }
 }
 
-/// The names a template literal's `${…}` substitutions might write: every name in the template
-/// but members (`a.x`). Finding where a substitution ends would take a full parse (a `}` may sit
+/// The names a template literal's `${…}` substitutions might write: every name in the template,
+/// members and literal text included. Finding where a substitution ends would take a full parse (a `}` may sit
 /// in a string, comment or regex inside it), and a name listed but never written does no harm.
 fn template_written(t: &Tok, names: &mut Names) {
     if !t.text.contains("${") {
@@ -1035,10 +1035,7 @@ fn template_written(t: &Tok, names: &mut Names) {
                     break;
                 }
             }
-            let member = c[..start].iter().rev().find(|ch| !ch.is_whitespace()).is_some_and(|p| *p == '.' || *p == '#');
-            if !member {
-                names.add(&Tok { kind: Kind::Ident, text: c[start..i].iter().collect(), ws: String::new(), nl: false });
-            }
+            names.add(&Tok { kind: Kind::Ident, text: c[start..i].iter().collect(), ws: String::new(), nl: false });
         } else if c[i].is_ascii_digit() {
             while i < c.len() && is_ident_part(c[i]) {
                 i += 1;

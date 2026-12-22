@@ -305,6 +305,8 @@ fn an_expression_keeps_a_built_in_name_however_it_writes_it() {
     assert_close!(f.num("`${// }\nlength = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
     assert_close!(f.num("`${/}/.test('}') ? (length = 5) : 0}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
     assert_close!(f.num("`${'}'}${length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${[...length] = [5]}`;\nlength[0] === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// done.\nlength = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
     // Like any `var`, the name cannot be deleted: the expression keeps its own after a `delete`.
     assert_close!(f.num("var length;\ndelete length ? 0 : 1", 0.0), 1.0);
     assert_close!(f.num("var length = 5;\ndelete length;\nlength = 6;\nlength === 6 ? 1 : 0", 0.0), 1.0);
