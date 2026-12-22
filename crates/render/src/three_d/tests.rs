@@ -897,6 +897,7 @@ fn a_motion_blurred_frame_runs_the_cameras_expressions_once_per_sample() {
 /// layer (a drag's preview shares the id) is never answered from the memo.
 #[test]
 fn a_memo_remembers_a_cameras_frame_but_not_an_edited_copys() {
+    use super::camera::memo;
     let (p, cid, _) = moving_camera_comp(1);
     let host = CameraCounting(std::sync::atomic::AtomicUsize::new(0));
     let count = || host.0.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -908,7 +909,11 @@ fn a_memo_remembers_a_cameras_frame_but_not_an_edited_copys() {
     let per_call = count();
     assert!(per_call > 0, "the fixture must run the camera's expression");
     let _memo = EvalMemo::scope(&p);
-    for _ in 0..4 {
+    assert_eq!(super::camera::layer_frame(&ctx, cam), fresh);
+    // The frame itself is kept, not only the values of the properties it is worked out from.
+    let kept = memo::frame(&ctx, cam).and_then(|key| memo::get(key, &memo::mark(&ctx)));
+    assert!(matches!(kept, Some(memo::Value::Frame(f)) if f == fresh), "the first call keeps the frame");
+    for _ in 0..3 {
         assert_eq!(super::camera::layer_frame(&ctx, cam), fresh);
     }
     let runs = count();
