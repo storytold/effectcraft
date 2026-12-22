@@ -6,7 +6,7 @@ use effectcraft_project::BitDepth;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, diff, effect_case, gpu, n, opts, set};
+use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, diff, effect_case, effect_direct_on, gpu, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -148,9 +148,12 @@ fn mirror_offset_polar_spherize_corner_pin() {
     effect_case("ec.distort.spherize", &[("radius", n(35.0)), ("center", pt(30.0, 25.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(5.0, 3.0)), ("ur", pt(60.0, 8.0)), ("lr", pt(66.0, 40.0)), ("ll", pt(2.0, 44.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(-8.0, 6.0)), ("ur", pt(75.0, -4.0)), ("lr", pt(50.0, 30.0)), ("ll", pt(12.0, 50.0))]);
+    effect_case("ec.distort.cornerpin", &[("ul", pt(9.0, 5.0)), ("ur", pt(21.0, 8.0)), ("lr", pt(17.0, 21.0)), ("ll", pt(11.0, 17.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(70.0, 55.0)), ("ur", pt(120.0, 55.0)), ("lr", pt(120.0, 90.0)), ("ll", pt(70.0, 90.0))]);
     // The horizon runs through the buffer.
     effect_case("ec.distort.cornerpin", &[("ul", pt(25.0, 4.0)), ("ur", pt(45.0, 4.0)), ("lr", pt(80.0, 74.0)), ("ll", pt(-10.0, 74.0))]);
+    // The horizon runs through pixel centres.
+    effect_case("ec.distort.cornerpin", &[("ul", pt(0.0, 0.0)), ("ur", pt(10.0, 0.0)), ("lr", pt(6.0, 6.0)), ("ll", pt(0.0, 10.0))]);
 }
 
 #[test]
@@ -189,6 +192,23 @@ fn twirl_legacy_ripple_pulse_power_pin() {
     effect_case("ec.distort.ccripplepulse", &[("pulseLevel", n(-60.0)), ("amplitude", n(150.0)), ("renderBump", on()), ("center", pt(25.0, 20.0))]);
     effect_case("ec.distort.ccpowerpin", &[("topLeft", pt(5.0, 3.0)), ("bottomRight", pt(62.0, 38.0))]);
     effect_case("ec.distort.ccpowerpin", &[("topRight", pt(80.0, -6.0)), ("bottomLeft", pt(-4.0, 50.0)), ("expandLeft", n(20.0)), ("expandBottom", n(-10.0))]);
+    for perspective in [100.0, 40.0] {
+        effect_case(
+            "ec.distort.ccpowerpin",
+            &[
+                ("topLeft", pt(9.0, 5.0)),
+                ("topRight", pt(21.0, 8.0)),
+                ("bottomRight", pt(19.0, 20.0)),
+                ("bottomLeft", pt(8.0, 17.0)),
+                ("perspective", n(perspective)),
+            ],
+        );
+    }
+    // The horizon runs through pixel centres.
+    effect_case(
+        "ec.distort.ccpowerpin",
+        &[("topLeft", pt(0.0, 0.0)), ("topRight", pt(10.0, 0.0)), ("bottomRight", pt(6.0, 6.0)), ("bottomLeft", pt(0.0, 10.0))],
+    );
     // Perspective below 100 %: blended toward the bilinear inverse.
     effect_case("ec.distort.ccpowerpin", &[("topRight", pt(80.0, -6.0)), ("bottomLeft", pt(-4.0, 50.0)), ("perspective", n(0.0))]);
     effect_case("ec.distort.ccpowerpin", &[("topLeft", pt(12.0, 6.0)), ("bottomRight", pt(75.0, 30.0)), ("perspective", n(40.0)), ("expandTop", n(15.0))]);
@@ -219,6 +239,10 @@ fn power_pin_negative_expansion_matches_cpu() {
             );
         }
     }
+    // Close to the horizon a pixel above the top side would take in part of an opaque layer.
+    let pins = [("topLeft", pt(32.8, 20.05)), ("topRight", pt(37.2, 20.05)), ("bottomRight", pt(77.2, 40.05)), ("bottomLeft", pt(-7.2, 40.05))];
+    let set: Vec<_> = pins.into_iter().chain([("expandLeft", n(-10.0))]).collect();
+    effect_direct_on("ec.distort.ccpowerpin", &set, false, |w, h| effectcraft_raster::Image::filled(w, h, [0.8, 0.2, 0.1, 1.0]));
 }
 
 /// An earlier effect drew around the layer: behind the pin's horizon a plain divide by w would show
@@ -279,7 +303,9 @@ fn power_pin_projective_pole_is_transparent_on_both_backends() {
                 assert!(pixel(32.0, -1.0)[3] > 0.99, "front-facing expansion remains visible");
             }
             if perspective == 0.0 {
-                assert!(pixel(32.0, -3.0)[3] > 0.99, "bilinear expansion has no projective pole");
+                // The layer ends at y = -3.5, inside this pixel at half resolution: 3/4 of it is covered.
+                let covered = if scale == 1.0 { 1.0 } else { 0.75 };
+                assert!((pixel(32.0, -3.0)[3] - covered).abs() < 0.01, "bilinear expansion has no projective pole, scale {scale}");
             }
             let cpu = (spec.render)(&ctx(), buf.clone());
             assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));

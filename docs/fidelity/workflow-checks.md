@@ -88,7 +88,8 @@ reported when this device cannot create its compute pipeline, never counted as a
 Native GPU threshold regressions now compare prepared quantized buffers directly with the CPU:
 quantization uses the CPU-rounded reciprocal and matching half-up arithmetic; channel Arithmetic
 refines unpremultiplication, and median division refines the residual twice before strict Dust &
-Scratches thresholds. These checks retain the existing image tolerances. Power Pin admits a small
-f32 inverse-solve error at exact quad edges and clamps accepted coordinates to the source domain.
+Scratches thresholds. These checks retain the existing image tolerances. Perspective Pin weights a
+pixel by roughly the part of it inside the quad and keeps its samples inside the source domain, so an
+f32 inverse-solve error at the quad's edges changes a pixel's alpha only slightly.
 The original half-scale right-edge fixture and neighboring quantization-boundary samples reproduce
 the failures. Full backend qualification and performance measurement remain separate acceptance work.

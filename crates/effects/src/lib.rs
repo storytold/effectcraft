@@ -88,11 +88,11 @@ pub use color_fx::{
 pub use color_fx::{COLORAMA_PRESETS, ColoramaPalette};
 pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, shadow_highlight_amounts};
 pub use color3::{OffsetCurve, parse_map, tint_offset};
-pub use distort::{corner_pin_crosses_horizon, transform_grow, transform_matrix_px, transform_shutter};
+pub use distort::{corner_pin_crosses_horizon, corner_pin_filters, transform_grow, transform_matrix_px, transform_shutter};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{
-    POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_pad, power_pin_partial_padding, reshape_setup,
-    smear_setup, warp_inverse_map,
+    POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_outline, power_pin_pad,
+    power_pin_partial_padding, power_pin_source, reshape_setup, smear_setup, warp_inverse_map,
 };
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;

@@ -3,6 +3,7 @@
 //! pickers, a small deterministic RNG and per-pixel helpers.
 
 use effectcraft_color::{luminance, rgb_to_hsl};
+use effectcraft_geom::{Mat3, Vec2, vec2};
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{ParamUi, Property};
@@ -416,6 +417,42 @@ pub fn gen_image(w: u32, h: u32, f: impl Fn(usize, usize) -> Px + Sync) -> Image
     let mut img = Image::new(w, h);
     map_xy(&mut img, |x, y, _| f(x, y));
     img
+}
+
+/// Where `inv` (destination → source) takes `p`, and the source steps to the next destination
+/// pixel right and down from there (see [`Image::sample_area`]). None on the horizon, where no
+/// source lies. Within a pixel of it the steps are zero: the source runs away too fast there for
+/// them to describe the pixel.
+pub(crate) fn inverse_steps(inv: &Mat3, p: Vec2) -> Option<[Vec2; 3]> {
+    let [r0, r1, r2] = inv.0;
+    let w = r2[0] * p.x + r2[1] * p.y + r2[2];
+    if w == 0.0 {
+        return None;
+    }
+    let at = inv.apply(p);
+    if w.abs() <= r2[0].abs() + r2[1].abs() {
+        return Some([at, Vec2::ZERO, Vec2::ZERO]);
+    }
+    let k = 1.0 / w;
+    let step = |i: usize| vec2((r0[i] - at.x * r2[i]) * k, (r1[i] - at.y * r2[i]) * k);
+    Some([at, step(0), step(1)])
+}
+
+/// Assert that a white layer pinned to `quad` has each pixel's covered area as its alpha.
+#[cfg(test)]
+pub(crate) fn assert_covers(img: &Image, quad: &[[f64; 2]; 4]) {
+    const N: usize = 16;
+    let mut partial = 0;
+    for y in 0..img.height as usize {
+        for x in 0..img.width as usize {
+            let at = |i: usize, k: usize| i as f64 + (k as f64 + 0.5) / N as f64;
+            let hits = (0..N * N).filter(|k| point_in_poly(quad, at(x, k % N), at(y, k / N))).count();
+            let (area, alpha) = (hits as f32 / (N * N) as f32, img.get(x as i64, y as i64)[3]);
+            partial += usize::from(area > 0.0 && area < 1.0);
+            assert!((alpha - area).abs() < 0.1, "pixel ({x}, {y}): alpha {alpha}, covered area {area}");
+        }
+    }
+    assert!(partial > 0, "the quad has no edge pixels");
 }
 
 /// Replace the alpha of `img` with `new_a`, keeping straight colour. Pixels that were (nearly)

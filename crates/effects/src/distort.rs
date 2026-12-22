@@ -1,12 +1,12 @@
 //! Distort effects: inverse-mapped warps (each output pixel samples the source).
 
-use effectcraft_geom::{Mat3, vec2};
+use effectcraft_geom::{Mat3, Rect, Vec2, vec2};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-use crate::util::{gen_image, layer_rect};
+use crate::util::{gen_image, inverse_steps, layer_rect};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -387,6 +387,12 @@ fn transform(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Whether a Corner Pin with this inverse matrix needs its pixels' areas averaged. An affine pin
+/// that shrinks nothing does not: the plain warp draws it, and copies an identity pin.
+pub fn corner_pin_filters(inv: &Mat3) -> bool {
+    !inv.is_affine() || inverse_steps(inv, Vec2::ZERO).is_some_and(|[_, right, down]| effectcraft_raster::averages_area(right, down))
+}
+
 /// Whether a Corner Pin's horizon runs through the buffer although the whole layer lies in front of
 /// it: the room added to hold the corners, or what an earlier effect drew around the layer, reaches
 /// that far out. `quad` takes the unit square to the corners, `m` the buffer's pixels to where they
@@ -421,24 +427,30 @@ fn corner_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let o = b.to_px([0.0, 0.0]);
     let m = quad * Mat3::scale(vec2(1.0 / (w * b.scale), 1.0 / (h * b.scale))) * Mat3::translate(vec2(-o.0, -o.1));
     let (width, height) = (b.img.width, b.img.height);
-    b.img = match m.inverse() {
-        // The four corners of such a buffer don't bound its picture, and a plain divide by w would
-        // draw what lies behind the horizon mirrored.
-        Some(inv) if corner_pin_crosses_horizon(&quad, &m, [width, height]) => gen_image(width, height, |x, y| {
-            let p = vec2(x as f64 + 0.5, y as f64 + 0.5);
-            let [gx, gy, g] = inv.0[2];
-            if gx * p.x + gy * p.y + g <= 0.0 {
-                return [0.0; 4];
-            }
-            let s = inv.apply(p);
-            b.img.sample_bilinear(s.x, s.y)
-        }),
-        _ => {
-            let mut out = Image::new(width, height);
-            effectcraft_raster::composite_warp(&mut out, &b.img, &m, &Default::default());
-            out
-        }
+    let Some(inv) = m.inverse() else {
+        b.img = Image::new(width, height);
+        return b;
     };
+    if !corner_pin_filters(&inv) {
+        let mut out = Image::new(width, height);
+        effectcraft_raster::composite_warp(&mut out, &b.img, &m, &Default::default());
+        b.img = out;
+        return b;
+    }
+    let buffer = Rect::from_size(f64::from(width), f64::from(height));
+    // The four corners of a buffer with the horizon in it don't bound its picture, and a plain
+    // divide by w would draw what lies behind the horizon mirrored.
+    let horizon = corner_pin_crosses_horizon(&quad, &m, [width, height]);
+    let bounds = if horizon { buffer } else { m.map_rect(&buffer).inflate(1.0).round_out().intersect(&buffer) };
+    let src = &b.img;
+    b.img = gen_image(width, height, |x, y| {
+        let p = vec2(x as f64 + 0.5, y as f64 + 0.5);
+        let [gx, gy, g] = inv.0[2];
+        if p.x < bounds.x0 || p.y < bounds.y0 || p.x > bounds.x1 || p.y > bounds.y1 || (horizon && gx * p.x + gy * p.y + g <= 0.0) {
+            return [0.0; 4];
+        }
+        inverse_steps(&inv, p).map_or([0.0; 4], |[at, right, down]| src.sample_area(at, right, down))
+    });
     b
 }
 
@@ -598,6 +610,31 @@ mod tests {
         assert!(o.img.width >= 60 && o.img.height >= 40, "{}x{}", o.img.width, o.img.height);
         let (cx, cy) = (o.offset[0] as i64 + 50, o.offset[1] as i64 + 35);
         assert!(o.img.get(cx, cy)[0] > 0.9);
+    }
+
+    /// A quad several times smaller than a 320×180 layer, with no side along the pixel grid.
+    const SMALL_QUAD: [[f64; 2]; 4] = [[20.0, 12.0], [66.0, 21.0], [61.0, 78.0], [27.0, 70.0]];
+
+    fn pinned(im: Image, quad: [[f64; 2]; 4]) -> Buf {
+        let set: Vec<_> = ["ul", "ur", "lr", "ll"].into_iter().zip(quad.map(Value::Vec2)).collect();
+        run("ec.distort.cornerpin", &set, im)
+    }
+
+    #[test]
+    fn a_shrinking_corner_pin_covers_edge_pixels_in_proportion_to_their_area() {
+        crate::util::assert_covers(&pinned(Image::filled(320, 180, [1.0; 4]), SMALL_QUAD).img, &SMALL_QUAD);
+        // The horizon of this one runs through pixel centres.
+        let kite = [[0.0, 0.0], [10.0, 0.0], [6.0, 6.0], [0.0, 10.0]];
+        crate::util::assert_covers(&pinned(Image::filled(100, 100, [1.0; 4]), kite).img, &kite);
+    }
+
+    #[test]
+    fn a_shrinking_corner_pin_averages_a_fine_pattern() {
+        let checkerboard = crate::util::gen_image(320, 180, |x, y| if (x + y) % 2 == 0 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
+        let o = pinned(checkerboard, SMALL_QUAD);
+        let inside: Vec<f32> = o.img.data.iter().filter(|p| p[3] > 0.999).map(|p| p[0]).collect();
+        assert!(!inside.is_empty());
+        assert!(inside.iter().all(|v| (v - 0.5).abs() < 0.1), "the pattern shows through: {inside:?}");
     }
 
     #[test]

@@ -228,9 +228,124 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 //    speed); f[1] = (time span, wavelength, height)
 // 12 CC Power Pin, full perspective (distort3::cc_power_pin): f[2..5] = inverse of the
 //    square → quad matrix (rows); f[5] = source rect in layer pixels (x0, y0, w, h);
-//    f[6] = (scale, buffer offset x, y); f[10] = (min u, min v, max u, max v), including expansion;
-//    f[11] = (forward projective denominator coefficients, perspective).
-// 13 Corner Pin with its horizon in the buffer (distort::corner_pin): f[0..3] = inverse matrix (rows)
+//    f[6] = (scale, buffer offset x, y, turn of power_pin_outline); f[7] = (corner 0 of that
+//    outline, perspective, whether that is below 100 %); f[8] = (corner 1, corner 2) and
+//    f[9].xy = corner 3, relative to corner 0; f[9].z = POWER_PIN_SHEET_EPSILON;
+//    f[10] = (min u, min v, max u, max v), including expansion;
+//    f[11] = (forward projective denominator coefficients, whether to keep to the front sheet);
+//    f[0] = where the source is sampled, in buffer pixels (x0, y0, x1, y1)
+// 13 Corner Pin (distort::corner_pin): u[0].y = the horizon runs through the buffer;
+//    f[0..3] = inverse matrix (rows); f[3] = bounds (x0, y0, x1, y1)
+
+// raster::AreaTaps::new for the steps right (x) and down (y): the spans, then the samples taken.
+fn fxs_area_taps(right: vec2<f32>, down: vec2<f32>) -> vec4<f32> {
+    let span = clamp(vec2<f32>(length(right), length(down)), vec2<f32>(1.0), vec2<f32>(32.0));
+    return vec4<f32>(span, max(ceil(span - 1.0 / 256.0), vec2<f32>(1.0)));
+}
+
+// raster::AreaTaps::get for sample i of n: its place, and the middle and width of its part of the step.
+fn fxs_area_tap(i: f32, n: f32, span: f32) -> vec3<f32> {
+    let mirrored = n - 1.0 - i;
+    let from_end = min(i, mirrored);
+    let between = abs(mirrored - i);
+    var place = 0.5 * (span - 1.0) - from_end;
+    var pixels = 1.0;
+    if (between == 0.0) {
+        place = 0.0;
+        pixels = span - 2.0 * from_end;
+    } else if (between == 1.0) {
+        pixels = 0.5 * span - from_end;
+    }
+    let side = select(1.0, -1.0, i < mirrored);
+    return vec3<f32>(place * side, (0.5 * (span - pixels) - from_end) * side, pixels) / span;
+}
+
+// raster::Image::sample_area_within, of `src`.
+fn fxs_sample_area(at: vec2<f32>, right: vec2<f32>, down: vec2<f32>, within: vec4<f32>) -> vec4<f32> {
+    let taps = fxs_area_taps(right, down);
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var j = 0.0; j < taps.w; j += 1.0) {
+        let v = fxs_area_tap(j, taps.w, taps.y);
+        for (var i = 0.0; i < taps.z; i += 1.0) {
+            let u = fxs_area_tap(i, taps.z, taps.x);
+            let q = clamp(at + right * u.x + down * v.x, within.xy, within.zw);
+            sum += sample_bilinear(src, q.x, q.y) * (u.z * v.z);
+            total += u.z * v.z;
+        }
+    }
+    return sum / total;
+}
+
+// util::inverse_steps: the source point under `q`, and the source steps right and down. No source
+// lies under it where w is 0.
+struct FxsSteps {
+    at: vec2<f32>,
+    right: vec2<f32>,
+    down: vec2<f32>,
+    w: f32,
+}
+
+fn fxs_inverse_steps(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, q: vec2<f32>) -> FxsSteps {
+    var o: FxsSteps;
+    let h = vec3<f32>(q, 1.0);
+    o.at = vec2<f32>(dot(r0.xyz, h), dot(r1.xyz, h));
+    o.w = dot(r2.xyz, h);
+    let w = select(o.w, 1.0, o.w == 0.0);
+    o.at /= w;
+    if (abs(o.w) > abs(r2.x) + abs(r2.y)) {
+        o.right = (vec2<f32>(r0.x, r1.x) - o.at * r2.x) / w;
+        o.down = (vec2<f32>(r0.y, r1.y) - o.at * r2.y) / w;
+    }
+    return o;
+}
+
+// distort3::power_pin::clear_of_pin, with the parameters of style 12.
+fn fxs_clear_of_pin(p: vec2<f32>) -> bool {
+    var q = array<vec2<f32>, 4>(vec2<f32>(0.0), P.f[8].xy, P.f[8].zw, P.f[9].xy);
+    let turn = P.f[6].w;
+    let t = p - P.f[7].xy;
+    var clear = any(t < min(min(q[0], q[1]), min(q[2], q[3])) - 0.5) || any(t > max(max(q[0], q[1]), max(q[2], q[3])) + 0.5);
+    for (var i = 0u; i < 4u; i++) {
+        let side = q[(i + 1u) % 4u] - q[i];
+        let to = t - q[i];
+        clear = clear || (side.x * to.y - side.y * to.x) * turn < -0.5 * (abs(side.x) + abs(side.y));
+    }
+    return clear && turn != 0.0;
+}
+
+// distort3::power_pin::covered.
+fn fxs_covered(at: f32, step: f32, lo: f32, hi: f32) -> f32 {
+    let d = vec2<f32>(at - lo, hi - at) / max(step, 1e-20);
+    return max(min(d.x, 0.5) + min(d.y, 0.5), 0.0);
+}
+
+// distort3::power_pin::PinnedSource::pixel, with the parameters of style 12.
+fn fxs_pinned(at: vec2<f32>, right: vec2<f32>, down: vec2<f32>) -> vec4<f32> {
+    let domain = P.f[10];
+    let reach = 0.5 * (abs(right) + abs(down));
+    if (!(all(at + reach >= domain.xy) && all(at - reach <= domain.zw))) {
+        return vec4<f32>(0.0);
+    }
+    let origin = P.f[5].xy * P.f[6].x + P.f[6].yz;
+    let size = P.f[5].zw * P.f[6].x;
+    let taps = fxs_area_taps(right * size, down * size);
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var j = 0.0; j < taps.w; j += 1.0) {
+        let v = fxs_area_tap(j, taps.w, taps.y);
+        for (var i = 0.0; i < taps.z; i += 1.0) {
+            let u = fxs_area_tap(i, taps.z, taps.x);
+            let middle = at + right * u.y + down * v.y;
+            let across = vec2<f32>(length(vec2<f32>(right.x * u.z, down.x * v.z)), length(vec2<f32>(right.y * u.z, down.y * v.z)));
+            let cover = fxs_covered(middle.x, across.x, domain.x, domain.z) * fxs_covered(middle.y, across.y, domain.y, domain.w);
+            let q = clamp(origin + (at + right * u.x + down * v.x) * size, P.f[0].xy, P.f[0].zw);
+            sum += sample_bilinear(src, q.x, q.y) * (u.z * v.z * cover);
+            total += u.z * v.z;
+        }
+    }
+    return sum / total;
+}
 
 fn fxs_mesh_d(i: u32, j: u32) -> vec2<f32> {
     let k = (j * P.u[0].y + i) * 2u;
@@ -458,25 +573,19 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             return;
         }
         case 12u: {
-            let r0 = P.f[2];
-            let r1 = P.f[3];
-            let r2 = P.f[4];
-            var u = r0.x * x + r0.y * y + r0.z;
-            var v = r1.x * x + r1.y * y + r1.z;
-            let w = r2.x * x + r2.y * y + r2.z;
+            var m = fxs_inverse_steps(P.f[2], P.f[3], P.f[4], vec2<f32>(x, y));
+            var u = m.at.x;
+            var v = m.at.y;
+            // No source lies on the horizon, which the bilinear inverse (perspective 0 %) doesn't have.
             // In an extended domain, blending must not bring the inverse's back sheet into the source.
-            if (P.f[11].w > 0.0 && w <= 0.0) {
+            let bilinear = P.f[7].w != 0.0 && P.f[7].z == 0.0;
+            if ((m.w == 0.0 && !bilinear) || (P.f[11].w > 0.0 && m.w < 0.0)) {
                 textureStore(out, p, vec4<f32>(0.0));
                 return;
             }
-            if (w != 1.0 && w != 0.0) {
-                u = u / w;
-                v = v / w;
-            }
             // Perspective below 100 %: blend toward the bilinear (non-perspective) inverse, found
             // by Newton iterations from the projective guess as on the CPU; positions relative to
-            // the first corner keep f32's precision. f[7] = (corner 0, perspective, on);
-            // f[8] = (corner 1, corner 2) and f[9].xy = corner 3, relative to corner 0.
+            // the first corner keep f32's precision.
             if (P.f[7].w != 0.0) {
                 let q1 = P.f[8].xy;
                 let q2 = P.f[8].zw;
@@ -502,19 +611,27 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let persp = P.f[7].z;
                 u = bu + (u - bu) * persp;
                 v = bv + (v - bv) * persp;
+                let ju = q1 + k * bv;
+                let jv = q3 + k * bu;
+                let det = ju.x * jv.y - jv.x * ju.y;
+                // distort3::power_pin::bilinear_steps.
+                let missed_by = length(q1 * bu + q3 * bv + k * (bu * bv) - t);
+                if (missed_by < 0.01 && abs(det) >= 1e-12) {
+                    m.right = mix(vec2<f32>(jv.y, -ju.y) / det, m.right, persp);
+                    m.down = mix(vec2<f32>(-jv.x, ju.x) / det, m.down, persp);
+                } else {
+                    m.right = vec2<f32>(0.0);
+                    m.down = vec2<f32>(0.0);
+                }
             }
-            // The CPU's 1e-9 edge allowance disappears in f32 at 1.0. Allow eight
-            // f32 ULPs for the inverse solve so exact quad-edge pixels remain covered.
-            let edge = 0.00000095367431640625;
+            // The steps are those at the pixel's centre. Clear of the pin they could reach back into the source.
+            if (fxs_clear_of_pin(vec2<f32>(x, y))) {
+                m.right = vec2<f32>(0.0);
+                m.down = vec2<f32>(0.0);
+            }
             let bounds = P.f[10];
-            if (u < bounds.x - edge || u > bounds.z + edge || v < bounds.y - edge || v > bounds.w + edge) {
-                textureStore(out, p, vec4<f32>(0.0));
-                return;
-            }
-            u = clamp(u, bounds.x, bounds.z);
-            v = clamp(v, bounds.y, bounds.w);
             // The blended source must remain front-facing too; bilinear pinning has no pole.
-            let terms = vec3<f32>(P.f[11].x * u, P.f[11].y * v, P.f[11].z);
+            let terms = vec3<f32>(P.f[11].x * clamp(u, bounds.x, bounds.z), P.f[11].y * clamp(v, bounds.y, bounds.w), P.f[11].z);
             let forward_w = terms.x + terms.y + terms.z;
             // The shared rounding allowance makes an ambiguous source plane transparent,
             // using the same absolute-term scale as the CPU's representable plane dot.
@@ -523,20 +640,23 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
                 textureStore(out, p, vec4<f32>(0.0));
                 return;
             }
-            let rc = P.f[5];
-            let lx = rc.x + u * rc.z;
-            let ly = rc.y + v * rc.w;
-            let o = P.f[6];
-            s = vec2<f32>(lx * o.x + o.y, ly * o.x + o.z);
+            textureStore(out, p, fxs_pinned(vec2<f32>(u, v), m.right, m.down));
+            return;
         }
         case 13u: {
-            let h = vec3<f32>(q, 1.0);
-            let w = dot(P.f[2].xyz, h);
-            if (w <= 0.0) {
-                textureStore(out, p, vec4<f32>(0.0));
-                return;
+            let b = P.f[3];
+            var o = vec4<f32>(0.0);
+            if (x >= b.x && y >= b.y && x <= b.z && y <= b.w) {
+                let m = fxs_inverse_steps(P.f[0], P.f[1], P.f[2], vec2<f32>(x, y));
+                let reach = abs(m.right) + abs(m.down) + 1.0;
+                let size = vec2<f32>(textureDimensions(src));
+                let drawn = m.w > 0.0 || (m.w < 0.0 && P.u[0].y == 0u);
+                if (drawn && all(m.at >= -reach) && all(m.at <= size + reach)) {
+                    o = fxs_sample_area(m.at, m.right, m.down, vec4<f32>(-1.0, -1.0, size + 1.0));
+                }
             }
-            s = vec2<f32>(dot(P.f[0].xyz, h), dot(P.f[1].xyz, h)) / w;
+            textureStore(out, p, o);
+            return;
         }
         default: {}
     }
