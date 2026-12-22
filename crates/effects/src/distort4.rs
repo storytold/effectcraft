@@ -241,11 +241,13 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
     for s in strokes {
         let r = (s.size * 0.5).max(1.0);
         for p in &s.points {
+            // A point with any non-finite coordinate lays no dab, so it adds nothing on either axis.
+            if !p.iter().all(|v| (v - r).is_finite() && (v + r).is_finite()) {
+                continue;
+            }
             for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
-                if (v - r).is_finite() && (v + r).is_finite() {
-                    *l = l.min(v - r);
-                    *h = h.max(v + r);
-                }
+                *l = l.min(v - r);
+                *h = h.max(v + r);
             }
         }
     }
@@ -254,6 +256,14 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
     let origin = [ox, oy];
     // Absolute node index of node (0, 0), so per-node noise keys on the node's layer position.
     let (ix0, iy0) = ((ox / cell).round() as i64, (oy / cell).round() as i64);
+    // Clone reads its source on the layer's own nodes (0..=ceil(size / cell) per axis), as it did
+    // before the mesh grew past the layer, mapped to the mesh node index.
+    let layer_nodes = size.map(|v| (v / cell).ceil());
+    let clone_src = |x: f64, y: f64, nx: usize, ny: usize| -> usize {
+        let fx = ((x / cell).round().clamp(0.0, layer_nodes[0]) - ix0 as f64).clamp(0.0, (nx - 1) as f64) as usize;
+        let fy = ((y / cell).round().clamp(0.0, layer_nodes[1]) - iy0 as f64).clamp(0.0, (ny - 1) as f64) as usize;
+        fy * nx + fx
+    };
     let mut m = Mesh::new(origin, nx, ny, cell);
     for (i, f) in m.freeze.iter_mut().enumerate() {
         let (x, y) = (ox + (i % m.nx) as f64 * cell, oy + (i / m.nx) as f64 * cell);
@@ -289,8 +299,18 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
             let (cx, cy) = (c[0] - ox, c[1] - oy);
             let (gx0, gx1) = (((cx - r) / cell).floor().max(0.0) as usize, (((cx + r) / cell).ceil() as usize).min(m.nx - 1));
             let (gy0, gy1) = (((cy - r) / cell).floor().max(0.0) as usize, (((cy + r) / cell).ceil() as usize).min(m.ny - 1));
-            // Only Clone reads the mesh as it was before this dab.
-            let prev = if tool == "clone" { m.d.clone() } else { Vec::new() };
+            // Only Clone reads the mesh as it was before this dab: gather its source for each
+            // footprint node before any write.
+            let fw = (gx1 + 1).saturating_sub(gx0);
+            let mut prev = Vec::new();
+            if tool == "clone" {
+                for gy in gy0..=gy1 {
+                    for gx in gx0..=gx1 {
+                        let (x, y) = (ox + gx as f64 * cell, oy + gy as f64 * cell);
+                        prev.push(m.d[clone_src(x + s.clone_offset[0], y + s.clone_offset[1], m.nx, m.ny)]);
+                    }
+                }
+            }
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
                     let (x, y) = (ox + gx as f64 * cell, oy + gy as f64 * cell);
@@ -362,11 +382,7 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
                         }
                         "clone" => {
                             // Copy the distortion found at the clone source.
-                            let sx = x + s.clone_offset[0];
-                            let sy = y + s.clone_offset[1];
-                            let fx = ((sx - ox) / cell).round().clamp(0.0, (m.nx - 1) as f64) as usize;
-                            let fy = ((sy - oy) / cell).round().clamp(0.0, (m.ny - 1) as f64) as usize;
-                            let src = prev[fy * m.nx + fx];
+                            let src = prev[(gy - gy0) * fw + (gx - gx0)];
                             let tgt = [src[0] + s.clone_offset[0], src[1] + s.clone_offset[1]];
                             d[0] += (tgt[0] - d[0]) * w;
                             d[1] += (tgt[1] - d[1]) * w;
@@ -385,6 +401,8 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
 }
 
 type MeshCache = Mutex<HashMap<u64, Arc<Mesh>>>;
+/// The most nodes a mesh may have and still be cached.
+const MAX_CACHED_MESH_NODES: usize = 512 * 512;
 
 /// Liquify's displacement mesh for the instance (replayed strokes, cached; also used by the
 /// GPU kernels).
@@ -416,6 +434,10 @@ pub fn liquify_mesh(ctx: &EffectCtx) -> Arc<Mesh> {
         None => false,
     };
     let m = Arc::new(build_mesh(&strokes, ctx.layer_size[0], ctx.layer_size[1], &frozen));
+    // Only small meshes are kept: a mesh grown by far strokes can hold millions of nodes.
+    if m.d.len() > MAX_CACHED_MESH_NODES {
+        return m;
+    }
     if let Ok(mut c) = cache.lock() {
         if c.len() > 32 {
             c.clear();
@@ -820,6 +842,19 @@ mod tests {
         let d = both.at(100.0, 100.0);
         assert!(d[0] != 0.0 || d[1] != 0.0, "the small stroke still warps");
         assert_eq!(both.at(100.0, 100.0), alone.at(100.0, 100.0));
+    }
+
+    #[test]
+    fn liquify_clone_source_stays_on_the_layer() {
+        // A clone source past the layer edge reads the edge node, as before the mesh grew past
+        // the layer, not a node the warp's wider brush added out there.
+        let warp = LiquifyStroke { tool: 0, size: 8.0, pressure: 100.0, jitter: 70.0, clone_offset: [0.0, 0.0], points: vec![[60.0, 32.0], [64.0, 32.0]] };
+        let tool = LIQUIFY_TOOLS.iter().position(|t| *t == "clone").unwrap();
+        let clone = LiquifyStroke { tool, size: 4.0, clone_offset: [100.0, 0.0], points: vec![[10.0, 32.0]], ..warp.clone() };
+        let warped = build_mesh(&[warp, clone.clone()], 64.0, 64.0, &|_, _| false);
+        let plain = build_mesh(&[clone], 64.0, 64.0, &|_, _| false);
+        assert!(warped.at(64.0, 32.0)[0] < 0.0, "the warp moves the layer edge");
+        assert!(warped.at(10.0, 32.0)[0] < plain.at(10.0, 32.0)[0], "the clone copies the warped edge");
     }
 
     #[test]
