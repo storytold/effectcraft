@@ -149,7 +149,15 @@ impl Protected {
         found.add_sources(s, &s.project);
         if let Some(path) = s.path.as_deref().filter(|p| !p.is_empty()) {
             found.add(PathBuf::from(path), Source::Project);
-            // Opened through a symbolic link, the project is the file the link points to.
+            // Opened through a symbolic link, the project is the file the link points to. Each
+            // link on the way there is protected too: replacing one in the middle of a chain
+            // would send the next save somewhere else, and the project file would miss it.
+            let start = Path::new(path);
+            let mut via = Vec::new();
+            let _ = crate::config::follow_links_via(start, &mut via);
+            for link in via.into_iter().filter(|link| link != start) {
+                found.add(link, Source::Project);
+            }
             let file = crate::doc_path::document_of(path);
             if file != path {
                 found.add(PathBuf::from(file), Source::Project);

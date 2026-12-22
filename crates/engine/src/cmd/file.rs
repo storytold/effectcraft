@@ -74,6 +74,8 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     s.replace_project(proj, Some(path.to_string()));
     // The stamp belongs to the bytes just read, not to whatever the file holds now.
     s.project_stamp = stamp;
+    // and the file they came from, for a Save after a link at `path` was pointed elsewhere
+    s.project_document = Some((path.to_string(), document.clone()));
     s.stored_paths.add(&s.project, Some(&document));
     s.restore_view(&effectcraft_project::saved_view(&text));
     s.note_project_path(path);
@@ -113,17 +115,28 @@ pub(crate) fn file_text(s: &Session, path: &str) -> Result<String> {
     if crate::xml_project::is_xml_path(path) { crate::xml_project::to_xml(&json).map_err(EngineError::Other) } else { Ok(json) }
 }
 
-fn save_to(s: &mut Session, path: &str) -> Result<Value> {
+/// Write the project to `path`. `in_place` is Save, which writes the project back where it came
+/// from: when `path` is the one it was opened from or last saved to, and its links now lead to
+/// another file than then, the save is refused and nothing is written. Save As, Increment and
+/// Save write the path they were given wherever it leads.
+fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
     // A save through a symlink replaces the file it points to, so the link stays (#2873). Only
     // project saves follow links: settings, auto-saves and caches are files EffectCraft makes.
     let cannot = |e: &dyn std::fmt::Display| EngineError::Other(format!("cannot write {path}: {e}"));
     let target = crate::config::follow_links(std::path::Path::new(path)).map_err(|e| cannot(&e))?;
+    let document = crate::doc_path::document_at(path, Some(target.clone()));
+    if in_place && let Some((_, was)) = s.project_document.as_ref().filter(|(at, was)| at == path && *was != document) {
+        return Err(cannot(&format!(
+            "it now leads to {document}, not to {was}, the file this project was opened from or last saved to; use Save As to write it there"
+        )));
+    }
     let target = target.to_str().ok_or_else(|| cannot(&"the symbolic link points to a path that isn't valid Unicode"))?;
     // The format follows the file written, not the link: a link named `.ecproj` to an XML project
     // keeps that file XML.
     let json = file_text(s, target)?;
     s.services.write_project(target, json.as_bytes()).map_err(|e| cannot(&e))?;
     s.path = Some(path.to_string());
+    s.project_document = Some((path.to_string(), document));
     // Only trust the stamp if the file still holds exactly what we wrote. If another process
     // wrote it between our write and this check, leave the stamp unset: the watcher must treat
     // that newer file as an external edit, not as our already-loaded save.
@@ -142,19 +155,19 @@ fn save_to(s: &mut Session, path: &str) -> Result<Value> {
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").map(str::to_string).or_else(|| s.path.clone()).ok_or_else(|| bad("file.save", "no path: use file.saveAs {path}"))?;
-    save_to(s, &path)
+    save_to(s, &path, true)
 }
 
 fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.saveAs", "missing `path`"))?;
-    save_to(s, path)
+    save_to(s, path, false)
 }
 
 fn increment_save(s: &mut Session, _: &Value) -> Result<Value> {
     let cur = s.path.clone().ok_or_else(|| bad("file.incrementAndSave", "save the project first"))?;
     // After Effects: `Intro.aep` → `Intro 2.aep` → `Intro 3.aep`.
     let next = crate::autosave::increment_path(&cur, |p| s.file_ops().is_file(std::path::Path::new(p)));
-    save_to(s, &next)
+    save_to(s, &next, false)
 }
 
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {

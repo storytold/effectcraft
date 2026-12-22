@@ -45,10 +45,14 @@ impl std::error::Error for NotFollowed {}
 /// folders on the way to a linked file are resolved too, so a `..` in a link's target starts at
 /// the real folder (not on Windows, where the resolved form is a `\\?\` path nobody wrote).
 pub(crate) fn document_of(path: &str) -> String {
-    let start = Path::new(path);
-    let target = match crate::config::follow_links(start) {
-        Ok(target) if target != start => target,
-        // not a link, or one that can't be followed (reading or saving it reports why)
+    // not a link, or one that can't be followed (reading or saving it reports why)
+    document_at(path, crate::config::follow_links(Path::new(path)).ok())
+}
+
+/// [`document_of`] for `path` whose links were followed to `target` (`None`: they can't be).
+pub(crate) fn document_at(path: &str, target: Option<PathBuf>) -> String {
+    let target = match target {
+        Some(target) if target != Path::new(path) => target,
         _ => return path.to_string(),
     };
     let real = if cfg!(windows) { None } else { target.canonicalize().ok() };

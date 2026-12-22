@@ -895,6 +895,52 @@ fn a_project_save_through_a_symlink_replaces_the_file_it_points_to() {
     assert!(std::fs::read_to_string(&json_file).unwrap().trim_start().starts_with('{'), "the JSON project stays JSON");
     let _ = std::fs::remove_dir_all(d);
     a_linked_project_keeps_its_footage_beside_the_file();
+    a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened();
+}
+
+/// Save writes the project back to the file it came from: a link at its path that now leads to
+/// another file is refused, with that file as it was, and Save As still writes there (#2873).
+#[cfg(unix)]
+fn a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened() {
+    use std::os::unix::fs::symlink;
+    let d = tmp("save-redirected");
+    std::fs::create_dir_all(d.join("links")).unwrap();
+    let (a, b, plain) = (d.join("a.ecproj"), d.join("b.ecproj"), d.join("plain.ecproj"));
+    for (path, name) in [(&a, "A"), (&b, "B"), (&plain, "Plain")] {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": name})).unwrap();
+        s.execute("file.saveAs", json!({"path": path})).unwrap();
+    }
+    let link = d.join("links/project.ecproj");
+    symlink("../a.ecproj", &link).unwrap();
+    let mut s = Session::default();
+    s.execute("file.open", json!({"path": link})).unwrap();
+    s.execute("comp.new", json!({"name": "Edit"})).unwrap();
+    // pointed at B after the open: Save would put A's project into B
+    std::fs::remove_file(&link).unwrap();
+    symlink("../b.ecproj", &link).unwrap();
+    let (a_before, b_before) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let e = s.execute("file.save", json!({})).expect_err("Save wrote into the file the link was pointed to").to_string();
+    assert!(e.contains("b.ecproj") && e.contains("a.ecproj"), "{e}");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before, "the file the link leads to now is as it was");
+    assert_eq!(std::fs::read(&a).unwrap(), a_before, "and so is the one it led to");
+    assert!(is_link(&link));
+    // a plain file that became a link since it was opened
+    let mut opened = Session::default();
+    opened.execute("file.open", json!({"path": plain})).unwrap();
+    opened.execute("comp.new", json!({"name": "Edit"})).unwrap();
+    std::fs::rename(&plain, d.join("moved.ecproj")).unwrap();
+    symlink("b.ecproj", &plain).unwrap();
+    assert!(opened.execute("file.save", json!({})).is_err(), "Save wrote through a link put at the project's path");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before);
+    // chosen with Save As, B is where the project goes, and then where Save writes it
+    s.execute("file.saveAs", json!({"path": link})).unwrap();
+    assert!(std::fs::read_to_string(&b).unwrap().contains("Edit") && is_link(&link));
+    s.execute("comp.new", json!({"name": "Again"})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    assert!(std::fs::read_to_string(&b).unwrap().contains("Again") && is_link(&link));
+    assert_eq!(std::fs::read(&a).unwrap(), a_before);
+    let _ = std::fs::remove_dir_all(d);
 }
 
 /// The relative footage of a project reached through a link is beside the file the link leads to,

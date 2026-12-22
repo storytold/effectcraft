@@ -280,6 +280,14 @@ pub(crate) const MAX_LINKS: usize = 32;
 /// points, in the empty mount point of a drive that isn't plugged in, for one. So is a path that
 /// the operating system can't resolve (too many links in all, folders included).
 pub(crate) fn follow_links(start: &Path) -> std::io::Result<PathBuf> {
+    follow_links_via(start, &mut Vec::new())
+}
+
+/// [`follow_links`], adding each link it follows to `via`, in order: `start` itself when it is a
+/// link, then each link of the chain after it. Every one of them is part of the way a save to
+/// `start` takes, so replacing any of them sends the next save elsewhere. On an error `via` holds
+/// the links followed until then.
+pub(crate) fn follow_links_via(start: &Path, via: &mut Vec<PathBuf>) -> std::io::Result<PathBuf> {
     let mut path = start.to_path_buf();
     let mut followed = 0;
     loop {
@@ -289,6 +297,7 @@ pub(crate) fn follow_links(start: &Path) -> std::io::Result<PathBuf> {
                     return Err(std::io::Error::other(format!("{}: too many levels of symbolic links", path.display())));
                 }
                 followed += 1;
+                via.push(path.clone());
                 // a relative target is relative to the link's folder; `join` keeps an absolute one
                 let next = path.parent().unwrap_or(Path::new("")).join(std::fs::read_link(&path)?);
                 if matches!(std::fs::symlink_metadata(&next), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {

@@ -349,7 +349,11 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   file next to that file, and the link stays. A link to a file that doesn't exist is an error, and
   nothing is written. A chain is followed up to the operating system's own limit (40 links on
   Linux, 32 on macOS and FreeBSD); a longer chain is an error. Settings, auto-saves and caches
-  don't follow links.
+  don't follow links. File ▸ Save refuses to write, and writes nothing, when the project's path
+  now leads to another file than the one it was opened from or last saved to (a link pointed
+  elsewhere, or put where the file was); File ▸ Save As to that path writes the file it now leads
+  to. An export, Save a Copy or Collect Files is refused onto the project's path, the file it
+  leads to and every link on the way.
 - A project opened, imported or used as the New Project template through a symbolic link takes its
   relative footage paths, and looks for footage moved with it, from the folder of the file the link
   points to, not the link's folder, so a save through the link keeps them pointing at the same
