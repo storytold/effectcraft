@@ -647,9 +647,11 @@ fn value_grid(pc: &egui::Painter, plot: Rect, (lo, hi): (f64, f64), pal: &GraphP
 /// is of the other type fits only the values: the comp keeps its time zoom.
 fn fit_on_open(app: &mut EffectcraftApp, ctx: &egui::Context, cid: ItemId, cs: &[Curve], tm: TMap, plot: Rect, speed: bool) {
     let was_speed_id = egui::Id::unique("graph-was-speed");
-    let other_type = ctx.data(|d| d.get_temp::<(ItemId, bool)>(was_speed_id)).filter(|(_, was)| *was != speed);
-    ctx.data_mut(|d| d.insert_temp(was_speed_id, (cid, speed)));
-    let type_changed = other_type.is_some_and(|(comp, _)| comp == cid);
+    // (the next project uses the comp ids again)
+    let comp = (app.session.script_ui.project_epoch, cid);
+    let other_type = ctx.data(|d| d.get_temp::<((u64, ItemId), bool)>(was_speed_id)).filter(|(_, was)| *was != speed);
+    ctx.data_mut(|d| d.insert_temp(was_speed_id, (comp, speed)));
+    let type_changed = other_type.is_some_and(|(was, _)| was == comp);
     if other_type.is_some() && !type_changed {
         app.ui.timeline.graph_auto_zoom = true;
     }

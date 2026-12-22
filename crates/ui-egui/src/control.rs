@@ -321,14 +321,16 @@ fn agent_paths(method: &str, p: &Value, scope: &AgentScope) -> Result<Option<Val
 }
 
 fn handle_method(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p: &Value, now: f64) -> Outcome {
+    // The request before may have opened or undone a comp since the last tick: this one is about the
+    // active comp's view, and a comp it makes can get the id of the undone one.
+    crate::panels::timeline::sync_view(app);
     match method {
         "engine.execute" | "ui.menu.invoke" => execute_command(app, ctx, method, p),
         "engine.commands" => engine_commands(app, p),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_items(app)).unwrap_or_default()),
         "ui.inspect" => {
-            // (the viewer's zoom and pan it reports are the active pane's, the Timeline's the active comp's)
+            // (the viewer's zoom and pan it reports are the active pane's)
             crate::panels::viewer::sync_framing(app);
-            crate::panels::timeline::sync_view(app);
             ok(inspect(app, ctx))
         }
         "ui.elements" => elements(app, p),
@@ -541,8 +543,6 @@ fn apply_viewer(app: &mut EffectcraftApp, v: &Value) -> Result<(), String> {
 /// Applies timeline `pps`, `start`, `graphEditor`, `showModes`, `openLayers` and `openGroups`
 /// to the UI state, leaving absent fields unchanged.
 fn apply_timeline(app: &mut EffectcraftApp, tl: &Value) {
-    // (pps and start are the active comp's, also one opened since the last tick)
-    crate::panels::timeline::sync_view(app);
     if let Some(v) = tl.get("pps") {
         app.ui.timeline.pps = v.as_f64();
     }

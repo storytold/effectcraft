@@ -7,6 +7,7 @@ use crate::support::{click, click_n};
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::control::{self, ControlRequest};
 use egui::{Event, Modifiers, MouseWheelUnit, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -700,12 +701,20 @@ fn a_comp_of_the_next_project_shows_whole() {
     assert_eq!(view(&h), WHOLE);
 }
 
-/// Undoing a new comp frees its id for the next one.
+/// Undoing a new comp frees its id for the next one, which an agent can make before the next tick.
 #[test]
 fn a_new_comp_with_the_id_of_an_undone_one_shows_whole() {
-    let (mut h, id) = zoomed_comp();
-    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-    h.run_steps(3);
-    assert_eq!(new_comp(&mut h), id, "the id is used again");
-    assert_eq!(view(&h), WHOLE);
+    for ticks_between in [3, 0] {
+        let (mut h, id) = zoomed_comp();
+        let ctx = h.ctx.clone();
+        for command in ["edit.undo", "comp.new"] {
+            let (request, _reply) = ControlRequest::new("engine.execute", json!({"command": command}));
+            let now = h.state().now();
+            control::handle(h.state_mut(), &ctx, &request, now);
+            h.run_steps(ticks_between);
+        }
+        h.run_steps(3);
+        assert_eq!(active(&h), Some(ItemId(id)), "the id is used again");
+        assert_eq!(view(&h), WHOLE, "{ticks_between} ticks between");
+    }
 }
