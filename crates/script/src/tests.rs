@@ -694,7 +694,8 @@ fn special_folders_are_the_platform_folders() {
     assert!(paths.iter().all(|p| std::path::Path::new(p).is_absolute()), "{paths:?}");
     assert!(std::path::Path::new(&paths[1]).is_dir(), "Folder.temp {:?} is not a folder", paths[1]);
     let o = ok(&mut s, "var f = new File(Folder.userData.absoluteURI + '/Tool/preset.bin'); f.parent.parent.fsName");
-    assert_eq!(o.result, json!(paths[0]));
+    let parent: String = serde_json::from_value(o.result).unwrap();
+    assert_eq!(std::path::Path::new(&parent), std::path::Path::new(&paths[0]));
 }
 
 #[test]

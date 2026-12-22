@@ -363,27 +363,23 @@ pub(crate) fn project_dir(s: &Session) -> Option<String> {
 /// The paths of `Folder.userData`, `Folder.temp`, `Folder.myDocuments` and `Folder.desktop`, as
 /// Adobe's JavaScript Tools Guide describes them: the current user's application data folder
 /// (`%APPDATA%`; `~/Library/Application Support`; `$XDG_DATA_HOME` or `~/.local/share` elsewhere),
-/// the temporary folder, and the Documents and Desktop folders in the home folder. A folder whose
-/// platform location is unknown (no home folder) is missing, so the script gets `null`. These are
-/// only paths: reading and writing in them still follow the scripts' file gate.
+/// the temporary folder, and the user's Documents and Desktop folders. On Windows those are the
+/// Known Folders, so a Documents or Desktop that the user (or OneDrive) moved is the one returned;
+/// on Linux they come from `user-dirs.dirs`, falling back to `~/Documents` and `~/Desktop`. A folder
+/// whose platform location is unknown (no home folder) is missing, so the script gets `null`.
+/// These are only paths: reading and writing in them still follow the scripts' file gate.
 #[cfg(not(target_arch = "wasm32"))]
 fn special_folders() -> serde_json::Value {
     use std::path::PathBuf;
-    let env = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
-    let home = if cfg!(windows) { env("USERPROFILE") } else { env("HOME") };
-    let user_data = if cfg!(windows) {
-        env("APPDATA")
-    } else if cfg!(target_os = "macos") {
-        home.as_ref().map(|h| h.join("Library").join("Application Support"))
-    } else {
-        env("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local").join("share")))
-    };
-    let text = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().into_owned());
+    let abs = |p: Option<PathBuf>| p.filter(|p| p.is_absolute());
+    let home = abs(dirs::home_dir());
+    let in_home = |name: &str| home.as_ref().map(|h| h.join(name));
+    let text = |p: Option<PathBuf>| abs(p).map(|p| p.to_string_lossy().into_owned());
     json!({
-        "userData": text(user_data),
-        "temp": text(Some(std::env::temp_dir()).filter(|p| p.is_absolute())),
-        "myDocuments": text(home.as_ref().map(|h| h.join("Documents"))),
-        "desktop": text(home.map(|h| h.join("Desktop"))),
+        "userData": text(dirs::data_dir()),
+        "temp": text(Some(std::env::temp_dir())),
+        "myDocuments": text(abs(dirs::document_dir()).or_else(|| in_home("Documents"))),
+        "desktop": text(abs(dirs::desktop_dir()).or_else(|| in_home("Desktop"))),
     })
 }
 

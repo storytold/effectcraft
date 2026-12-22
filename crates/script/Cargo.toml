@@ -24,6 +24,11 @@ web-time = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 boa_engine = { workspace = true, features = ["js"] }
 
+# The platform folders (`Folder.userData`, `myDocuments`, `desktop`): Windows Known Folders, so a
+# redirected Documents or Desktop (OneDrive) is the one scripts see.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dirs = "7"
+
 [dev-dependencies]
 effectcraft-aep = { workspace = true }
 effectcraft-expr = { workspace = true }
