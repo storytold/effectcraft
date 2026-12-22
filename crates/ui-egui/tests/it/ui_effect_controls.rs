@@ -530,6 +530,23 @@ fn a_shift_click_range_or_down_on_effect_headers_makes_delete_remove_the_effect(
     assert_eq!(counts(&h), (3, 1), "the mask's points and the keyframe stay");
 }
 
+/// #5240: Up at the first effect and Down at the last one stay on that effect, and still drop the
+/// mask point and keyframe picked before them, as a move to another effect does.
+#[test]
+fn up_at_the_first_effect_and_down_at_the_last_drop_the_picked_mask_point_and_keyframe() {
+    let (mut h, lid, [(first, first_point), _, (third, _)]) = header_arrow_harness();
+    let (mask, counts) = with_mask_and_key(&mut h, lid, first_point);
+    for (key, at, edge) in [(egui::Key::ArrowUp, first, "Up at the first effect"), (egui::Key::ArrowDown, third, "Down at the last effect")] {
+        h.state_mut().session.state.selected_props = vec![(lid, at)];
+        pick_point_and_key(&mut h, lid, mask, first_point);
+        header_arrow_key(&mut h, key, egui::Modifiers::NONE);
+        assert_eq!(h.state().session.state.selected_props, vec![(lid, at)], "{edge} stays on the effect");
+        assert!(h.state().session.state.selected_vertices.is_empty(), "{edge} drops the mask point");
+        assert!(h.state().session.state.selected_keys.is_empty(), "{edge} drops the keyframe");
+    }
+    assert_eq!(counts(&h), (3, 1), "the mask's points and the keyframe stay");
+}
+
 /// #5240: a Cmd/Ctrl-click on an effect header, adding the effect or taking it out, drops the
 /// mask point and keyframe picked before it, as a plain click and a Shift-click do, so Delete
 /// removes the selected effects instead of acting on them. The click makes no undo step, and the
