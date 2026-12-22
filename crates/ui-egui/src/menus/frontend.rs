@@ -71,7 +71,7 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
         if id == "paths.pointsFollowNulls"
             && let Some(warning) = result["warnings"][0].as_str()
         {
-            app.say(ctx, warning.to_string());
+            app.say(ctx, crate::i18n::tr(warning).to_string());
         }
     }
     // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).

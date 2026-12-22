@@ -189,6 +189,8 @@ const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "sk
 /// How many frames of a layer [`groups_read_the_path`] looks at: a number and not a time, so that a
 /// project gives the same answer on every computer and when its journal is replayed.
 const FRAMES_CHECKED: usize = 300;
+/// When it stops before that: only expressions that take many times longer than a frame may get there.
+const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a transform of the shape groups the rigged path `uid` lies in reads the path itself. The
 /// path reads those transforms, so such a transform and the path would read each other: the runtime
@@ -198,7 +200,8 @@ const FRAMES_CHECKED: usize = 300;
 /// path, whatever they make of it. Without an expression engine nothing reads anything.
 ///
 /// A read can depend on the time, so the frames of the layer are looked at, [`FRAMES_CHECKED`] at
-/// most: `None` when there are more and none of those reads the path. A read that depends on a
+/// most: `None` when there are more (or [`CHECK_LIMIT`] is up) and none of those reads the path. A
+/// read that depends on a
 /// value changed later is found no more than an expression written later.
 fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Option<bool> {
     let Some(expr) = s.expr.as_deref() else { return Some(false) };
@@ -237,12 +240,13 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
     if read_at(s.time_of(cid)) || (last >= 0 && read_at(Tick((first + last) * step))) {
         return Some(true);
     }
+    let started = web_time::Instant::now();
     let mut seen = std::collections::HashSet::from([last]);
     for n in between {
         if !seen.insert(n) {
             continue;
         }
-        if seen.len() > FRAMES_CHECKED {
+        if seen.len() > FRAMES_CHECKED || started.elapsed() > CHECK_LIMIT {
             return None;
         }
         if read_at(Tick((first + n) * step)) {
