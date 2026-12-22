@@ -582,6 +582,8 @@ impl EffectcraftApp {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.session.script_ui.render_host.is_some() {
+            // No Video Preview this pass, so egui closes its window: it opens again afterwards.
+            prefs_live::video_preview_not_shown(&ctx);
             self.held_keys.clear();
             self.auto.begin_frame();
             ui.vertical_centered(|ui| {

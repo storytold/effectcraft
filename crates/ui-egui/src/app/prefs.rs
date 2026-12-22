@@ -38,6 +38,27 @@ impl EffectcraftApp {
         Ok(())
     }
 
+    /// Change a setting the app keeps up to date itself (the Video Preview window's position and
+    /// its closing), not one the user edits in Settings. While the Settings dialog holds its copy
+    /// for Cancel, the change goes into both the live settings and that copy, so Cancel keeps
+    /// it, and the copy (the settings the user has confirmed) is what gets saved: the dialog's
+    /// unconfirmed edits stay out of the config store until OK.
+    pub fn set_app_pref(&mut self, key: &str, value: serde_json::Value) -> Result<(), String> {
+        let Some(mut confirmed) = self.dialog_state.prefs_snapshot.take() else {
+            return self.set_pref(key, value);
+        };
+        let result = confirmed.set(key, value.clone()).and_then(|()| self.session.prefs.set(key, value));
+        if result.is_ok() {
+            confirmed.normalize();
+            self.session.prefs_changed();
+            std::mem::swap(&mut self.session.prefs, &mut confirmed);
+            self.session.save_prefs();
+            std::mem::swap(&mut self.session.prefs, &mut confirmed);
+        }
+        self.dialog_state.prefs_snapshot = Some(confirmed);
+        result
+    }
+
     /// Show theme `k`: the appearance mode becomes its family's (Dark or Light), and `k` that
     /// family's theme.
     pub fn set_theme(&mut self, ctx: &egui::Context, k: theme::ThemeKind) {

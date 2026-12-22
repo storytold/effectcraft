@@ -22,6 +22,24 @@ pub fn frame(app: &mut EffectcraftApp, ctx: &egui::Context) {
     video_preview(app, ctx);
 }
 
+/// A pass that doesn't call `frame` (the script render screen) doesn't show the Video Preview
+/// window, so egui closes it: the next pass that shows it opens a new one, at its saved position.
+pub fn video_preview_not_shown(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<bool>(video_preview_open_id());
+        // The new window's first position isn't a settled move of the old one.
+        d.remove::<egui::Pos2>(video_preview_last_position_id());
+    });
+}
+
+fn video_preview_last_position_id() -> egui::Id {
+    egui::Id::unique("video-preview-last-position")
+}
+
+fn video_preview_open_id() -> egui::Id {
+    egui::Id::unique("video-preview-open")
+}
+
 /// Import native file drops through the same command as the file picker. Run after the dock
 /// layout to use the current viewer rectangle for drops that also add layers.
 #[cfg(not(target_arch = "wasm32"))]
@@ -289,7 +307,7 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let tex_id = egui::Id::unique("video-preview-tex");
     if !video_preview_active(app, focused) {
         // Not shown this frame, so egui closes the window; showing it again opens a new one.
-        ctx.data_mut(|d| d.remove::<bool>(egui::Id::unique("video-preview-open")));
+        video_preview_not_shown(ctx);
         if !app.session.prefs.video.enable_output {
             release_native_video(app);
             ctx.data_mut(|d| d.remove::<(FrameKey, egui::TextureHandle)>(tex_id));
@@ -325,7 +343,7 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let title =
         format!("Video Preview — {}", app.session.active_comp_id().and_then(|c| app.session.project.item(c)).map(|i| i.name.clone()).unwrap_or_default());
 
-    let open_id = egui::Id::unique("video-preview-open");
+    let open_id = video_preview_open_id();
     let opening = !ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     ctx.data_mut(|d| d.insert_temp(open_id, true));
     let builder = preview_builder(&v, title, opening);
@@ -351,19 +369,19 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
         }
     });
 
-    let last_id = egui::Id::unique("video-preview-last-position");
+    let last_id = video_preview_last_position_id();
     let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(last_id));
     if let Some(p) = seen {
         ctx.data_mut(|d| d.insert_temp(last_id, p));
     }
     if let Some(p) = settled_move(&v, seen, last) {
         let pos = Value::Array(vec![Value::from(p.x), Value::from(p.y)]);
-        if let Err(e) = app.set_pref("video.windowPosition", pos) {
+        if let Err(e) = app.set_app_pref("video.windowPosition", pos) {
             app.ui.status = e;
         }
     }
 
-    if closed && let Err(e) = app.set_pref("video.enableOutput", Value::Bool(false)) {
+    if closed && let Err(e) = app.set_app_pref("video.enableOutput", Value::Bool(false)) {
         app.ui.status = e;
     }
 }
@@ -423,5 +441,40 @@ mod video_position_tests {
         assert_eq!(builder.fullscreen, Some(true));
         // Once open, the window isn't sent back there.
         assert_eq!(preview_builder(&relaunched.video, String::new(), false).position, None);
+    }
+
+    /// A settled position is saved while Settings is open without writing the dialog's
+    /// unconfirmed edits, and Cancel keeps the new position but drops the edits.
+    #[test]
+    fn saving_the_position_in_settings_leaves_the_cancelled_edits_out_of_the_saved_file() {
+        use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+        use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
+
+        let store = std::sync::Arc::new(MemoryConfig::default());
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session { config: Some(store.clone()), ..Default::default() });
+        app.session.save_prefs();
+        let saved = || Prefs::from_json(&store.read(PREFS_FILE).unwrap());
+        assert!(!saved().video.enable_output);
+
+        // Settings ▸ Video: Enable Video Preview Output ticked, applied live, not yet confirmed.
+        crate::panels::settings::open(&mut app, "Video");
+        app.session.prefs.video.enable_output = true;
+
+        let moved = egui::pos2(-1920.0, 40.0);
+        app.set_app_pref("video.windowPosition", Value::Array(vec![Value::from(moved.x), Value::from(moved.y)])).unwrap();
+        assert!(app.session.prefs.video.enable_output, "the dialog's edit stays live");
+        assert_eq!(saved_position(&app.session.prefs.video), Some(moved));
+        assert!(!saved().video.enable_output, "the unconfirmed edit isn't written");
+        assert_eq!(saved_position(&saved().video), Some(moved));
+
+        // Cancel: the copy from when the dialog opened, with the new position.
+        app.session.prefs = app.dialog_state.prefs_snapshot.take().expect("Settings holds its copy");
+        assert!(!app.session.prefs.video.enable_output);
+        assert_eq!(saved_position(&app.session.prefs.video), Some(moved));
+        assert!(!saved().video.enable_output);
+
+        // Outside the dialog it is an ordinary setting change.
+        app.set_app_pref("video.enableOutput", Value::Bool(true)).unwrap();
+        assert!(saved().video.enable_output);
     }
 }
