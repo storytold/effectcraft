@@ -199,10 +199,13 @@ fn guard_of(g: &PropGroup) -> String {
     if is_object_matte(g) { om_prompt(g) } else { str_of(g, fx::STROKES) }
 }
 
-/// The instance's own part of the key its frozen mattes are saved under.
-fn settings_of(g: &PropGroup) -> String {
-    let ps = params_static(g);
-    if is_object_matte(g) { effectcraft_effects::object_matte::settings_key(&ps) } else { fx::settings_key(&ps) }
+/// The part of the frozen matte key from the instance's settings at its reference frame.
+fn settings_of(p: &Project, comp: ItemId, layer: &Layer, g: &PropGroup, expr: Option<&dyn ExprHost>) -> String {
+    let static_params = params_static(g);
+    let object_matte = is_object_matte(g);
+    let frame = if object_matte { om::reference_frame(&static_params) } else { fx::data(&static_params).base.unwrap_or(0) };
+    let params = p.comp(comp).map_or(static_params, |c| params_at(p, comp, layer, g, comp_time_of(c, layer, frame), expr));
+    if object_matte { om::settings_key(&params) } else { fx::settings_key(&params) }
 }
 
 /// A span edit changes which frames the effect covers. The regular job guard still compares
@@ -256,10 +259,10 @@ pub(crate) struct Started {
 }
 
 impl Started {
-    pub(crate) fn of(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, g: &PropGroup) -> Started {
+    pub(crate) fn of(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, g: &PropGroup, expr: Option<&dyn ExprHost>) -> Started {
         let key = str_of(g, INPUT_KEY);
         let frames_key = if key.is_empty() { input_key(p, comp, layer, uid) } else { String::new() };
-        Started { guard: guard_of(g), settings: settings_of(g), key, frames_key }
+        Started { guard: guard_of(g), settings: settings_of(p, comp, layer, g, expr), key, frames_key }
     }
 }
 
@@ -281,10 +284,10 @@ fn changed_during_job(layer: &Layer, uid: Uid, started: &Started) -> Option<&'st
 /// Why a finished Freeze's mattes no longer belong to its instance: [`changed_during_job`], or a
 /// setting they are made with was changed. `None` too when the layer or the effect is gone, which
 /// writing the result reports.
-pub(crate) fn result_refused(p: &Project, comp: ItemId, layer: LayerId, uid: Uid, started: &Started) -> Option<&'static str> {
-    p.comp(comp)
-        .and_then(|c| c.layer(layer))
-        .and_then(|l| changed_during_job(l, uid, started).or_else(|| (settings_of(l.props.find_group(uid)?) != started.settings).then_some("settings")))
+pub(crate) fn result_refused(p: &Project, comp: ItemId, layer: LayerId, uid: Uid, started: &Started, expr: Option<&dyn ExprHost>) -> Option<&'static str> {
+    p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| {
+        changed_during_job(l, uid, started).or_else(|| (settings_of(p, comp, l, l.props.find_group(uid)?, expr) != started.settings).then_some("settings"))
+    })
 }
 
 /// The name a Roto Brush or Object Matte job's messages start with.
@@ -977,7 +980,7 @@ impl Session {
             task,
             object_matte,
         };
-        let started = Started::of(&self.project, comp, l, effect, g);
+        let started = Started::of(&self.project, comp, l, effect, g, self.expr.as_deref());
         if !wait && self.offloads() {
             drop(work);
             self.offload_analysis(match task {
@@ -1054,7 +1057,7 @@ impl Session {
             RotoTask::Freeze => {
                 let Some(fc) = lock(&job.shared.out.frozen).take() else { return true };
                 let (cid, lid, uid) = (job.comp, job.layer, job.effect);
-                if let Some(what) = result_refused(&self.project, cid, lid, uid, &job.started) {
+                if let Some(what) = result_refused(&self.project, cid, lid, uid, &job.started, self.expr.as_deref()) {
                     self.events.push(freeze_refused(job.object_matte, what));
                     return true;
                 }

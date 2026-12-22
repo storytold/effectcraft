@@ -984,20 +984,32 @@ fn object_matte_background_job_cancel_and_freeze() {
     assert_eq!(status(&mut s)["computed"].as_array().unwrap().len(), 25);
     let before = alpha_at(&s, 4);
 
-    // #4838: a setting changed while it freezes (the result waits for the next poll): not saved.
-    let feather = |s: &mut Session, v: f64| {
-        s.execute_checked("prop.set", json!({"layer": clip.0, "path": format!("effects/@{uid}/objectMatte/feather"), "value": v})).unwrap();
-    };
+    // #4838: a change to the sampled Feather invalidates the pending Freeze.
+    let feather = format!("effects/@{uid}/objectMatte/feather");
+    s.layer_cache.clear();
+    let gate = Gate::install(&mut s);
     s.execute_checked("objectMatte.freeze", json!({"layer": clip.0, "effect": uid})).unwrap();
-    feather(&mut s, 5.0);
+    gate.wait_running();
+    let edit = s.execute_checked("prop.set", json!({"layer": clip.0, "path": feather, "value": 5.0}));
+    gate.release();
+    edit.unwrap();
     wait_done(&mut s);
     assert!(toast(&s, "Object Matte: the settings changed while freezing"), "{:?}", s.events);
     assert_eq!(status(&mut s)["frozen"], false, "a freeze made with the old Feather was saved");
-    feather(&mut s, 0.0);
 
-    // Freeze, then drop the segmentations: renders use the frozen mattes and compute nothing.
-    let r = s.execute_checked("objectMatte.freeze", json!({"layer": clip.0, "effect": uid, "wait": true})).unwrap();
-    assert_eq!(r["frozen"], true, "{r}");
+    // Removing the sole key keeps the sampled Feather. Its value becomes the static value.
+    s.execute_checked("prop.addKey", json!({"layer": clip.0, "path": feather, "time": 0.0, "value": 0.0})).unwrap();
+    s.layer_cache.clear();
+    let gate = Gate::install(&mut s);
+    s.execute_checked("objectMatte.freeze", json!({"layer": clip.0, "effect": uid})).unwrap();
+    gate.wait_running();
+    let deleted = s.execute_checked("keys.delete", json!({"keys": [{"layer": clip.0, "path": feather, "index": 0}]}));
+    gate.release();
+    assert_eq!(deleted.unwrap(), 1);
+    wait_done(&mut s);
+    assert_eq!(status(&mut s)["frozen"], true, "a freeze with unchanged effective Feather was refused");
+
+    // Drop the segmentations: renders use the frozen mattes and compute nothing.
     let keys: Vec<u64> = s.roto_keys(cid, clip, uid).unwrap().into_iter().map(|(_, k)| k).collect();
     assert_eq!(keys.len(), 25);
     effectcraft_effects::roto::forget(keys.iter().copied());

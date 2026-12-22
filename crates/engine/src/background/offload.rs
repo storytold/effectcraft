@@ -773,7 +773,7 @@ impl Session {
             .then(|| {
                 let l = self.project.comp(comp)?.layer(layer)?;
                 let g = l.props.find_group(uid)?;
-                Some(crate::roto::Started::of(&self.project, comp, l, uid, g))
+                Some(crate::roto::Started::of(&self.project, comp, l, uid, g, self.expr.as_deref()))
             })
             .flatten();
         let req = WorkerRequest { id, project: self.project.to_json(), files: footage_files(&self.project), job };
@@ -859,7 +859,7 @@ impl Session {
                 .iter()
                 .find(|j| j.id == id)
                 .and_then(|j| j.roto_started.as_ref())
-                .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started));
+                .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started, self.expr.as_deref()));
             if let Some(what) = refused {
                 self.events.push(crate::roto::freeze_refused(crate::roto::is_object_matte(&group), what));
                 continue;
