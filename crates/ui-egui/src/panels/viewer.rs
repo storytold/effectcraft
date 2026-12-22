@@ -2516,6 +2516,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift, "toggle": mods.shift}));
                 }
             }
+            // A press on a ring or a scale handle of the 3D gizmo is the gizmo's: without a drag it
+            // changes nothing. (Shift adds the layer under it to the selection, as elsewhere.)
+            Tool::Selection | Tool::Rotate if !mods.shift && gizmo3d::part_at(&v.gizmo_hits, pos).is_some() => {}
             // The Roto Brush paints in the Layer panel only: select as usual and say so.
             rt if rt.roto_kind(false).is_some() => {
                 if click_pick(app, ectx, cpt, mods.shift).is_none() {
@@ -2550,8 +2553,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
     v.puppet_layers = puppet_layers;
 }
 
-/// Acts on a double-click: a path's points into a Free Transform box, or a precomp opened; lets
-/// go of an overlay's claim on the press once the button is up.
+/// Acts on a double-click: a path's points into a Free Transform box, or a precomp opened (not one under
+/// a ring or scale handle of the 3D gizmo); lets go of an overlay's claim on the press once the button
+/// is up.
 fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let map = v.map;
     let ctx = v.ctx.clone();
@@ -2594,6 +2598,7 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
         && !text_owns
         && !app.ui.tool.is_pen()
         && let Some(pos) = resp.interact_pointer_pos()
+        && !(matches!(app.ui.tool, Tool::Selection | Tool::Rotate) && gizmo3d::part_at(&v.gizmo_hits, pos).is_some())
     {
         let cpt = map.to_comp(pos);
         let roto = app.ui.tool.roto_kind(false).is_some();

@@ -59,10 +59,17 @@ fn has(h: &Harness<'_, EffectcraftApp>, id: &str) -> bool {
 
 fn click_id(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
     let p = centre(h, id);
+    click_at(h, p, Modifiers::NONE);
+}
+
+/// A click at `p` with `modifiers` held.
+fn click_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, modifiers: Modifiers) {
+    h.event(Event::ModifiersChanged(modifiers));
     h.event(Event::PointerMoved(p));
-    h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers });
     h.step();
-    h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(3);
 }
 
@@ -873,4 +880,44 @@ fn a_scale_handle_scales_every_selected_3d_layer() {
     let mut x: Vec<f64> = copies.iter().map(|l| vec3(&mut h, *l, "scale")[0]).collect();
     x.sort_by(f64::total_cmp);
     assert!(x.len() == 2 && x[1] > 120.0 && (x[0] * 2.0 - x[1]).abs() < 1e-6, "both copies grew by the same factor: {x:?}");
+}
+
+/// A click on a ring or a scale handle that does not become a drag changes nothing: the selection stays
+/// over empty comp and over another layer, and a double-click opens no precomp under it. A click beside
+/// the gizmo and a Shift-click pick as ever.
+#[test]
+fn a_click_on_a_ring_or_a_scale_handle_keeps_the_selection() {
+    for (mode, tool, part) in [("rotate", Tool::Selection, "ring.z"), ("move", Tool::Rotate, "ring.z"), ("scale", Tool::Selection, "scale.x")] {
+        let (mut h, solid) = harness(mode);
+        h.state_mut().ui.tool = tool;
+        h.state_mut().ui.viewer.zoom = Some(1.0);
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": [10.0, 10.0, 100.0]})).unwrap();
+        settle(&mut h);
+        let selected = |h: &Harness<'_, EffectcraftApp>| h.state().session.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>();
+        let at = centre(&h, &format!("viewer.gizmo.{solid}.{part}"));
+        assert!(at.distance(centre(&h, &format!("viewer.anchor.{solid}"))) > 25.0, "{part} is off the layer");
+        click_at(&mut h, at, Modifiers::NONE);
+        assert_eq!(selected(&h), [solid], "{mode} {tool:?}: over empty comp");
+
+        let s = &mut h.state_mut().session;
+        let main = s.active_comp_id().unwrap().0;
+        let inner = s.execute("comp.new", json!({"name": "Inner", "width": 640, "height": 360, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
+        s.execute("comp.open", json!({"comp": main})).unwrap();
+        let precomp = s.execute("layer.addItem", json!({"item": inner})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        h.state_mut().ui.viewer.zoom = Some(1.0);
+        settle(&mut h);
+        let at = centre(&h, &format!("viewer.gizmo.{solid}.{part}"));
+        click_at(&mut h, at, Modifiers::NONE);
+        click_at(&mut h, at, Modifiers::NONE);
+        assert_eq!(h.state().session.active_comp_id().map(|c| c.0), Some(main), "{mode} {tool:?}: a double-click opens nothing");
+        assert_eq!(selected(&h), [solid], "{mode} {tool:?}: over another layer");
+        h.run_steps(40); // (no double-click)
+        click_at(&mut h, at, Modifiers::SHIFT);
+        assert_eq!(selected(&h).len(), 2, "{mode} {tool:?}: a Shift-click adds the layer under it");
+        h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        h.run_steps(40);
+        click_at(&mut h, at + vec2(100.0, -60.0), Modifiers::NONE);
+        assert_eq!(selected(&h), [precomp], "{mode} {tool:?}: a click beside the gizmo picks the layer there");
+    }
 }
