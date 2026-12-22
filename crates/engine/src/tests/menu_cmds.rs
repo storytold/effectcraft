@@ -3015,6 +3015,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("comp(\"Main\").layer(1 + 0)", "picks a layer by a computed value"),
         ("var c = comp(\"Main\"); c.layer(1)", "refers to “Other”"),
         ("comp(\"Ma\" + \"in\").layer(\"Other\")", "refers to “Other”"),
+        ("function getcomp(n) { return comp(\"Main\") } getcomp(\"Plain\").layer(\"Other\")", "refers to “Other”"),
         ("var parent_thisComp = comp(\"Main\"); parent_thisComp.layer(\"Other\")", "refers to “Other”"),
     ] {
         let (mut s, pre, other) = with_other(&format!("{call}.transform.opacity"));
@@ -3032,6 +3033,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         for layers in [vec![pre, other], vec![other]] {
             let e = s.execute("layer.unprecompose", json!({"layers": layers})).unwrap_err().to_string();
             assert!(e.contains(why), "{call}: {e}");
+            assert_eq!(e.contains("left alone too: can't un-precompose “Inner”: the layer is locked"), layers.len() == 2, "{call}: {e}");
         }
     }
     // A pre-comp read from inside itself.
@@ -3113,14 +3115,16 @@ fn unprecompose_warns_when_it_renumbers_the_layers_an_expression_names() {
     let (mut s, _, _, pre) = unprecompose_scene();
     let c = id_named(&s, "C");
     let index = s.active_comp().unwrap().layers.iter().position(|l| l.id.0 == pre).unwrap() + 1;
-    let warned = |s: &mut Session, number: usize| {
-        let text = format!("thisComp.layer({number}).transform.rotation");
+    let warned = |s: &mut Session, on: &str, number: usize| {
+        let text = format!("{on}.layer({number}).transform.rotation");
         s.execute("prop.setExpression", json!({"layer": c, "path": "transform/rotation", "expression": text})).unwrap();
         let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
         dry["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).any(|w| w.contains("by number"))
     };
-    assert!(warned(&mut s, index + 1), "a number below it");
-    assert!(!warned(&mut s, index - 1), "a number above it");
+    for (on, own) in [("thisComp", true), ("comp(\"Main\")", true), ("getcomp(\"Other\")", true), ("comp(\"Other\")", false)] {
+        assert_eq!(warned(&mut s, on, index + 1), own, "{on}: a number below it");
+        assert!(!warned(&mut s, on, index - 1), "{on}: a number above it");
+    }
 }
 
 /// A nested comp that preserves its own frame rate (10 fps in a 30 fps comp) samples its layers on
