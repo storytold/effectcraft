@@ -160,8 +160,10 @@ fn ends_with_for(toks: &[Tok]) -> bool {
 }
 
 /// Can a `/` after the tokens so far start a regular expression literal? `in_for` says whether
-/// the innermost `(` open there is a loop's (`for (`).
-fn regex_allowed(prev: &[Tok], in_for: bool) -> bool {
+/// the innermost `(` open there is a loop's (`for (`); `async` and `generator` say whether an
+/// `async` function or a generator may be open (see [`Marks`]), which `await` and `yield` need
+/// to be keywords.
+fn regex_allowed(prev: &[Tok], in_for: bool, async_open: bool, generator_open: bool) -> bool {
     let Some(t) = prev.last() else { return true };
     match t.kind {
         Kind::Num | Kind::Str | Kind::Template | Kind::Regex => false,
@@ -169,11 +171,14 @@ fn regex_allowed(prev: &[Tok], in_for: bool) -> bool {
         Kind::Ident if is_member_name(prev, prev.len() - 1) => false,
         // `of` is a keyword only between a loop's target and its iterable (`for (x of /a/.exec(s))`);
         // anywhere else it is a name (`var of = 6; of / 2`), also on the line after a value. `let` cannot be followed by a regex, so
-        // it is a name wherever a `/` follows it. (`yield` and `await` can be either, which only a
-        // parse could tell apart: they stay keywords.)
+        // it is a name wherever a `/` follows it. `await` and `yield` are keywords only in an `async`
+        // function and a generator, and names elsewhere (`var await = 6; await / 2`): they are
+        // taken for names unless an `async` or a generator comes before (see [`Marks`]).
         // The target before it may be a keyword-named member (`for (o.default of /a/.exec(s))`).
         Kind::Ident if t.is_kw(&["of"]) => in_for && prev.len().checked_sub(2).is_some_and(|k| ends_value(&prev[k]) || is_member_name(prev, k)),
         Kind::Ident if t.is_kw(&["let"]) => false,
+        Kind::Ident if t.is_kw(&["await"]) => async_open,
+        Kind::Ident if t.is_kw(&["yield"]) => generator_open,
         Kind::Ident => t.is_kw(DELIM_KW) || t.is_kw(PREFIX_KW),
         Kind::Punct => !matches!(t.text.as_str(), ")" | "]" | "}" | "++" | "--"),
     }
@@ -279,7 +284,7 @@ impl Code {
     /// from characters: after an operator or a keyword that takes an operand (`typeof /[/*]/`),
     /// a control header (`if (a) /[/*]/.test(b)`) or a block (`if (a) {} /[/*]/.test(b)`), yes;
     /// after a value or a member's name, however commented (`o./*c*/typeof / 2`), no.
-    fn regex_may_start(&self, c: &[char]) -> bool {
+    fn regex_may_start(&self, c: &[char], m: &Marks) -> bool {
         let Some((p, at)) = self.last else { return true };
         if "(,=:[!&|?{;<>~^%*/".contains(p) {
             return true;
@@ -301,6 +306,10 @@ impl Code {
         let word = &c[start..=at];
         if word.iter().copied().eq("let".chars()) {
             false
+        } else if word.iter().copied().eq("await".chars()) {
+            m.async_at < start
+        } else if word.iter().copied().eq("yield".chars()) {
+            m.generator_at < start
         } else if word.iter().copied().eq("of".chars()) {
             // A keyword only after a loop's target (`for (x of /a/.exec(s))`); else a name.
             self.before_ends_value && self.parens.last().is_some_and(|(_, is_loop)| *is_loop)
@@ -315,9 +324,56 @@ fn is_operand_keyword(word: &[char]) -> bool {
     DELIM_KW.iter().chain(PREFIX_KW).any(|k| word.iter().copied().eq(k.chars()))
 }
 
-/// Where the last `*/` in `c` is, or 0. Looked up once per text, so many unclosed `/*` cost one scan.
-fn last_comment_close(c: &[char]) -> usize {
-    c.windows(2).rposition(|w| w == ['*', '/']).unwrap_or(0)
+/// What a scan of a text needs to know of all of it, looked up once per text (not once per
+/// template, or per `/*`).
+#[derive(Clone, Copy)]
+struct Marks {
+    /// Where the last `*/` is, or 0: a `/*` that nothing closes is no comment.
+    last_close: usize,
+    /// Where the first word `async` is, `usize::MAX` if none. `await` is a keyword only inside an
+    /// `async` function, which starts after it: before it, `await` is a name (`var await = 6`).
+    async_at: usize,
+    /// Where the first `*` that makes a generator is (`function*`, `*name() {}` in an object or
+    /// a class), `usize::MAX` if none: before it, `yield` is a name.
+    generator_at: usize,
+}
+
+fn marks(c: &[char]) -> Marks {
+    let last_close = c.windows(2).rposition(|w| w == ['*', '/']).unwrap_or(0);
+    let (mut async_at, mut generator_at) = (usize::MAX, usize::MAX);
+    for i in 0..c.len() {
+        if async_at == usize::MAX
+            && c[i] == 'a'
+            && c[i..].starts_with(&['a', 's', 'y', 'n', 'c'])
+            && !i.checked_sub(1).is_some_and(|k| is_ident_part(c[k]))
+            && !c.get(i + 5).is_some_and(|x| is_ident_part(*x))
+        {
+            async_at = i;
+        } else if generator_at == usize::MAX && c[i] == '*' && is_generator_star(c, i) {
+            generator_at = i;
+        }
+        if async_at != usize::MAX && generator_at != usize::MAX {
+            break;
+        }
+    }
+    Marks { last_close, async_at, generator_at }
+}
+
+/// Is the `*` at `i` the star of a generator (`function* f`, `async *m() {}`, `{ *m() {} }`) and
+/// not a multiplication? It follows `function`, `async`, `static` or `{`, `,`, `;`, `}`, and a name,
+/// a `[` or a `(` follows it. A multiplication after a `}` is taken for one: the cost is that
+/// `yield` is a keyword there too.
+fn is_generator_star(c: &[char], i: usize) -> bool {
+    let after = c[i + 1..].iter().find(|x| !is_space(**x));
+    if !after.is_some_and(|x| is_ident_start(*x) || matches!(x, '[' | '(')) {
+        return false;
+    }
+    let Some(k) = (0..i).rev().find(|&k| !is_space(c[k])) else { return false };
+    if matches!(c[k], '{' | ',' | ';' | '}') {
+        return true;
+    }
+    let start = (0..=k).rev().take_while(|&j| is_ident_part(c[j])).last().unwrap_or(k + 1);
+    start <= k && ["function", "async", "static"].iter().any(|w| c[start..=k].iter().copied().eq(w.chars()))
 }
 
 /// For a `/` at `i` in the code of a template's `${…}`: the index after the comment or the regular
@@ -325,13 +381,13 @@ fn last_comment_close(c: &[char]) -> usize {
 /// held before it. A `/` after something that ends a value is a division; after something that
 /// cannot is the start of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
 ///
-/// `last_close` is [`last_comment_close`]'s: a `/*` that nothing closes is no comment, which would
+/// `m.last_close` is [`marks`]': a `/*` that nothing closes is no comment, which would
 /// be a syntax error, but part of a regex whose start was not recognized (after a function or
 /// class declaration's `}`, `/[/*]/` looks the same as after an object). Its characters are read
 /// one by one, so it hides no code.
-fn skip_slash(c: &[char], i: usize, code: &Code, last_close: usize) -> Option<usize> {
+fn skip_slash(c: &[char], i: usize, code: &Code, m: &Marks) -> Option<usize> {
     match c.get(i + 1) {
-        Some('*') if last_close < i + 2 => None,
+        Some('*') if m.last_close < i + 2 => None,
         Some('*') => {
             let mut k = i + 2;
             while k < c.len() && !(c[k] == '*' && c.get(k + 1) == Some(&'/')) {
@@ -346,7 +402,7 @@ fn skip_slash(c: &[char], i: usize, code: &Code, last_close: usize) -> Option<us
             }
             Some(k)
         }
-        _ if code.regex_may_start(c) => Some(skip_regex(c, i)),
+        _ if code.regex_may_start(c, m) => Some(skip_regex(c, i)),
         _ => None,
     }
 }
@@ -356,7 +412,7 @@ fn skip_slash(c: &[char], i: usize, code: &Code, last_close: usize) -> Option<us
 /// check): one entry per open template with the brace depth of its current substitution (0 while
 /// in its text, where nothing is code: `` `${`http://x`}` `` has no comment) and what the code
 /// of that substitution held last.
-fn skip_template(c: &[char], mut i: usize, last_close: usize) -> usize {
+fn skip_template(c: &[char], mut i: usize, m: &Marks) -> usize {
     i += 1;
     let mut stack: Vec<(usize, Code)> = vec![(0, Code::default())];
     while i < c.len() {
@@ -391,7 +447,7 @@ fn skip_template(c: &[char], mut i: usize, last_close: usize) -> usize {
             }
             // A brace in a comment or a regex closes nothing.
             '/' if depth > 0 => {
-                if let Some(end) = skip_slash(c, i, &stack[top].1, last_close) {
+                if let Some(end) = skip_slash(c, i, &stack[top].1, m) {
                     if !matches!(c.get(i + 1), Some('*' | '/')) {
                         stack[top].1.note(c, '"', i);
                     }
@@ -483,14 +539,14 @@ fn punct_len(c: &[char], i: usize) -> usize {
 
 fn tokenize(src: &str) -> (Vec<Tok>, String) {
     let c: Vec<char> = src.chars().collect();
-    let (toks, ws, _) = lex(&c, 0, false, last_comment_close(&c));
+    let (toks, ws, _) = lex(&c, 0, false, &marks(&c));
     (toks, ws)
 }
 
 /// The tokens of `c` from `i`, and the white space after the last. With `to_close`, it stops at
 /// the first `}` that closes no `{` of its own (the end of a template's `${…}`) and gives its
 /// index too.
-fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize) -> (Vec<Tok>, String, Option<usize>) {
+fn lex(c: &[char], mut i: usize, to_close: bool, m: &Marks) -> (Vec<Tok>, String, Option<usize>) {
     let mut out: Vec<Tok> = Vec::new();
     let mut ws = String::new();
     let mut depth = 0usize;
@@ -527,7 +583,7 @@ fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize) -> (Vec<Tok>
             i = skip_string(c, i);
             Kind::Str
         } else if ch == '`' {
-            i = skip_template(c, i, last_close);
+            i = skip_template(c, i, m);
             Kind::Template
         } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             i = skip_number(c, i);
@@ -543,7 +599,7 @@ fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize) -> (Vec<Tok>
                 }
             }
             Kind::Ident
-        } else if ch == '/' && regex_allowed(&out, parens.last() == Some(&true)) {
+        } else if ch == '/' && regex_allowed(&out, parens.last() == Some(&true), m.async_at < i, m.generator_at < i) {
             i = skip_regex(c, i);
             Kind::Regex
         } else {
@@ -994,7 +1050,7 @@ fn inner_depth(text: &str) -> usize {
 /// The code of a template literal's `${…}` substitutions (the outermost ones).
 fn substitutions(template: &str) -> Vec<String> {
     let c: Vec<char> = template.chars().collect();
-    let last_close = last_comment_close(&c);
+    let m = marks(&c);
     let mut out = vec![];
     let mut i = 1;
     while i < c.len() {
@@ -1016,12 +1072,12 @@ fn substitutions(template: &str) -> Vec<String> {
                         }
                         '`' => {
                             code.note(&c, '`', j);
-                            j = skip_template(&c, j, last_close);
+                            j = skip_template(&c, j, &m);
                             continue;
                         }
                         // A brace in a comment or a regex closes nothing.
                         '/' => {
-                            if let Some(end) = skip_slash(&c, j, &code, last_close) {
+                            if let Some(end) = skip_slash(&c, j, &code, &m) {
                                 if !matches!(c.get(j + 1), Some('*' | '/')) {
                                     code.note(&c, '"', j);
                                 }
@@ -1306,7 +1362,7 @@ fn template_written(t: &Tok, names: &mut Names) {
         return;
     }
     let c: Vec<char> = t.text.chars().collect();
-    let last_close = last_comment_close(&c);
+    let m = marks(&c);
     let mut i = 1;
     while i < c.len() {
         match c[i] {
@@ -1317,7 +1373,7 @@ fn template_written(t: &Tok, names: &mut Names) {
             }
             '$' if c.get(i + 1) == Some(&'{') => {
                 let start = i + 2;
-                match lex(&c, start, true, last_close) {
+                match lex(&c, start, true, &m) {
                     (toks, _, Some(end)) if certain_end(&toks, &c[start..end]) => {
                         collect_written(&build(toks), names);
                         i = end + 1;
@@ -1687,6 +1743,43 @@ mod tests {
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
+    /// `await` and `yield` are keywords only in an `async` function and in a generator; before one,
+    /// they are names (`var await = 6; await / 2`), and the `/` after one divides.
+    #[test]
+    fn await_and_yield_are_names_unless_an_async_function_or_a_generator_may_be_open() {
+        for w in ["await", "yield"] {
+            // A name: the `/` divides, in a template's `${…}` and outside it.
+            let t = format!("`${{{w} / {{a: 1}}.a}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("{w} / {{a: 1}}.a"), "b".to_string()], "{t}");
+            for src in [format!("var {w} = 6; `${{{w} / 2}}`; a + b"), format!("var {w} = 6; {w} / 2; a + b"), format!("{w} = 6;\n`${{1 + {w} / 2}}`; a + b")] {
+                assert!(rewrite(&src).contains("__add(a"), "{src}");
+                assert_eq!(tokenize(&src).0.iter().filter(|k| k.kind == Kind::Regex).count(), 0, "{src}");
+            }
+        }
+        // A keyword: the `/` starts a regex, whose `/*` starts no comment.
+        for code in [
+            "(async () => { await /[/*]/.test(s); })()",
+            "(async function f() { await /[/*]/.test(s); })()",
+            "({ async m() { await /[/*]/.test(s); } }).m()",
+            "(function* () { yield /[/*]/.test(s); })()",
+            "({ *g() { yield /[/*]/.test(s); } }).g()",
+            "({ async *g() { yield /[/*]/; await /[/*]/; } }).g()",
+            "(class { static *g() { yield /[/*]/; } }).g()",
+        ] {
+            let t = format!("`${{{code}}}`");
+            assert_eq!(tokenize(&format!("{t}; a")).0.len(), 3, "{t}");
+            assert_eq!(substitutions(&t), [code], "{t}");
+        }
+        // And outside a template.
+        for src in ["async function f() { await /a+b/.test(s) }", "function* g() { yield /a+b/.test(s) }"] {
+            assert_eq!(n(&rewrite(src)), n(src), "{src}");
+        }
+        // A multiplication is no generator's star.
+        assert_eq!(super::marks(&"a * b; (a) * (b); f(x) *(y)".chars().collect::<Vec<_>>()).generator_at, usize::MAX);
+        assert_eq!(super::marks(&"a = `async`;".chars().collect::<Vec<_>>()).async_at, 5);
+        assert_eq!(super::marks(&"asyncs + xasync + o.fasync".chars().collect::<Vec<_>>()).async_at, usize::MAX);
+    }
+
     /// `for await (length of …)` writes its target like any other loop.
     #[test]
     fn a_for_await_loop_writes_its_target() {
@@ -1744,7 +1837,7 @@ mod tests {
     /// keyword-named member, it divides.
     #[test]
     fn a_slash_after_a_keyword_or_an_operator_in_a_substitution_starts_a_regex() {
-        for head in ["typeof", "void", "delete", "new", "in", "instanceof", "return", "yield", "a +", "a -", "a ?", "a ||", "a <", "a *", "a %", "a ~", "a ^"] {
+        for head in ["typeof", "void", "delete", "new", "in", "instanceof", "return", "a +", "a -", "a ?", "a ||", "a <", "a *", "a %", "a ~", "a ^"] {
             let t = format!("`${{{head} /[/*]/}} ${{b}}`");
             assert_eq!(substitutions(&t), [format!("{head} /[/*]/"), "b".to_string()], "{head}");
             let t = format!("`${{{head} /}}/}} ${{b}}`");

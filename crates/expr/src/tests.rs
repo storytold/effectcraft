@@ -382,6 +382,18 @@ fn array_maths_works_after_a_template_with_an_escaped_name() {
     assert_close!(f.num("var of = 6\nof/2; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
 }
 
+/// `await` and `yield` are names outside an `async` function and a generator: the `/` after one
+/// divides, and does not run on to the end of the line, hiding the end of the template.
+#[test]
+fn array_maths_works_after_a_template_with_await_or_yield_as_a_name() {
+    let f = fx();
+    for w in ["await", "yield"] {
+        assert_close!(f.num(&format!("var {w}=6; `${{{w} / 2}}`; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var {w}=6; {w} / 2;\n([1,2]+[3,4])[0]"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var {w}=6; `${{{w} / 2}}`; length = 5; length === 5 ? 1 : 0"), 0.0), 1.0);
+    }
+}
+
 /// A loop whose target is a member named like a keyword is followed by a regex, not a division.
 #[test]
 fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {
