@@ -289,6 +289,176 @@ fn template_export_import_round_trip_with_overrides() {
     assert!(t.execute("essential.importTemplate", json!({"path": dir.join("bad.ectemplate").to_string_lossy()})).is_err());
 }
 
+/// `template` with `media` entries (archive name, contents) added, written to `out`.
+fn with_media(template: &str, out: &std::path::Path, media: &[(&str, &[u8])]) {
+    let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(template).unwrap());
+    entries.extend(media.iter().map(|(n, d)| (n.to_string(), d.to_vec())));
+    std::fs::write(out, effectcraft_lottie::zip::store(&entries)).unwrap();
+}
+
+#[test]
+fn template_media_extracts_only_a_bare_file_in_an_item_folder() {
+    // Hostile entry names (`../`, absolute, drive) are covered by
+    // `template_import_writes_media_only_into_its_media_folder`; the shared archive writer
+    // refuses to build those fixtures here.
+    let dir = out_dir("ectemplate-media-paths");
+    let (mut s, card, _, _) = card();
+    let good = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": good})).unwrap();
+    let mut t = Session::default();
+    t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    // A bare file extracts. An extra directory under the item does not.
+    let nested = dir.join("Nested.ectemplate");
+    with_media(&good, &nested, &[("media/7/clip.png", b"data"), ("media/7/sub/clip.png", b"deep")]);
+    t.execute("essential.importTemplate", json!({"path": nested.to_string_lossy()})).unwrap();
+    assert_eq!(std::fs::read(dir.join("Nested Media/7/clip.png")).unwrap(), b"data");
+    assert!(!dir.join("Nested Media/7/sub/clip.png").exists());
+}
+
+#[test]
+fn a_failed_media_write_fails_the_import_and_removes_what_it_wrote() {
+    let dir = out_dir("ectemplate-media-fail");
+    let (mut s, card, _, _) = card();
+    let good = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": good})).unwrap();
+    let t1 = dir.join("Broken.ectemplate");
+    with_media(&good, &t1, &[("media/0/first.png", b"one"), ("media/1/second.png", b"two")]);
+    // `Broken Media/1` is a file, so `1/second.png` can't be written.
+    std::fs::create_dir_all(dir.join("Broken Media")).unwrap();
+    std::fs::write(dir.join("Broken Media/1"), b"in the way").unwrap();
+    let mut t = Session::default();
+    let items = t.project.items.len();
+    let e = t.execute("essential.importTemplate", json!({"path": t1.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("cannot extract"), "{e}");
+    assert!(!dir.join("Broken Media/0/first.png").exists(), "the file this import wrote is removed");
+    assert!(!dir.join("Broken Media/0").exists(), "the folder this import made is removed");
+    assert_eq!(std::fs::read(dir.join("Broken Media/1")).unwrap(), b"in the way", "what was there stays");
+    assert_eq!(t.project.items.len(), items);
+}
+
+/// #2121: a media file that was already there and that the import overwrote gets its own
+/// contents back when a later entry fails.
+#[test]
+fn a_failed_media_write_restores_the_files_the_import_overwrote() {
+    let dir = out_dir("ectemplate-media-restore");
+    let (mut s, card, _, _) = card();
+    let good = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": good})).unwrap();
+    let t1 = dir.join("Restore.ectemplate");
+    with_media(&good, &t1, &[("media/0/first.png", b"from the template"), ("media/1/second.png", b"two")]);
+    std::fs::create_dir_all(dir.join("Restore Media/0")).unwrap();
+    std::fs::write(dir.join("Restore Media/0/first.png"), b"already here").unwrap();
+    // `Restore Media/1` is a file, so `1/second.png` can't be written.
+    std::fs::write(dir.join("Restore Media/1"), b"in the way").unwrap();
+    let mut t = Session::default();
+    let e = t.execute("essential.importTemplate", json!({"path": t1.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("cannot extract"), "{e}");
+    assert_eq!(std::fs::read(dir.join("Restore Media/0/first.png")).unwrap(), b"already here", "the overwritten file is restored");
+}
+
+/// #2121: `mediaFiles` counts only the entries an import extracts, so a template whose media
+/// entries are all skipped needs no media folder.
+#[test]
+fn template_info_counts_only_the_media_an_import_extracts() {
+    let dir = out_dir("ectemplate-media-count");
+    let (mut s, card, _, _) = card();
+    let good = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": good})).unwrap();
+    let count = |t: &mut Session, p: &std::path::Path| {
+        let info = t.execute("essential.templateInfo", json!({"path": p.to_string_lossy()})).unwrap();
+        info["mediaFiles"].as_u64().unwrap()
+    };
+    let mut t = Session::default();
+    let skipped = dir.join("Skipped.ectemplate");
+    with_media(&good, &skipped, &[("media/x/clip.png", b"x"), ("media/7/sub/clip.png", b"deep"), ("media/", b"")]);
+    let plain = count(&mut t, std::path::Path::new(&good));
+    assert_eq!(count(&mut t, &skipped), plain, "entries an import skips are not counted");
+    let one = dir.join("One.ectemplate");
+    with_media(&skipped.to_string_lossy(), &one, &[("media/7/clip.png", b"data")]);
+    assert!(count(&mut t, &one) > plain, "an extractable entry is counted");
+}
+
+#[cfg(unix)]
+#[test]
+fn template_media_is_not_written_through_a_symbolic_link() {
+    let dir = out_dir("ectemplate-media-link");
+    let (mut s, card, _, _) = card();
+    let good = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": good})).unwrap();
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let t1 = dir.join("Linked.ectemplate");
+    with_media(&good, &t1, &[("media/1/clip.png", b"data")]);
+    let mut t = Session::default();
+    // The media folder itself, then a folder inside it, point elsewhere.
+    std::os::unix::fs::symlink(&elsewhere, dir.join("Linked Media")).unwrap();
+    let e = t.execute("essential.importTemplate", json!({"path": t1.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("symbolic link"), "{e}");
+    std::fs::remove_file(dir.join("Linked Media")).unwrap();
+    std::fs::create_dir_all(dir.join("Linked Media")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join("Linked Media/1")).unwrap();
+    let e = t.execute("essential.importTemplate", json!({"path": t1.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("symbolic link"), "{e}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing was written through the link");
+    // A link at a later entry's folder refuses the import before an earlier entry is written.
+    let t2 = dir.join("Later.ectemplate");
+    with_media(&good, &t2, &[("media/1/first.png", b"one"), ("media/2/second.png", b"two")]);
+    std::fs::create_dir_all(dir.join("Later Media")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join("Later Media/2")).unwrap();
+    let e = t.execute("essential.importTemplate", json!({"path": t2.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("symbolic link"), "{e}");
+    assert!(!dir.join("Later Media/1").exists(), "nothing was written before the link was found");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+/// Entries whose names differ only in case share one file on a case-insensitive file system:
+/// the import writes it once, and footage naming either entry points at it. (On a
+/// case-sensitive file system both entries are written, and the footage still points into the
+/// media folder.)
+#[test]
+fn template_media_entries_that_differ_only_in_case_all_map_to_the_extracted_file() {
+    let dir = out_dir("ectemplate-media-case");
+    std::fs::write(dir.join("A.png"), b"source").unwrap();
+    let mut s = Session::default();
+    let clip = s
+        .edit("x", None, |proj, _| {
+            let f = effectcraft_project::Footage {
+                path: dir.join("A.png").to_string_lossy().into_owned(),
+                kind: effectcraft_project::FootageKind::Still,
+                width: 16,
+                height: 16,
+                has_video: true,
+                ..Default::default()
+            };
+            Ok(proj.add_item("A.png", Default::default(), None, effectcraft_project::ItemKind::Footage(f)))
+        })
+        .unwrap();
+    s.execute("comp.new", json!({"name": "Case", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": clip.0})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity"})).unwrap();
+    let src = dir.join("Case.ectemplate");
+    s.execute("essential.exportTemplate", json!({"comp": comp.0, "path": src.to_string_lossy()})).unwrap();
+    // The entry the footage names is `media/<id>/A.png`; another entry differs only in case.
+    let aliased = dir.join("Aliased.ectemplate");
+    with_media(&src.to_string_lossy(), &aliased, &[(&format!("media/{}/a.png", clip.0), b"later")]);
+    let mut t = Session::default();
+    t.execute("essential.importTemplate", json!({"path": aliased.to_string_lossy()})).unwrap();
+    let media = dir.join("Aliased Media");
+    let path = t
+        .project
+        .items
+        .values()
+        .find_map(|it| match &it.kind {
+            effectcraft_project::ItemKind::Footage(f) => Some(f.path.clone()),
+            _ => None,
+        })
+        .expect("the imported footage");
+    assert!(std::path::Path::new(&path).starts_with(&media), "the footage points into the media folder: {path}");
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+}
+
 #[test]
 fn template_import_checks_the_combined_id_counter() {
     use effectcraft_project::limits::MAX_NEXT_ID;
