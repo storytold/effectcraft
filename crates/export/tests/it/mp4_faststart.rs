@@ -6,7 +6,7 @@
 use crate::support::{out_dir, project, write_tone};
 use craft_media::isobmff::{self, TrackKind};
 use effectcraft_export::render_queue::{AudioOutput, OutputFormat, OutputModule, RenderSettings, TimeSpan};
-use effectcraft_export::{Job, Sink, export};
+use effectcraft_export::{ExportError, Job, Sink, export};
 use effectcraft_media::MediaPool;
 use effectcraft_render::NoFootage;
 use std::sync::{Arc, Mutex};
@@ -127,6 +127,51 @@ fn h264_mp4_written_to_disk_with_audio_has_the_index_first() {
     let bytes = std::fs::read(&path).expect("read the render");
     assert_eq!(bytes.len() as u64, report.bytes, "the report counts the bytes of the finished file");
     assert_fast_start(&bytes, report.frames as usize, true, true);
+}
+
+/// Stop while the media data moves behind the index ends the export and removes the file. Every
+/// frame is written by then, so the progress calls past those of an export with the index last
+/// come from the move: one before it and one after each chunk.
+#[test]
+fn stopping_while_the_index_moves_to_the_front_leaves_no_file() {
+    let dir = out_dir("mp4_faststart_stop");
+    let (p, cid) = project(None);
+    let pool = MediaPool::new();
+    let settings = settings();
+    let run = |name: &str, fast_start: bool, stop_at: usize| {
+        let om = OutputModule { fast_start, ..OutputModule::for_format(OutputFormat::H264) };
+        let path = dir.join(name);
+        let _ = std::fs::remove_file(&path);
+        let output = path.to_string_lossy().to_string();
+        let job = Job {
+            project: &p,
+            footage: &pool,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: &output,
+            sink: None,
+            options: Default::default(),
+            nested_switches: true,
+        };
+        let mut calls = 0;
+        let result = export(&job, &mut |_| {
+            calls += 1;
+            calls < stop_at
+        });
+        (result, calls, path)
+    };
+    let (result, frame_calls, path) = run("index-last.mp4", false, usize::MAX);
+    result.expect("export with the index last");
+    assert!(path.exists());
+
+    let stop_at = frame_calls + 2;
+    let (result, calls, path) = run("stopped.mp4", true, stop_at);
+    assert!(matches!(result, Err(ExportError::Cancelled)), "{result:?}");
+    assert_eq!(calls, stop_at, "the export stops at the first chunk after Stop");
+    assert!(!path.exists(), "a stopped export leaves no file");
 }
 
 #[cfg(unix)]

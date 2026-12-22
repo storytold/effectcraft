@@ -553,8 +553,20 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let t = Instant::now();
     // Fast Start puts the index first for progressive playback. Other exports append the
     // index and avoid reading and rewriting their completed media data.
-    let finished = if fast_start { mux.finish_faststart() } else { mux.finish() };
-    let finished = finished.map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
+    // Moving the media can take a while on a long movie, so it also answers Stop.
+    let mut running = Ok(());
+    let finished = if fast_start {
+        mux.finish_faststart_with_progress(|_, _| {
+            running = st.advance(0);
+            running.is_ok()
+        })
+    } else {
+        mux.finish().map(Some)
+    };
+    let finished = finished.map_err(mux_err).and_then(|out| match out {
+        Some(out) => out.flush().map_err(mux_err),
+        None => running,
+    });
     job.add_time(Stage::Write, t);
     finished?;
     let bytes = job.timed(Stage::Write, || file.finish())?;
