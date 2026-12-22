@@ -168,6 +168,23 @@ fn a_name_stored_another_way_is_not_taken_for_an_edit() {
     assert_eq!(p.find_layer(2, "Sky").unclear, Some(0), "a name in plain ASCII reads the same everywhere");
 }
 
+/// A long name is taken for the start of another one only if no layer has it, and if it can have
+/// been cut at all.
+#[test]
+fn a_layer_that_has_the_whole_long_name_is_the_one_meant() {
+    let find = |names: [String; 2], stored: &str| {
+        let mut d = WDoc::new(16, 16);
+        d.layers = names.iter().map(|name| WLayer::solid(name, Rect::new(0, 0, 4, 4), [1.0; 4])).collect();
+        Psd::parse(write(&d)).unwrap().find_layer(0, stored)
+    };
+    for len in [255, 300] {
+        let name = "a".repeat(len);
+        assert_eq!(find([format!("{name} copy"), name.clone()], &name), FoundLayer { index: 1, unclear: None }, "{len}");
+    }
+    let longer_than_the_field = "a".repeat(300);
+    assert_eq!(find([format!("{longer_than_the_field} copy"), "Sky".into()], &longer_than_the_field).unclear, Some(0));
+}
+
 #[test]
 fn text_effects_fill_and_adjustments() {
     let mut d = WDoc::new(64, 32);

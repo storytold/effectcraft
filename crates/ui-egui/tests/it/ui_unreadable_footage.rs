@@ -10,7 +10,9 @@ use effectcraft_engine::render::FootageSource;
 use effectcraft_render::Image;
 use effectcraft_time::Tick;
 use effectcraft_ui_egui::EffectcraftApp;
+use egui::accesskit::Role;
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 
 const WHY: &str = "H.264 (High 4:2:2) isn't supported by the built-in decoder: chroma_format_idc 2 (only 4:2:0 is implemented)";
@@ -96,6 +98,8 @@ fn a_notice_marks_the_footage_and_leaves_the_viewer_clear() {
     for id in [format!("project.item.{}.problem", art.0), format!("timeline.layer.{layer}.problem")] {
         assert!(h.state().auto.find(&id).is_some_and(|m| m.label.contains("another layer")), "{id}");
     }
+    let row = h.query_all_by_role(Role::TreeItem).find(|row| row.accesskit_node().label().is_some_and(|name| name.starts_with("Art, "))).unwrap();
+    assert!(row.accesskit_node().description().is_some_and(|why| why.contains("another layer")), "screen readers get it with the item");
     assert!(h.state().auto.query("viewer.footageProblem.").is_empty());
 }
 

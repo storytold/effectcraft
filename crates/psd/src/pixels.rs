@@ -7,14 +7,14 @@ use super::{Psd, Reader};
 use craft_psd::compression::PlaneStream;
 use std::borrow::Cow;
 
-/// A stored name this long (UTF-8 bytes) can be the start of a longer one: an imported project can
-/// keep a layer's name in a field of about 256 bytes.
-const CUT_NAME: usize = 250;
+/// A stored name of this length (UTF-8 bytes) can be the start of a longer one: an imported project
+/// can keep a layer's name in a field of about 256 bytes. A longer one is whole.
+const CUT_NAME: std::ops::RangeInclusive<usize> = 250..=260;
 
 /// Whether `stored` is `name` cut to the length of the field it was kept in (a character cut in
 /// two reads as U+FFFD).
 fn is_cut_name(name: &str, stored: &str) -> bool {
-    stored.len() >= CUT_NAME && name.starts_with(stored.trim_end_matches(char::REPLACEMENT_CHARACTER))
+    CUT_NAME.contains(&stored.len()) && name.starts_with(stored.trim_end_matches(char::REPLACEMENT_CHARACTER))
 }
 
 impl Psd {
@@ -290,10 +290,14 @@ impl Psd {
         // Items are made of layers: a group becomes a composition, and is often named like the
         // layer in it; the divider that closes it is no layer at all.
         let at = self.layers.get(index).filter(|l| l.section == Section::Layer);
-        if name.is_empty() || at.is_some_and(|l| l.label() == name || is_cut_name(&l.name, name)) {
+        let layers = || self.layers.iter().filter(|l| l.section == Section::Layer);
+        // (what has the whole name comes before what the name can be the start of)
+        let whole = layers().any(|l| l.name == name);
+        let has_name = |l: &Layer| if whole { l.name == name } else { is_cut_name(&l.name, name) };
+        if name.is_empty() || at.is_some_and(|l| l.label() == name || has_name(l)) {
             return FoundLayer { index, unclear: None };
         }
-        let mut named = self.layers.iter().filter(|l| l.section == Section::Layer && (l.name == name || is_cut_name(&l.name, name)));
+        let mut named = layers().filter(|l| has_name(l));
         match (named.next(), named.count()) {
             (Some(l), 0) => FoundLayer { index: l.index, unclear: None },
             // A legacy name doesn't say its encoding, so another reader can have stored it with

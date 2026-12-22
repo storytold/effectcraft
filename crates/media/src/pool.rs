@@ -2272,6 +2272,10 @@ impl Inner {
         }
         let mut note = None;
         let layered = crate::layered::decode(path, &bytes, footage, op, &mut note);
+        if note.is_some() {
+            // (a later session that found the picture on disk would show it without the notice)
+            reads::mark_incomplete();
+        }
         lock(&self.cache).layer_result(footage, generation, note);
         if let Some(img) = layered? {
             return Ok(img);

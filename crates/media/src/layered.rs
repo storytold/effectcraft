@@ -268,6 +268,28 @@ mod tests {
         assert!(is_blue(pixel(&item(1, "Blue"))));
     }
 
+    /// From the disk cache of another session it would be shown without the notice.
+    #[test]
+    fn a_picture_that_may_be_of_another_layer_is_not_kept_for_another_session() {
+        use effectcraft_psd::write::{WDoc, WLayer, write};
+        use effectcraft_render::{FootageSource, reads::ReadLog};
+        let mut doc = WDoc::new(8, 8);
+        doc.layers = vec![WLayer::solid("Red", effectcraft_psd::Rect::new(0, 0, 8, 8), [1.0, 0.0, 0.0, 1.0])];
+        let (path, bytes) = ("layers.psd", write(&doc));
+        let pool = crate::MediaPool::new();
+        pool.add_bytes(path, bytes.clone().into());
+        let can_be_kept = |name: &str| {
+            let layer = effectcraft_project::SourceLayer { name: name.into(), ..Default::default() };
+            let item = Footage { layer: Some(layer), ..probe(path, &bytes).unwrap().unwrap() };
+            let log = ReadLog::new();
+            pool.recording(&log, &mut || assert!(pool.frame_at(&item, effectcraft_time::Tick::ZERO).is_ok()));
+            log.into_files().is_complete()
+        };
+        assert!(can_be_kept("Red"));
+        assert!(!can_be_kept("Gone"));
+        assert!(!can_be_kept("Gone"), "from memory, too");
+    }
+
     /// A 200 × 100 pt page: red left half, blue right half.
     fn halves_pdf() -> Vec<u8> {
         effectcraft_pdf::write::pdf(
