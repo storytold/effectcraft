@@ -472,6 +472,7 @@ fn a_division_after_a_commented_keyword_member_in_a_template_is_a_division() {
     assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
     assert_close!(f.num("`${1..typeof / 2}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
     assert_eq!(f.text("`${1..typeof / 2}`", 0.0), "NaN");
+    assert_close!(f.num("`${1..typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
     assert_close!(f.num("var o = { typeof: 6 };\n`${o.// c\ntypeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
     assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
     // A `/*` in a string before the member is no comment.
