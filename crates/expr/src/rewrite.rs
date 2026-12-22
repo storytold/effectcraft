@@ -349,7 +349,7 @@ fn starts_operand(items: &[Item], i: usize) -> bool {
         Item::Group { open, .. } => open.text != "{",
         Item::Tok(t) => match t.kind {
             Kind::Num | Kind::Str | Kind::Template | Kind::Regex => true,
-            Kind::Ident => !t.is_kw(DELIM_KW),
+            Kind::Ident => !t.is_kw(DELIM_KW) || is_class(items, i),
             Kind::Punct => matches!(t.text.as_str(), "-" | "+" | "!" | "~" | "++" | "--"),
         },
     }
@@ -378,7 +378,13 @@ fn operand(items: &[Item], i: usize) -> Option<(Piece, usize)> {
         };
         return Some((Piece { ws: t.ws.clone(), body }, j));
     }
-    let (mut p, mut j) = if is_function(first) { function_atom(items, i) } else { (raw(first), i + 1) };
+    let (mut p, mut j) = if is_function(first) {
+        function_atom(items, i)
+    } else if is_class(items, i) {
+        class_atom(items, i)
+    } else {
+        (raw(first), i + 1)
+    };
     // Postfix: member access, calls, indexing, tagged templates, `x++`.
     while let Some(it) = items.get(j) {
         let member = it.is(".") || it.is("?.");
@@ -412,6 +418,36 @@ fn operand(items: &[Item], i: usize) -> Option<(Piece, usize)> {
 
 fn is_function(item: &Item) -> bool {
     item.tok().is_some_and(|t| t.is_kw(&["function"]))
+}
+
+/// Is the item at `i` the `class` of a class, and not a key or a method of that name (`{class: 1}`)?
+fn is_class(items: &[Item], i: usize) -> bool {
+    items[i].tok().is_some_and(|t| t.is_kw(&["class"]))
+        && items.get(i + 1).is_some_and(|x| x.group() == Some("{") || x.tok().is_some_and(|t| t.kind == Kind::Ident))
+}
+
+/// `class [name] [extends …] { body }` from the `class` keyword at `i`, as one atom. What it
+/// extends may have a body of its own (`class extends class {} {}`).
+fn class_atom(items: &[Item], i: usize) -> (Piece, usize) {
+    let mut p = raw(&items[i]);
+    let (mut j, mut bodies) = (i + 1, 1usize);
+    while bodies > 0
+        && let Some(it) = items.get(j)
+    {
+        if it.group() == Some("{") {
+            bodies -= 1;
+        } else if starts_body(items, j) {
+            bodies += 1;
+        }
+        push(&mut p, it);
+        j += 1;
+    }
+    (p, j)
+}
+
+/// Is the item at `j` the keyword of a function or class, whose `{ … }` comes later?
+fn starts_body(items: &[Item], j: usize) -> bool {
+    items[j].tok().is_some_and(|t| t.is_kw(&["function", "class"])) && !names_a_member(items, j)
 }
 
 /// `function [*] [name] (args) { body }` from the `function` keyword at `i`, as one atom.
@@ -547,7 +583,7 @@ fn assignment_end(items: &[Item], i: usize) -> usize {
             conditionals -= 1;
         } else if brace {
             bodies = bodies.saturating_sub(1);
-        } else if it.tok().is_some_and(|t| t.is_kw(&["function", "class"])) && !names_a_member(items, j) {
+        } else if starts_body(items, j) {
             bodies += 1;
         }
         j += 1;
@@ -557,8 +593,8 @@ fn assignment_end(items: &[Item], i: usize) -> usize {
 
 /// Does the item at `j` of a right-hand side start a statement because it is on a new line
 /// (automatic semicolon insertion)? Only when a value ends before the line break and the item
-/// cannot continue it: an operator, a `.`, a `(` or a `[` does, but no `(` or `[` continues `i++`,
-/// and nothing a `yield`.
+/// cannot continue it: an operator, a `.`, a `(`, a `[` or a template does, but none of the last
+/// three continues `i++`, and only a conditional's `:` a `yield`.
 fn starts_new_line_statement(items: &[Item], j: usize) -> bool {
     let (Some(it), Some(k)) = (items.get(j), j.checked_sub(1)) else { return false };
     if !it.nl() {
@@ -567,10 +603,10 @@ fn starts_new_line_statement(items: &[Item], j: usize) -> bool {
     let is_update = |k: usize| items[k].is("++") || items[k].is("--");
     let postfix = is_update(k) && !items[k].nl() && k.checked_sub(1).is_some_and(|b| !is_update(b) && ends_operand(items, b));
     if postfix {
-        return starts_afresh(it) || matches!(it.group(), Some("(" | "["));
+        return starts_afresh(it) || matches!(it.group(), Some("(" | "[")) || it.tok().is_some_and(|t| t.kind == Kind::Template);
     }
     let yields = items[k].tok().is_some_and(|t| t.is_kw(&["yield"])) && !names_a_member(items, k);
-    yields || (!is_update(k) && ends_operand(items, k) && starts_afresh(it))
+    (yields && !it.is(":")) || (!is_update(k) && ends_operand(items, k) && starts_afresh(it))
 }
 
 /// Does the item at `k` (no `++` or `--`) end a value? (`of` is a name here: a loop's comes in no
@@ -613,6 +649,12 @@ fn rewrite_seq(items: &[Item], stmts: bool) -> String {
         // so the next line must not become an operand (`__sub(function f() {}, 1)` is NaN).
         if is_function(it) && at_statement_start(items, i, stmts) {
             let (p, j) = function_atom(items, i);
+            push_piece(&mut out, p);
+            i = j;
+            continue;
+        }
+        if is_class(items, i) && at_statement_start(items, i, stmts) {
+            let (p, j) = class_atom(items, i);
             push_piece(&mut out, p);
             i = j;
             continue;
@@ -1060,11 +1102,32 @@ mod tests {
         // A `(` or `[` does not continue `i++`, but it does continue a name; a `++` may come before one.
         assert_eq!(n(&rewrite("x += i++\n(2)")), n("x = __add(x, (i++));\n(2)"));
         assert_eq!(n(&rewrite("x += i--\n[0]")), n("x = __add(x, (i--));\n[0]"));
+        assert_eq!(n(&rewrite("x += i++\n`a`")), n("x = __add(x, (i++));\n`a`"));
+        assert_eq!(n(&rewrite("x += a\n`b`")), n("x = __add(x, (a\n`b`))"));
+        assert_eq!(n(&rewrite("c ? x += d ? yield\n: 1 : 2")), n("c ? x = __add(x, (d ? yield\n: 1)) : 2"));
+        assert_eq!(n(&rewrite("c ? x += yield\n: y")), n("c ? x = __add(x, (yield))\n: y"));
+        assert_eq!(n(&rewrite("x += class {}\n-y; 7")), n("x = __add(x, (__sub(class {},\ny))); 7"));
         assert_eq!(n(&rewrite("x += a\n(2)")), n("x = __add(x, (a\n(2)))"));
         assert_eq!(n(&rewrite("x += ++\ni")), n("x = __add(x, (++\ni))"));
         // Nor does a function's or a class's header end at a line break.
         assert_eq!(n(&rewrite("x += function\nf(a){ return a }(4)")), n("x = __add(x, (function\nf(a){ return a }(4)))"));
         assert_eq!(n(&rewrite("x += class C\nextends B\n{ m() {} }")), n("x = __add(x, (class C\nextends B\n{ m() {} }))"));
+    }
+
+    #[test]
+    fn a_class_expression_is_an_operand_and_a_declaration_is_not() {
+        assert_eq!(n(&rewrite("a = class {}.length - c")), n("a = __sub(class {}.length, c)"));
+        assert_eq!(
+            n(&rewrite("a = 1 + class C extends f(b - 1) { m() { return b - 1 } }")),
+            n("a = __add(1, class C extends f(__sub(b, 1)) { m() { return __sub(b, 1) } })")
+        );
+        assert_eq!(n(&rewrite("a = class extends class {} {} - c")), n("a = __sub(class extends class {} {}, c)"));
+        assert_eq!(n(&rewrite("new class { v = 2 }().v * 3")), n("__mul(new class { v = 2 }().v, 3)"));
+        assert_eq!(n(&rewrite("class C {}\n-b")), n("class C {}\n__neg(b)"));
+        assert_eq!(n(&rewrite("class C extends B {}\n[1, 2] - [1, 1]")), n("class C extends B {}\n__sub([1, 2], [1, 1])"));
+        assert_eq!(n(&rewrite("o = {class: 1 - b, a: 2}")), n("o = {class: __sub(1, b), a: 2}"));
+        assert_eq!(n(&rewrite("o = {class(a) { return a - b }}")), n("o = {class(a) { return __sub(a, b) }}"));
+        assert_eq!(n(&rewrite("o.class - b")), n("__sub(o.class, b)"));
     }
 
     #[test]
