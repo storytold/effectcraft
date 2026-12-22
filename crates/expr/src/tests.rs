@@ -294,10 +294,13 @@ fn an_expression_keeps_a_built_in_name_however_it_writes_it() {
     assert_close!(f.num("`${length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
     assert_close!(f.num("var \\u006cength = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
     assert_close!(f.num("var l\\u{65}ngth = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
-    // A function of the expression's, called by its name, gets the `this` any plain call gets,
-    // also in a template; a method defined under the name is still a method.
-    assert_close!(f.num("var random = function () { return this === globalThis ? 1 : 0; };\nrandom() + `${random()}` * 2", 0.0), 3.0);
+    // A method defined under the name is still a method, and a private one is no write.
     assert_close!(f.num("var o = { ease() { return this === o ? 1 : 0; } };\nvar ease = 2;\no.ease() + ease", 0.0), 3.0);
+    assert_close!(f.num("class C { #random() { return 4; } r() { return this.#random(); } }\nvar random = 1;\nnew C().r() + random", 0.0), 5.0);
+    // A `with` of the expression's own still supplies its functions' receiver.
+    assert_close!(f.num("var random = 1;\nvar o = { random: function () { return this === o ? 1 : 0; } };\nwith (o) { random() }", 0.0), 1.0);
+    // A comment in a template's substitution is left alone.
+    assert_close!(f.num("var random = 1;\n`${/* } */ 2}` * random", 0.0), 2.0);
     // Like any `var`, the name cannot be deleted: the expression keeps its own after a `delete`.
     assert_close!(f.num("var length;\ndelete length ? 0 : 1", 0.0), 1.0);
     assert_close!(f.num("var length = 5;\ndelete length;\nlength = 6;\nlength === 6 ? 1 : 0", 0.0), 1.0);

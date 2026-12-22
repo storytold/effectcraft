@@ -733,25 +733,6 @@ fn inner_depth(text: &str) -> usize {
 /// The code of a template literal's `${…}` substitutions (the outermost ones).
 fn substitutions(template: &str) -> Vec<String> {
     let c: Vec<char> = template.chars().collect();
-    substitution_spans(&c).into_iter().map(|(a, b)| c[a..b].iter().collect()).collect()
-}
-
-/// `template` with the code of each outermost `${…}` substitution replaced by `f` of it.
-fn map_substitutions(template: &str, f: impl Fn(&str) -> String) -> String {
-    let c: Vec<char> = template.chars().collect();
-    let mut out = String::new();
-    let mut at = 0;
-    for (a, b) in substitution_spans(&c) {
-        out.extend(&c[at..a]);
-        out.push_str(&f(&c[a..b].iter().collect::<String>()));
-        at = b;
-    }
-    out.extend(&c[at..]);
-    out
-}
-
-/// Where the code of a template literal's outermost `${…}` substitutions starts and ends.
-fn substitution_spans(c: &[char]) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let mut i = 1;
     while i < c.len() {
@@ -766,19 +747,18 @@ fn substitution_spans(c: &[char]) -> Vec<(usize, usize)> {
                         '}' if depth == 0 => break,
                         '}' => depth -= 1,
                         '\'' | '"' => {
-                            j = skip_string(c, j);
+                            j = skip_string(&c, j);
                             continue;
                         }
                         '`' => {
-                            j = skip_template(c, j);
+                            j = skip_template(&c, j);
                             continue;
                         }
                         _ => {}
                     }
                     j += 1;
                 }
-                let end = j.min(c.len());
-                out.push((start.min(end), end));
+                out.push(c.get(start..j.min(c.len())).unwrap_or_default().iter().collect());
                 i = j + 1;
             }
             _ => i += 1,
@@ -1040,7 +1020,7 @@ fn all_names(items: &[Item], names: &mut Names) {
 }
 
 fn after_dot(items: &[Item], i: usize) -> bool {
-    i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|p| p.is(".") || p.is("?."))
+    i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|p| p.is(".") || p.is("?.") || p.is("#"))
 }
 
 /// Is the item at `i` the target of an assignment (`x = …`, `x += …`, `x++`, `--x`, `[x] = …`)
@@ -1053,47 +1033,6 @@ fn is_assigned(items: &[Item], i: usize) -> bool {
     let prev = i.checked_sub(1).and_then(|k| items[k].tok());
     let next = items.get(i + 1).and_then(Item::tok);
     next.is_some_and(|n| n.kind == Kind::Punct && ASSIGN.contains(&n.text.as_str())) || prev.is_some_and(|p| p.is("++") || p.is("--"))
-}
-
-/// `code` with each plain call of one of `names` (`f(…)`, ``f`…` ``, `new f(…)`) written
-/// `(0,f)(…)`. The call then gets the receiver a plain call gets, where `with` would hand the
-/// function the `with` object as `this`. A name followed by `(…) {` is a method being defined
-/// (`{ f() {} }`) and stays. Line breaks are kept.
-pub fn calls_without_receiver(code: &str, names: &std::collections::HashSet<String>) -> String {
-    let (toks, tail) = tokenize(code);
-    let mut out = String::with_capacity(code.len() + 16);
-    emit_calls(&build(toks), names, &mut out);
-    out.push_str(&tail);
-    out
-}
-
-fn emit_calls(items: &[Item], names: &std::collections::HashSet<String>, out: &mut String) {
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            Item::Tok(t) => {
-                out.push_str(&t.ws);
-                let called = items.get(i + 1).is_some_and(|n| n.group() == Some("(") || n.tok().is_some_and(|n| n.kind == Kind::Template));
-                let defined = items.get(i + 1).is_some_and(|n| n.group() == Some("(")) && items.get(i + 2).is_some_and(|n| n.group() == Some("{"));
-                let prev_fn = i.checked_sub(1).and_then(|k| items[k].tok()).is_some_and(|p| p.is_kw(&["function"]));
-                if t.kind == Kind::Ident && called && !defined && !prev_fn && !after_dot(items, i) && names.contains(&decode_ident(&t.text)) {
-                    out.push_str(&format!("(0,{})", t.text));
-                } else if t.kind == Kind::Template {
-                    out.push_str(&map_substitutions(&t.text, |code| calls_without_receiver(code, names)));
-                } else {
-                    out.push_str(&t.text);
-                }
-            }
-            Item::Group { open, inner, close } => {
-                out.push_str(&open.ws);
-                out.push_str(&open.text);
-                emit_calls(inner, names, out);
-                if let Some(c) = close {
-                    out.push_str(&c.ws);
-                    out.push_str(&c.text);
-                }
-            }
-        }
-    }
 }
 
 /// Rewrite an expression's source for array-aware arithmetic. Line breaks are preserved.

@@ -334,7 +334,8 @@ impl Runtime {
         // writes land there (#5087). Each starts as the global's value, as a `var` of an existing
         // global keeps it, so a name listed but never written reads as it would without the object.
         // They cannot be deleted, as a `var` cannot: a `delete` would uncover the locked global.
-        // A plain call of one is written `(0,f)(…)`, or `with` would make the object its `this`.
+        // A function called through one gets the object as `this`, as under any `with`: rewriting
+        // the calls to detach it cannot tell them from those a `with` of the user's own supplies.
         // The others run as before: `with` slows every name lookup in its body.
         let own: HashSet<String> = crate::rewrite::written_names(text).into_iter().filter(|n| self.locked.contains(n)).collect();
         let code = crate::rewrite::rewrite(text);
@@ -344,7 +345,6 @@ impl Runtime {
             let mut sorted: Vec<&String> = own.iter().collect();
             sorted.sort();
             let props = sorted.iter().map(|n| format!("{n}:{{value:{n},writable:true,enumerable:true}}")).collect::<Vec<_>>().join(",");
-            let code = crate::rewrite::calls_without_receiver(&code, &own);
             format!("try{{with(Object.create(null,{{{props}}})){{{code}\n}}}}catch(__e){{throw __e}}")
         };
         let s = Script::parse(Source::from_bytes(src.as_bytes()), None, &mut self.ctx).map_err(|e| format_error(&e.to_string(), line_count(text)));
