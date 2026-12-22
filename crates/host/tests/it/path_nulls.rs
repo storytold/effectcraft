@@ -103,6 +103,36 @@ fn a_trace_null_starts_on_a_grouped_shape_path_as_drawn() {
     assert!(near(following(&mut s, n), drawn(&s, l)[0]));
 }
 
+/// The distance from `p` to the closed polygon `poly`.
+fn distance_to_outline(p: [f64; 2], poly: &[[f64; 2]]) -> f64 {
+    (0..poly.len())
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+            let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1])).clamp(0.0, 1.0);
+            (p[0] - (a[0] + t * ab[0])).hypot(p[1] - (a[1] + t * ab[1]))
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Part-way along the path (Progress strictly between the keys) the trace null is on the outline as
+/// drawn, away from the first vertex, and stays on it, still moving with it, when a group rotates.
+#[test]
+fn a_trace_null_part_way_along_a_grouped_shape_path_is_on_its_drawn_outline() {
+    let (mut s, l, inner, path) = grouped_path();
+    let n = s.execute("paths.tracePath", json!({"layer": l, "path": path})).unwrap()["null"].as_u64().unwrap();
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    let before = following(&mut s, n);
+    let outline = drawn(&s, l);
+    assert!(distance_to_outline(before, &outline) < 1e-6, "the null is at {before:?}, off the outline {outline:?}");
+    assert!(!near(before, outline[0]), "the null is still on the first vertex at {before:?}");
+    s.execute("prop.set", json!({"layer": l, "path": format!("{inner}/transform/rotation"), "value": 75})).unwrap();
+    let after = following(&mut s, n);
+    let outline = drawn(&s, l);
+    assert!(distance_to_outline(after, &outline) < 1e-6, "after the group rotated, the null is at {after:?}, off the outline {outline:?}");
+    assert!(!near(before, after), "the null did not move with the group");
+}
+
 #[test]
 fn a_grouped_shape_path_follows_its_nulls_without_moving() {
     let (mut s, l, _, path) = grouped_path();
