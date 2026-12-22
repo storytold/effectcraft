@@ -22,22 +22,33 @@ pub fn frame(app: &mut EffectcraftApp, ctx: &egui::Context) {
     video_preview(app, ctx);
 }
 
-/// A pass that doesn't call `frame` (the script render screen) doesn't show the Video Preview
-/// window, so egui closes it: the next pass that shows it opens a new one, at its saved position.
-pub fn video_preview_not_shown(ctx: &egui::Context) {
-    ctx.data_mut(|d| {
-        d.remove::<bool>(video_preview_open_id());
-        // The new window's first position isn't a settled move of the old one.
-        d.remove::<egui::Pos2>(video_preview_last_position_id());
-    });
+/// Whether this pass opens the Video Preview window. egui closes a window that a pass doesn't
+/// show, for whatever reason that pass skipped it (Video Preview off or in the background, the
+/// script render screen, the pass that installs fonts after a language change), so the window is
+/// open only when the previous pass showed it too: the number of the last pass that did is kept
+/// and compared. Call it once, in a pass that shows the window.
+fn video_preview_opening(ctx: &egui::Context) -> bool {
+    let id = video_preview_shown_pass_id();
+    let pass = ctx.cumulative_pass_nr();
+    let previous = ctx.data_mut(|d| d.get_temp::<u64>(id));
+    ctx.data_mut(|d| d.insert_temp(id, pass));
+    previous.is_none_or(|p| p.checked_add(1) != Some(pass))
 }
 
-fn video_preview_last_position_id() -> egui::Id {
-    egui::Id::unique("video-preview-last-position")
+/// Where the number of the last pass that showed the Video Preview window is kept.
+fn video_preview_shown_pass_id() -> egui::Id {
+    egui::Id::unique("video-preview-shown-pass")
 }
 
-fn video_preview_open_id() -> egui::Id {
-    egui::Id::unique("video-preview-open")
+/// The position the window was at in the previous pass it was shown (`None` for a window that
+/// opens now: its first position isn't a settled move of the old one), and remember `seen`.
+fn video_preview_last_position(ctx: &egui::Context, opening: bool, seen: Option<egui::Pos2>) -> Option<egui::Pos2> {
+    let id = egui::Id::unique("video-preview-last-position");
+    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(id));
+    if let Some(p) = seen {
+        ctx.data_mut(|d| d.insert_temp(id, p));
+    }
+    last.filter(|_| !opening)
 }
 
 /// Import native file drops through the same command as the file picker. Run after the dock
@@ -307,7 +318,6 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let tex_id = egui::Id::unique("video-preview-tex");
     if !video_preview_active(app, focused) {
         // Not shown this frame, so egui closes the window; showing it again opens a new one.
-        video_preview_not_shown(ctx);
         if !app.session.prefs.video.enable_output {
             release_native_video(app);
             ctx.data_mut(|d| d.remove::<(FrameKey, egui::TextureHandle)>(tex_id));
@@ -343,9 +353,7 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let title =
         format!("Video Preview — {}", app.session.active_comp_id().and_then(|c| app.session.project.item(c)).map(|i| i.name.clone()).unwrap_or_default());
 
-    let open_id = video_preview_open_id();
-    let opening = !ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-    ctx.data_mut(|d| d.insert_temp(open_id, true));
+    let opening = video_preview_opening(ctx);
     let builder = preview_builder(&v, title, opening);
 
     let mut closed = false;
@@ -369,11 +377,7 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
         }
     });
 
-    let last_id = video_preview_last_position_id();
-    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(last_id));
-    if let Some(p) = seen {
-        ctx.data_mut(|d| d.insert_temp(last_id, p));
-    }
+    let last = video_preview_last_position(ctx, opening, seen);
     if let Some(p) = settled_move(&v, seen, last) {
         let pos = Value::Array(vec![Value::from(p.x), Value::from(p.y)]);
         if let Err(e) = app.set_app_pref("video.windowPosition", pos) {
@@ -441,6 +445,71 @@ mod video_position_tests {
         assert_eq!(builder.fullscreen, Some(true));
         // Once open, the window isn't sent back there.
         assert_eq!(preview_builder(&relaunched.video, String::new(), false).position, None);
+    }
+
+    /// egui closes a window a pass doesn't show: the window opens in the first pass that shows it
+    /// after any pass that didn't, and the old window's position isn't carried over.
+    #[test]
+    fn the_preview_opens_after_every_pass_that_skipped_it() {
+        let ctx = egui::Context::default();
+        let run = |show: bool, seen: Option<egui::Pos2>| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+                if show {
+                    let opening = video_preview_opening(&ctx);
+                    result = Some((opening, video_preview_last_position(&ctx, opening, seen)));
+                }
+            });
+            out.textures_delta.clear();
+            result
+        };
+        let (a, b) = (egui::pos2(-1920.0, 40.0), egui::pos2(10.0, 10.0));
+        assert_eq!(run(true, Some(a)), Some((true, None)), "the first pass opens it");
+        assert_eq!(run(true, Some(a)), Some((false, Some(a))), "the next one finds it open");
+        assert_eq!(run(false, None), None, "a pass that skips it (a font install, a render screen)");
+        assert_eq!(run(true, Some(b)), Some((true, None)), "closed by egui: opens again, the old position is dropped");
+        assert_eq!(run(true, Some(b)), Some((false, Some(b))));
+    }
+
+    /// A language change reinstalls the fonts in a pass that draws nothing, so egui closes the
+    /// Video Preview window: the pass that shows it next opens it again (at its saved position),
+    /// and the saved position isn't touched meanwhile.
+    #[test]
+    fn a_language_change_pass_makes_the_preview_open_again() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.ui.start_screen = false;
+        app.session.prefs.video.enable_output = true;
+        app.session.prefs.video.window_position = vec![-1920.0, 40.0];
+        let shown = |ctx: &egui::Context| ctx.data(|d| d.get_temp::<u64>(video_preview_shown_pass_id()));
+        let pass = |app: &mut EffectcraftApp| {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 480.0))), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| app.draw(ui, &frame));
+            out.textures_delta.clear();
+        };
+        for _ in 0..4 {
+            pass(&mut app);
+        }
+        let before = shown(&ctx).expect("the preview is shown once the fonts are ready");
+        pass(&mut app);
+        assert!(shown(&ctx) > Some(before), "a steady pass shows it");
+        let before = shown(&ctx).unwrap();
+
+        app.session.prefs.general.language = "sv".into();
+        let mut last = before;
+        let mut skipped = false;
+        for _ in 0..3 {
+            pass(&mut app);
+            let now = shown(&ctx).unwrap();
+            // Showing it in two passes in a row keeps it open; a gap means egui closed it.
+            skipped |= now > last + 1;
+            last = now;
+        }
+        assert!(skipped, "the font install pass skipped the window, so the next one opens it again");
+        assert!(last > before, "and the window is shown again");
+        assert_eq!(app.session.prefs.video.window_position, [-1920.0, 40.0]);
     }
 
     /// A settled position is saved while Settings is open without writing the dialog's
