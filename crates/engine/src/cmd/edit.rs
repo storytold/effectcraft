@@ -956,6 +956,8 @@ fn edit_original(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn purge(s: &mut Session, _: &Value) -> Result<Value> {
     s.history.clear();
+    let current = s.project.clone();
+    s.state.release_views3d(&s.history, &current);
     s.toast("Purged undo history");
     Ok(Value::Null)
 }

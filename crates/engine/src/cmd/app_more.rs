@@ -39,7 +39,11 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     let before = s.project.clone();
     let before_state = s.state.clone();
     let event_mark = s.events.len();
+    // The undo states `saved` holds are not in the history while `f` runs: the 3D views set
+    // aside for comps only they have must stay until it is back.
+    s.state.views3d_batches += 1;
     let r = f(s);
+    s.state.views3d_batches = s.state.views3d_batches.saturating_sub(1);
     let changed = !s.history.undo.is_empty();
     let interim_revision = s.ime_revision;
     s.history.undo = saved;
@@ -53,6 +57,10 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
                     let extra = s.history.undo.len() - levels;
                     s.history.undo.drain(..extra);
                 }
+                // The interim states the batch made are not in the history: a comp only they
+                // had can't come back.
+                let current = s.project.clone();
+                s.state.release_views3d(&s.history, &current);
             }
             Ok(())
         }

@@ -137,6 +137,10 @@ pub struct EditorState {
     /// The 3D views of comps whose id another comp has now, by the comp's identity.
     #[serde(skip)]
     pub(crate) views3d_parked: std::collections::BTreeMap<u64, effectcraft_render::three_d::Views3D>,
+    /// Batches running (`grouped` in `cmd/app_more.rs`): their undo states are kept apart from the
+    /// history while they run, so [`Self::release_views3d`] waits until the last one ends.
+    #[serde(skip)]
+    pub(crate) views3d_batches: u32,
     /// Tracker panel ▸ Current Track: (tracked layer, tracker group uid) in the active comp.
     #[serde(default)]
     pub current_track: Option<(LayerId, Uid)>,
@@ -220,6 +224,32 @@ impl EditorState {
                 self.views3d.insert(*id, views);
             }
         }
+    }
+
+    /// Let go of the 3D views set aside for comps that no state of `history` (or `current`) has
+    /// any more: the history dropped them (undo levels, a purge, a merged step), so nothing can
+    /// bring those comps back. Call it after anything that drops history states.
+    pub(crate) fn release_views3d(&mut self, history: &crate::history::History, current: &effectcraft_project::Project) {
+        if self.views3d_parked.is_empty() || self.views3d_batches > 0 {
+            return;
+        }
+        let mut reachable = std::collections::BTreeSet::new();
+        let mut note = |project: &effectcraft_project::Project| {
+            for (id, _) in project.comps() {
+                reachable.extend(project.comp_ids.get(*id));
+            }
+        };
+        note(current);
+        for (_, project) in history.undo.iter().chain(&history.redo) {
+            note(project);
+        }
+        for branch in &history.branches {
+            note(&branch.parent);
+            for (_, project) in &branch.steps {
+                note(project);
+            }
+        }
+        self.views3d_parked.retain(|comp, _| reachable.contains(comp));
     }
 
     pub(crate) fn clear_effect_clipboard_layer_references(&mut self, mut should_clear: impl FnMut(u64) -> bool) {

@@ -101,6 +101,7 @@ impl Session {
         // A new comp starts at the default 3D views; the views of the comp that had its id are
         // set aside for when the history brings that comp back.
         st.bind_views3d(&p);
+        st.release_views3d(&self.history, &p);
         self.project = Arc::new(p);
         self.state = st;
         self.bump();

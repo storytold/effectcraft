@@ -1213,6 +1213,32 @@ fn opening_lists_the_view_cameras_it_corrects() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The 3D views set aside for a comp whose id a newer comp took stay while the history can bring
+/// that comp back, and go when it can't: here the undo limit drops the states that had it.
+#[test]
+fn parked_3d_views_are_released_when_the_history_drops_their_comp() {
+    let (mut s, _, dir, _) = comp_with_3d_layer("parked");
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    assert_eq!(s.state.views3d_parked.len(), 1, "A's views are set aside");
+
+    // Edits within the undo limit leave A on its branch, with its views.
+    s.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(s.state.views3d_parked.len(), 1, "A can still come back through the History panel");
+
+    // With one undo level the states that had A are dropped, and its views with them.
+    s.prefs.general.undo_levels = 1;
+    s.execute("layer.newSolid", json!({"color": "#0000ff"})).unwrap();
+    s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap();
+    assert!(s.state.views3d_parked.is_empty(), "A can't come back, so its views are released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A comp whose id a newer comp took is still in the history, on a branch. A jump back to it
 /// shows the 3D views it had, and saves them, not the newer comp's; the newer comp gets its own
 /// back on the jump to it.
