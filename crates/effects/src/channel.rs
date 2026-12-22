@@ -37,7 +37,9 @@ fn set_channels(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if let Some(index) = sources.iter().position(|(key, _)| *key == selection) {
             return Some(index);
         }
-        let image = ctx.read_layer_param(selection).map(|other| crate::util::fit_layer(ctx, &b, &other, stretch));
+        // `fit_layer` samples a same-sized layer at this buffer's own points only.
+        let within = crate::buffer_extent(b.offset, b.scale, b.img.width, b.img.height);
+        let image = ctx.layer_param_within(id, true, within).map(|other| crate::util::fit_layer(ctx, &b, &other, stretch));
         sources.push((selection, image));
         Some(sources.len() - 1)
     });

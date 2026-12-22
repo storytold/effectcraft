@@ -467,6 +467,13 @@ pub fn motion_tile_frame(ctx: &EffectCtx, offset: [f64; 2], size: (u32, u32), sc
     (nw as u32, nh as u32, [offset[0] - x0, offset[1] - y0])
 }
 
+/// The rectangle `[x0, y0, x1, y1]` a `width`×`height` buffer with `offset` and `scale` covers,
+/// in the coordinates it is measured in (see [`Buf`]).
+pub fn buffer_extent(offset: [f64; 2], scale: f64, width: u32, height: u32) -> [f64; 4] {
+    let at = |px: f64, origin: f64| (px - origin) / scale.max(1e-9);
+    [at(0.0, offset[0]), at(0.0, offset[1]), at(f64::from(width), offset[0]), at(f64::from(height), offset[1])]
+}
+
 /// Where an adjustment stack's result (comp origin at `offset`, `size` pixels) lies on the canvas
 /// it came from (comp origin at `canvas_offset`): the result pixel at canvas pixel (0, 0).
 /// `None` when it already is the canvas, frame for frame.
@@ -563,6 +570,17 @@ pub trait EffectHost: Sync {
     /// Defaults to the plain source.
     fn layer_masks(&self, id: u64) -> Option<LayerPixels> {
         self.layer(id, false)
+    }
+    /// [`EffectHost::layer`] / [`EffectHost::layer_masks`] (`mode` as in a layer parameter's
+    /// source menu: 0 Source, 1 Masks, 2 Effects & Masks) for an effect that samples the result
+    /// only at the points of its own buffer. `within` is that buffer's rectangle in effect space
+    /// (see [`buffer_extent`]): a host that has to reproject the layer can leave out the rest.
+    fn layer_within(&self, id: u64, mode: u32, _within: [f64; 4]) -> Option<LayerPixels> {
+        match mode {
+            0 => self.layer(id, false),
+            1 => self.layer_masks(id),
+            _ => self.layer(id, true),
+        }
     }
     /// The effect's own layer at another **layer time** `layer_time` (seconds): its source with
     /// masks applied, followed by the first `effects` effects of its stack (0 = none; the host
@@ -688,6 +706,12 @@ impl EffectCtx<'_> {
     /// source companion parameter (see [`layer_source_id`]).
     pub fn layer_param(&self, id: &str, masks_and_effects: bool) -> Option<LayerPixels> {
         self.layer_param_selection(id, masks_and_effects).and_then(|selection| self.read_layer_param(selection))
+    }
+
+    /// [`EffectCtx::layer_param`] for an effect that samples the layer only at the points of its
+    /// own buffer, whose rectangle is `within` (see [`EffectHost::layer_within`]).
+    pub fn layer_param_within(&self, id: &str, masks_and_effects: bool, within: [f64; 4]) -> Option<LayerPixels> {
+        self.layer_param_selection(id, masks_and_effects).and_then(|(lid, mode)| self.env.host?.layer_within(lid, mode, within))
     }
 
     fn layer_param_selection(&self, id: &str, masks_and_effects: bool) -> Option<(u64, u32)> {

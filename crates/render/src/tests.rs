@@ -1636,6 +1636,28 @@ fn set_channels_keeps_a_3d_source_that_crosses_the_camera_plane() {
     assert!(frame.get(100, 55)[3] < 0.01, "beyond the far end of the source");
 }
 
+/// A shape's buffer follows its painted bounds, past its comp-sized effect domain. A turned 3D
+/// shape receiver places its source in perspective, and keeps all of it that its buffer reads.
+#[test]
+fn set_channels_keeps_a_source_over_a_3d_receiver_wider_than_its_effect_domain() {
+    let (mut p, cid, comp) = setup();
+    let cover = hidden_rectangle(&mut p, &comp, 400.0, 200.0);
+    let cover_id = cover.id.0;
+
+    // 600 layer pixels wide at half size: the whole comp width, but the domain spans 200.
+    let mut receiver = hidden_rectangle(&mut p, &comp, 600.0, 40.0);
+    receiver.switches.video = true;
+    receiver.switches.three_d = true;
+    receiver.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([50.0, 50.0, 100.0]);
+    receiver.props.prop_mut("transform/rotationY").unwrap().value = Value::Scalar(10.0);
+    add_effect(&mut p, &mut receiver, "ec.channel.setchannels", [200.0, 100.0], &[("sourceLayer4", Value::Layer(Some(cover_id)))]);
+    p.comp_mut(cid).unwrap().layers = vec![receiver, cover].into();
+    let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
+    for x in [5, 100, 195] {
+        assert!(frame.get(x, 50)[3] > 0.99, "the source covers the receiver at x {x}: {:?}", frame.get(x, 50));
+    }
+}
+
 #[test]
 fn set_matte_self_source_and_masks_precede_effects() {
     for source in [0, 1] {
