@@ -1,3 +1,4 @@
+use super::expressions::overlay_expressions;
 use super::tools::draw_rigs;
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, vt, widgets};
 use crate::frames::{FrameImage, FrameKey};
@@ -50,7 +51,7 @@ pub(super) fn aux_views(
     // The camera and light wireframes of each view (as in After Effects, where every view of the
     // layout shows them), evaluated on a snapshot of the project.
     let snap_project = app.session.project.clone();
-    let snap_expr = app.session.expr.clone();
+    let snap_expr = overlay_expressions(app, &ctx);
     let ectx = EvalCtx {
         project: &snap_project,
         comp_id: cid,
