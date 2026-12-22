@@ -1,5 +1,4 @@
 use super::frontend::{file_dialog, frontend, run_engine};
-use super::shortcuts::system_paste_id;
 use super::*;
 
 pub fn panel_command_id(p: PanelKind) -> String {
@@ -49,7 +48,7 @@ pub fn reveal(app: &mut EffectcraftApp, kind: &str, now: f64, add: bool) {
         if present {
             kinds.retain(|k| k != kind);
         } else {
-            kinds.retain(|k| k != "props" || !tl.reveal_props.is_empty());
+            kinds.retain(|k| !matches!(k.as_str(), "props" | "shapeContents") || !tl.reveal_props.is_empty());
             kinds.push(kind.to_string());
         }
     } else if present && kinds.len() == 1 {
@@ -149,6 +148,47 @@ fn nudge(app: &mut EffectcraftApp, ctx: &egui::Context, dir: &str) -> Result<Val
     run_engine(app, ctx, "layer.nudge", json!({"x": x * k, "y": y * k}))
 }
 
+/// A numeric-keypad digit: adds to the layer number being typed (digits within
+/// [`crate::state::LAYER_NUMBER_WINDOW`] of each other make one number, so 1 then 2 is 12) and
+/// selects that layer at once. A number with no layer keeps the selection and says so.
+fn type_layer_number(app: &mut EffectcraftApp, ctx: &egui::Context, digit: &str, now: f64) -> Result<Value, String> {
+    if digit.len() != 1 || !digit.as_bytes()[0].is_ascii_digit() {
+        return Err(format!("unknown layer number digit `{digit}`"));
+    }
+    // The keyboard dispatcher doesn't send these commands from another panel, but automation and
+    // the control channel can: they get an error instead of a success that selected nothing.
+    if !layer_numbers_focused(app) {
+        app.ui.layer_number = None;
+        return Err(crate::i18n::tr("Layer numbers are typed in the Timeline or Composition panel").to_string());
+    }
+    let digits = match app.ui.layer_number.take() {
+        Some((d, at)) if now - at <= crate::state::LAYER_NUMBER_WINDOW && d.len() < LAYER_NUMBER_DIGITS => d + digit,
+        _ => digit.to_string(),
+    };
+    app.ui.layer_number = Some((digits.clone(), now));
+    let n: usize = digits.parse().map_err(|_| format!("bad layer number `{digits}`"))?;
+    let count = app.session.active_comp().ok_or_else(|| crate::i18n::tr("No composition is open").to_string())?.layers.len();
+    if n == 0 || n > count {
+        return Err(crate::i18n::tr_args("No layer {} in this composition", &[&n]));
+    }
+    run_engine(app, ctx, "layer.select", json!({"layers": [format!("#{n}")]}))
+}
+
+/// Whether a numeric-keypad 0 continues a layer number being typed (1 then 0 is 10) rather than
+/// running its own shortcut (Preview).
+pub(super) fn continues_layer_number(app: &EffectcraftApp) -> bool {
+    layer_numbers_focused(app)
+        && app.ui.layer_number.as_ref().is_some_and(|(d, at)| d.len() < LAYER_NUMBER_DIGITS && app.now() - at <= crate::state::LAYER_NUMBER_WINDOW)
+}
+
+/// The most digits a typed layer number has.
+const LAYER_NUMBER_DIGITS: usize = 3;
+
+/// Layer numbers are typed in the Timeline or a Composition viewer.
+pub(super) fn layer_numbers_focused(app: &EffectcraftApp) -> bool {
+    matches!(app.ui.focused, PanelKind::Timeline | PanelKind::Composition | PanelKind::Viewer(_))
+}
+
 /// Like a drag, every selected point takes the first one's local-space delta.
 fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64; 2]) -> Option<[f64; 2]> {
     use effectcraft_engine::geom::vec2;
@@ -221,9 +261,30 @@ pub fn waits_on_dialog(result: &Value) -> bool {
     result.get("dialog").is_some()
 }
 
+/// A move command's `before`: the column to go before, or `None` (missing or null) for the end.
+fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>, String> {
+    match params.get("before") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(b)) => Ok(Some(b.as_str())),
+        Some(_) => Err(format!("{command}: `before` must be a column name or null")),
+    }
+}
+
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
+    if matches!(id, "edit.undo" | "edit.redo")
+        && no_params(&params)
+        && app.session.command_gate.is_none()
+        && app.pending_svg_paste.as_ref().is_some_and(|paste| paste.matches_context(app, ctx))
+    {
+        if id == "edit.undo" {
+            app.pending_svg_paste = None;
+            app.ui.status = crate::i18n::tr("Clipboard paste canceled").into();
+            return Ok(Value::Null);
+        }
+        return Err(crate::i18n::tr(super::clipboard::PASTE_PENDING).into());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if id == crate::agents::SETTINGS_COMMAND {
         return agent_settings(app, &params);
@@ -296,14 +357,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         app.show_panel(next);
         return Ok(Value::Null);
     }
-    // Edit ▸ Paste with SVG markup on the system clipboard pastes it as a shape layer (After
-    // Effects 26.3). Copying in the app replaces the system clipboard with a note naming what
-    // was copied, so SVG there was copied after anything copied in the app.
+    // System clipboard artwork is pasted as a shape layer.
     if id == "edit.paste" && no_params(&params) && app.session.state.text_edit.is_none() {
-        let text = ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id())).or_else(|| app.hooks.clipboard_text.as_ref().and_then(|f| f()));
-        if let Some(svg) = text.filter(|t| effectcraft_engine::vector::is_svg_text(t)) {
-            return run_engine(app, ctx, "edit.pasteSvg", json!({"svg": svg}));
-        }
+        return super::clipboard::paste(app, ctx);
     }
     // Clear follows panel focus, including the Edit menu and keyboard shortcut. An open text
     // edit stands down: the user is working in a composition, and the Project-panel redirect
@@ -357,6 +413,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // Deleting Project items that compositions use asks first, as in After Effects.
     if crate::panels::delete_items::guard(app, id, &params) {
         return Ok(json!({"dialog": "deleteItems"}));
+    }
+    if crate::panels::purge_confirm::guard(app, id, &params) {
+        return Ok(json!({"dialog": "purgeCaches"}));
     }
     // Un-precompose that would change the picture lists why and asks before unpacking anyway.
     if crate::panels::unprecompose::guard(app, id, &params)? {
@@ -465,6 +524,24 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         if k == "animated" {
             return run_engine(app, ctx, "anim.reveal", json!({"kind": "keyframes"}));
         }
+        // Reveal Source Text In Timeline (the Type tool's text menu) shows it on the layers it names
+        // and never hides it again, and brings the Timeline up so the row is seen.
+        if k == "sourceText" {
+            let layers: Vec<u64> = match params.get("layers") {
+                None => reveal_targets(app),
+                Some(a) => a
+                    .as_array()
+                    .ok_or_else(|| "`layers` must be an array of layer ids".to_string())?
+                    .iter()
+                    .map(|v| v.as_u64().ok_or_else(|| format!("`layers` must hold integer layer ids, not {v}")))
+                    .collect::<Result<_, _>>()?,
+            };
+            app.ui.timeline.apply_reveal(&layers, vec!["sourceText".into()]);
+            app.show_panel(PanelKind::Timeline);
+            // The Timeline takes over from an open text edit, as a click in it does.
+            crate::panels::viewer_text::panel_clicked(app, ctx, PanelKind::Timeline);
+            return Ok(Value::Null);
+        }
         reveal(app, k, now, false);
         return Ok(Value::Null);
     }
@@ -486,7 +563,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             Some((k, t)) if k == "keyframes" && now - t < 0.6 => {
                 return run_engine(app, ctx, "anim.reveal", json!({"kind": "modified"}));
             }
-            Some((k, _)) if k == "keyframes" && app.ui.timeline.reveal == ["props"] => {
+            Some((k, _)) if k == "keyframes" && (app.ui.timeline.reveal == ["props"] || app.ui.timeline.reveal == ["props", "shapeContents"]) => {
                 let targets = reveal_targets(app);
                 app.ui.timeline.apply_reveal(&targets, vec![]);
                 return Ok(json!({"revealed": 0}));
@@ -575,6 +652,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         let k = crate::theme::ThemeKind::from_name(th).ok_or("unknown theme")?;
         app.set_theme(ctx, k);
         return Ok(Value::Null);
+    }
+    if let Some(digit) = id.strip_prefix("timeline.layerNumber") {
+        return type_layer_number(app, ctx, digit, now);
     }
     let timing = |app: &mut EffectcraftApp, op: &str| app.session.execute("layer.timing", json!({"op": op})).map_err(|e| e.to_string());
     match id {
@@ -692,6 +772,36 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             let shown: Vec<&str> =
                 crate::panels::timeline::COLUMNS.iter().map(|c| c.0).filter(|c| crate::panels::timeline::column_visible(&app.ui.timeline, c)).collect();
             return Ok(json!({"columns": shown}));
+        }
+        "timeline.columnWidth" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.columnWidth: need `column`")?;
+            let width = match params.get("width") {
+                None | Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or("timeline.columnWidth: `width` must be a number")? as f32),
+            };
+            let width = crate::panels::timeline::set_column_width(&mut app.ui.timeline, col, width)?;
+            return Ok(json!({"column": col, "width": width}));
+        }
+        "timeline.moveColumn" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.moveColumn: need `column`")?;
+            let before = before_param(&params, "timeline.moveColumn")?;
+            crate::panels::timeline::move_column(&mut app.ui.timeline, col, before)?;
+            return Ok(json!({"order": crate::panels::timeline::column_order(&app.ui.timeline)}));
+        }
+        "project.columnWidth" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("project.columnWidth: need `column`")?;
+            let width = match params.get("width") {
+                None | Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or("project.columnWidth: `width` must be a number")? as f32),
+            };
+            let width = crate::panels::project::set_column_width(&mut app.ui, col, width)?;
+            return Ok(json!({"column": col, "width": width}));
+        }
+        "project.moveColumn" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("project.moveColumn: need `column`")?;
+            let before = before_param(&params, "project.moveColumn")?;
+            crate::panels::project::move_column(&mut app.ui.project_columns, col, before)?;
+            return Ok(json!({"order": app.ui.project_columns}));
         }
         "timeline.sourceName" => {
             let tl = &mut app.ui.timeline;

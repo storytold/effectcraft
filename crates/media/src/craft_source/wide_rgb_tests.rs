@@ -111,3 +111,162 @@ fn full_range_wide_rgb_crops_rotates_and_premultiplies() -> TestResult {
     assert_samples(pixels, &[0.0, 0.0, 0.0, 0.0, half, half * half, half / 1023.0, half]);
     Ok(())
 }
+
+/// Full-range 1×16 RGB of `depth` bits tagged `curve` (BT.2020), as `to_craft_frame` hands it
+/// on: the levels k/15 across, in the three channels in different orders.
+fn hdr_rgb_frame(curve: Transfer, depth: u8) -> std::result::Result<VideoFrame, Box<dyn std::error::Error>> {
+    // The 12-bit code 273·k and the 8-bit code 17·k are the same level, k/15.
+    let step = ((1u32 << depth) - 1) / 15;
+    let plane = |level: fn(u32) -> u32| {
+        let codes = (0..HDR_WIDTH).map(|k| level(k) * step);
+        let samples = if depth == 8 { Samples::U8(codes.map(|c| c as u8).collect()) } else { Samples::U16(codes.map(|c| c as u16).collect()) };
+        Plane::packed(HDR_WIDTH, 1, depth, samples)
+    };
+    let planes = vec![plane(|k| k)?, plane(|k| 15 - k)?, plane(|k| k * 7 % 16)?];
+    let decoded = DecodedVideoFrame::new(HDR_WIDTH, 1, ColorFamily::Rgb, Subsampling::S444, planes, None)?;
+    let color = ColorInfo { primaries: Primaries::Bt2020, transfer: curve, matrix: Matrix::Bt2020Ncl, range: Range::Full };
+    let presentation = FramePresentation { container_color: Some(color), par: (1, 1), rotation: 0, aperture: None };
+    Ok(to_craft_frame(decoded, presentation, Tick::ZERO)?)
+}
+
+const HDR_WIDTH: u32 = 16;
+
+/// A decoded picture as the media layer hands it to the compositor.
+struct Decoded(VideoFrame);
+
+impl effectcraft_render::FootageSource for Decoded {
+    fn frame(&self, item: effectcraft_project::ItemId, f: &effectcraft_project::Footage, t: effectcraft_time::Tick) -> Option<Arc<effectcraft_raster::Image>> {
+        self.frame_with(item, f, t, None, effectcraft_render::FloatCurve::Srgb)
+    }
+    fn frame_with(
+        &self,
+        _: effectcraft_project::ItemId,
+        f: &effectcraft_project::Footage,
+        _: effectcraft_time::Tick,
+        _: Option<(u32, u32)>,
+        float: effectcraft_render::FloatCurve,
+    ) -> Option<Arc<effectcraft_raster::Image>> {
+        Some(Arc::new(crate::convert::frame_to_image(&self.0, crate::convert::AlphaOp::of(f, float))))
+    }
+}
+
+/// A 1×16 video footage item with colour profile `profile`, Tone Map HDR to SDR on for HLG as
+/// import turns it on.
+fn hdr_footage(profile: effectcraft_color::ColorSpace) -> effectcraft_project::Footage {
+    effectcraft_project::Footage {
+        kind: effectcraft_project::FootageKind::Video,
+        width: HDR_WIDTH,
+        height: 1,
+        duration: effectcraft_time::Tick::from_seconds_f64(1.0),
+        has_video: true,
+        alpha: effectcraft_project::AlphaMode::Ignore,
+        color_profile: Some(profile),
+        tone_map_hdr: profile == effectcraft_color::ColorSpace::Rec2100Hlg,
+        ..Default::default()
+    }
+}
+
+/// `footage` read from `source` and rendered at 32 bpc in a comp of its size in a project with
+/// `settings`, as it shows in the comp.
+fn render_hdr(source: &Decoded, footage: &effectcraft_project::Footage, settings: &effectcraft_project::ProjectSettings) -> effectcraft_raster::Image {
+    use effectcraft_color::Label;
+    use effectcraft_project::{BitDepth, Comp, ItemKind, LayerSource, Project, build};
+    let mut project = Project { settings: effectcraft_project::ProjectSettings { bit_depth: BitDepth::Bpc32, ..settings.clone() }, ..Default::default() };
+    let mut comp = Comp::new(HDR_WIDTH, 1, effectcraft_time::FrameRate::FPS_30, effectcraft_time::Tick::from_seconds_f64(1.0));
+    let item = project.add_item("rgb.mkv", Label::Aqua, None, ItemKind::Footage(footage.clone()));
+    let layer = build::layer(&mut project, &comp, "rgb.mkv", LayerSource::Footage { item }, (HDR_WIDTH, 1), Some(comp.duration));
+    comp.layers.push(layer);
+    let comp_id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    effectcraft_render::Renderer::new(&project, source, effectcraft_render::RenderOpts::default()).comp_frame(comp_id, effectcraft_time::Tick::ZERO)
+}
+
+/// The largest channel difference between `a` and `b`. A channel that isn't finite fails the
+/// test: `f32::max` would drop a NaN difference and let it pass.
+fn worst_gap(a: &effectcraft_raster::Image, b: &effectcraft_raster::Image) -> f32 {
+    a.data
+        .iter()
+        .zip(&b.data)
+        .enumerate()
+        .flat_map(|(i, (p, q))| {
+            (0..4).map(move |c| {
+                assert!(p[c].is_finite() && q[c].is_finite(), "pixel {i} channel {c} isn't finite: {p:?} against {q:?}");
+                (p[c] - q[c]).abs()
+            })
+        })
+        .fold(0.0f32, f32::max)
+}
+
+/// RGB deeper than 8 bits tagged HLG or PQ reaches a project that decodes the footage's
+/// Rec. 2100 profile (with a working space, or HLG the tone map converts without one, at either
+/// Working Gamma) as the signal it carries, as the same signal in 8-bit RGB does: the profile
+/// then decodes it once, and the two render alike.
+#[test]
+fn hlg_and_pq_wide_rgb_reach_the_compositor_as_8_bit_rgb_does() -> TestResult {
+    use crate::convert::{AlphaOp, frame_to_image};
+    use effectcraft_color::ColorSpace;
+    use effectcraft_project::ProjectSettings;
+    use effectcraft_render::color::Pipe;
+
+    let managed = ProjectSettings { working_space: Some(ColorSpace::Srgb), ..Default::default() };
+    let unmanaged = |gamma| ProjectSettings { working_space: None, working_gamma: gamma, ..Default::default() };
+    for (curve, profile) in [(Transfer::Hlg, ColorSpace::Rec2100Hlg), (Transfer::Pq, ColorSpace::Rec2100Pq)] {
+        let (wide, narrow) = (Decoded(hdr_rgb_frame(curve, 12)?), Decoded(hdr_rgb_frame(curve, 8)?));
+        let footage = hdr_footage(profile);
+        let mut decoding = vec![managed.clone()];
+        if curve == Transfer::Hlg {
+            decoding.extend([unmanaged(2.2), unmanaged(2.4)]);
+        }
+        for settings in &decoding {
+            let op = AlphaOp::of(&footage, Pipe::of(settings).float_curve(&footage));
+            let gap = worst_gap(&frame_to_image(&wide.0, op), &frame_to_image(&narrow.0, op));
+            assert!(gap < 1e-4, "{curve:?} handed over to {:?} at {}: {gap}", settings.working_space, settings.working_gamma);
+            let gap = worst_gap(&render_hdr(&wide, &footage, settings), &render_hdr(&narrow, &footage, settings));
+            assert!(gap < 1e-3, "{curve:?} rendered with {:?} at {}: {gap}", settings.working_space, settings.working_gamma);
+        }
+    }
+    Ok(())
+}
+
+/// Where nothing decodes the footage's Rec. 2100 profile (no working space with Tone Map HDR to
+/// SDR off or PQ footage, at either Working Gamma, and Preserve RGB) and where Interpret As
+/// Linear Light encodes the light itself, RGB deeper than 8 bits tagged HLG or PQ renders as it
+/// did when such pictures reached the compositor as linear light tagged linear.
+#[test]
+fn hlg_and_pq_wide_rgb_keep_their_pixels_where_the_profile_is_not_decoded() -> TestResult {
+    use effectcraft_color::ColorSpace;
+    use effectcraft_project::ProjectSettings;
+
+    for (curve, profile) in [(Transfer::Hlg, ColorSpace::Rec2100Hlg), (Transfer::Pq, ColorSpace::Rec2100Pq)] {
+        let wide = Decoded(hdr_rgb_frame(curve, 12)?);
+        let mut linear = hdr_rgb_frame(curve, 12)?;
+        linear.color.transfer = Transfer::Linear;
+        let linear = Decoded(linear);
+        let on = hdr_footage(profile);
+        let off = effectcraft_project::Footage { tone_map_hdr: false, ..on.clone() };
+        let preserve = effectcraft_project::Footage { preserve_rgb: true, ..on.clone() };
+        let linear_light = effectcraft_project::Footage { linear_light: true, ..on.clone() };
+        let mut cases = Vec::new();
+        for gamma in [2.2, 2.4] {
+            let unmanaged = ProjectSettings { working_space: None, working_gamma: gamma, ..Default::default() };
+            cases.extend([(off.clone(), unmanaged.clone()), (preserve.clone(), unmanaged.clone()), (linear_light.clone(), unmanaged)]);
+        }
+        let managed = ProjectSettings { working_space: Some(ColorSpace::Srgb), ..Default::default() };
+        cases.extend([(preserve.clone(), managed.clone()), (linear_light.clone(), managed)]);
+        if curve == Transfer::Pq {
+            cases.push((on.clone(), ProjectSettings { working_space: None, ..Default::default() }));
+        }
+        for (footage, settings) in cases {
+            let gap = worst_gap(&render_hdr(&wide, &footage, &settings), &render_hdr(&linear, &footage, &settings));
+            assert!(
+                gap < 1e-6,
+                "{curve:?} with {:?} at {} (tone map {}, Preserve RGB {}, linear light {}): {gap}",
+                settings.working_space,
+                settings.working_gamma,
+                footage.tone_map_hdr,
+                footage.preserve_rgb,
+                footage.linear_light
+            );
+        }
+    }
+    Ok(())
+}

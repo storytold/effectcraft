@@ -143,7 +143,8 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // The browser's own actions (web: Open Folder…, Add Files…), right-aligned.
     let mut ax = rect.max.x - 8.0;
     for (id, label) in b.actions().iter().rev() {
-        let w = 14.0 + label.chars().count() as f32 * 6.4;
+        // Measured: a folder name in "Reconnect …" may be full-width text.
+        let w = 14.0 + ui.painter().layout_no_wrap(label.to_string(), Tokens::medium(12.0), t.text).size().x;
         ax -= w;
         if ax < x + 96.0 {
             break;
@@ -284,8 +285,9 @@ fn rows_of(v: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// An editable comment field; returns the edited text when it changes.
-fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> Option<String> {
+/// An editable comment field; returns the edited text when it changes, and the bottom of the
+/// field as drawn (it grows with a long comment, past the `r` it starts in).
+fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> (Option<String>, f32) {
     let key = egui::Id::unique(("meta-comment", id));
     let mut buf: String = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| text.to_string());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
@@ -295,15 +297,17 @@ fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> Option<Str
     } else {
         ui.data_mut(|d| d.remove::<String>(key));
     }
-    (resp.lost_focus() && buf != text).then_some(buf)
+    ((resp.lost_focus() && buf != text).then_some(buf), resp.rect.max.y)
 }
 
-pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0.0, t.panel_bg);
-    let Ok(v) = app.session.execute("item.metadata", json!({})) else { return };
+    let Ok(v) = app.session.execute("item.metadata", json!({})) else { return rect.min.y };
     let mut y = rect.min.y + 8.0;
+    // Where the comment fields end, which can be past the rows after them.
+    let mut fields_end = y;
     let x0 = rect.min.x + 12.0;
     let xv = x0 + 120.0;
     let section = |p: &egui::Painter, y: &mut f32, title: &str| {
@@ -317,7 +321,9 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         kit::label(ui, pos2(x0, y), "Comment", &t);
         let r = Rect::from_min_size(pos2(xv, y), vec2((rect.max.x - xv - 12.0).max(80.0), 40.0));
         app.auto.add("metadata.itemComment", r, item["comment"].as_str().unwrap_or(""));
-        if let Some(c) = comment_field(ui, r, &format!("item{id}"), item["comment"].as_str().unwrap_or("")) {
+        let (edited, bottom) = comment_field(ui, r, &format!("item{id}"), item["comment"].as_str().unwrap_or(""));
+        fields_end = fields_end.max(bottom);
+        if let Some(c) = edited {
             kit::exec(app, "project.setComment", json!({"items": [id], "comment": c}));
         }
         y += 48.0;
@@ -340,7 +346,9 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     kit::label(ui, pos2(x0, y), "Comment", &t);
     let r = Rect::from_min_size(pos2(xv, y), vec2((rect.max.x - xv - 12.0).max(80.0), 40.0));
     app.auto.add("metadata.projectComment", r, proj["comment"].as_str().unwrap_or(""));
-    if let Some(c) = comment_field(ui, r, "project", proj["comment"].as_str().unwrap_or("")) {
+    let (edited, bottom) = comment_field(ui, r, "project", proj["comment"].as_str().unwrap_or(""));
+    fields_end = fields_end.max(bottom);
+    if let Some(c) = edited {
         kit::exec(app, "project.setProjectComment", json!({"comment": c}));
     }
     y += 48.0;
@@ -349,6 +357,7 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         p.text(pos2(xv, y + 8.0), Align2::LEFT_CENTER, &val, Tokens::ui(11.5), t.text);
         y += 18.0;
     }
+    y.max(fields_end)
 }
 
 pub fn progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
@@ -410,9 +419,10 @@ fn progress_bar(p: &egui::Painter, bar: Rect, frac: f32, t: &Tokens) {
     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height())), 3.0, t.accent);
 }
 
-/// The Importing card, bottom left over the panels while files import in the background (dropped
-/// or picked in the Import dialog): the file being read, how many are left, and Cancel (#270).
-/// Returns the height it takes, so toasts sit above it.
+/// The progress card, bottom left over the panels while files import in the background (dropped
+/// or picked in the Import dialog: the file being read, how many are left, #270) or the disk
+/// cache's files are deleted after a purge, with Cancel. Returns the height it takes, so toasts
+/// sit above it.
 pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
     if app.session.tasks.is_empty() {
         return 0.0;
@@ -420,7 +430,7 @@ pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f
     let t = app.tokens;
     let w = 320.0_f32.min(full.width() - 32.0).max(120.0);
     let mut bottom = full.max.y - 16.0;
-    for j in app.session.jobs().into_iter().filter(|j| j.kind == "import" && j.running) {
+    for j in app.session.jobs().into_iter().filter(|j| matches!(j.kind.as_str(), "import" | "diskPurge") && j.running) {
         let r = Rect::from_min_max(pos2(full.min.x + 16.0, bottom - 56.0), pos2(full.min.x + 16.0 + w, bottom));
         let p = ui.painter();
         p.rect_filled(r, 6.0, t.panel_bg);
@@ -430,9 +440,9 @@ pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f
         widgets::text_fit(p, pos2(x0, r.min.y + 15.0), Align2::LEFT_CENTER, &j.label, Tokens::medium(12.0), inner - 64.0, t.text);
         widgets::text_fit(p, pos2(x0, r.min.y + 32.0), Align2::LEFT_CENTER, &j.message, Tokens::ui(11.5), inner, t.text_dim);
         progress_bar(p, Rect::from_min_size(pos2(x0, r.min.y + 42.0), vec2(inner, 6.0)), j.fraction.unwrap_or(0.0) as f32, &t);
-        app.auto.add(&format!("import.job.{}", j.id), r, &j.message);
-        if kit::button(app, ui, Rect::from_min_size(pos2(r.max.x - 68.0, r.min.y + 6.0), vec2(56.0, 18.0)), &format!("import.cancel.{}", j.id), "Cancel", false)
-        {
+        app.auto.add(&format!("{}.job.{}", j.kind, j.id), r, &j.message);
+        let cancel = format!("{}.cancel.{}", j.kind, j.id);
+        if kit::button(app, ui, Rect::from_min_size(pos2(r.max.x - 68.0, r.min.y + 6.0), vec2(56.0, 18.0)), &cancel, "Cancel", false) {
             kit::exec(app, "jobs.cancel", json!({"job": j.id}));
         }
         bottom = r.min.y - 8.0;

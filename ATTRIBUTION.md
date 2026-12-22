@@ -8,6 +8,23 @@ The complete licence texts and copyright notices for the bundled fonts, includin
 by the pinned egui dependency, are reproduced in [`NOTICE`](NOTICE), which every package ships; the
 `assets/fonts/OFL-*.txt` files are the upstream copies kept beside the fonts.
 
+## Windows file operations
+
+[`winx` 0.36.5](https://crates.io/crates/winx/0.36.5) by Jakub Konka and Dan Gohman
+is used under Apache-2.0 WITH LLVM-exception for directory cleanup by handle.
+See [`NOTICE`](NOTICE) and [`LICENSE-APACHE`](LICENSE-APACHE).
+
+## Unix file operations
+
+[`rustix` 1.1.6](https://crates.io/crates/rustix/1.1.6) by Dan Gohman, Jakub Konka and contributors
+is used under the MIT licence for directory-relative export cleanup. See [`NOTICE`](NOTICE).
+
+## JPEG encoder
+
+[`jpeg-encoder` 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) by Volker Ströbel is
+used through `craft-image-codecs` under the MIT and IJG licences. See [`NOTICE`](NOTICE)
+for the copyright notices and terms. This software is based in part on the work of the Independent JPEG Group.
+
 ## Bundled dependency fonts
 
 These fonts are embedded by the pinned egui dependency (epaint_default_fonts 0.37 at
@@ -90,7 +107,7 @@ Screenshots of EffectCraft itself, rendered headlessly, showing only procedurall
 - Built-in project templates (Lower Third, Title Card, Logo Reveal, Kinetic Type, Social Square, Vertical Story,
   Slideshow, 3D Text Orbit) built from engine commands, and their thumbnails rendered by our own renderer:
   `crates/engine/src/templates.rs`.
-- Text animator presets (Typewriter, Fade Up Characters, Bounce In Words, Tracking In, Scramble, Blur In, Jitter,
+- Text animator presets (Typewriter, Typewriter with Blinking Cursor, Fade Up Characters, Bounce In Words, Tracking In, Scramble, Blur In, Jitter,
   Drop In Lines): `crates/engine/presets/text_animators.json` (sidecar `.attribution`).
 - Transition animation presets (23: wipes, clock and fan reveals, blinds, dissolves, card flips, CC wipes, fades):
   `crates/engine/presets/transitions.json` (sidecar `.attribution`).
@@ -169,6 +186,22 @@ under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt). Forks and 
 | `crates/media/tests/fixtures/pce61-ffmpeg.aac-fixture` | Dylan M. Taylor | Original sine waves; reproducible recipe in `crates/media/tests/fixtures/README.md` | MIT OR Apache-2.0 |
 | `crates/media/tests/fixtures/monochrome-av1.mkv` | Terra854 | Original grayscale ramps from `crates/media/tests/fixtures/generate-monochrome-av1.sh` | MIT OR Apache-2.0 |
 
+## Native footage recovery
+
+The native recovery reader uses [libc](https://github.com/rust-lang/libc) on Unix.
+On Windows it checks file identity with [winapi-util](https://github.com/BurntSushi/winapi-util) (MIT).
+Confined automation opens files through [cap-std and cap-primitives](https://github.com/bytecodealliance/cap-std).
+Their dependencies include [ambient-authority](https://github.com/sunfishcode/ambient-authority),
+[fs-set-times](https://github.com/bytecodealliance/fs-set-times), [io-extras](https://github.com/sunfishcode/io-extras),
+[io-lifetimes](https://github.com/sunfishcode/io-lifetimes), [ipnet](https://github.com/krisprice/ipnet),
+[maybe-owned](https://github.com/rustonaut/maybe-owned) and [rustix-linux-procfs](https://github.com/sunfishcode/rustix-linux-procfs).
+These crates are used under Apache-2.0. On Windows, [winx](https://github.com/sunfishcode/winx) uses
+Apache-2.0 WITH LLVM-exception. See [NOTICE](NOTICE) and [LICENSE-APACHE](LICENSE-APACHE).
+
 ## Audio output
 
 Every desktop build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/46a1628163deed5c3304e042897cf061df6e6ab1) (Apache-2.0) for audio output. Only the FreeBSD build also uses the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT), which the fork's FreeBSD backend needs. The licences of both are in `NOTICE`.
+
+## JPEG encoding
+
+FilmCraft's still reader, which EffectCraft builds in, uses craft-libs' `craft-image-codecs`, which builds in [jpeg-encoder 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) ((MIT OR Apache-2.0) AND IJG), unmodified. Its IJG-derived parts are based in part on the work of the Independent JPEG Group; the licence texts are in `NOTICE`.

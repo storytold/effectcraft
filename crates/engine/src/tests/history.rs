@@ -81,6 +81,133 @@ fn undo_then_new_step_keeps_a_branch() {
     assert!(s.execute("edit.history.goto", json!({})).is_err());
 }
 
+fn check_resolution_at_fork(return_to_fork: impl FnOnce(&mut Session, &str)) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let fork = current_id(&mut s);
+    s.mark_saved();
+    solid(&mut s, "B");
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+    assert!(s.undo() && s.undo());
+    solid(&mut s, "Sibling");
+    assert!(s.undo());
+    solid(&mut s, "D");
+    let d = current_id(&mut s);
+    let before = ids(&mut s);
+
+    return_to_fork(&mut s, &fork);
+    assert_eq!(current_id(&mut s), fork);
+    assert!(s.is_dirty(), "the saved fork had a different resolution");
+    assert_eq!(ids(&mut s), before);
+    assert!(s.redo());
+    assert_eq!(current_id(&mut s), d);
+    solid(&mut s, "E"); // Recording an edit prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": c})).unwrap();
+    assert_eq!(names(&s), ["C", "B", "A"]);
+    assert_eq!(s.active_comp().unwrap().resolution, effectcraft_project::Resolution::Half);
+    s.execute("edit.history.goto", json!({"id": d})).unwrap();
+    assert_eq!(names(&s), ["D", "A"]);
+    assert_eq!(ids(&mut s).len(), before.len() + 1);
+}
+
+#[test]
+fn resolution_preserves_branches_on_undo() {
+    check_resolution_at_fork(|s, _| {
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.undo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_at_current_fork() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo());
+        assert!(!s.is_dirty());
+        s.execute("view.res.half", json!({})).unwrap();
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_redo() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo() && s.undo());
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.redo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_goto() {
+    check_resolution_at_fork(|s, fork| {
+        s.execute("view.res.half", json!({})).unwrap();
+        s.execute("edit.history.goto", json!({"id": fork})).unwrap();
+    });
+}
+
+fn check_queue_at_fork(refuse: bool) {
+    let mut s = Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), ..Default::default() };
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let output = crate::tests::stubs::tmp_out("history/branch.mp4");
+    s.execute("renderQueue.add", json!({"output": output})).unwrap();
+    if refuse {
+        s.path = Some(output); // The queue must not replace the project.
+    }
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let rendered = s.start_render(true);
+    assert_eq!(rendered.is_err(), refuse, "{rendered:?}");
+    assert_eq!(s.project.render_queue[0].status.label(), if refuse { "Failed" } else { "Done" });
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next");
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate"]);
+}
+
+#[test]
+fn queue_preserves_branches_after_render() {
+    check_queue_at_fork(false);
+}
+
+#[test]
+fn queue_preserves_branches_after_refusal() {
+    check_queue_at_fork(true);
+}
+
+#[test]
+fn roto_propagate_preserves_branches_at_current_fork() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 1})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 64, "height": 64})).unwrap();
+    s.execute("roto.stroke", json!({"layer": "S", "kind": "fg", "frame": 0, "radius": 3, "points": [[20, 20], [40, 40], [20, 40]]})).unwrap();
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    s.mark_saved();
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let result = s.execute("roto.propagate", json!({"layer": "S", "direction": "forward", "wait": true})).unwrap();
+    assert!(result["frames"].as_u64().unwrap() > 0, "{result}");
+    assert_eq!(result["running"], false);
+    assert!(s.is_dirty());
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next"); // Prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate", "S"]);
+}
+
 #[test]
 fn branches_of_branches_and_purge() {
     let mut s = Session::default();
@@ -136,6 +263,164 @@ fn undo_levels_trim_branches() {
     // Its parent fell off the end of the undo levels: the branch goes too.
     assert_eq!(s.history.branch_states(), 0);
     assert_eq!(list(&mut s).len(), 4);
+}
+
+/// A batch is one undo level however many steps it runs: the undo limit must not trim away the
+/// batch's pre-state while its steps record, or the steps stay separate entries.
+#[test]
+fn a_batch_larger_than_the_undo_levels_is_still_one_step() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 4;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    solid(&mut s, "A");
+    let keys: Vec<Value> = (0..9)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": 10}}))
+        .collect();
+    let r = s.execute_checked("engine.batch", json!({"label": "9 keys", "steps": keys})).unwrap();
+    assert_eq!(r["steps"], 9);
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, ["New Composition", "New Solid", "9 keys"], "{labels:?}");
+    let st = list(&mut s);
+    assert!(st.iter().any(|n| n["label"] == "9 keys"), "{st:?}");
+    assert!(st.iter().all(|n| n["label"] != "Add Keyframe"), "{st:?}");
+    // One Undo takes the whole batch back, to the state before it.
+    assert!(s.undo());
+    let st = list(&mut s);
+    let current = st.iter().find(|n| n["current"] == true).unwrap();
+    assert_eq!(current["label"], "New Solid", "{st:?}");
+    assert_eq!(s.history.undo.len(), 2);
+}
+
+/// A batch is one undo level even when the history already holds `general.undoLevels` entries:
+/// folding keeps the pre-batch state reachable and the limit still applies afterwards.
+#[test]
+fn a_full_history_batch_is_trimmed_to_the_limit_after_folding() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 4;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    for n in ["A", "B", "C", "D"] {
+        solid(&mut s, n);
+    }
+    assert_eq!(s.history.undo.len(), 4);
+    let before_batch = s.project.clone();
+    let keys: Vec<Value> = (0..5)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": 10}}))
+        .collect();
+    s.execute_checked("engine.batch", json!({"label": "5 keys", "steps": keys})).unwrap();
+    assert_eq!(s.history.undo.len(), 4, "the limit still applies after folding");
+    assert_eq!(s.history.undo.last().unwrap().0, "5 keys");
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+}
+
+/// A settings change inside a batch must not trim away the batch's pre-state either.
+#[test]
+fn a_batch_survives_lowering_the_undo_levels_while_it_runs() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 8;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    solid(&mut s, "A");
+    let steps: Vec<Value> = (0..6)
+        .map(|i| {
+            if i == 3 {
+                json!({"command": "prefs.set", "params": {"key": "general.undoLevels", "value": 1}})
+            } else {
+                json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": 10}})
+            }
+        })
+        .collect();
+    s.execute_checked("engine.batch", json!({"label": "mixed", "steps": steps})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, ["mixed"], "{labels:?}");
+}
+
+/// #3991 as reported: a 54-step keyframing batch at the default undo levels is one undo step,
+/// and the steps before it stay reachable.
+#[test]
+fn a_54_step_batch_at_default_undo_levels_is_one_step() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 10})).unwrap();
+    solid(&mut s, "A");
+    let levels = s.prefs.general.undo_levels as usize;
+    let before_labels: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    let before_batch = s.project.clone();
+    let keys: Vec<Value> = (0..54)
+        .map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}}))
+        .collect();
+    assert!(keys.len() > levels, "the batch must be larger than the default undo levels");
+    s.execute_checked("engine.batch", json!({"label": "54 keys", "steps": keys})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels.iter().filter(|l| **l == "54 keys").count(), 1, "{labels:?}");
+    assert!(labels.iter().all(|l| *l != "Add Keyframe"), "{labels:?}");
+    // One Undo restores the project as it was before the batch.
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+    let after: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    assert_eq!(after, before_labels, "the steps before the batch are still there");
+    assert!(s.undo(), "the steps before the batch stay reachable");
+}
+
+/// A grouped command inside a batch must not apply the undo limit itself: it would trim the
+/// batch's pre-state away before the batch folds onto it (#3991).
+#[test]
+fn a_grouped_command_inside_a_batch_keeps_it_one_step() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 4;
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 5})).unwrap();
+    solid(&mut s, "A");
+    solid(&mut s, "B");
+    // `prop.set` with `selected` on two selected layers runs through `grouped` ("Change Property").
+    s.execute("layer.select", json!({"layers": ["A", "B"]})).unwrap();
+    let before_batch = s.project.clone();
+    let undo_before = s.history.undo.len();
+    let mut steps: Vec<Value> =
+        (0..5).map(|i| json!({"command": "prop.addKey", "params": {"layer": "A", "path": "transform/rotation", "time": i as f64 * 0.1, "value": i}})).collect();
+    steps.push(json!({"command": "prop.set", "params": {"layer": "A", "path": "transform/opacity", "value": 40, "selected": true}}));
+    assert!(steps.len() > s.prefs.general.undo_levels as usize);
+    s.execute_checked("engine.batch", json!({"label": "keys and opacity", "steps": steps})).unwrap();
+    let labels: Vec<&str> = s.history.undo.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels.last(), Some(&"keys and opacity"), "{labels:?}");
+    assert!(labels.iter().all(|l| *l != "Add Keyframe" && *l != "Change Property"), "{labels:?}");
+    assert!(s.history.undo.len() <= undo_before + 1, "{labels:?}");
+    // The grouped step really ran on both layers, so this covers the grouped path.
+    for name in ["A", "B"] {
+        assert_eq!(opacity(&s, name), 40.0, "{name}'s opacity was set by the grouped step");
+    }
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+}
+
+fn opacity(s: &Session, layer: &str) -> f64 {
+    let comp = s.active_comp().unwrap();
+    comp.layers.iter().find(|l| l.name == layer).unwrap().props.prop("transform/opacity").unwrap().value.as_f64()
+}
+
+/// A merge-keyed edit just before a batch must not absorb the batch's first step with the same
+/// key: the pre-batch state would never be recorded, so the batch would not be one undo step and
+/// its undo would take the pre-batch edit with it (#3991).
+#[test]
+fn a_batch_does_not_merge_into_the_edit_before_it() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "M", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 25, "merge": "gesture"})).unwrap();
+    let before_batch = s.project.clone();
+    let labels_before: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    s.execute_checked(
+        "engine.batch",
+        json!({"label": "gesture batch", "steps": [
+            {"command": "prop.set", "params": {"layer": "A", "path": "transform/opacity", "value": 50, "merge": "gesture"}},
+            {"command": "prop.set", "params": {"layer": "A", "path": "transform/rotation", "value": 30}},
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.history.undo.last().map(|(l, _)| l.as_str()), Some("gesture batch"));
+    assert_ne!(opacity(&s, "A"), 25.0, "the batch changed the opacity");
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+    assert_eq!(opacity(&s, "A"), 25.0, "the edit before the batch is not undone with it");
+    let labels_after: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    assert_eq!(labels_after, labels_before, "the steps before the batch are unchanged");
 }
 
 #[test]
