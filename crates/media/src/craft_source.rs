@@ -77,8 +77,8 @@ const AUDIO_SEEK_BACKUP_PACKETS: usize = 2;
 /// Complete first-sample read cap for the ProRes alpha probe; larger samples use the legacy route.
 const MAX_PRORES_ALPHA_SAMPLE_BYTES: u32 = 32 * 1024 * 1024;
 /// Complete first-presented sample cap for the MXF colour probe, and for the samples it reads
-/// together (an H.264 picture with the samples from where decoding starts). Larger samples retain
-/// the existing colour policy; the ProRes header parser requires the complete declared frame.
+/// together (an H.264 or MPEG-2 picture with the samples from where decoding starts). Larger samples
+/// leave the colour to the descriptor; the ProRes header parser requires the complete declared frame.
 const MAX_MXF_COLOR_SAMPLE_BYTES: u32 = 4 * 1024 * 1024;
 /// A ProRes frame's size, identifier and frame header up to its colour fields: a shorter sample
 /// states no colour.
@@ -3354,17 +3354,23 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
             .then(|| (first..=index).map(|i| file.read_sample(source, track_idx, i).ok()).collect())
             .flatten()
     };
+    // A picture that the read bound, a failed read or a damaged header leaves out names no colour,
+    // and the descriptor still gives it one, as a VC-3 picture's does.
     let tags = match track.codec {
         mxf::Codec::ProRes { .. } => {
-            let c = craft_video::prores::probe(packets(false, PRORES_FRAME_HEADER_BYTES)?.last()?).ok()?.color;
-            ColorTags { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: false }
+            packets(false, PRORES_FRAME_HEADER_BYTES).and_then(|run| craft_video::prores::probe(run.last()?).ok()).map_or(ColorTags::UNSPECIFIED, |f| {
+                ColorTags { primaries: f.color.primaries, transfer: f.color.transfer, matrix: f.color.matrix, full_range: false }
+            })
         }
         // A picture after the sync sample can use parameter sets that only an earlier sample of
         // the decoder's run carries. H.264 sets no minimum picture size: a P picture whose
         // macroblocks are all skipped takes a few bytes, and its slice header still names its PPS.
-        // A picture the read bound or a failed read leaves out names no colour, and the descriptor
-        // still gives it one, as a VC-3 picture's does.
         mxf::Codec::Avc { .. } => packets(true, 0).map_or(ColorTags::UNSPECIFIED, |run| h264_color(&run)),
+        // The sequence display extension states the colour. A picture without a sequence header of
+        // its own uses the last one before it, and a header without that extension states none.
+        mxf::Codec::Mpeg2 => packets(true, 0)
+            .and_then(|run| run.iter().rev().find_map(|p| craft_video::mpeg2::probe(p))?.colour)
+            .map_or(ColorTags::UNSPECIFIED, |(primaries, transfer, matrix)| ColorTags { primaries, transfer, matrix, full_range: false }),
         // A VC-3 header names a matrix at most: the descriptor alone says which transfer was used.
         mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
         _ => return None,
@@ -4859,6 +4865,26 @@ mod tests {
     }
 
     #[test]
+    fn mxf_prores_with_a_damaged_first_header_takes_the_descriptors_colour() {
+        use effectcraft_project::ColorSpace;
+
+        let pq = ColorInfo { primaries: Primaries::Bt2020, transfer: Transfer::Pq, matrix: Matrix::Bt2020Ncl, range: Range::Limited };
+        let intact = mxf_prores_color_packet((2, 2, 2));
+        let mut unparsable = intact.clone();
+        unparsable[4..8].fill(0); // the frame identifier, `icpf`
+        for (name, first) in [("a cut-off", &intact[..8]), ("an unparsable", &unparsable[..])] {
+            let bytes = mxf_prores_color_fixture(mxf::write::ColorSpace::Rec2020Pq, &[first, &intact]);
+            let footage = crate::probe::probe_bytes("color.mxf", bytes.clone()).expect("public probe");
+            assert_eq!(footage.color_profile, Some(ColorSpace::Rec2100Pq), "{name} first picture");
+
+            let source = open_bytes("color.mxf", bytes).expect("recognized MXF").expect("shared MXF");
+            assert_eq!(source.info().video.as_ref().expect("video").color, pq, "{name} first picture");
+            let later = source.video_frame(FrameRequest { time: Tick::from_units(1, 25), scale: 1.0 }).expect("decode the intact picture");
+            assert_eq!(later.color, pq, "the picture after {name} one");
+        }
+    }
+
+    #[test]
     fn mxf_descriptor_color_reaches_intra_h264_and_vc3() {
         use craft_video::{dnx, h264::ColorConfig};
         use effectcraft_project::ColorSpace;
@@ -4990,6 +5016,47 @@ mod tests {
         }
     }
 
+    /// The colour an MPEG-2 MXF imports with, and shows its first picture with, is that of the
+    /// sequence header the decoder uses for the picture; the descriptor gives what it leaves out.
+    #[test]
+    fn mxf_mpeg2_colour_is_its_sequence_headers_then_the_descriptors() {
+        use mxf::write::{ColorSpace as Label, PictureCoding};
+
+        // ITU-T H.262: a 16x16, 25 fps, progressive 4:2:0 sequence (6.2.2.1, 6.2.2.3), with a
+        // sequence display extension (6.2.2.4) when `codes` gives its colour description.
+        let sequence = |codes: Option<[u8; 3]>| {
+            let mut out = vec![0, 0, 1, 0xb3, 0x01, 0, 0x10, 0x13, 0x24, 0x9f, 0x20, 0x18];
+            out.extend([0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0]);
+            if let Some([primaries, transfer, matrix]) = codes {
+                out.extend([0, 0, 1, 0xb5, 0x2b, primaries, transfer, matrix, 0, 0x42, 0, 0x80]);
+            }
+            out
+        };
+        // Picture header, picture coding extension and one slice of one macroblock: a grey I
+        // picture, and a P picture that repeats it (a zero motion vector and no coefficients).
+        let intra = [0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80, 0, 0, 1, 1, 0x43, 0x94, 0xa5, 0x22, 0x20];
+        let predicted = [0, 0, 1, 0, 0, 0x57, 0xff, 0xfb, 0x80, 0, 0, 1, 0xb5, 0x81, 0x1f, 0xf3, 0x41, 0x80, 0, 0, 1, 1, 0x42, 0x70];
+
+        let hlg = ColorInfo { primaries: Primaries::Bt2020, transfer: Transfer::Hlg, matrix: Matrix::Bt2020Ncl, range: Range::Limited };
+        for (name, codes, start, descriptor, expected) in [
+            ("a header that states nothing", None, 0, Label::Rec2020Hlg, hlg),
+            ("a header that states HLG", Some([9, 18, 9]), 0, Label::Rec2020Pq, hlg),
+            ("a P picture after a BT.709 header", Some([1, 1, 1]), 1, Label::Rec2020Hlg, ColorInfo::REC709),
+        ] {
+            let intra = [&sequence(codes)[..], &intra].concat();
+            // The writer has no MPEG-2 coding: the parsed track says what its samples hold.
+            let bytes = mxf_color_fixture(PictureCoding::Avc { profile_idc: 100, intra: false }, (16, 16), descriptor, &[&intra, &predicted]);
+            let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
+            file.tracks[0].codec = mxf::Codec::Mpeg2;
+            file.tracks[0].start_position = start;
+            file.tracks[0].samples[1].key = false;
+            let source = open_parsed_mxf("color.mxf", Arc::new(bytes), file).expect("shared MXF").expect("open parsed");
+            assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under {descriptor:?}");
+            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+            assert_eq!((decoded.pts, decoded.color), (Tick::ZERO, expected), "{name} under {descriptor:?}: the decoded picture");
+        }
+    }
+
     /// DNxHR 444 RGB that its MXF descriptor labels HLG or PQ reaches a managed project as the
     /// signal it codes, which the footage's Rec. 2100 profile then decodes once.
     #[test]
@@ -5099,18 +5166,21 @@ mod tests {
         assert_eq!(std::mem::take(reads.log.get_mut().unwrap()), [(sample.offset, sample.size as usize)]);
 
         reads.fail = true;
-        assert_eq!(mxf_picture_color(&file, &reads, 0), None);
-        assert_eq!(std::mem::take(reads.log.get_mut().unwrap()), [(sample.offset, sample.size as usize)]);
-        // The source reports ample backing so only the cap can explain the skipped read.
-        file.tracks[0].samples[1].size = MAX_MXF_COLOR_SAMPLE_BYTES + 1;
-        assert_eq!(mxf_picture_color(&file, &reads, 0), None);
-        assert!(reads.log.get_mut().unwrap().is_empty());
+        let descriptor_alone = Some((descriptor, Some(descriptor)));
+        for codec in [file.tracks[0].codec, mxf::Codec::Mpeg2] {
+            file.tracks[0].codec = codec;
+            file.tracks[0].samples[1] = sample;
+            assert_eq!(mxf_picture_color(&file, &reads, 0), descriptor_alone, "unreadable {codec:?}");
+            assert_eq!(std::mem::take(reads.log.get_mut().unwrap()), [(sample.offset, sample.size as usize)], "unreadable {codec:?}");
+            // The source reports ample backing so only the cap can explain the skipped read.
+            file.tracks[0].samples[1].size = MAX_MXF_COLOR_SAMPLE_BYTES + 1;
+            assert_eq!(mxf_picture_color(&file, &reads, 0), descriptor_alone, "oversized {codec:?}");
+            assert!(reads.log.get_mut().unwrap().is_empty(), "oversized {codec:?}");
+        }
 
         file.tracks[0].samples[1] = sample;
         file.tracks[0].codec = mxf::Codec::Vc3;
-        assert_eq!(mxf_picture_color(&file, &reads, 0), Some((descriptor, Some(descriptor))), "the descriptor alone names VC-3");
-        file.tracks[0].codec = mxf::Codec::Mpeg2;
-        assert_eq!(mxf_picture_color(&file, &reads, 0), None);
+        assert_eq!(mxf_picture_color(&file, &reads, 0), descriptor_alone, "the descriptor alone names VC-3");
         assert!(reads.log.get_mut().unwrap().is_empty());
     }
 
