@@ -84,6 +84,8 @@ pub struct Tokens {
     pub pasteboard: Color32,
     pub timecode: Color32,
     pub danger: Color32,
+    /// The label on a `danger` fill: black, which clears 4.5:1 on it (white does not).
+    pub on_danger: Color32,
     pub warning: Color32,
     /// Effect Controls effect headers, and the header of the effect being worked on (it or one
     /// of its properties selected).
@@ -180,6 +182,7 @@ impl Tokens {
             pasteboard: Color32::from_rgb(0x1a, 0x1a, 0x1a),
             timecode: Color32::from_rgb(0x3d, 0x8f, 0xf5),
             danger: Color32::from_rgb(0xe0, 0x4a, 0x3c),
+            on_danger: Color32::from_rgb(0x00, 0x00, 0x00),
             warning: Color32::from_rgb(0xe8, 0x9a, 0x2c),
             fx_header: Color32::from_rgb(0x2a, 0x2a, 0x2a),
             fx_header_active: Color32::from_rgb(0x2f, 0x3a, 0x52),

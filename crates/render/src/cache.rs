@@ -857,8 +857,10 @@ fn cached_footage(ctx: &EvalCtx, item: effectcraft_project::ItemId) -> bool {
 }
 
 /// Does the layer have an animated mask that motion blur may draw at other times (Layer ▸ Mask ▸
-/// Motion Blur On, or Same As Layer with the layer blurred)?
-fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
+/// Motion Blur On, or Same As Layer with the layer blurred)? Not gated by the comp's own Enable
+/// Motion Blur switch: a nested comp may follow the switch of the comp it is rendered in
+/// (`Renderer::comp_motion_blur`), which this key does not see, so it stays conservative.
+fn mask_motion_blur(layer: &Layer, blur: bool) -> bool {
     use effectcraft_project::{GroupKind, MaskMotionBlur};
     fn animated(g: &PropGroup) -> bool {
         g.children.iter().any(|c| match c {
@@ -866,15 +868,12 @@ fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
             Node::Group(sub) => animated(sub),
         })
     }
-    ctx.comp.enable_motion_blur
-        && layer.masks().is_some_and(|m| {
-            m.groups().any(|g| match g.kind {
-                GroupKind::Mask { motion_blur, .. } => {
-                    (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g)
-                }
-                _ => false,
-            })
+    layer.masks().is_some_and(|m| {
+        m.groups().any(|g| match g.kind {
+            GroupKind::Mask { motion_blur, .. } => (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g),
+            _ => false,
         })
+    })
 }
 
 fn has_expression(g: &PropGroup) -> bool {
@@ -1040,7 +1039,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     }
     // Mask motion blur draws animated masks at the shutter's other times too: their values at
     // this time don't tell two frames apart (a hold before a move).
-    if mask_motion_blur(ctx, layer, blur) {
+    if mask_motion_blur(layer, blur) {
         layer.layer_time(ctx.time).0.hash(&mut h);
     }
     if time_dependent(layer, effects != EffectScope::Footprint) {
@@ -1083,11 +1082,13 @@ fn reads_comp_scene(layer: &Layer) -> bool {
         })
 }
 
-/// Cache key for the styled layer (content key + the Layer Styles group: structure, eye
+/// Cache key for the styled layer (content key + the layer's blend mode, which decides whether
+/// the outside of a Stroke is in the body or a pass + the Layer Styles group: structure, eye
 /// switches, values, keyframes, expressions and their values at the context time — Global Light
 /// included, as every layer mirrors it in its Blending Options).
 pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
     let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
+    layer.blend_mode.hash(&mut h);
     if let Some(g) = layer.layer_styles() {
         hash_debug(&mut h, g);
         hash_values(&mut h, ctx, layer, g);

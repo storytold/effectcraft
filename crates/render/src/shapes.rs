@@ -87,41 +87,41 @@ fn mat_path(path: &BezPath, m: &Mat3) -> BezPath {
     effectcraft_path::transform(std::slice::from_ref(path), m).pop().unwrap_or_default()
 }
 
-fn group_matrix(ctx: &EvalCtx, layer: &Layer, tr: &PropGroup) -> (Mat3, f32) {
+fn group_matrix(ctx: &EvalCtx, layer: &Layer, tr: &PropGroup) -> Mat3 {
     let anchor = ctx.v2(layer, tr, "anchor", [0.0; 2]);
     let pos = ctx.v2(layer, tr, "position", [0.0; 2]);
     let scale = ctx.v2(layer, tr, "scale", [100.0; 2]);
     let rot = ctx.f(layer, tr, "rotation", 0.0);
     let skew = ctx.f(layer, tr, "skew", 0.0);
     let skew_axis = ctx.f(layer, tr, "skewAxis", 0.0);
-    let m = Mat3::translate(vec2(pos[0], pos[1]))
+    Mat3::translate(vec2(pos[0], pos[1]))
         * Mat3::rotate_deg(rot)
         * Mat3::skew_deg(-skew, skew_axis)
         * Mat3::scale(vec2(scale[0] / 100.0, scale[1] / 100.0))
-        * Mat3::translate(vec2(-anchor[0], -anchor[1]));
-    (m, (ctx.f(layer, tr, "opacity", 100.0) / 100.0) as f32)
+        * Mat3::translate(vec2(-anchor[0], -anchor[1]))
 }
 
 /// Shape item (a Path, Rectangle… inside nested Shape groups) → layer space: the product of the
-/// enclosing groups' transforms. `None` when `uid` is not in the layer's contents.
+/// enclosing groups' transforms, the only ones evaluated. `None` when `uid` is not in the layer's
+/// contents.
 pub fn item_matrix(ctx: &EvalCtx, layer: &Layer, uid: u64) -> Option<Mat3> {
-    fn walk(ctx: &EvalCtx, layer: &Layer, g: &PropGroup, uid: u64, m: Mat3) -> Option<Mat3> {
+    /// The transforms of the groups around `uid`, innermost first.
+    fn around(g: &PropGroup, uid: u64) -> Option<Vec<&PropGroup>> {
         for sub in g.groups() {
             if sub.uid == uid {
-                return Some(m);
+                return Some(vec![]);
             }
             if sub.match_id == "group"
-                && let Some(inner) = sub.sub("contents")
+                && let Some(mut found) = sub.sub("contents").and_then(|inner| around(inner, uid))
             {
-                let gm = sub.sub("transform").map(|t| group_matrix(ctx, layer, t).0).unwrap_or(Mat3::IDENTITY);
-                if let Some(r) = walk(ctx, layer, inner, uid, m * gm) {
-                    return Some(r);
-                }
+                found.extend(sub.sub("transform"));
+                return Some(found);
             }
         }
         None
     }
-    walk(ctx, layer, layer.props.sub("contents")?, uid, Mat3::IDENTITY)
+    let transforms = around(layer.props.sub("contents")?, uid)?;
+    Some(transforms.into_iter().rev().fold(Mat3::IDENTITY, |m, tr| m * group_matrix(ctx, layer, tr)))
 }
 
 fn rule(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> FillRule {
@@ -452,7 +452,10 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
             "group" => {
                 let Some(inner) = g.sub("contents") else { continue };
                 let (cd, cl) = collect_in(ctx, layer, inner, arena, copy_ids);
-                let (m, op) = g.sub("transform").map(|t| group_matrix(ctx, layer, t)).unwrap_or((Mat3::IDENTITY, 1.0));
+                let (m, op) = g
+                    .sub("transform")
+                    .map(|t| (group_matrix(ctx, layer, t), (ctx.f(layer, t, "opacity", 100.0) / 100.0) as f32))
+                    .unwrap_or((Mat3::IDENTITY, 1.0));
                 for i in used_slots(&cl, &cd) {
                     arena[i] = mat_path(&arena[i], &m);
                 }

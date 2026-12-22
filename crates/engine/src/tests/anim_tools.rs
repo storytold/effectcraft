@@ -158,6 +158,49 @@ fn smoother_reduces_keys_within_tolerance() {
     assert_eq!(prop(&s, l, "transform/opacity").keys.len(), 61);
 }
 
+/// #4962: on a time-reversed layer the later key sits at the earlier comp frame. The Wiggler used to
+/// remove the keys between the ends and add none.
+#[test]
+fn wiggle_adds_keys_on_a_reversed_layer() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/position", &[(0.0, json!([100, 100])), (1.0, json!([200, 100])), (2.0, json!([300, 100]))]);
+    s.execute("layer.timeStretch", json!({"layers": [l], "op": "reverse"})).unwrap();
+    let orig = prop(&s, l, "transform/position");
+    select(&mut s, l, "transform/position");
+    s.execute("keys.wiggle", json!({"frequency": 5, "magnitude": 20, "seed": 7})).unwrap();
+    let p = prop(&s, l, "transform/position");
+    assert!(p.keys.len() > orig.keys.len(), "keys added between the ends: {} of {}", p.keys.len(), orig.keys.len());
+    let (first, last) = (orig.keys[0].time, orig.keys[orig.keys.len() - 1].time);
+    assert!(p.keys.iter().all(|k| k.time >= first && k.time <= last), "new keys stay between the ends");
+}
+
+/// #4870: on a time-reversed layer the later key sits at the earlier comp frame, and keys inside
+/// one comp frame have no frame between them. The Smoother used to index an empty sample list.
+#[test]
+fn smoother_works_on_a_reversed_layer_and_on_keys_inside_one_frame() {
+    let (mut s, l) = setup();
+    let keys: Vec<(f64, serde_json::Value)> = (0..=30).map(|f| (f as f64 / 30.0, json!(f as f64 * 2.0 + if f % 2 == 0 { 0.2 } else { -0.2 }))).collect();
+    animate(&mut s, l, "transform/opacity", &keys);
+    s.execute("layer.timeStretch", json!({"layers": [l], "op": "reverse"})).unwrap();
+    let orig = prop(&s, l, "transform/opacity");
+    select(&mut s, l, "transform/opacity");
+    s.execute("keys.smooth", json!({"tolerance": 1.0})).unwrap();
+    let p = prop(&s, l, "transform/opacity");
+    assert!(p.keys.len() < orig.keys.len(), "the reversed run is smoothed: {} of {} keys", p.keys.len(), orig.keys.len());
+    for k in &orig.keys {
+        let (a, b) = (evaluate(&orig.keys, k.time, false).unwrap().as_f64(), evaluate(&p.keys, k.time, false).unwrap().as_f64());
+        assert!((a - b).abs() <= 1.0 + 1e-6, "at {}: {a} vs {b}", k.time.seconds());
+    }
+
+    // Keys inside one comp frame have no frame between them, so no samples: they are kept.
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_time::Tick;
+    let tight: Vec<Keyframe> =
+        [(0.010, 0.0), (0.012, 5.0), (0.015, 10.0)].iter().map(|&(t, v)| Keyframe::new(Tick::from_seconds_f64(t), Value::Scalar(v))).collect();
+    let kept = crate::cmd::anim_tools::smooth_keys(&tight, 0, 2, &[], 1.0, false);
+    assert_eq!(kept.iter().map(|k| k.time).collect::<Vec<_>>(), tight.iter().map(|k| k.time).collect::<Vec<_>>());
+}
+
 #[test]
 fn motion_sketch_records_position_keys() {
     let (mut s, l) = setup();
