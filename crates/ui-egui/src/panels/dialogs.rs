@@ -389,6 +389,8 @@ pub(crate) fn above_footer(ui: &mut egui::Ui, height: f32, footer: impl FnOnce(&
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let Some(d) = app.dialog else { return };
     let t = app.tokens;
+    // With Preview on, a dialog applies its draft while a value or a gradient stop is dragged.
+    let watch = super::drag_preview::DragWatch::begin(app);
     match d {
         Dialog::About => about(app, ctx, &t),
         Dialog::NewComp | Dialog::CompSettings => comp_settings(app, ctx, &t, d == Dialog::CompSettings),
@@ -422,6 +424,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::DeleteTemplate => super::templates::show_delete(app, ctx, &t),
         Dialog::ImportFile => super::import_dialog::show(app, ctx, &t),
     }
+    watch.end(app, ctx);
 }
 
 /// About tabs: About · Contributors · Models.
