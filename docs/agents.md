@@ -262,8 +262,10 @@ Short recipes; every step is one tool call.
 The desktop app checks footage in the background after every open (a "Checking footage" job in
 the Progress panel, `jobs.list`); headless sessions run `footage.check` when they want it. When
 that check finds a footage item's file missing, the app opens a Missing Footage window
-(`dialog.missingFootage.item.<id>`) as soon as no text field has the keyboard and no viewer text
-is being edited. It blocks the panels until `ui_click` on
+(`dialog.missingFootage.item.<id>`). It waits while a text field has the keyboard, viewer text is
+being edited, a mouse button is held, a menu, popup list or colour picker is open, another dialog
+or a file dialog is up, or a `file.relinkFootage` search runs. Once dismissed, it does not come
+back on `file.revert`, only on `file.open`. It blocks the panels until `ui_click` on
 `dialog.missingFootage.close` or Escape, or until the files are back. `dialog.missingFootage.reload`
 looks for them again in the background; `dialog.missingFootage.find` asks for a folder to relink
 from. Commands (`execute_command`) keep working while it is open.
