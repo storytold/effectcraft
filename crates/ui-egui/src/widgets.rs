@@ -1049,8 +1049,9 @@ impl PanelScroll {
             gutter = Gutter { on: true, wide: Some(content), shrunk: 0.0 };
         }
         ui.data_mut(|d| d.insert_temp(self.id.with("gutter"), gutter));
-        // The rows were laid out for the other width: lay them out again.
-        if gutter.on != self.gutter.on {
+        // The rows were laid out for the other width, or drawn at an offset their height no longer
+        // allows (they got shorter while scrolled): lay them out again.
+        if gutter.on != self.gutter.on || offset != self.offset {
             ui.ctx().request_repaint();
         }
     }
@@ -1662,6 +1663,35 @@ mod tests {
         });
         output.textures_delta.clear();
         width
+    }
+
+    /// Rows that get shorter while scrolled to their end were drawn at an offset past their new
+    /// end: the pass that clamps it asks for another, so that frame does not stay on screen.
+    #[test]
+    fn panel_scroll_repaints_when_shorter_rows_clamp_the_offset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ctx = egui::Context::default();
+        // (Counted where they are asked for: egui reports one request in two passes' output.)
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&requests);
+        ctx.set_repaint_observer(move |i| {
+            if i.delay.is_zero() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let repaints = |rows: f32| {
+            let before = requests.load(Ordering::SeqCst);
+            scroll_frame(&ctx, &|_| rows);
+            requests.load(Ordering::SeqCst) > before
+        };
+        repaints(200.0);
+        assert!(!repaints(200.0), "nothing moved: no other pass");
+        // Scrolled to the end: 100 of the 100 points the rows overflow the 100 tall area by.
+        PanelScroll::reveal(&ctx, egui::Id::unique("rows"), 190.0, 200.0, 100.0);
+        assert!(!repaints(200.0), "drawn at the offset it keeps: no other pass");
+        // They overflow by 50 now, so the frame drawn at 100 is displaced by 50.
+        assert!(repaints(150.0), "the offset is clamped: another pass");
+        assert!(!repaints(150.0), "drawn at the clamped offset: no other pass");
     }
 
     /// Rows that fit only in the narrower width (a graph sized by the width gets shorter) keep the
