@@ -140,6 +140,17 @@ fn gradient_stop_drag_draws_a_draft() {
     assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
 }
 
+/// With Preview on, Solid Settings edits the solid itself, which the comp only refers to.
+#[test]
+fn solid_settings_drag_draws_a_draft() {
+    let mut f = fixture("adaptive");
+    let ctx = f.h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(f.h.state_mut(), &ctx, "layer.settings", json!({"layer": f.solid})).unwrap();
+    f.h.run_steps(3);
+    let from = rect(&f.h, "dialog.solid.width").center();
+    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
+}
+
 /// A Levels triangle jumps to the pointer when it is pressed: the value changes, but nothing is
 /// dragged yet.
 #[test]
