@@ -1364,13 +1364,13 @@ pub(super) fn sequence_overlap(duration: Tick, first: Tick, second: Tick) -> Tic
     duration.min(first).min(second)
 }
 
-/// Opacity keys that fade a layer in from its in point and out to its out point. When the two
-/// don't fit into the layer, they share it and meet at a frame. Without a fade (a gap makes them
+/// Opacity keys that fade a layer in from its in point and out to its out point. When the two leave
+/// no time between them, they share the layer and meet at a frame. Without a fade (a gap makes them
 /// negative), its Opacity stays.
 fn set_fades(l: &mut Layer, fade_in: Tick, fade_out: Tick, rate: FrameRate) {
     let (start, end) = (l.in_point, l.out_point);
     let (mut full_from, mut full_to) = (start + fade_in, end - fade_out);
-    if full_from > full_to {
+    if full_from >= full_to {
         let share = fade_in.seconds() / (fade_in + fade_out).seconds();
         full_from = rate.snap_nearest(start + Tick::from_seconds_f64((end - start).seconds() * share)).max(start).min(end);
         full_to = full_from;

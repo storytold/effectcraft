@@ -273,7 +273,12 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
             // Added bottom first, so the first selected ends up on top.
             let mut layers = vec![];
             for item in g.iter().rev() {
-                layers.push(s.execute("layer.addItem", json!({"comp": cid.0, "item": item.0, "duration": still}))?["layer"].clone());
+                let mut q = json!({"comp": cid.0, "item": item.0, "duration": still});
+                // A solid would last as long as the composition. In a sequence it counts as a still.
+                if sequence.is_some() && g.len() > 1 && proj.item(*item).is_some_and(|it| matches!(it.kind, ItemKind::Solid(_))) {
+                    q["out"] = json!(still);
+                }
+                layers.push(s.execute("layer.addItem", q)?["layer"].clone());
             }
             layers.reverse();
             if let Some(q) = &sequence
