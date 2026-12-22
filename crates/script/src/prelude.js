@@ -696,9 +696,19 @@ function __propOf(layer, info) {
   if (!info) return null;
   if (info.isLayer) return layer;
   if (info.marker) return layer.marker;
-  if (info.absent) return __absentGroup(layer, info);
+  if (info.absent) return info.kind === "prop" ? __absentProperty(layer, info) : __absentGroup(layer, info);
   if (info.kind === "group") return info.isMask ? new MaskPropertyGroup(layer, info.uid) : new PropertyGroup(layer, info.uid);
   return new Property(layer, info.uid);
+}
+
+// Time Remap while it is off: a property that can be read (0) and not set.
+function __absentProperty(layer, info) {
+  var p = new Property(layer, 0);
+  p.__info = function () { return info; };
+  p.__ref = function () { throw __err("\"" + info.name + "\" can not be changed while it is off"); };
+  p.__keys = function () { return []; };
+  p.valueAtTime = function () { return 0; };
+  return p;
 }
 
 // A top-level slot After Effects always has and this layer does not use yet (Layer Styles before

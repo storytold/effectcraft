@@ -67,6 +67,57 @@ fn layer_numbers_follow_after_effects() {
     assert_eq!(r[8], json!(null), "past the last slot");
 }
 
+/// #3545: a slot has the same match name and number whether or not the layer uses it.
+#[test]
+fn a_used_slot_keeps_the_match_name_and_number_it_had_unused() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("M", 200, 200, 1, 2, 30);
+        c.layers.addText("t");
+        function slot(n) { var p = c.layer(1).property(n); return [p.matchName, p.propertyIndex]; }
+        slot("ADBE Extrsn Options Group")
+        "#,
+    );
+    let unused = o.result;
+    let l = s.active_comp().unwrap().layers.first().unwrap().id.0;
+    s.execute("layer.setSwitch", json!({"layers": [l], "switch": "threeD", "value": true})).unwrap();
+    s.execute("comp.settings", json!({"renderer": "advanced"})).unwrap();
+    assert!(s.active_comp().unwrap().layers.first().unwrap().props.sub("geometryOptions").is_some(), "the layer uses the slot now");
+    let o = ok(
+        &mut s,
+        r#"
+        var p = app.project.activeItem.layer(1).property("ADBE Extrsn Options Group");
+        [p.matchName, p.propertyIndex]
+        "#,
+    );
+    assert_eq!(o.result, unused);
+}
+
+/// #3545: Time Remap is a property while it is off too, that reads as one and can't be set.
+#[test]
+fn an_unused_time_remap_is_a_property() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("M", 200, 200, 1, 2, 30);
+        var inner = app.project.items.addComp("I", 200, 200, 1, 2, 30);
+        var l = c.layers.add(inner);
+        function read(p) { return [p.propertyType === PropertyType.PROPERTY, p.propertyIndex, p.matchName, p.propertyValueType === PropertyValueType.OneD]; }
+        function refused(f) { try { f(); return false; } catch (e) { return true; } }
+        var off = l.property(2), before = read(off);
+        var rest = [off.numKeys, off.value, off.isTimeVarying, off.canSetExpression, off.selected, off.parentProperty.name,
+          refused(function () { off.setValue(1); }), refused(function () { off.setValueAtTime(0, 1); }), refused(function () { off.expression = "1"; })];
+        l.timeRemapEnabled = true;
+        [before, read(l.property("ADBE Time Remapping")), l.property(2).numKeys > 0, rest]
+        "#,
+    );
+    let read = json!([true, 2, "ADBE Time Remapping", true]);
+    assert_eq!(o.result, json!([read, read, true, [0, 0, false, false, false, "I", true, true, true]]));
+}
+
 #[test]
 fn walking_every_property_meets_no_null() {
     let mut s = session();
