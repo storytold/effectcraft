@@ -304,7 +304,7 @@ fn a_held_item_that_changed_during_a_background_import_is_an_error() {
 }
 
 /// `skipImported` reads each path's place on disk once per import, not once per imported file, and still names the
-/// first item that holds the file, also through a link.
+/// first item that holds the file, also by another path to it.
 #[test]
 fn skip_imported_looks_up_each_held_path_once() {
     use effectcraft_project::{Footage, FootageKind};
@@ -337,6 +337,33 @@ fn skip_imported_looks_up_each_held_path_once() {
     assert_eq!(already[19]["item"], first, "the first item that holds the file");
     assert!(read <= 2 * files.len() + 1, "{read} lookups for {} files and as many held items", files.len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import with no file left to compare, as of a project, asks the disk for no held path (`skipImported` is set on
+/// every import from the window).
+#[test]
+fn skip_imported_looks_up_no_held_path_for_an_imported_project() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let file = std::env::temp_dir().join(format!("ec-test-skip-project-{}.ecproj", std::process::id()));
+    let path = file.to_str().unwrap();
+    let mut other = Session::default();
+    other.execute("comp.new", json!({"name": "Theirs", "width": 320, "height": 180, "frameRate": 30, "duration": 1})).unwrap();
+    other.execute("file.save", json!({"path": path})).unwrap();
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+    s.execute("file.import", json!({"paths": ["/drop/a.png", "/drop/b.png"]})).unwrap();
+
+    let before = crate::cmd::real_paths_read_for_tests();
+    let r = s.execute("file.import", json!({"paths": [path], "skipImported": true})).unwrap();
+    let read = crate::cmd::real_paths_read_for_tests() - before;
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(r["projects"].as_array().map(Vec::len), Some(1), "the project is imported: {r}");
+    assert_eq!(read, 0, "nothing to compare, so nothing is looked up");
 }
 
 /// #2573: New Composition From Footage (`file.import {newComp}`) makes one composition of what

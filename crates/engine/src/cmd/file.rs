@@ -672,7 +672,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     let mut already = vec![];
     // a requested Photoshop layer is never the whole file an item holds, so it is always read
     let layer = p.get("layer").is_some_and(|l| !l.is_null());
-    if b_p(p, "skipImported").unwrap_or(false) && !layer {
+    if b_p(p, "skipImported").unwrap_or(false) && !layer && !sources.is_empty() {
         let held = HeldFootage::new(s);
         sources.retain(|src| match held.find(s, src, page) {
             Some(item) => {
