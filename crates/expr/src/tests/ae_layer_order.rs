@@ -85,6 +85,16 @@ fn top_level_groups_by_after_effects_match_name() {
 }
 
 #[test]
+fn a_disabled_time_remap_is_a_property() {
+    let f = fx();
+    assert_close!(f.num("typeof thisComp.layer('A')(2).valueAtTime === 'function' ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("thisComp.layer('A')(2).valueAtTime(0.5)", 0.0), 0.0);
+    assert_close!(f.num("thisComp.layer('A')('ADBE Time Remapping').numKeys", 0.0), 0.0);
+    assert_close!(f.num("thisComp.layer('A')('ADBE Time Remapping').propertyIndex", 0.0), 2.0);
+    assert_close!(yes(&f, "thisComp.layer('A')(2).propertyGroup(1).name === 'A'"), 1.0);
+}
+
+#[test]
 fn an_enabled_time_remap_is_number_two() {
     // Enabled Time Remap is a property at the top of the tree; After Effects numbers it 2.
     let mut f = fx();
