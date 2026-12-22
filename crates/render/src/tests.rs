@@ -1422,6 +1422,8 @@ fn set_channels_samples_a_transformed_shape_in_composition_space() {
                 ("setRedTo", Value::Enum(3)),
                 ("sourceLayer4", Value::Layer(Some(shape_id))),
                 ("sourceLayer4Source", Value::Enum(source)),
+                // Placed through the receiver in the comp, not stretched into it.
+                ("stretchLayersToFit", Value::Bool(false)),
             ],
         );
         p.comp_mut(cid).unwrap().layers = vec![receiver, shape, parent].into();
@@ -1495,7 +1497,7 @@ fn set_channels_cache_key_follows_the_receiver_parent_at_echoed_times() {
         &mut receiver,
         "ec.channel.setchannels",
         [100.0, 50.0],
-        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(0))],
+        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(0)), ("stretchLayersToFit", Value::Bool(false))],
     );
     add_effect(
         &mut p,
@@ -1567,6 +1569,88 @@ fn set_channels_on_a_small_adjustment_layer_keeps_comp_coordinates() {
         };
         assert!(at(150.0, 40.0) > 0.99, "mode {source}: the source stays at its comp position");
         assert!(at(100.0, 40.0) < 0.01, "mode {source}: nothing is shifted by the size difference");
+    }
+}
+
+/// Pixel bounds `[x0, y0, x1, y1]` (inclusive) of what is more than half opaque in `img`.
+fn opaque_bounds(img: &crate::Image) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.get(i64::from(x), i64::from(y))[3] > 0.5 {
+                let (x, y) = (f64::from(x), f64::from(y));
+                bounds = Some(bounds.map_or([x, y, x, y], |[x0, y0, x1, y1]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]));
+            }
+        }
+    }
+    bounds
+}
+
+/// #5285: with Stretch Layers to Fit, a text or shape source's comp-sized canvas (the source
+/// placed in the comp) is scaled into a receiver smaller than the comp. Without it, the source
+/// stays where the receiver covers it in the comp.
+#[test]
+fn set_channels_stretches_a_text_or_shape_source_into_a_smaller_receiver() {
+    // `setup`'s 200×100 comp; the 100×50 receiver covers comp pixels [50, 150) × [25, 75).
+    let (cw, ch) = (200.0, 100.0);
+    let (rx, ry, rw, rh) = (50.0, 25.0, 100.0, 50.0);
+    for text in [true, false] {
+        let kind = if text { "text" } else { "shape" };
+        // The source drawn on its own (`None`), or read by the receiver's Set Channels alpha.
+        let scene = |stretch: Option<bool>| {
+            let (mut p, cid, comp) = setup();
+            let mut source = if text {
+                let doc = TextDoc { text: "HI".into(), size: 30.0, ..Default::default() };
+                let mut layer = build::layer(&mut p, &comp, "Source", LayerSource::Text, (200, 100), None);
+                layer.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
+                layer
+            } else {
+                hidden_rectangle(&mut p, &comp, 40.0, 30.0)
+            };
+            source.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+            source.props.prop_mut("transform/position").unwrap().value = Value::Vec3([40.0, 40.0, 0.0]);
+            source.switches.video = stretch.is_none();
+            let source_id = source.id.0;
+            let layers = match stretch {
+                None => vec![source],
+                Some(stretch) => {
+                    let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 100, 50);
+                    receiver.props.prop_mut("transform/position").unwrap().value = Value::Vec3([rx + rw / 2.0, ry + rh / 2.0, 0.0]);
+                    add_effect(
+                        &mut p,
+                        &mut receiver,
+                        "ec.channel.setchannels",
+                        [rw, rh],
+                        &[("sourceLayer4", Value::Layer(Some(source_id))), ("stretchLayersToFit", Value::Bool(stretch))],
+                    );
+                    vec![receiver, source]
+                }
+            };
+            p.comp_mut(cid).unwrap().layers = layers.into();
+            opaque_bounds(&render_frame(&p, cid, Tick::ZERO, 1.0))
+        };
+
+        let drawn = scene(None).unwrap_or_else(|| panic!("{kind}: the source is drawn"));
+        let covered = [drawn[0].max(rx), drawn[1].max(ry), drawn[2].min(rx + rw - 1.0), drawn[3].min(ry + rh - 1.0)];
+        assert!(
+            drawn[0] < rx && covered[0] < covered[2] && covered[1] < covered[3],
+            "{kind}: the source should cross the receiver's left edge, away from the comp centre: {drawn:?}"
+        );
+
+        // The comp's pixel edges land on the receiver at its scale, from its corner.
+        let (sx, sy) = (rw / cw, rh / ch);
+        let expected = [rx + drawn[0] * sx, ry + drawn[1] * sy, rx + (drawn[2] + 1.0) * sx - 1.0, ry + (drawn[3] + 1.0) * sy - 1.0];
+        let stretched = scene(Some(true)).unwrap_or_else(|| panic!("{kind}: the stretched source reaches the receiver"));
+        assert!(
+            stretched.iter().zip(expected).all(|(got, want)| (got - want).abs() <= 1.5),
+            "{kind}: stretched to {stretched:?}, but the comp scaled into the receiver puts it at {expected:?}"
+        );
+
+        let unstretched = scene(Some(false)).unwrap_or_else(|| panic!("{kind}: the unstretched source reaches the receiver"));
+        assert!(
+            unstretched.iter().zip(covered).all(|(got, want)| (got - want).abs() <= 1.0),
+            "{kind}: unstretched at {unstretched:?}, but the receiver covers the source at {covered:?}"
+        );
     }
 }
 
@@ -1656,7 +1740,13 @@ fn set_channels_keeps_a_source_that_crosses_a_3d_receivers_horizon() {
     floor.switches.three_d = true;
     floor.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 90.0, 0.0]);
     floor.props.prop_mut("transform/rotationX").unwrap().value = Value::Scalar(90.0);
-    add_effect(&mut p, &mut floor, "ec.channel.setchannels", [200.0, 200.0], &[("sourceLayer4", Value::Layer(Some(shape_id)))]);
+    add_effect(
+        &mut p,
+        &mut floor,
+        "ec.channel.setchannels",
+        [200.0, 200.0],
+        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("stretchLayersToFit", Value::Bool(false))],
+    );
     p.comp_mut(cid).unwrap().layers = vec![floor, shape].into();
     let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
     for y in [85, 92] {
@@ -1702,7 +1792,13 @@ fn set_channels_keeps_a_source_over_a_3d_receiver_wider_than_its_effect_domain()
     receiver.switches.three_d = true;
     receiver.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([50.0, 50.0, 100.0]);
     receiver.props.prop_mut("transform/rotationY").unwrap().value = Value::Scalar(10.0);
-    add_effect(&mut p, &mut receiver, "ec.channel.setchannels", [200.0, 100.0], &[("sourceLayer4", Value::Layer(Some(cover_id)))]);
+    add_effect(
+        &mut p,
+        &mut receiver,
+        "ec.channel.setchannels",
+        [200.0, 100.0],
+        &[("sourceLayer4", Value::Layer(Some(cover_id))), ("stretchLayersToFit", Value::Bool(false))],
+    );
     p.comp_mut(cid).unwrap().layers = vec![receiver, cover].into();
     let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
     for x in [5, 100, 195] {
