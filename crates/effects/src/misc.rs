@@ -324,7 +324,20 @@ pub fn drop_shadow_pad(dist: f64, soft: f64) -> u32 {
     ((dist + soft * 1.5).ceil() as u32).saturating_add(2)
 }
 
-fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
+fn drop_shadow(ctx: &EffectCtx, b: Buf) -> Buf {
+    if !ctx.adjustment {
+        return layer_drop_shadow(ctx, b);
+    }
+    // An adjustment layer's buffer is the composition. Its shadow is the one a layer with that
+    // picture gets, cut back to the composition: blurred without the margin, it would lose what
+    // the move or the blur takes past the edge and back (#3832).
+    let (w, h, offset) = (b.img.width, b.img.height, b.offset);
+    let out = layer_drop_shadow(ctx, b);
+    let [x, y] = [0, 1].map(|i| (out.offset[i] - offset[i]) as i64);
+    Buf { img: out.img.crop(x, y, w, h), offset, ..out }
+}
+
+fn layer_drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let color = ctx.params.color("color");
     let opacity = ctx.params.f("opacity") as f32 / 100.0;
     let dir = ctx.params.f("direction").to_radians();
@@ -332,18 +345,14 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let soft = ctx.params.f("softness") * b.scale;
     let only = ctx.params.b("shadowOnly");
     let pad = drop_shadow_pad(dist, soft);
-    // Whether the buffer holds the whole blur. The pixel budget (#2261) cuts the margin of a
-    // large Softness (After Effects' range reaches 30000, #3464); the shadow is then blurred
-    // before it is moved, as if the buffer went on with transparency, rather than dropping what
-    // the move or the blur takes past the buffer's edge, which would leave it far too faint or
-    // gone. An adjustment layer's buffer is the composition, as before.
-    let mut holds_blur = true;
-    if !ctx.adjustment {
-        let (w0, h0) = (b.img.width, b.img.height);
-        b.pad(pad);
-        let need = pad.saturating_mul(2);
-        holds_blur = b.img.width.saturating_sub(w0) >= need && b.img.height.saturating_sub(h0) >= need;
-    }
+    // Whether the buffer holds the whole blur. The pixel budget (#2261) cuts the margin of a large
+    // Softness (its range reaches 30000, #3464); the shadow is then blurred before it is moved, as
+    // if the buffer went on with transparency, rather than dropping what the move or the blur takes
+    // past the buffer's edge, which would leave it far too faint or gone.
+    let (w0, h0) = (b.img.width, b.img.height);
+    b.pad(pad);
+    let need = pad.saturating_mul(2);
+    let holds_blur = b.img.width.saturating_sub(w0) >= need && b.img.height.saturating_sub(h0) >= need;
     let (dx, dy) = (dir.sin() * dist, -dir.cos() * dist);
     let src = &b.img;
     let shadow = |sh: &mut Image, (dx, dy): (f64, f64)| {
@@ -1157,6 +1166,29 @@ mod tests {
             let at = |v: f64, half: u32| (v + f64::from(half)) as i64;
             let got = f64::from(out.img.get(at(out.offset[0], w / 2), at(out.offset[1], h / 2))[3]);
             assert!((0.85..1.02).contains(&(got / want)), "softness {softness}: centre alpha {got}, Gaussian {want}");
+        }
+    }
+
+    /// #3832: an adjustment layer's shadow is the one a layer with the same picture gets, seen through the composition:
+    /// it neither fades as Softness grows nor loses what the blur or the move takes past the edge and back.
+    #[test]
+    fn an_adjustment_layers_drop_shadow_is_a_layers_cut_to_the_composition() {
+        let spec = crate::find("ec.perspective.dropshadow").unwrap();
+        let mut picture = effectcraft_raster::Image::filled(64, 48, [0.2, 0.4, 0.6, 1.0]);
+        (0..48).for_each(|y| (40..52).for_each(|x| picture.set(x, y, [0.0; 4])));
+        for (softness, distance) in [(6.0, 0.0), (40.0, 25.0), (500.0, 0.0), (30000.0, 300.0)] {
+            let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [64.0, 48.0]))).collect() };
+            params.values.extend([("softness", softness), ("distance", distance), ("opacity", 100.0)].map(|(id, v)| (id.to_string(), num(v))));
+            let run = |adjustment| {
+                let ctx = crate::EffectCtx { params: &params, time: 0.0, layer_size: [64.0, 48.0], seed: 1, adjustment, env: EffectEnv::default() };
+                crate::apply(spec, &ctx, crate::Buf { img: picture.clone(), offset: [0.0; 2], scale: 1.0 })
+            };
+            let (layer, adjusted) = (run(false), run(true));
+            assert_eq!((adjusted.img.width, adjusted.img.height, adjusted.offset), (64, 48, [0.0; 2]));
+            let want = layer.img.crop(layer.offset[0] as i64, layer.offset[1] as i64, 64, 48);
+            let off = want.data.iter().flatten().zip(adjusted.img.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 1e-4, "softness {softness}, distance {distance}: off by {off}");
+            assert!(adjusted.img.get(46, 24)[3] > 0.0, "softness {softness}: a shadow shows in the gap");
         }
     }
 
