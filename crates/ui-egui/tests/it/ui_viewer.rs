@@ -3133,24 +3133,70 @@ fn hiding_the_pins_ends_a_puppet_drag_or_recording() {
     }
 }
 
-/// Another comp opened as the pins are hidden (a script may do both between two frames): the
-/// recording's own comp goes back to where it began, and the one opened keeps its time.
+/// Another comp opened during a recording (a script or agent may do that between two frames) ends
+/// it, with the pins hidden at the same time or not: the recorded comp goes back to where it
+/// began, and the one opened keeps its time, also when it nests the recorded one and the two are
+/// kept in sync.
 #[test]
-fn a_recording_dropped_in_another_comp_leaves_that_comps_time() {
+fn a_recording_ends_when_another_comp_is_opened() {
     use effectcraft_engine::time::Tick;
-    let (mut h, _, _) = puppet_harness();
-    let s = &mut h.state_mut().session;
-    let main = s.state.active_comp.unwrap();
-    s.execute("comp.new", json!({"name": "Other", "width": 640, "height": 360, "duration": 4})).unwrap();
-    let other = s.state.active_comp.unwrap();
-    assert_ne!(main, other);
-    s.set_time(Tick::from_seconds_f64(2.0));
-    s.open_comp(main);
+    for hide in [true, false] {
+        let (mut h, id, _) = puppet_harness();
+        let s = &mut h.state_mut().session;
+        assert!(s.prefs.general.sync_time_related_items);
+        let main = s.state.active_comp.unwrap();
+        s.execute("comp.new", json!({"name": "Other", "width": 640, "height": 360, "duration": 4})).unwrap();
+        let other = s.state.active_comp.unwrap();
+        s.execute("layer.addItem", json!({"item": main.0})).unwrap();
+        assert!(s.active_comp().unwrap().layers.iter().any(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Comp { item } if item == main)));
+        s.open_comp(main);
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(3);
+        let began = h.state().session.time_of(main);
+        let pin = drawn_pins(&h)[0];
+        let keys = pin_keys(&h, id, pin);
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        let modifiers = egui::Modifiers::COMMAND;
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for i in 1..=8 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        assert_ne!(h.state().session.time_of(main), began, "recording");
+        let s = &mut h.state_mut().session;
+        if hide {
+            s.execute("puppet.mesh", json!({"showPins": false})).unwrap();
+        }
+        s.open_comp(other);
+        s.state.times.insert(other, Tick::from_seconds_f64(2.0));
+        let kept = s.time_of(other);
+        let end = at + vec2(60.0, 0.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        assert_eq!(h.state().session.time_of(other), kept, "hide {hide}: the comp opened keeps its time");
+        assert_eq!(h.state().session.time_of(main), began, "hide {hide}: the recorded comp goes back");
+        assert!(!h.state().ui.status.is_empty(), "hide {hide}: says why");
+        h.state_mut().session.open_comp(main);
+        assert_eq!(pin_keys(&h, id, pin), keys, "hide {hide}: nothing recorded");
+    }
+}
+
+/// A selected pin deleted during a recording (by a script or agent) is left out: the dragged pin
+/// is still recorded.
+#[test]
+fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
+    let (mut h, id, bend) = puppet_harness();
     h.state_mut().ui.tool = Tool::Puppet;
-    h.run_steps(3);
-    let began = h.state().session.time_of(main);
-    let pin = drawn_pins(&h)[0];
-    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    h.run_steps(2);
+    let pins: Vec<u64> = drawn_pins(&h).into_iter().filter(|p| *p != bend).collect();
+    let (lead, other) = (pins[0], pins[1]);
+    h.state_mut().session.execute("puppet.selectPins", json!({"layer": id, "pins": pins})).unwrap();
+    let at = rect(&h, &format!("viewer.puppetPin.{lead}")).center();
     let modifiers = egui::Modifiers::COMMAND;
     h.event(Event::ModifiersChanged(modifiers));
     h.event(Event::PointerMoved(at));
@@ -3160,15 +3206,13 @@ fn a_recording_dropped_in_another_comp_leaves_that_comps_time() {
         h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
         h.step();
     }
-    assert_ne!(h.state().session.time_of(main), began, "recording");
-    let s = &mut h.state_mut().session;
-    let kept = s.time_of(other);
-    s.execute("puppet.mesh", json!({"showPins": false})).unwrap();
-    s.open_comp(other);
-    h.event(Event::PointerMoved(at + vec2(60.0, 0.0)));
+    h.state_mut().session.execute("puppet.removePin", json!({"layer": id, "pin": other})).unwrap();
+    let end = at + vec2(45.0, 0.0);
+    h.event(Event::PointerMoved(end));
     h.step();
-    assert_eq!(h.state().session.time_of(other), kept, "the comp opened keeps its time");
-    assert_eq!(h.state().session.time_of(main), began, "the recorded comp goes back");
+    h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+    h.run_steps(2);
+    assert!(pin_keys(&h, id, lead).1.len() > 1, "recorded: {:?}, status {}", pin_keys(&h, id, lead), h.state().ui.status);
 }
 
 /// With several Puppet effects a press is judged by the mesh of the one it edits. Where only

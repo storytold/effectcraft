@@ -23,6 +23,9 @@ pub type Overlay = Arc<Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)>>;
 /// on, pins the user can't see.
 pub const PINS_HIDDEN: &str = "The pins are hidden: turn on Show Pins to place or edit them";
 
+/// Shown when a recording ends because another comp was opened.
+pub const RECORDING_LEFT: &str = "Another composition was opened, so the recording stopped";
+
 /// Rotation ring radius (screen points) of Advanced and Bend pins.
 pub const RING: f32 = 9.0;
 

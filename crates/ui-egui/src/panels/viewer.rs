@@ -963,16 +963,21 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         for lid in &selected {
             let Some(l) = comp.layer(*lid) else { continue };
             let edited = effectcraft_engine::commands::puppet::find_puppet(&app.session, cid, *lid);
+            // A press is judged by the mesh of the effect it edits, not by another's. While only
+            // another's is ready, the layer still counts, by its art alone.
+            let mut judged = None;
             for fx in super::puppet_tool::effects(l) {
                 if let Some(ov) = super::puppet_tool::overlay(app, &ctx, cid, l, fx, time) {
                     let hover = ui.input(|i| i.pointer.hover_pos());
                     pin_hits.extend(super::puppet_tool::draw(&painter, &map, ectx, l, &ov, &app.session.state.puppet, &sel_props, hover));
-                    // A press is judged by the mesh of the effect it edits, not by another's.
                     if edited == Some(fx.uid) {
-                        puppet_layers.push((l, ov));
+                        judged = Some(ov);
+                    } else {
+                        judged.get_or_insert_default();
                     }
                 }
             }
+            puppet_layers.extend(judged.map(|ov| (l, ov)));
         }
         puppet_layers.sort_by_key(|(l, _)| comp.index_of(l.id));
         for h in &pin_hits {
@@ -1824,21 +1829,29 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
     true
 }
 
-/// Show Pins was turned off during a Puppet drag: end it, since it would go on editing pins that
-/// can't be seen. What it did until then stays (one undo step); a recording is dropped, and its
-/// comp's current time goes back to where it began, even if another comp has been opened since.
-fn drop_hidden_pins(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
+/// End a Puppet drag that can't go on: Show Pins was turned off, so it would edit pins that can't
+/// be seen, or it is a recording and another comp has been opened, whose time it would run and
+/// whose layers it would write to. What a drag did until then stays (one undo step). A recording is
+/// dropped, and its comp's current time goes back to where it began.
+fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
     use Gesture::{PinMarquee, PuppetPin, PuppetRecord, PuppetRotate, PuppetScale};
-    if app.session.state.puppet.show_pins
-        || !matches!(gesture, Some(PinMarquee { .. } | PuppetPin { .. } | PuppetRecord { .. } | PuppetRotate { .. } | PuppetScale { .. }))
-    {
+    let active = app.session.state.active_comp;
+    let left = matches!(gesture, Some(PuppetRecord { comp, .. }) if active != Some(*comp));
+    let hidden = !app.session.state.puppet.show_pins
+        && matches!(gesture, Some(PinMarquee { .. } | PuppetPin { .. } | PuppetRecord { .. } | PuppetRotate { .. } | PuppetScale { .. }));
+    if !left && !hidden {
         return false;
     }
     if let Some(PuppetRecord { comp, cti, .. }) = gesture {
-        app.session.set_time_of(*comp, *cti);
+        if left {
+            // Only its own time: `set_time_of` would move the comp now open too, when they nest.
+            app.session.state.times.insert(*comp, *cti);
+        } else {
+            app.session.set_time(*cti);
+        }
     }
     ui.data_mut(|d| d.remove::<Gesture>(gid));
-    app.ui.status = crate::i18n::tr(super::puppet_tool::PINS_HIDDEN).to_string();
+    app.ui.status = crate::i18n::tr(if hidden { super::puppet_tool::PINS_HIDDEN } else { super::puppet_tool::RECORDING_LEFT }).to_string();
     true
 }
 
@@ -1874,7 +1887,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
-    if drop_stale_move(app, ui, gid, gesture.as_ref()) || drop_hidden_pins(app, ui, gid, gesture.as_ref()) {
+    if drop_stale_move(app, ui, gid, gesture.as_ref()) || drop_puppet_gesture(app, ui, gid, gesture.as_ref()) {
         return;
     }
     if gesture.is_some() && pen::interrupted(&ctx, &app.session) {
@@ -2145,7 +2158,9 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         }
                     }
                 }
-                Gesture::PuppetRecord { layer, pin, others, cti, samples, .. } => {
+                Gesture::PuppetRecord { layer, pin, mut others, cti, samples, .. } => {
+                    // One deleted meanwhile would make the engine refuse the whole recording.
+                    others.retain(|p| comp.layer(layer).is_some_and(|l| l.props.find_group(*p).is_some()));
                     let pts: Vec<serde_json::Value> = samples.iter().map(|(t, p)| json!([t, p[0], p[1]])).collect();
                     let q = json!({"layer": layer.0, "pin": pin, "pins": others, "samples": pts, "start": cti.seconds()});
                     match app.session.execute("puppet.recordPin", q) {
