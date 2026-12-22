@@ -29,7 +29,7 @@
 use effectcraft_effects::puppet::PinKind;
 use effectcraft_geom::{Mat3, vec2};
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, Expression, ItemId, Layer, LayerId, Node, PropGroup, Uid};
+use effectcraft_project::{Comp, ItemId, Layer, LayerId, Node, PropGroup, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -186,12 +186,12 @@ fn has_inverse(m: &Mat3) -> bool {
 /// The transform properties [`group_matrix_js`] reads: a group's Opacity is none of them.
 const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "skew", "skewAxis"];
 
-/// Whether a transform of the shape groups `uid` lies in reads the path itself. Points Follow Nulls
-/// makes the path read those transforms, so such a transform and the path would read each other:
-/// the runtime stops the cycle by giving each the other's keyframed value, and the path would
-/// disagree with what is drawn. The expression engine tells: the path gets an expression on a copy
-/// of the project, and the transforms are evaluated to see whether they ask for it, whatever they
-/// make of it. Without an expression engine nothing reads anything.
+/// Whether a transform of the shape groups the rigged path `uid` lies in reads the path itself. The
+/// path reads those transforms, so such a transform and the path would read each other: the runtime
+/// stops the cycle by giving each the other's keyframed value, and the path would disagree with
+/// what is drawn. The expression engine tells: the transforms are evaluated, with the nulls and the
+/// path's expression in place (an expression can count the layers), to see whether they ask for the
+/// path, whatever they make of it. Without an expression engine nothing reads anything.
 ///
 /// A read can depend on the time, so every frame of the layer is looked at, or as many as
 /// `Session::path_cycle_scan` allows: `None` when it was up before a read was found. The current
@@ -200,10 +200,7 @@ const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "sk
 /// expression written later.
 fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Option<bool> {
     let Some(expr) = s.expr.as_deref() else { return Some(false) };
-    let mut trial = (*s.project).clone();
-    let Some(path) = trial.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_mut(uid)) else { return Some(false) };
-    path.expr = Some(Expression { text: "value".into(), enabled: true });
-    let Some(comp) = trial.comp(cid) else { return Some(false) };
+    let Some(comp) = s.project.comp(cid) else { return Some(false) };
     let Some(layer) = comp.layer(lid) else { return Some(false) };
     let groups = enclosing_groups(layer, uid);
     let inputs = groups.iter().filter_map(|g| g.sub("transform")).flat_map(|tr| MATRIX_INPUTS.iter().filter_map(|id| tr.get(id)));
@@ -213,7 +210,7 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
     }
     let read_at = |time: Tick| {
         let ctx = effectcraft_render::EvalCtx {
-            project: &trial,
+            project: &s.project,
             comp_id: cid,
             comp,
             time,
@@ -225,14 +222,17 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
         };
         driven.iter().any(|pr| expr.reads(&ctx, layer, pr, uid))
     };
-    let (first, step) = (layer.in_point.max(Tick::ZERO), comp.frame_duration());
-    let frames = ((layer.out_point.min(comp.duration) - first).0 / step.0.max(1)).max(0);
+    // The comp's frames that show the layer, whose ends can lie between two.
+    let step = comp.frame_duration().0.max(1);
+    let frame_from = |t: Tick| (t.0.max(0) + step - 1) / step;
+    let first = frame_from(layer.in_point);
+    let frames = (frame_from(layer.out_point.min(comp.duration)) - first).max(0);
     // The ends first, then ever finer steps between them: a read from some time on, or for a while,
     // is met early.
     let steps = std::iter::successors(Some(frames.max(1)), |step| (*step > 1).then_some((step + 1) / 2));
     let between = steps.flat_map(|step| (0..frames).step_by(step as usize));
     let last = frames - 1;
-    if read_at(s.time_of(cid)) || (last >= 0 && read_at(Tick(first.0 + last * step.0))) {
+    if read_at(s.time_of(cid)) || (last >= 0 && read_at(Tick((first + last) * step))) {
         return Some(true);
     }
     let started = web_time::Instant::now();
@@ -244,7 +244,7 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
         if started.elapsed() >= s.path_cycle_scan {
             return None;
         }
-        if read_at(Tick(first.0 + n * step.0)) {
+        if read_at(Tick((first + n) * step)) {
             return Some(true);
         }
     }
@@ -453,17 +453,7 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_inverse(&pi.group_m) {
         return Err(bad(C, "the groups of that path flatten it (their transform has no inverse): change their scale, skew or rotation first"));
     }
-    let reads = if pi.own_groups.is_some() { groups_read_the_path(s, cid, lid, uid) } else { Some(false) };
-    if reads == Some(true) {
-        return Err(bad(C, "a transform of a group of that path reads the path itself: the path and the group would read each other"));
-    }
-    let warnings: &[&str] = match reads {
-        None => &[
-            "the expressions of that path's groups are too slow to check every frame: if one reads the path at some time, the path and the group read each other then",
-        ],
-        Some(_) => &[],
-    };
-    let nulls = super::app_more::grouped(s, "Points Follow Nulls", |s| {
+    let (nulls, reads) = super::app_more::grouped(s, "Points Follow Nulls", |s| {
         let mut out = vec![];
         let mut names = vec![];
         for (i, at) in pi.comp_pts.iter().enumerate() {
@@ -495,8 +485,19 @@ fn points_follow_nulls(s: &mut Session, p: &Value) -> Result<Value> {
             pi.path.closed
         );
         s.execute("prop.setExpression", json!({"comp": cid.0, "layer": lid.0, "prop": uid, "expression": e}))?;
-        Ok(out)
+        // (An error takes the nulls away again.)
+        let reads = if pi.own_groups.is_some() { groups_read_the_path(s, cid, lid, uid) } else { Some(false) };
+        if reads == Some(true) {
+            return Err(bad(C, "a transform of a group of that path reads the path itself: the path and the group would read each other"));
+        }
+        Ok((out, reads))
     })?;
+    let warnings: &[&str] = match reads {
+        None => &[
+            "the expressions of that path's groups are too slow to check every frame: if one reads the path at some time, the path and the group read each other then",
+        ],
+        Some(_) => &[],
+    };
     Ok(json!({"nulls": nulls, "layer": lid.0, "prop": uid, "warnings": warnings}))
 }
 

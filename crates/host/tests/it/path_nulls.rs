@@ -487,6 +487,8 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
         &format!("{read}[50 + (p[0][0] > 100 ? p[0][0] : 0), 0]"),
         "[50, content(1).transform.opacity]",
         "time > 0.5 ? [content(1).content(1).path.points()[0][0], 0] : [50, 0]",
+        // Only once the nulls are there.
+        "thisComp.numLayers > 1 ? [content(1).content(1).path.points()[0][0], 0] : [50, 0]",
     ] {
         let (mut s, l, path) = group_driven_by(text);
         let opacity = format!("{}/transform/opacity", path.rsplit_once("/contents/").unwrap().0);
@@ -494,6 +496,16 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
         s.execute("prop.setExpression", json!({"layer": l, "path": opacity, "expression": faded})).unwrap();
         let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
         assert!(e.contains("reads the path"), "{text}: {e}");
+        assert_eq!(s.active_comp().unwrap().layers.len(), 1, "{text}: the refused rig left nulls behind");
+    }
+    // Only on the last frame that shows the layer, which ends (or begins) between two frames.
+    for (when, begin, end) in [("time > 0.85", 0.0, 0.95), ("time > 0.85", 0.25, 0.95), ("time < 0.35 && time > 0.25", 0.25, 1.0)] {
+        let (mut s, l, path) = group_driven_by(&format!("{when} ? [content(1).content(1).path.points()[0][0], 0] : [50, 0]"));
+        let comp = s.state.active_comp.unwrap();
+        let shape = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(l)).unwrap();
+        (shape.in_point, shape.out_point) = (Tick::from_seconds_f64(begin), Tick::from_seconds_f64(end));
+        let e = s.execute("paths.pointsFollowNulls", json!({"layer": l, "path": path})).unwrap_err().to_string();
+        assert!(e.contains("reads the path"), "{when}, {begin} to {end}: {e}");
     }
     // A text layer's Expression Selector counts, which its size asks for.
     let (mut s, l, path) = group_driven_by("[50, 10]");
