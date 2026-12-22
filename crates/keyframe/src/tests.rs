@@ -523,6 +523,55 @@ fn roving_keys_get_constant_speed_times() {
     assert!(!keys[0].roving);
 }
 
+/// #1935: roving keys between two eased keys don't break the ease up. On a straight path the layer
+/// is always where it would be without the roving keys, whichever sides are eased.
+#[test]
+fn a_run_of_roving_keys_plays_as_one_ease() {
+    let easy = Some(Ease::EASY);
+    let ease = |speed, influence| Some(Ease { speed, influence });
+    for (out, inn) in
+        [(easy, easy), (easy, None), (None, easy), (ease(60.0, 0.5), ease(20.0, 0.9)), (None, ease(60.0, 0.7)), (ease(0.0, 0.95), ease(0.0, 0.95))]
+    {
+        // Uneven steps along the line, at times that are not where the ease passes them.
+        let mut keys: Vec<Keyframe> =
+            [0.0, 40.0, 220.0, 300.0, 400.0].iter().enumerate().map(|(i, x)| Keyframe::new(s(i as f64), Value::Vec2([*x, 0.0]))).collect();
+        for k in &mut keys {
+            k.spatial_auto = false;
+        }
+        if let Some(e) = out {
+            (keys[0].out_interp, keys[0].out_ease) = (Interp::Bezier, vec![e]);
+        }
+        if let Some(e) = inn {
+            (keys[4].in_interp, keys[4].in_ease) = (Interp::Bezier, vec![e]);
+        }
+        let ends = [keys[0].clone(), keys[4].clone()];
+        for k in &mut keys[1..4] {
+            k.roving = true;
+        }
+        assert!(retime_roving(&mut keys, true));
+        for n in 0..=80 {
+            let t = s(f64::from(n) * 0.05);
+            let (got, want) = (v3(&evaluate(&keys, t, true).unwrap())[0], v3(&evaluate(&ends, t, true).unwrap())[0]);
+            assert!((got - want).abs() < 1e-3, "{out:?} {inn:?} at {t:?}: {got} is not {want}");
+        }
+        assert!(!retime_roving(&mut keys, true), "a second pass moves nothing");
+    }
+}
+
+/// An ease that would carry the layer back along its path can't time the roving keys, so they
+/// keep their constant speed, in order.
+#[test]
+fn roving_keys_under_an_overshooting_ease_keep_a_constant_speed() {
+    let mut keys: Vec<Keyframe> = [0.0, 300.0, 400.0].iter().enumerate().map(|(i, x)| Keyframe::new(s(i as f64), Value::Vec2([*x, 0.0]))).collect();
+    keys[1].roving = true;
+    for speed in [-500.0, 5000.0] {
+        (keys[0].out_interp, keys[0].out_ease) = (Interp::Bezier, vec![Ease { speed, influence: 0.5 }]);
+        retime_roving(&mut keys, true);
+        assert!((keys[1].time.seconds() - 1.5).abs() < 1e-6, "{speed}: {:?}", keys[1].time);
+        assert_eq!(keys[1].in_interp, Interp::Linear);
+    }
+}
+
 #[test]
 fn roving_keys_never_share_a_time_with_a_fixed_key() {
     // Zero-length last segment (issue #532) and zero-length first segment.

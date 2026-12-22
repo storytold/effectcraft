@@ -126,7 +126,8 @@ fn segment_ease(keys: &[Keyframe], i: usize, spatial: bool) -> Vec<Tangents> {
         .map(|d| {
             let (dv, eo, ei) = if spatial {
                 let len = kf::spatial_segment_length(keys, i);
-                (len, kf::side_ease(keys, i, 0, true, true), kf::side_ease(keys, i + 1, 0, true, false))
+                let (eo, ei) = kf::spatial_eases(keys, i, dur, len);
+                (len, Some(eo), Some(ei))
             } else if numeric {
                 (cb[d] - ca[d], kf::side_ease(keys, i, d, false, true), kf::side_ease(keys, i + 1, d, false, false))
             } else {
