@@ -288,6 +288,11 @@ enum Added {
 /// pixels) places point defaults.
 pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
+    if super::changed_radial_blur(g) {
+        // The old renderer clamped this input. Restoring the old UI would
+        // make a frozen matte from those different pixels look reusable.
+        return format!("extendedRadialZoom:{g:?}");
+    }
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut popups = POPUPS_0_24.iter().filter(|r| r.0 == effect).peekable();
@@ -568,6 +573,19 @@ mod tests {
     fn instance(effect: &str, size: [f64; 2]) -> PropGroup {
         let spec = effectcraft_effects::find(effect).unwrap();
         effectcraft_effects::instantiate(spec, &mut Ids(&mut 1), spec.name, size)
+    }
+
+    #[test]
+    fn frozen_radial_blur_only_reuses_unchanged_amounts() {
+        let size = [320.0, 180.0];
+        let mut g = instance("ec.blur.ccradial", size);
+        for (kind, amount, reusable) in [(1, 100.0, true), (1, 200.0, false), (2, -200.0, false), (3, 200.0, true)] {
+            g.prop_mut("type").unwrap().value = Value::Enum(kind);
+            g.prop_mut("amount").unwrap().value = Value::Scalar(amount);
+            let mut old = g.clone();
+            old.prop_mut("amount").unwrap().ui = ParamUi::Slider { min: -100.0, max: 100.0, slider_min: -100.0, slider_max: 100.0, decimals: 1 };
+            assert_eq!(effect_text(&g, size) == format!("{old:?}"), reusable, "Type {kind}, Amount {amount}");
+        }
     }
 
     /// Every row names a parameter its effect has (a typo would quietly keep the parameter).
