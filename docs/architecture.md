@@ -63,7 +63,7 @@ Viewer controls retain their native widgets inside a horizontal scroll area, so 
 keep dropdowns, exposure dragging and snapshot holds reachable. Keyboard focus scrolls the
 focused control into view. Active composition breadcrumbs use the selected-row theme color.
 The `viewer_geometry` tests inspect actual painted contrast, scroll geometry and pointer/keyboard
-reachability across the three themes.
+reachability across every theme.
 
 ## 2. Time
 
