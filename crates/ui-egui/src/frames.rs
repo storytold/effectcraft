@@ -919,6 +919,16 @@ struct DiskCarry {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DISK_SERIES: usize = 8;
 
+/// The most bytes (16 a pixel) one viewer frame's canvas may take. Exports are not held to it.
+const MAX_PREVIEW_CANVAS_BYTES: u64 = if cfg!(target_arch = "wasm32") { 1 << 30 } else { 8 << 30 };
+
+/// Whether the viewer frame of a `width` x `height` comp at `scale` is past
+/// [`MAX_PREVIEW_CANVAS_BYTES`]. A region of interest renders a part only, and is let through.
+fn preview_canvas_too_large(width: u32, height: u32, scale: f64, roi: bool) -> bool {
+    let (w, h) = effectcraft_engine::render::frame_size(width, height, scale);
+    !roi && u64::from(w) * u64::from(h) * 16 > MAX_PREVIEW_CANVAS_BYTES
+}
+
 /// Threads per lane (see [`Queue::lanes`]). A frame's passes are memory-bound and stop scaling
 /// at about 4 threads, so a core per lane (12 frames at once, each on one thread) and 4 cores
 /// per lane cache frames at the same rate (within 3 %, widths 1–4 measured on 12 cores); but the
@@ -2620,6 +2630,15 @@ impl Worker {
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
     fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> FrameImage {
+        // A viewer frame is the whole scaled comp at 16 bytes a pixel: a comp the format allows,
+        // shown at Full, would ask for more than the machine can give (the browser: more than
+        // its address space) and end the process instead of showing anything.
+        if let Some(comp) = job.src.project.comp(job.comp)
+            && preview_canvas_too_large(comp.width, comp.height, job.opts.scale, job.opts.roi.is_some())
+        {
+            log::error!("the preview of {} x {} px at scale {} needs more memory than a preview may take; lower the resolution", comp.width, comp.height, job.opts.scale);
+            return cpu_frame(&effectcraft_engine::render::Image::new(1, 1), &job.src.project, &job.opts);
+        }
         let footage = job.footage();
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
         r.expr = job.src.expr.as_deref();
