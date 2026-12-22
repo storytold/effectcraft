@@ -368,6 +368,17 @@ fn array_maths_works_after_a_template_with_a_regex_after_a_block() {
         assert_close!(f.num(&format!("`${{(()=>{{if(1){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
         assert_close!(f.num(&format!("`${{(()=>{{try{{}}catch(e){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
     }
+    // Every reported way to put a regex where a value looks to have ended (#5276).
+    for code in [
+        "(()=>{ a: {} /[//]/.test(''); })()",
+        "[.../[//]/.source]",
+        "(()=>{ function f() {} /[/*]/; })()",
+        "(()=>{ class A {} /[/*]/; })()",
+        "(()=>{ if(1){} /[/*]/; })()",
+    ] {
+        assert_close!(f.num(&format!("`${{{code}}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
+    }
+    assert_close!(f.num("var of, n = 0; for (of of /a+b/.exec('ab') || []) n++; n", 0.0), 1.0);
     // An object or a function body is followed by a division.
     assert_close!(f.num("`${({}).x / 2}${({a: 1}).a / 2}${(function(){}).length / 2}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
 }

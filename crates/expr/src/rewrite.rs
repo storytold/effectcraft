@@ -175,7 +175,11 @@ fn regex_allowed(prev: &[Tok], in_for: bool, async_open: bool, generator_open: b
         // function and a generator, and names elsewhere (`var await = 6; await / 2`): they are
         // taken for names unless an `async` or a generator comes before (see [`Marks`]).
         // The target before it may be a keyword-named member (`for (o.default of /a/.exec(s))`).
-        Kind::Ident if t.is_kw(&["of"]) => in_for && prev.len().checked_sub(2).is_some_and(|k| ends_value(&prev[k]) || is_member_name(prev, k)),
+        // or be called `of` itself (`for (of of /a/.exec(s))`).
+        Kind::Ident if t.is_kw(&["of"]) => {
+            let value = |i: usize| prev.len().checked_sub(i).is_some_and(|k| ends_value(&prev[k]) || is_member_name(prev, k));
+            in_for && (value(2) || (prev.len().checked_sub(2).is_some_and(|k| prev[k].is_kw(&["of"])) && !value(3)))
+        }
         Kind::Ident if t.is_kw(&["let"]) => false,
         Kind::Ident if t.is_kw(&["await"]) => async_open,
         Kind::Ident if t.is_kw(&["yield"]) => generator_open,
@@ -201,6 +205,25 @@ fn skip_string(c: &[char], mut i: usize) -> usize {
     (i + 1).min(c.len())
 }
 
+/// What a `(` in the code of a template's `${…}` opens.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Paren {
+    #[default]
+    Other,
+    /// A loop's header (`for (`), and another control header (`if (`): a statement follows its `)`.
+    Loop,
+    Header,
+    /// A function's parameters.
+    Params(Body),
+}
+
+/// Whether a function or class is a declaration, whose `}` a statement follows, or an expression.
+#[derive(Clone, Copy, PartialEq)]
+enum Body {
+    Declaration,
+    Expression,
+}
+
 /// What the code of a template's `${…}` held last, carried forward by the scan of that code (which
 /// skips strings, comments, regexes and nested templates whole), so no text is searched backwards
 /// for a comment or a `.`: a `/*` in a string (`routes["/*"]./*c*/default`) is never taken for one.
@@ -216,14 +239,18 @@ struct Code {
     after_for: bool,
     /// Whether what came before that name ends a value (`x`, `o.default`, `)`), for a loop's `of`.
     before_ends_value: bool,
-    /// For each open `(`, whether it opens a control header (`if (`) and whether that is a loop's
-    /// (`for (`), and whether the last one closed was a header's: a statement follows that `)`,
-    /// not an operator.
-    parens: Vec<(bool, bool)>,
-    header_closed: bool,
-    /// For each open `{`, whether it opens a block (after a control header's `)`, `;`, `{`, `}`,
-    /// `else`, `do`, `try`, `finally`, `catch`) and not an object literal or a function body, and
-    /// whether the last one closed did: a statement follows that `}`, not an operator.
+    /// Whether a statement can start here, and whether one could where that name starts: only
+    /// there is `a:` a label, a `{` a block and `function` or `class` a declaration.
+    statement: bool,
+    word_statement: bool,
+    /// The function or class whose name, parameters or `extends` come now, until its `{`.
+    declares: Option<Body>,
+    parens: Vec<Paren>,
+    /// What the last `(…)` closed was.
+    closed: Paren,
+    /// For each open `{`, whether a statement follows its `}` (a block's, a declaration's, an arrow
+    /// function's on another line) and not an operator (an object's, a function expression's), and
+    /// that of the last one closed.
     braces: Vec<bool>,
     block_closed: bool,
 }
@@ -231,46 +258,94 @@ struct Code {
 impl Code {
     /// Note the character of code `ch` at `i`.
     fn note(&mut self, c: &[char], ch: char, i: usize) {
+        let goes_on = is_ident_part(ch) && self.last.is_some_and(|(p, at)| is_ident_part(p) && at + 1 == i);
+        if goes_on {
+            self.last = Some((ch, i));
+            return;
+        }
+        // The name before `ch`, unless it is a member's.
+        let word: &[char] = match (self.last, self.word) {
+            (Some((_, at)), Some((start, false))) => &c[start..=at],
+            _ => &[],
+        };
+        let is = |k: &str| word.iter().copied().eq(k.chars());
+        let mut statement = ["else", "do"].iter().any(|k| is(k));
+        // A value and then a name or a `{` on another line: a statement starts without a `;`.
+        let new_line = self.last.is_some_and(|(_, at)| c.get(at + 1..i).is_some_and(|gap| gap.iter().any(|x| is_line_break(*x))));
+        if is("function") || is("class") {
+            // After a value it is on a line of its own, as nothing else may stand there.
+            let declares = self.word_statement || self.before_ends_value;
+            self.declares = Some(if declares { Body::Declaration } else { Body::Expression });
+        }
         match ch {
             '(' => {
-                let opened = self.last.zip(self.word).filter(|(_, (_, member))| !member).map(|((_, at), (start, _))| {
-                    let is = |k: &str| c[start..=at].iter().copied().eq(k.chars());
-                    let is_loop = is("for") || (self.after_for && is("await"));
-                    (is_loop || HEADER_KW.iter().any(|k| is(k)), is_loop)
-                });
-                self.parens.push(opened.unwrap_or_default());
+                let paren = if is("for") || (self.after_for && is("await")) {
+                    Paren::Loop
+                } else if HEADER_KW.iter().any(|k| is(k)) {
+                    Paren::Header
+                } else {
+                    // (`class A extends (B) {`: no parameters, but its `{` comes next as well.)
+                    self.declares.take().map_or(Paren::Other, Paren::Params)
+                };
+                self.parens.push(paren);
             }
-            ')' => self.header_closed = self.parens.pop().is_some_and(|(header, _)| header),
+            ')' => {
+                self.closed = self.parens.pop().unwrap_or_default();
+                statement = matches!(self.closed, Paren::Loop | Paren::Header);
+            }
             '{' => {
-                let block = self.last.is_some_and(|(p, at)| match p {
-                    ')' => self.header_closed,
-                    ';' | '{' | '}' => true,
-                    _ => self.word.is_some_and(|(start, member)| {
-                        let word = &c[start..=at];
-                        !member && ["else", "do", "try", "finally", "catch"].iter().any(|k| word.iter().copied().eq(k.chars()))
-                    }),
+                let after = self.last.map(|(p, _)| p);
+                let arrow = after == Some('>') && self.last.is_some_and(|(_, at)| at > 0 && c[at - 1] == '=');
+                let class = self.declares.take();
+                let value = after.is_some_and(|p| matches!(p, ']' | '}' | '"' | '`') || (is_ident_part(p) && !is_operand_keyword(word)));
+                let block = self.statement || statement || (new_line && value) || ["try", "finally", "catch"].iter().any(|k| is(k));
+                // A `)` that is no header's ends a function's or a method's parameters.
+                statement = block || after == Some(')') || arrow;
+                let declared = |b: Body| b == Body::Declaration;
+                self.braces.push(match (class, self.closed) {
+                    (Some(b), _) => declared(b),
+                    (_, Paren::Params(b)) if after == Some(')') => declared(b),
+                    _ => block || arrow,
                 });
-                self.braces.push(block);
+                if class.is_some() {
+                    statement = false;
+                }
             }
-            '}' => self.block_closed = self.braces.pop().unwrap_or(false),
+            '}' => {
+                self.block_closed = self.braces.pop().unwrap_or(false);
+                statement = self.block_closed;
+            }
+            ';' => statement = true,
+            // A label.
+            ':' => statement = self.word_statement && !word.is_empty(),
             _ => {}
         }
         if is_ident_part(ch) {
-            let goes_on = self.last.is_some_and(|(p, at)| is_ident_part(p) && at + 1 == i);
-            if !goes_on {
-                let member = self.last.is_some_and(|(p, at)| p == '#' || (p == '.' && !(at > 0 && c[at - 1] == '.')));
-                self.before_ends_value = match (self.last, self.word) {
-                    (Some((_, at)), Some((start, m))) => m || !is_operand_keyword(&c[start..=at]),
-                    (Some((p, _)), None) => matches!(p, ')' | ']' | '}' | '"' | '\'' | '`'),
-                    (None, _) => false,
-                };
-                self.after_for = self.last.zip(self.word).is_some_and(|((_, at), (start, m))| !m && c[start..=at] == ['f', 'o', 'r']);
-                self.word = Some((i, member));
-            }
+            let member = self.last.is_some_and(|(p, at)| p == '#' || (p == '.' && !(at > 0 && c[at - 1] == '.')));
+            self.before_ends_value = match (self.last, self.word) {
+                (Some(_), Some((_, true))) => true,
+                (Some(_), Some(_)) if is("of") => !self.of_delimits(),
+                // `async function` starts where `async` does.
+                (Some(_), Some(_)) if is("async") => self.before_ends_value,
+                (Some(_), Some(_)) => !is_operand_keyword(word),
+                (Some((p, _)), None) => matches!(p, ')' | ']' | '}' | '"' | '\'' | '`'),
+                (None, _) => false,
+            };
+            self.after_for = is("for");
+            self.word_statement = self.statement || statement || (new_line && self.before_ends_value) || (is("async") && self.word_statement);
+            self.word = Some((i, member));
+            statement = false;
         } else {
             self.word = None;
         }
+        self.statement = statement;
         self.last = Some((ch, i));
+    }
+
+    /// Is the name `of` that was noted last a loop's keyword? Only after its target
+    /// (`for (x of /a/.exec(s))`); else it is a name.
+    fn of_delimits(&self) -> bool {
+        self.before_ends_value && self.parens.last() == Some(&Paren::Loop)
     }
 
     /// Note the `len` characters of an escape at `i` in a name (`\u{61}typeof`): part of the name,
@@ -293,8 +368,12 @@ impl Code {
             // `a++ / 2` divides; the last `+` of `a+++/re/` is an operator of its own.
             return c[..=at].iter().rev().take_while(|x| **x == p).count() % 2 == 1;
         }
+        if p == '.' {
+            // `[.../a/.exec(s)]`
+            return at >= 2 && c[at - 1] == '.' && c[at - 2] == '.';
+        }
         if p == ')' {
-            return self.header_closed;
+            return matches!(self.closed, Paren::Loop | Paren::Header);
         }
         if p == '}' {
             return self.block_closed;
@@ -311,8 +390,7 @@ impl Code {
         } else if word.iter().copied().eq("yield".chars()) {
             m.generator_at < start
         } else if word.iter().copied().eq("of".chars()) {
-            // A keyword only after a loop's target (`for (x of /a/.exec(s))`); else a name.
-            self.before_ends_value && self.parens.last().is_some_and(|(_, is_loop)| *is_loop)
+            self.of_delimits()
         } else {
             is_operand_keyword(word)
         }
@@ -382,8 +460,7 @@ fn is_generator_star(c: &[char], i: usize) -> bool {
 /// cannot is the start of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
 ///
 /// `m.last_close` is [`marks`]': a `/*` that nothing closes is no comment, which would
-/// be a syntax error, but part of a regex whose start was not recognized (after a function or
-/// class declaration's `}`, `/[/*]/` looks the same as after an object). Its characters are read
+/// be a syntax error, but part of a regex whose start was not recognized. Its characters are read
 /// one by one, so it hides no code.
 fn skip_slash(c: &[char], i: usize, code: &Code, m: &Marks) -> Option<usize> {
     match c.get(i + 1) {
@@ -1677,8 +1754,21 @@ mod tests {
             "(() => { try { } finally { } /[//]/; })()",
             "(() => { a; { } /[//]/; })()",
             "(() => { do { } while (a) /[//]/; })()",
-            // Nothing tells the end of a function's body from an object's: the `/*` that nothing closes does.
-            "(() => { function f() {} /[/*]/; })()",
+            "(() => { a: {} /[//]/.test(s); })()",
+            "(() => { x = 1; a: { b: {} /[`]/ } /[//]/; })()",
+            "(() => { switch (a) { default: {} /[//]/ } })()",
+            "(() => { if (a) { } else b: {} /[//]/; })()",
+            "[.../[//]/.source]",
+            "(() => { for (of of /[//]/.exec(s)) { } })()",
+            "(() => { function f() {} /[/*]/; '*/' })()",
+            "(() => { x = 1\n{ a } /[//]/; })()",
+            "(() => { x = 1\nb: {} /[//]/; })()",
+            "(() => { () => {}\n/[//]/; })()",
+            "(() => { function f(a = {}) { if (a) {} /}/ } /[//]/; })()",
+            "(() => { x\nfunction* f() {} /[//]/; })()",
+            "(() => { async function f() {} /[//]/; })()",
+            "(() => { class A { m() { a: {} /}/ } } /[//]/; })()",
+            "(() => { class A extends f(B) { } /[//]/; })()",
         ] {
             let t = format!("`${{{code}}}`");
             assert_eq!(n(&rewrite(&format!("{t}; a + b"))), n(&format!("{t}; __add(a,  b)")), "{t}");
@@ -1695,6 +1785,17 @@ mod tests {
             "function () {}",
             "(function () {})",
             "x = {}",
+            "({a: {}})",
+            "{a: {}}",
+            "a ? b : {}",
+            "x = async function () {}",
+            "return function f() {}",
+            "return {}",
+            "x = class A { m() {} }",
+            "x = function () { a: {} }",
+            "f(async () => {})",
+            "[...a]",
+            "o.function",
             "6\nof",
             "o.\\u{61}typeof",
             "o.\\u0061typeof",
@@ -1817,7 +1918,7 @@ mod tests {
         assert_eq!(n(&rewrite("var of = 6\nof / 2; x + 1")), n("var of = 6\nof / 2; __add(x,  1)"));
         assert_eq!(n(&rewrite("f(6\n, of / 2); x + 1")), n("f(6\n, of / 2); __add(x,  1)"));
         assert_eq!(written_names("var of=6\nof/2; length=5; length===5?1:0"), ["of", "length"]);
-        for head in ["for (x of ", "for await (x of ", "for (const [a, b] of "] {
+        for head in ["for (x of ", "for (of of ", "for (var of of ", "for await (x of ", "for (const [a, b] of "] {
             assert_eq!(n(&rewrite(&format!("{head}/[/*]/.exec(s)) a + b"))), n(&format!("{head}/[/*]/.exec(s)) __add(a,  b)")), "{head}");
         }
         assert_eq!(n(&rewrite("var a = let / 2; x + 1")), n("var a = let / 2; __add(x,  1)"));
