@@ -896,6 +896,10 @@ in the Plug-in Library: [publishing-plugins.md](publishing-plugins.md).
 * `puppet.recordPin {"layer": "#1", "pin": "Puppet Pin 1", "samples": [[t, x, y]…]}` records a
   drag (t = seconds since it began, effect space) into Position keys at the comp frame rate from the
   current time; `puppet.recordOptions {speed, smoothing, useDraftDeformation, showMesh}`.
+* `puppet.mesh {"showPins": false}` hides the pins in the viewer while a Puppet tool is active
+  (the Tools bar's Show Pins); the viewer places and edits no pins until they show again. On a
+  layer with several Puppet effects, `puppet.addPin`, `puppet.mesh` and `puppet.info` work on the
+  one that is selected or holds a selected pin, else the first.
 * `puppet.selectPins {"layer": "#1", "pins": ["Puppet Pin 1"], "add"?, "toggle"?}` selects pins
   like the viewer's click / Shift-click (`pins: []` deselects); Edit ▸ Clear (Delete) then removes
   the selected pins, not their layer (`puppet.removePin {pins?}`). Advanced and Bend pins turn by

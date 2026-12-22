@@ -108,8 +108,14 @@ impl PuppetSource<'_> {
     }
 }
 
+/// The Puppet effect of `lid` the tools work on: the one selected, or holding a selected pin or
+/// property, else the layer's first.
 fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
-    s.project.comp(cid)?.layer(lid)?.effects()?.groups().find(|g| puppet::is_puppet(g)).map(|g| g.uid)
+    let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
+    let selected =
+        |g: &&PropGroup| s.state.selected_props.iter().any(|(l, u)| *l == lid && (g.uid == *u || g.find_group(*u).is_some() || g.find(*u).is_some()));
+    let puppets = || fx.groups().filter(|g| puppet::is_puppet(g));
+    puppets().find(selected).or_else(|| puppets().next()).map(|g| g.uid)
 }
 
 fn snapped(s: &Session, cid: ItemId, p: &Value) -> Result<Tick> {
@@ -569,6 +575,9 @@ fn mesh_opts(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(b) = p.get("showMesh").and_then(Value::as_bool) {
         options.show_mesh = b;
     }
+    if let Some(b) = p.get("showPins").and_then(Value::as_bool) {
+        options.show_pins = b;
+    }
     for (k, v) in &fields {
         match *k {
             "density" => options.density = v.clamp(0.0, 100.0),
@@ -900,7 +909,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Mesh Options",
             [],
             None,
-            "{layer?, mesh?: uid, density?, expansion?, triangles?, showMesh?, time?, merge?}",
+            "{layer?, mesh?: uid, density?, expansion?, triangles?, showMesh?, showPins?, time?, merge?}",
             super::always,
             mesh_opts
         ),
@@ -944,6 +953,8 @@ pub struct PuppetOptions {
     pub triangles: f64,
     /// Show the mesh in the viewer.
     pub show_mesh: bool,
+    /// Show the pins in the viewer while a Puppet tool is active. Hidden pins can't be edited there.
+    pub show_pins: bool,
     /// Record Options ▸ Speed (%): 100 plays a recording back at the speed of the drag.
     pub record_speed: f64,
     /// Record Options ▸ Smoothing: removes extraneous keys from recorded motion (0 = a key per
@@ -964,6 +975,7 @@ impl Default for PuppetOptions {
             expansion: d.expansion,
             triangles: d.triangles,
             show_mesh: false,
+            show_pins: true,
             record_speed: 100.0,
             record_smoothing: 10.0,
             record_draft: false,

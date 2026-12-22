@@ -2993,6 +2993,102 @@ fn puppet_pin_click_selects_and_delete_removes_only_the_pins() {
     assert!(h.state().session.active_comp().unwrap().layer(LayerId(id)).is_some());
 }
 
+/// The pins drawn in the viewer.
+fn drawn_pins(h: &Harness<'_, EffectcraftApp>) -> Vec<u64> {
+    h.state().auto.query("viewer.puppetPin.").iter().filter_map(|e| e.id.strip_prefix("viewer.puppetPin.")?.parse().ok()).collect()
+}
+
+fn pin_count(h: &Harness<'_, EffectcraftApp>, layer: u64) -> usize {
+    let c = h.state().session.active_comp().unwrap();
+    let fx = c.layer(LayerId(layer)).unwrap().effects().unwrap();
+    fx.groups().flat_map(effectcraft_engine::effects::puppet::meshes).flat_map(effectcraft_engine::effects::puppet::pins).count()
+}
+
+/// The pins of the selected layer show with a Puppet tool whatever is selected in Effect Controls
+/// or the Timeline, and again on coming back from another tool.
+#[test]
+fn puppet_pins_show_with_the_tool_whatever_effect_is_selected() {
+    let (mut h, id, _) = puppet_harness();
+    let all = drawn_pins(&h);
+    assert_eq!(all.len(), 3);
+    h.state_mut().session.execute("effect.apply", json!({"layer": id, "effect": "ec.blur.gaussian"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(drawn_pins(&h), all, "another effect is selected");
+    h.state_mut().session.state.selected_props.clear();
+    h.run_steps(3);
+    assert_eq!(drawn_pins(&h), all, "no effect is selected");
+    h.state_mut().ui.tool = Tool::Selection;
+    h.run_steps(3);
+    assert!(drawn_pins(&h).is_empty(), "the Selection tool draws no pins");
+    for tool in [Tool::Puppet, Tool::PuppetAdvanced, Tool::PuppetBend, Tool::PuppetStarch, Tool::PuppetOverlap] {
+        h.state_mut().ui.tool = tool;
+        h.run_steps(3);
+        assert_eq!(drawn_pins(&h), all, "{tool:?}");
+    }
+}
+
+/// Show Pins in the Tools bar hides the pins and brings them back. While they are hidden a click
+/// or a drag where one is neither moves it nor stacks a new pin on it.
+#[test]
+fn show_pins_hides_the_puppet_pins_and_hidden_pins_are_not_edited() {
+    let (mut h, id, _) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(2);
+    let all = drawn_pins(&h);
+    let at = rect(&h, &format!("viewer.puppetPin.{}", all[0])).center();
+    let toggle = rect(&h, "header.puppet.showPins").center();
+    click(&mut h, toggle);
+    h.run_steps(2);
+    assert!(drawn_pins(&h).is_empty(), "hidden");
+    let revision = h.state().session.revision;
+    click(&mut h, at);
+    drag(&mut h, at, at + vec2(20.0, 10.0));
+    assert_eq!(h.state().session.revision, revision, "nothing edited");
+    assert_eq!(pin_count(&h, id), all.len());
+    assert!(h.state().ui.status.contains("Show Pins"), "says why: {}", h.state().ui.status);
+    click(&mut h, toggle);
+    h.run_steps(2);
+    assert_eq!(drawn_pins(&h), all, "shown again");
+    assert!(h.state().ui.status.is_empty(), "the hint goes: {}", h.state().ui.status);
+}
+
+/// Every Puppet effect of the layer shows its pins; clicking a pin of the second one selects it
+/// (placing nothing), and pins placed next go to that effect.
+#[test]
+fn every_puppet_effect_shows_its_pins_and_a_clicked_pin_picks_its_effect() {
+    let (mut h, id, _) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    let first = drawn_pins(&h);
+    let puppets = |h: &Harness<'_, EffectcraftApp>| -> Vec<effectcraft_engine::project::PropGroup> {
+        let c = h.state().session.active_comp().unwrap();
+        c.layer(LayerId(id)).unwrap().effects().unwrap().groups().filter(|g| effectcraft_engine::effects::puppet::is_puppet(g)).cloned().collect()
+    };
+    h.state_mut().session.execute("effect.apply", json!({"layer": id, "effect": "ec.distort.puppet"})).unwrap();
+    let fx = puppets(&h)[1].uid;
+    h.state_mut().session.state.selected_props = vec![(LayerId(id), fx)];
+    let second = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [40, 15]})).unwrap()["pin"].as_u64().unwrap();
+    assert!(puppets(&h)[1].find_group(second).is_some(), "placed in the selected effect");
+    h.state_mut().session.state.selected_props.clear();
+    for _ in 0..200 {
+        h.run_steps(1);
+        if drawn_pins(&h).len() > first.len() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let drawn = drawn_pins(&h);
+    assert!(first.iter().all(|p| drawn.contains(p)) && drawn.contains(&second), "{drawn:?}");
+    let before = pin_count(&h, id);
+    let at = rect(&h, &format!("viewer.puppetPin.{second}")).center();
+    click(&mut h, at);
+    assert_eq!(h.state().session.state.selected_props, [(LayerId(id), second)]);
+    assert_eq!(pin_count(&h, id), before, "no pin stacked on it");
+    drag(&mut h, at, at + vec2(12.0, 0.0));
+    assert_eq!(pin_count(&h, id), before, "dragged, not placed");
+    let added = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [20, 60]})).unwrap()["pin"].as_u64().unwrap();
+    assert!(puppets(&h)[1].find_group(added).is_some(), "the next pin joins the clicked pin's effect");
+}
+
 /// A pin's Position property and its keys' times (seconds).
 fn pin_keys(h: &Harness<'_, EffectcraftApp>, layer: u64, pin: u64) -> (u64, Vec<f64>) {
     let l = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().clone();
