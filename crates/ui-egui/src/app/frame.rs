@@ -552,6 +552,7 @@ impl EffectcraftApp {
         }
         panels::crypto_pick::pass_start(self, &ctx);
         self.frame(ui);
+        self.frames.set_passive_waits(std::mem::take(&mut self.passive_waits));
         panels::crypto_pick::upkeep(self, &ctx);
         panels::viewer::upkeep(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]

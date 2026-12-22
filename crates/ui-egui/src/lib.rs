@@ -470,6 +470,8 @@ pub struct EffectcraftApp {
     pub(crate) viewer_tex: Option<ViewerTexture>,
     /// The frames the other (passive) Composition viewers show, by viewer id.
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
+    /// The frames the passive viewers drawn in this pass wait for ([`Frames::set_passive_waits`]).
+    pub(crate) passive_waits: Vec<FrameKey>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.
     pub(crate) viewer_native: Option<(egui::TextureId, FrameKey, Arc<effectcraft_gpu::DisplayFrame>)>,
     /// Dedicated binding for the last native frame actually shown by Video Preview.

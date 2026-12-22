@@ -122,6 +122,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: u32, rect: Rect) {
             let shown = app.passive_tex.get(&id).is_some_and(|(k, _)| *k == key) && same_display;
             let playing_elsewhere = app.ui.only_cache_active_comp && app.playback.playing && app.session.active_comp_id() != Some(cid);
             if !shown && !playing_elsewhere {
+                app.passive_waits.push(key);
                 app.request_frame(cid, frame, scale);
             }
             if let Some((key, img)) = app.frames.get_for_viewer(&key, app.passive_tex.get(&id).map(|(k, _)| k)) {
@@ -384,6 +385,54 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(256.0, 256.0))), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| show(app, ui, id, egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(128.0, 256.0))));
         output.textures_delta.clear();
+    }
+
+    /// #5141: in the browser every frame comes from one queue. A renderer that is free takes the
+    /// frame that a passive viewer on screen waits for before the active comp's idle caching. Once
+    /// a maximized panel hides the viewer, that frame can wait.
+    #[test]
+    fn a_passive_viewer_on_screen_gets_its_frame_before_idle_caching() {
+        use craft_behavior::dock::{Action, DockPlacement, DockSide};
+        /// Notes the comp and time of each frame it is asked for, and finishes none.
+        #[derive(Default)]
+        struct Asked(std::sync::Mutex<Vec<(ItemId, effectcraft_engine::time::Tick)>>);
+        impl crate::frames::RemoteFrames for Asked {
+            fn slots(&self) -> usize {
+                16
+            }
+            fn start(&self, job: crate::frames::RemoteJob, _: crate::frames::RemoteDone) {
+                self.0.lock().unwrap().push((job.comp, job.t));
+            }
+        }
+        for hidden in [false, true] {
+            let mut s = effectcraft_engine::Session::default();
+            let a = comp(&mut s, "A", "#ff0000");
+            let b = comp(&mut s, "B", "#0000ff");
+            s.open_comp(b);
+            let cached = s.project.comp(b).unwrap().frame_rate.tick_of(5);
+            let mut app = EffectcraftApp::new(s);
+            app.ui.cache_when_idle = false;
+            let asked = Arc::new(Asked::default());
+            app.frames.set_remote(Some(asked.clone()));
+            let builder = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless);
+            let mut h = builder.build_eframe(|_| app);
+            // The comps opened above come to the front first.
+            h.step();
+            let app = h.state_mut();
+            let id = add_viewer(app, 0);
+            app.ui.viewers.insert(id, Some(a.0));
+            app.apply_dock(Action::move_beside(panel(id), PanelKind::Composition, DockPlacement::Split(DockSide::End))).unwrap();
+            app.request_frame_background(b, 5, 1.0);
+            h.step();
+            if hidden {
+                h.state_mut().ui.maximized = Some(PanelKind::Composition);
+                h.step();
+            }
+            h.state().frames.dispatch_remote();
+            let asked = asked.0.lock().unwrap();
+            let at = |job| asked.iter().position(|j| *j == job).unwrap();
+            assert_eq!(at((a, Default::default())) > at((b, cached)), hidden, "hidden: {hidden}, asked for {asked:?}");
+        }
     }
 
     /// A passive viewer keeps the frame it shows: it is not rendered again every pass once the
