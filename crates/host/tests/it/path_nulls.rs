@@ -581,7 +581,13 @@ fn points_follow_nulls_says_when_a_group_could_not_be_checked() {
         if found {
             assert!(r.unwrap_err().to_string().contains("reads the path"), "{position}");
         } else {
-            assert!(r.unwrap()["warnings"][0].as_str().unwrap().contains("not every frame"), "{position}");
+            let rig = r.unwrap();
+            assert!(rig["warnings"][0].as_str().unwrap().contains("not every frame"), "{position}");
+            // It is a whole rig: the path follows its nulls.
+            let (first, at) = (ids(&rig["nulls"])[0], drawn(&s, l)[0]);
+            let to = [at[0] + 7.0, at[1] - 3.0];
+            s.execute("prop.set", json!({"layer": first, "path": "transform/position", "value": to})).unwrap();
+            assert!(near(drawn(&s, l)[0], to), "{position}: {:?}, not {to:?}", drawn(&s, l)[0]);
         }
     }
 }
