@@ -2940,6 +2940,7 @@ dependencies = [
  "cpal",
  "craft-automation",
  "craft-control",
+ "craft-host",
  "craft-nightly",
  "craft-platform",
  "craft-update",

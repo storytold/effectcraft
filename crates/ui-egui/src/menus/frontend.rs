@@ -9,7 +9,7 @@ const COPY_COMMANDS: &[&str] =
 /// for other applications (#1908), else a line naming what EffectCraft copied. The system
 /// clipboard must hold something: with nothing on it, the windowing layer sends no paste event
 /// for Ctrl+V. Paste in EffectCraft uses its own clipboard either way.
-fn clipboard_text(s: &effectcraft_engine::Session) -> String {
+pub(super) fn clipboard_text(s: &effectcraft_engine::Session) -> String {
     let st = &s.state;
     if let Some(text) = &st.keyframe_text {
         return text.clone();
@@ -65,6 +65,7 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     // win over what was just copied at the next Paste.
     if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() && (r.is_ok() || app.session.copies != copies) {
         ctx.copy_text(clipboard_text(&app.session));
+        app.clipboard_copy_frame = Some(ctx.cumulative_frame_nr());
     }
     if let Ok(result) = &r {
         app.report_import_errors(id, result);

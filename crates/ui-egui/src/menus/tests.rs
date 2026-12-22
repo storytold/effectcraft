@@ -1,16 +1,155 @@
 use super::*;
+use crate::ClipboardSvgOffer;
 
 #[test]
 fn paste_turns_the_native_svg_offer_into_a_shape_layer() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
     let ctx = egui::Context::default();
     crate::framework::install_headless(&ctx);
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
     app.ui.focused = PanelKind::Composition;
-    app.hooks.clipboard_svg =
-        Some(Box::new(|| Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#.into())));
-    let pasted = invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
-    assert!(pasted["layer"].as_u64().is_some());
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    let disabled_menu_key = crate::native_menu::state_key(&app);
+    app.hooks.clipboard_svg_offered = true;
+    assert!(menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert_ne!(crate::native_menu::state_key(&app), disabled_menu_key);
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |text, _| {
+        assert!(text.is_none());
+        receive.take()
+    }));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(String::new()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let undo = menu_items(&app).into_iter().find(|item| item.id == "edit.undo").unwrap();
+    assert!(undo.enabled);
+    assert_eq!(undo.label, "Cancel Paste");
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert!(invoke(&mut app, &ctx, "edit.paste", json!({})).is_err());
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    app.session.execute("edit.copy", json!({})).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { changed: true, ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    assert!(app.ui.status.contains("system clipboard changed"));
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    invoke(&mut app, &ctx, "edit.undo", json!({})).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_distinguishes_seek_from_preview_playback() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.5));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let before = app.session.time();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.75));
+    app.pending_svg_paste.as_mut().unwrap().advance_preview_time(before, app.session.time());
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_tries_svg_text_and_respects_a_copy_in_the_same_frame() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    let native_reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = native_reads.clone();
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| {
+        seen.set(seen.get() + 1);
+        None
+    }));
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let ctx = ui.ctx();
+        invoke(&mut app, ctx, "edit.copy", json!({})).unwrap();
+        ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+        invoke(&mut app, ctx, "edit.paste", json!({})).unwrap();
+    });
+    output.textures_delta.clear();
+    assert_eq!(native_reads.get(), 0);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 2);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+}
+
+#[test]
+fn image_paste_can_find_native_svg_without_pasting_the_internal_clipboard() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    app.ui.start_screen = false;
+    assert!(chord_matches(&app.session, "edit.paste", egui::Key::V, egui::Modifiers::COMMAND));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    for native_offer in [
+        ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() },
+        ClipboardSvgOffer::default(),
+        ClipboardSvgOffer { error: Some("SVG exceeds the clipboard limit".into()), ..Default::default() },
+    ] {
+        let image = std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE));
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut receive = Some(receive);
+        app.hooks.clipboard_svg = Some(Box::new(move |_, bitmap| {
+            assert!(bitmap.is_some());
+            receive.take()
+        }));
+        app.forwarded.clips.push(egui::Event::PasteImage(image));
+        ctx.run_ui(Default::default(), |ui| handle_shortcuts(&mut app, ui.ctx())).textures_delta.clear();
+        assert!(app.pending_svg_paste.is_some(), "bitmap paste should request SVG: {}", app.ui.status);
+        send.send(native_offer).unwrap();
+        clipboard::poll(&mut app, &ctx);
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+        app.session.execute("edit.copy", json!({})).unwrap();
+    }
+    assert_eq!(app.ui.status, "SVG exceeds the clipboard limit");
 }
 
 /// #882: at 125 % / 150 % display scaling Zoom In reaches 100 % (one comp pixel per screen

@@ -392,6 +392,8 @@ pub fn state_key(app: &EffectcraftApp) -> u64 {
     s.state.selected_vertices.len().hash(&mut h);
     s.state.clipboard.len().hash(&mut h);
     s.state.key_clipboard.len().hash(&mut h);
+    app.hooks.clipboard_svg_offered.hash(&mut h);
+    crate::menus::clipboard::pending_for_history(app).hash(&mut h);
     (s.history.undo.len(), s.history.redo.len()).hash(&mut h);
     s.journal.len().hash(&mut h);
     s.journal.last().map(|j| &j.0).hash(&mut h);

@@ -13,6 +13,7 @@ use crate::state::{Resolution, Tool};
 use effectcraft_engine::menus::{MenuEntry, MenuNode};
 
 mod bar;
+pub(crate) mod clipboard;
 mod commands;
 mod entries;
 mod frontend;
