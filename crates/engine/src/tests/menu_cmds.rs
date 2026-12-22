@@ -2534,6 +2534,11 @@ fn a_copied_shape_path_pastes_into_the_selected_mask() {
     s.execute("prop.select", json!({"layer": solid, "prop": mask})).unwrap();
     assert!(s.execute("edit.paste", json!({})).is_err());
     assert_eq!(path_of(&group(&s, solid, mask)), before);
+    // A copied mask is no path for it: it still pastes as a new one.
+    s.execute("edit.copy", json!({})).unwrap();
+    s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(layer(&s, solid).masks().unwrap().groups().count(), 2);
+    assert_eq!(path_of(&group(&s, solid, mask)), before);
 }
 
 #[test]

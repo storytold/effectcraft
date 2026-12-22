@@ -11,7 +11,7 @@ use crate::theme::Tokens;
 use crate::widgets;
 use crate::{Dialog, EffectcraftApp};
 use effectcraft_color::BlendMode;
-use effectcraft_engine::commands::shape_tool::{PaintKind, ToolPaint, mask_target, selected_mask_layer};
+use effectcraft_engine::commands::shape_tool::{PaintKind, ToolPaint, mask_target};
 use effectcraft_engine::geom::vec2 as gv2;
 use effectcraft_engine::project::{LayerId, LayerSource, PropGroup};
 use effectcraft_engine::viewer as vw;
@@ -590,10 +590,9 @@ fn picker_id(key: &str) -> egui::Id {
     egui::Id::unique(("tool-pick", key))
 }
 
-/// Whether the tools draw masks on a selected shape layer: Tool Creates Mask, or masks selected in
-/// the Timeline.
+/// Whether the shape tools would draw a mask now.
 fn creates_mask(app: &EffectcraftApp) -> bool {
-    app.session.state.shape_tool.creates_mask || app.session.active_comp().is_some_and(|c| selected_mask_layer(&app.session, c).is_some())
+    app.session.active_comp().is_some_and(|c| mask_target(&app.session, c).is_some())
 }
 
 /// Tool Creates Shape / Tool Creates Mask: with a shape layer selected, whether the shape tools
@@ -605,6 +604,8 @@ fn creates_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: 
         let on = creates_mask(app) == mask;
         if widgets::icon_button(ui, r, icon, on, &t, egui::Id::unique(("tool-creates", key))).on_hover_text(tip).clicked() {
             tool_options(app, json!({"createsMask": mask}));
+            // The Pen's path in progress is of the other kind: the next click starts a new one.
+            ui.data_mut(|d| d.remove::<(LayerId, u64)>(crate::panels::viewer::pen_id()));
         }
         app.auto.add(&format!("header.{key}"), r, tip);
         x += 28.0;

@@ -180,7 +180,7 @@ pub(super) enum Gesture {
 }
 
 /// Pen tool path in progress: (layer, mask uid).
-pub(super) fn pen_id() -> egui::Id {
+pub(crate) fn pen_id() -> egui::Id {
     egui::Id::unique("viewer-pen")
 }
 

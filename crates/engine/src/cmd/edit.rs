@@ -555,7 +555,7 @@ fn paste_into_path(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     }
     let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
     let t = s.time();
-    let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
+    let ctx = effectcraft_render::EvalCtx { expr: s.expr.as_deref(), ..effectcraft_render::EvalCtx::new(&s.project, cid, comp, t) };
     // (layer, the mask or shape path group, its path property, the new path)
     let mut plan: Vec<(LayerId, Uid, Uid, ShapePath)> = vec![];
     for (lid, uid) in &s.state.selected_props {
@@ -566,14 +566,14 @@ fn paste_into_path(s: &mut Session, p: &Value) -> Result<Option<Value>> {
             GroupKind::Mask { locked, .. } => Some(locked),
             _ => None,
         };
-        if mask_locked == Some(true) {
-            return Err(super::bad("edit.paste", "the mask is locked (Layer ▸ Mask ▸ Locked)"));
-        }
         let path = match (s.state.value_clipboard.as_slice(), s.state.contents_clipboard.as_slice()) {
             ([(_, KV::Path(path))], _) => Some(path.clone()),
             (_, [item]) if mask_locked.is_some() => super::paths::item_path(&ctx, l, item),
             _ => None,
         };
+        if path.is_some() && mask_locked == Some(true) {
+            return Err(super::bad("edit.paste", "the mask is locked (Layer ▸ Mask ▸ Locked)"));
+        }
         if let Some(path) = path.filter(|_| !plan.iter().any(|(_, _, u, _)| *u == target.uid)) {
             plan.push((*lid, owner.uid, target.uid, path));
         }

@@ -954,12 +954,16 @@ fn a_selected_mask_makes_the_tools_draw_masks_on_a_shape_layer() {
     let at = screen(&h, [420.0, 300.0]);
     click(&mut h, at);
     assert_eq!(count(&h), (layers, masks + 2, shapes), "the Pen starts a mask");
-    h.state_mut().ui.tool = Tool::Ellipse;
-    h.run_steps(2);
     let shape = rect(&h, "header.createsShape").center();
     click(&mut h, shape);
+    assert!(h.state().session.state.selected_vertices.is_empty(), "the mask's point is no longer selected");
+    let next = screen(&h, [500.0, 100.0]);
+    click(&mut h, next);
+    assert_eq!(count(&h), (layers, masks + 2, shapes + 1), "the Pen leaves its mask and starts a shape");
+    h.state_mut().ui.tool = Tool::Ellipse;
+    h.run_steps(2);
     drag(&mut h, a, b);
-    assert_eq!(count(&h), (layers, masks + 2, shapes + 1), "Tool Creates Shape draws shapes again");
+    assert_eq!(count(&h), (layers, masks + 2, shapes + 2), "the Ellipse tool draws shapes again");
 }
 
 // ---- the shape tools' drag ghost
