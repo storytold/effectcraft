@@ -302,10 +302,33 @@ fn a_new_ease_on_a_fixed_key_moves_its_roving_keys() {
     let comp = s.active_comp_id().unwrap();
     s.execute("comp.new", json!({"name": "Other"})).unwrap();
     s.execute("keys.setEase", json!({"comp": comp.0, "layer": l, "path": "transform/position", "time": 0.0, "side": "out", "influence": 20})).unwrap();
+    assert!(s.state.comp_selections[&comp].keys[0].time < after);
+    assert!(s.undo());
+    // Undo before reopening the composition must not leave a selection at a missing time.
+    assert_eq!(s.state.comp_selections[&comp].keys[0].time, after);
+    assert!(s.redo());
     s.execute("comp.open", json!({"comp": comp.0})).unwrap();
     let back = prop(&s, l, "transform/position").keys[1].time;
     assert!(back < after);
     assert_eq!(s.state.selected_keys[0].time, back);
+}
+
+#[test]
+fn editing_a_muted_endpoint_does_not_move_the_last_active_key() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/position", &[(0.0, json!([0, 0])), (0.3, json!([300, 0])), (2.0, json!([400, 0]))]);
+    select_prop_keys(&mut s, l, "transform/position");
+    s.execute("keys.easyEase", json!({})).unwrap();
+    let uid = prop(&s, l, "transform/position").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.3}]})).unwrap();
+    s.execute("keys.interpolation", json!({"roving": true})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(l)).unwrap();
+    let keys = &mut layer.props.find_mut(uid).unwrap().keys;
+    keys[2].muted = true;
+    let before = keys[1].time;
+    s.execute("keys.setEase", json!({"layer": l, "path": "transform/position", "time": 2.0, "side": "in", "influence": 80})).unwrap();
+    assert_eq!(prop(&s, l, "transform/position").keys[1].time, before);
 }
 
 /// Without a motion path there is no run to ease: an ease set on a roving key itself stays.

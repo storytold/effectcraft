@@ -438,9 +438,13 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
             k.in_interp = Interp::Bezier;
             k.out_interp = Interp::Bezier;
         }
+        // Muted keys do not participate in playback. Editing one must leave the active keys in place.
+        if !spatial || k.muted {
+            return Ok(Value::Null);
+        }
         // On a motion path the roving keys beside this one follow its ease; the selection follows them.
         let old: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
-        if spatial && retime_roving(&mut pr.keys, true) {
+        if retime_roving(&mut pr.keys, true) {
             let selected = super::prop::comp_key_selection(st, cid).into_iter().flatten();
             for r in selected.filter(|r| r.layer == lid && r.prop == uid) {
                 if let Some(k) = old.binary_search(&r.time).ok().and_then(|i| pr.keys.get(i)) {
