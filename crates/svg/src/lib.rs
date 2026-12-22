@@ -533,6 +533,7 @@ impl<'a, 'i> Parser<'a, 'i> {
         let resolved = doc_style::cascade(n, &self.css, &mut st.base, self.vw, self.vh, |work| self.charge_css(work));
         if self.has_text {
             self.cascade_font(n, &mut st.font);
+            self.cascade_stroke(n, st);
         }
         resolved
     }

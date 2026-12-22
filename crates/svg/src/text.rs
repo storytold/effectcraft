@@ -217,6 +217,13 @@ struct Span {
     path: BezPath,
 }
 
+impl Span {
+    /// Whether one glyph can stand for letters of both.
+    fn looks_like(&self, other: &Span) -> bool {
+        Rc::ptr_eq(&self.style, &other.style) || self.opacity == other.opacity && self.style.base == other.style.base
+    }
+}
+
 /// The text of a `<text>` element after white space is collapsed.
 struct Gathered {
     chars: Vec<Char>,
@@ -349,6 +356,27 @@ impl<'a, 'i> Parser<'a, 'i> {
             let Some(v) = d.get(*property).and_then(|v| v.split_whitespace().next()).filter(|v| *v != "inherit") else { continue };
             let bit = 1 << i;
             if PLAIN.iter().any(|plain| plain.eq_ignore_ascii_case(v)) { font.unsupported &= !bit } else { font.unsupported |= bit }
+        }
+    }
+
+    /// Resolve an element's stroke lengths again if [`doc_style::cascade`] took the wrong size for
+    /// their `em`: it reads neither the `font` shorthand nor every way to write a `font-size`.
+    pub(crate) fn cascade_stroke(&self, n: roxmltree::Node, st: &mut Style) {
+        let size = st.font.size;
+        if st.base.font_size == size {
+            return;
+        }
+        st.base.font_size = size;
+        let d = doc_style::declared(n, &self.css, |_| self.css_work.get() <= MAX_CSS_WORK);
+        let length = |v: &str| self.length(v, 'o', size);
+        if let Some(v) = d.get("stroke-width").and_then(|v| length(v)) {
+            st.base.stroke_width = v.max(0.0);
+        }
+        if let Some(v) = d.get("stroke-dashoffset").and_then(|v| length(v)) {
+            st.base.dash_offset = v;
+        }
+        if let (Some(v), Some(dash)) = (d.get("stroke-dasharray"), &mut st.base.dash) {
+            *dash = v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(length).collect();
         }
     }
 
@@ -604,7 +632,28 @@ impl<'a, 'i> Parser<'a, 'i> {
         if apart {
             runs.iter_mut().for_each(|(_, style)| style.ligatures = false);
         }
-        let layout = layout_rich_uncached(&text, &runs, &[ParagraphStyle { rtl: Some(rtl), ..Default::default() }]);
+        let lay_out = |runs: &[_]| {
+            let layout = layout_rich_uncached(&text, runs, &[ParagraphStyle { rtl: Some(rtl), ..Default::default() }]);
+            // A cluster stands for the characters up to the next one.
+            let mut clusters: Vec<usize> = layout.glyphs.iter().map(|g| g.cluster).collect();
+            clusters.sort_unstable();
+            clusters.dedup();
+            (layout, clusters)
+        };
+        let (mut layout, mut clusters) = lay_out(&runs);
+        // Letters that look different can't share the one glyph of a ligature.
+        let shared = |(pair, (start, _)): (&[Char], &(usize, Vec2))| {
+            let [a, b] = pair else { return false };
+            let look = spans.get(a.span).zip(spans.get(b.span));
+            clusters.binary_search(start).is_err() && look.is_some_and(|(a, b)| !a.looks_like(b))
+        };
+        if runs.iter().any(|(_, style)| style.ligatures) && chars.windows(2).zip(starts.iter().skip(1)).any(shared) {
+            if !self.charge_text(chars.len().saturating_mul(CHAR_WORK)) {
+                return None;
+            }
+            runs.iter_mut().for_each(|(_, style)| style.ligatures = false);
+            (layout, clusters) = lay_out(&runs);
+        }
         self.fonts.add(runs.iter().map(|(_, style)| (style.family.as_str(), style.style.as_str())), &layout);
         let Some(line) = layout.lines.first() else {
             // The text engine refuses a text this long: refuse the import, don't lose the text.
@@ -612,10 +661,6 @@ impl<'a, 'i> Parser<'a, 'i> {
             return None;
         };
         let (left, right) = line.cells.iter().fold((0.0f32, 0.0f32), |(l, r), c| (l.min(c.1), r.max(c.2)));
-        // A cluster stands for the characters up to the next one.
-        let mut clusters: Vec<usize> = layout.glyphs.iter().map(|g| g.cluster).collect();
-        clusters.sort_unstable();
-        clusters.dedup();
         let cell = |cluster: usize| {
             let next = clusters.get(clusters.partition_point(|c| *c <= cluster)).copied().unwrap_or(text.len());
             let at = |byte: usize| line.cells.partition_point(|c| c.0 < byte);

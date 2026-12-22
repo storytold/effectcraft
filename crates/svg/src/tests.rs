@@ -1593,6 +1593,26 @@ fn letters_kern_and_join_across_elements_in_the_same_font() {
         let set = |text: &str| ink(&format!(r#"<text y="50" font-family="serif">{text}</text>"#));
         assert!(close(set(whole), set(parts)), "{whole}: {:?} {:?}", set(whole), set(parts));
     }
+    let joined = text_doc(r#"<text y="50" font-family="serif">f<tspan>f</tspan><tspan>i</tspan></text>"#);
+    assert_eq!(joined.flatten().len(), 1, "one glyph stands for the three letters");
+}
+
+#[test]
+fn letters_that_look_different_do_not_share_a_ligature() {
+    // (the serif font joins `ffi`)
+    let d = text_doc(r##"<text y="50" font-family="serif">f<tspan fill="#ff0000">fi</tspan></text>"##);
+    let fills: Vec<_> = d.flatten().iter().map(|(_, _, s)| s.fill.clone()).collect();
+    assert_eq!(fills, [Some(Paint::Color([0.0; 3])), Some(Paint::Color([1.0, 0.0, 0.0]))]);
+    let shown = text_doc(r#"<text y="50" font-family="serif" visibility="hidden">f<tspan visibility="visible">fi</tspan></text>"#);
+    assert_eq!(inks(&shown).len(), 1, "the hidden letter doesn't take the others along");
+}
+
+#[test]
+fn stroke_lengths_in_em_follow_the_font_shorthand() {
+    let d =
+        text_doc(r#"<text style="font: 100px serif; stroke: red; stroke-width: 0.5em; stroke-dasharray: 1em, 0.25em; stroke-dashoffset: 0.125em">a</text>"#);
+    let stroke = d.flatten()[0].2.stroke.clone().unwrap();
+    assert_eq!((stroke.width, stroke.dash), (50.0, Some((vec![100.0, 25.0], 12.5))));
 }
 
 #[test]
