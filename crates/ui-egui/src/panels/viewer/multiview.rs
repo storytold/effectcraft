@@ -261,10 +261,10 @@ fn before_gizmo(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerM
     let shown_ids = std::mem::take(&mut app.auto);
     let selected = app.session.state.selected_layers.clone();
     let sel_vertices = app.session.state.selected_vertices.clone();
-    let (mut keys, mut frames, mut vertices, mut marks, mut paths) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut keys, mut vertices, mut marks, mut paths) = (vec![], vec![], vec![], vec![]);
     let (mut boxes, mut editing, mut lights) = (vec![], vec![], vec![]);
     for l in ectx.comp.layers.iter().filter(|l| selected.contains(&l.id) && l.is_active_at(ectx.time) && (l.switches.video || l.source.is_av())) {
-        ov::motion_path(app, painter, map, ectx, l, Color32::WHITE, &mut keys, &mut frames);
+        ov::motion_path(app, painter, map, ectx, l, Color32::WHITE, &mut keys, None);
         if app.ui.viewer.show_masks {
             ov::draw_paths(app, painter, map, ectx, l, Color32::WHITE, &sel_vertices, None, None, &mut vertices, &mut marks, &mut paths);
         }

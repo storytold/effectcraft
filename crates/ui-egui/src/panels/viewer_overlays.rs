@@ -400,7 +400,8 @@ fn project_path_guide(keys: &[Tick], parents: &[Mat3], t: Tick, position: Vec2) 
 }
 
 /// Draw the position motion path of a selected 2D layer: frame dots along the path, keyframe
-/// squares (filled when selected) and spatial Bezier tangent handles. Works through parents.
+/// squares (filled when selected) and spatial Bezier tangent handles. Works through parents. Without
+/// `frames` only what the keyframes and tangents take presses on is laid out, not the line between them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn motion_path(
     app: &mut EffectcraftApp,
@@ -410,7 +411,7 @@ pub(crate) fn motion_path(
     l: &Layer,
     col: Color32,
     hits: &mut Vec<KeyHit>,
-    frames: &mut Vec<PathFrame>,
+    frames: Option<&mut Vec<PathFrame>>,
 ) {
     let Some(tr) = l.transform() else { return };
     let Some(pos) = tr.get("position") else { return };
@@ -460,20 +461,22 @@ pub(crate) fn motion_path(
         };
         to_screen(projected)
     };
-    let fd = ectx.comp.frame_duration();
-    let mut pts = vec![];
-    let mut lt = lt0;
-    while lt <= lt1 && pts.len() < 20_000 {
-        let q = guide_at(lt);
-        frames.push(PathFrame { layer: l.id, prop, time: lt, pos: q, axes: frame_axes });
-        pts.push(q);
-        lt += fd;
-    }
-    pts.push(guide_at(lt1));
-    let faint = col.gamma_multiply(0.8);
-    painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, faint)));
-    for q in &pts {
-        painter.circle_filled(*q, 1.2, faint);
+    if let Some(frames) = frames {
+        let fd = ectx.comp.frame_duration();
+        let mut pts = vec![];
+        let mut lt = lt0;
+        while lt <= lt1 && pts.len() < 20_000 {
+            let q = guide_at(lt);
+            frames.push(PathFrame { layer: l.id, prop, time: lt, pos: q, axes: frame_axes });
+            pts.push(q);
+            lt += fd;
+        }
+        pts.push(guide_at(lt1));
+        let faint = col.gamma_multiply(0.8);
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, faint)));
+        for q in &pts {
+            painter.circle_filled(*q, 1.2, faint);
+        }
     }
     let sel = &app.session.state.selected_keys;
     for (i, kt) in key_times.iter().enumerate() {

@@ -743,7 +743,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 ov::motion_path_3d(app, &painter, &map, ectx, l, col, &cam_state(ectx));
             } else {
                 // In 2D the projected keys and spatial tangents can also be dragged.
-                ov::motion_path(app, &painter, &map, ectx, l, col, &mut key_hits, &mut motion_frames);
+                ov::motion_path(app, &painter, &map, ectx, l, col, &mut key_hits, Some(&mut motion_frames));
             }
             // Masks and shape paths.
             if app.ui.viewer.show_masks {
@@ -861,13 +861,19 @@ impl BeforeGizmo {
                     || self.keys.iter().any(|h| h.pos.distance(q) < 6.0)
                     || vt::guide_at(app, comp, map, q).is_some()
                     || super::tracker::hit_at(&self.tracks, q).is_some()
-                    || self.vertices.iter().any(|h| h.pos.distance(q) < vertex_grab_radius(q, self.boxes.iter().copied()))))
+                    || {
+                        let reach = vertex_grab_radius(q, self.boxes.iter().copied());
+                        self.vertices.iter().any(|h| h.pos.distance(q) < reach)
+                    }))
     }
 }
 
 /// Register the automation ids of the active pane's gizmo parts, once everything a press takes before
 /// them is laid out.
 fn register_gizmo(app: &mut EffectcraftApp, v: &Vw<'_>) {
+    if v.gizmo_hits.is_empty() {
+        return;
+    }
     let arrows: Vec<[Pos2; 2]> = v.axis_hits.iter().map(|h| h.1).collect();
     let before = BeforeGizmo {
         lights: v.light_handles.clone(),
