@@ -195,6 +195,9 @@ impl Mesh {
     }
 }
 
+/// The most dabs one stroke segment lays (a huge segment spaces them wider than r/4).
+const MAX_SEGMENT_DABS: usize = 4096;
+
 /// Replay strokes into a displacement mesh over a `w`×`h` layer. `frozen(x, y)` reports
 /// mask-frozen points (Freeze Area Mask).
 pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f64, f64) -> bool + Sync)) -> Mesh {
@@ -209,7 +212,9 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
     for (si, s) in strokes.iter().enumerate() {
         let r = (s.size * 0.5).max(1.0);
         let pr = (s.pressure / 100.0).clamp(0.0, 1.0);
-        // Dabs every r/4 along the stroke; each dab knows the local motion of the brush.
+        let tool = LIQUIFY_TOOLS[s.tool];
+        // Dabs every r/4 along the stroke (at most MAX_SEGMENT_DABS per segment); each dab knows
+        // the local motion of the brush, at most r.
         let mut dabs: Vec<([f64; 2], [f64; 2])> = vec![];
         if s.points.len() == 1 {
             dabs.push((s.points[0], [0.0; 2]));
@@ -217,16 +222,22 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
         for seg in s.points.windows(2) {
             let (a, b) = (seg[0], seg[1]);
             let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-            let n = ((len / (r * 0.25)).ceil() as usize).max(1);
+            if !len.is_finite() {
+                continue;
+            }
+            let n = ((len / (r * 0.25)).ceil() as usize).clamp(1, MAX_SEGMENT_DABS);
             let step = [(b[0] - a[0]) / n as f64, (b[1] - a[1]) / n as f64];
+            let sl = len / n as f64;
+            let mv = if sl > r { [step[0] * r / sl, step[1] * r / sl] } else { step };
             for k in 1..=n {
-                dabs.push(([a[0] + step[0] * k as f64, a[1] + step[1] * k as f64], step));
+                dabs.push(([a[0] + step[0] * k as f64, a[1] + step[1] * k as f64], mv));
             }
         }
         for (di, (c, mv)) in dabs.iter().enumerate() {
             let (gx0, gx1) = (((c[0] - r) / cell).floor().max(0.0) as usize, (((c[0] + r) / cell).ceil() as usize).min(m.nx - 1));
             let (gy0, gy1) = (((c[1] - r) / cell).floor().max(0.0) as usize, (((c[1] + r) / cell).ceil() as usize).min(m.ny - 1));
-            let prev = m.d.clone();
+            // Only Clone reads the mesh as it was before this dab.
+            let prev = if tool == "clone" { m.d.clone() } else { Vec::new() };
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
                     let (x, y) = (gx as f64 * cell, gy as f64 * cell);
@@ -241,7 +252,6 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
                         let t = 1.0 - dist / r;
                         t * t * (3.0 - 2.0 * t)
                     };
-                    let tool = LIQUIFY_TOOLS[s.tool];
                     if tool == "freeze" || tool == "thaw" {
                         let v = pr * fall;
                         m.freeze[i] = if tool == "freeze" { m.freeze[i].max(v) } else { (m.freeze[i] - v).max(0.0) };
@@ -711,6 +721,18 @@ mod tests {
             let m = build_mesh(&[s.clone(), st], 64.0, 64.0, &|_, _| false);
             assert!(m.d.iter().all(|d| d[0].is_finite() && d[1].is_finite()), "{}", LIQUIFY_TOOLS[t]);
         }
+    }
+
+    #[test]
+    fn liquify_huge_segment_is_bounded() {
+        // A drag far off the layer (or a hostile mesh line) neither lays ~10⁸ dabs nor throws
+        // the mesh by the segment's length; a non-finite point is skipped.
+        let points = vec![[-1e9, 32.0], [32.0, 32.0], [1e9, 32.0]];
+        let s = LiquifyStroke { tool: 0, size: 30.0, pressure: 100.0, jitter: 70.0, clone_offset: [0.0, 0.0], points };
+        let bad = LiquifyStroke { points: vec![[32.0, 32.0], [f64::NAN, 32.0], [f64::INFINITY, 0.0]], ..s.clone() };
+        let m = build_mesh(&[s.clone(), bad], 64.0, 64.0, &|_, _| false);
+        assert!(m.d.iter().any(|d| d[0] != 0.0), "the dab landing on the layer still warps");
+        assert!(m.d.iter().all(|d| d[0].is_finite() && d[1].is_finite() && d[0].abs() <= s.size && d[1].abs() <= s.size));
     }
 
     /// A textured frame panning right at 3 px per frame, captured with a rolling shutter: row
