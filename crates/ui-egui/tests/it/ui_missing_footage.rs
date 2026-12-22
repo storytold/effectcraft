@@ -3,33 +3,87 @@
 //! button, and the window closes; nothing in the project changes.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use effectcraft_engine::Session;
-use effectcraft_engine::project::{Footage, FootageKind};
-use effectcraft_ui_egui::{Dialog, EffectcraftApp};
-use egui::{Event, Key, Modifiers, PointerButton, Rect, pos2};
+use effectcraft_engine::project::{Footage, FootageKind, ItemKind};
+use effectcraft_engine::{FsServices, Services, Session};
+use effectcraft_ui_egui::{Dialog, DialogDone, EffectcraftApp};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
-struct Probe;
+/// Waits, off the interface thread, while `held` (30 s at most, so a failed test ends).
+fn wait_while(held: &AtomicBool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while held.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Reads every file as a 64 x 32 still, once it is not `held`.
+#[derive(Default)]
+struct Probe {
+    held: Arc<AtomicBool>,
+}
 impl effectcraft_engine::Importer for Probe {
     fn probe(&self, path: &str) -> Result<Footage, String> {
+        wait_while(&self.held);
         Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
     }
 }
 
+/// The disk, whose answer to "is the file there" can be held back from the background threads (a
+/// share that does not answer) and which remembers what the interface thread asked it.
+struct Disk {
+    interface: std::thread::ThreadId,
+    held: AtomicBool,
+    asked_by_interface: Mutex<Vec<String>>,
+}
+impl Disk {
+    fn new(held: bool) -> Arc<Self> {
+        Arc::new(Self { interface: std::thread::current().id(), held: AtomicBool::new(held), asked_by_interface: Mutex::default() })
+    }
+    fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
+    }
+}
+impl Services for Disk {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        FsServices.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        FsServices.write_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        if std::thread::current().id() == self.interface {
+            self.asked_by_interface.lock().unwrap().push(path.to_string());
+        } else {
+            wait_while(&self.held);
+        }
+        FsServices.exists(path)
+    }
+}
+
 /// `<root>/Media/plate.png` used by a saved `<root>/p.ecproj`; the media folder is then moved away ("unplugged").
-/// The folder goes away when the returned guard drops.
+/// The composition holds a null layer. The folder goes away when the returned guard drops.
 fn unplugged() -> (tempfile::TempDir, String) {
+    unplugged_with(|_, _| {})
+}
+
+/// [`unplugged`], with `more` done to the project before it is saved.
+fn unplugged_with(more: impl Fn(&mut Session, &Path)) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("Media")).unwrap();
     let plate = root.join("Media").join("plate.png");
     std::fs::write(&plate, b"not decoded here").unwrap();
-    let mut s = Session { importer: Some(Arc::new(Probe)), ..Default::default() };
+    let mut s = Session { importer: Some(Arc::new(Probe::default())), ..Default::default() };
     s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 4})).unwrap();
+    s.execute("layer.newNull", json!({})).unwrap();
     s.execute("file.import", json!({"paths": [plate.to_string_lossy()]})).unwrap();
+    more(&mut s, root);
     let path = root.join("p.ecproj").to_string_lossy().into_owned();
     s.execute("file.saveAs", json!({"path": path})).unwrap();
     drop(s);
@@ -43,7 +97,17 @@ fn plug_back(root: &Path) {
 
 /// The desktop app opening `path`: the footage check runs in the background, as after File ▸ Open.
 fn open(path: &str) -> Harness<'static, EffectcraftApp> {
-    let mut s = Session { importer: Some(Arc::new(Probe)), check_footage_on_open: true, ..Default::default() };
+    open_with(path, Session::default())
+}
+
+/// [`open`] reading the files through `disk`.
+fn open_on(path: &str, disk: &Arc<Disk>) -> Harness<'static, EffectcraftApp> {
+    open_with(path, Session { services: disk.clone(), ..Default::default() })
+}
+
+fn open_with(path: &str, mut s: Session) -> Harness<'static, EffectcraftApp> {
+    s.importer.get_or_insert_with(|| Arc::new(Probe::default()));
+    s.check_footage_on_open = true;
     s.execute("file.open", json!({"path": path})).unwrap();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))
@@ -79,15 +143,23 @@ fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> Rect {
     Rect::from_min_size(pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3]))
 }
 
+fn button(h: &mut Harness<'_, EffectcraftApp>, pos: Pos2, pressed: bool) {
+    h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    h.step();
+}
+
 fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
     let p = rect(h, id).center();
     h.input_mut().events.push(Event::PointerMoved(p));
     h.step();
     for pressed in [true, false] {
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
+        button(h, p, pressed);
     }
     h.run_steps(3);
+}
+
+fn searching(h: &Harness<'_, EffectcraftApp>) -> bool {
+    h.state().session.tasks.iter().any(|t| t.kind == "relink")
 }
 
 fn missing(h: &Harness<'_, EffectcraftApp>) -> usize {
@@ -106,11 +178,11 @@ fn the_window_lists_missing_footage_on_open_and_reload_brings_it_back() {
         assert!(h.state().auto.find(id).is_some(), "{id} is shown");
     }
     click(&mut h, "dialog.missingFootage.reload");
+    assert!(wait_for(&mut h, 10, |h| h.state().ui.status.contains("still not where")), "Reload looked and says so: {}", h.state().ui.status);
     assert!(showing(&h), "nothing is back yet: the window stays");
     plug_back(root);
     click(&mut h, "dialog.missingFootage.reload");
-    h.run_steps(2);
-    assert!(!showing(&h), "every file is back: the window closed");
+    assert!(wait_for(&mut h, 10, |h| !showing(h)), "every file is back: the window closed");
     assert_eq!(missing(&h), 0);
     assert!(h.state().ui.status.contains("online"), "the status line says so: {}", h.state().ui.status);
     assert!(!h.state().session.is_dirty(), "the project did not change");
@@ -145,17 +217,25 @@ fn closed_with_escape_it_stays_closed_and_a_complete_project_opens_none() {
     assert!(!showing(&h), "nothing missing: no window");
 }
 
-/// A project opened over another one's window gets a window of its own, once its check is done; closed, that one
-/// stays closed.
+/// A project opened over another one's window closes that window without a word and gets one of its own, once its
+/// check is done; closed, that one stays closed.
 #[test]
 fn a_project_opened_over_the_window_gets_its_own_and_closed_it_stays_closed() {
     let (_first, first) = unplugged();
     let (_second, second) = unplugged();
-    let mut h = open(&first);
+    let disk = Disk::new(false);
+    let mut h = open_on(&first, &disk);
     assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    disk.hold(true);
+    h.state_mut().ui.status.clear();
     h.state_mut().session.execute("file.open", json!({"path": second})).unwrap();
-    h.run_steps(2);
-    assert!(wait_for(&mut h, 10, |h| checked(h) && showing(h)), "the second project's window opened after its check");
+    h.run_steps(5);
+    assert!(!checked(&h), "setup: the second project's check is still running");
+    assert!(!showing(&h), "the first project's window closed");
+    assert!(!h.state().ui.status.contains("online"), "nothing came back: {}", h.state().ui.status);
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, showing), "the second project's window opened after its check");
+    assert!(!h.state().ui.status.contains("online"), "nothing came back: {}", h.state().ui.status);
     h.key_press(Key::Escape);
     h.run_steps(3);
     assert!(!showing(&h), "Escape closed it");
@@ -171,18 +251,224 @@ fn a_find_that_finds_nothing_brings_the_window_back() {
     let mut h = open(&path);
     assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
     // cancelled
-    h.state_mut().hooks.pick_folder = Some(Box::new(|| None::<String>));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    h.state_mut().hooks.pick_folder = Some(Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        None::<String>
+    }));
     click(&mut h, "dialog.missingFootage.find");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the button asked for a folder");
     assert!(wait_for(&mut h, 10, showing), "a cancelled folder dialog brings the window back");
     // a folder with none of the missing files
     let empty = dir.path().join("Empty");
     std::fs::create_dir_all(&empty).unwrap();
     let folder = empty.to_string_lossy().into_owned();
-    h.state_mut().hooks.pick_folder = Some(Box::new(move || Some(folder.clone())));
+    let count = asked.clone();
+    h.state_mut().hooks.pick_folder = Some(Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(folder.clone())
+    }));
     click(&mut h, "dialog.missingFootage.find");
-    assert!(wait_for(&mut h, 10, |h| showing(h) && !h.state().session.tasks.iter().any(|t| t.kind == "relink")), "a folder without the files brings it back");
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "and asked again");
+    assert!(wait_for(&mut h, 10, |h| showing(h) && !searching(h)), "a folder without the files brings it back");
     assert_eq!(h.state().auto.query("dialog.missingFootage.item.").len(), 1, "with the file still listed");
     click(&mut h, "dialog.missingFootage.close");
     h.run_steps(20);
     assert!(!showing(&h), "Close dismisses it for good");
+}
+
+/// Find in Folder… with the folder that holds the file: the window stays away while the search runs and after it,
+/// and the item uses the file found.
+#[test]
+fn a_find_that_finds_the_file_relinks_it_and_the_window_stays_closed() {
+    let (dir, path) = unplugged();
+    let held = Arc::new(AtomicBool::new(false));
+    let mut h = open_with(&path, Session { importer: Some(Arc::new(Probe { held: held.clone() })), ..Default::default() });
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    let folder = dir.path().join("Away").to_string_lossy().into_owned();
+    h.state_mut().hooks.pick_folder = Some(Box::new(move || Some(folder.clone())));
+    held.store(true, Ordering::SeqCst);
+    click(&mut h, "dialog.missingFootage.find");
+    h.run_steps(5);
+    assert!(searching(&h), "setup: the search is still running");
+    assert!(!showing(&h), "no window while the search runs");
+    held.store(false, Ordering::SeqCst);
+    assert!(wait_for(&mut h, 10, |h| !searching(h)), "the search ended");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 0);
+    let found = h.state().session.project.items.values().any(|i| matches!(&i.kind, ItemKind::Footage(f) if Path::new(&f.path).ends_with("Away/plate.png")));
+    assert!(found, "the item uses the file in the folder");
+    assert!(!showing(&h), "nothing is missing: the window stays closed");
+}
+
+/// The desktop app's folder dialog answers on a later frame: no window behind it until then.
+#[test]
+fn the_window_waits_for_the_folder_dialog_to_be_answered() {
+    let (_dir, path) = unplugged();
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    let pending: Arc<Mutex<Vec<DialogDone>>> = Arc::default();
+    let queue = pending.clone();
+    h.state_mut().hooks.file_dialog_async = Some(Box::new(move |_, done| queue.lock().unwrap().push(done)));
+    click(&mut h, "dialog.missingFootage.find");
+    // The dialog has the keyboard while it is up.
+    h.input_mut().focused = false;
+    h.run_steps(10);
+    let done = pending.lock().unwrap().pop().expect("a folder dialog was shown");
+    assert!(!showing(&h), "no window while the dialog is up");
+    done(Ok(Vec::new()));
+    h.input_mut().focused = true;
+    assert!(wait_for(&mut h, 10, showing), "cancelled: the window is back");
+}
+
+/// Another dialog that is up when the footage check ends stays; the window opens after it.
+#[test]
+fn the_window_waits_for_another_dialog_to_close() {
+    let (_dir, path) = unplugged();
+    let disk = Disk::new(true);
+    let mut h = open_on(&path, &disk);
+    h.state_mut().dialog = Some(Dialog::About);
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1);
+    assert_eq!(h.state().dialog, Some(Dialog::About), "the open dialog stays");
+    h.key_press(Key::Escape);
+    assert!(wait_for(&mut h, 10, showing), "then the window opens");
+}
+
+/// The Unsaved Changes prompt takes the window's place; cancelled, the window is back. Closed by its own button it
+/// is not.
+#[test]
+fn a_cancelled_unsaved_changes_prompt_brings_the_window_back_unless_it_was_closed() {
+    let (_dir, path) = unplugged();
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    h.state_mut().session.execute("layer.newNull", json!({})).unwrap();
+    let ask = |h: &mut Harness<'_, EffectcraftApp>| {
+        let ctx = h.ctx.clone();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.closeProject", json!({})).unwrap();
+        h.run_steps(10);
+        assert_eq!(h.state().dialog, Some(Dialog::UnsavedChanges), "setup: the prompt is up");
+        click(h, "dialog.unsaved.cancel");
+        h.run_steps(5);
+        assert_ne!(h.state().dialog, Some(Dialog::UnsavedChanges), "setup: Cancel closed the prompt");
+    };
+    ask(&mut h);
+    assert_eq!(h.state().dialog, Some(Dialog::MissingFootage), "nobody closed the window: it is back");
+    click(&mut h, "dialog.missingFootage.close");
+    ask(&mut h);
+    assert!(!showing(&h), "closed, it stays closed");
+}
+
+/// The project read again from its own file (File ▸ Revert, or an outside save the app loads by itself) is the same
+/// opened project: a dismissed window stays away, an open one is back after the check. File ▸ Open offers it again.
+#[test]
+fn a_reload_of_the_project_keeps_a_dismissed_window_closed_and_an_open_one_open() {
+    let (_dir, path) = unplugged();
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    h.state_mut().session.execute("file.revert", json!({})).unwrap();
+    assert!(wait_for(&mut h, 10, |h| checked(h) && showing(h)), "it was open: it is back after the check");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!showing(&h), "Escape closed it");
+    h.state_mut().session.execute("file.revert", json!({})).unwrap();
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1, "setup: the file is still missing");
+    assert!(!showing(&h), "it was dismissed: it stays closed");
+    h.state_mut().session.execute("file.open", json!({"path": path})).unwrap();
+    assert!(wait_for(&mut h, 10, showing), "opened again, it is offered again");
+}
+
+/// The check can end while a layer bar is being dragged: the window waits for the button to come up, so the drag
+/// ends as its own undo step.
+#[test]
+fn the_window_does_not_cut_off_a_running_drag() {
+    let (_dir, path) = unplugged();
+    let disk = Disk::new(true);
+    let mut h = open_on(&path, &disk);
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let from = rect(&h, &format!("timeline.layer.{layer}.bar")).center();
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.step();
+    button(&mut h, from, true);
+    h.input_mut().events.push(Event::PointerMoved(from + vec2(60.0, 0.0)));
+    h.run_steps(2);
+    assert_eq!(h.state().session.history.undo.len(), 1, "setup: the drag moves the layer");
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1);
+    assert!(!showing(&h), "no window while the button is down");
+    button(&mut h, from + vec2(60.0, 0.0), false);
+    assert!(wait_for(&mut h, 10, showing), "released: the window opens");
+    assert_eq!(h.state().session.history.undo.len(), 1);
+    assert!(h.state().session.history.merge_key.is_none(), "the drag ended: the next one is an undo step of its own");
+}
+
+/// Storage that does not answer holds up the look for the files, not the window: Reload asks the disk nothing on the
+/// interface thread, and Close works meanwhile.
+#[test]
+fn reload_does_not_wait_for_the_disk_on_the_interface_thread() {
+    let (_dir, path) = unplugged();
+    let disk = Disk::new(false);
+    let mut h = open_on(&path, &disk);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    disk.hold(true);
+    disk.asked_by_interface.lock().unwrap().clear();
+    click(&mut h, "dialog.missingFootage.reload");
+    let asked = disk.asked_by_interface.lock().unwrap().clone();
+    assert!(!asked.iter().any(|p| p.ends_with("plate.png")), "asked on the interface thread: {asked:?}");
+    assert!(!checked(&h), "the look runs in the background");
+    assert!(!h.state().ui.status.contains("still not"), "no answer before the look is done: {}", h.state().ui.status);
+    click(&mut h, "dialog.missingFootage.close");
+    assert!(!showing(&h), "Close works while the disk does not answer");
+    disk.hold(false);
+}
+
+/// A proxy that is still missing is not listed, and the status line does not say that everything is back.
+#[test]
+fn a_proxy_still_missing_is_not_called_online() {
+    let (dir, path) = unplugged_with(|s, root| {
+        let proxy = root.join("proxy.png");
+        std::fs::write(&proxy, b"not decoded here").unwrap();
+        let item = s.project.items.values().find(|i| matches!(i.kind, ItemKind::Footage(_))).unwrap().id.0;
+        s.execute("file.setProxy", json!({"items": [item], "path": proxy.to_string_lossy()})).unwrap();
+        std::fs::remove_file(&proxy).unwrap();
+    });
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    h.state_mut().ui.status.clear();
+    plug_back(dir.path());
+    assert!(wait_for(&mut h, 10, |h| !showing(h)), "the original is back: the window closed");
+    assert_eq!(missing(&h), 1, "setup: the proxy is still missing");
+    let status = h.state().ui.status.clone();
+    assert!(!status.is_empty() && !status.contains("All footage"), "{status}");
+}
+
+/// A stored path on another computer is never looked for: its row says why, and neither the drive nor Reload is
+/// said to bring it back.
+#[test]
+fn a_path_that_is_not_followed_says_why() {
+    let (dir, path) = unplugged_with(|s, _| {
+        for item in Arc::make_mut(&mut s.project).items.values_mut() {
+            if let ItemKind::Footage(f) = &mut item.kind {
+                f.path = r"\\192.0.2.1\share\plate.png".into();
+            }
+        }
+    });
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("another computer").is_some(), "the row says why");
+    assert!(h.query_by_label_contains("Plug the drive back in").is_none(), "no drive brings it back");
+    click(&mut h, "dialog.missingFootage.reload");
+    assert!(wait_for(&mut h, 10, checked), "the look ended");
+    h.run_steps(3);
+    let status = h.state().ui.status.clone();
+    assert!(!status.contains("still not where"), "it was not looked for there: {status}");
+    drop(dir);
 }

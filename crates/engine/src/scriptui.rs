@@ -538,6 +538,10 @@ pub struct ScriptUi {
     /// tasks of scripts without an open window stop then, except those of Startup scripts.
     #[serde(skip)]
     pub project_epoch: u64,
+    /// [`Self::project_epoch`] when the project was opened. Reading the open project again from
+    /// its own file (`file.revert`, also after an outside save) replaces it but leaves this.
+    #[serde(skip)]
+    pub opened_epoch: u64,
     /// The script contexts of this session with scheduled tasks (kept by the scripting engine).
     #[serde(skip)]
     pub task_hosts: Vec<u32>,
