@@ -38,8 +38,10 @@ pub(crate) fn has_arabic_catalog() -> bool {
     ARABIC_CATALOG.get().is_some()
 }
 
+mod sk;
+
 /// Every language with a catalog, in the order Settings ▸ General ▸ Language lists them.
-const CATALOG_CODES: [&str; 14] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
+const CATALOG_CODES: [&str; 15] = ["cs", "de", "es", "fr", "pl", "pt-br", "sk", "sv", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
 
 /// The active interface language: the stored preference when it names a catalog, otherwise `en`
 /// (English is the source of every label and needs no lookup).
@@ -94,6 +96,11 @@ pub(crate) fn spanish(app: &EffectcraftApp) -> bool {
 /// The UI is in Brazilian Portuguese.
 pub(crate) fn brazilian_portuguese(app: &EffectcraftApp) -> bool {
     language(app) == "pt-br"
+}
+
+/// The UI is in Slovak.
+pub(crate) fn slovak(app: &EffectcraftApp) -> bool {
+    language(app) == "sk"
 }
 
 /// The UI is in Czech.
@@ -201,6 +208,7 @@ fn supported(locale: Option<&str>) -> &'static str {
         "uk" => "uk",
         "es" => "es",
         "cs" => "cs",
+        "sk" => "sk",
         "pl" => "pl",
         "ka" => "ka",
         "ru" => "ru",
@@ -223,6 +231,7 @@ fn supported(locale: Option<&str>) -> &'static str {
 const REVEAL_FINDER: &[(&str, &str, &str)] = &[
     ("uk", "Показати у Провіднику", "Показати у файловому менеджері"),
     ("de", "Im Explorer anzeigen", "Im Dateimanager anzeigen"),
+    ("sk", "Zobraziť v Prieskumníkovi", "Zobraziť v správcovi súborov"),
     ("cs", "Zobrazit v Průzkumníku", "Zobrazit ve správci souborů"),
     ("ja", "エクスプローラーで表示", "ファイルマネージャーで表示"),
     ("pl", "Pokaż w Eksploratorze", "Pokaż w menedżerze plików"),
@@ -282,6 +291,7 @@ fn menu_catalog(language: &str) -> Option<&'static [(&'static str, &'static str,
         "fr" => FRENCH,
         "de" => GERMAN,
         "cs" => CZECH,
+        "sk" => sk::MENU,
         "pl" => POLISH,
         "ka" => GEORGIAN,
         "sv" => SWEDISH,
@@ -363,6 +373,7 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
         "uk" => Some(("Скасувати", "Немає дій для скасування", "Повторити", "Немає дій для повторення")),
         "es" => Some(("Deshacer", "No se puede deshacer", "Rehacer", "No se puede rehacer")),
         "pt-br" => Some(("Desfazer", "Não há nada para desfazer", "Refazer", "Não há nada para refazer")),
+        "sk" => Some(("Späť", "Niet čo vrátiť", "Znova", "Niet čo zopakovať")),
         "cs" => Some(("Zpět", "Není co vrátit", "Znovu", "Není co zopakovat")),
         "fr" => Some(("Annuler", "Impossible d'annuler", "Rétablir", "Impossible de rétablir")),
         "de" => Some(("Rückgängig", "Rückgängig nicht möglich", "Wiederholen", "Wiederholen nicht möglich")),
@@ -410,6 +421,7 @@ pub(crate) fn effect_category(children: &[MenuNode], source: &str) -> Option<Str
 
 const ASSIGN_SHORTCUT: &[(&str, &str, &str)] = &[
     ("pl", "Przypisz skrót do obszaru roboczego „{name}”", "Przypisz skrót do widoku 3D „{name}”"),
+    ("sk", "Priradiť skratku pracovnému priestoru „{name}“", "Priradiť skratku 3D zobrazeniu „{name}“"),
     ("cs", "Přiřadit zkratku pracovnímu prostoru „{name}“", "Přiřadit zkratku 3D zobrazení „{name}“"),
     ("uk", "Призначити скорочення для робочого простору «{name}»", "Призначити скорочення для вигляду 3D «{name}»"),
     ("ja", "ワークスペース「{name}」にショートカットを割り当て", "「{name}」にショートカットを割り当て"),
@@ -9093,6 +9105,8 @@ mod tests {
             (Some("es-419"), "es"),
             (Some("pt-BR"), "pt-br"),
             (Some("pt_PT.UTF-8"), "pt-br"),
+            (Some("sk-SK"), "sk"),
+            (Some("sk_SK.UTF-8"), "sk"),
             (Some("cs"), "cs"),
             (Some("cs-CZ"), "cs"),
             (Some("cs_CZ.UTF-8"), "cs"),
@@ -9137,6 +9151,7 @@ mod tests {
             (spanish(&app), "es"),
             (brazilian_portuguese(&app), "pt-br"),
             (czech(&app), "cs"),
+            (slovak(&app), "sk"),
             (polish(&app), "pl"),
             (georgian(&app), "ka"),
             (swedish(&app), "sv"),
@@ -9175,6 +9190,7 @@ mod tests {
             ("fr", FRENCH),
             ("de", GERMAN),
             ("cs", CZECH),
+            ("sk", sk::MENU),
             ("pl", POLISH),
             ("ka", GEORGIAN),
             ("sv", SWEDISH),
@@ -9195,6 +9211,7 @@ mod tests {
             ("es", SPANISH),
             ("pt-br", PORTUGUESE),
             ("cs", CZECH),
+            ("sk", sk::MENU),
             ("pl", POLISH),
             ("ka", GEORGIAN),
             ("sv", SWEDISH),
