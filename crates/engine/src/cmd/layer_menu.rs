@@ -2,8 +2,8 @@
 //! layers, markers, track matte shortcuts, open/reveal, and Keyframe Assistant ▸ Sequence Layers.
 
 use effectcraft_keyframe::{Interp, Keyframe, ShapePath, Value as KV};
-use effectcraft_project::{FrameBlend, GroupKind, ItemId, LayerId, LayerSource, Marker, MaskMode, MatteKind, Node, Quality, Sampling, TrackMatte, Uid};
-use effectcraft_time::Tick;
+use effectcraft_project::{FrameBlend, GroupKind, ItemId, Layer, LayerId, LayerSource, Marker, MaskMode, MatteKind, Node, Quality, Sampling, TrackMatte, Uid};
+use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, time_p, unlocked};
@@ -1320,43 +1320,77 @@ fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.len() < 2 {
         return Err(bad("layer.sequence", "select two or more layers"));
     }
-    let overlap = b_p(p, "overlap").unwrap_or(false);
-    let dur = if overlap { Tick::from_seconds_f64(f_p(p, "duration").unwrap_or(1.0)) } else { Tick::ZERO };
+    let dur = if b_p(p, "overlap").unwrap_or(false) { Tick::from_seconds_f64(f_p(p, "duration").unwrap_or(1.0)) } else { Tick::ZERO };
     let transition = str_p(p, "transition").unwrap_or("off").to_string();
     s.edit("Sequence Layers", None, |proj, _| {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        let mut next: Option<Tick> = None;
+        // How long each layer fades in and out.
+        let mut fades = vec![(Tick::ZERO, Tick::ZERO); ids.len()];
+        let mut previous: Option<(Tick, Tick, usize)> = None;
         for (k, lid) in ids.iter().enumerate() {
-            let l = c.layer_mut(*lid).ok_or(EngineError::NoComp)?;
-            if let Some(at) = next {
-                let d = at - l.in_point;
+            let depth = c.layers.iter().position(|l| l.id == *lid).ok_or(EngineError::NoComp)?;
+            let l = &mut c.layers[depth];
+            let length = l.out_point - l.in_point;
+            if let Some((out, previous_length, previous_depth)) = previous {
+                let shared = sequence_overlap(dur, previous_length, length);
+                let d = out - shared - l.in_point;
                 l.start_time += d;
                 l.in_point += d;
                 l.out_point += d;
-            }
-            if overlap && transition != "off" {
-                let (a, b) = (l.layer_time(l.in_point), l.layer_time(l.in_point + dur));
-                let (oa, ob) = (l.layer_time(l.out_point - dur), l.layer_time(l.out_point));
-                let last = k + 1 == ids.len();
-                if let Some(op) = l.transform_mut().and_then(|tr| tr.get_mut("opacity")) {
-                    op.keys.clear();
-                    if k > 0 {
-                        op.keys.push(Keyframe::new(a, KV::Scalar(0.0)));
-                        op.keys.push(Keyframe::new(b, KV::Scalar(100.0)));
-                    }
-                    if transition == "crossDissolve" && !last {
-                        op.keys.push(Keyframe::new(oa, KV::Scalar(100.0)));
-                        op.keys.push(Keyframe::new(ob, KV::Scalar(0.0)));
-                    }
-                    op.keys.sort_by_key(|k| k.time);
-                    op.keys.dedup_by_key(|k| k.time);
+                // Of two layers, the front one covers the other: only its fade can be seen.
+                let previous_in_front = previous_depth < depth;
+                if transition == "crossDissolve" || transition != "off" && previous_in_front {
+                    fades[k - 1].1 = shared;
+                }
+                if transition == "crossDissolve" || transition != "off" && !previous_in_front {
+                    fades[k].0 = shared;
                 }
             }
-            next = Some(l.out_point - dur);
+            previous = Some((l.out_point, length, depth));
+        }
+        let rate = c.frame_rate;
+        for (lid, (fade_in, fade_out)) in ids.iter().zip(fades) {
+            c.layer_mut(*lid).ok_or(EngineError::NoComp).map(|l| set_fades(l, fade_in, fade_out, rate))?;
         }
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// How long two layers of these lengths, one after the other, overlap in Sequence Layers when
+/// `duration` is asked for: not longer than either of them, so that no layer starts or ends before
+/// the one it follows. A negative one is a gap.
+pub(super) fn sequence_overlap(duration: Tick, first: Tick, second: Tick) -> Tick {
+    duration.min(first).min(second)
+}
+
+/// Opacity keys that fade a layer in from its in point and out to its out point. When the two
+/// don't fit into the layer, they share it and meet at a frame. Without a fade (a gap makes them
+/// negative), its Opacity stays.
+fn set_fades(l: &mut Layer, fade_in: Tick, fade_out: Tick, rate: FrameRate) {
+    let (start, end) = (l.in_point, l.out_point);
+    let (mut full_from, mut full_to) = (start + fade_in, end - fade_out);
+    if full_from > full_to {
+        let share = fade_in.seconds() / (fade_in + fade_out).seconds();
+        full_from = rate.snap_nearest(start + Tick::from_seconds_f64((end - start).seconds() * share)).max(start).min(end);
+        full_to = full_from;
+    }
+    let mut keys = vec![];
+    if full_from > start {
+        keys.extend([(start, 0.0), (full_from, 100.0)]);
+    }
+    if full_to < end {
+        keys.extend([(full_to, 100.0), (end, 0.0)]);
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let mut keys: Vec<Keyframe> = keys.into_iter().map(|(t, v)| Keyframe::new(l.layer_time(t), KV::Scalar(v))).collect();
+    keys.sort_by_key(|k| k.time);
+    keys.dedup_by_key(|k| k.time);
+    if let Some(opacity) = l.transform_mut().and_then(|tr| tr.get_mut("opacity")) {
+        opacity.keys = keys;
+    }
 }
 
 pub fn specs() -> Vec<CommandSpec> {

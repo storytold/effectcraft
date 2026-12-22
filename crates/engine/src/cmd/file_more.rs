@@ -250,7 +250,11 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
             let overlap =
                 sequence.as_ref().filter(|q| q["overlap"] == true).map_or(Tick::ZERO, |q| Tick::from_seconds_f64(q["duration"].as_f64().unwrap_or(1.0)));
             let dur = match &sequence {
-                Some(_) if g.len() > 1 => g.iter().map(|i| duration(*i)).fold(Tick::ZERO, |a, d| a + d) - Tick(overlap.0.saturating_mul(g.len() as i64 - 1)),
+                Some(_) if g.len() > 1 => {
+                    let lengths: Vec<Tick> = g.iter().map(|i| duration(*i)).collect();
+                    let shared = lengths.windows(2).fold(Tick::ZERO, |sum, w| sum + super::layer_menu::sequence_overlap(overlap, w[0], w[1]));
+                    lengths.into_iter().fold(Tick::ZERO, |a, d| a + d) - shared
+                }
                 _ => g.iter().map(|i| duration(*i)).max().unwrap_or(Tick::from_seconds_f64(still)),
             }
             .max(rate.frame_duration());
