@@ -77,9 +77,11 @@ struct AxisLine {
 /// away. The arrow drawn shrinks and grows with the layer's Scale; a drag is measured on the axis at its
 /// full length, so it follows the pointer however small the Scale. An axis that runs toward the camera is
 /// measured only on its part well in front of it, at most half the way there: past the camera it is cut
-/// off, and what is left shows far longer than its length. An axis that shows under 12 points
-/// both ways points at the camera, or nearly: it is drawn as a diagonal stub and dragged along that. One
-/// that only its Scale makes that short keeps its direction and as much of its full length as a stub has.
+/// off, and what is left shows far longer than its length. Where that part shows under 12 points, a drag is
+/// measured on the arrow at the layer's Scale, up to three quarters or nine tenths of the way there. An
+/// axis that shows under 12 points on all of these parts points at the camera, or nearly: it is drawn as a
+/// diagonal stub and dragged along that. One that only its Scale makes that short keeps its direction and as
+/// much of its full length as a stub has.
 fn axis_lines(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, size: f64) -> [Option<AxisLine>; 3] {
     let zoom = map.zoom as f64;
     let w = ectx.world_matrix(l);
@@ -107,19 +109,23 @@ fn axis_lines(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: b
         let along = |len: f64| project_segment(&proj, from, from + world * len).map(|[o, e]| (o, [e[0] - o[0], e[1] - o[1]]));
         let shows = |s: [f64; 2]| (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom >= 12.0;
         let (at, drawn) = along(len * share)?;
-        // How far along the axis a drag may be measured: half the way to the camera, clear of the near plane.
+        // How far along the axis a drag may be measured: `part` of the way to the camera, clear of the near plane.
         let near = cam.depth(from);
         let closer = near - cam.depth(from + world);
-        let limit = if !cam.ortho && near > NEAR_W && closer > 0.0 { (near * 0.5).min(near - NEAR_W) / closer } else { f64::INFINITY };
-        let measure = |len: f64| along(len.min(limit)).map(|(_, on_screen)| Travel { len: len.min(limit), on_screen }).filter(|t| shows(t.on_screen));
+        let limit = |part: f64| if !cam.ortho && near > NEAR_W && closer > 0.0 { (near * part).min(near - NEAR_W) / closer } else { f64::INFINITY };
+        let measure = |len: f64, part: f64| {
+            let len = len.min(limit(part));
+            along(len).map(|(_, on_screen)| Travel { len, on_screen }).filter(|t| shows(t.on_screen))
+        };
         let k = 24.0 / zoom;
         let stub = [k, -k];
-        let (arrow, travel) = if let Some(full) = measure(len) {
+        let (arrow, travel) = if let Some(full) = measure(len, 0.5) {
             // (drawn the way the drag goes: along the axis, not along a stub)
             let s = full.on_screen;
             let fit = (k * std::f64::consts::SQRT_2 / s[0].hypot(s[1])).min(1.0);
             (if shows(drawn) { drawn } else { s.map(|v| v * fit) }, full)
-        } else if let Some(shown) = measure(len * share) {
+        } else if let Some(shown) = [0.5, 0.75, 0.9].into_iter().find_map(|part| measure(len * share, part)) {
+            // (`drawn` goes at least as far along the axis, so it shows too)
             (drawn, shown)
         } else {
             (stub, Travel { len, on_screen: stub })

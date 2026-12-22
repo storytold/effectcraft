@@ -1543,3 +1543,27 @@ fn a_z_axis_that_runs_past_the_camera_still_moves_a_layer_close_to_it() {
         assert!((-120.0..-60.0).contains(&d[2]) && d[..2].iter().all(|v| v.abs() < 1e-6), "Scale {scale}, key {by_key}: toward the camera, along Z: {d:?}");
     }
 }
+
+/// The same layer 10 px from the middle of the view: the half of the way to the camera that a drag is
+/// measured on first shows under 12 points of its Z axis, but the arrow drawn shows more. It stays on the
+/// axis, and the layer goes the way it is pulled. Breaks if the arrow turns into the diagonal stub of an
+/// axis that points at the camera: a drag to the left then takes the layer away from the camera.
+#[test]
+fn a_z_arrow_close_to_the_camera_and_the_centre_stays_on_its_axis() {
+    for by_key in [false, true] {
+        let (mut h, solid) = gizmo_harness(1000, 1000);
+        h.state_mut().ui.viewer.zoom = Some(0.25);
+        // The default camera is 640 * 50 / 36 px in front of the comp's plane.
+        set(&mut h, solid, "position", json!([310.0, 180.0, 200.0 - 640.0 * 50.0 / 36.0]));
+        set(&mut h, solid, "rotationY", json!(180.0));
+        set(&mut h, solid, "scale", json!([50.0, 50.0, 50.0]));
+        settle(&mut h);
+        let (a0, p0) = (anchor(&h, solid), transform(&mut h, solid, "position"));
+        let tip = centre(&h, &format!("viewer.gizmo.{solid}.z"));
+        assert!(tip.x < a0.x - 12.0 && (tip.y - a0.y).abs() < 1.0, "key {by_key}: the Z arrow points away from the centre: {:?}", tip - a0);
+        let (from, keys): (_, &[_]) = if by_key { (a0 + egui::vec2(-30.0, -30.0), &[(4, egui::Key::Z, true)]) } else { (tip, &[]) };
+        drag_with_keys(&mut h, from, from + egui::vec2(-20.0, 0.0), keys);
+        let d = moved_from(&mut h, solid, &p0);
+        assert!((-160.0..-60.0).contains(&d[2]) && d[..2].iter().all(|v| v.abs() < 1e-6), "key {by_key}: toward the camera, along Z: {d:?}");
+    }
+}
