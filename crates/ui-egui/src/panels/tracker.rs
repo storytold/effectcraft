@@ -90,7 +90,7 @@ fn button(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, text: &str, enab
     let text = crate::i18n::tr(text);
     if !enabled {
         ui.painter().rect_filled(r, r.height() / 2.0, Color32::from_rgb(0x2a, 0x2a, 0x2a));
-        widgets::text_fit(ui.painter(), r.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), r.width() - 12.0, t.text_faint);
+        widgets::text_fit(ui.painter(), r.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), r.width(), t.text_faint);
         return false;
     }
     widgets::text_button(ui, r, text, false, &t, egui::Id::unique(id)).clicked()

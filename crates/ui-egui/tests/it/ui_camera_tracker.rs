@@ -305,3 +305,35 @@ fn button_caption_is_fitted_to_its_width() {
     assert!(fit(long, 60.0) <= 60.0 + 0.5, "a long Georgian caption stays inside 60 pt");
     assert!(fit("OK", 60.0) < 30.0, "a short caption is not cut");
 }
+
+/// The shared text button draws a caption narrower than itself whole, even with next to no margin,
+/// and ends a wider one in "…".
+#[test]
+fn text_button_cuts_only_captions_wider_than_itself() {
+    const CAPTION: &str = "Stabilize Motion";
+    let drawn = |spare: f32| {
+        let t = effectcraft_ui_egui::theme::Tokens::for_kind(Default::default());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(400.0, 200.0))
+            .with_context_setup(move |ctx| {
+                effectcraft_ui_egui::framework::install_headless(ctx);
+                // The button draws in the "medium" family, which has no fonts until then.
+                effectcraft_ui_egui::theme::install(ctx, &t, "en");
+            })
+            .build_ui(move |ui| {
+                let font = effectcraft_ui_egui::theme::Tokens::medium(12.0);
+                let w = ui.painter().layout_no_wrap(CAPTION.to_string(), font, t.text).size().x + spare;
+                let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(w, 20.0));
+                effectcraft_ui_egui::widgets::text_button(ui, rect, CAPTION, false, &t, egui::Id::unique("caption"));
+            });
+        h.run_steps(2);
+        let painted = h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(s) if s.galley.text() == CAPTION => Some(s.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect::<String>()),
+            _ => None,
+        });
+        painted.expect("the button paints its caption")
+    };
+    assert_eq!(drawn(2.0), CAPTION);
+    let cut = drawn(-20.0);
+    assert!(cut.ends_with('…') && cut != CAPTION, "{cut:?}");
+}

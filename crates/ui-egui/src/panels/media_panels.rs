@@ -137,7 +137,8 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // The browser's own actions (web: Open Folder…, Add Files…), right-aligned.
     let mut ax = rect.max.x - 8.0;
     for (id, label) in b.actions().iter().rev() {
-        let w = 14.0 + label.chars().count() as f32 * 6.4;
+        // Measured: a folder name in "Reconnect …" may be full-width text.
+        let w = 14.0 + ui.painter().layout_no_wrap(label.to_string(), Tokens::medium(12.0), t.text).size().x;
         ax -= w;
         if ax < x + 96.0 {
             break;
