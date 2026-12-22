@@ -118,9 +118,9 @@ fn shift_click_selects_the_shape_items_between() {
     assert_eq!(picked(&h), [1, 3], "a selected item is taken out");
     click(&mut h, items[4], Modifiers::NONE);
     click(&mut h, items[2], Modifiers::SHIFT);
-    assert_eq!(picked(&h), [4, 2, 3], "upwards too");
+    assert_eq!(picked(&h), [4, 3, 2], "upwards too, the clicked one last");
     click(&mut h, items[0], Modifiers::COMMAND);
-    assert_eq!(picked(&h), [4, 2, 3, 0], "Cmd/Ctrl adds one");
+    assert_eq!(picked(&h), [4, 3, 2, 0], "Cmd/Ctrl adds one");
 
     h.state_mut().ui.timeline.search = "Wheel".into();
     h.run_steps(3);

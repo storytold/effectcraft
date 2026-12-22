@@ -1994,8 +1994,9 @@ fn shift_range(ctx: &egui::Context, cid: ItemId, comp: &Comp, rows: &[Row], sele
 }
 
 /// The groups a Shift-click on `uid` adds to the selection: the effects, masks or shape items
-/// after the last one selected beside it, up to and with `uid`, in row order. Those without a row
-/// (a search or a reveal hides them) are left out. Only `uid` when none beside it is selected.
+/// between it and the last one selected beside it, in row order, and then `uid`: the one clicked
+/// is the one selected last, which Rename takes. Those without a row (a search or a reveal hides
+/// them) are left out. Only `uid` when none beside it is selected.
 fn shift_groups(layer: &Layer, rows: &[Row], selected: &[(LayerId, u64)], uid: u64) -> Vec<u64> {
     let Some(parent) = layer.props.parent_of(uid) else { return vec![uid] };
     let shown: Vec<u64> = rows
@@ -2008,7 +2009,7 @@ fn shift_groups(layer: &Layer, rows: &[Row], selected: &[(LayerId, u64)], uid: u
     let from = selected.iter().rev().filter(|(l, _)| *l == layer.id).find_map(|(_, u)| at(*u));
     let (Some(a), Some(b)) = (from, at(uid)) else { return vec![uid] };
     let span = shown.iter().skip(a.min(b)).take(a.abs_diff(b) + 1);
-    span.copied().filter(|u| !selected.contains(&(layer.id, *u))).collect()
+    span.copied().filter(|u| *u != uid && !selected.contains(&(layer.id, *u))).chain([uid]).collect()
 }
 
 /// Set on the frame the reorder drag is released.
