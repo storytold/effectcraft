@@ -9,7 +9,7 @@ const COPY_COMMANDS: &[&str] =
 /// for other applications (#1908), else a line naming what EffectCraft copied. The system
 /// clipboard must hold something: with nothing on it, the windowing layer sends no paste event
 /// for Ctrl+V. Paste in EffectCraft uses its own clipboard either way.
-fn clipboard_text(s: &effectcraft_engine::Session) -> String {
+pub(super) fn clipboard_text(s: &effectcraft_engine::Session) -> String {
     let st = &s.state;
     if let Some(text) = &st.keyframe_text {
         return text.clone();
@@ -57,11 +57,16 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     let queued = app.session.events.len();
     let before = home_mark(app);
     let back = app.held_back_point(id);
+    let copies = app.session.copies;
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
-    } else if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() {
+    }
+    // A Cut that copied and then refused still replaces the system clipboard: SVG left on it would
+    // win over what was just copied at the next Paste.
+    if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() && (r.is_ok() || app.session.copies != copies) {
         ctx.copy_text(clipboard_text(&app.session));
+        app.clipboard_copy_frame = Some(ctx.cumulative_frame_nr());
     }
     if let Ok(result) = &r {
         app.report_import(id, result, back);
@@ -591,36 +596,45 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             json!({"revealed": true})
         }
         "timeline.revealProps" => {
-            let props = p.get("props").and_then(Value::as_array).cloned().unwrap_or_default();
-            let uids = |k: &str| -> Vec<u64> { props.iter().filter_map(|x| x.get(k).and_then(Value::as_u64)).collect() };
-            let (found, with_props) = (uids("prop"), uids("layer"));
-            // The layers it looked at (`layers`), else those it found something on. Layers that
-            // have nothing to show close; the others' reveals stay.
-            let targets: Vec<u64> = match p.get("layers").and_then(Value::as_array) {
-                Some(l) => l.iter().filter_map(Value::as_u64).collect(),
-                None => with_props.clone(),
+            use std::collections::{BTreeMap, BTreeSet};
+
+            let modified = p.get("kind").and_then(Value::as_str) == Some("modified");
+            let mut by_layer = BTreeMap::<u64, BTreeSet<u64>>::new();
+            let mut found = vec![];
+            for entry in p.get("props").and_then(Value::as_array).into_iter().flatten() {
+                let prop = entry.get("prop").and_then(Value::as_u64);
+                found.extend(prop);
+                if let Some(layer) = entry.get("layer").and_then(Value::as_u64) {
+                    by_layer.entry(layer).or_default().extend(prop);
+                }
+            }
+            // Layers with no matches close. Layers outside the command's targets keep their picks.
+            let targets: BTreeSet<u64> = match p.get("layers").and_then(Value::as_array) {
+                Some(layers) => layers.iter().filter_map(Value::as_u64).collect(),
+                None => by_layer.keys().copied().collect(),
             };
-            // The targets' earlier picks go (U after UU shows the keyframed ones only).
+            let (shown, hidden): (Vec<u64>, Vec<u64>) = targets.iter().copied().partition(|id| by_layer.contains_key(id));
+            for id in &hidden {
+                by_layer.entry(*id).or_default();
+            }
             let comp = app.session.active_comp_arc();
-            let theirs = |u: u64| {
-                comp.as_ref().is_some_and(|c| {
-                    targets
-                        .iter()
-                        .filter_map(|l| c.layer(effectcraft_engine::project::LayerId(*l)))
-                        .any(|l| l.props.find(u).is_some() || l.props.find_group(u).is_some())
-                })
-            };
             let tl = &mut app.ui.timeline;
-            tl.reveal_props.retain(|u| !theirs(*u));
+            let mut shape_contents = false;
+            for (id, picked) in by_layer {
+                let Some(layer) = comp.as_ref().and_then(|c| c.layer(effectcraft_engine::project::LayerId(id))) else { continue };
+                let previous = targets.contains(&id).then_some(&mut tl.reveal_props);
+                let groups = crate::panels::timeline::reveal_group_paths(layer, modified, &[], previous, |node| picked.contains(&node.uid()));
+                shape_contents |= layer.props.sub("contents").is_some_and(|g| groups.contains(&g.uid));
+                tl.open_groups.extend(groups);
+            }
             tl.reveal_props.extend(found.iter().copied());
-            let (shown, hidden): (Vec<u64>, Vec<u64>) = targets.into_iter().partition(|l| with_props.contains(l));
             tl.apply_reveal(&hidden, vec![]);
             if !shown.is_empty() {
-                tl.apply_reveal(&shown, vec!["props".into()]);
-            }
-            // Properties inside effects (puppet pins…) show under their effect, twirled open.
-            for (layer, prop) in props.iter().filter_map(|x| Some((x.get("layer")?.as_u64()?, x.get("prop")?.as_u64()?))) {
-                crate::panels::timeline::open_effect_paths(app, layer, &[prop]);
+                let mut kinds = vec!["props".into()];
+                if shape_contents {
+                    kinds.push("shapeContents".into());
+                }
+                tl.apply_reveal(&shown, kinds);
             }
             json!({"revealed": found.len()})
         }
@@ -630,12 +644,25 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
 
 /// Commands that need a file or folder path: ask the host's file dialog when `params` lacks one.
 pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    file_dialog_with_presets(app, id, params, crate::panels::effects_presets::presets_dir)
+}
+
+/// [`file_dialog`], with the presets folder that Save Animation Preset starts in from
+/// `presets_dir`, read only when that dialog is shown (tests pass a temporary folder).
+pub(super) fn file_dialog_with_presets(
+    app: &mut EffectcraftApp,
+    id: &str,
+    params: &Value,
+    presets_dir: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<Result<Value, String>> {
     enum Ask {
         Folder,
         /// Footage, or a file with one of these extensions.
         Import(&'static [&'static str]),
         OpenProject,
         Save(std::borrow::Cow<'static, str>),
+        /// Save Animation Preset: its default is in the presets folder, which making it creates.
+        SavePreset,
         Open(&'static [&'static str]),
         /// A movie, or a file with one of these extensions.
         OpenFootage(&'static [&'static str]),
@@ -648,6 +675,8 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled Project".into());
         path.with_file_name(format!("{stem}{suffix}.{ext}")).to_string_lossy().into_owned().into()
     };
+    // The command already names its file or folder: no dialog.
+    let given = |key: &str| ["path", "paths", "steps", "preset"].into_iter().chain([key]).any(|k| params.get(k).is_some());
     let (key, ask) = match id {
         // Projects too, as After Effects' File… takes an .aep: they import as projects
         // (`run_with_picked`, and `file.import` for EffectCraft projects).
@@ -660,7 +689,8 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         "comp.saveFrameAsPsd" => ("path", Ask::Save("Frame.psd".into())),
         "comp.saveFrameAsExr" => ("path", Ask::Save("Frame.exr".into())),
         "file.watchFolder" if params.get("stop").is_none() => ("folder", Ask::Save("Watch Folder".into())),
-        "anim.savePreset" => ("path", Ask::Save("Preset.ecpreset".into())),
+        // Making the default creates the presets folder, so it waits until a dialog is shown.
+        "anim.savePreset" if !given("path") => ("path", Ask::SavePreset),
         "anim.applyPreset" => ("path", Ask::Open(&["ecpreset", "json"])),
         "view.exportGuides" => ("path", Ask::Save("Guides.json".into())),
         "view.importGuides" => ("path", Ask::Open(&["json"])),
@@ -692,12 +722,7 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         "file.setProxy" => ("path", Ask::OpenFootage(&["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "exr"])),
         _ => return None,
     };
-    if params.get(key).is_some()
-        || params.get("path").is_some()
-        || params.get("paths").is_some()
-        || params.get("steps").is_some()
-        || params.get("preset").is_some()
-    {
+    if given(key) {
         return None;
     }
     // File ▸ Import ▸ File… and Multiple Files…: the import file browser, with the sequence
@@ -727,6 +752,7 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
             Ask::Open(exts) => crate::FileDialog::Open { exts: exts.iter().map(|e| e.to_string()).collect(), many: false },
             Ask::OpenFootage(more) => crate::FileDialog::Open { exts: footage(more).iter().map(|e| e.to_string()).collect(), many: false },
             Ask::Save(default) => crate::FileDialog::save(&default),
+            Ask::SavePreset => crate::FileDialog::save(&preset_save_default(presets_dir().as_deref())),
         };
         let tx = app.dialog_answers.0.clone();
         let answer = crate::DialogAnswer { command: id.to_string(), key, params: params.clone(), paths: Ok(Vec::new()) };
@@ -764,9 +790,36 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
             let Some(picked) = app.hooks.save_dialog(&default) else { return Some(Err("no file dialog available (pass `path`)".into())) };
             picked.map(|s| json!(s))
         }
+        Ask::SavePreset => {
+            // The presets folder is made only for a host that can show the dialog.
+            if app.hooks.pick_save_file.is_none() && app.hooks.pick_save.is_none() {
+                return Some(Err("no file dialog available (pass `path`)".into()));
+            }
+            let default = preset_save_default(presets_dir().as_deref());
+            let Some(picked) = app.hooks.save_dialog(&default) else { return Some(Err("no file dialog available (pass `path`)".into())) };
+            picked.map(|s| json!(s))
+        }
     };
     let Some(v) = picked else { return Some(Ok(Value::Null)) };
     Some(run_with_picked(app, id, key, params, v))
+}
+
+/// Where Animation ▸ Save Animation Preset's dialog starts: in `dir`, the presets folder that
+/// Effects & Presets lists, created first when it is missing, so the dialog opens there and the
+/// saved preset shows up in the panel (#3347). Without a usable folder (none configured, the web,
+/// or it cannot be created) the dialog gets only the file name, as before.
+pub(super) fn preset_save_default(dir: Option<&std::path::Path>) -> std::borrow::Cow<'static, str> {
+    const NAME: &str = "Preset.ecpreset";
+    let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty() && !cfg!(target_arch = "wasm32")) else { return NAME.into() };
+    // A relative `EC_PRESETS_DIR` names the same folder the panel scans and the dialog opens.
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => dir.join(NAME).to_string_lossy().into_owned().into(),
+        Err(e) => {
+            log::warn!("cannot create the presets folder {}: {e}", dir.display());
+            NAME.into()
+        }
+    }
 }
 
 /// The dialog's answer as the command's `key` parameter (`None`: cancelled).
@@ -872,13 +925,15 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
         p.insert("background".into(), Value::Bool(true));
     }
     // Photoshop files ask how to import them first; numbered stills whether to import them as an
-    // image sequence. Not while the losses prompt of an After Effects project picked with them
-    // shows: one dialog at a time, so they import with the defaults.
+    // image sequence, and to replace footage with one (#5198). Not while the losses prompt of an
+    // After Effects project picked with them shows: one dialog at a time, so they import with the
+    // defaults.
     let picked = Value::Object(p.clone());
     let asking = crate::panels::aep_losses::asking(app);
     if !asking
         && (id == "file.import" && crate::panels::dialogs::open_form(app, id, &picked)
-            || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked))
+            || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked)
+            || id == "file.replaceFootage" && crate::panels::forms::open_replace_sequence(app, &picked))
     {
         return Ok(json!({"dialog": id}));
     }

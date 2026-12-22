@@ -50,3 +50,17 @@ fn export_and_import_lottie_commands() {
     // Unknown parameters are rejected for agents.
     assert!(s.execute_checked("file.exportLottie", json!({"path": path, "bogus": 1})).is_err());
 }
+
+#[test]
+fn migration_tiny_lottie_rate_keeps_comp_and_layer_finite() {
+    let mut s = Session::default();
+    let path = tmp("tiny-rate.json");
+    let doc = json!({"v":"5.7.4","w":64,"h":64,"fr":0.0001,"ip":0,"op":1,
+        "layers":[{"ty":1,"ind":1,"sw":64,"sh":64,"sc":"#ffffff","ip":0,"op":1,"ks":{}}]});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    s.execute_checked("file.importLottie", json!({"path":path})).unwrap();
+    let c = s.active_comp().unwrap();
+    assert_eq!(c.frame_rate, effectcraft_time::FrameRate::new(1, 1000));
+    assert_eq!(c.duration, effectcraft_time::Tick::from_seconds_f64(1000.0));
+    assert_eq!(c.layers[0].out_point, c.duration);
+}

@@ -9,6 +9,13 @@ fn demo() -> Session {
 }
 
 #[test]
+fn capabilities_summary_matches_the_registered_effect_count() {
+    let info = Session::default().execute("app.capabilities", json!({})).unwrap();
+    let count = info["effects"]["total"].as_u64().unwrap();
+    assert!(info["parity"]["summary"].as_str().unwrap().contains(&format!("({count} registered)")));
+}
+
+#[test]
 fn demo_opens_at_the_first_frame_and_renders() {
     let s = demo();
     assert_eq!(s.time(), effectcraft_time::Tick::ZERO);
@@ -288,6 +295,11 @@ fn a_held_item_that_changed_during_a_background_import_is_an_error() {
             Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
         }
     }
+    // Replace Footage reads the file it is given, so that one has to be on disk
+    let dir = std::env::temp_dir().join(format!("ec-test-held-changed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("other.png");
+    std::fs::write(&other, b"").unwrap();
     for change in ["project.delete", "file.replaceFootage"] {
         let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
         let held = s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap()["items"][0].clone();
@@ -295,12 +307,13 @@ fn a_held_item_that_changed_during_a_background_import_is_an_error() {
         let params = json!({"paths": ["/drop/a.png", "/drop/b.xyz"], "background": true, "skipImported": true, "newComp": true});
         let r = s.execute("file.import", params).unwrap();
         assert_eq!(r["alreadyImported"][0]["item"], held, "the premise: {r}");
-        s.execute(change, json!({"items": [held], "item": held, "path": "/drop/other.png"})).unwrap();
+        s.execute(change, json!({"items": [held], "item": held, "path": other})).unwrap();
         s.execute("jobs.wait", json!({})).unwrap();
         let done = s.job_log.last().unwrap();
         assert!(done.message.contains("/drop/a.png"), "{change}: the file is named: {}", done.message);
         assert!(s.active_comp().is_none(), "{change}: no composition of what the item holds now");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `skipImported` reads each path's place on disk once per import, not once per imported file, and still names the
@@ -752,6 +765,10 @@ fn time_navigation() {
     assert!(r["time"].as_f64().unwrap() > 0.0);
     s.execute("time.set", json!({"frame": 45})).unwrap();
     assert_eq!(s.execute("time.step", json!({"frames": 5})).unwrap()["frame"], 50);
+    // A step past the largest frame number lands on the last frame instead of overflowing.
+    let last = s.execute("time.end", json!({})).unwrap()["frame"].clone();
+    s.execute("time.set", json!({"frame": 10})).unwrap();
+    assert_eq!(s.execute("time.step", json!({"frames": i64::MAX})).unwrap()["frame"], last);
 }
 
 #[test]
@@ -864,7 +881,7 @@ fn params_docs_parse() {
 fn execute_checked_rejects_unknown_params() {
     let mut s = demo();
     let e = s.execute_checked("layer.select", json!({"index": 2})).unwrap_err().to_string();
-    assert!(e.contains("`index`") && e.contains("layers, add, toggle"), "{e}");
+    assert!(e.contains("`index`") && e.contains("layers, add, toggle, keepProperties"), "{e}");
     s.execute_checked("layer.select", json!({"layers": ["#2"]})).unwrap();
     assert_eq!(s.state.selected_layers.len(), 1);
     // Aliases and always-accepted keys.
