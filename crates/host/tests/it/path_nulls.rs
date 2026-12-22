@@ -522,13 +522,15 @@ fn points_follow_nulls_refuses_a_group_that_reads_the_path() {
     assert_eq!(nulls.len(), 3, "one null per vertex");
 }
 
-/// A group's expression that is too slow to look at on every frame of a long layer: the rig is made
-/// and says so. A read from some time on is still found, as the layer's end is looked at first.
+/// A group's expression that cannot be looked at on every frame of a long layer within the scan's
+/// time (none here: the scan has the current frame and the layer's last, and nothing more): the rig
+/// is made and says so. A read from some time on is still found, as the layer's end is looked at
+/// whatever the time.
 #[test]
 fn points_follow_nulls_says_when_it_could_not_check_every_frame() {
-    let slow = "for (var i = 0; i < 300000; i++);\n";
     for (value, found) in [("[50, 10]", false), ("time > 3000 ? [content(1).content(1).path.points()[0][0], 0] : [50, 10]", true)] {
-        let (mut s, l, path) = group_driven_by(&format!("{slow}{value}"));
+        let (mut s, l, path) = group_driven_by(value);
+        s.path_cycle_scan = std::time::Duration::ZERO;
         let comp = s.state.active_comp.unwrap();
         let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap();
         comp.duration = Tick::from_seconds_f64(3600.0);

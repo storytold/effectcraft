@@ -159,6 +159,9 @@ pub struct Session {
     pub window_adapter: Option<String>,
     /// Expression syntax checker (set by the host that links the expression engine).
     pub expr_check: Option<fn(&str) -> std::result::Result<(), String>>,
+    /// How long Points Follow Nulls goes on looking at frames of the layer for a group transform
+    /// that reads the path, after the current frame and the layer's last (half a second).
+    pub path_cycle_scan: std::time::Duration,
     pub importer: Option<Arc<dyn Importer>>,
     /// Render Queue encoder (the export layer); `None` = export unavailable.
     pub exporter: Option<Arc<dyn Exporter>>,
@@ -473,6 +476,7 @@ impl Default for Session {
             accel_note: None,
             window_adapter: None,
             expr_check: None,
+            path_cycle_scan: std::time::Duration::from_millis(500),
             importer: None,
             exporter: None,
             storage_quota: None,

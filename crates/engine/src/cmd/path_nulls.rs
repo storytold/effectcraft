@@ -194,8 +194,10 @@ const MATRIX_INPUTS: [&str; 6] = ["anchor", "position", "scale", "rotation", "sk
 /// make of it. Without an expression engine nothing reads anything.
 ///
 /// A read can depend on the time, so every frame of the layer is looked at, or as many as
-/// [`CYCLE_TIME`] allows: `None` when it was up before a read was found. A read that depends on a
-/// value changed later is found no more than an expression written later.
+/// `Session::path_cycle_scan` allows: `None` when it was up before a read was found. The current
+/// frame and the layer's last are always looked at, whatever one evaluation costs; the time counts
+/// from after them. A read that depends on a value changed later is found no more than an
+/// expression written later.
 fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Option<bool> {
     let Some(expr) = s.expr.as_deref() else { return Some(false) };
     let mut trial = (*s.project).clone();
@@ -229,16 +231,17 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
     // is met early.
     let steps = std::iter::successors(Some(frames.max(1)), |step| (*step > 1).then_some((step + 1) / 2));
     let between = steps.flat_map(|step| (0..frames).step_by(step as usize));
-    let started = web_time::Instant::now();
-    if read_at(s.time_of(cid)) {
+    let last = frames - 1;
+    if read_at(s.time_of(cid)) || (last >= 0 && read_at(Tick(first.0 + last * step.0))) {
         return Some(true);
     }
-    let mut seen = std::collections::HashSet::new();
-    for n in std::iter::once(frames - 1).filter(|n| *n >= 0).chain(between) {
+    let started = web_time::Instant::now();
+    let mut seen = std::collections::HashSet::from([last]);
+    for n in between {
         if !seen.insert(n) {
             continue;
         }
-        if started.elapsed() >= CYCLE_TIME {
+        if started.elapsed() >= s.path_cycle_scan {
             return None;
         }
         if read_at(Tick(first.0 + n * step.0)) {
@@ -247,9 +250,6 @@ fn groups_read_the_path(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Opt
     }
     Some(false)
 }
-
-/// How long [`groups_read_the_path`] goes on with another frame.
-const CYCLE_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The shape groups `uid` lies in, outermost first: their transforms carry it into layer space, as
 /// in `effectcraft_render::shapes::item_matrix`. Empty for a mask.
