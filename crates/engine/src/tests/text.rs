@@ -231,6 +231,25 @@ fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
 }
 
 #[test]
+fn cursor_preset_renames_animators_that_differ_from_its_names_only_by_case_or_spacing() {
+    let (mut s, t) = session();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["position"], "name": "typewriter cursor"})).unwrap();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["position"], "name": "CursorColor"})).unwrap();
+
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let names: Vec<&str> = layer.props.group("text/animators").unwrap().groups().map(|animator| animator.name.as_str()).collect();
+    assert_eq!(names, ["typewriter cursor", "CursorColor", "Typewriter Cursor 2", "Cursor Color 2"]);
+    let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    assert!(expression.contains("var __cursorGroupNames = [\"Typewriter Cursor 2\"];"), "{expression}");
+    assert!(expression.contains("animators(\"Cursor Color 2\")"), "{expression}");
+    assert!(!expression.contains("animators(\"Cursor Color\")"), "{expression}");
+
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 6);
+}
+
+#[test]
 fn cursor_preset_refuses_to_replace_an_edited_composed_expression() {
     let (mut s, t) = session();
     s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();

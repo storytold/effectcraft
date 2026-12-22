@@ -439,6 +439,15 @@ fn cursor_animator_by_name<'a>(layer: &'a Layer, name: &str) -> std::result::Res
     Ok(animator)
 }
 
+/// Whether an animator of `animators` would answer to `name` in an expression's
+/// `text.animators(name)` lookup: the host matches names ignoring ASCII case, and then ignoring
+/// case and whitespace, so a preset animator may not reuse a name that differs only that way.
+fn animator_name_taken(animators: &PropGroup, name: &str) -> bool {
+    let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>();
+    let wanted = compact(name);
+    animators.groups().any(|existing| existing.name.eq_ignore_ascii_case(name) || compact(&existing.name) == wanted)
+}
+
 fn validate_cursor_bindings(layer: &Layer, bindings: &CursorBindings) -> std::result::Result<(), String> {
     for binding in &bindings.progress {
         let animator = cursor_animator_by_name(layer, &binding.name)?;
@@ -513,11 +522,11 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         for a in &anims_json {
             let base_name = a.get("name").and_then(Value::as_str).unwrap_or("Animator");
             let mut aname = base_name.to_string();
-            if preset.get("expr").is_some() && anims.groups().any(|existing| existing.name == aname) {
+            if preset.get("expr").is_some() && animator_name_taken(anims, &aname) {
                 let mut suffix = 2;
                 loop {
                     let candidate = format!("{base_name} {suffix}");
-                    if !anims.groups().any(|existing| existing.name == candidate) {
+                    if !animator_name_taken(anims, &candidate) {
                         aname = candidate;
                         break;
                     }
