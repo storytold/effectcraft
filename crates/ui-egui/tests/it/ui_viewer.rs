@@ -3186,6 +3186,50 @@ fn a_recording_ends_when_another_comp_is_opened() {
     }
 }
 
+/// Closing the only comp open during a recording ends it too: the comp comes back at the time it
+/// began, or at its last frame when it was shortened meanwhile, and the drag is over.
+#[test]
+fn a_recording_ends_when_its_comp_is_closed() {
+    use effectcraft_engine::time::Tick;
+    for shorten in [false, true] {
+        let (mut h, id, _) = puppet_harness();
+        let main = h.state().session.state.active_comp.unwrap();
+        h.state_mut().session.set_time(Tick::from_seconds_f64(1.0));
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(3);
+        let began = h.state().session.time_of(main);
+        let pin = drawn_pins(&h)[0];
+        let keys = pin_keys(&h, id, pin);
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        let modifiers = egui::Modifiers::COMMAND;
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for i in 1..=8 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        assert_ne!(h.state().session.time_of(main), began, "recording");
+        if shorten {
+            h.state_mut().session.execute("comp.settings", json!({"comp": main.0, "duration": 0.5})).unwrap();
+        }
+        h.state_mut().session.execute("comp.close", json!({"comp": main.0})).unwrap();
+        assert_eq!(h.state().session.state.active_comp, None);
+        h.step();
+        let last = h.state().session.project.comp(main).unwrap().last_frame_time();
+        assert_eq!(h.state().session.time_of(main), began.min(last), "shorten {shorten}");
+        assert_eq!(shorten, last < began);
+        h.state_mut().session.open_comp(main);
+        let end = at + vec2(60.0, 0.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        assert_eq!(pin_keys(&h, id, pin), keys, "shorten {shorten}: nothing recorded");
+    }
+}
+
 /// A selected pin deleted during a recording (by a script or agent) is left out: the dragged pin
 /// is still recorded.
 #[test]

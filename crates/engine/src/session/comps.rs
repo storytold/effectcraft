@@ -163,6 +163,15 @@ impl Session {
         commands::text_edit::after_external_change(self, edited.as_ref());
     }
 
+    /// Put `comp`'s current time back to `t`, or its last frame when it has become shorter. Unlike
+    /// [`Session::set_time_of`], the comps nested with it keep theirs: nobody moved the time.
+    pub fn restore_time_of(&mut self, c: ItemId, t: Tick) {
+        if let Some(comp) = self.project.comp(c) {
+            let t = comp_frame_at(comp, t);
+            self.state.times.insert(c, t);
+        }
+    }
+
     /// Settings ▸ General ▸ Synchronize Time of All Related Items: moving the current time of
     /// `comp` moves the current time of the comps nested in it (through their precomp layers'
     /// timing) and of the comps it is nested in, so every related viewer shows the same moment.

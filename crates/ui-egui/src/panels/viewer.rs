@@ -240,6 +240,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     let Some(cid) = app.session.active_comp_id() else {
+        // Its comp closed during a recording: nothing below runs to end it.
+        let gid = egui::Id::unique("viewer-gesture");
+        let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
+        drop_puppet_gesture(app, ui, gid, gesture.as_ref());
         empty_state(app, ui, rect);
         return;
     };
@@ -1830,8 +1834,8 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
 }
 
 /// End a Puppet drag that can't go on: Show Pins was turned off, so it would edit pins that can't
-/// be seen, or it is a recording and another comp has been opened, whose time it would run and
-/// whose layers it would write to. What a drag did until then stays (one undo step). A recording is
+/// be seen, or it is a recording and its comp is no longer the one open: it would run another
+/// comp's time and write to its layers. What a drag did until then stays (one undo step). A recording is
 /// dropped, and its comp's current time goes back to where it began.
 fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
     use Gesture::{PinMarquee, PuppetPin, PuppetRecord, PuppetRotate, PuppetScale};
@@ -1844,8 +1848,7 @@ fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::I
     }
     if let Some(PuppetRecord { comp, cti, .. }) = gesture {
         if left {
-            // Only its own time: `set_time_of` would move the comp now open too, when they nest.
-            app.session.state.times.insert(*comp, *cti);
+            app.session.restore_time_of(*comp, *cti);
         } else {
             app.session.set_time(*cti);
         }
