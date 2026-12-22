@@ -1,11 +1,15 @@
 //! Undo, and edits, while a Warp Stabilizer or a 3D Camera Tracker is analysed anew.
 
+use std::sync::Arc;
+
 use effectcraft_project::LayerId;
 use serde_json::{Value, json};
 
 use super::mask_warp::shaky;
 use super::track::{frame_time, setup};
 use crate::Session;
+use crate::analysis::job::HOLD;
+use crate::tracking::lock;
 
 /// An effect that is analysed, and an edit that drops the analysis or the solve made from it.
 struct Case {
@@ -35,8 +39,11 @@ fn applied(case: &Case) -> (Session, LayerId) {
     (s, clip)
 }
 
-/// What the app does in every frame: finish an analysis, start the next one that waits.
+/// What the app does in every frame: finish an analysis, start the next one that waits. However
+/// fast that one is, it is still there to be seen after this.
 fn poll(s: &mut Session) {
+    let hold = HOLD.with(Arc::clone);
+    let _held = lock(&hold);
     s.poll_warp(true);
     s.poll_camera(true);
 }
