@@ -1,7 +1,7 @@
 //! Auxiliary 3D channels: the comp's depth / ID / Cryptomatte pass and the 3D Channel effects on
 //! a precomp of a 3D comp.
 
-use effectcraft_color::Label;
+use effectcraft_color::{BlendMode, Label};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, MatteKind, Project, Solid, TrackMatte};
@@ -164,6 +164,16 @@ fn mismatch(layers: impl FnOnce(&mut Project, &Comp) -> Vec<Layer>) -> Option<St
     })
 }
 
+/// `layers` in a collapsed 3D precomp.
+fn collapsed(p: &mut Project, comp: &Comp, layers: Vec<Layer>) -> Layer {
+    let mut inner = comp.clone();
+    inner.layers = layers.into();
+    let item = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+    let mut precomp = build::layer(p, comp, "Inner", LayerSource::Comp { item }, (W, H), None);
+    (precomp.switches.collapse, precomp.switches.three_d) = (true, true);
+    precomp
+}
+
 #[test]
 fn the_object_id_is_that_of_the_layer_the_picture_shows() {
     let matted = |three_d: bool| {
@@ -199,12 +209,8 @@ fn the_object_id_is_that_of_the_layer_the_picture_shows() {
         (
             "a collapsed precomp with a 3D layer on either side of another one",
             mismatch(|p, c| {
-                let mut inner = c.clone();
-                inner.layers = vec![numbered(p, c, 1, [80.0, 50.0, -50.0]), numbered(p, c, 1, [120.0, 50.0, 50.0])].into();
-                let item = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner.into()));
-                let mut precomp = build::layer(p, c, "Inner", LayerSource::Comp { item }, (W, H), None);
-                (precomp.switches.collapse, precomp.switches.three_d) = (true, true);
-                vec![precomp, numbered(p, c, 2, [100.0, 50.0, 0.0])]
+                let inner = vec![numbered(p, c, 1, [80.0, 50.0, -50.0]), numbered(p, c, 1, [120.0, 50.0, 50.0])];
+                vec![collapsed(p, c, inner), numbered(p, c, 2, [100.0, 50.0, 0.0])]
             }),
         ),
         (
@@ -219,5 +225,38 @@ fn the_object_id_is_that_of_the_layer_the_picture_shows() {
     .into_iter()
     .filter_map(|(what, mismatch)| mismatch.map(|m| format!("{what}: {m}")))
     .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Layer 1 in front of layer 2, as a 2D layer or in a collapsed 3D precomp, and what makes it or
+/// what is behind it less opaque than its own pixels are.
+#[test]
+fn the_channels_blend_the_layers_as_the_picture_does() {
+    let mode = |mode| move |l: &mut Layer| l.blend_mode = mode;
+    let dissolve = |l: &mut Layer| {
+        l.blend_mode = BlendMode::Dissolve;
+        l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
+    };
+    let only_shadows = |l: &mut Layer| l.props.prop_mut("materialOptions/acceptsShadows").unwrap().value = Value::Enum(2);
+    let changes: [(&str, &dyn Fn(&mut Layer)); 5] = [
+        ("Preserve Underlying Transparency", &|l| l.preserve_transparency = true),
+        ("Stencil Alpha", &mode(BlendMode::StencilAlpha)),
+        ("Silhouette Luma", &mode(BlendMode::SilhouetteLuma)),
+        ("Dissolve", &dissolve),
+        ("Accepts Shadows: Only", &only_shadows),
+    ];
+    let mut wrong = vec![];
+    for (what, change) in changes {
+        for three_d in [false, true] {
+            let found = mismatch(|p, c| {
+                let mut first = numbered(p, c, 1, [80.0, 50.0, 0.0]);
+                first.switches.three_d = three_d;
+                change(&mut first);
+                let first = if three_d { collapsed(p, c, vec![first]) } else { first };
+                vec![first, numbered(p, c, 2, [110.0, 50.0, 0.0])]
+            });
+            wrong.extend(found.map(|m| format!("{what}, 3D {three_d}: {m}")));
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
