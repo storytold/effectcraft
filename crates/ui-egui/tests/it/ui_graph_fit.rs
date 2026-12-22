@@ -152,3 +152,28 @@ fn an_unlocked_graph_keys_menu_edits_the_clicked_key() {
     assert_eq!(prop.keys[0].out_interp, effectcraft_engine::keyframe::Interp::Bezier);
     assert_eq!(prop.keys[1].out_interp, effectcraft_engine::keyframe::Interp::Linear);
 }
+
+/// Auto-Select Graph Type shows a value graph in one comp (Rotation) and a speed graph in the other
+/// (Position): switching between them fits the values, not the time.
+#[test]
+fn a_comp_of_the_other_graph_type_leaves_the_time_zoom_alone() {
+    let (mut h, _, uid) = harness(true);
+    let first = h.state().session.active_comp_id().unwrap().0;
+    open_graph(&mut h);
+    let tl = &mut h.state_mut().ui.timeline;
+    (tl.pps, tl.start) = (Some(100.0), 7.0);
+    (tl.graph_auto_zoom, tl.graph_range) = (false, Some((0.0, 1.0)));
+    h.run_steps(2);
+    let s = &mut h.state_mut().session;
+    s.execute("comp.new", json!({"name": "Path", "width": 320, "height": 180, "frameRate": 30, "duration": 20})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"name": "Dot", "color": "#fff", "width": 20, "height": 20})).unwrap()["layer"].as_u64().unwrap();
+    for (t, v) in [(1.0, [0.0, 0.0]), (3.0, [300.0, 100.0])] {
+        s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": t, "value": v})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    h.run_steps(3);
+    h.state_mut().session.execute("comp.open", json!({"comp": first})).unwrap();
+    h.run_steps(3);
+    assert_eq!((h.state().ui.timeline.pps, h.state().ui.timeline.start), (Some(100.0), 7.0));
+    assert_framed(&h, uid, &[0, 1], 300.0, 720.0);
+}

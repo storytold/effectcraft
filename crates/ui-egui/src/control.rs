@@ -326,8 +326,9 @@ fn handle_method(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p:
         "engine.commands" => engine_commands(app, p),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_items(app)).unwrap_or_default()),
         "ui.inspect" => {
-            // (the viewer's zoom and pan it reports are the active pane's)
+            // (the viewer's zoom and pan it reports are the active pane's, the Timeline's the active comp's)
             crate::panels::viewer::sync_framing(app);
+            crate::panels::timeline::sync_view(app);
             ok(inspect(app, ctx))
         }
         "ui.elements" => elements(app, p),
@@ -540,6 +541,8 @@ fn apply_viewer(app: &mut EffectcraftApp, v: &Value) -> Result<(), String> {
 /// Applies timeline `pps`, `start`, `graphEditor`, `showModes`, `openLayers` and `openGroups`
 /// to the UI state, leaving absent fields unchanged.
 fn apply_timeline(app: &mut EffectcraftApp, tl: &Value) {
+    // (pps and start are the active comp's, also one opened since the last tick)
+    crate::panels::timeline::sync_view(app);
     if let Some(v) = tl.get("pps") {
         app.ui.timeline.pps = v.as_f64();
     }

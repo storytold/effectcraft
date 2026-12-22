@@ -1,8 +1,11 @@
 //! The Timeline's time ruler with real input: Alt+wheel zooms out until the whole comp shows
 //! (#158); the Time Navigator's ends drag to zoom and `;` toggles frame level / the whole comp
-//! (#159); markers dragged out of the composition marker bin (#275).
+//! (#159); markers dragged out of the composition marker bin (#275). Each comp keeps its own zoom
+//! and scroll while others are shown.
 
+use crate::support::{click, click_n};
 use effectcraft_engine::Session;
+use effectcraft_engine::project::ItemId;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::{Event, Modifiers, MouseWheelUnit, Pos2, pos2, vec2};
 use egui_kittest::Harness;
@@ -577,4 +580,132 @@ fn the_timeline_follows_the_cti_past_its_edges() {
     let cti = h.state().session.time().seconds();
     let (s4, e4) = visible(&h);
     assert!(s4 > s3 && cti >= s4 && cti <= e4, "paged from {s3}..{e3} to {s4}..{e4} for the CTI at {cti}");
+}
+
+/// "Short" (2 s) and "Long" (10 minutes, more layers than fit the panel), both open, with Long
+/// active: zoomed in with the navigator's ends and scrolled down with the hand. Returns the comps.
+fn two_comps() -> (Harness<'static, EffectcraftApp>, u64, u64) {
+    let mut s = Session::default();
+    let comp = |s: &mut Session, name: &str, duration: f64| {
+        s.execute("comp.new", json!({"name": name, "width": 320, "height": 180, "frameRate": 30, "duration": duration})).unwrap()["comp"].as_u64().unwrap()
+    };
+    let short = comp(&mut s, "Short", 2.0);
+    let long = comp(&mut s, "Long", 600.0);
+    let mut top = 0;
+    for i in 0..40 {
+        top = s.execute("layer.newSolid", json!({"name": format!("Layer {i}"), "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    }
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let track = rect(&h, "timeline.navigator");
+    let end = rect(&h, "timeline.navigator.end").center();
+    drag(&mut h, end, pos2(track.center().x, end.y));
+    let start = rect(&h, "timeline.navigator.start").center();
+    drag(&mut h, start, pos2(track.min.x + track.width() * 0.25, start.y));
+    let row = pos2(rect(&h, "timeline.ruler").center().x, over_bar(&h, top).y);
+    space(&mut h, true);
+    drag(&mut h, row, row - vec2(0.0, 100.0));
+    space(&mut h, false);
+    let (from, pps, scroll) = view(&h);
+    assert!(from > 0.0 && pps.is_some() && scroll > 0.0, "zoomed in and scrolled: {from} {pps:?} {scroll}");
+    (h, short, long)
+}
+
+/// The Timeline's visible span (start, pixels per second) and vertical scroll.
+fn view(h: &Harness<'_, EffectcraftApp>) -> (f64, Option<f64>, f32) {
+    let tl = &h.state().ui.timeline;
+    (tl.start, tl.pps, tl.scroll_y)
+}
+
+/// A comp's view when it is first shown: all of it, from its top layer.
+const WHOLE: (f64, Option<f64>, f32) = (0.0, None, 0.0);
+
+fn active(h: &Harness<'_, EffectcraftApp>) -> Option<ItemId> {
+    h.state().session.active_comp_id()
+}
+
+#[test]
+fn a_comp_keeps_its_timeline_view_while_another_is_open() {
+    let (mut h, short, long) = two_comps();
+    let left = view(&h);
+    click(&mut h, &format!("panel.tab.Timeline.{short}"));
+    assert_eq!(active(&h), Some(ItemId(short)));
+    assert_eq!(view(&h), WHOLE, "a comp not shown before shows whole");
+    click(&mut h, &format!("panel.tab.Timeline.{long}"));
+    assert_eq!(active(&h), Some(ItemId(long)));
+    assert_eq!(view(&h), left);
+}
+
+/// Closing the active comp's tab shows another comp without opening it.
+#[test]
+fn closing_a_comps_tab_shows_the_next_comp_as_it_was_left() {
+    let (mut h, short, long) = two_comps();
+    let left = view(&h);
+    click(&mut h, &format!("panel.tab.Timeline.{short}"));
+    let close = h.get_by_label("Close Short").rect().center();
+    click_n(&mut h, close, 1);
+    assert_eq!(active(&h), Some(ItemId(long)));
+    assert_eq!(view(&h), left);
+}
+
+/// The Project panel opens a comp in the middle of a pass, before the next tick stops the preview
+/// of the comp shown until then: that preview doesn't page the opened comp to its current time.
+#[test]
+fn opening_a_comp_during_a_preview_of_another_shows_it_as_it_was_left() {
+    let (mut h, short, long) = two_comps();
+    let left = view(&h);
+    let open = |h: &mut Harness<'_, EffectcraftApp>, comp: u64| {
+        let name = rect(h, &format!("project.item.{comp}.name")).center();
+        click_n(h, name, 2);
+        assert_eq!(active(h), Some(ItemId(comp)));
+    };
+    open(&mut h, short);
+    h.state_mut().playback.playing = true;
+    open(&mut h, long);
+    assert!(!h.state().playback.playing, "the switch stopped the preview");
+    assert_eq!(view(&h), left);
+}
+
+/// A 60 s comp, the first of its project, and its id.
+fn new_comp(h: &mut Harness<'_, EffectcraftApp>) -> u64 {
+    let r = h.state_mut().session.execute("comp.new", json!({"name": "Comp", "width": 320, "height": 180, "duration": 60})).unwrap();
+    h.run_steps(3);
+    r["comp"].as_u64().unwrap()
+}
+
+/// [`new_comp`], zoomed in.
+fn zoomed_comp() -> (Harness<'static, EffectcraftApp>, u64) {
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
+    let id = new_comp(&mut h);
+    let tl = &mut h.state_mut().ui.timeline;
+    (tl.pps, tl.start) = (Some(200.0), 10.0);
+    h.run_steps(2);
+    assert_ne!(view(&h), WHOLE);
+    (h, id)
+}
+
+/// The next project uses the comp ids again. Its comp is open before the next tick, as when a
+/// project file opens, so the id of the comp shown never changes.
+#[test]
+fn a_comp_of_the_next_project_shows_whole() {
+    let (mut h, id) = zoomed_comp();
+    h.state_mut().session.execute("file.newProject", json!({})).unwrap();
+    assert_eq!(new_comp(&mut h), id, "the id is used again");
+    assert_eq!(view(&h), WHOLE);
+}
+
+/// Undoing a new comp frees its id for the next one.
+#[test]
+fn a_new_comp_with_the_id_of_an_undone_one_shows_whole() {
+    let (mut h, id) = zoomed_comp();
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(new_comp(&mut h), id, "the id is used again");
+    assert_eq!(view(&h), WHOLE);
 }

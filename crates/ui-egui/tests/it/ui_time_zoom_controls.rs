@@ -152,3 +152,40 @@ fn zoomed_in_the_ruler_stops_at_the_comp_end() {
     assert!(span < 9.0, "zoomed in: {span}");
     assert!((start + span - 10.0).abs() < 0.05, "the view ends at 10 s: {start} + {span}");
 }
+
+/// Opens a new comp, then handles the request, with no tick between the two. Returns its result.
+fn right_after_opening_a_comp(h: &mut Harness<'_, EffectcraftApp>, method: &str, params: Value) -> Value {
+    let ctx = h.ctx.clone();
+    let new = json!({"command": "comp.new", "params": {"name": "Other", "width": 320, "height": 180, "frameRate": 30, "duration": 10}});
+    let mut result = Value::Null;
+    for (method, params) in [("engine.execute", new), (method, params)] {
+        let (req, _rx) = ControlRequest::new(method, params);
+        let now = h.state().now();
+        let Outcome::Done(mut v) = control::handle(h.state_mut(), &ctx, &req, now) else { panic!("{method} waits") };
+        assert!(v["ok"] != false, "{method}: {v}");
+        result = v["result"].take();
+    }
+    result
+}
+
+/// The zoom is that comp's, and the comp shown until then keeps its own.
+#[test]
+fn a_zoom_set_right_after_opening_a_comp_is_that_comps() {
+    let mut h = harness(false);
+    let first = h.state().session.active_comp_id().unwrap().0;
+    send(&mut h, "ui.key", json!({"key": "="}));
+    let left = view(&h);
+    right_after_opening_a_comp(&mut h, "ui.set", json!({"timeline": {"pps": 500.0, "start": 2.0}}));
+    h.run_steps(3);
+    assert_eq!((h.state().ui.timeline.pps, h.state().ui.timeline.start), (Some(500.0), 2.0));
+    send(&mut h, "engine.execute", json!({"command": "comp.open", "params": {"comp": first}}));
+    assert_eq!(view(&h), left);
+}
+
+#[test]
+fn the_zoom_read_right_after_opening_a_comp_is_that_comps() {
+    let mut h = harness(false);
+    send(&mut h, "ui.set", json!({"timeline": {"pps": 500.0, "start": 2.0}}));
+    let state = right_after_opening_a_comp(&mut h, "ui.inspect", json!({}));
+    assert_eq!((&state["ui"]["timeline"]["pps"], &state["ui"]["timeline"]["start"]), (&Value::Null, &json!(0.0)));
+}
