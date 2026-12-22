@@ -1173,7 +1173,7 @@ fn folder_reads(s: &mut Session, p: &Value) -> Result<Value> {
         "file.reloadFootage" => by_default(crate::footage_reload::run_paths(s, &items_p(s, params)?)),
         "footage.reloadChanged" => by_default(crate::footage_reload::changed_run_paths(s)),
         "footage.check" => by_default(crate::footage_check::run_paths(s, crate::footage_check::requested(params))),
-        "file.importTimeline" => by_default(super::timeline::media_paths(s, params)?),
+        "file.importTimeline" => super::timeline::media_reads(s, params)?,
         "file.replaceFootage" => str_p(params, "path")
             .zip(items_p(s, params)?.first())
             .map(|(path, item)| (path.to_string(), replace_options(params, s.project.item(*item).map(|it| &it.kind))))

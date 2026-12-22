@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p};
 use crate::jobs::TaskCtl;
+use crate::sequence::SequenceOptions;
 use crate::{EngineError, Exporter, Result, Session, cmd};
 
 mod coverage;
@@ -47,20 +48,20 @@ fn timeline_document(s: &Session, p: &Value) -> Result<(Vec<u8>, Option<Timeline
     Ok((bytes, format, opts))
 }
 
-/// The media files that are there among those `file.importTimeline` with these params names: it
-/// probes each the way it imports, with its run.
-pub(super) fn media_paths(s: &Session, p: &Value) -> Result<Vec<String>> {
+/// The media files `file.importTimeline` with these params looks for, with how it would group each.
+/// One that isn't there brings no run, but is listed too: a client that may read only some folders
+/// must not learn which files are in the others.
+pub(super) fn media_reads(s: &Session, p: &Value) -> Result<Vec<(String, SequenceOptions)>> {
     let (bytes, format, opts) = timeline_document(s, p)?;
-    let mut paths = vec![];
+    let mut reads = vec![];
     let mut note = |m: &str| {
-        if s.services.exists(m) {
-            // A relative one is read against this app's working folder.
-            paths.push(std::path::absolute(m).map_or_else(|_| m.to_string(), |a| a.to_string_lossy().into_owned()));
-        }
+        // A relative one is read against this app's working folder.
+        let path = std::path::absolute(m).map_or_else(|_| m.to_string(), |a| a.to_string_lossy().into_owned());
+        reads.push((path, SequenceOptions { sequence: s.services.exists(m), ..Default::default() }));
         None
     };
     effectcraft_interchange::import(&mut Project::default(), &bytes, format, &opts, &mut note).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(paths)
+    Ok(reads)
 }
 
 fn import_timeline(s: &mut Session, p: &Value) -> Result<Value> {

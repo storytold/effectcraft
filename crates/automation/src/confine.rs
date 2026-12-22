@@ -484,6 +484,10 @@ impl Confinement {
         if id == "engine.batch" {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
                 let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else { continue };
+                // Files outside the roots are left out of its answer when it runs on its own.
+                if inner == "footage.folderReads" {
+                    return Err(Error::BadArgs(format!("`{inner}` in a batch: run it on its own while file access is confined")));
+                }
                 let inner_params = step.get("params").cloned().unwrap_or(Value::Null);
                 // A whole `params` given as a `$N` reference becomes an earlier step's result
                 // only as the batch runs, so none of its file paths would have been checked
@@ -678,12 +682,31 @@ impl Confinement {
         let reads = found["reads"].as_array().ok_or_else(|| unknown("update the connected app".into()))?;
         for read in reads {
             let path = read["path"].as_str().ok_or_else(|| unknown("update the connected app".into()))?;
+            // A timeline can name any file. One outside the roots is refused in the same words
+            // whether it is there or not: the answer must not tell which files are.
+            if id == "file.importTimeline" && !self.may_read(path) {
+                return Err(Error::BadArgs(format!(
+                    "`{id}`: the timeline names `{path}`, which is outside the automation roots. A session started with --headless (and without --bridge) imports it with that file missing."
+                )));
+            }
             let sequence = read["sequence"] == true;
             let opts = SequenceOptions { sequence, folders: sequence, alphabetical: read["alphabetical"] == true, preserve_runs: false };
             // Replace Footage takes what its path gives; the others only add what a run brings.
             self.check_taken(id, &[without_dot_dot(path)], opts, id == "file.replaceFootage")?;
         }
         Ok(())
+    }
+
+    /// Whether `path`, as a project or a timeline spells it, is inside the read roots.
+    fn may_read(&self, path: &str) -> bool {
+        self.check(&without_dot_dot(path), Access::Read).is_ok()
+    }
+
+    /// Leave the files outside the read roots out of what `footage.folderReads` found.
+    pub(crate) fn leave_out_unreadable(&self, found: &mut Value) {
+        if let Some(reads) = found.get_mut("reads").and_then(Value::as_array_mut) {
+            reads.retain(|read| read["path"].as_str().is_some_and(|path| self.may_read(path)));
+        }
     }
 
     /// The files the app would take for `paths` with `opts` are inside the read roots: all of

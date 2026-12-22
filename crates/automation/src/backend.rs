@@ -206,7 +206,13 @@ impl Backend {
             }
         }
         refuse_missing_footage(id, &mut params)?;
-        self.run(id, params)
+        let mut found = self.run(id, params)?;
+        if id == "footage.folderReads"
+            && let Some(c) = &self.confinement
+        {
+            c.leave_out_unreadable(&mut found);
+        }
+        Ok(found)
     }
 
     fn run(&mut self, id: &str, params: Value) -> Result<Value> {

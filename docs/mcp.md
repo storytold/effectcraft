@@ -34,12 +34,14 @@ Over the bridge, where the desktop app lists the folder, a command that would ta
 refused: an import, a timeline's import, setting a proxy and File Info. Replace Footage and the
 commands that read footage again (`file.reloadFootage`, `footage.reloadChanged`,
 `footage.check`) are refused outright there: run them in a `--headless` session. The timeline
-import also runs on its own, not in a batch.
+import also runs on its own, not in a batch, and is refused when the timeline names media outside
+the roots, whether that file is there or not; a headless session imports it with the file missing.
 `prefs.set` can't turn on Automatically Reload Footage ▸ All Footage there. The app's own
 automatic reload and its check after opening a project are not checked. Those refusals rest on
 a listing `mcp` makes just before it forwards the command; the app lists the folder again when it
-runs it, and nothing ties the two together, so a link another process adds or points elsewhere in
-between is not caught. A Post-Render Action (import, Import & Replace Usage, Set Proxy: queued by
+runs it, and nothing ties the two together, so a link another process adds or points elsewhere, or
+a timeline it rewrites, in between is not caught.
+A Post-Render Action (import, Import & Replace Usage, Set Proxy: queued by
 `render.preRender`, `file.createProxy` or `renderQueue.setOutputModule`) imports the rendered
 file's run from the output folder when the render ends. Starting the render
 (`renderQueue.render`) is refused while that folder holds a link that leads outside the write
