@@ -269,6 +269,9 @@ Commands (CLI, MCP, control channel):
 - `video.enableOutput`, `video.device`, `video.outputDuringPlayback`, `video.mirrorOnMonitor`,
   `video.disableWhenBackground`: Video Preview, a second window (or full screen on the display
   it is on) showing the composition frame, Mercury Transmit-style
+- `video.windowPosition`: where the Video Preview window last was (`[x, y]`, its outer top-left
+  in points; empty until it is first shown), saved when it moves so it reopens, and goes full
+  screen, on the same monitor
 - `threeD.showReferenceAxes`: world X/Y/Z axes in the viewer corner of comps with 3D layers
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
