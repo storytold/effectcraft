@@ -203,14 +203,15 @@ pub fn pass_start(app: &EffectcraftApp, ctx: &egui::Context) {
 /// Every frame: a disarmed eyedropper lets go of its state and the session's probe.
 pub fn upkeep(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let sid = pick_id();
-    // Another project (New, Open, Revert) ends a pick: it is kept by layer id and property uid,
-    // which the next project reuses.
+    // Another project (New, Open, Revert) ends a pick, one of a text colour too: it is kept by layer
+    // id and property uid, which the next project reuses.
     let eid = egui::Id::unique("viewer-fx-pick-project");
     let epoch = app.session.script_ui.project_epoch;
     let seen = ctx.data(|d| d.get_temp::<u64>(eid));
     if seen != Some(epoch) {
-        if seen.is_some() && app.ui.fx_pick.is_some() {
+        if seen.is_some() && (app.ui.fx_pick.is_some() || app.ui.text_color_pick.is_some()) {
             app.ui.fx_pick = None;
+            app.ui.text_color_pick = None;
             app.ui.status.clear();
         }
         ctx.data_mut(|d| d.insert_temp(eid, epoch));

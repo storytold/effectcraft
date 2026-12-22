@@ -802,3 +802,102 @@ fn the_window_waits_for_what_is_done_in_a_panels_own_window() {
     to_window(&host, Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
     assert!(wait_for(&mut h, 10, showing), "closed: the window opens");
 }
+
+/// A project with a point parameter and a text layer, the check of its open held back by `disk`, and the viewer pick of
+/// `button` (an automation id made from the uid of the point parameter) armed.
+fn armed_pick(disk: &Arc<Disk>, button: impl Fn(u64) -> String, layer: &str, panel: PanelKind) -> (tempfile::TempDir, Harness<'static, EffectcraftApp>) {
+    let (dir, path) = unplugged_with(|s, _| {
+        s.execute("layer.newText", json!({"text": "Title"})).unwrap();
+        let plate = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#40b080"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("effect.apply", json!({"layer": plate, "effect": "ec.control.point"})).unwrap();
+    });
+    let mut h = open_on(&path, disk);
+    let comp = h.state().session.active_comp().unwrap();
+    let picked = comp.layers.iter().find(|l| l.name == layer).unwrap().id;
+    let mut point = None;
+    comp.layers.iter().find(|l| l.name == "Plate").unwrap().effects().unwrap().walk("", &mut |_, p| {
+        if p.match_id == "point" {
+            point = Some(p.uid);
+        }
+    });
+    let point = point.expect("setup: the effect has a point");
+    h.state_mut().session.state.selected_layers = vec![picked];
+    h.state_mut().show_panel(panel);
+    h.run_steps(4);
+    click(&mut h, &button(point));
+    assert!(picking(&h), "setup: the pick is armed");
+    (dir, h)
+}
+
+fn armed_point_pick(disk: &Arc<Disk>) -> (tempfile::TempDir, Harness<'static, EffectcraftApp>) {
+    armed_pick(disk, |uid| format!("effectControls.prop.{uid}.crosshair"), "Plate", PanelKind::EffectControls)
+}
+
+fn armed_text_colour_pick(disk: &Arc<Disk>) -> (tempfile::TempDir, Harness<'static, EffectcraftApp>) {
+    armed_pick(disk, |_| "character.fill.eyedropper".into(), "Title", PanelKind::Character)
+}
+
+fn picking(h: &Harness<'_, EffectcraftApp>) -> bool {
+    h.state().ui.fx_pick.is_some() || h.state().ui.text_color_pick.is_some()
+}
+
+/// The check can end while a crosshair or an eyedropper waits for its click in the viewer: the window waits for it, and
+/// the Escape that ends the pick does not dismiss the window as well.
+#[test]
+fn the_window_waits_for_an_armed_viewer_pick() {
+    for arm in [armed_point_pick, armed_text_colour_pick] {
+        let disk = Disk::new(true);
+        let (_dir, mut h) = arm(&disk);
+        disk.hold(false);
+        assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+        h.run_steps(5);
+        assert_eq!(missing(&h), 1);
+        assert!(!showing(&h) && picking(&h), "no window while the pick waits for its click");
+        h.key_press(Key::Escape);
+        h.step();
+        assert!(!picking(&h), "Escape ends the pick");
+        assert!(wait_for(&mut h, 10, showing), "then the window opens");
+        h.run_steps(5);
+        assert!(showing(&h), "and the Escape did not dismiss it");
+    }
+}
+
+/// A pick that no click can end any more does not hold the window back: its layer is gone, or no viewer is drawn.
+#[test]
+fn a_pick_that_cannot_be_made_does_not_hold_the_window_back() {
+    for arm in [armed_point_pick, armed_text_colour_pick] {
+        for layer_gone in [true, false] {
+            let disk = Disk::new(true);
+            let (_dir, mut h) = arm(&disk);
+            disk.hold(false);
+            assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+            h.run_steps(5);
+            assert!(!showing(&h), "setup: the window waits for the pick");
+            if layer_gone {
+                h.state_mut().session.execute("edit.clear", json!({})).unwrap();
+            } else {
+                h.state_mut().toggle_maximize(PanelKind::Project);
+            }
+            assert!(wait_for(&mut h, 10, showing), "the window opens (layer gone: {layer_gone})");
+        }
+    }
+}
+
+/// Another project ends a pick armed in the one before, whose layer ids it uses again: its window opens.
+#[test]
+fn a_pick_armed_before_another_project_is_opened_ends_with_its_project() {
+    for arm in [armed_point_pick, armed_text_colour_pick] {
+        let disk = Disk::new(true);
+        let (dir, mut h) = arm(&disk);
+        // An open waits for the check of the project before it.
+        disk.hold(false);
+        assert!(wait_for(&mut h, 10, checked), "setup: the first project's footage check finished");
+        disk.hold(true);
+        let path = dir.path().join("p.ecproj").to_string_lossy().into_owned();
+        h.state_mut().session.execute("file.open", json!({"path": path})).unwrap();
+        h.run_steps(2);
+        assert!(!picking(&h), "the pick ended with its project");
+        disk.hold(false);
+        assert!(wait_for(&mut h, 10, showing), "the window opens");
+    }
+}

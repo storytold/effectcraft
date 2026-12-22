@@ -47,6 +47,8 @@ pub(crate) enum InUse {
     No,
     /// A text field has the keyboard.
     Typing,
+    /// A crosshair or an eyedropper waits for its click in the viewer.
+    Picking,
     /// A menu or a popup (a list, a colour picker, tool options, the Mini-Flowchart) is open, a mouse button is down or
     /// was just released, or Escape was just pressed.
     Holding,
@@ -64,6 +66,8 @@ pub(crate) fn in_use(ctx: &egui::Context) -> InUse {
     // An Escape that ended the typing or closed a menu would dismiss the window in the same pass.
     if popup || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.key_pressed(egui::Key::Escape)) {
         InUse::Holding
+    } else if super::effect_controls::pick_drawn(ctx) {
+        InUse::Picking
     } else if ctx.text_edit_focused() {
         InUse::Typing
     } else {
@@ -140,7 +144,7 @@ pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if !app.dialog_state.missing_footage.due
         || super::precomp::modal_open(app)
         || app.file_dialogs.any()
-        || app.session.tasks.iter().any(|t| t.kind == "footageCheck" || t.kind == "relink")
+        || app.session.tasks.iter().any(|t| matches!(t.kind, "footageCheck" | "relink"))
         || app.session.state.text_edit.is_some()
     {
         return;
@@ -151,8 +155,8 @@ pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
     match in_use(ctx).max(panel_windows) {
         InUse::No => {}
-        // The pass that ends the typing gets past this: no repaint is needed.
-        InUse::Typing => return,
+        // The pass that ends the typing or the pick gets past this or asks for a repaint below: none is needed here.
+        InUse::Typing | InUse::Picking => return,
         InUse::Holding => {
             // The release, the key or the click that closed the menu may be the last event for a while.
             ctx.request_repaint();
