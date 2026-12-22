@@ -172,6 +172,34 @@ impl Tidy {
     }
 }
 
+/// The most segment pairs [`crossings_bounded`] looks at before it calls the input too tangled
+/// (sixty-four million: about a second of scanning, where the sweep would have to
+/// keep a record for every actual crossing of such pairs).
+const MAX_SEGMENT_PAIRS: usize = 64_000_000;
+
+/// Whether the segments of `paths` overlap each other in few enough places for the sweep:
+/// segments are sorted by their left edge and each is compared with those starting before its
+/// right edge, up to [`MAX_SEGMENT_PAIRS`] comparisons. Thousands of mutually crossing segments
+/// make millions of intersection records, retained all at once, so input that fails this is
+/// refused before the sweep starts.
+fn crossings_bounded<'a>(paths: impl IntoIterator<Item = &'a BezPath>) -> bool {
+    let mut boxes: Vec<kurbo::Rect> = paths.into_iter().flat_map(|p| p.segments().map(|s| s.bounding_box())).collect();
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let mut compared = 0usize;
+    for (i, a) in boxes.iter().enumerate() {
+        for b in &boxes[i + 1..] {
+            if b.x0 > a.x1 {
+                break;
+            }
+            compared += 1;
+            if compared > MAX_SEGMENT_PAIRS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// An arrangement (planar subdivision) of N filled paths.
 pub(crate) struct Arrangement {
     top: Topology<Multi>,
@@ -183,6 +211,10 @@ impl Arrangement {
     pub(crate) fn new(paths: &[(BezPath, FillRule)]) -> Option<Self> {
         let closed: Vec<BezPath> = paths.iter().map(|(p, _)| close_subpaths(p)).collect();
         if !closed.iter().all(finite) {
+            return None;
+        }
+        if !crossings_bounded(&closed) {
+            log::warn!("path boolean: the paths cross each other in too many places; not combined");
             return None;
         }
         let eps = eps_for(&closed);
@@ -204,6 +236,10 @@ impl Arrangement {
 pub(crate) fn normalize_contours(p: &BezPath, rule: FillRule) -> Option<Contours> {
     let bp = close_subpaths(p);
     if !finite(&bp) {
+        return None;
+    }
+    if !crossings_bounded([&bp]) {
+        log::warn!("path boolean: the path crosses itself in too many places; not normalized");
         return None;
     }
     let top = Topology::<i32>::from_path(&bp, eps_for([&bp])).ok()?;
@@ -412,6 +448,29 @@ pub fn filled_area(path: &BezPath, rule: FillRule) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tangle_of_long_segments_is_refused_before_the_sweep() {
+        // 12,000 long lines, all of whose boxes overlap: 72 million pairs, and the sweep would
+        // keep a record for each crossing. The scan stops long before that.
+        let mut tangle = BezPath::new();
+        for i in 0..12_000 {
+            let y = f64::from(i) * 0.005;
+            tangle.move_to((0.0, y));
+            tangle.line_to((100.0, 60.0 - y));
+        }
+        assert!(!crossings_bounded([&tangle]));
+        assert!(normalize(&tangle, FillRule::NonZero).elements().is_empty());
+        assert!(boolean_n(&[(tangle, FillRule::NonZero)], |m| m[0]).elements().is_empty());
+        // A plain shape is not affected.
+        let mut square = BezPath::new();
+        square.move_to((0.0, 0.0));
+        square.line_to((10.0, 0.0));
+        square.line_to((10.0, 10.0));
+        square.line_to((0.0, 10.0));
+        square.close_path();
+        assert!(crossings_bounded([&square]));
+    }
 
     #[test]
     fn sparse_windings_add_and_restrict() {
