@@ -827,7 +827,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "Fast Box Blur",
             "Blur & Sharpen",
             vec![
-                p("radius", "Blur Radius", num(0.0), slider(0.0, 3000.0, 0.0, 50.0, 1)),
+                p("radius", "Blur Radius", num(0.0), slider(0.0, 30000.0, 0.0, 50.0, 1)),
                 p("iterations", "Iterations", num(3.0), slider(1.0, 50.0, 1.0, 5.0, 0)),
                 p("dimensions", "Blur Dimensions", Value::Enum(0), dims()),
                 p("repeatEdge", "Repeat Edge Pixels", Value::Bool(false), ParamUi::Checkbox),
