@@ -367,6 +367,10 @@ fn a_division_after_a_commented_keyword_member_in_a_template_is_a_division() {
     assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
     assert_close!(f.num("var o = { typeof: 6 };\n`${o.// c\ntypeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
     assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    // A `/*` in a string before the member is no comment.
+    let routes = "var routes = { '/*': { default: 6 } };\n";
+    assert_close!(f.num(&format!("{routes}`${{routes[\"/*\"]./*c*/default / 2}}`; length = 5; length === 5 ? 8 / 2 : 0"), 0.0), 4.0);
+    assert_close!(f.num(&format!("{routes}`${{routes[\"/*\"]./*c*/default / 2}}`; ([1, 2] + [3, 4])[0]"), 0.0), 4.0);
 }
 
 /// The text of a template inside a `${…}` is text: a `//` in a URL there must not end the outer

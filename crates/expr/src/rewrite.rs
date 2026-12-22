@@ -189,139 +189,79 @@ fn skip_string(c: &[char], mut i: usize) -> usize {
     (i + 1).min(c.len())
 }
 
-/// The index in `c` where the name that ends at `at` (inclusive) starts.
-fn word_start(c: &[char], at: usize) -> usize {
-    let mut b = at;
-    while b > 0 && is_ident_part(c[b - 1]) {
-        b -= 1;
-    }
-    b
+/// What the code of a template's `${…}` held last, carried forward by the scan of that code (which
+/// skips strings, comments, regexes and nested templates whole), so no text is searched backwards
+/// for a comment or a `.`: a `/*` in a string (`routes["/*"]./*c*/default`) is never taken for one.
+#[derive(Clone, Copy, Default)]
+struct Code {
+    /// The last character of code (not white space, not in a comment) and its index; a string,
+    /// a template or a regex counts as one character (`"`, `` ` ``, `/`).
+    last: Option<(char, usize)>,
+    /// When `last` ends a name: where the name starts and whether it is a member's name (`a.x`,
+    /// `a?.x`, `this.#x`; not after `...`).
+    word: Option<(usize, bool)>,
+    /// Whether what came before that name ends a value (`x`, `o.default`, `)`), for a loop's `of`.
+    before_ends_value: bool,
 }
 
-/// The index of the last character of code before `end` and from `floor` on (where the code of
-/// the substitution starts: the template text before it is no code), if any. White space and
-/// comments, block and line ones, are skipped (`o./*c*/typeof` and `o.// c⏎typeof` are members).
-/// `end` is in code.
-fn code_before(c: &[char], floor: usize, end: usize) -> Option<usize> {
-    let mut k = end.min(c.len());
-    while k > floor {
-        k -= 1;
-        if is_line_break(c[k]) {
-            // The line before ends here: from its line comment on, if it has one, it is no code.
-            if let Some(s) = line_comment_start(c, floor, k) {
-                k = s;
+impl Code {
+    /// Note the character of code `ch` at `i`.
+    fn note(&mut self, c: &[char], ch: char, i: usize) {
+        if is_ident_part(ch) {
+            let goes_on = self.last.is_some_and(|(p, at)| is_ident_part(p) && at + 1 == i);
+            if !goes_on {
+                let member = self.last.is_some_and(|(p, at)| p == '#' || (p == '.' && !(at > 0 && c[at - 1] == '.')));
+                self.before_ends_value = match (self.last, self.word) {
+                    (Some((_, at)), Some((start, m))) => m || !is_operand_keyword(&c[start..=at]),
+                    (Some((p, _)), None) => matches!(p, ')' | ']' | '}' | '"' | '\'' | '`'),
+                    (None, _) => false,
+                };
+                self.word = Some((i, member));
             }
-        } else if c[k] == '/' && k > floor && c[k - 1] == '*' {
-            match block_comment_start(c, floor, k - 1) {
-                Some(s) => k = s,
-                None => return Some(k),
-            }
-        } else if !is_space(c[k]) {
-            return Some(k);
+        } else {
+            self.word = None;
+        }
+        self.last = Some((ch, i));
+    }
+
+    /// Can a `/` here start a regular expression? The same question as [`regex_allowed`], read
+    /// from characters: after an operator or a keyword that takes an operand (`typeof /[/*]/`),
+    /// yes; after a value or a member's name, however commented (`o./*c*/typeof / 2`), no.
+    fn regex_may_start(&self, c: &[char]) -> bool {
+        let Some((p, at)) = self.last else { return true };
+        if "(,=:[!&|?{;<>~^%*".contains(p) {
+            return true;
+        }
+        if p == '+' || p == '-' {
+            // `a++ / 2` divides.
+            return !at.checked_sub(1).is_some_and(|k| c[k] == p);
+        }
+        let Some((start, member)) = self.word else { return false };
+        if member {
+            return false;
+        }
+        let word = &c[start..=at];
+        if word.iter().copied().eq("let".chars()) {
+            false
+        } else if word.iter().copied().eq("of".chars()) {
+            // A keyword only after a loop's target (`for (x of /a/.exec(s))`); else a name.
+            self.before_ends_value
+        } else {
+            is_operand_keyword(word)
         }
     }
-    None
 }
 
-/// Where the block comment whose `*/` is at `star` starts, from `floor` on: the first `/*` since
-/// the `*/` before it (comments do not nest), `None` if there is none.
-fn block_comment_start(c: &[char], floor: usize, star: usize) -> Option<usize> {
-    let mut open = None;
-    let mut j = star;
-    while j > floor {
-        j -= 1;
-        if c[j] == '/' && c.get(j + 1) == Some(&'*') && j + 1 < star {
-            open = Some(j);
-        } else if c[j] == '*' && c.get(j + 1) == Some(&'/') && open.is_none_or(|o| j + 1 < o) {
-            break;
-        }
-    }
-    open
+/// Is `word` a keyword that an operand may follow (the delimiter and prefix keywords)?
+fn is_operand_keyword(word: &[char]) -> bool {
+    DELIM_KW.iter().chain(PREFIX_KW).any(|k| word.iter().copied().eq(k.chars()))
 }
 
-/// Where the line comment of the line that ends at the line break at `br` starts, if it has one:
-/// the first `//` in it (from `floor` on) that is in no string and no block comment.
-fn line_comment_start(c: &[char], floor: usize, br: usize) -> Option<usize> {
-    let mut i = (floor..br).rev().find(|&k| is_line_break(c[k])).map_or(floor, |k| k + 1);
-    while i < br {
-        match c[i] {
-            '\'' | '"' | '`' => {
-                let q = c[i];
-                i += 1;
-                while i < br && c[i] != q {
-                    i += if c[i] == '\\' { 2 } else { 1 };
-                }
-            }
-            '/' if c.get(i + 1) == Some(&'/') => return Some(i),
-            '/' if c.get(i + 1) == Some(&'*') => {
-                i += 2;
-                while i < br && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Is the name that starts at `start` a member's name (`a.x`, `a?.x`, `this.#x`)? A `...` is not.
-/// `floor` is where the code it is in starts (see [`code_before`]).
-fn member_at(c: &[char], floor: usize, start: usize) -> bool {
-    code_before(c, floor, start).is_some_and(|k| c[k] == '#' || (c[k] == '.' && !(k > 0 && c[k - 1] == '.')))
-}
-
-/// Does the name `word` at `start` end a value (`o.default`, `x`), not a keyword that takes an operand?
-fn word_ends_value(c: &[char], floor: usize, start: usize, word: &str) -> bool {
-    member_at(c, floor, start) || !(DELIM_KW.contains(&word) || PREFIX_KW.contains(&word))
-}
-
-/// Can a `/` after the character `prev` (at that index of `c`) start a regular expression? The
-/// same question as [`regex_allowed`], read from characters: after an operator or a keyword
-/// that takes an operand (`typeof /[/*]/`), yes; after a value, no. `floor` is where the code of
-/// the substitution starts.
-fn regex_may_start(c: &[char], floor: usize, prev: Option<(char, usize)>) -> bool {
-    let Some((p, at)) = prev else { return true };
-    if "(,=:[!&|?{;<>~^%*".contains(p) {
-        return true;
-    }
-    if p == '+' || p == '-' {
-        // `a++ / 2` divides.
-        return !at.checked_sub(1).is_some_and(|k| c[k] == p);
-    }
-    if !is_ident_part(p) || at >= c.len() {
-        return false;
-    }
-    let start = word_start(c, at);
-    let word: String = c[start..=at].iter().collect();
-    if member_at(c, floor, start) {
-        return false;
-    }
-    match word.as_str() {
-        "let" => false,
-        // A keyword only after a loop's target (`for (x of /a/.exec(s))`); else a name.
-        "of" => code_before(c, floor, start).is_some_and(|k| {
-            let ch = c[k];
-            if is_ident_part(ch) {
-                let s = word_start(c, k);
-                word_ends_value(c, floor, s, &c[s..=k].iter().collect::<String>())
-            } else {
-                matches!(ch, ')' | ']' | '}' | '\'' | '"' | '`')
-            }
-        }),
-        w => DELIM_KW.contains(&w) || PREFIX_KW.contains(&w),
-    }
-}
-
-/// For a `/` at `i` in the code of a template's `${…}`, which starts at `floor`: the index after
-/// the comment or the regular expression literal that starts there, or `None` when it is a
-/// division. `prev` is the last character of code before it (not white space, not a comment) and
-/// its index, `None` at the start of the code. A `/` after something that ends a value is a
-/// division; after something that cannot is the start of a regex, whose `/` or `*` inside
-/// (`/\//`, `/[/*]/`) starts no comment.
-fn skip_slash(c: &[char], i: usize, floor: usize, prev: Option<(char, usize)>) -> Option<usize> {
+/// For a `/` at `i` in the code of a template's `${…}`: the index after the comment or the regular
+/// expression literal that starts there, or `None` when it is a division. `code` is what that code
+/// held before it. A `/` after something that ends a value is a division; after something that
+/// cannot is the start of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
+fn skip_slash(c: &[char], i: usize, code: &Code) -> Option<usize> {
     match c.get(i + 1) {
         Some('*') => {
             let mut k = i + 2;
@@ -337,7 +277,7 @@ fn skip_slash(c: &[char], i: usize, floor: usize, prev: Option<(char, usize)>) -
             }
             Some(k)
         }
-        _ if regex_may_start(c, floor, prev) => Some(skip_regex(c, i)),
+        _ if code.regex_may_start(c) => Some(skip_regex(c, i)),
         _ => None,
     }
 }
@@ -345,13 +285,13 @@ fn skip_slash(c: &[char], i: usize, floor: usize, prev: Option<(char, usize)>) -
 /// The index after the template literal that starts at `i`. A template inside a `${…}` is
 /// followed on a stack, not by recursion (this runs on up to 4 MiB of text before any nesting
 /// check): one entry per open template with the brace depth of its current substitution (0 while
-/// in its text, where nothing is code: `` `${`http://x`}` `` has no comment), the last
-/// character of code in that substitution and where its code starts.
+/// in its text, where nothing is code: `` `${`http://x`}` `` has no comment) and what the code
+/// of that substitution held last.
 fn skip_template(c: &[char], mut i: usize) -> usize {
     i += 1;
-    let mut stack: Vec<(usize, Option<(char, usize)>, usize)> = vec![(0, None, i)];
+    let mut stack: Vec<(usize, Code)> = vec![(0, Code::default())];
     while i < c.len() {
-        let Some(&(depth, prev, floor)) = stack.last() else { break };
+        let Some(&(depth, code)) = stack.last() else { break };
         let top = stack.len() - 1;
         match c[i] {
             '\\' => i += 1,
@@ -361,24 +301,23 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
                     return i + 1;
                 }
             }
-            '`' => stack.push((0, None, i + 1)),
+            '`' => stack.push((0, Code::default())),
             '$' if depth == 0 && c.get(i + 1) == Some(&'{') => {
-                stack[top].0 = 1;
-                stack[top].2 = i + 2;
+                stack[top] = (1, Code::default());
                 i += 1;
             }
             '{' if depth > 0 => stack[top].0 += 1,
             '}' if depth > 0 => stack[top].0 -= 1,
             '\'' | '"' if depth > 0 => {
+                stack[top].1.note(c, '"', i);
                 i = skip_string(c, i);
-                stack[top].1 = Some(('"', i));
                 continue;
             }
             // A brace in a comment or a regex closes nothing.
             '/' if depth > 0 => {
-                if let Some(end) = skip_slash(c, i, floor, prev) {
+                if let Some(end) = skip_slash(c, i, &code) {
                     if !matches!(c.get(i + 1), Some('*' | '/')) {
-                        stack[top].1 = Some(('/', i));
+                        stack[top].1.note(c, '/', i);
                     }
                     i = end;
                     continue;
@@ -386,12 +325,14 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
             }
             _ => {}
         }
-        // What the code of the template now open (after a nested one closed, the outer one) last held.
+        // What the code of the template now open (after a nested one closed, the outer one) last
+        // held. Its text is no code, and a new substitution starts afresh.
         if let Some(&ch) = c.get(i)
             && !ch.is_whitespace()
-            && let Some(t) = stack.last_mut()
+            && let Some((d, t)) = stack.last_mut()
+            && *d > 0
         {
-            t.1 = Some((ch, i));
+            t.note(c, ch, i);
         }
         i += 1;
     }
@@ -978,27 +919,27 @@ fn substitutions(template: &str) -> Vec<String> {
             '$' if c.get(i + 1) == Some(&'{') => {
                 let start = i + 2;
                 let (mut j, mut depth) = (start, 0usize);
-                let mut prev: Option<(char, usize)> = None;
+                let mut code = Code::default();
                 while j < c.len() {
                     match c[j] {
                         '{' => depth += 1,
                         '}' if depth == 0 => break,
                         '}' => depth -= 1,
                         '\'' | '"' => {
+                            code.note(&c, '"', j);
                             j = skip_string(&c, j);
-                            prev = Some(('"', j));
                             continue;
                         }
                         '`' => {
+                            code.note(&c, '`', j);
                             j = skip_template(&c, j);
-                            prev = Some(('`', j));
                             continue;
                         }
                         // A brace in a comment or a regex closes nothing.
                         '/' => {
-                            if let Some(end) = skip_slash(&c, j, start, prev) {
+                            if let Some(end) = skip_slash(&c, j, &code) {
                                 if !matches!(c.get(j + 1), Some('*' | '/')) {
-                                    prev = Some(('/', j));
+                                    code.note(&c, '/', j);
                                 }
                                 j = end;
                                 continue;
@@ -1006,14 +947,14 @@ fn substitutions(template: &str) -> Vec<String> {
                         }
                         // An escaped character (in a name, a regex) is no comment or brace.
                         '\\' => {
-                            prev = Some(('\\', j));
+                            code.note(&c, '\\', j);
                             j += 2;
                             continue;
                         }
                         _ => {}
                     }
                     if !c[j].is_whitespace() {
-                        prev = Some((c[j], j));
+                        code.note(&c, c[j], j);
                     }
                     j += 1;
                 }
@@ -1607,6 +1548,37 @@ mod tests {
         let t = "`${o./*c*/typeof / 2}`; length = 5; 8 / 2";
         assert!(written_names(t).contains(&"length".to_string()));
         assert_eq!(n(&rewrite(t)), n("`${o./*c*/typeof / 2}`; length = 5; __div(8, 2)"));
+    }
+
+    /// A `/*`, `*/` or `//` inside a string, a regex or a nested template before a member is no
+    /// comment: what came before the name is read from the scan of the code, not searched for in
+    /// the text.
+    #[test]
+    fn a_comment_marker_in_a_string_or_a_regex_before_a_member_is_no_comment() {
+        let t = "`${routes[\"/*\"]./*c*/default / 2}`; length = 5; 8 / 2";
+        assert!(written_names(t).contains(&"length".to_string()));
+        assert_eq!(n(&rewrite(t)), n("`${routes[\"/*\"]./*c*/default / 2}`; length = 5; __div(8, 2)"));
+        for head in [
+            "routes[\"/*\"]./*c*/default",
+            "routes['/*'] /* c */ . in",
+            "s['*/'] + o./*c*/typeof",
+            "/[//]/.source + o.\ntypeof",
+            "/[/*]/.source + o./*c*/typeof",
+            "`/*` + o./*c*/typeof",
+            "`${'/*'}` + o./*c*/typeof",
+            "'//' + o.\ntypeof",
+        ] {
+            let t = format!("`${{{head} / {{a: 1}}.a}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("{head} / {{a: 1}}.a"), "b".to_string()], "{head}");
+        }
+        // The same markers before a keyword leave it a keyword: a regex.
+        for head in ["routes[\"/*\"]; typeof", "'*/' + /* c */ void", "/[//]/.source +\ntypeof"] {
+            let t = format!("`${{{head} /[/*]/}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("{head} /[/*]/"), "b".to_string()], "{head}");
+        }
+        // A loop's `of` after a target read the same way.
+        let t = "`${for (routes[\"/*\"]./*c*/default of /[/*]/.exec(s)) {}} ${b}`";
+        assert_eq!(substitutions(t), ["for (routes[\"/*\"]./*c*/default of /[/*]/.exec(s)) {}", "b"]);
     }
 
     #[test]
