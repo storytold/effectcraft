@@ -95,10 +95,15 @@
         <File Id="EffectcraftCliExe" Source="$(var.BinDir)\effectcraft-cli.exe" KeyPath="yes" />
       </Component>
 
-      <!-- A component under the user's profile folders needs an HKCU key path (ICE38, ICE43). -->
-      <Component Id="DesktopShortcut" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot;">
-        <Shortcut Id="DesktopShortcut" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
-        <RegistryValue Root="HKMU" Key="Software\EffectCraft" Name="DesktopShortcut" Value="1" Type="string" KeyPath="yes" />
+      <!-- The desktop shortcut is one component per scope, so each has a key path in its own hive (ICE57):
+           the user's desktop with HKCU, the all-users desktop with HKLM. Only one installs, by ALLUSERS. -->
+      <Component Id="DesktopShortcutUser" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot; AND ALLUSERS &lt;&gt; 1">
+        <Shortcut Id="DesktopShortcutUser" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKCU" Key="Software\EffectCraft" Name="DesktopShortcut" Value="1" Type="string" KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcutMachine" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT = &quot;1&quot; AND ALLUSERS = 1">
+        <Shortcut Id="DesktopShortcutMachine" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" Target="[#EffectcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="EffectcraftIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKLM" Key="Software\EffectCraft" Name="DesktopShortcut" Value="1" Type="string" KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Fragment>
