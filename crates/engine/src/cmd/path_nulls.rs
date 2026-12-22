@@ -114,7 +114,8 @@ fn info(s: &Session, cid: ItemId, lid: LayerId, uid: Uid, cmd: &str) -> Result<P
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let pr = layer.props.find(uid).ok_or_else(|| bad(cmd, "no such property"))?;
-    let t = s.time();
+    // The path's own comp's time, which is not the active comp's when `comp` names another one.
+    let t = s.time_of(cid);
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -288,7 +289,7 @@ fn pin_targets(s: &Session, p: &Value, cmd: &str) -> Result<Option<(ItemId, Vec<
         project: &s.project,
         comp_id: cid,
         comp,
-        time: s.time(),
+        time: s.time_of(cid),
         expr: s.expr.as_deref(),
         footage: Some(s.footage.as_ref()),
         property_overrides: &[],

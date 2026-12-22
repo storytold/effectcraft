@@ -238,6 +238,30 @@ fn path_nulls_go_where_a_grouped_shape_path_is_drawn() {
     assert!(on(&placed(&s, &[null]), &[first]), "trace null at {:?}, path starts at {first:?}", placed(&s, &[null]));
 }
 
+/// A comp named by `comp` is read at its own time, not at the active comp's: a group that is flat
+/// only at the active comp's playhead does not stop the rig of a path in another comp.
+#[test]
+fn path_nulls_read_the_named_comp_at_its_own_time() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Paths", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": group["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let triangle =
+        json!({"vertices": [[0, 0], [30, 0], [30, 20]], "in_tangents": [[0, 0], [0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0], [0, 0]], "closed": true});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": triangle})).unwrap();
+    let scale = format!("{}/transform/scale", group["path"].as_str().unwrap());
+    s.execute("prop.addKey", json!({"layer": l, "path": scale, "time": 0.0, "value": [150, 80]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": l, "path": scale, "time": 0.5, "value": [0, 80]})).unwrap();
+    // "Paths" stays at 0 s, where its group is not flat; the active comp is at 0.5 s.
+    s.execute("comp.new", json!({"name": "Other", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    for command in ["paths.pointsFollowNulls", "paths.nullsFollowPoints", "paths.tracePath"] {
+        s.execute(command, json!({"comp": "Paths", "layer": l, "path": path})).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+}
+
 #[test]
 fn vr_comp_editor_turns_the_face_cameras_together() {
     let mut s = Session::default();
