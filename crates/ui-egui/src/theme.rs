@@ -935,7 +935,7 @@ mod tests {
             assert!(contrast_ratio(level, t.panel_bg) >= 4.5, "{level:?} on the panel grey");
         }
         assert!(levels.windows(2).all(|w| w[0] != w[1]), "the three text levels differ");
-        assert_ne!(t.app_bg, t.panel_bg, "panel gaps are darker than the panels");
+        assert!(relative_luminance(t.app_bg) < relative_luminance(t.panel_bg), "panel gaps are darker than the panels");
         // Text drawn in the accent colour (links, Reset, Change Renderer…, hovered values), the
         // scrubbable values and the timecodes are readable on the panel, on both row greys and on a selected row (a
         // selected layer's or item's row draws them too), resting and hovered; so are the three text
