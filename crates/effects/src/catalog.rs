@@ -134,14 +134,13 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
 
 /// Whether the GPU kernel of effect `id` covers the instance's current settings (see
 /// `CPU_ONLY_CONTROLS`; plus Cell Pattern's HQ variants, Turbulent Displace's locked
-/// pinning, CC Particle World's and CC Snowfall's motion trails and CC Particle World's textured
-/// squares).
+/// pinning, the motion trails of Particle Emitter 3D and Snowfall and the former's textured squares).
 pub fn gpu_supported(id: &str, ctx: &crate::EffectCtx) -> bool {
     match id {
         "ec.generate.cellpattern" if (6..=10).contains(&ctx.params.e("cellPattern")) => return false,
         "ec.distort.turbulentdisplace" if ctx.params.e("pinning") >= 8 => return false,
-        // CC Particle World's (#1195) and CC Snowfall's (#5220) motion trails (the averaged shutter
-        // samples) render on the CPU kernel until the GPU particle pass supports them.
+        // The motion trails (the averaged shutter samples) of Particle Emitter 3D (#1195) and
+        // Snowfall (#5220) render on the CPU kernel until the GPU particle pass supports them.
         "ec.sim.ccparticleworld" | "ec.sim.ccsnowfall" if ctx.env.shutter.filter(|(a, _, _)| *a > 0.0).is_some() => return false,
         // #1465: Textured Square's Texture Layer is drawn on the CPU only.
         "ec.sim.ccparticleworld" if crate::sim::particle_world_textured(ctx) => return false,
@@ -261,7 +260,7 @@ mod tests {
         assert!(ok("ec.color.lumetri", &[]));
         assert!(!ok("ec.color.lumetri", &[("hslSecondary/correction/saturation", Value::Scalar(50.0))]));
         assert!(!ok("ec.noise.addgrain", &[("preset", Value::Enum(2))]));
-        // Motion trails (shutter samples) of CC Particle World (#1195) and CC Snowfall (#5220)
+        // Motion trails (shutter samples) of Particle Emitter 3D (#1195) and Snowfall (#5220)
         // render on the CPU.
         for id in ["ec.sim.ccparticleworld", "ec.sim.ccsnowfall"] {
             let params = ctx_with(id, &[]);

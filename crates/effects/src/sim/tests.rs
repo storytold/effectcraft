@@ -207,34 +207,61 @@ fn particle_world_motion_blur_trails() {
     assert!((ba - sa).abs() < sa * 0.6 + 1.0, "alpha energy roughly kept: {ba} vs {sa}");
 }
 
+/// One flake of Snowfall, whose Offset moves `pan` px to the right per second.
+struct Flake {
+    pan: f64,
+}
+
+impl Flake {
+    fn values(&self, t: f64) -> [(&'static str, Value); 7] {
+        [
+            ("flakes", num(1.0)),
+            ("size", num(10.0)),
+            ("speed", num(600.0)),
+            ("wind", num(600.0)),
+            ("wiggle/wiggleAmount", num(0.0)),
+            // Brings the flake into view.
+            ("extras/offset", Value::Vec2([self.pan * (t - 1.0), 40.0])),
+            ("compositeWithOriginal", Value::Bool(false)),
+        ]
+    }
+}
+
+impl crate::EffectHost for Flake {
+    fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+        None
+    }
+    fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+        None
+    }
+    fn params_at(&self, t: f64) -> Option<crate::Params> {
+        let defaults = crate::find("ec.sim.ccsnowfall")?.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [80.0; 2])));
+        Some(crate::Params { values: defaults.chain(self.values(t).map(|(id, v)| (id.to_string(), v))).collect() })
+    }
+}
+
 /// #5220: with the comp's shutter open, a flake draws as a trail from where it is when the shutter
-/// opens to where it is when it closes, its light spread along the way.
+/// opens to where it is when it closes, its light spread along the way. Keyframes move it too.
 #[test]
 fn snowfall_motion_blur_trails_follow_the_flake() {
-    let vals = [
-        ("flakes", num(1.0)),
-        ("size", num(10.0)),
-        ("speed", num(600.0)),
-        ("wind", num(600.0)),
-        ("wiggle/wiggleAmount", num(0.0)),
-        // Brings the one flake into view.
-        ("extras/offset", Value::Vec2([0.0, 40.0])),
-        ("compositeWithOriginal", Value::Bool(false)),
-    ];
-    // The pixels lit at `t` seconds, as [left, top, right, bottom], and their alpha together.
-    let lit = |t: f64, shutter: Option<(f64, f64, u32)>| {
-        let env = EffectEnv { frame_rate: 10.0, shutter, ..Default::default() };
-        let img = run_fx("ec.sim.ccsnowfall", &vals, Image::new(80, 80), t, env).img;
-        let at = (0..80).flat_map(|y| (0..80).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y)[3] > 0.0);
-        let bounds = at.fold([80, 80, 0, 0], |b, (x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
-        (bounds, img.data.iter().map(|p| p[3]).sum::<f32>())
-    };
-    let ((open, alpha), (close, _)) = (lit(1.0, None), lit(1.1, None));
-    assert!(open[0] > 0 && open[1] > 0 && close[2] < 79 && close[3] < 79, "the flake stays in view: {open:?} {close:?}");
-    assert!(close[0] > open[0] && close[1] > open[1], "it falls and drifts right: {open:?} {close:?}");
-    let (trail, spread) = lit(1.0, Some((360.0, 0.0, 16)));
-    assert_eq!(trail, [open[0], open[1], close[2], close[3]]);
-    assert!((spread - alpha).abs() < alpha * 0.1, "the light is kept: {spread} vs {alpha}");
+    for pan in [0.0, -400.0] {
+        let flake = Flake { pan };
+        // The pixels lit at `t` seconds, as [left, top, right, bottom], and their alpha together.
+        let lit = |t: f64, shutter: Option<(f64, f64, u32)>| {
+            let env = EffectEnv { host: Some(&flake), frame_rate: 10.0, shutter, ..Default::default() };
+            let img = run_fx("ec.sim.ccsnowfall", &flake.values(t), Image::new(80, 80), t, env).img;
+            let at = (0..80).flat_map(|y| (0..80).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y)[3] > 0.0);
+            let bounds = at.fold([80, 80, 0, 0], |b, (x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
+            (bounds, img.data.iter().map(|p| p[3]).sum::<f32>())
+        };
+        let ((open, alpha), (close, _)) = (lit(1.0, None), lit(1.1, None));
+        let along = [open[0].min(close[0]), open[1].min(close[1]), open[2].max(close[2]), open[3].max(close[3])];
+        assert!(along[0] > 0 && along[1] > 0 && along[2] < 79 && along[3] < 79, "pan {pan}: the flake stays in view: {open:?} {close:?}");
+        assert!(close[0] != open[0] && close[1] > open[1], "pan {pan}: it falls and drifts: {open:?} {close:?}");
+        let (trail, spread) = lit(1.0, Some((360.0, 0.0, 16)));
+        assert_eq!(trail, along, "pan {pan}: {open:?} {close:?}");
+        assert!((spread - alpha).abs() < alpha * 0.1, "pan {pan}: the light is kept: {spread} vs {alpha}");
+    }
 }
 
 #[test]

@@ -211,7 +211,12 @@ pub(super) fn snowfall(ctx: &EffectCtx, b: Buf) -> Buf {
         splat(w, hgt, &plan.sprites, plan.acc)
     };
     // With the comp's motion-blur shutter open, each flake draws as a trail along its path (#5220).
-    let fx = over_shutter(ctx, w, hgt, |at| Some(draw(at))).unwrap_or_else(|| draw(ctx));
+    // Keyframes move the flakes too, so each sample takes the settings of its own time.
+    let fx = over_shutter(ctx, w, hgt, |at| {
+        let params = at.env.host.and_then(|host| host.params_at(at.time));
+        Some(draw(&EffectCtx { params: params.as_ref().unwrap_or(at.params), ..*at }))
+    })
+    .unwrap_or_else(|| draw(ctx));
     weather_post(ctx.params.e("transferMode"), ctx.params.b("compositeWithOriginal")).apply(b, fx)
 }
 
