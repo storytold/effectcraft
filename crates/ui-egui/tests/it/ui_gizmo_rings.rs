@@ -795,3 +795,48 @@ fn option_drag_on_a_ring_turns_a_copy_of_every_selected_layer() {
     assert!((turned[1] - turned[0] - 10.0).abs() < 1e-6 && (turned[2] - turned[0] - 20.0).abs() < 1e-6, "all by the same angle: {turned:?}");
     assert_eq!(h.state().session.history.undo.len(), undo + 1, "copies and turn are one undo step");
 }
+
+/// The Z ring leaves a selected camera the view looks through where it is, as the X and Y rings do:
+/// turned, it would roll the whole view. Its Rotation gets no key.
+#[test]
+fn a_z_ring_leaves_a_selected_camera_the_view_looks_through() {
+    let (mut h, solid) = harness("rotate");
+    let s = &mut h.state_mut().session;
+    let cam = s.execute("layer.newCamera", json!({"position": [320, 180, -900], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.addKey", json!({"layer": cam, "path": "transform/rotation", "time": 0.0, "value": 0.0})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid, cam]})).unwrap();
+    settle(&mut h);
+    turn_ring(&mut h, solid, "z", Modifiers::NONE);
+    assert!(rot(&mut h, solid, "rotation").abs() > 20.0, "the layer turned");
+    assert_eq!(rot(&mut h, cam, "rotation"), 0.0, "the camera stays");
+    let got = h.state_mut().session.execute("prop.get", json!({"layer": cam, "path": "transform/rotation"})).unwrap();
+    assert_eq!(got["keys"].as_array().map(Vec::len), Some(1), "and gets no key");
+}
+
+/// The Z ring turns every selected layer the way the pointer goes, also where one of them shows its back
+/// (turned half round by its Y Rotation or its Orientation), so that its Rotation runs the other way on
+/// screen. Breaks if only a mirrored parent counts.
+#[test]
+fn a_z_ring_turns_layers_seen_from_the_front_and_the_back_the_same_way_on_screen() {
+    for (a_back, b_back) in [(false, true), (true, false), (true, true)] {
+        let (mut h, [a, b, flat]) = three_selected();
+        let s = &mut h.state_mut().session;
+        if a_back {
+            s.execute("prop.set", json!({"layer": a, "path": "transform/rotationY", "value": 180.0})).unwrap();
+        }
+        if b_back {
+            s.execute("prop.set", json!({"layer": b, "path": "transform/orientation", "value": [0.0, 180.0, 0.0]})).unwrap();
+        }
+        settle(&mut h);
+        turn_ring(&mut h, a, "z", Modifiers::NONE);
+        // What each layer's Rotation says, as a turn clockwise on screen.
+        let seen = |back: bool, value: f64| if back { -value } else { value };
+        let went = seen(a_back, rot(&mut h, a, "rotation"));
+        assert!(went > 20.0, "backs {a_back} {b_back}: the grabbed layer turned with the pointer: {went}");
+        let other = seen(b_back, rot(&mut h, b, "rotation") - 10.0);
+        let two_d = rot(&mut h, flat, "rotation") - 20.0;
+        assert!((other - went).abs() < 1e-6, "backs {a_back} {b_back}: the other 3D layer turned {other}, the grabbed one {went}");
+        assert!((two_d - went).abs() < 1e-6, "backs {a_back} {b_back}: the 2D layer turned {two_d}, the grabbed one {went}");
+    }
+}

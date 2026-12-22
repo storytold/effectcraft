@@ -363,13 +363,24 @@ fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> 
 /// matrix times `(a, b, 1)`. Its inverse, returned, takes `(x, y, 1)` back to `(a, b, 1) / w`.
 /// None when it has no inverse (the plane seen edge-on).
 fn plane_from_comp(pc: &Mat4, centre: Vec3, u: Vec3, v: Vec3) -> Option<[[f64; 3]; 3]> {
-    let [r0, r1, _, r3] = pc.0;
-    let column = |p: Vec3, one: f64| [r0, r1, r3].map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * one);
-    let ([a, d, g], [b, e, h], [c, f, i]) = (column(u, 0.0), column(v, 0.0), column(centre, 1.0));
-    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    let columns = plane_columns(pc, centre, u, v);
+    let [[a, d, g], [b, e, h], [c, f, i]] = columns;
+    let det = determinant(columns);
     let inv = [[e * i - f * h, c * h - b * i, b * f - c * e], [f * g - d * i, a * i - c * g, c * d - a * f], [d * h - e * g, b * g - a * h, a * e - b * d]]
         .map(|row| row.map(|x| x / det));
     (det != 0.0 && inv.iter().flatten().all(|x| x.is_finite())).then_some(inv)
+}
+
+/// The columns of the matrix [`plane_from_comp`] inverts: what `pc` makes of `u`, `v` and `centre`.
+fn plane_columns(pc: &Mat4, centre: Vec3, u: Vec3, v: Vec3) -> [[f64; 3]; 3] {
+    let [r0, r1, _, r3] = pc.0;
+    let column = |p: Vec3, one: f64| [r0, r1, r3].map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * one);
+    [column(u, 0.0), column(v, 0.0), column(centre, 1.0)]
+}
+
+/// The determinant of the matrix with these columns.
+fn determinant([[a, d, g], [b, e, h], [c, f, i]]: [[f64; 3]; 3]) -> f64 {
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
 }
 
 /// The angle (degrees) round the ring's centre, in its own plane, from its first radius toward its
@@ -561,19 +572,39 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
 }
 
 /// What ring `axis` of `l`, which turns `rotation`, turns besides `l`: per other selected, unlocked
-/// layer its value of `rotation` and its direction relative to `l`. The Z ring takes the layers a
-/// Rotation tool drag beside the ring takes, 2D ones too, each turning the same way on screen
-/// ([`rotation_sign`]). The X and Y rings take 3D layers, by the same change of value, and not one
-/// whose anchor point is at or behind the camera: it has no rings itself, and turning the camera the
-/// view looks through would swing the whole view.
+/// layer that has `rotation` its value and its direction relative to `l`. Of the 3D layers it leaves out
+/// one whose anchor point is at or behind the camera: it has no rings itself, and turning the camera the
+/// view looks through would swing or roll the whole view. (A Rotation tool drag beside the ring takes
+/// such a layer.) The Z ring takes 2D layers too, and each layer turns the same way on screen
+/// ([`z_turn_sign`]); the X and Y rings turn 3D layers by the same change of value.
 fn ring_others(app: &EffectcraftApp, ectx: &EvalCtx, l: &Layer, axis: usize, rotation: &str) -> Vec<(LayerId, f64, f64)> {
     let z = axis == 2;
-    let sign = rotation_sign(ectx, l);
+    let sign = z_turn_sign(ectx, l);
     selected_others(app, ectx.comp, l.id)
         .into_iter()
-        .filter(|o| z || (o.is_3d() && anchor_in_comp(ectx, o).is_some()))
-        .filter_map(|o| Some((o.id, ectx.f(o, o.transform()?, rotation, 0.0), if z { rotation_sign(ectx, o) * sign } else { 1.0 })))
+        .filter(|o| if o.is_3d() { anchor_in_comp(ectx, o).is_some() } else { z })
+        .filter_map(|o| {
+            let tr = o.transform().filter(|tr| tr.get(rotation).is_some())?;
+            Some((o.id, ectx.f(o, tr, rotation, 0.0), if z { z_turn_sign(ectx, o) * sign } else { 1.0 }))
+        })
         .collect()
+}
+
+/// −1 when a growing (Z) Rotation turns `l` counter-clockwise in the current view, otherwise 1, also for a
+/// 3D layer seen edge-on: a 3D layer by the side of it the view sees, through its own turn and its parents',
+/// a 2D one by its parent ([`rotation_sign`]).
+fn z_turn_sign(ectx: &EvalCtx, l: &Layer) -> f64 {
+    if !l.is_3d() {
+        return rotation_sign(ectx, l);
+    }
+    let (Some(tr), Some(turn)) = (l.transform(), own_turn(ectx, l)) else { return 1.0 };
+    let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
+    let centre = ectx.world_matrix(l).apply(Vec3::from(ectx.v3(l, tr, "anchor", [0.0; 3])));
+    let to_world = ectx.parents_matrix(l) * turn;
+    let columns = plane_columns(&pc, centre, to_world.apply_vec(vec3(1.0, 0.0, 0.0)), to_world.apply_vec(vec3(0.0, 1.0, 0.0)));
+    // (edge-on the determinant is 0 but for rounding)
+    let size: f64 = columns.iter().map(|c| c.iter().map(|x| x * x).sum::<f64>().sqrt()).product();
+    if determinant(columns) < -1e-9 * size { -1.0 } else { 1.0 }
 }
 
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `at` (comp pixels):
