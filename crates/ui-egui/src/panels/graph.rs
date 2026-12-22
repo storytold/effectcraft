@@ -713,7 +713,6 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     if (app.ui.timeline.graph_auto_zoom && !dragging) || !stored_ok {
         app.ui.timeline.graph_range = Some((lo, hi));
     }
-    value_scroll_bar(app, ui, scroll_track, auto, (lo, hi));
     let span = hi - lo;
     let ymap = |v: f64| plot.max.y - ((v - lo) / span) as f32 * plot.height();
     let vmap = |y: f32| lo + (plot.max.y - y) as f64 / plot.height() as f64 * span;
@@ -878,6 +877,8 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     }
 
     super::graph_tools::transform_box(app, ui, &pc, &sel_keys, tm, &ymap, &vmap, speed, true, &pal, actions);
+    // After the keys and handles: one that reaches past the plot is clipped away but would still take the bar's drag.
+    value_scroll_bar(app, ui, scroll_track, auto, (lo, hi));
 
     box_select(ui, &pc, &bg, &key_screens, t.accent, actions);
     // Wheel/pinch is routed by timeline.rs::wheel_zoom_scroll -> graph::wheel_nav, which is the

@@ -176,6 +176,40 @@ fn the_scroll_bar_beside_the_graph_pans_the_value_axis() {
     assert!(h.state().auto.find("timeline.scroll").is_some(), "the layers bar is back with the layer bars");
 }
 
+/// A Bezier handle that reaches past the plot is not drawn there, so it must not take the drag from
+/// the scroll bar it lies under.
+#[test]
+fn a_handle_hidden_under_the_graph_scroll_bar_does_not_take_its_drag() {
+    let mut h = harness();
+    let plate = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().clone();
+    let (layer, uid) = (plate(&h).id.0, plate(&h).props.prop("transform/rotation").unwrap().uid);
+    let s = &mut h.state_mut().session;
+    s.execute("keys.select", json!({"keys": [{"layer": layer, "prop": uid, "time": 2.0}]})).unwrap();
+    s.execute("keys.easyEase", json!({})).unwrap();
+    h.run_steps(2);
+    // Zoom time until the first key's out handle lies on the bar.
+    let bar = h.get_by_role_and_label(Role::ScrollBar, "Graph scroll bar").rect();
+    let out_handle = |h: &Harness<'_, EffectcraftApp>| {
+        let e = h.state().auto.find(&format!("timeline.graph.handle.{uid}.0.0.out")).expect("out handle").clone();
+        egui::Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])).center()
+    };
+    h.state_mut().ui.timeline.start = 1.5;
+    let zoom = |h: &mut Harness<'_, EffectcraftApp>, pps: f32| {
+        h.state_mut().ui.timeline.pps = Some(pps.into());
+        h.run_steps(2);
+        out_handle(h).x
+    };
+    let (x100, x200) = (zoom(&mut h, 100.0), zoom(&mut h, 200.0));
+    zoom(&mut h, 100.0 + 100.0 * (bar.center().x - x100) / (x200 - x100));
+    let at = out_handle(&h);
+    assert!(bar.contains(at), "the fixture puts the handle {at:?} on the bar {bar:?}");
+    let ease = |h: &Harness<'_, EffectcraftApp>| plate(h).props.prop("transform/rotation").unwrap().keys[0].out_ease[0];
+    let before = (range(&h), ease(&h));
+    drag(&mut h, egui::PointerButton::Primary, at, at - vec2(0.0, 20.0));
+    assert_eq!(ease(&h), before.1, "the hidden handle did not move");
+    assert_ne!(range(&h), before.0, "the bar pans the graph");
+}
+
 /// The Spacebar hand pans the value axis over the plot, as it pans the viewer elsewhere.
 #[test]
 fn space_hand_pans_the_value_axis() {
