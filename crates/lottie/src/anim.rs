@@ -93,7 +93,7 @@ pub(crate) fn export_prop(ex: &mut Ex, p: &Property, conv: &dyn Fn(&Value) -> Js
     Animated::keyed(&export_keys(ex, keys, is_spatial(p), p.hold_only, conv), expression)
 }
 
-fn export_keys(ex: &Ex, keys: &[Keyframe], spatial: bool, hold_only: bool, conv: &dyn Fn(&Value) -> Json) -> Vec<KeyOut> {
+fn export_keys(ex: &mut Ex, keys: &[Keyframe], spatial: bool, hold_only: bool, conv: &dyn Fn(&Value) -> Json) -> Vec<KeyOut> {
     let mut out = Vec::with_capacity(keys.len());
     for (i, k) in keys.iter().enumerate() {
         let mut o = KeyOut { t: ex.tb.frame(k.time), s: conv(&k.value), hold: false, ease: vec![], spatial: None };
@@ -101,6 +101,14 @@ fn export_keys(ex: &Ex, keys: &[Keyframe], spatial: bool, hold_only: bool, conv:
         if k.out_interp == Interp::Hold || hold_only || (!last && !k.value.interpolates()) {
             o.hold = true;
         } else if !last {
+            if spatial
+                && keys.get(i + 1).is_some_and(|b| {
+                    let (eo, ei) = kf::spatial_eases(keys, i, secs(b.time) - secs(k.time), kf::spatial_segment_length(keys, i));
+                    eo.influence.max(ei.influence) > 1.0 + 1e-6
+                })
+            {
+                ex.warn("A strong ease across roving keyframes is exported approximately");
+            }
             o.ease = segment_ease(keys, i, spatial);
             if spatial {
                 let (_, to) = kf::spatial_tangents(keys, i);

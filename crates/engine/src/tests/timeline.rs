@@ -283,6 +283,23 @@ fn spatial_bezier_gives_a_straight_path_handles() {
     }
 }
 
+/// #1935: a new ease on a fixed key (a Graph Editor handle drag) re-times the roving keys it carries.
+#[test]
+fn a_new_ease_on_a_fixed_key_moves_its_roving_keys() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/position", &[(0.0, json!([0, 0])), (0.3, json!([300, 0])), (2.0, json!([400, 0]))]);
+    select_prop_keys(&mut s, l, "transform/position");
+    s.execute("keys.easyEase", json!({})).unwrap();
+    let uid = prop(&s, l, "transform/position").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.3}]})).unwrap();
+    s.execute("keys.interpolation", json!({"roving": true})).unwrap();
+    let before = prop(&s, l, "transform/position").keys[1].time;
+    s.execute("keys.setEase", json!({"layer": l, "path": "transform/position", "time": 0.0, "side": "out", "influence": 80})).unwrap();
+    let after = prop(&s, l, "transform/position").keys[1].time;
+    assert!(after > before, "a slower start reaches the roving key later: {before:?} -> {after:?}");
+    assert_eq!(s.state.selected_keys[0].time, after, "the selection follows the roving key");
+}
+
 #[test]
 fn interpolation_dialog_temporal_spatial_and_roving() {
     let (mut s, l) = setup();

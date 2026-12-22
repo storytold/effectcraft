@@ -388,7 +388,7 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
     let dim = uint_fit::<usize>(p, "dim")?;
     let speed = f_p(p, "speed");
     let influence = f_p(p, "influence").map(|v| (v / 100.0).clamp(0.001, 1.0));
-    s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
+    s.edit("Keyframe Velocity", merge_p(p), |proj, st| {
         let l = super::layer_mut(proj, cid, lid)?;
         if l.switches.locked {
             return Err(bad("keys.setEase", "the layer is locked"));
@@ -437,6 +437,15 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
             }
             k.in_interp = Interp::Bezier;
             k.out_interp = Interp::Bezier;
+        }
+        // The roving keys beside this one follow its ease; the selection follows them.
+        let old: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
+        if retime_roving(&mut pr.keys, pr.spatial) {
+            for r in st.selected_keys.iter_mut().filter(|r| r.layer == lid && r.prop == uid) {
+                if let Some(k) = old.binary_search(&r.time).ok().and_then(|i| pr.keys.get(i)) {
+                    r.time = k.time;
+                }
+            }
         }
         Ok(Value::Null)
     })

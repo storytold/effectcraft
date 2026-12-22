@@ -529,12 +529,22 @@ fn roving_keys_get_constant_speed_times() {
 fn a_run_of_roving_keys_plays_as_one_ease() {
     let easy = Some(Ease::EASY);
     let ease = |speed, influence| Some(Ease { speed, influence });
-    for (out, inn) in
-        [(easy, easy), (easy, None), (None, easy), (ease(60.0, 0.5), ease(20.0, 0.9)), (None, ease(60.0, 0.7)), (ease(0.0, 0.95), ease(0.0, 0.95))]
+    for ((out, inn), xs) in [
+        (easy, easy),
+        (easy, None),
+        (None, easy),
+        (ease(60.0, 0.5), ease(20.0, 0.9)),
+        (None, ease(60.0, 0.7)),
+        (ease(0.0, 0.95), ease(0.0, 0.95)),
+        (ease(0.0, 1.0), ease(0.0, 1.0)),
+    ]
+    .into_iter()
+    .flat_map(|sides| [&[0.0, 40.0, 220.0, 300.0, 400.0][..], &[0.0, 300.0, 400.0]].map(|xs| (sides, xs)))
     {
-        // Uneven steps along the line, at times that are not where the ease passes them.
-        let mut keys: Vec<Keyframe> =
-            [0.0, 40.0, 220.0, 300.0, 400.0].iter().enumerate().map(|(i, x)| Keyframe::new(s(i as f64), Value::Vec2([*x, 0.0]))).collect();
+        // Uneven steps along the line, at times that are not where the ease passes them. (A strong ease cut
+        // at 300 of 400 would need an influence over 100 % in one piece.)
+        let last = xs.len() - 1;
+        let mut keys: Vec<Keyframe> = xs.iter().enumerate().map(|(i, x)| Keyframe::new(s(i as f64), Value::Vec2([*x, 0.0]))).collect();
         for k in &mut keys {
             k.spatial_auto = false;
         }
@@ -542,20 +552,39 @@ fn a_run_of_roving_keys_plays_as_one_ease() {
             (keys[0].out_interp, keys[0].out_ease) = (Interp::Bezier, vec![e]);
         }
         if let Some(e) = inn {
-            (keys[4].in_interp, keys[4].in_ease) = (Interp::Bezier, vec![e]);
+            (keys[last].in_interp, keys[last].in_ease) = (Interp::Bezier, vec![e]);
         }
-        let ends = [keys[0].clone(), keys[4].clone()];
-        for k in &mut keys[1..4] {
+        let ends = [keys[0].clone(), keys[last].clone()];
+        for k in &mut keys[1..last] {
             k.roving = true;
         }
         assert!(retime_roving(&mut keys, true));
         for n in 0..=80 {
-            let t = s(f64::from(n) * 0.05);
+            let t = s(f64::from(n) * last as f64 / 80.0);
             let (got, want) = (v3(&evaluate(&keys, t, true).unwrap())[0], v3(&evaluate(&ends, t, true).unwrap())[0]);
-            assert!((got - want).abs() < 1e-3, "{out:?} {inn:?} at {t:?}: {got} is not {want}");
+            assert!((got - want).abs() < 1e-3, "{out:?} {inn:?} {xs:?} at {t:?}: {got} is not {want}");
         }
         assert!(!retime_roving(&mut keys, true), "a second pass moves nothing");
     }
+}
+
+/// #1935: inside a run of roving keys the fixed keys at its ends count too, so muting one, however far
+/// away, gives what leaving it out gives.
+#[test]
+fn a_muted_end_of_a_run_of_roving_keys_is_left_out() {
+    let mut keys: Vec<Keyframe> =
+        [0.0, 40.0, 90.0, 220.0, 300.0, 700.0].iter().enumerate().map(|(i, x)| Keyframe::new(s(i as f64), Value::Vec2([*x, 0.0])).eased()).collect();
+    keys[4].in_ease = vec![Ease { speed: 0.0, influence: 0.9 }];
+    for k in &mut keys[1..4] {
+        k.roving = true;
+    }
+    retime_roving(&mut keys, true);
+    let unmuted = evaluate(&keys, s(0.3), true);
+    keys[4].muted = true;
+    let active: Vec<Keyframe> = keys.iter().filter(|k| !k.muted).cloned().collect();
+    let muted = evaluate(&keys, s(0.3), true);
+    assert_eq!(bits(muted.clone()), bits(evaluate(&active, s(0.3), true)));
+    assert_ne!(bits(muted), bits(unmuted), "the far end shapes the first segment");
 }
 
 /// An ease that would carry the layer back along its path can't time the roving keys, so they

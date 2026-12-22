@@ -266,9 +266,18 @@ fn an_eased_run_of_roving_keys_moves_the_same_after_export() {
     keys[2].roving = true;
     effectcraft_keyframe::retime_roving(&mut keys, true);
     l.props.sub_mut("transform").unwrap().get_mut("position").unwrap().keys = keys;
-    push(&mut p, cid, l);
+    let id = push(&mut p, cid, l);
+    let warned = |p: &Project| export_comp(p, cid, &ExportOptions::default(), &no_read).unwrap().warnings.iter().any(|w| w.contains("roving"));
     let (q, qid, _, _) = roundtrip(&p, cid, &ExportOptions::default());
     assert!(compare_comps(&p, cid, &q, qid) > 0);
+    assert!(!warned(&p));
+    // A piece that would need an influence over 100 % can't be written exactly: that is reported.
+    let l = p.comp_mut(cid).unwrap().layer_mut(id).unwrap();
+    let keys = &mut l.props.prop_mut("transform/position").unwrap().keys;
+    keys.remove(1);
+    (keys[0].out_ease, keys[2].in_ease) = (vec![Ease { speed: 0.0, influence: 0.95 }], vec![Ease { speed: 0.0, influence: 0.95 }]);
+    effectcraft_keyframe::retime_roving(keys, true);
+    assert!(warned(&p));
 }
 
 // ---------------------------------------------------------------- shapes

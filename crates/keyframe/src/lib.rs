@@ -487,83 +487,111 @@ pub fn spatial_segment_length(keys: &[Keyframe], i: usize) -> f64 {
     SpatialSeg::new([p0, [p0[0] + out_t[0], p0[1] + out_t[1], p0[2] + out_t[2]], [p3[0] + in_t[0], p3[1] + in_t[1], p3[2] + in_t[2]], p3]).length()
 }
 
-/// The one temporal ease of a run of roving keys `a..=b` along a motion path `total` long: from fixed
-/// key `a`'s out side to fixed key `b`'s in side, as the inner control points `[x1, y1, x2, y2]` of a
-/// cubic from (0, 0) to (1, 1) in (time, progress). `None` for a run that moves at constant speed:
-/// both sides linear, a hold, or an ease that would run backwards along the path. So does a side whose
+/// How the run of roving keys between fixed keys `a` and `b` eases out of `a` and into `b`: each side's
+/// influence and how far along the path its handle reaches (`None`: a linear side, at the run's average
+/// speed). `None` for a run at constant speed: both sides linear, or a hold. So does a side whose
 /// auto-Bezier speed is read from the roving key's own time, which would move it on every call.
-fn run_ease(keys: &[Keyframe], a: usize, b: usize, total: f64) -> Option<[f64; 4]> {
-    let (ka, kb) = (keys.get(a)?, keys.get(b)?);
+fn run_sides<K: Borrow<Keyframe>>(keys: &[K], a: usize, b: usize) -> Option<[(f64, Option<f64>); 2]> {
+    let (ka, kb) = (keys.get(a)?.borrow(), keys.get(b)?.borrow());
     let (lin_out, lin_in) = (ka.out_interp == Interp::Linear, kb.in_interp != Interp::Bezier);
     let auto = !lin_out && ka.auto_bezier && a > 0 || !lin_in && kb.auto_bezier && b + 1 < keys.len();
     let dur = secs(kb.time) - secs(ka.time);
-    if ka.out_interp == Interp::Hold || lin_out && lin_in || auto || total <= 1e-9 || dur <= 0.0 {
+    if ka.out_interp == Interp::Hold || lin_out && lin_in || auto || dur <= 0.0 {
         return None;
     }
-    let linear = Ease { speed: total / dur, influence: LINEAR_SIDE_INFLUENCE };
-    let eo = if lin_out { linear } else { effective_ease(keys, a, 0, true, true) };
-    let ei = if lin_in { linear } else { effective_ease(keys, b, 0, true, false) };
-    let (i0, i1) = (eo.influence.clamp(0.0, 1.0), ei.influence.clamp(0.0, 1.0));
-    let (y1, y2) = (eo.speed * i0 * dur / total, 1.0 - ei.speed * i1 * dur / total);
-    ((0.0..=1.0).contains(&y1) && (0.0..=1.0).contains(&y2)).then_some([i0, y1, 1.0 - i1, y2])
-}
-
-/// The ease at `u` of the piece of a [`run_ease`] curve that reaches `du` away from there and lasts
-/// `share` of the run, whose average speed is `mean`: a cubic cut in two is still two cubics.
-fn cut_ease([x1, y1, x2, y2]: [f64; 4], u: f64, du: f64, share: f64, mean: f64) -> Ease {
-    let (dx, dy) = (bez_d(0.0, x1, x2, 1.0, u) * du / 3.0, bez_d(0.0, y1, y2, 1.0, u) * du / 3.0);
-    let share = share.max(1e-12);
-    // (Never 0: where time stands still the speed has no bound, and the handle would lose its height.)
-    // shortcut: a handle ends at 100 % influence, so a run with 100 % at both ends is a little off
-    // around its near-instant middle; evaluate the run's own curve there if that ever matters.
-    let influence = (dx / share).clamp(1e-6, 1.0);
-    Ease { speed: dy * mean / (influence * share), influence }
-}
-
-/// The ease of a fixed key's side next to a roving key, for the segment between them (`dur` seconds,
-/// `len` along the path). The side eases the whole run to the next fixed key `far`, so its influence
-/// is a share of the run; this is the part of that ease the first segment covers.
-fn run_end_ease<K: Borrow<Keyframe>>(keys: &[K], fixed: usize, far: usize, out: bool, (dur, len): (f64, f64)) -> Ease {
-    let ease = |i: usize, out: bool| {
-        let k = keys[i].borrow();
-        let bezier = if out { k.out_interp } else { k.in_interp } == Interp::Bezier;
-        bezier.then(|| effective_ease(keys, i, 0, true, out))
+    let side = |i: usize, linear: bool, out: bool| {
+        if linear {
+            return (LINEAR_SIDE_INFLUENCE, None);
+        }
+        let e = effective_ease(keys, i, 0, true, out);
+        let influence = e.influence.clamp(0.0, 1.0);
+        (influence, Some(e.speed * influence * dur))
     };
-    let (own, other) = (ease(fixed, out), ease(far, !out));
-    let influence = |e: Option<Ease>| e.map_or(LINEAR_SIDE_INFLUENCE, |e| e.influence.clamp(0.0, 1.0));
-    let (i0, i1) = (influence(own), influence(other));
-    let run = (secs(keys[far].borrow().time) - secs(keys[fixed].borrow().time)).abs().max(1e-12);
-    let x = (dur / run).clamp(1e-12, 1.0);
-    // Both ends read alike when the run is measured from the fixed key: `u` is where the roving key is.
-    let u = solve_u(0.0, i0, 1.0 - i1, 1.0, x);
-    let speed = own.map_or_else(
-        || {
-            // A linear side has the run's average speed. `len` is the run's cubic at `u`, which gives
-            // its whole length without measuring the other segments.
-            let v = 1.0 - u;
-            let far_handle = other.map_or(0.0, |e| e.speed) * i1 * run;
-            (len + 3.0 * v * u * u * far_handle) / (3.0 * v * v * u * i0 + 3.0 * v * u * u + u * u * u).max(1e-12) / run
-        },
-        |e| e.speed,
-    );
-    Ease { speed, influence: u * i0 / x }
+    Some([side(a, lin_out, true), side(b, lin_in, false)])
+}
+
+/// The one temporal ease of a run with these [`run_sides`] along a motion path `total` long, as the inner
+/// control points `[x1, y1, x2, y2]` of a cubic from (0, 0) to (1, 1) in (time, progress). `None` for an
+/// ease that would run backwards along the path.
+fn run_ease([(i0, r0), (i1, r1)]: [(f64, Option<f64>); 2], total: f64) -> Option<[f64; 4]> {
+    let (y1, y2) = (r0.map_or(i0, |r| r / total), 1.0 - r1.map_or(i1, |r| r / total));
+    (total > 1e-9 && (0.0..=1.0).contains(&y1) && (0.0..=1.0).contains(&y2)).then_some([i0, y1, 1.0 - i1, y2])
+}
+
+/// A motion-path segment inside an eased run of roving keys.
+struct RunPiece {
+    /// The whole run's ease ([`run_ease`]).
+    curve: [f64; 4],
+    /// Where the segment starts and ends on that curve.
+    u: [f64; 2],
+    /// The run's start and duration in seconds, and its length.
+    start: f64,
+    dur: f64,
+    total: f64,
+}
+
+/// The [`RunPiece`] of segment `i` → `i + 1`, `len` long; `None` outside an eased run of roving keys.
+fn run_piece<K: Borrow<Keyframe>>(keys: &[K], i: usize, len: f64) -> Option<RunPiece> {
+    let key = |j: usize| keys.get(j).map(Borrow::borrow);
+    let (ka, kb) = (key(i)?, key(i + 1)?);
+    // An eased run has Bezier roving sides (see `retime_roving`).
+    if !(ka.roving && ka.out_interp == Interp::Bezier || kb.roving && kb.in_interp == Interp::Bezier) {
+        return None;
+    }
+    let a = (0..=i).rev().find(|&j| key(j).is_some_and(|k| !k.roving))?;
+    let b = (i + 1..keys.len()).find(|&j| key(j).is_some_and(|k| !k.roving))?;
+    let sides @ [(i0, r0), (i1, r1)] = run_sides(keys, a, b)?;
+    let start = secs(key(a)?.time);
+    let dur = secs(key(b)?.time) - start;
+    let u = [ka, kb].map(|k| solve_u(0.0, i0, 1.0 - i1, 1.0, ((secs(k.time) - start) / dur).clamp(0.0, 1.0)));
+    // The distance travelled at `u` is a known part plus a share of the run's length, and `len` is the
+    // distance between the two ends: that gives the length without measuring the other segments.
+    let travelled = |u: f64| {
+        let v = 1.0 - u;
+        let (p, q) = (3.0 * v * v * u, 3.0 * v * u * u);
+        let share = p * if r0.is_none() { i0 } else { 0.0 } + q * if r1.is_none() { 1.0 - i1 } else { 1.0 } + u * u * u;
+        (p * r0.unwrap_or(0.0) - q * r1.unwrap_or(0.0), share)
+    };
+    let ((d0, s0), (d1, s1)) = (travelled(u[0]), travelled(u[1]));
+    let total = (len - (d1 - d0)) / (s1 - s0);
+    Some(RunPiece { curve: run_ease(sides, total)?, u, start, dur, total })
+}
+
+impl RunPiece {
+    /// How much of the segment lies behind the layer at `t` seconds.
+    fn progress(&self, t: f64) -> f64 {
+        let [x1, y1, x2, y2] = self.curve;
+        let y = |u: f64| bez(0.0, y1, y2, 1.0, u);
+        let u = solve_u(0.0, x1, x2, 1.0, ((t - self.start) / self.dur).clamp(0.0, 1.0));
+        ((y(u) - y(self.u[0])) / (y(self.u[1]) - y(self.u[0]))).clamp(0.0, 1.0)
+    }
+
+    /// The segment's own ease at both ends: a cubic cut in two is still two cubics. An influence can be
+    /// over 1, which no key can store.
+    fn eases(&self) -> (Ease, Ease) {
+        let [x1, y1, x2, y2] = self.curve;
+        let (du, x) = (self.u[1] - self.u[0], self.u.map(|u| bez(0.0, x1, x2, 1.0, u)));
+        let share = (x[1] - x[0]).max(1e-12);
+        let ease = |u: f64| {
+            let (dx, dy) = (bez_d(0.0, x1, x2, 1.0, u) * du / 3.0, bez_d(0.0, y1, y2, 1.0, u) * du / 3.0);
+            // (Never 0: where time stands still the speed has no bound, and the handle would lose its height.)
+            let influence = (dx / share).max(1e-6);
+            Ease { speed: dy * self.total / (influence * share * self.dur), influence }
+        };
+        (ease(self.u[0]), ease(self.u[1]))
+    }
 }
 
 /// Temporal eases of both sides of the motion-path segment `i` → `i + 1`, `dur` seconds and `len`
 /// long, as it plays: next to a roving key a fixed key's stored ease covers the whole run, and this
-/// is its part in the segment.
-pub fn spatial_eases<K: Borrow<Keyframe>>(keys: &[K], i: usize, dur: f64, len: f64) -> (Ease, Ease) {
-    let (a, b) = (keys[i].borrow(), keys[i + 1].borrow());
-    let (lin_out, lin_in) = (a.out_interp == Interp::Linear, b.in_interp != Interp::Bezier);
-    // An eased run of roving keys has Bezier roving sides (see `retime_roving`).
-    if b.roving && !a.roving && !lin_in {
-        let far = (i + 1..keys.len()).find(|&j| !keys[j].borrow().roving).unwrap_or(keys.len() - 1);
-        return (run_end_ease(keys, i, far, true, (dur, len)), effective_ease(keys, i + 1, 0, true, false));
-    }
-    if a.roving && !b.roving && !lin_out {
-        let far = (0..i).rev().find(|&j| !keys[j].borrow().roving).unwrap_or(0);
-        return (effective_ease(keys, i, 0, true, true), run_end_ease(keys, i + 1, far, false, (dur, len)));
-    }
+/// is its part in the segment. That part can need an influence over 1.
+pub fn spatial_eases(keys: &[Keyframe], i: usize, dur: f64, len: f64) -> (Ease, Ease) {
+    run_piece(keys, i, len).map_or_else(|| segment_eases(keys, i, dur, len), |run| run.eases())
+}
+
+/// The eases stored in the keys on both sides of the motion-path segment `i` → `i + 1`.
+fn segment_eases<K: Borrow<Keyframe>>(keys: &[K], i: usize, dur: f64, len: f64) -> (Ease, Ease) {
+    let (lin_out, lin_in) = (keys[i].borrow().out_interp == Interp::Linear, keys[i + 1].borrow().in_interp != Interp::Bezier);
     let linear = Ease { speed: len / dur, influence: LINEAR_SIDE_INFLUENCE };
     (if lin_out { linear } else { effective_ease(keys, i, 0, true, true) }, if lin_in { linear } else { effective_ease(keys, i + 1, 0, true, false) })
 }
@@ -606,7 +634,7 @@ pub fn retime_roving(keys: &mut [Keyframe], spatial: bool) -> bool {
             let total = *acc.last().unwrap_or(&0.0);
             let (t0, t1) = (keys[a].time, keys[b].time);
             let path = spatial && matches!(keys[a].value, Value::Vec2(_) | Value::Vec3(_));
-            let ease = if path { run_ease(keys, a, b, total) } else { None };
+            let ease = if path { run_sides(keys, a, b).and_then(|sides| run_ease(sides, total)) } else { None };
             // Where each key is on the run's ease curve.
             let at: Vec<f64> = ease.map(|[_, y1, _, y2]| acc.iter().map(|l| solve_u(0.0, y1, y2, 1.0, l / total)).collect()).unwrap_or_default();
             for (o, i) in (a + 1..b).enumerate() {
@@ -628,17 +656,18 @@ pub fn retime_roving(keys: &mut [Keyframe], spatial: bool) -> bool {
                     changed = true;
                 }
                 // Roving keys pass speed straight through.
-                let Some(curve @ [x1, _, x2, _]) = ease else {
+                let Some(curve) = ease else {
                     keys[i].in_interp = Interp::Linear;
                     keys[i].out_interp = Interp::Linear;
                     continue;
                 };
-                let mean = total / (secs(t1) - secs(t0));
-                let side = |other: f64| {
-                    let share = (bez(0.0, x1, x2, 1.0, other) - f).abs();
-                    vec![cut_ease(curve, at[o + 1], (other - at[o + 1]).abs(), share, mean); keys[i].value.dims().max(1)]
+                // Playback follows the run's own curve; these are for the Graph Editor and other programs.
+                let piece = |u: [f64; 2]| RunPiece { curve, u, start: secs(t0), dur: secs(t1) - secs(t0), total }.eases();
+                let stored = |e: Ease| {
+                    let influence = e.influence.min(1.0);
+                    vec![Ease { speed: e.speed * e.influence / influence, influence }; keys[i].value.dims().max(1)]
                 };
-                let (in_ease, out_ease) = (side(at[o]), side(at[o + 2]));
+                let (in_ease, out_ease) = (stored(piece([at[o], at[o + 1]]).1), stored(piece([at[o + 1], at[o + 2]]).0));
                 let k = &mut keys[i];
                 (k.in_interp, k.out_interp) = (Interp::Bezier, Interp::Bezier);
                 (k.in_ease, k.out_ease) = (in_ease, out_ease);
@@ -717,7 +746,7 @@ thread_local! {
 /// Whether the keys that decide the value at `t` are all unmuted, so evaluating the full list
 /// gives what evaluating only the unmuted keys would. That is the end key when `t` is at or past
 /// an end, else the two keys around `t` and their neighbours (auto tangents and auto eases read
-/// one key to each side). A muted key anywhere else changes nothing, so the keys need no
+/// one key to each side), and in a run of roving keys the fixed keys at its ends. A muted key anywhere else changes nothing, so the keys need no
 /// filtering for it and the lookup stays a binary search.
 fn unmuted_around(keys: &[Keyframe], t: Tick) -> bool {
     let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return false };
@@ -735,7 +764,10 @@ fn unmuted_around(keys: &[Keyframe], t: Tick) -> bool {
     if i > 0 && twin(i - 1, i) {
         return all_unmuted();
     }
-    keys.get(i.saturating_sub(1)..=(i + 2).min(keys.len() - 1)).is_some_and(|w| w.iter().all(|k| !k.muted))
+    let fixed = |k: &Keyframe| !k.roving;
+    let from = keys.iter().take(i + 1).rposition(fixed).unwrap_or(0).min(i.saturating_sub(1));
+    let to = keys.iter().skip(i + 1).position(fixed).map_or(usize::MAX, |n| i + 1 + n).max(i + 2).min(keys.len() - 1);
+    keys.get(from..=to).is_some_and(|w| w.iter().all(|k| !k.muted))
 }
 
 fn evaluate_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick, spatial: bool) -> Option<Value> {
@@ -857,8 +889,10 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
             let len = seg.length();
             let f = if lin_out && lin_in || len <= 1e-12 {
                 x
+            } else if let Some(run) = run_piece(keys, i, len) {
+                run.progress(secs(t))
             } else {
-                let (eo, ei) = spatial_eases(keys, i, dur, len);
+                let (eo, ei) = segment_eases(keys, i, dur, len);
                 ease_progress(eo.speed * dur / len, eo.influence, ei.speed * dur / len, ei.influence, x)
             };
             if straight { chord_at(p0, p3, f) } else { seg.at_length(f * len) }
