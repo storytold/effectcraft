@@ -1169,11 +1169,16 @@ fn a_history_jump_between_comps_with_one_id_gives_each_its_3d_views() {
     s.execute("comp.new", json!({"name": "A"})).unwrap();
     let a = s.active_comp_id().unwrap();
     let a_views = orbit(&mut s, 40.0);
-    let a_state = crate::history::state_id(&s.project);
+    // The id of the current history state, as `edit.history.list` writes it.
+    let current_state = |s: &mut Session| {
+        let list = s.execute("edit.history.list", json!({})).unwrap();
+        list["states"][list["current"].as_u64().unwrap() as usize]["id"].as_str().unwrap().to_string()
+    };
+    let a_state = current_state(&mut s);
     s.execute("edit.undo", json!({})).unwrap();
     s.execute("comp.new", json!({"name": "B"})).unwrap();
     assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
-    let b_state = crate::history::state_id(&s.project);
+    let b_state = current_state(&mut s);
 
     // Back to A with B's views never touched, then B still at the defaults.
     assert!(s.goto_history(&a_state));
