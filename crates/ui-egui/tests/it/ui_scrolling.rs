@@ -292,6 +292,10 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
     setup(&mut short);
     let mut tall = harness(1200.0, 330.0);
     setup(&mut tall);
+    // The shortest option panels only overflow a dock of a few rows.
+    let mut low = harness(1200.0, 180.0);
+    setup(&mut low);
+    low.state_mut().session.execute("comp.vr.createEnvironment", json!({})).unwrap();
     for (panel, id, height) in [
         (PanelKind::EffectControls, "effectControls.scroll", 240.0),
         (PanelKind::Properties, "properties.scroll", 240.0),
@@ -313,8 +317,16 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         (PanelKind::MaskInterpolation, "maskInterpolation.scroll", 240.0),
         (PanelKind::ContentAwareFill, "contentAwareFill.scroll", 240.0),
         (PanelKind::Metadata, "metadata.scroll", 240.0),
+        (PanelKind::Smoother, "smoother.scroll", 180.0),
+        (PanelKind::Align, "align.scroll", 180.0),
+        (PanelKind::CreateNullsFromPaths, "createNullsFromPaths.scroll", 180.0),
+        (PanelKind::VrCompEditor, "vrCompEditor.scroll", 180.0),
     ] {
-        let h = if height > 300.0 { &mut tall } else { &mut short };
+        let h = match height {
+            330.0 => &mut tall,
+            180.0 => &mut low,
+            _ => &mut short,
+        };
         let app = h.state_mut();
         app.show_panel(panel);
         app.ui.maximized = Some(panel);
@@ -334,6 +346,10 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
             PanelKind::MotionSketch => Some("motionSketch.start"),
             PanelKind::MaskInterpolation => Some("maskInterp.apply"),
             PanelKind::ContentAwareFill => Some("contentFill.generate"),
+            PanelKind::Smoother => Some("smoother.apply"),
+            PanelKind::Align => Some("distribute.bottom"),
+            PanelKind::CreateNullsFromPaths => Some("createNulls.loop"),
+            PanelKind::VrCompEditor => Some("vrEditor.reset"),
             _ => None,
         };
         let last_at_top = last.map(|key| rect(h, key).min.y);
@@ -347,6 +363,14 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
             assert!((moved - end).abs() < 0.5, "{key} moves up with the rows: {moved} for a scroll of {end}");
             let bar = rect(h, id);
             assert!(now.min.y >= bar.min.y && now.max.y <= bar.max.y, "{key} is in view at the end: {now:?}, bar {bar:?}");
+            // Wiggler and Smoother say under Apply how many keyframes to select.
+            if matches!(panel, PanelKind::Wiggler | PanelKind::Smoother) {
+                let status = h.output().shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.pos.y > now.max.y && t.galley.text().contains("keyframes") => Some(t.visual_bounding_rect()),
+                    _ => None,
+                });
+                assert!(status.is_some_and(|r| r.max.y <= bar.max.y), "{id}: the line under Apply is in view: {status:?}, bar {bar:?}");
+            }
         }
     }
 }
