@@ -484,6 +484,16 @@ fn render_frame_reports_when_object_matte_needs_refreezing() {
     assert_eq!(status["needsRefreeze"], true);
     assert_eq!(status["animatedMismatch"], false);
 
+    // A layered frame export renders the composite and then each layer alone: one warning for the
+    // whole export, however many of its renders use the live matte.
+    for (command, file) in [("comp.saveFrameAsPsd", "refreeze.psd"), ("comp.saveFrameAsExr", "refreeze.exr")] {
+        let params = json!({"path": tmp(file), "time": 0}).to_string();
+        let out = bin().env("EFFECTCRAFT_CONFIG_DIR", &config).env("RUST_LOG", "warn").args(["exec", command, &params, path]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {stderr}");
+        assert_eq!(stderr.matches(warning).count(), 1, "{command}: {stderr}");
+    }
+
     // Two jobs render the same frames with a shared layer cache. Each reports the fallback
     // once, even when the next job reuses those pixels or an item has two output modules.
     for name in ["refreeze-one.png", "refreeze-two.png"] {

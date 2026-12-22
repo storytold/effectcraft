@@ -870,20 +870,44 @@ impl Session {
         Some(params_at(&self.project, comp, l, g, t, self.expr.as_deref()))
     }
 
+    /// The Object Matte's saved freeze as the renderer reads it ([`om::saved_freeze`]): missing,
+    /// malformed, or a usable payload and its key. `current` holds the instance's parameters.
+    pub fn object_matte_saved_freeze(&self, comp: ItemId, l: &Layer, current: &Params) -> om::SavedFreeze {
+        if !om::is_frozen(current) {
+            return om::SavedFreeze::Missing;
+        }
+        let Some(c) = self.project.comp(comp) else { return om::SavedFreeze::Missing };
+        om::saved_freeze(current, layer_size(&self.project, c, l))
+    }
+
     /// Compare against the frame that Freeze actually uses, then check the frame on screen.
     pub fn object_matte_freeze_status(&self, comp: ItemId, l: &Layer, g: &PropGroup, current: &Params) -> ObjectMatteFreezeStatus {
+        self.object_matte_freeze_status_with(comp, l, g, current, &self.object_matte_saved_freeze(comp, l, current))
+    }
+
+    /// [`Session::object_matte_freeze_status`] with the saved freeze already read
+    /// ([`Session::object_matte_saved_freeze`]), so a panel that redraws often can keep it
+    /// while the project is unchanged instead of hashing the whole payload on every redraw.
+    pub fn object_matte_freeze_status_with(
+        &self,
+        comp: ItemId,
+        l: &Layer,
+        g: &PropGroup,
+        current: &Params,
+        saved: &om::SavedFreeze,
+    ) -> ObjectMatteFreezeStatus {
         use ObjectMatteFreezeStatus::{AnimatedMismatch, NeedsRefreeze, NoMismatch};
-        if !om::is_frozen(current) {
+        if *saved == om::SavedFreeze::Missing {
             return NoMismatch;
         }
         let Some(c) = self.project.comp(comp) else { return NoMismatch };
         let size = layer_size(&self.project, c, l);
         let fps = c.frame_rate.as_f64();
-        let current_mismatch = om::frozen_settings_mismatch(current, size, fps);
+        let current_mismatch = om::saved_freeze_mismatch(saved, current, size, fps);
         let mut animated = false;
         g.walk("", &mut |_, p| animated |= p.is_animated() || p.has_expression());
         let reference_mismatch =
-            if animated { self.om_params(comp, l, g).is_some_and(|params| om::frozen_settings_mismatch(&params, size, fps)) } else { current_mismatch };
+            if animated { self.om_params(comp, l, g).is_some_and(|params| om::saved_freeze_mismatch(saved, &params, size, fps)) } else { current_mismatch };
         match (reference_mismatch, current_mismatch) {
             (true, _) => NeedsRefreeze,
             (false, true) => AnimatedMismatch,

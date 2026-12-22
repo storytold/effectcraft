@@ -209,3 +209,64 @@ fn object_matte_effect_controls_track_and_freeze() {
     assert_eq!(reply["needsRefreeze"], false, "freezing again uses the unchanged reference frame");
     assert_eq!(reply["animatedMismatch"], true);
 }
+
+/// While playback holds the Effect Controls readouts (Freeze Property Values During Playback),
+/// the Object Matte status still follows the frame being played. A saved payload that the
+/// renderer cannot use reads as needing a refreeze, and the status reads the payload again
+/// when it changes.
+#[test]
+fn object_matte_status_follows_the_played_frame_and_the_saved_payload() {
+    use effectcraft_engine::effects::roto;
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Matte", "width": 48, "height": 36, "frameRate": 25, "duration": 2})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let layer = LayerId(s.execute("layer.newSolid", json!({"name": "Box", "color": "#e04020"})).unwrap()["layer"].as_u64().unwrap());
+    let effect = s.execute("objectMatte.apply", json!({"layer": layer.0, "point": [24, 18], "frame": 0})).unwrap()["effect"].as_u64().unwrap();
+    // Feather is 0 up to 0.2 s, then rises to 10 at 0.5 s.
+    for (time, value) in [(0.0, 0), (0.2, 0), (0.5, 10)] {
+        s.execute("prop.addKey", json!({"layer": layer.0, "path": "effects/#1/objectMatte/feather", "time": time, "value": value})).unwrap();
+    }
+    s.state.selected_layers = vec![layer];
+    // Freeze at the reference frame (frame 0, Feather 0).
+    let g = s.project.comp(comp).unwrap().layer(layer).unwrap().props.find_group(effect).unwrap();
+    let mut params = flatten_params(g, &mut |p| p.value.clone());
+    params.values.insert("objectMatte/feather".into(), Value::Scalar(0.0));
+    let valid = roto::FrozenCache {
+        key: om::frozen_key(&params, [48.0, 36.0], 25.0, None),
+        size: [48, 36],
+        frames: [(0, roto::freeze_frame(&[1.0; 48 * 36], &[]))].into(),
+        ..Default::default()
+    };
+    let set_frozen = |s: &mut Session, frozen: &roto::FrozenCache| {
+        let g = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(effect).unwrap();
+        g.get_mut(roto::FROZEN).unwrap().value = Value::Str(frozen.to_json());
+    };
+    set_frozen(&mut s, &valid);
+    let mut app = EffectcraftApp::new(s);
+    app.session.prefs.previews.freeze_property_values_during_playback = true;
+    app.playback.playing = true;
+    let ctx = egui::Context::default();
+    effectcraft_ui_egui::framework::install_headless(&ctx);
+    let status = |app: &mut EffectcraftApp| {
+        ctx.run_ui(Default::default(), |ui| {
+            app.auto.begin_frame();
+            effectcraft_ui_egui::panels::effect_controls::show(app, ui, Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
+        })
+        .textures_delta
+        .clear();
+        // Make the frame just drawn the one `find` reads first.
+        app.auto.begin_frame();
+        app.auto.find(&format!("effectControls.objectMatte.{effect}.status")).map(|e| e.label.clone()).unwrap_or_default()
+    };
+    // The readouts are held from the first frame drawn during playback (0 s, where the freeze matches).
+    assert!(status(&mut app).starts_with("Frozen"), "{}", status(&mut app));
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.5));
+    assert_eq!(status(&mut app), "Animated settings use a live matte", "the played frame's Feather differs from the freeze");
+
+    // A payload on another grid than the layer's is not a usable freeze.
+    let wrong_grid = roto::FrozenCache { size: [24, 18], frames: [(0, roto::freeze_frame(&[1.0; 24 * 18], &[]))].into(), ..valid.clone() };
+    set_frozen(&mut app.session, &wrong_grid);
+    assert_eq!(status(&mut app), "Unfreeze and freeze again");
+    set_frozen(&mut app.session, &valid);
+    assert_eq!(status(&mut app), "Animated settings use a live matte");
+}

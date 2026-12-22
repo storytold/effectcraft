@@ -88,9 +88,13 @@ pub(super) fn object_matte_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, e
     use effectcraft_engine::effects::object_matte as om;
     use effectcraft_engine::roto::ObjectMatteFreezeStatus::{AnimatedMismatch, NeedsRefreeze, NoMismatch};
     let t = app.tokens;
-    let params = effectcraft_engine::effects::flatten_params(g, &mut |pr| ectx.value(layer, pr));
+    // The status follows the live composition time, also while the panel's readouts are held
+    // during playback: the frame being played is the one that may use a live matte.
+    let live = EvalCtx { time: app.session.time_of(ectx.comp_id), expr: app.session.expr.as_deref(), ..*ectx };
+    let params = effectcraft_engine::effects::flatten_params(g, &mut |pr| live.value(layer, pr));
     let frozen = om::is_frozen(&params);
-    let freeze_status = app.session.object_matte_freeze_status(ectx.comp_id, layer, g, &params);
+    let saved = saved_freeze(app, ui.ctx(), ectx, layer, g, &params);
+    let freeze_status = app.session.object_matte_freeze_status_with(ectx.comp_id, layer, g, &params, &saved);
     let mine = app.session.roto_target().is_some_and(|(_, l, u, _)| l == layer.id && u == g.uid);
     let running = mine && app.session.is_roto_running();
     let busy = app.session.is_roto_running();
@@ -129,6 +133,46 @@ pub(super) fn object_matte_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, e
         });
     }
     app.auto.add(&format!("effectControls.objectMatte.{}.status", g.uid), status_rect, &status);
+}
+
+/// What an earlier redraw read from an Object Matte's saved freeze, and the project it read.
+#[derive(Clone)]
+struct SavedFreezeMemo {
+    project: std::sync::Weak<effectcraft_engine::project::Project>,
+    comp: effectcraft_engine::project::ItemId,
+    saved: effectcraft_engine::effects::object_matte::SavedFreeze,
+}
+
+/// The effect's saved freeze ([`effectcraft_engine::Session::object_matte_saved_freeze`]), read
+/// again only when the project changes: reading it hashes the whole payload, every frame's matte.
+/// The memo's `Weak` keeps the project's allocation from being reused, and an `Arc` with a `Weak`
+/// outstanding is never changed in place (`Arc::make_mut` moves it out first), so the same
+/// allocation holds the same payload.
+fn saved_freeze(
+    app: &EffectcraftApp,
+    ctx: &egui::Context,
+    ectx: &EvalCtx,
+    layer: &Layer,
+    g: &PropGroup,
+    params: &effectcraft_engine::effects::Params,
+) -> effectcraft_engine::effects::object_matte::SavedFreeze {
+    let comp = ectx.comp_id;
+    let project = &app.session.project;
+    // `layer` and `g` come from the panel's snapshot: memoize only while that is the session's project.
+    if !std::ptr::eq(ectx.project, std::sync::Arc::as_ptr(project)) {
+        return app.session.object_matte_saved_freeze(comp, layer, params);
+    }
+    let id = egui::Id::unique(("effectControls.objectMatte.savedFreeze", layer.id.0, g.uid));
+    let memo = ctx.data(|d| d.get_temp::<SavedFreezeMemo>(id));
+    if let Some(memo) = memo
+        && memo.comp == comp
+        && std::ptr::eq(memo.project.as_ptr(), std::sync::Arc::as_ptr(project))
+    {
+        return memo.saved;
+    }
+    let saved = app.session.object_matte_saved_freeze(comp, layer, params);
+    ctx.data_mut(|d| d.insert_temp(id, SavedFreezeMemo { project: std::sync::Arc::downgrade(project), comp, saved: saved.clone() }));
+    saved
 }
 
 // Curves / Levels editors
