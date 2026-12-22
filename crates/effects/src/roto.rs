@@ -1036,6 +1036,14 @@ fn frozen_key_with(params: &Params, layer_size: [f64; 2], fps: f64, model: &str)
     format!("{h:016x}")
 }
 
+/// The part of [`frozen_key`] that is the instance's own: its strokes and settings, without what its
+/// frames are or which model segments them. A Freeze compares it before it saves its mattes.
+pub fn settings_key(params: &Params) -> String {
+    let mut own = params.clone();
+    own.values.remove(INPUT_KEY);
+    frozen_key_with(&own, [0.0; 2], 0.0, "")
+}
+
 /// Whether frozen mattes still apply: their key matches under the session's model, or under the model that froze
 /// them, which this session may not have loaded (a fresh headless render). Frozen mattes need no segmentation.
 fn frozen_applies(fc: &FrozenCache, params: &Params, layer_size: [f64; 2], fps: f64) -> bool {

@@ -199,6 +199,12 @@ fn guard_of(g: &PropGroup) -> String {
     if is_object_matte(g) { om_prompt(g) } else { str_of(g, fx::STROKES) }
 }
 
+/// The instance's own part of the key its frozen mattes are saved under.
+fn settings_of(g: &PropGroup) -> String {
+    let ps = params_static(g);
+    if is_object_matte(g) { effectcraft_effects::object_matte::settings_key(&ps) } else { fx::settings_key(&ps) }
+}
+
 /// A span edit changes which frames the effect covers. The regular job guard still compares
 /// that span, but the edit itself only schedules propagation when the strokes or base changed.
 fn segmentation_changed(old: &PropGroup, new: &PropGroup) -> bool {
@@ -238,6 +244,8 @@ pub fn input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
 pub(crate) struct Started {
     /// The strokes (Roto Brush) or the prompt (Object Matte).
     guard: String,
+    /// The instance's own settings ([`settings_of`]), which a Freeze's mattes are made with.
+    settings: String,
     /// The Input Key saved on the instance, which the mattes and the saved tracking hash. Not one
     /// worked out again: the saved one can be an older release's, and an edit undone by the next
     /// replaces it although the frames are the same again.
@@ -251,7 +259,7 @@ impl Started {
     pub(crate) fn of(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, g: &PropGroup) -> Started {
         let key = str_of(g, INPUT_KEY);
         let frames_key = if key.is_empty() { input_key(p, comp, layer, uid) } else { String::new() };
-        Started { guard: guard_of(g), key, frames_key }
+        Started { guard: guard_of(g), settings: settings_of(g), key, frames_key }
     }
 }
 
@@ -270,10 +278,13 @@ fn changed_during_job(layer: &Layer, uid: Uid, started: &Started) -> Option<&'st
     (!same).then_some("input")
 }
 
-/// [`changed_during_job`] for a finished job's result. `None` too when the layer or the effect is
-/// gone, which writing the result reports.
+/// Why a finished Freeze's mattes no longer belong to its instance: [`changed_during_job`], or a
+/// setting they are made with was changed. `None` too when the layer or the effect is gone, which
+/// writing the result reports.
 pub(crate) fn result_refused(p: &Project, comp: ItemId, layer: LayerId, uid: Uid, started: &Started) -> Option<&'static str> {
-    p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| changed_during_job(l, uid, started))
+    p.comp(comp)
+        .and_then(|c| c.layer(layer))
+        .and_then(|l| changed_during_job(l, uid, started).or_else(|| (settings_of(l.props.find_group(uid)?) != started.settings).then_some("settings")))
 }
 
 /// The name a Roto Brush or Object Matte job's messages start with.
