@@ -434,7 +434,7 @@ fn class_atom(items: &[Item], i: usize) -> (Piece, usize) {
     while bodies > 0
         && let Some(it) = items.get(j)
     {
-        if it.group() == Some("{") {
+        if is_body(items, j) {
             bodies -= 1;
         } else if starts_body(items, j) {
             bodies += 1;
@@ -443,6 +443,12 @@ fn class_atom(items: &[Item], i: usize) -> (Piece, usize) {
         j += 1;
     }
     (p, j)
+}
+
+/// Is the item at `j` a `{ … }` that can be a function's or class's body, and not the object a
+/// class extends (`class extends {}.constructor {}`)?
+fn is_body(items: &[Item], j: usize) -> bool {
+    items[j].group() == Some("{") && !j.checked_sub(1).is_some_and(|k| items[k].tok().is_some_and(|t| t.is_kw(&["extends"])))
 }
 
 /// Is the item at `j` the keyword of a function or class, whose `{ … }` comes later?
@@ -581,7 +587,7 @@ fn assignment_end(items: &[Item], i: usize) -> usize {
             conditionals += 1;
         } else if it.is(":") {
             conditionals -= 1;
-        } else if brace {
+        } else if is_body(items, j) {
             bodies = bodies.saturating_sub(1);
         } else if starts_body(items, j) {
             bodies += 1;
@@ -653,7 +659,10 @@ fn rewrite_seq(items: &[Item], stmts: bool) -> String {
             i = j;
             continue;
         }
-        if is_class(items, i) && at_statement_start(items, i, stmts) {
+        // After a `:` among statements a class may be one too (`case 1: class C {}`), so it is no
+        // operand there (see `at_statement_start`'s known limit).
+        let after_colon = stmts && i.checked_sub(1).is_some_and(|k| items[k].is(":"));
+        if is_class(items, i) && (after_colon || at_statement_start(items, i, stmts)) {
             let (p, j) = class_atom(items, i);
             push_piece(&mut out, p);
             i = j;
@@ -1122,6 +1131,13 @@ mod tests {
             n("a = __add(1, class C extends f(__sub(b, 1)) { m() { return __sub(b, 1) } })")
         );
         assert_eq!(n(&rewrite("a = class extends class {} {} - c")), n("a = __sub(class extends class {} {}, c)"));
+        assert_eq!(n(&rewrite("C = 1 + class extends {}.constructor {}; 7")), n("C = __add(1, class extends {}.constructor {}); 7"));
+        assert_eq!(n(&rewrite("x += class extends {}.constructor\n{}\ny")), n("x = __add(x, (class extends {}.constructor\n{}))\ny"));
+        assert_eq!(
+            n(&rewrite("switch (1) { case 1: class C {}\n-x; default: class D {}\n-x }")),
+            n("switch (1) { case 1: class C {}\n__neg(x); default: class D {}\n__neg(x) }")
+        );
+        assert_eq!(n(&rewrite("x += c ? 1 : class {}\n-y")), n("x = __add(x, (c ? 1 : __sub(class {},\ny)))"));
         assert_eq!(n(&rewrite("new class { v = 2 }().v * 3")), n("__mul(new class { v = 2 }().v, 3)"));
         assert_eq!(n(&rewrite("class C {}\n-b")), n("class C {}\n__neg(b)"));
         assert_eq!(n(&rewrite("class C extends B {}\n[1, 2] - [1, 1]")), n("class C extends B {}\n__sub([1, 2], [1, 1])"));
