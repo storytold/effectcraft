@@ -81,6 +81,8 @@ fn channel_and_compound_blur() {
     effect_case("ec.blur.channel", &[("redBlurriness", n(8.0)), ("blueBlurriness", n(3.0))]);
     effect_case("ec.blur.channel", &[("greenBlurriness", n(6.0)), ("alphaBlurriness", n(6.0)), ("repeatEdge", on())]);
     effect_case("ec.blur.channel", &[("redBlurriness", n(5.0)), ("alphaBlurriness", n(10.0)), ("dimensions", e(1))]);
+    // #3462: the top of After Effects' range.
+    effect_case("ec.blur.channel", &[("redBlurriness", n(32767.0)), ("alphaBlurriness", n(32767.0)), ("repeatEdge", on())]);
     effect_case("ec.blur.compound", &[]);
     effect_case("ec.blur.compound", &[("maximumBlur", n(12.0)), ("invertBlur", on())]);
 }
