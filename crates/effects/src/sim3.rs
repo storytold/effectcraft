@@ -856,14 +856,13 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let ex_disp = pr.f("layerExploder/velocityDispersion") as f32;
 
     let mut key = pg_key(ctx);
-    for m in [&pg.persistent, &pg.ephemeral].into_iter().flatten() {
-        key ^= image_key(&m.map.img).rotate_left(7);
-    }
-    // Each slot rotates by its own amount: one map in two slots must not cancel out.
-    for (slot, a) in [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.repeller, &pg.wall_affects].into_iter().enumerate() {
-        if let Some(s) = &a.selection {
-            key ^= image_key(&s.img).rotate_left(11 + 5 * slot as u32);
-        }
+    // Every map the simulation reads, each rotated by its own amount: one used twice must not
+    // cancel out.
+    let mappers = || [&pg.persistent, &pg.ephemeral].into_iter().flatten();
+    let affects = [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.repeller, &pg.wall_affects].into_iter().chain(mappers().map(|m| &m.affects));
+    let maps = affects.filter_map(|a| a.selection.as_ref()).chain(mappers().map(|m| &m.map));
+    for (i, map) in maps.enumerate() {
+        key ^= image_key(&map.img).rotate_left(11 + 5 * i as u32);
     }
     if let Some(e) = &exploder {
         key ^= image_key(&e.buf.img).rotate_left(13);

@@ -449,6 +449,47 @@ fn layer_map_shows_the_map_layer_at_its_time_offset() {
 }
 
 #[test]
+fn a_changed_map_moves_the_particles_whichever_slots_it_is_in() {
+    /// Layer 1 is white; layer 2 has the picture under test.
+    struct Maps(f32);
+    impl crate::EffectHost for Maps {
+        fn layer(&self, id: u64, _: bool) -> Option<crate::LayerPixels> {
+            let v = if id == 1 { 1.0 } else { self.0 };
+            Some(crate::LayerPixels { buf: Buf { img: Image::filled(4, 4, [v, v, v, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [4.0, 4.0] })
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+    }
+    let map = |slot: &'static str, id: u64| (slot, Value::Layer(Some(id)));
+    let (persistent, ephemeral) = ("persistentPropertyMapper/useLayerAsMap", "ephemeralPropertyMapper/useLayerAsMap");
+    for slots in [
+        vec![map(persistent, 2)],
+        vec![map(persistent, 2), map(ephemeral, 2)],
+        vec![map(persistent, 1), map("persistentPropertyMapper/affects/selectionMap", 2)],
+    ] {
+        let render = |picture: f32| {
+            let mut vals = vec![
+                ("cannonEnabled", Value::Bool(false)),
+                ("grid/gridPosition", Value::Vec2([20.0, 30.0])),
+                ("grid/particlesAcross", num(1.0)),
+                ("grid/particlesDown", num(1.0)),
+                ("gravity/gravityForce", num(0.0)),
+                // Red moves the particle from x = 20 to x = 60.
+                ("persistentPropertyMapper/mapRedTo", Value::Enum(12)),
+                ("persistentPropertyMapper/redMin", num(20.0)),
+                ("persistentPropertyMapper/redMax", num(60.0)),
+            ];
+            vals.extend(slots.iter().cloned());
+            let env = EffectEnv { host: Some(&Maps(picture)), ..Default::default() };
+            run_fx("ec.sim.particleplayground", &vals, Image::new(80, 60), 0.5, env).img
+        };
+        let (black, white) = (render(0.0), render(1.0));
+        assert!(black.get(20, 30)[3] > 0.5 && white.get(20, 30)[3] < 0.5 && white.get(60, 30)[3] > 0.5, "{slots:?}");
+    }
+}
+
+#[test]
 fn cc_hair_grows_from_opaque_pixels() {
     let mut img = Image::new(60, 60);
     for y in 20..40 {
