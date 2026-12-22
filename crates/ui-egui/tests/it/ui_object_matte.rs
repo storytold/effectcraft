@@ -222,8 +222,10 @@ fn object_matte_status_follows_the_played_frame_and_the_saved_payload() {
     let comp = s.active_comp_id().unwrap();
     let layer = LayerId(s.execute("layer.newSolid", json!({"name": "Box", "color": "#e04020"})).unwrap()["layer"].as_u64().unwrap());
     let effect = s.execute("objectMatte.apply", json!({"layer": layer.0, "point": [24, 18], "frame": 0})).unwrap()["effect"].as_u64().unwrap();
-    // Feather is 0 up to 0.2 s, then rises to 10 at 0.5 s.
-    for (time, value) in [(0.0, 0), (0.2, 0), (0.5, 10)] {
+    // The matte is tracked three frames past the reference frame (frame 0).
+    s.execute("prop.set", json!({"layer": layer.0, "path": "effects/#1/objectTracking/framesAfter", "value": 3})).unwrap();
+    // Feather is 0 at the reference frame and rises to 10 at 0.2 s.
+    for (time, value) in [(0.0, 0), (0.2, 10)] {
         s.execute("prop.addKey", json!({"layer": layer.0, "path": "effects/#1/objectMatte/feather", "time": time, "value": value})).unwrap();
     }
     s.state.selected_layers = vec![layer];
@@ -260,7 +262,8 @@ fn object_matte_status_follows_the_played_frame_and_the_saved_payload() {
     };
     // The readouts are held from the first frame drawn during playback (0 s, where the freeze matches).
     assert!(status(&mut app).starts_with("Frozen"), "{}", status(&mut app));
-    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.5));
+    // Frame 2 is inside the tracked span: its Feather differs from the freeze's.
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.1));
     assert_eq!(status(&mut app), "Animated settings use a live matte", "the played frame's Feather differs from the freeze");
 
     // A payload on another grid than the layer's is not a usable freeze.
@@ -269,4 +272,10 @@ fn object_matte_status_follows_the_played_frame_and_the_saved_payload() {
     assert_eq!(status(&mut app), "Unfreeze and freeze again");
     set_frozen(&mut app.session, &valid);
     assert_eq!(status(&mut app), "Animated settings use a live matte");
+
+    // Past Frames After the renderer makes no live matte, so nothing is reported.
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.5));
+    assert!(status(&mut app).starts_with("Frozen"), "{}", status(&mut app));
+    let reply = app.session.execute("objectMatte.status", json!({"layer": layer.0, "effect": effect})).unwrap();
+    assert_eq!((reply["needsRefreeze"].as_bool(), reply["animatedMismatch"].as_bool()), (Some(false), Some(false)));
 }

@@ -94,7 +94,7 @@ pub(super) fn object_matte_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, e
     let params = effectcraft_engine::effects::flatten_params(g, &mut |pr| live.value(layer, pr));
     let frozen = om::is_frozen(&params);
     let saved = saved_freeze(app, ui.ctx(), ectx, layer, g, &params);
-    let freeze_status = app.session.object_matte_freeze_status_with(ectx.comp_id, layer, g, &params, &saved);
+    let freeze_status = app.session.object_matte_freeze_status_with(ectx.comp_id, layer, g, &params, live.time, &saved);
     let mine = app.session.roto_target().is_some_and(|(_, l, u, _)| l == layer.id && u == g.uid);
     let running = mine && app.session.is_roto_running();
     let busy = app.session.is_roto_running();

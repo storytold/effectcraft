@@ -96,7 +96,8 @@ pub enum ObjectMatteFreezeStatus {
     NoMismatch,
     /// Freezing again would update the saved parameters at the reference frame.
     NeedsRefreeze,
-    /// The reference settings still match, but animated settings differ on this frame.
+    /// The reference settings still match, but animated settings differ on this frame, which
+    /// is inside the tracked span (outside it the renderer makes no live matte).
     AnimatedMismatch,
 }
 
@@ -881,8 +882,9 @@ impl Session {
     }
 
     /// Compare against the frame that Freeze actually uses, then check the frame on screen.
-    pub fn object_matte_freeze_status(&self, comp: ItemId, l: &Layer, g: &PropGroup, current: &Params) -> ObjectMatteFreezeStatus {
-        self.object_matte_freeze_status_with(comp, l, g, current, &self.object_matte_saved_freeze(comp, l, current))
+    /// `current` holds the instance's parameters at comp time `time`, the frame on screen.
+    pub fn object_matte_freeze_status(&self, comp: ItemId, l: &Layer, g: &PropGroup, current: &Params, time: Tick) -> ObjectMatteFreezeStatus {
+        self.object_matte_freeze_status_with(comp, l, g, current, time, &self.object_matte_saved_freeze(comp, l, current))
     }
 
     /// [`Session::object_matte_freeze_status`] with the saved freeze already read
@@ -894,6 +896,7 @@ impl Session {
         l: &Layer,
         g: &PropGroup,
         current: &Params,
+        time: Tick,
         saved: &om::SavedFreeze,
     ) -> ObjectMatteFreezeStatus {
         use ObjectMatteFreezeStatus::{AnimatedMismatch, NeedsRefreeze, NoMismatch};
@@ -908,10 +911,13 @@ impl Session {
         g.walk("", &mut |_, p| animated |= p.is_animated() || p.has_expression());
         let reference_mismatch =
             if animated { self.om_params(comp, l, g).is_some_and(|params| om::saved_freeze_mismatch(saved, &params, size, fps)) } else { current_mismatch };
+        // The frame on screen only uses a live matte where the renderer makes one: inside the
+        // tracked span, with a usable prompt.
+        let frame = fx::frame_of(l.layer_time(time).seconds(), fps);
         match (reference_mismatch, current_mismatch) {
             (true, _) => NeedsRefreeze,
-            (false, true) => AnimatedMismatch,
-            (false, false) => NoMismatch,
+            (false, true) if om::makes_live_matte(current, size, frame) => AnimatedMismatch,
+            (false, _) => NoMismatch,
         }
     }
 

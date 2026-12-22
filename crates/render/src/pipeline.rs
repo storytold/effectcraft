@@ -350,7 +350,7 @@ impl<'a> Renderer<'a> {
         if let Some(warning) = self.object_matte_warning
             && log::log_enabled!(log::Level::Warn)
         {
-            warning.call_once(|| log::warn!("Object Matte is using a live matte because this frame's settings differ from the saved matte."));
+            warning.call_once(|| log::warn!("Object Matte is using a live matte because its saved matte cannot be used: its settings changed since it was frozen, or the saved data is damaged or does not fit the layer. Unfreeze and freeze again."));
         }
     }
 

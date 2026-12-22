@@ -10,6 +10,15 @@ impl Session {
         self.renderer(opts).comp_frame(comp, t)
     }
 
+    /// [`Session::render`] for a frame that is handed out (saved, copied): a stale Object Matte
+    /// that renders live is reported once for the frame.
+    pub fn render_reporting(&self, comp: ItemId, t: Tick, opts: RenderOpts) -> Image {
+        let warning = std::sync::Once::new();
+        let mut renderer = self.renderer(opts);
+        renderer.object_matte_warning = Some(&warning);
+        renderer.comp_frame(comp, t)
+    }
+
     /// The renderer [`Session::render`] uses: the session's footage, expressions, layer cache and
     /// accelerator, and the render prefs (nested switches, draft shadows) over `opts`.
     pub fn renderer(&self, opts: RenderOpts) -> Renderer<'_> {

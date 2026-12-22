@@ -692,8 +692,9 @@ fn object_matte_status(s: &mut Session, p: &Value) -> Result<Value> {
     let (l, g) = group(s, cid, lid, uid)?;
     let frozen = frozen_of(g);
     let freeze_status = if frozen {
-        let params = rt::params_at(&s.project, cid, l, g, s.time_of(cid), s.expr.as_deref());
-        s.object_matte_freeze_status(cid, l, g, &params)
+        let time = s.time_of(cid);
+        let params = rt::params_at(&s.project, cid, l, g, time, s.expr.as_deref());
+        s.object_matte_freeze_status(cid, l, g, &params, time)
     } else {
         rt::ObjectMatteFreezeStatus::NoMismatch
     };

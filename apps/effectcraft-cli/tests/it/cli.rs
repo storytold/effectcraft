@@ -484,10 +484,12 @@ fn render_frame_reports_when_object_matte_needs_refreezing() {
     assert_eq!(status["needsRefreeze"], true);
     assert_eq!(status["animatedMismatch"], false);
 
-    // A layered frame export renders the composite and then each layer alone: one warning for the
-    // whole export, however many of its renders use the live matte.
-    for (command, file) in [("comp.saveFrameAsPsd", "refreeze.psd"), ("comp.saveFrameAsExr", "refreeze.exr")] {
-        let params = json!({"path": tmp(file), "time": 0}).to_string();
+    // Every command that hands out a frame reports it, once per command. A layered frame export
+    // renders the composite and then each layer alone: still one warning for the whole export.
+    for (command, file) in
+        [("comp.saveFrameAs", "refreeze-frame.png"), ("comp.copyFrame", ""), ("comp.saveFrameAsPsd", "refreeze.psd"), ("comp.saveFrameAsExr", "refreeze.exr")]
+    {
+        let params = if file.is_empty() { json!({"time": 0}) } else { json!({"path": tmp(file), "time": 0}) }.to_string();
         let out = bin().env("EFFECTCRAFT_CONFIG_DIR", &config).env("RUST_LOG", "warn").args(["exec", command, &params, path]).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{command}: {stderr}");
