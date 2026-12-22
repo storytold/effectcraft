@@ -93,7 +93,7 @@ impl ExprHost for Expressions {
     fn cycles_through(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
         let watch = Watch { watched, cycle: AtomicBool::new(false), failed: AtomicBool::new(false) };
         // Its own value doesn't matter, only what it asks for on the way.
-        let _ = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
+        let _ = sample::apart(|| watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time))));
         let cycle = watch.cycle.into_inner();
         (cycle || !watch.failed.into_inner()).then_some(cycle)
     }
