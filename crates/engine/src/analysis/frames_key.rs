@@ -136,8 +136,8 @@ const ANALYSIS_VERSION: &str = "analysis/1";
 
 /// What a Warp Stabilizer or 3D Camera Tracker, the instance `uid` of `layer`, analyses: its
 /// input, the layer's frames ([`signature`]) under its masks and the effects above it, and a
-/// precomp's contents (#3535). The instance's own settings and the effects below it are not part
-/// of it.
+/// precomp's contents (#3535), blurred as `comp`'s Enable Motion Blur switch says. The instance's
+/// own settings and the effects below it are not part of it.
 pub(crate) fn analysis_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
     analysis_key_of(signature(p, comp, layer), p, comp, layer, uid)
 }
@@ -249,6 +249,12 @@ pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: It
         return key_matches(after, comp, layer, saved, key);
     }
     !media.is_empty() && key(signature(after, comp, layer), Era::Current) == saved
+}
+
+/// Whether its comp's Enable Motion Blur switch can blur `layer`: its own Motion Blur switch is on,
+/// or a mask's Motion Blur is On, which needs no layer switch.
+fn may_blur(layer: &Layer) -> bool {
+    layer.switches.motion_blur || layer.masks().is_some_and(|m| m.groups().any(|g| matches!(g.kind, GroupKind::Mask { motion_blur: MaskMotionBlur::On, .. })))
 }
 
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
@@ -694,15 +700,19 @@ impl Text {
             self.word("essential");
             self.group(e, 0);
         }
+        // An analysis renders with Switches Affect Nested Comps on, whatever the preference
+        // (`offload::analysis_opts`): this comp's switch decides at every depth.
+        let blur = p.comp(comp).is_some_and(|c| c.enable_motion_blur);
         // A precomp never draws the comp it is in.
         let mut seen = HashSet::from([comp]);
-        self.comp_contents(p, item, 0, &mut seen);
+        self.comp_contents(p, item, blur, 0, &mut seen);
     }
 
     /// What comp `id` draws. Each comp is written once per key, where it is first reached; a
     /// later reference (a comp used twice, or a cycle) writes only its id, so the work is bounded
-    /// by the size of the project.
-    fn comp_contents(&mut self, p: &Project, id: ItemId, depth: usize, seen: &mut HashSet<ItemId>) {
+    /// by the size of the project. `blur`: the Enable Motion Blur switch in effect, that of the comp
+    /// the analysed layer is in.
+    fn comp_contents(&mut self, p: &Project, id: ItemId, blur: bool, depth: usize, seen: &mut HashSet<ItemId>) {
         self.field("contents", id.0);
         // Before `seen`: a comp first reached too deep is written in full where it is shallower.
         if depth >= MAX_NESTING {
@@ -758,7 +768,9 @@ impl Text {
         self.nums("shutter", &[*shutter_angle, *shutter_phase]);
         self.field("samples", format_args!("{motion_blur_samples}/{motion_blur_adaptive_limit}"));
         self.form("renderer", renderer);
-        self.field("motionBlur", enable_motion_blur);
+        // The switch in effect, where it can blur a layer. Elsewhere no switch changes the frames,
+        // and the comp's own is written: it is what keys saved by earlier releases hold.
+        self.field("motionBlur", if layers.iter().any(may_blur) { blur } else { *enable_motion_blur });
         self.field("frameBlending", enable_frame_blending);
         self.field("draft3d", draft_3d);
         self.field("preserveRate", preserve_frame_rate);
@@ -768,13 +780,13 @@ impl Text {
         self.property(altitude);
         self.opt("essentialGraphics", essential.as_ref(), |t, e| t.form("definition", e));
         for l in layers.iter() {
-            self.nested_layer(p, l, depth, seen);
+            self.nested_layer(p, l, blur, depth, seen);
         }
         self.word("end");
     }
 
     /// A layer of a precomp.
-    fn nested_layer(&mut self, p: &Project, l: &Layer, depth: usize, seen: &mut HashSet<ItemId>) {
+    fn nested_layer(&mut self, p: &Project, l: &Layer, blur: bool, depth: usize, seen: &mut HashSet<ItemId>) {
         let Layer {
             id,
             name,
@@ -810,7 +822,7 @@ impl Text {
             match p.item(item).map(|i| &i.kind) {
                 Some(ItemKind::Footage(f)) => self.footage(f, Pipe::of(&p.settings)),
                 Some(ItemKind::Solid(s)) => self.solid(s),
-                Some(ItemKind::Comp(_)) => self.comp_contents(p, item, depth.saturating_add(1), seen),
+                Some(ItemKind::Comp(_)) => self.comp_contents(p, item, blur, depth.saturating_add(1), seen),
                 Some(ItemKind::Folder) | None => self.word("item=none"),
             }
         }
