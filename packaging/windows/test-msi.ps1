@@ -90,7 +90,10 @@ foreach ($v in '0.0.1', '0.0.2', '0.0.3') {
     wix build $src (Join-Path $PSScriptRoot 'installer-ui.wxs') -arch x64 `
       -d "Version=$v" -d "BinDir=$Bin" -d "IconPath=$(Join-Path $Root 'assets\app-icon\effectcraft.ico')" -o $Msi[$v]
   }
-  Invoke-Native "wix msi validate $v" { wix msi validate $Msi[$v] }
+  # ICE57 flags the DesktopShortcut component: a shortcut in DesktopFolder counts as per-user data, and
+  # its key path is HKMU. That is the suite's dual-scope layout (check-install-policy.ps1 allows no HKCU
+  # or HKLM roots), and a per-machine install puts the shortcut on the Public desktop. Every other ICE runs.
+  Invoke-Native "wix msi validate $v" { wix msi validate $Msi[$v] -sice ICE57 }
 }
 
 # Spaces and a non-ASCII letter (written as a char so the script's own encoding doesn't matter).
