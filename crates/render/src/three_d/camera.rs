@@ -503,11 +503,38 @@ pub struct ViewCam {
     pub ortho: bool,
 }
 
+/// The largest coordinate, screen-down component and perspective zoom of a [`ViewCam`] that is
+/// kept as it is: far past any real view (comps are at most some 1e5 pixels across), yet small
+/// enough that the view matrix, the projection and a layer plane's homography stay finite.
+pub const MAX_VIEW_CAM: f64 = 1e6;
+
+/// The largest orthographic scale of a [`ViewCam`] that is kept as it is (the zoom tool stops at
+/// 100). The compositor skips a layer whose plane homography is edge-on within 1e-10, which for an
+/// orthographic view happens once the scale times the layer's distance from the view's centre (in
+/// comp pixels) nears 1e10; with coordinates within [`MAX_VIEW_CAM`] and layers within a comp's
+/// size, this scale keeps that product about ten times short of it.
+pub const MAX_ORTHO_SCALE: f64 = 1e3;
+
 impl ViewCam {
     pub fn state(&self) -> CameraState {
         let eye = Vec3::from(self.eye);
         let poi = Vec3::from(self.poi);
         CameraState { view: basis_view(eye, poi - eye, Vec3::from(self.down)), eye, zoom: self.zoom, ortho: self.ortho, dof: None }
+    }
+
+    /// This camera brought within [`MAX_VIEW_CAM`] and, for an orthographic one, [`MAX_ORTHO_SCALE`]
+    /// (a number past a limit becomes the limit), so that it can be drawn; `None` when it can't be
+    /// brought there: a number that isn't finite, or a zoom of 0 or less. Every place that writes
+    /// a view camera uses this, so the camera a session shows is the one a saved project reopens
+    /// with.
+    pub fn limited(self) -> Option<ViewCam> {
+        let numbers = [self.eye, self.poi, self.down];
+        if !numbers.iter().flatten().chain([&self.zoom]).all(|x| x.is_finite()) || self.zoom <= 0.0 {
+            return None;
+        }
+        let coord = |v: [f64; 3]| v.map(|x| x.clamp(-MAX_VIEW_CAM, MAX_VIEW_CAM));
+        let zoom = self.zoom.min(if self.ortho { MAX_ORTHO_SCALE } else { MAX_VIEW_CAM });
+        Some(ViewCam { eye: coord(self.eye), poi: coord(self.poi), down: coord(self.down), zoom, ortho: self.ortho })
     }
 }
 

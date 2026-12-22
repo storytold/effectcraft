@@ -8,30 +8,6 @@ fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
     comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
 }
 
-/// The largest coordinate and screen-down component of a view camera read from a project file,
-/// and the largest zoom of a perspective one: far past any real view (comps are at most some
-/// 1e5 pixels across), yet small enough that the view matrix, the projection and a layer plane's
-/// homography stay finite.
-const MAX_VIEW_CAM: f64 = 1e6;
-
-/// The largest orthographic scale of a view camera read from a project file (the zoom tool stops
-/// at 100). The renderer skips a layer whose plane homography is edge-on within 1e-10, which for
-/// an orthographic view happens once the scale times the layer's distance from the view's centre
-/// (in comp pixels) nears 1e10; with coordinates within [`MAX_VIEW_CAM`] and layers within a
-/// comp's size, this scale keeps that product about ten times short of it.
-const MAX_ORTHO_SCALE: f64 = 1e3;
-
-/// A view camera read from a project file can be drawn: every number is within [`MAX_VIEW_CAM`]
-/// (so none is infinite or NaN), the zoom is above 0 (the view commands keep it there) and an
-/// orthographic scale is at most [`MAX_ORTHO_SCALE`]. Larger ones overflow in the view matrix or
-/// a layer plane's homography, or make that homography edge-on, and the layers they should show
-/// are not drawn.
-fn drawable_view_cam(cam: &effectcraft_render::three_d::ViewCam) -> bool {
-    let numbers = [cam.eye, cam.poi, cam.down];
-    let zoom_limit = if cam.ortho { MAX_ORTHO_SCALE } else { MAX_VIEW_CAM };
-    numbers.iter().flatten().all(|x| x.abs() <= MAX_VIEW_CAM) && cam.zoom > 0.0 && cam.zoom <= zoom_limit
-}
-
 impl Session {
     /// Keep selections valid after the project was replaced by another state (undo, redo, a
     /// history jump, a rollback): the same layer id can name a different document, so the
@@ -317,19 +293,26 @@ impl Session {
 
     /// Reopen the compositions a project file was saved with (#748), each at its saved current
     /// time (#1714) and with its saved 3D views and view layout. Ids that no longer name a comp
-    /// are skipped, and so are 3D views that don't read; a view camera that can't be drawn (a
-    /// zoom of 0 or less, a number that isn't finite, a coordinate or perspective zoom past 1e6 or
-    /// an orthographic scale past 1e3) is dropped, so that view opens at its default camera, as
-    /// values past the limits are corrected on opening (#788). With no comp left the project
-    /// stays on the comp
-    /// [`Session::replace_project`] opened (its first), as files from before the view was saved
-    /// do.
+    /// are skipped, and so are 3D views that don't read. A view camera with a coordinate or
+    /// perspective zoom past 1e6 or an orthographic scale past 1e3 is brought to the limit
+    /// ([`effectcraft_render::three_d::ViewCam::limited`], which the commands that write view
+    /// cameras apply too, so a session's cameras come back as they were saved), as values past
+    /// the limits are corrected on opening (#788). One that can't be drawn at all (a zoom of 0 or
+    /// less, a number that isn't finite) is dropped, so that view opens at its default camera.
+    /// With no comp left the project stays on the comp [`Session::replace_project`] opened (its
+    /// first), as files from before the view was saved do.
     pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) {
         for (id, value) in &view.views3d {
             if self.project.comp(*id).is_some()
                 && let Ok(mut views) = serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone())
             {
-                views.cams.retain(|_, cam| drawable_view_cam(cam));
+                views.cams.retain(|_, cam| {
+                    let limited = cam.limited();
+                    if let Some(limited) = limited {
+                        *cam = limited;
+                    }
+                    limited.is_some()
+                });
                 self.state.views3d.insert(*id, views);
             }
         }

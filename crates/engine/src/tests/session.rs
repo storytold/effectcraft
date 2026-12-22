@@ -964,8 +964,8 @@ fn view_changes_leave_a_project_saved_and_default_views_are_not_written() {
 }
 
 /// A file's views are input like the rest of it. Opening skips the views of an id that names no
-/// comp, and drops a view camera that can't be drawn (a zoom of 0 or below, a coordinate past
-/// 1e6): that view opens at its default camera, while the comp's other views are kept.
+/// comp, and drops a view camera that can't be drawn (a zoom of 0 or below): that view opens at
+/// its default camera, while the comp's other views are kept.
 #[test]
 fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
     use effectcraft_project::ItemId;
@@ -979,7 +979,7 @@ fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
     let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let missing = ItemId(s.project.items.keys().map(|id| id.0).max().unwrap() + 100);
     file["views3d"][missing.0.to_string()] = file["views3d"][cid.0.to_string()].clone();
-    let broken = [(View3D::Custom2, "zoom", json!(0.0)), (View3D::Custom3, "zoom", json!(-5.0)), (View3D::Default, "eye", json!([1e300, 0.0, 0.0]))];
+    let broken = [(View3D::Custom2, "zoom", json!(0.0)), (View3D::Custom3, "zoom", json!(-5.0))];
     for (view, key, value) in &broken {
         let mut cam = serde_json::to_value(orbited).unwrap();
         cam[*key] = value.clone();
@@ -1003,10 +1003,10 @@ fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
 /// matrix's translation is a sum of products (eye and point of interest at 1.7e308 with a down
 /// hint of [1, 1, 0]), and the renderer squares the orthographic scale for a layer that faces the
 /// view, also a view that sees the z = 0 plane edge-on (Left). An orthographic scale of 1e8 is
-/// finite but the renderer then takes a layer's plane for edge-on and draws nothing. Opening drops
-/// a camera with a coordinate past 1e6 or an orthographic scale past 1e3, so those views open at
-/// their default cameras, and keeps one at 1e3 exactly, with which the layer is drawn, and the
-/// orbited Custom View 1.
+/// finite but the renderer then takes a layer's plane for edge-on and draws nothing. Opening
+/// brings a coordinate past 1e6 or an orthographic scale past 1e3 to that limit (the view is kept,
+/// not reset), and keeps a camera at the limits exactly, with which the layer is drawn, and the
+/// orbited Custom View 1. (The test keeps its name from when opening dropped such cameras.)
 #[test]
 fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
@@ -1017,17 +1017,26 @@ fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     s.execute("file.saveAs", json!({"path": path})).unwrap();
 
     let left = default_view_cam(View3D::Left, 640.0, 360.0);
+    let (right, back, bottom) =
+        (default_view_cam(View3D::Right, 640.0, 360.0), default_view_cam(View3D::Back, 640.0, 360.0), default_view_cam(View3D::Bottom, 640.0, 360.0));
+    // Each saved camera, and the one it opens as: a number past a limit is the limit.
     let broken = [
-        (View3D::Custom2, ViewCam { eye: [1.7e308, 1.7e308, 0.0], poi: [1.7e308, 1.7e308, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false }),
-        (View3D::Custom3, ViewCam { zoom: 1e200, ortho: true, ..orbited }),
-        (View3D::Left, ViewCam { zoom: 1e200, ..left }),
-        (View3D::Right, ViewCam { zoom: 1e31, ..default_view_cam(View3D::Right, 640.0, 360.0) }),
-        (View3D::Back, ViewCam { zoom: 1e8, ..default_view_cam(View3D::Back, 640.0, 360.0) }),
-        (View3D::Bottom, ViewCam { zoom: 1e3 + 1.0, ..default_view_cam(View3D::Bottom, 640.0, 360.0) }),
+        (
+            View3D::Custom2,
+            ViewCam { eye: [1.7e308, 1.7e308, 0.0], poi: [1.7e308, 1.7e308, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
+            ViewCam { eye: [1e6, 1e6, 0.0], poi: [1e6, 1e6, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
+        ),
+        (View3D::Default, ViewCam { eye: [-1e300, 0.0, 5.0], ..orbited }, ViewCam { eye: [-1e6, 0.0, 5.0], ..orbited }),
+        (View3D::Custom3, ViewCam { zoom: 1e200, ortho: true, ..orbited }, ViewCam { zoom: 1e3, ortho: true, ..orbited }),
+        (View3D::Left, ViewCam { zoom: 1e200, ..left }, ViewCam { zoom: 1e3, ..left }),
+        (View3D::Right, ViewCam { zoom: 1e31, ..right }, ViewCam { zoom: 1e3, ..right }),
+        (View3D::Back, ViewCam { zoom: 1e8, ..back }, ViewCam { zoom: 1e3, ..back }),
+        (View3D::Bottom, ViewCam { zoom: 1e3 + 1.0, ..bottom }, ViewCam { zoom: 1e3, ..bottom }),
+        (View3D::Top, ViewCam { zoom: 1e6 + 1.0, ortho: false, ..orbited }, ViewCam { zoom: 1e6, ortho: false, ..orbited }),
     ];
     let at_the_limit = ViewCam { zoom: 1e3, ..default_view_cam(View3D::Front, 640.0, 360.0) };
     let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    for (view, cam) in broken.iter().chain([&(View3D::Front, at_the_limit)]) {
+    for (view, cam) in broken.iter().map(|(view, saved, _)| (view, saved)).chain([(&View3D::Front, &at_the_limit)]) {
         let view = serde_json::to_value(view).unwrap();
         file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = serde_json::to_value(cam).unwrap();
     }
@@ -1038,13 +1047,50 @@ fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
     let views = &s2.state.views3d[&cid];
     assert_eq!(views.cam(View3D::Custom1, 640.0, 360.0), orbited, "a view camera that can be drawn is kept");
     assert_eq!(views.cam(View3D::Front, 640.0, 360.0), at_the_limit, "a scale at the limit is kept");
-    for (view, _) in broken {
-        assert_eq!(views.cam(view, 640.0, 360.0), default_view_cam(view, 640.0, 360.0), "{view:?} opens at its default camera");
+    for (view, _, opened) in broken {
+        assert_eq!(views.cam(view, 640.0, 360.0), opened, "{view:?} opens at the limits");
     }
     // The kept camera shows the layer: the solid fills the frame, so its centre is red.
     let opts = effectcraft_render::RenderOpts { view: Some(at_the_limit.state()), ..Default::default() };
     let frame = effectcraft_render::Renderer::new(&s2.project, &effectcraft_render::NoFootage, opts).comp_frame(cid, effectcraft_time::Tick::ZERO);
     assert!(frame.get(320, 180)[3] > 0.0, "the layer is drawn through a view camera at the scale limit");
+    // So is it through one that was brought to the limit (Back sees the solid's other side).
+    let opened = views.cam(View3D::Back, 640.0, 360.0);
+    let opts = effectcraft_render::RenderOpts { view: Some(opened.state()), ..Default::default() };
+    let frame = effectcraft_render::Renderer::new(&s2.project, &effectcraft_render::NoFootage, opts).comp_frame(cid, effectcraft_time::Tick::ZERO);
+    assert!(frame.get(320, 180)[3] > 0.0, "the layer is drawn through a view camera brought to the scale limit");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a session shows is what its saved project reopens with: a view framed on a tiny layer of a
+/// large comp would need an orthographic scale (4000 / (2.2 · 1.41) = 1290 for a 2 × 2 layer)
+/// past the limit of a view camera, so the command brings it to the limit, and so does a camera
+/// set with a zoom or coordinates past the limits. The saved project reopens with those cameras.
+/// Breaks if a command writes a view camera without `ViewCam::limited`.
+#[test]
+fn view_cameras_a_session_writes_reopen_as_they_were() {
+    use effectcraft_render::three_d::View3D;
+    let dir = std::env::temp_dir().join(format!("ec-test-views3d-roundtrip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("views.ecproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Large", "width": 4000, "height": 4000, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 2, "height": 2})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [solid], "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "front"})).unwrap();
+    s.execute("view.lookAtAll", json!({})).unwrap();
+    s.execute("view.set3DViewCamera", json!({"view": "custom2", "eye": [1e300, -1e9, 7.0], "poi": [1e7, 0.0, 0.0], "zoom": 1e12})).unwrap();
+    let framed = s.state.views3d[&cid].cam(View3D::Front, 4000.0, 4000.0);
+    let set = s.state.views3d[&cid].cam(View3D::Custom2, 4000.0, 4000.0);
+    assert_eq!(framed.zoom, 1e3, "the framed scale is the limit");
+    assert_eq!((set.eye, set.poi, set.zoom), ([1e6, -1e6, 7.0], [1e6, 0.0, 0.0], 1e6), "the set camera is at the limits");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.views3d[&cid].cam(View3D::Front, 4000.0, 4000.0), framed, "the framed view reopens as it was");
+    assert_eq!(s2.state.views3d[&cid].cam(View3D::Custom2, 4000.0, 4000.0), set, "the set camera reopens as it was");
     let _ = std::fs::remove_dir_all(dir);
 }
 
