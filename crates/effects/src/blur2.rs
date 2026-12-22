@@ -717,7 +717,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "Compound Blur",
             vec![
                 p("blurLayer", "Blur Layer", Value::Layer(None), ParamUi::Layer),
-                p("maximumBlur", "Maximum Blur", num(20.0), slider(0.0, 1000.0, 0.0, 100.0, 1)),
+                p("maximumBlur", "Maximum Blur", num(20.0), slider(0.0, 4000.0, 0.0, 100.0, 1)),
                 p("stretchMapToFit", "Stretch Map to Fit", Value::Bool(true), ParamUi::Checkbox),
                 p("invertBlur", "Invert Blur", Value::Bool(false), ParamUi::Checkbox),
             ],

@@ -83,6 +83,8 @@ fn channel_and_compound_blur() {
     effect_case("ec.blur.channel", &[("redBlurriness", n(5.0)), ("alphaBlurriness", n(10.0)), ("dimensions", e(1))]);
     effect_case("ec.blur.compound", &[]);
     effect_case("ec.blur.compound", &[("maximumBlur", n(12.0)), ("invertBlur", on())]);
+    // #3465: the top of After Effects' range; as an adjustment layer it adds no padding.
+    crate::tests::effect_direct("ec.blur.compound", &[("maximumBlur", n(4000.0))], true);
 }
 
 /// Compound Blur reading another layer (stretched and centred), composited.
