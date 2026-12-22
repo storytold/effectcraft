@@ -243,3 +243,46 @@ pub fn atomic_write_with(path: &Path, data: &[u8], write: impl FnOnce(&mut std::
     }
     Ok(())
 }
+
+/// Most symlinks followed from one path, the limit Linux uses.
+const MAX_LINKS: usize = 40;
+
+fn parent_dir(path: &Path) -> std::path::PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    }
+}
+
+/// The file a write to `path` replaces: `path` itself, or the file at the end of the chain of
+/// symlinks that starts there. Renaming over a link would replace the link and leave the file it
+/// points to as it was. A link to nothing is an error: the save would land wherever it points, in
+/// the empty mount point of a drive that isn't plugged in, for one.
+///
+/// Only the project save resolves its path (`save_to`): an export writes the path it was given,
+/// so a link there is still replaced, as the protected-file checks expect.
+pub(crate) fn follow_links(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let mut path = path.to_path_buf();
+    let mut followed = 0;
+    loop {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if followed == MAX_LINKS {
+                    return Err(std::io::Error::other(format!("{}: too many levels of symbolic links", path.display())));
+                }
+                followed += 1;
+                // A relative target is relative to the link's folder; `join` keeps an absolute one.
+                let next = parent_dir(&path).join(std::fs::read_link(&path)?);
+                if matches!(std::fs::symlink_metadata(&next), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("the symbolic link points to {}, which doesn't exist", next.display()),
+                    ));
+                }
+                path = next;
+            }
+            // Not a link (or nothing there yet: a new file); the write reports any other problem.
+            _ => return Ok(path),
+        }
+    }
+}
