@@ -899,6 +899,43 @@ fn a_world_axis_moves_a_layer_whose_own_axis_its_parent_flattens() {
     }
 }
 
+/// A turned parent under a turned grandparent with an X Scale of 0: rounding leaves their matrix an
+/// inverse with entries around 1e16. The World X arrow leaves the child, which cannot move that way, where
+/// it is. With an X Scale that is only small the child still follows the pointer along the arrow.
+#[test]
+fn a_world_arrow_leaves_a_layer_that_a_turned_grandparent_flattens() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    let mut null = |rotation: f64, position: [f64; 3]| {
+        let l = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": l, "switch": "threeD", "value": true})).unwrap();
+        for (path, value) in [("anchor", json!([0.0, 0.0, 0.0])), ("position", json!(position)), ("rotation", json!(rotation))] {
+            s.execute("prop.set", json!({"layer": l, "path": format!("transform/{path}"), "value": value})).unwrap();
+        }
+        l
+    };
+    let (grandparent, parent) = (null(30.0, [320.0, 180.0, 0.0]), null(40.0, [0.0, 0.0, 0.0]));
+    s.execute("layer.setParent", json!({"layers": [parent], "parent": grandparent, "compensate": false})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [solid], "parent": parent, "compensate": false})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    for scale_x in [0.0, 0.01] {
+        set(&mut h, grandparent, "scale", json!([scale_x, 100.0, 100.0]));
+        set(&mut h, solid, "position", json!([0.0, 0.0, 0.0]));
+        settle(&mut h);
+        let (p0, a0) = (transform(&mut h, solid, "position"), anchor(&h, solid));
+        let x = centre(&h, &format!("viewer.gizmo.{solid}.x"));
+        drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+        settle(&mut h);
+        if scale_x == 0.0 {
+            assert_eq!(transform(&mut h, solid, "position"), p0, "no way to move along the world's X");
+        } else {
+            let went = anchor(&h, solid) - a0;
+            assert!((went - egui::vec2(40.0, 0.0)).length() < 1.5, "follows the pointer: {went:?}");
+        }
+    }
+}
+
 /// Where the anchor point of `layer` shows on screen.
 fn anchor(h: &Harness<'_, EffectcraftApp>, layer: u64) -> egui::Pos2 {
     centre(h, &format!("viewer.anchor.{layer}"))

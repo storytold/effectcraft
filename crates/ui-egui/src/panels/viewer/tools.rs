@@ -155,9 +155,12 @@ pub(super) fn parent_world_inverse(ctx: &EvalCtx, l: &Layer) -> Option<effectcra
 /// The vector in the space `m` (a layer's [`EvalCtx::parents_matrix`]) takes to the world that moves the
 /// layer by `dir` there. Where `m` has no inverse (a parent's Scale of 0 flattens it) that is the shortest
 /// `v` with `m v = dir`, zero when there is none, as along the flattened axis. (Least squares with a tiny
-/// damping, which keeps it solvable.)
+/// damping, which keeps it solvable.) Turned parents leave such a matrix a determinant of rounding errors
+/// instead of 0, so it is measured against the lengths of the columns.
 fn parent_space_dir(m: &Mat4, dir: Vec3) -> Vec3 {
-    if let Some(inv) = m.inverse() {
+    let [x, y, z] = std::array::from_fn(|k| Vec3::from([m.0[0][k], m.0[1][k], m.0[2][k]]));
+    let invertible = x.cross(y).dot(z).abs() > 1e-12 * x.length() * y.length() * z.length();
+    if invertible && let Some(inv) = m.inverse() {
         return inv.apply_vec(dir);
     }
     let mut m = *m;
