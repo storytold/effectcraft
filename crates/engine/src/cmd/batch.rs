@@ -31,6 +31,13 @@ const NOT_IN_BATCH: &[&str] = &[
     "templates.create",
 ];
 
+/// Whether `id` can't run inside a batch: [`NOT_IN_BATCH`] or a script runner. `batch` refuses
+/// such a step directly, and [`Session::execute`] refuses it while a batch is open, so a command
+/// that runs one internally (a tutorial's Show Me opening the demo project) can't reach it either.
+pub(crate) fn refused_in_batch(id: &str) -> bool {
+    NOT_IN_BATCH.contains(&id) || super::scripts::RUNS_SCRIPTS.contains(&id)
+}
+
 /// Resolve a `$N` / `$N.key.0.key` reference against the results so far.
 fn reference(s: &str, results: &[Value]) -> Option<Result<Value>> {
     let rest = s.strip_prefix('$')?;
@@ -101,6 +108,12 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // than the undo limit would otherwise stay separate steps). `close_batch` trims once. The
     // atomic rollback restores `history`, cloned above before this increment, which resets it.
     s.history.batch_depth += 1;
+    // A merge-keyed edit just before the batch left its key set: a first step with the same key
+    // would merge into that pre-batch step instead of recording one, so the pre-batch state would
+    // never be on the undo stack and `fold` could not make the batch one step (undo would take the
+    // pre-batch edit with it). The batch starts a fresh run of merges. The atomic rollback
+    // restores the key with `history`.
+    s.history.merge_key = None;
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
     let event_mark = s.events.len();
@@ -112,7 +125,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 .or_else(|| step.get("id"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("engine.batch", "each step needs `command` (a command id)"))?;
-            if NOT_IN_BATCH.contains(&id) || super::scripts::RUNS_SCRIPTS.contains(&id) {
+            if refused_in_batch(id) {
                 return Err(bad("engine.batch", format!("`{id}` can't run inside a batch")));
             }
             let params = substitute(step.get("params").unwrap_or(&json!({})), results)?;
@@ -335,5 +348,37 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&s.project, &before_batch));
             assert_eq!(s.history.batch_depth, 0);
         }
+    }
+
+    /// A step that runs a refused command internally is refused too: the "Track and attach"
+    /// tutorial's first Show Me opens the demo project, which would replace the project and the
+    /// history the batch folds onto.
+    #[test]
+    fn a_batch_refuses_a_refused_command_run_by_a_step() {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
+        s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap();
+        s.execute("learn.start", json!({"id": "track-attach"})).unwrap();
+        let before_batch = s.project.clone();
+        let undo_before = s.history.undo.len();
+        let e = s
+            .execute_checked(
+                "engine.batch",
+                json!({"steps": [
+                    {"command": "layer.newNull", "params": {}},
+                    {"command": "learn.step", "params": {"action": "showMe"}}
+                ]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("file.openDemoProject") && e.contains("can't run inside a batch") && e.contains("rolled back"), "{e}");
+        // Refused and rolled back: the project and its history are exactly as before.
+        assert!(std::sync::Arc::ptr_eq(&s.project, &before_batch));
+        assert_eq!(s.history.undo.len(), undo_before);
+        assert_eq!(s.history.batch_depth, 0);
+        assert!(s.undo(), "the pre-batch state stays reachable");
+        // Outside a batch the same Show Me still opens the demo project.
+        s.execute("learn.step", json!({"action": "showMe"})).unwrap();
+        assert!(s.project.items.values().any(|i| i.name == crate::demo::MAIN_COMP), "the demo project opened");
     }
 }

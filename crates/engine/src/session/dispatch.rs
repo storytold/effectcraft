@@ -16,6 +16,12 @@ impl Session {
         if self.script_ui.render_host.is_some() && !crate::scriptui::allowed_during_render(id) {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
         }
+        // `engine.batch` refuses these as steps; refusing them here while a batch is open also
+        // stops a step that runs one internally (a tutorial's Show Me opening the demo project)
+        // from replacing or rewinding the history the batch folds onto.
+        if self.history.batch_depth > 0 && commands::refused_in_batch(id) {
+            return Err(commands::bad(id, format!("`{id}` can't run inside a batch")));
+        }
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         // A state id that is not the current one is refused as bad params even when the command
         // is disabled (an empty undo stack), so the caller learns the state moved on.

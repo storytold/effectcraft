@@ -383,8 +383,45 @@ fn a_grouped_command_inside_a_batch_keeps_it_one_step() {
     assert_eq!(labels.last(), Some(&"keys and opacity"), "{labels:?}");
     assert!(labels.iter().all(|l| *l != "Add Keyframe" && *l != "Change Property"), "{labels:?}");
     assert!(s.history.undo.len() <= undo_before + 1, "{labels:?}");
+    // The grouped step really ran on both layers, so this covers the grouped path.
+    for name in ["A", "B"] {
+        assert_eq!(opacity(&s, name), 40.0, "{name}'s opacity was set by the grouped step");
+    }
     assert!(s.undo());
     assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+}
+
+fn opacity(s: &Session, layer: &str) -> f64 {
+    let comp = s.active_comp().unwrap();
+    comp.layers.iter().find(|l| l.name == layer).unwrap().props.prop("transform/opacity").unwrap().value.as_f64()
+}
+
+/// A merge-keyed edit just before a batch must not absorb the batch's first step with the same
+/// key: the pre-batch state would never be recorded, so the batch would not be one undo step and
+/// its undo would take the pre-batch edit with it (#3991).
+#[test]
+fn a_batch_does_not_merge_into_the_edit_before_it() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "M", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 25, "merge": "gesture"})).unwrap();
+    let before_batch = s.project.clone();
+    let labels_before: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    s.execute_checked(
+        "engine.batch",
+        json!({"label": "gesture batch", "steps": [
+            {"command": "prop.set", "params": {"layer": "A", "path": "transform/opacity", "value": 50, "merge": "gesture"}},
+            {"command": "prop.set", "params": {"layer": "A", "path": "transform/rotation", "value": 30}},
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.history.undo.last().map(|(l, _)| l.as_str()), Some("gesture batch"));
+    assert_ne!(opacity(&s, "A"), 25.0, "the batch changed the opacity");
+    assert!(s.undo());
+    assert!(Arc::ptr_eq(&s.project, &before_batch), "one Undo restores the pre-batch project");
+    assert_eq!(opacity(&s, "A"), 25.0, "the edit before the batch is not undone with it");
+    let labels_after: Vec<String> = s.history.undo.iter().map(|(l, _)| l.clone()).collect();
+    assert_eq!(labels_after, labels_before, "the steps before the batch are unchanged");
 }
 
 #[test]
