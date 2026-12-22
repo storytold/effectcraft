@@ -113,9 +113,17 @@ impl StorageHost for WebStorage {
             bytes += b;
         }
         for k in kinds {
+            // The accepted revisions of the cleared files go with them: a later job must not
+            // be sent retained bytes storage no longer holds. Jobs already started keep the
+            // copy they were sent.
+            let paths: Vec<String> =
+                crate::files::STORE.files().into_iter().filter(|(p, _, _, persisted)| *persisted && FileKind::of(p) == k).map(|(p, ..)| p).collect();
             let (n, b) = crate::files::STORE.clear_kind(k);
             entries += n;
             bytes += b;
+            for p in &paths {
+                crate::files::forget_accepted(p);
+            }
         }
         // The estimate catches up on the next refresh.
         EST.with(|e| e.borrow_mut().asked = 0.0);

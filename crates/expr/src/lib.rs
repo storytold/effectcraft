@@ -227,6 +227,10 @@ fn run_expression(
         frame_duration: ctx.comp.frame_duration().seconds(),
         text_sel,
         selector,
+        evaluation: runtime::EVALUATIONS.with(|e| {
+            e.set(e.get().wrapping_add(1));
+            f64::from(e.get())
+        }),
     };
     // Answer the requests nearly every expression makes up front.
     let mut frame = Frame { owner: Some(owner), ..Frame::default() };

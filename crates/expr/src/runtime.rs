@@ -53,6 +53,8 @@ thread_local! {
     pub static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Expressions that have failed on this thread (it only grows): see `ExprHost::faults`.
     pub static FAULTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Evaluations begun on this thread, to number them (`Begin::evaluation`).
+    pub static EVALUATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Stack address where the current script run began (0: none; see [`native_stack`]).
     static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -83,6 +85,9 @@ pub struct Begin<'a> {
     /// Text Expression Selector `[textIndex, textTotal]` and `selectorValue` (percent).
     pub text_sel: [f64; 2],
     pub selector: [f64; 3],
+    /// Numbers the evaluation: the runs again of one evaluation share it, another evaluation (a
+    /// nested one included) has its own.
+    pub evaluation: f64,
 }
 
 /// Outcome of one script run.
@@ -176,6 +181,13 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
             t: secs(num(args, 4, ctx)?),
             pre: arg(args, 5).to_boolean(),
         },
+        17 => Req::DocLayout {
+            comp: id(args, 1, ctx)?,
+            layer: id(args, 2, ctx)?,
+            path: string(args, 3, ctx)?,
+            t: secs(num(args, 4, ctx)?),
+            pre: arg(args, 5).to_boolean(),
+        },
         11 => Req::Footage { name: string(args, 1, ctx)? },
         12 => Req::FootageData { name: string(args, 1, ctx)? },
         13 => Req::Sample {
@@ -190,6 +202,7 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         },
         14 => Req::Project,
         15 => Req::SourceInfo { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)? },
+        18 => Req::SourceTime { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, t: secs(num(args, 3, ctx)?) },
         16 => Req::Ancestor { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, path: string(args, 3, ctx)?, up: num(args, 4, ctx)? as i64 },
         _ => return Err(JsNativeError::typ().with_message("unknown host request").into()),
     };
@@ -334,6 +347,7 @@ impl Runtime {
             JsValue::from(b.text_sel[0]),
             JsValue::from(b.text_sel[1]),
             to_js(&crate::host::Resp::List(b.selector.iter().map(|x| crate::host::Resp::Num(*x)).collect()), ctx),
+            JsValue::from(b.evaluation),
         ];
         if let Err(e) = self.begin.call(&JsValue::undefined(), &args, ctx) {
             return Run::Done(Err(format_error(&e.to_string(), line_count(text))));
@@ -492,8 +506,9 @@ fn format_error(msg: &str, max_line: usize) -> String {
     }
 }
 
+/// Lines as JavaScript counts them (`\r` and U+2028 / U+2029 end a line too).
 fn line_count(text: &str) -> usize {
-    text.lines().count()
+    crate::rewrite::line_breaks_as_newlines(text).replace(['\u{2028}', '\u{2029}'], "\n").lines().count()
 }
 
 /// Line number from `at line N` (parser errors), else the user script's (`<main>`) backtrace

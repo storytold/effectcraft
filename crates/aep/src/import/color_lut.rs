@@ -7,7 +7,9 @@
 //! curves, matrix, B curves). The importer decodes it with `craft-cms` and writes the pipeline as
 //! inline `.cube` text, which `ec.utility.applylut` takes in place of a file path.
 //!
-//! - The cube is sampled on a grid as large as the profile's CLUT, red fastest (the CLUT stores the
+//! - The cube is sampled on a grid as large as the profile's CLUT (an uneven CLUT on a cube of its
+//!   longest side, shrunk only when that would hold far more nodes than the profile, #5021), red
+//!   fastest (the CLUT stores the
 //!   first input channel slowest, the pipeline evaluates it either way). The whole pipeline is
 //!   sampled at the grid nodes, so a matrix after the CLUT is part of the cube and outputs outside
 //!   0..1 are kept (the effect's reader takes them). With identity curves and a cubic grid the
@@ -65,9 +67,31 @@ fn decode(sdat: &[u8]) -> Result<Option<ColorLut>, String> {
     // The grid of the CLUT; sampling at its nodes is exact when every curve of the table is
     // the identity.
     let grid = table.stages.iter().find_map(|s| if let Stage::Clut(c) = s { Some(c.grid().to_vec()) } else { None });
-    let size = grid.as_ref().and_then(|g| g.iter().copied().max()).filter(|n| *n >= 2).unwrap_or(DEFAULT_SIZE);
+    let largest = grid.as_ref().and_then(|g| g.iter().copied().max()).filter(|n| *n >= 2).unwrap_or(DEFAULT_SIZE);
     let curves_move = table.stages.iter().any(|s| matches!(s, Stage::Curves(c) if !c.iter().all(Curve::is_identity)));
-    let uneven_grid = grid.is_some_and(|g| g.iter().any(|n| *n != size));
+    let uneven_grid = grid.as_ref().is_some_and(|g| g.iter().any(|n| *n != largest));
+    // An even grid is sampled at its own nodes. An uneven one can't be (a cube is the same size in
+    // every direction). A cube as long as its longest side keeps every node of the longest axis, but
+    // can hold far more nodes than the profile: 2 × 2 × 129 holds 516 nodes and would sample 129³,
+    // two million evaluations and tens of megabytes of text from a few hundred bytes (#5021). So
+    // the cube is shrunk only when it would exceed a budget (the default cube, or eight times the
+    // grid's nodes if that is more); a grid that was cheap keeps its longest side.
+    let size = match &grid {
+        Some(g) if uneven_grid => {
+            let nodes = g.iter().fold(1usize, |n, side| n.saturating_mul(*side));
+            let budget = DEFAULT_SIZE.pow(3).max(nodes.saturating_mul(8));
+            if largest.pow(3) <= budget {
+                largest
+            } else {
+                // The largest cube within the budget; of the sizes down to half of it, the largest
+                // whose nodes fall on every node of the longest axis (`largest - 1` divisible by
+                // `size - 1`).
+                let fit = (2..largest).rev().find(|n| n.pow(3) <= budget).unwrap_or(2);
+                (fit.div_ceil(2).max(2)..=fit).rev().find(|n| (largest - 1) % (n - 1) == 0).unwrap_or(fit)
+            }
+        }
+        _ => largest,
+    };
     let approximate = if curves_move {
         Some("its curves are not the identity")
     } else if uneven_grid {
