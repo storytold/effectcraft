@@ -125,7 +125,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.obsolete.gaussianlegacy",
             "Gaussian Blur (Legacy)",
             vec![
-                p("blurriness", "Blurriness", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 1)),
+                p("blurriness", "Blurriness", num(0.0), slider(0.0, 30000.0, 0.0, 50.0, 1)),
                 p("blurDimensions", "Blur Dimensions", Value::Enum(0), popup(&["Horizontal and Vertical", "Horizontal", "Vertical"])),
             ],
             gaussian_legacy,

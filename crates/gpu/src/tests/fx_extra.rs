@@ -49,4 +49,6 @@ fn bevels_and_legacy_gaussian() {
     // Sigma 3 px and up at half scale too: smaller ones render on the CPU (#1939).
     effect_case("ec.obsolete.gaussianlegacy", &[("blurriness", n(14.0))]);
     effect_case("ec.obsolete.gaussianlegacy", &[("blurriness", n(12.0)), ("blurDimensions", e(2))]);
+    // #3463: the top of After Effects' range; as an adjustment layer it adds no padding.
+    crate::tests::effect_direct("ec.obsolete.gaussianlegacy", &[("blurriness", n(30000.0))], true);
 }
