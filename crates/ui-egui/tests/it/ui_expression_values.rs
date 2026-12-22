@@ -371,6 +371,42 @@ fn charcoal_links_are_readable() {
     assert_eq!(h.ctx.global_style().visuals.hyperlink_color, t.accent_text, "hyperlinks");
 }
 
+/// Charcoal: the small icons that show a state in the accent colour are painted in the readable
+/// accent text colour, not the darker fill accent, wherever they are: the linked Constrain
+/// Proportions icon in the Timeline, Properties and Essential Graphics, and a favourite theme's star
+/// in Settings.
+#[test]
+fn charcoal_small_accent_icons_use_the_accent_text_colour() {
+    let (mut h, ids) = setup();
+    let control = h.state_mut().session.execute("essential.addProperty", json!({"layer": ids.layer, "path": "transform/scale"})).unwrap()["controls"][0]
+        .as_u64()
+        .unwrap();
+    h.state_mut().set_pref("appearance.favoriteThemes", json!(["light"])).unwrap();
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let t = h.state().tokens;
+    assert_ne!(t.accent, t.accent_text, "Charcoal tells the two accents apart");
+    let mut wrong = vec![];
+    let mut check = |h: &Harness<'_, EffectcraftApp>, id: &str| {
+        let colors = line_colors(h, rect_of(h, id));
+        assert!(!colors.is_empty(), "{id}: the icon is shown");
+        if colors.iter().any(|c| *c != t.accent_text) {
+            wrong.push(format!("{id}: {colors:?}"));
+        }
+    };
+    check(&h, &format!("{TIMELINE}.{}.link", ids.scale.uid));
+    h.state_mut().show_panel(PanelKind::Properties);
+    h.run_steps(3);
+    check(&h, &format!("{PROPERTIES}.{}.constrain", ids.scale.uid));
+    h.state_mut().show_panel(PanelKind::EssentialGraphics);
+    h.run_steps(3);
+    check(&h, &format!("essential.control.{control}.value.link"));
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page": "appearance"})).unwrap();
+    h.run_steps(3);
+    check(&h, "settings.appearance.favoriteThemes.light");
+    assert!(wrong.is_empty(), "not {:?}:\n{}", t.accent_text, wrong.join("\n"));
+}
+
 /// The outlines painted exactly round `rect` in the last frame.
 fn outlines(h: &Harness<'_, EffectcraftApp>, rect: Rect) -> Vec<Color32> {
     fn walk(s: &Shape, rect: Rect, out: &mut Vec<Color32>) {

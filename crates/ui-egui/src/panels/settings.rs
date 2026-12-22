@@ -510,7 +510,7 @@ fn theme_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, fam: Them
                                 ui.painter(),
                                 r.rect.shrink(4.0),
                                 if favorite { crate::icons::Icon::StarFilled } else { crate::icons::Icon::Star },
-                                if favorite { t.accent } else { t.text_dim },
+                                if favorite { t.accent_text } else { t.text_dim },
                             );
                         }
                         if r.clicked() {

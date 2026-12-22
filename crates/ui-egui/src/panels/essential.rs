@@ -392,7 +392,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             let linked = !app.ui.timeline.unlinked.contains(&p.uid);
             let (lr, link) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
             let t = app.tokens;
-            crate::icons::paint(ui.painter(), lr, crate::icons::Icon::Link, if linked { t.accent } else { t.text_faint });
+            crate::icons::paint(ui.painter(), lr, crate::icons::Icon::Link, if linked { t.accent_text } else { t.text_faint });
             let link = link.on_hover_text(tr("Constrain Proportions"));
             app.auto.add(&format!("{auto}.link"), lr, "Constrain Proportions");
             if link.clicked() && !app.ui.timeline.unlinked.remove(&p.uid) {
