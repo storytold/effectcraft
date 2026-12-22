@@ -149,6 +149,12 @@ jobs:
         EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
         GOLDEN_GLIBC_STRICT=1
         ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
+      # `.rs` files the lint leg's unreached-rs check skips. The example plug-ins are workspaces of
+      # their own, so no module of this workspace reaches them, and a pull request that changes one
+      # would fail lint. Setting this input replaces its default, `**/fixtures/**`.
+      unreached-rs-allow: |
+        **/fixtures/**
+        examples/plugins/**
       # A bug fix's new or changed tests must fail without it (AGENTS.md rule 29). On a pull request
       # labelled `bug` or titled `fix(…)`/`fix:`/`fix!:`, `cargo xtask ci --affected` runs
       # `cargo xtask red-check` against the same base after the tests, on the unsharded leg or test
