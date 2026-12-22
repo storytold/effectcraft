@@ -53,7 +53,7 @@ against After Effects in [gaps.md](gaps.md), not as milestones.
 | M4 | Preview: precomps, motion blur, cached playback | Done |
 | M5 | Timeline depth: graph editor, keyframe clipboard and dialogs, time remapping, pick-whips, expression editor | Done |
 | M6 | Shapes, masks and footage: shape operators, masks and the pen tool, video and image import | Done |
-| M7 | 3D: 3D layers, cameras, lights, shadows, depth of field, 3D views and camera tools | In review (3D gizmos, FBX/USD, Substance still missing: gaps 12–13) |
+| M7 | 3D: 3D layers, cameras, lights, shadows, depth of field, 3D views and camera tools | In review (3D gizmos on cameras and lights, FBX/USD, Substance still missing: gaps 12–13) |
 | M8 | Expressions with the After Effects object model | Done |
 | M9 | Text and effects: text animators, layer styles, 306 effects incl. time and audio effects | Done |
 | M10 | Export: render queue, H.264, ProRes, image sequences, GIF, audio | Done |
