@@ -300,6 +300,12 @@ impl History {
         self.ids().id_of(p)
     }
 
+    /// Whether the state with id `id` was undone: it is one to redo, or on a branch. The layers made
+    /// after that can have the ids of the ones it had.
+    pub fn undone(&self, id: u64) -> bool {
+        self.redo.iter().chain(self.branches.iter().flat_map(|b| &b.steps)).any(|(_, state)| self.id_of(state) == id)
+    }
+
     /// Note the id of a state the history holds, unless it has one.
     pub fn register(&self, p: &Arc<Project>, id: u64) {
         self.ids().register(p, id);

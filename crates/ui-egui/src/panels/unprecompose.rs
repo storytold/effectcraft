@@ -24,6 +24,8 @@ pub struct Pending {
     /// The project the reasons are about: when it has changed by the time of the answer, they are
     /// worked out again.
     project: Option<std::sync::Arc<effectcraft_engine::project::Project>>,
+    /// Its id in the history.
+    state: u64,
     /// Whether it unpacks more than one pre-comp layer.
     pub several: bool,
 }
@@ -55,7 +57,8 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     }
     let several = r["precomps"].as_array().is_some_and(|l| l.len() > 1);
     let project = Some(app.session.project.clone());
-    app.dialog_state.unprecompose = Pending { command: Some((Value::Object(pinned), warnings)), project, several };
+    let state = app.session.history.current_id;
+    app.dialog_state.unprecompose = Pending { command: Some((Value::Object(pinned), warnings)), project, state, several };
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
 }
@@ -128,6 +131,11 @@ fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
     let asked_about = app.dialog_state.unprecompose.project.take();
     let Some((params, _)) = app.dialog_state.unprecompose.command.take() else { return };
     if go {
+        // With the project undone, other layers can have the ids of the ones that were asked about.
+        if app.session.history.undone(app.dialog_state.unprecompose.state) {
+            app.ui.status = tr("The project was undone meanwhile, so nothing was unpacked").to_string();
+            return;
+        }
         // The answer is about the project as it was. After an edit the prompt opens again with the
         // reasons there are now.
         let same = asked_about.is_some_and(|p| std::sync::Arc::ptr_eq(&p, &app.session.project));
@@ -285,5 +293,26 @@ mod tests {
         finish(&mut app, &ctx, true);
         assert!(app.dialog.is_none() && app.ui.status.contains("no layer"), "{}", app.ui.status);
         assert_eq!(layer_count(&app.session), 1);
+    }
+
+    /// Once the layer that was asked about is undone, another pre-comp layer can have its id: the
+    /// answer is not about that one.
+    #[test]
+    fn an_answer_about_an_undone_layer_unpacks_nothing() {
+        let (ctx, mut app) = fresh();
+        let pre = scene(&mut app);
+        let other = |app: &mut EffectcraftApp| {
+            app.session.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
+            app.session.state.selected_layers[0].0
+        };
+        let asked = other(&mut app);
+        app.session.execute("prop.set", json!({"layer": asked, "path": "transform/opacity", "value": 50})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"layers": [asked]})).unwrap();
+        assert_eq!(app.dialog, Some(Dialog::Unprecompose));
+        assert!(app.session.undo() && app.session.undo());
+        assert_eq!(other(&mut app), asked, "a new layer with the same id");
+        finish(&mut app, &ctx, true);
+        assert_eq!((app.dialog, layer_count(&app.session)), (None, 2), "{}", app.ui.status);
+        assert!(app.ui.status.contains("nothing was unpacked"), "{}", app.ui.status);
     }
 }

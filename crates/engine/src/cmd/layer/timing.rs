@@ -592,7 +592,8 @@ enum Bracket {
     Statement,
     /// Any other `(` or `{`: an operator comes after it.
     Value,
-    /// The `{` of what can only be an object, from what is before it.
+    /// The `{` of what can only be a value, from what is before it: an object, or the body of a
+    /// function that is one.
     Object,
     /// The `${` of a template.
     Substitution,
@@ -663,8 +664,9 @@ impl Code {
         }
         match c {
             '`' => self.in_template = true,
-            '(' if self.ends_in_any(&["if", "while", "for", "with", "switch"]) => self.open.push((Bracket::Statement, at)),
+            '(' if self.ends_in_header() => self.open.push((Bracket::Statement, at)),
             '(' => self.open.push((Bracket::Value, at)),
+            '{' if self.at_function_value() => self.open.push((Bracket::Object, at)),
             '{' if self.at_block() => self.open.push((Bracket::Statement, at)),
             '{' if self.text.trim_end().ends_with(['=', '(', ',', '[', '?']) => self.open.push((Bracket::Object, at)),
             '{' => self.open.push((Bracket::Value, at)),
@@ -689,6 +691,27 @@ impl Code {
     /// Whether the code so far ends with one of `words`, which is no member's name.
     fn ends_in_any(&self, words: &[&str]) -> bool {
         words.iter().any(|w| ends_in_word(self.text.trim_end(), w))
+    }
+
+    /// Whether the code so far ends with the word of a statement that has its `(…)` next, and not
+    /// with a method of that name (`{if(a) {…}}`).
+    fn ends_in_header(&self) -> bool {
+        let words = ["if", "while", "for", "with", "switch"];
+        let before = words.iter().find_map(|w| self.text.trim_end().strip_suffix(w)).unwrap_or("").trim_end();
+        let in_statements = self.open.last().is_none_or(|(kind, _)| *kind == Bracket::Statement);
+        self.ends_in_any(&words) && !before.ends_with(',') && (in_statements || !before.ends_with('{'))
+    }
+
+    /// Whether a `{` that comes next opens the body of a function that is a value
+    /// (`x = function() {…}`), and no declaration.
+    fn at_function_value(&self) -> bool {
+        let Some((Bracket::Value, from)) = self.closed.filter(|_| self.text.trim_end().ends_with(')')) else { return false };
+        let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        let head = self.text.get(..from).unwrap_or("").trim_end();
+        // With a name of its own or without.
+        let named = head.trim_end_matches(name).trim_end();
+        let function = [head, named].into_iter().find_map(|h| h.trim_end_matches('*').trim_end().strip_suffix("function"));
+        function.is_some_and(|before| before.trim_end().ends_with(['=', '(', ',', '[', '?']))
     }
 
     /// Whether a `{` that comes next opens a block or a body, and no object.
@@ -757,6 +780,30 @@ fn escaped_char(rest: &str) -> Option<(char, usize)> {
     Some((char::from_u32(u32::from_str_radix(hex, 16).ok()?)?, len))
 }
 
+/// Whether the parameter list `list` has a parameter `name`: outside the values that parameters have
+/// by default. `quoted` says what is in a string.
+fn is_parameter(name: &str, list: &str, quoted: impl Fn(usize) -> bool) -> bool {
+    let (mut depth, mut default) = (0usize, None);
+    for (at, c) in list.char_indices().filter(|(at, _)| !quoted(*at)) {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                default = default.filter(|d| *d <= depth);
+            }
+            ',' if default == Some(depth) => default = None,
+            '=' => default = default.or(Some(depth)),
+            _ => {}
+        }
+        let after = list.get(at..).and_then(|l| l.strip_prefix(name)).filter(|_| default.is_none());
+        let whole = after.is_some_and(|a| !a.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')));
+        if whole && ends_in_word(list.get(..at + name.len()).unwrap_or(""), name) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
     let Code { text: code, strings, unsure, in_comments, parameters, .. } = Code::of(text);
@@ -780,8 +827,7 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
             let key = next.starts_with(':') && before.ends_with(['{', ',']);
             !key && (set || (name == "comp" && !next.starts_with('(')) || ["function", "var", "let", "const"].iter().any(|w| ends_in_word(before, w)))
         });
-        // As a parameter, and not the value one has by default.
-        bound || parameters.iter().any(|list| words(name, list.clone()).any(|(before, _)| !before.ends_with('=')))
+        bound || parameters.iter().any(|list| is_parameter(name, code.get(list.clone()).unwrap_or(""), |at| quoted(at + list.start)))
     };
     let (own_comp, own_this) = (rebound("comp"), rebound("thisComp"));
     let on = |owner: &str| {
