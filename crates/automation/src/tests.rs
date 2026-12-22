@@ -1019,11 +1019,17 @@ fn a_confined_session_without_an_autosave_folder_writes_no_autosave() {
     let session = Session { path: Some(project_dir.join("a.ecproj").to_string_lossy().into_owned()), ..Session::default() };
     let mut backend = Backend::headless(session);
     backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    // `file.autoSave` is refused by the confinement itself; a render start reaches the session.
     let mut s = McpServer::new(backend);
-    call_json(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"A"}}));
     let e = error_text(&mut s, "execute_command", json!({"command":"file.autoSave"}));
+    assert!(e.contains("not available while file access is confined"), "{e}");
+    let session = s.backend().session().expect("a headless session");
+    assert!(!session.autosave_allowed(), "no folder inside the roots was given");
+    let e = session.autosave_now().unwrap_err().to_string();
     assert!(e.contains("auto-save is off"), "{e}");
     assert!(std::fs::read_dir(&project_dir).unwrap().next().is_none(), "nothing is written beside the project");
+    session.autosave_folder_override = Some(write_root.join("auto"));
+    assert!(session.autosave_allowed(), "a folder the host gave it inside the roots is allowed");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
