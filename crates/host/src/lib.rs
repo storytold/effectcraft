@@ -20,6 +20,37 @@ impl Importer for MediaImporter {
     fn probe(&self, path: &str) -> Result<Footage, String> {
         effectcraft_media::probe(path).map_err(|e| e.to_string())
     }
+    fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
+        effectcraft_media::probe_with_origin(path, mpeg_picture_clock).map_err(|e| e.to_string())
+    }
+    #[cfg(any(unix, windows))]
+    fn probe_native_indexed_video(&self, path: &str, file: std::fs::File) -> Option<Result<Footage, String>> {
+        let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        if !effectcraft_media::VIDEO_EXTENSIONS.contains(&ext.as_str()) && !matches!(ext.as_str(), "mpg" | "mpeg" | "ts" | "m2ts") {
+            return None;
+        }
+        Some(effectcraft_media::probe_relink_file(path, file).map_err(|e| e.to_string()))
+    }
+    #[cfg(any(unix, windows))]
+    fn probe_relink(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
+        let effectcraft_engine::PictureInput::File(file) = input else { return Err("expected a native media file".into()) };
+        effectcraft_media::probe_relink_file(path, file).map_err(|e| e.to_string())
+    }
+    #[cfg(any(unix, windows))]
+    fn probe_picture_clock(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
+        let effectcraft_engine::PictureInput::File(file) = input else { return Err("expected a native media file".into()) };
+        // A proven clock mismatch is `Ok` without the clock, so recovery can try
+        // another copy; a refused open or failed decode stays an error.
+        effectcraft_media::probe_picture_clock_outcome(path, file).map_err(|e| e.to_string())
+    }
+    #[cfg(any(unix, windows))]
+    fn probe_relink_noting(&self, path: &str, input: effectcraft_engine::PictureInput, picture: bool) -> Result<(Footage, Option<String>), String> {
+        let effectcraft_engine::PictureInput::File(file) = input else { return Err("expected a native media file".into()) };
+        effectcraft_media::probe_relink_file_noting(path, file, picture).map_err(|e| e.to_string())
+    }
+    fn probe_reload(&self, path: &str, picture: bool) -> Result<(Footage, Option<String>), String> {
+        effectcraft_media::probe_noting_with_origin(path, picture).map_err(|e| e.to_string())
+    }
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
         effectcraft_media::probe_noting(path).map_err(|e| e.to_string())
     }
@@ -98,6 +129,8 @@ impl FileExporter {
                 path: job.path,
                 sink: self.sink.as_deref(),
                 options: effectcraft_export::JobOptions {
+                    strict_footage: job.strict_footage,
+                    stop: job.stop,
                     log: job.item.log,
                     label: job.label.clone(),
                     staged_timeline: job.staged_timeline,
@@ -108,6 +141,8 @@ impl FileExporter {
                     gpu_frames: job.gpu_frames,
                     free_memory: Some(&free_memory),
                     cache_budget: job.cache_budget,
+                    // Web delivery also needs memory for the transfer, archive and download blob.
+                    strict_sink_budget: cfg!(target_arch = "wasm32").then_some(256 << 20),
                     sink_budget,
                 },
                 nested_switches: job.nested_switches,

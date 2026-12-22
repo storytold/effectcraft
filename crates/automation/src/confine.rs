@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use effectcraft_engine::Services;
 use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
-use effectcraft_engine::render::{FloatCurve, FootageSource};
+use effectcraft_engine::render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_engine::time::Tick;
 use serde_json::Value;
 
@@ -33,11 +33,35 @@ pub enum Access {
     Write,
 }
 
+#[cfg(unix)]
+type DirectoryIdentity = same_file::Handle;
+#[cfg(windows)]
+type DirectoryIdentity = (u64, u64, Option<u64>);
+
+#[cfg(any(unix, windows))]
+fn directory_identity(dir: cap_std::fs::Dir) -> std::io::Result<DirectoryIdentity> {
+    let file = dir.into_std_file();
+    #[cfg(unix)]
+    return same_file::Handle::from_file(file);
+    #[cfg(windows)]
+    effectcraft_engine::windows_file_id(&file)
+}
+
+fn needs_headless(id: &str) -> Error {
+    Error::BadArgs(format!(
+        "`{id}` can make the window read footage outside this client's automation roots. Start a separate session with --headless and omit --bridge. Grant only folders allowed by both the client and desktop agent settings. Headless does not inherit desktop restrictions."
+    ))
+}
+
 /// The folders an agent may read and write.
 #[derive(Clone, Debug)]
 pub struct Confinement {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// Remember each grant's identity. On Windows the non-share-delete
+    /// directory handle is held only while opening a candidate.
+    #[cfg(any(unix, windows))]
+    directories: Arc<Vec<(PathBuf, DirectoryIdentity)>>,
 }
 
 /// Commands that run code, act outside the project or open other applications, besides the
@@ -91,7 +115,7 @@ const READS: &[(&str, &[&str])] = &[
     ("file.open", &["path"]),
     ("file.openRecent", &["path"]),
     ("file.import", &["path", "paths"]),
-    ("file.importMultiple", &["paths"]),
+    ("file.importMultiple", &["path", "paths"]),
     ("file.importRecent", &["path"]),
     ("file.importLottie", &["path"]),
     ("file.importAep", &["path"]),
@@ -116,7 +140,7 @@ const READS: &[(&str, &[&str])] = &[
     ("layer.newModel", &["path"]),
     ("mediaBrowser.fileInfo", &["path"]),
     ("mediaBrowser.list", &["path"]),
-    ("mediaBrowser.import", &["paths"]),
+    ("mediaBrowser.import", &["path", "paths"]),
     ("mediaBrowser.removeFavorite", &["path"]),
     ("face.model.install", &["path"]),
     ("roto.model.install", &["path"]),
@@ -186,7 +210,28 @@ impl Confinement {
         let real = |p: &PathBuf| p.canonicalize().map_err(|e| Error::BadArgs(format!("automation root {}: {e}", p.display())));
         let read = read.iter().map(real).collect::<Result<Vec<_>>>()?;
         let write = write.iter().map(real).collect::<Result<Vec<_>>>()?;
-        Ok(Self { read, write })
+        #[cfg(any(unix, windows))]
+        let directories = {
+            let mut directories = Vec::new();
+            for root in read.iter().chain(&write) {
+                // A root that is a file, or a folder this system will not open for
+                // listing (some Unix systems require read permission, Windows may refuse
+                // it), still grants its ordinary reads and writes. Only picture
+                // recovery needs the directory pinned, so it is refused through a grant
+                // whose identity could not be pinned, while everything else works.
+                let pinned = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).and_then(directory_identity);
+                if let Ok(identity) = pinned {
+                    directories.push((root.clone(), identity));
+                }
+            }
+            directories
+        };
+        Ok(Self {
+            read,
+            write,
+            #[cfg(any(unix, windows))]
+            directories: Arc::new(directories),
+        })
     }
 
     /// The read roots (resolved); the write roots may be read too.
@@ -319,6 +364,31 @@ impl Confinement {
     /// Check engine command `id` with `params` before it runs. Returns what must still be looked
     /// up and passed to [`Confinement::check_lookup`] for commands that write implicitly.
     pub fn check_command(&self, id: &str, params: &Value) -> Result<Vec<Lookup>> {
+        self.check_command_for_target(id, params, false)
+    }
+
+    pub(crate) fn check_command_for_target(&self, id: &str, params: &Value, bridge: bool) -> Result<Vec<Lookup>> {
+        // The control channel carries explicit arguments, not this client's directory grants.
+        // Opening a project starts a desktop footage check. Relink and Replace can also probe
+        // companions, and reload reads stored paths. Only the owning session can guard those reads.
+        if bridge
+            && matches!(
+                id,
+                "file.open"
+                    | "file.openRecent"
+                    | "file.revert"
+                    | "file.importProject"
+                    | "file.importAep"
+                    | "footage.check"
+                    | "footage.relink"
+                    | "file.relinkFootage"
+                    | "file.replaceFootage"
+                    | "file.reloadFootage"
+                    | "footage.reloadChanged"
+            )
+        {
+            return Err(needs_headless(id));
+        }
         if REFUSED.contains(&id) || effectcraft_engine::commands::scripts::RUNS_SCRIPTS.contains(&id) {
             return Err(Error::BadArgs(format!("`{id}` is not available while file access is confined (--automation-read-root/--automation-write-root)")));
         }
@@ -347,7 +417,7 @@ impl Confinement {
                 if named.iter().chain(mixed).filter_map(|k| inner_params.get(*k)).any(has_reference) {
                     return Err(Error::BadArgs(format!("`{inner}` in a batch: file paths can't be `$N` references while file access is confined")));
                 }
-                if !self.check_command(inner, &inner_params)?.is_empty() {
+                if !self.check_command_for_target(inner, &inner_params, bridge)?.is_empty() {
                     return Err(Error::BadArgs(format!("`{inner}` writes to its project's or queue's files: run it on its own while file access is confined")));
                 }
             }
@@ -376,6 +446,14 @@ impl Confinement {
                 match p.as_str() {
                     Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) => {}
                     Some(s) => {
+                        // These commands can delegate to prepare_import, which merges
+                        // project files before probing the remaining footage.
+                        if bridge
+                            && matches!(id, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import" | "layer.newModel")
+                            && (effectcraft_engine::commands::is_project_path(s) || effectcraft_engine::commands::is_aep_path(s))
+                        {
+                            return Err(needs_headless(id));
+                        }
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
                         if id == "file.exportTimeline" {
@@ -408,7 +486,7 @@ impl Confinement {
             self.check(&s, access)?;
         }
         // An entry of a recent list by index is a path the agent didn't give.
-        if matches!(id, "file.openRecent" | "file.importRecent" | "anim.applyRecentPreset") && !given {
+        if (id == "file.importRecent" && !gave_a_file) || (matches!(id, "file.openRecent" | "anim.applyRecentPreset") && !given) {
             return Err(Error::BadArgs(format!("`{id}`: give `path` while file access is confined")));
         }
         // The default repro destination is the settings store, not an automation write root.
@@ -464,8 +542,10 @@ impl Confinement {
                             self.check_render_folder(p)?;
                         }
                     }
-                    if let Some(p) = it.get("logPath").and_then(Value::as_str) {
-                        self.check(p, Access::Write)?;
+                    // Every Log setting writes beside the output when a render fails, even with no
+                    // `logPath` shown yet.
+                    if let Some(p) = it.get("outputPath").and_then(Value::as_str) {
+                        self.check(&effectcraft_engine::project::render_queue::log_path(p), Access::Write)?;
                     }
                 }
                 Ok(())
@@ -493,6 +573,10 @@ impl ConfinedFootage {
     /// elsewhere after it was first read.
     fn inside(&self, f: &Footage) -> bool {
         std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()).all(|p| self.confinement.check(p, Access::Read).is_ok())
+    }
+
+    fn access_problem(&self, footage: &Footage) -> Option<String> {
+        (!self.inside(footage)).then(|| format!("{} is outside the automation read roots, so it is not read", footage.path))
     }
 
     /// [`Self::inside`] for a read: a refused one is counted on this thread, so the render
@@ -552,6 +636,13 @@ impl FootageSource for ConfinedFootage {
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
         self.readable(footage).then(|| self.inner.audio(item, footage, t, frames, rate)).flatten()
     }
+    /// The fallible footage audio from the inner source, or `None` when the footage lies outside the allowed roots.
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> std::result::Result<Option<Vec<f32>>, String> {
+        if !self.readable(footage) {
+            return Ok(None);
+        }
+        self.inner.try_audio(item, footage, t, frames, rate)
+    }
     /// The auxiliary channels of the footage frame, or `None` when the footage lies outside the allowed roots.
     fn aux(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<AuxChannels>> {
         self.readable(footage).then(|| self.inner.aux(item, footage, t)).flatten()
@@ -592,12 +683,18 @@ impl FootageSource for ConfinedFootage {
     fn vector_frame(&self, item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
         self.readable(footage).then(|| self.inner.vector_frame(item, footage, scale)).flatten()
     }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        if !self.readable(footage) {
+            return Some("Movie outside the automation read roots".into());
+        }
+        self.inner.clock_problem(footage)
+    }
     /// Says why footage outside the roots shows nothing, so the agent can act on it.
     fn problem(&self, footage: &Footage) -> Option<String> {
-        if !self.inside(footage) {
-            return Some(format!("{} is outside the automation read roots, so it is not read", footage.path));
-        }
-        self.inner.problem(footage)
+        self.access_problem(footage).or_else(|| self.inner.problem(footage))
+    }
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.access_problem(footage).or_else(|| self.inner.render_problem(footage, usage))
     }
     fn set_cache_budget(&self, bytes: usize) {
         self.inner.set_cache_budget(bytes)
@@ -649,12 +746,63 @@ impl ConfinedServices {
         Self { inner, confinement }
     }
 
+    /// A picture recovery read must use the directory that granted it.
+    /// A replacement at the same path needs a new grant for recovery.
+    #[cfg(any(unix, windows))]
+    fn recovery_dir<'a>(&self, resolved: &'a Path) -> std::io::Result<(cap_std::fs::Dir, &'a Path)> {
+        // Nested grants are independent. A stale ancestor cannot invalidate
+        // a directory which is still reachable under its own grant.
+        self.confinement
+            .directories
+            .iter()
+            .find_map(|(root, dir)| {
+                let relative = resolved.strip_prefix(root).ok()?;
+                let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
+                let now = directory_identity(current.try_clone().ok()?).ok()?;
+                (*dir == now).then_some((current, relative))
+            })
+            .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
+    }
+
     fn inside(&self, path: &str) -> bool {
         self.confinement.check(path, Access::Read).is_ok()
     }
 }
 
 impl Services for ConfinedServices {
+    #[cfg(any(unix, windows))]
+    fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+        use std::io::ErrorKind;
+        // This policy may belong to the project rather than the caller.
+        // Refuse the read without exposing its list of granted folders.
+        let resolved = self.confinement.check(path, Access::Read).map_err(|_| ErrorKind::PermissionDenied)?;
+        let (dir, relative) = self.recovery_dir(&resolved)?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = dir.open_with(relative, &options)?.into_std();
+        if !file.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.inner.verify_picture_file(path, &file)?;
+        Ok(file)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_picture_file(&self, path: &str, file: &std::fs::File) -> std::io::Result<()> {
+        // Each policy opens through its own directory handle. Only publish a
+        // handle to the decoder if all policies granted the same file.
+        let granted = self.open_picture_file(path)?;
+        if same_file::Handle::from_file(granted)? != same_file::Handle::from_file(file.try_clone()?)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.inner.read_file(path)
@@ -666,11 +814,19 @@ impl Services for ConfinedServices {
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.write_file(path, data)
     }
+    fn allows(&self, path: &str) -> bool {
+        self.inside(path) && self.inner.allows(path)
+    }
     fn exists(&self, path: &str) -> bool {
         self.inside(path) && self.inner.exists(path)
     }
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-        if self.inside(path) { self.inner.stamp(path) } else { None }
+        // Like read_file, saves and watchers follow the permitted path. Only
+        // picture recovery needs the retained directory in open_picture_file.
+        if !self.inside(path) {
+            return None;
+        }
+        self.inner.stamp(path)
     }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.store_file(path, data)
@@ -799,6 +955,118 @@ mod tests {
         "track.setTarget",
     ];
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_uses_a_regular_file_in_a_granted_directory() {
+        use std::io::Read;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shots/clip.ts");
+        std::fs::create_dir(tmp.path().join("shots")).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        for (read, write) in [(vec![tmp.path().to_owned()], vec![]), (vec![], vec![tmp.path().to_owned()])] {
+            let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&read, &write).unwrap());
+            let mut file = services.open_picture_file(&path.to_string_lossy()).unwrap();
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "original");
+            assert!(services.open_picture_file(&tmp.path().join("shots").to_string_lossy()).is_err());
+        }
+        let no_roots = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&[], &[]).unwrap());
+        assert!(no_roots.open_picture_file(&path.to_string_lossy()).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_stops_when_the_granted_directory_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("shots");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("clip.ts");
+        std::fs::write(&path, b"original").unwrap();
+        let grant = Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
+        let name = path.to_string_lossy();
+        assert!(services.stamp(&name).is_some());
+        assert!(services.open_picture_file(&name).is_ok());
+        std::fs::rename(&root, tmp.path().join("previous")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(services.open_picture_file(&name).is_err());
+        assert!(services.picture_input(&name).is_err());
+        // Ordinary project saves and file watchers still follow the permitted path.
+        assert_eq!(services.read_file(&name).unwrap(), b"replacement");
+        assert_eq!(services.stamp(&name).unwrap().0, b"replacement".len() as u64);
+        assert!(services.stamp(&tmp.path().join("previous/clip.ts").to_string_lossy()).is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_uses_a_surviving_nested_grant_in_either_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("project");
+        let shots = parent.join("shots");
+        let previous = tmp.path().join("previous");
+        std::fs::create_dir_all(&shots).unwrap();
+        let clip = shots.join("clip.ts");
+        std::fs::write(&clip, b"clip").unwrap();
+        let scopes = [[parent.clone(), shots.clone()], [shots.clone(), parent.clone()]]
+            .map(|roots| ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&roots, &[]).unwrap()));
+        // Both grants must survive a move without locking either folder.
+        // Only the original nested directory returns to its old path.
+        let held = tmp.path().join("held");
+        std::fs::rename(&shots, &held).unwrap();
+        std::fs::rename(&parent, &previous).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::rename(&held, &shots).unwrap();
+        for scope in scopes {
+            assert!(scope.stamp(&clip.to_string_lossy()).is_some());
+            assert!(scope.open_picture_file(&clip.to_string_lossy()).is_ok());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_requires_both_project_and_request_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shots = tmp.path().join("shots");
+        std::fs::create_dir(&shots).unwrap();
+        let inside = shots.join("clip.ts");
+        let other = tmp.path().join("other.ts");
+        std::fs::write(&inside, b"clip").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let narrow = Confinement::new(&[shots], &[]).unwrap();
+        let wide = Confinement::new(&[tmp.path().to_owned()], &[]).unwrap();
+        let broad = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), wide.clone());
+        let different = broad.open_picture_file(&other.to_string_lossy()).unwrap();
+        assert!(broad.verify_picture_file(&inside.to_string_lossy(), &different).is_err());
+        for (project, request) in [(narrow.clone(), wide.clone()), (wide, narrow)] {
+            let inner = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), project);
+            let services = ConfinedServices::new(Arc::new(inner), request);
+            assert!(services.open_picture_file(&inside.to_string_lossy()).is_ok());
+            let denial = services.open_picture_file(&other.to_string_lossy()).unwrap_err();
+            assert_eq!(denial.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!denial.to_string().contains("shots"), "a nested refusal should not list the other policy's folders");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picture_recovery_rejects_a_pipe_without_waiting_for_a_writer() {
+        use effectcraft_engine::FsServices;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clip.ts");
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let grant = Confinement::new(&[tmp.path().to_owned()], &[]).unwrap();
+        let confined = ConfinedServices::new(Arc::new(FsServices), grant);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let path = path.to_string_lossy();
+            let refused = FsServices.open_picture_file(&path).is_err() && confined.open_picture_file(&path).is_err();
+            let _ = tx.send(refused);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("opening a pipe blocked"));
+    }
+
     /// Every engine command with a parameter named like a file is classified, so a new one
     /// can't silently skip confinement (#1243): it reads or writes the files it is given, is
     /// refused, writes where it isn't told (checked by a lookup), sets Render Queue outputs
@@ -844,6 +1112,9 @@ mod tests {
                 NOTED.with(|n| n.borrow_mut().push(f.path.clone()));
                 Some(Arc::new(Image::new(1, 1)))
             }
+            fn render_problem(&self, _: &Footage, usage: RenderRead) -> Option<String> {
+                matches!(usage, RenderRead::Continuous { .. }).then(|| "continuous draw failed".to_string())
+            }
             /// Runs `f`, then reports every path noted meanwhile to `reads` as a file with a missing stamp.
             fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
                 f();
@@ -865,6 +1136,14 @@ mod tests {
         let c = Confinement::new(std::slice::from_ref(&inside), &[]).unwrap();
         let src = ConfinedFootage::new(Arc::new(Noting), c);
         let footage = |d: &std::path::Path| Footage { path: d.join("a.png").to_string_lossy().into_owned(), ..Default::default() };
+        assert_eq!(src.render_problem(&footage(&inside), RenderRead::Ordinary), None);
+        assert_eq!(
+            src.render_problem(&footage(&inside), RenderRead::Continuous { scale: Some(1.0), fallback_failed: false }).as_deref(),
+            Some("continuous draw failed")
+        );
+        for usage in [RenderRead::Ordinary, RenderRead::Continuous { scale: None, fallback_failed: true }, RenderRead::Fallback] {
+            assert!(src.render_problem(&footage(&outside), usage).unwrap().contains("outside the automation read roots"));
+        }
         let read = |f: &Footage| {
             let log = ReadLog::new();
             let mut got = None;
@@ -1032,17 +1311,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let write = base.join("out");
         std::fs::create_dir_all(&write).unwrap();
-        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
         let template = write.join("frames_[#####].png").to_string_lossy().into_owned();
         let add = serde_json::json!({"output": template});
         // Writable and searchable but not listable: a link in it could not be seen.
         std::fs::set_permissions(&write, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        assert!(c.check_command("file.saveAs", &serde_json::json!({"path": write.join("cut.ecproj")})).is_ok());
         // A user who can list it anyway (root) sees no difference to test.
         if std::fs::read_dir(&write).is_err() {
             assert!(c.check_command("renderQueue.add", &add).is_err());
         }
         std::fs::set_permissions(&write, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_errors_only_render_log_linked_out_of_the_write_roots_is_refused_without_log_path() {
+        let base = std::env::temp_dir().join(format!("ec-confine-log-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (write, outside) = (base.join("out"), base.join("elsewhere"));
+        for d in [&write.join("sub"), &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        // The output is a link to another folder inside the root, so scanning the output's real
+        // folder for links does not see the log's name beside the output.
+        std::fs::write(write.join("sub/shot.mp4"), b"x").unwrap();
+        std::os::unix::fs::symlink(write.join("sub/shot.mp4"), write.join("shot.mp4")).unwrap();
+        let output = write.join("shot.mp4").to_string_lossy().into_owned();
+        let log = effectcraft_engine::project::render_queue::log_path(&output);
+        let item = serde_json::json!({"outputPath": output, "logLabel": "Errors Only"});
+        let queue = serde_json::json!({"items": [item]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_ok());
+        std::fs::write(outside.join("victim"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), &log).unwrap();
+        let with_log = serde_json::json!({"items": [{"outputPath": output, "logLabel": "Errors Only", "logPath": log}]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &with_log).is_err(), "refused when the item names its log");
+        // An Errors Only item that has not failed reports no `logPath`, but a failed render would
+        // still write its log there.
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_err(), "refused when the item names no log");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1073,5 +1382,18 @@ mod tests {
         std::os::unix::fs::symlink(&outside, write.join("shot_notes")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A root that is a file has no directory to pin: it still grants its own path, and only
+    /// picture recovery through it is refused.
+    #[test]
+    fn a_root_that_is_a_file_still_starts_and_grants_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clip.ts");
+        std::fs::write(&path, b"original").unwrap();
+        let grant = Confinement::new(std::slice::from_ref(&path), &[]).unwrap();
+        assert!(grant.check(&path.to_string_lossy(), Access::Read).is_ok());
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
+        assert!(services.open_picture_file(&path.to_string_lossy()).is_err());
     }
 }

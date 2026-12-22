@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::{Outcome, run_code};
 
 mod ae_layer_order;
+mod auto_kern_type;
 mod callable;
 mod ease_presets;
 mod evalfile;
@@ -1027,6 +1028,23 @@ fn frames_count_type_sets_the_project_frame_count() {
     assert_eq!(s.project.settings.frame_start, 0);
 }
 
+/// `CompItem.motionBlurAdaptiveSampleLimit` reads and writes the comp's Adaptive Sample Limit, 16 to 256.
+#[test]
+fn comp_motion_blur_adaptive_sample_limit() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        "var c = app.project.items.addComp('c', 64, 64, 1, 2, 24); var a = c.motionBlurAdaptiveSampleLimit; c.motionBlurAdaptiveSampleLimit = 64; [a, c.motionBlurAdaptiveSampleLimit].join('|')",
+    );
+    assert_eq!(o.result, json!("128|64"));
+    // Outside 16 to 256 the value is clamped, a negative one too.
+    let o = ok(
+        &mut s,
+        "var c = app.project.items.addComp('d', 64, 64, 1, 2, 24); c.motionBlurAdaptiveSampleLimit = 1000; var hi = c.motionBlurAdaptiveSampleLimit; c.motionBlurAdaptiveSampleLimit = 2; var lo = c.motionBlurAdaptiveSampleLimit; c.motionBlurAdaptiveSampleLimit = 64; c.motionBlurAdaptiveSampleLimit = -1; [hi, lo, c.motionBlurAdaptiveSampleLimit].join('|')",
+    );
+    assert_eq!(o.result, json!("256|16|16"), "a negative write clamps to 16, not ignored");
+}
+
 #[test]
 fn console_keeps_variables() {
     let mut s = session();
@@ -1243,6 +1261,28 @@ fn property_selected_false_preserves_other_property_and_key_selections() {
         "#,
     );
     assert_eq!(out.result, json!([[[true, true], [false, true], [false, true], [true, true]], 2, 2]));
+}
+
+#[test]
+fn layer_selected_keeps_properties_selected_on_other_layers() {
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Rows", 64, 64, 1, 1, 10);
+        c.openInViewer();
+        var a = c.layers.addSolid([1, 0, 0], "A", 8, 8, 1);
+        var b = c.layers.addSolid([0, 1, 0], "B", 8, 8, 1);
+        app.run("edit.deselectAll", {});
+        a.transform.opacity.selected = true;
+        b.selected = true;
+        var states = [[c.selectedProperties.length, a.selected, b.selected]];
+        b.selected = false;
+        states.push([c.selectedProperties.length, a.selected, b.selected]);
+        states;
+        "#,
+    );
+    assert_eq!(out.result, json!([[1, true, true], [1, true, false]]));
 }
 
 #[test]
@@ -1678,6 +1718,44 @@ fn script_key_lookup_fetches_only_that_key() {
          [one.count, one.key.time, none.key, p.numKeys, p.keyTime(1), p.keyValue(298), err]",
     );
     assert_eq!(o.result, json!([300, 0.08, null, 298, 0.04, 298, "keyIndex 299 is out of range 1..298"]));
+}
+
+/// #1796: Time Displacement's four After Effects parameters are 1–4 by number and by `-NNNN`
+/// match name. The hidden Source choice of its layer parameter is stored second; counted there
+/// it moved the three after it one up, so `property(2).setValue(…)` set the wrong parameter.
+#[test]
+fn script_layer_source_choice_does_not_renumber_effect_parameters() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        "var c = app.project.items.addComp('TD', 100, 100, 1, 5, 25); var l = c.layers.addSolid([1,1,1], 'S', 100, 100, 1);\
+         var td = l.property('ADBE Effect Parade').addProperty('ADBE Time Displacement'), names = [], matches = [], indices = [];\
+         for (var i = 1; i <= td.numProperties; i++) { var p = td.property(i); names.push(p.name); matches.push(p.matchName); indices.push(p.propertyIndex); }\
+         td.property(2).setValue(1); td.property(3).setValue(100); td.property(4).setValue(0);\
+         var src = td.property('Time Displacement Layer Source');\
+         [names, matches, indices, td.property('ADBE Time Displacement-0002').name, td.property('maxDisplacementTime').value,\
+          td.property('timeResolution').value, td.property('stretchMap').value, src.value, src.propertyIndex]",
+    );
+    assert_eq!(
+        o.result,
+        json!([
+            ["Time Displacement Layer", "Max Displacement Time (sec)", "Time Resolution (fps)", "Stretch Map To Fit", "Time Displacement Layer Source"],
+            [
+                "ADBE Time Displacement-0001",
+                "ADBE Time Displacement-0002",
+                "ADBE Time Displacement-0003",
+                "ADBE Time Displacement-0004",
+                "ADBE Time Displacement-0005"
+            ],
+            [1, 2, 3, 4, 5],
+            "Max Displacement Time (sec)",
+            1,
+            100,
+            0,
+            3,
+            5
+        ])
+    );
 }
 
 /// #815: a stroke's Dashes use After Effects' match names, and addProperty with them returns

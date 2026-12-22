@@ -201,7 +201,13 @@ pub(crate) const NATIVE_SNIFF_HEAD_LEN: usize = 64 * 1024 + 16;
 /// Open an in-place ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
 /// Returns `None` when the container/codec/audio combination should fall back to `filmcraft-codecs`.
 #[cfg(any(unix, windows))]
-pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
+pub(crate) fn open_reader(
+    name: &str,
+    head: &[u8],
+    reader: &SharedBytes,
+    timing: &mut MpegClock,
+    fallback_note: &mut Option<MpegOmission>,
+) -> Option<Result<SharedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
     if looks_like_isobmff(usual_head) {
         return open_isobmff(name, reader.clone());
@@ -216,7 +222,7 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes, fallbac
         return open_avi(name, reader.clone());
     }
     if let Some(fmt) = mpegts::sniff(usual_head) {
-        return open_mpeg(name, fmt, reader.clone(), fallback_note);
+        return open_mpeg(name, fmt, reader.clone(), timing, fallback_note);
     }
     if craft_media_source::y4m::sniff(usual_head) {
         return open_y4m(name, reader.clone());
@@ -229,11 +235,16 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes, fallbac
 
 #[cfg(test)]
 fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
-    open_bytes_with_fallback(name, bytes, &mut None)
+    open_bytes_with_fallback(name, bytes, &mut MpegClock::new(true), &mut None)
 }
 
 /// Open an in-memory ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
-pub(crate) fn open_bytes_with_fallback(name: &str, bytes: Arc<[u8]>, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
+pub(crate) fn open_bytes_with_fallback(
+    name: &str,
+    bytes: Arc<[u8]>,
+    timing: &mut MpegClock,
+    fallback_note: &mut Option<MpegOmission>,
+) -> Option<Result<SharedSource>> {
     if looks_like_isobmff(&bytes) {
         return open_isobmff(name, Arc::new(bytes));
     }
@@ -247,7 +258,7 @@ pub(crate) fn open_bytes_with_fallback(name: &str, bytes: Arc<[u8]>, fallback_no
         return open_avi(name, Arc::new(bytes));
     }
     if let Some(fmt) = mpegts::sniff(&bytes) {
-        return open_mpeg(name, fmt, Arc::new(bytes), fallback_note);
+        return open_mpeg(name, fmt, Arc::new(bytes), timing, fallback_note);
     }
     if craft_media_source::y4m::sniff(&bytes) {
         return open_y4m(name, Arc::new(bytes));
@@ -755,7 +766,10 @@ fn isobmff_audio_position(track: &isobmff::Track, sample_idx: usize, native_rate
     i64::try_from(scaled).unwrap_or(if scaled < 0 { i64::MIN } else { i64::MAX })
 }
 
-fn open_audio_tracks<I>(container: &ContainerFile, source: &dyn ByteSource, candidates: I) -> Option<(Vec<AudioTrackEntry>, Vec<AudioStreamInfo>)>
+/// `None` when the audio reader declines a track (the caller falls back to the other
+/// reader); `Some(Err(_))` when a lookahead read fails. A read failure is not a refusal:
+/// MPEG picture-clock probes must report it. Other openers can try the fallback reader.
+fn open_audio_tracks<I>(container: &ContainerFile, source: &dyn ByteSource, candidates: I) -> Option<Result<(Vec<AudioTrackEntry>, Vec<AudioStreamInfo>)>>
 where
     I: IntoIterator<Item = (usize, usize, CodecParams, u64)>,
 {
@@ -768,8 +782,10 @@ where
         let n = AUDIO_LOOKAHEAD.min(sample_count);
         let mut lookahead = Vec::with_capacity(n);
         for s_idx in 0..n {
-            let pkt = container.read_sample(source, idx, s_idx).ok()?;
-            lookahead.push(pkt);
+            match container.read_sample(source, idx, s_idx) {
+                Ok(pkt) => lookahead.push(pkt),
+                Err(e) => return Some(Err(e)),
+            }
         }
         let refs: Vec<&[u8]> = lookahead.iter().map(Vec::as_slice).collect();
         let mut dec = AudioTrackDecoder::new(&params, &refs).ok()?;
@@ -807,7 +823,7 @@ where
             },
         });
     }
-    Some((audio_tracks, audio_infos))
+    Some(Ok((audio_tracks, audio_infos)))
 }
 
 /// A probe hint only: a single configured SPS can signal a visible size different from the
@@ -1200,7 +1216,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
         .then(ApvFrameCache::default);
     let container = ContainerFile::Isobmff(file);
-    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1322,7 +1338,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
     };
 
     let container = ContainerFile::Matroska(Box::new(file));
-    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1366,7 +1382,11 @@ fn finish_container_source(
     duration: Tick,
     audio_candidates: Vec<(usize, usize, CodecParams, u64)>,
 ) -> Option<Result<SharedSource>> {
-    let (mut audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (mut audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
+        Ok(tracks) => tracks,
+        Err(e) if matches!(container, ContainerFile::Mpeg { .. }) => return Some(Err(e)),
+        Err(_) => return None,
+    };
     if video.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1719,6 +1739,130 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), video, duration.max(delayed_audio_end), audio_candidates)
 }
 
+/// The index flags sequence headers but does not retain their rates.
+/// A failed read is kept in `failed`: it proves nothing about the stream's timing.
+fn mpeg2_sequence_rate<S: ByteSource + ?Sized>(
+    file: &mut mpegts::File,
+    source: &S,
+    video_idx: usize,
+    i: usize,
+    failed: &mut Option<MediaError>,
+) -> Option<FrameRate> {
+    let size = file.streams.get(video_idx)?.units.get(i)?.size;
+    mpeg2_rate_from_prefix(size, |limit| {
+        // read_unit uses the indexed size as its read limit. Restore it even on error.
+        file.streams[video_idx].units[i].size = limit;
+        let prefix = file.read_unit(source, video_idx, i);
+        file.streams[video_idx].units[i].size = size;
+        prefix.map_err(|e| *failed = Some(MediaError::Io(e.to_string()))).ok()
+    })
+}
+
+fn mpeg2_rate_from_prefix(size: u32, mut read: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<FrameRate> {
+    // A header with both quantisation matrices takes 140 bytes, followed by
+    // the 10-byte extension. H.262 permits zero stuffing between them.
+    let bound = size.min(mpegts::MAX_UNIT_BYTES);
+    let mut limit = bound.min(150);
+    loop {
+        let prefix = read(limit)?;
+        let sequence = craft_video::mpeg2::probe(&prefix)?;
+        if sequence.mpeg2 {
+            let (num, den) = sequence.frame_rate?;
+            return sequence.progressive_sequence.then(|| FrameRate::new(i64::from(num), i64::from(den)));
+        }
+        // Grow only while a stuffed extension could still straddle the end.
+        // Its first two bytes are zero, even if just one byte is missing.
+        if limit == bound || prefix.len() != limit as usize || prefix[140..prefix.len() - 8].iter().any(|&b| b != 0) {
+            return None;
+        }
+        limit = bound.min(limit.saturating_mul(2));
+    }
+}
+
+/// Every available timestamp must agree with the coded cadence and every
+/// temporal reference with decode order before we count whole pictures.
+/// `Ok(None)` means the stream was inspected and keeps indexed timing; a failed read is an error.
+fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize) -> Result<Option<(i64, FrameRate, Tick)>> {
+    let mut failed = None;
+    let clock = mpeg2_inspect_clock(file, source, video_idx, &mut failed);
+    failed.map_or(Ok(clock), Err)
+}
+
+fn mpeg2_inspect_clock<S: ByteSource + ?Sized>(
+    file: &mut mpegts::File,
+    source: &S,
+    video_idx: usize,
+    failed: &mut Option<MediaError>,
+) -> Option<(i64, FrameRate, Tick)> {
+    use mpegts::{Codec, Format};
+
+    let video = file.streams.get(video_idx)?;
+    // MPEG-1 packs can carry MPEG-2 pictures. Verify the sequence header below.
+    if !matches!(video.codec, Codec::Mpeg1Video | Codec::Mpeg2Video) || !file.warnings.is_empty() || video.skipped_bytes != 0 {
+        return None;
+    }
+    let first = video.units.first()?;
+    let start = first.pts?;
+    if !first.key || video.units.len() < 2 {
+        return None;
+    }
+    let rate = mpeg2_sequence_rate(file, source, video_idx, 0, failed)?;
+    let period = 90_000 * rate.den;
+    let step = period.checked_div(rate.num)?;
+    if step * rate.num != period || step <= 0 {
+        return None;
+    }
+    let video = &file.streams[video_idx];
+    let mut gop_start = 0;
+    let mut stamps = 0;
+    for (i, unit) in video.units.iter().enumerate() {
+        let picture = unit.picture?;
+        if picture.gop {
+            gop_start = i;
+        }
+        if !matches!(picture.coding_type, 1 | 2)
+            || !picture.progressive_frame
+            || picture.structure != 3
+            || picture.repeat_first_field
+            || picture.broken_link
+            || usize::from(picture.temporal_reference) != i - gop_start
+            || unit.size == 0
+            || unit.size > mpegts::MAX_UNIT_BYTES
+        {
+            return None;
+        }
+        if let Some(pts) = unit.pts {
+            if pts.checked_sub(start)? != i64::try_from(i).ok()?.checked_mul(step)? {
+                return None;
+            }
+            stamps += 1;
+        }
+    }
+    match file.format {
+        Format::Ps { .. } if stamps >= 2 && stamps < video.units.len() => {}
+        Format::Ts { .. } if stamps == video.units.len() => match clean_ts_packet_index(file, source) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                *failed = Some(e);
+                return None;
+            }
+        },
+        _ => return None,
+    }
+    let count = i64::try_from(video.units.len()).ok()?;
+    start.checked_add(count.checked_mul(step)?)?;
+    // Even with regular timestamps, a sparse tail can change cadence.
+    // If any later sequence cannot confirm the clock, keep indexed timing.
+    for i in 1..video.units.len() {
+        if file.streams[video_idx].units[i].picture.is_some_and(|p| p.sequence_header) && mpeg2_sequence_rate(file, source, video_idx, i, failed) != Some(rate)
+        {
+            return None;
+        }
+    }
+    Some((start, rate, rate.tick_of(count)))
+}
+
 fn estimate_mpeg_frame_rate_pts(pts: impl IntoIterator<Item = i64>) -> FrameRate {
     let mut pts: Vec<i64> = pts.into_iter().take(64).collect();
     pts.sort_unstable();
@@ -1773,16 +1917,21 @@ fn regular_ts_picture_end(units: &[mpegts::Unit], origin_pts: i64, rate: FrameRa
     Some(Tick(i64::try_from(ticks).ok()?))
 }
 
-fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S) -> bool {
-    let mpegts::Format::Ts { packet_size, sync_offset } = file.format else { return false };
+/// A failed read is an error, distinct from an index that is not clean.
+fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S) -> Result<bool> {
+    let mpegts::Format::Ts { packet_size, sync_offset } = file.format else { return Ok(false) };
     if !file.warnings.is_empty() || !matches!(packet_size, 188 | 192 | 204) || sync_offset >= packet_size || !source.len().is_multiple_of(packet_size as u64) {
-        return false;
+        return Ok(false);
     }
     // Unlike the scanner's recovery path, require the five sync bytes it uses to
     // identify a TS to align from byte zero, with no ignored partial packet at EOF.
     let mut head = [0u8; 5 * 204];
-    let Some(prefix) = head.get_mut(..5 * packet_size) else { return false };
-    source.read_at(0, prefix).is_ok() && (0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47))
+    let Some(prefix) = head.get_mut(..5 * packet_size) else { return Ok(false) };
+    if source.len() < prefix.len() as u64 {
+        return Ok(false);
+    }
+    source.read_at(0, prefix).map_err(|e| MediaError::Io(e.to_string()))?;
+    Ok((0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47)))
 }
 
 /// Whether the demuxer names a stream that neither this route nor FilmCraft's reader plays. Nothing
@@ -1821,8 +1970,46 @@ impl MpegOmission {
     }
 }
 
-fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
-    let file = mpegts::open(&*source).ok()?;
+/// A probe may discover that the file no longer supports its saved clock.
+/// Record the reader's decision, even when both timelines have identical metadata.
+pub(crate) struct MpegClock {
+    requested: bool,
+    pub(crate) applied: bool,
+}
+
+impl MpegClock {
+    pub(crate) fn new(requested: bool) -> Self {
+        Self { requested, applied: false }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn requested(&self) -> bool {
+        self.requested
+    }
+
+    /// Playback cannot update a project's analysis keys. Only reload can accept a different clock.
+    pub(crate) fn check_playback(&self) -> std::result::Result<(), &'static str> {
+        if self.requested != self.applied {
+            return Err("MPEG picture timing changed. Reload the footage before playback.");
+        }
+        Ok(())
+    }
+}
+
+fn open_mpeg(
+    name: &str,
+    fmt: mpegts::Format,
+    source: SharedBytes,
+    timing: &mut MpegClock,
+    fallback_note: &mut Option<MpegOmission>,
+) -> Option<Result<SharedSource>> {
+    // A failed read cannot prove indexed timing. A legacy edit already uses
+    // that clock and may still play through the fallback reader.
+    let mut file = match mpegts::open(&*source) {
+        Ok(file) => file,
+        Err(mpegts::Error::Io(e)) if timing.requested => return Some(Err(MediaError::Io(e.to_string()))),
+        Err(_) => return None,
+    };
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
     let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_codec(&s.codec);
     let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
@@ -1836,10 +2023,33 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
         return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
+    // Keep multiple tracks and omission reporting on their existing paths.
+    // Legacy edits and their saved analyses refer to the old indexed pictures.
+    // Do not reinterpret even an unchanged file on reopen or reload.
+    let clock = if timing.requested
+        && audio_candidates.len() <= 1
+        && file.streams.len() == 1 + audio_candidates.len()
+        && let Some(idx) = video_idx
+    {
+        // A read failure is not evidence of indexed timing: report it instead of falling back.
+        match mpeg2_picture_clock(&mut file, &*source, idx) {
+            Ok(clock) => clock,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
+    };
     // The fallback can reject a codec the shared reader normally plays.
     // Preserve the identities until the chosen reader reports its streams.
     *fallback_note =
         Some(MpegOmission { name: name.to_owned(), codecs: file.streams.iter().filter(|s| !s.units.is_empty()).map(|s| s.codec.clone()).collect() });
+    if clock.is_some() && matches!(file.format, mpegts::Format::Ps { .. }) {
+        // FilmCraft reconstructs missing PS timestamps from the picture order.
+        timing.applied = true;
+        return None;
+    }
+    let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);
+
     let (video, duration) = if let Some(v_idx) = video_idx {
         let video_stream = &file.streams[v_idx];
         let video_params = video_stream.codec_params();
@@ -1864,14 +2074,19 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
             }
             let _ = video_decoder.reset();
         }
-        let frame_rate = estimate_mpeg_frame_rate(&video_stream.units);
+        let frame_rate = clock.map_or_else(|| estimate_mpeg_frame_rate(&video_stream.units), |(_, rate, _)| rate);
         let indexed_span = || video_stream.pts_range().map_or(Tick::ZERO, |(_, hi)| Tick::from_units(hi.saturating_sub(origin_pts), 90_000));
-        let duration =
-            if file.streams.len() == 1 && video_params.codec == CodecId::H264 && video_stream.skipped_bytes == 0 && clean_ts_packet_index(&file, &*source) {
-                regular_ts_picture_end(&video_stream.units, origin_pts, frame_rate).unwrap_or_else(indexed_span)
-            } else {
-                indexed_span()
-            };
+        let duration = if let Some((_, _, end)) = clock {
+            end
+        } else if file.streams.len() == 1
+            && video_params.codec == CodecId::H264
+            && video_stream.skipped_bytes == 0
+            && matches!(clean_ts_packet_index(&file, &*source), Ok(true))
+        {
+            regular_ts_picture_end(&video_stream.units, origin_pts, frame_rate).unwrap_or_else(indexed_span)
+        } else {
+            indexed_span()
+        };
         let info = default_video_info(decoded_dims.0, decoded_dims.1, frame_rate, &video_params);
         let state = VideoState::packet(video_decoder);
         (Some(ContainerVideoPart { track_idx: v_idx, info, state }), duration)
@@ -1885,6 +2100,10 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
     };
 
     let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
+    if !timing.requested && matches!(opened, Some(Err(MediaError::Io(_)))) {
+        return None;
+    }
+    timing.applied = clock.is_some() && matches!(opened, Some(Ok(_)));
     if let Some(Ok(source)) = &opened
         && let Some(omission) = fallback_note.take()
         && let Some(note) = omission.message(source.info().video.is_some(), source.info().audio().is_some())
@@ -3378,6 +3597,29 @@ mod vorbis_tracks_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn mpeg2_rate_reads_past_sequence_stuffing_without_reading_the_picture() {
+        for padding in [0, 1, 17, 1024] {
+            // 160x96 at 25 fps, with both 64-entry matrices present.
+            let mut unit = vec![0, 0, 1, 0xb3, 0x0a, 0, 0x60, 0x13, 0xff, 0xff, 0xe0, 0x1a];
+            unit.extend([0x20; 63]);
+            unit.push(0x21);
+            unit.extend([0x10; 64]);
+            assert_eq!(unit.len(), 140);
+            unit.resize(140 + padding, 0);
+            unit.extend([0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0]);
+            unit.resize(4096, 0);
+            let mut reads = vec![];
+            let rate = mpeg2_rate_from_prefix(unit.len() as u32, |limit| {
+                reads.push(limit);
+                Some(unit[..limit as usize].to_vec())
+            });
+            assert_eq!(rate, Some(FrameRate::new(25, 1)), "padding {padding}, reads {reads:?}");
+            assert_eq!(reads[0], 150);
+            assert!(*reads.last().unwrap() < 4096);
+        }
+    }
+
     /// A decoder's "unsupported" stays unsupported; anything else is a decode failure.
     #[test]
     fn video_decode_errors_keep_unsupported_apart() {
@@ -3837,12 +4079,12 @@ mod tests {
         expected_positions: &[i64],
         lead: usize,
     ) -> Vec<Vec<f32>> {
-        let (mut tracks, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
+        let (mut tracks, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
         assert_eq!(*source.packets.lock().unwrap(), (0..AUDIO_LOOKAHEAD).collect::<Vec<_>>());
 
         let first = expected_positions[0];
         assert_eq!(tracks[0].decoder_parts().1.decoded_pos, first);
-        let (mut reference, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
+        let (mut reference, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
         reference[0].decoder_parts().1.audio_starts = AudioStarts::complete(expected_positions.to_vec());
 
         let decode = |track: &mut AudioTrackEntry, src: &dyn ByteSource, start, frames| {
@@ -3893,8 +4135,8 @@ mod tests {
             decode_audio_range(file, src, 0, OPUS_RATE, 1, preroll, state, start, frames).unwrap()
         };
         // A genuinely random first request is not the leading-silence shortcut.
-        let (mut fresh, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
-        let (mut eager, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params, delay)]).unwrap();
+        let (mut fresh, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
+        let (mut eager, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params, delay)]).unwrap().unwrap();
         eager[0].decoder_parts().1.audio_starts = AudioStarts::complete(expected_positions.to_vec());
         if laced {
             assert_eq!(file.audio_seek_info(0, expected_positions, fresh[0].decoder_parts().0, start).0, 144);
@@ -3981,7 +4223,7 @@ mod tests {
             // Check the conversion itself: a decode error substituted with silence cannot pass.
             assert_eq!(isobmff_audio_position(track, 0, RATE), expected);
             let file = ContainerFile::Isobmff(mov);
-            let (mut tracks, infos) = open_audio_tracks(&file, &bytes, [(0, packets.len(), params, 0)]).expect("shared AAC source");
+            let (mut tracks, infos) = open_audio_tracks(&file, &bytes, [(0, packets.len(), params, 0)]).expect("shared AAC source").unwrap();
             assert_eq!(infos[0].sample_rate, RATE);
             let (preroll, state) = tracks[0].decoder_parts();
             assert_eq!(state.audio_starts.start(&file, 0, 0), Some(expected));
@@ -5884,7 +6126,7 @@ mod tests {
         assert_eq!(parsed.streams.len(), 1);
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         assert_eq!(parsed.streams[0].skipped_bytes, 0);
-        assert!(clean_ts_packet_index(&parsed, bytes.as_slice()));
+        assert!(clean_ts_packet_index(&parsed, bytes.as_slice()).unwrap());
         let units = &parsed.streams[0].units;
         assert_eq!(units.iter().map(|unit| unit.pts).collect::<Vec<_>>(), [Some(90_000), Some(93_600)]);
 
@@ -5909,6 +6151,105 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_clock_detection_reports_read_failures_apart_from_indexed_timing() {
+        struct Unreadable<'a>(&'a [u8]);
+        impl ByteSource for Unreadable<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable after indexing"))
+            }
+        }
+
+        let bytes = generated_two_frame_ts();
+        let mut parsed = mpegts::open(bytes.as_slice()).unwrap();
+        assert!(matches!(clean_ts_packet_index(&parsed, &Unreadable(&bytes)), Err(MediaError::Io(_))));
+        // Indexed as eligible MPEG-2. Its pictures are not, so a readable copy is inspected and refused.
+        parsed.streams[0].codec = mpegts::Codec::Mpeg2Video;
+        assert!(matches!(mpeg2_picture_clock(&mut parsed, bytes.as_slice(), 0), Ok(None)));
+        let failed = mpeg2_picture_clock(&mut parsed, &Unreadable(&bytes), 0);
+        assert!(matches!(&failed, Err(MediaError::Io(_))), "{failed:?}");
+        // The failed read restored the indexed unit size.
+        assert_eq!(parsed.streams[0].units, mpegts::open(bytes.as_slice()).unwrap().streams[0].units);
+    }
+
+    #[test]
+    fn mpeg_open_reports_a_read_failure_instead_of_falling_back() {
+        struct Unreadable;
+        impl ByteSource for Unreadable {
+            fn len(&self) -> u64 {
+                188 * 8
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable at open"))
+            }
+        }
+
+        let fmt = mpegts::Format::Ts { packet_size: 188, sync_offset: 0 };
+        let mut timing = MpegClock::new(true);
+        let failed = open_mpeg("clip.ts", fmt, Arc::new(Unreadable), &mut timing, &mut None);
+        assert!(matches!(failed, Some(Err(MediaError::Io(_)))), "a read failure fell back instead of reporting: {:?}", failed.map(|r| r.map(|_| ())));
+        assert!(!timing.applied, "a failed read applied a clock");
+        assert!(open_mpeg("clip.ts", fmt, Arc::new(Unreadable), &mut MpegClock::new(false), &mut None).is_none());
+        // Bytes the demuxer itself refuses still fall back to the other reader.
+        let refused = open_mpeg("clip.ts", fmt, Arc::new(vec![0u8; 188 * 8]), &mut MpegClock::new(true), &mut None);
+        assert!(refused.is_none(), "a refused file no longer falls back");
+    }
+
+    #[test]
+    fn non_mpeg_open_declines_an_unreadable_first_audio_packet() {
+        for fixture in [generated_opus_mp4(0), generated_opus_matroska(0, false)] {
+            let OpusFixture { bytes, offsets, .. } = fixture;
+            let source = Arc::new(OpusPayloadReads { bytes, offsets, packets: Mutex::default(), fail_once_at: Mutex::new(Some(0)) });
+            let reader: SharedBytes = source.clone();
+            let opened = open_reader("clip", &source.bytes, &reader, &mut MpegClock::new(true), &mut None);
+            assert!(source.fail_once_at.lock().unwrap().is_none(), "the lookahead reached the first packet");
+            assert!(opened.is_none(), "the fallback reader should get a chance");
+        }
+
+        // AVI and MPEG share the last step of opening. Drop the AVI bytes
+        // after indexing so the audio chunk cannot be read by that step.
+        let stream = avi::StreamSpec::Audio(avi::AudioSpec::pcm(48_000, 1, 16));
+        let mut writer = avi::AviWriter::new(std::io::Cursor::new(Vec::new()), vec![stream], avi::MuxOptions::default()).unwrap();
+        writer.write_chunk(0, &pcm_s16le_bytes(8_192, 7), true).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let file = avi::open(bytes.as_slice()).unwrap();
+        let audio = vec![(0, 1, file.streams[0].codec_params(), 0)];
+        let opened = finish_container_source("clip.avi", "avi", Arc::new(Vec::<u8>::new()), ContainerFile::Avi(Box::new(file)), None, Tick::ZERO, audio);
+        assert!(opened.is_none(), "an unreadable AVI chunk should fall back");
+    }
+
+    #[test]
+    fn audio_lookahead_read_failures_are_carried_out_not_declined() {
+        // A lookahead read failure is `Some(Err(_))`, so the caller reports the I/O
+        // error instead of falling back as for a reader refusal (`None`): after MPEG-2
+        // clock detection that fallback would read as an indexed-clock mismatch.
+        use std::io::Cursor;
+
+        struct Unreadable<'a>(&'a [u8]);
+        impl ByteSource for Unreadable<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable after indexing"))
+            }
+        }
+
+        let mut track = matroska::TrackSpec::new(matroska::TrackKind::Audio, "A_PCM/INT/LIT");
+        track.audio = Some((48_000.0, 1, Some(16)));
+        let mut mux = matroska::MkvWriter::new(Cursor::new(Vec::new()), vec![track], matroska::MuxOptions::default()).unwrap();
+        mux.write_frame(0, 0, true, &pcm_s16le_bytes(8_000, 120), None).unwrap();
+        let bytes = mux.finish().unwrap().into_inner();
+        let mkv = matroska::open(bytes.as_slice()).unwrap();
+        let params = mkv.tracks[0].codec_params();
+        let file = ContainerFile::Matroska(Box::new(mkv));
+        let failed = open_audio_tracks(&file, &Unreadable(&bytes), [(0, 1, params, 0)]);
+        assert!(matches!(failed, Some(Err(MediaError::Io(_)))), "a lookahead read failure was declined instead of reported");
+    }
+
+    #[test]
     fn ts_damaged_or_partial_tail_keeps_the_earlier_indexed_duration() {
         let mut transport_error = [0xff; 188];
         // A dropped error-marked packet does not alter the two indexed pictures.
@@ -5920,7 +6261,7 @@ mod tests {
             assert_eq!(parsed.warnings.iter().any(|warning| warning.contains("transport error indicator")), warned);
             assert_eq!(parsed.streams[0].units.len(), 2);
             assert_eq!(regular_ts_picture_end(&parsed.streams[0].units, 90_000, FrameRate::FPS_25), Some(Tick(effectcraft_time::TICKS_PER_SECOND * 2 / 25)));
-            assert!(!clean_ts_packet_index(&parsed, bytes.as_slice()));
+            assert!(!clean_ts_packet_index(&parsed, bytes.as_slice()).unwrap());
             // The same shared route still opens and retains its prior duration.
             let source = crate::stream::open_bytes("damaged-tail.ts", bytes.into()).unwrap();
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };
@@ -6106,7 +6447,7 @@ mod tests {
         }
         let params = mkv.tracks[0].codec_params();
         let file = ContainerFile::Matroska(Box::new(mkv));
-        let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params.clone(), 0)]).unwrap();
+        let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params.clone(), 0)]).unwrap().unwrap();
 
         let decode = |track: &mut AudioTrackEntry, start: i64, frames: usize| {
             let (preroll, state) = track.decoder_parts();
@@ -6122,7 +6463,7 @@ mod tests {
         assert!((full[0][400] - (4_000.0 / 32_768.0)).abs() < 1e-4);
 
         // Chunked sequential reads and a backward seek into the lace must match the full read.
-        let (mut chunked_tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params, 0)]).unwrap();
+        let (mut chunked_tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params, 0)]).unwrap().unwrap();
         let mut chunked = Vec::new();
         for (start, frames) in [(0, 150), (150, 200), (350, 150)] {
             chunked.extend_from_slice(&decode(&mut chunked_tracks[0], start, frames)[0]);
@@ -6148,7 +6489,7 @@ mod tests {
         let file = ContainerFile::Matroska(Box::new(mkv));
 
         let open_with_overlap = || {
-            let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 2, params.clone(), 0)]).unwrap();
+            let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 2, params.clone(), 0)]).unwrap().unwrap();
             tracks[0].decoder_parts().1.audio_starts = AudioStarts::complete(vec![0, 512]);
             tracks
         };

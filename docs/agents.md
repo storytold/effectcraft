@@ -139,7 +139,10 @@ A failed checkpoint adds a warning to the tool reply; the edit remains in memory
 call retries. Use `save_project {path}` to a writable location before disconnecting if warned.
 
 Each server has its own folder under `<config directory>/EffectCraft Auto-Save/MCP/` (or
-`<custom Auto-Save folder>/MCP/`). The maximum-version setting applies within that folder.
+`<custom Auto-Save folder>/MCP/`). A session given `--automation-write-root` keeps it under
+`<first write root>/EffectCraft Auto-Save/MCP/` instead, so it writes nothing outside its roots;
+with only `--automation-read-root`, `--autosave` is refused. The maximum-version setting applies
+within that folder.
 `--autosave` enables these checkpoints regardless of the desktop's Auto-Save toggle and interval;
 it reads settings without writing desktop preferences, shortcuts or crash-recovery state.
 `EFFECTCRAFT_CONFIG_DIR` overrides the platform config directory. Session folders are retained
@@ -236,7 +239,7 @@ timeBase: "comp", value: 0}` writes a key at comp 15.3 s (layer 4.8 s), matching
 `prop.get {layer: "A", path: "transform/opacity", time: 15.3}`.
 
 Command params are checked against each command's `params` doc. An unknown key, such as
-`layer.select {"index": 2}`, returns an error that lists the accepted keys (here `layers, add, toggle`)
+`layer.select {"index": 2}`, returns an error that lists the accepted keys (here `layers, add, toggle, keepProperties`)
 instead of being ignored.
 
 A key a command reads as a whole number (a count, an index, a frame or a uid such as `prop`) takes `2` and `2.0`

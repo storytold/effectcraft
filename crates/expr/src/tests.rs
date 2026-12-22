@@ -6,7 +6,7 @@ mod fuzz;
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Keyframe, ShapePath, TextDoc, Value};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, Marker, MaskMode, Project, PropGroup, Solid};
+use effectcraft_project::{Comp, Expression, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Marker, MaskMode, Project, PropGroup, Solid};
 use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
@@ -564,7 +564,33 @@ fn linear_five_args_maps_and_clamps() {
     assert_close!(f.num("linear(time, 0, 2, 0, 100)", 1.0), 50.0);
     assert_close!(f.num("linear(time, 0, 2, 0, 100)", 5.0), 100.0);
     assert_close!(f.num("linear(time, 1, 2, 0, 100)", 0.0), 0.0);
-    assert_close!(f.num("linear(time, 2, 0, 0, 100)", 0.5), 75.0);
+    // Reversed times are the same range (After Effects, #5088): 0.5 is a quarter of 0..2.
+    assert_close!(f.num("linear(time, 2, 0, 0, 100)", 0.5), 25.0);
+}
+
+/// #5088: the interpolation functions order `tMin` and `tMax` before they blend, and equal times
+/// give `value1`, as in After Effects (the issue's values, checked there).
+#[test]
+fn interpolation_orders_reversed_times_and_equal_times_give_value1() {
+    let f = fx();
+    for (e, want) in [
+        ("linear(0.25, 1, 0, 10, 20)", 12.5),
+        ("linear(0.75, 1, 0, 10, 20)", 17.5),
+        ("linear(2, 1, 0, 10, 20)", 20.0),
+        ("linear(-1, 1, 0, 10, 20)", 10.0),
+        ("ease(0.25, 1, 0, 10, 20)", 11.5625),
+        ("easeIn(0.25, 1, 0, 10, 20)", 11.09375),
+        ("easeOut(0.25, 1, 0, 10, 20)", 12.96875),
+        ("linear(0, 0, 0, 10, 20)", 10.0),
+        ("linear(1, 0, 0, 10, 20)", 10.0),
+        ("linear(-1, 0, 0, 10, 20)", 10.0),
+    ] {
+        assert_close!(f.num(e, 0.0), want);
+    }
+    assert_eq!(f.pos("linear(0.25, 1, 0, [0, 0], [100, 40])", 0.0), [25.0, 10.0, 0.0]);
+    // Times given as strings are ordered as numbers, not as text ('2' sorts after '10').
+    assert_close!(f.num("linear(4, '2', '10', 0, 100)", 0.0), 25.0);
+    assert_close!(f.num("linear(4, '10', '2', 0, 100)", 0.0), 25.0);
 }
 
 #[test]
@@ -603,10 +629,10 @@ fn cubic_bezier_curves() {
     assert!(early < 25.0 && late > 75.0, "ease-in-out: {early}, {late}");
     // Control points on the diagonal are linear.
     assert_close!(f.num("bezier(0.3, 0, 1, 0, 100, [0, 0, 1, 1])", 0.0), 30.0);
-    // t is clamped to tMin..tMax; tMin == tMax behaves like the other helpers.
+    // t is clamped to tMin..tMax; tMin == tMax behaves like the other helpers (value1, #5088).
     assert_close!(f.num("bezier(-1, 0, 1, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 0.0);
     assert_close!(f.num("bezier(2, 0, 1, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 100.0);
-    assert_close!(f.num("bezier(5, 2, 2, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 100.0);
+    assert_close!(f.num("bezier(5, 2, 2, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 0.0);
 }
 
 #[test]
@@ -1095,6 +1121,65 @@ fn seed_random_timeless() {
     let b = f.num("seedRandom(5, true); random(100)", 3.7);
     assert_eq!(a, b);
     assert_ne!(a, f.num("seedRandom(6, true); random(100)", 0.1));
+}
+
+/// Each `seedRandom` call restarts the sequence: the same seed gives the same numbers again, in
+/// one evaluation, as in After Effects.
+#[test]
+fn seed_random_restarts_the_sequence() {
+    let f = fx();
+    assert_eq!(f.num("seedRandom(7, true); var a = random(); seedRandom(7, true); var b = random(); a - b", 0.0), 0.0);
+    assert_eq!(f.num("seedRandom(7, true); random(); var a = random(); seedRandom(7, true); random(); var b = random(); a - b", 0.0), 0.0);
+    assert_eq!(f.num("seedRandom(7, true); var a = gaussRandom(); seedRandom(7, true); var b = gaussRandom(); a - b", 0.0), 0.0);
+    assert_ne!(f.num("seedRandom(7, true); var a = random(); seedRandom(8, true); var b = random(); a - b", 0.0), 0.0);
+    // Without a restart the draws still differ.
+    assert_ne!(f.num("seedRandom(7, true); random() - random()", 0.0), 0.0);
+}
+
+/// `thisComp.shutterAngle` / `shutterPhase` read the composition's motion blur settings (they were
+/// undefined, so the expression result was not a number).
+#[test]
+fn comp_shutter_attributes() {
+    let mut f = fx();
+    {
+        let c = f.p.comp_mut(f.cid).unwrap();
+        c.shutter_angle = 90.0;
+        c.shutter_phase = -45.0;
+    }
+    assert_eq!(f.num("thisComp.shutterAngle", 0.0), 90.0);
+    assert_eq!(f.num("thisComp.shutterPhase", 0.0), -45.0);
+}
+
+/// `mask("Mask 1").invert` and `maskPath.createPath()`.
+#[test]
+fn mask_invert_and_create_path() {
+    let mut f = fx();
+    // A second, inverted mask on layer A (kept out of the shared fixture, which other tests count).
+    let mut inverted = group_push(&mut f.p, |ids| build::mask(ids, "Mask 2", ShapePath::rect([0.0, 0.0], 5.0, 5.0), MaskMode::Subtract, [0, 255, 0]));
+    if let GroupKind::Mask { inverted: flag, .. } = &mut inverted.kind {
+        *flag = true;
+    }
+    let a = f.a;
+    let layer = f.p.comp_mut(f.cid).and_then(|c| c.layers.iter_mut().find(|l| l.id == a)).unwrap();
+    layer.props.sub_mut("masks").unwrap().children.push(inverted.into());
+    assert_eq!(f.num("thisLayer.mask('Mask 1').invert ? 1 : 0", 0.0), 0.0);
+    assert_eq!(f.num("thisLayer.mask('Mask 2').invert ? 1 : 0", 0.0), 1.0);
+    // Only masks answer `invert`: an effect's own parameter keeps its name.
+    assert!(f.ev(f.a, ROT, "thisLayer.effect(1).invert", 0.0).is_err());
+    let path = "thisLayer.mask('Mask 1').maskPath.createPath([[0,0],[10,0],[10,10]], [], [], false)";
+    assert_eq!(f.num(&format!("{path}.points().length"), 0.0), 3.0);
+    assert_eq!(f.num(&format!("{path}.isClosed() ? 1 : 0"), 0.0), 0.0);
+    // With no arguments it is the default closed 100 by 100 square, on the method and the global alike.
+    for call in ["thisLayer.mask('Mask 1').maskPath.createPath()", "createPath()"] {
+        assert_eq!(f.num(&format!("{call}.points().length"), 0.0), 4.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.isClosed() ? 1 : 0"), 0.0), 1.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[1][0]"), 0.0), 100.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[1][1]"), 0.0), 0.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[2][0]"), 0.0), 100.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[2][1]"), 0.0), 100.0, "{call}");
+    }
+    // Explicit points, even none, are kept.
+    assert_eq!(f.num("createPath([]).points().length", 0.0), 0.0);
 }
 
 #[test]
@@ -2010,6 +2095,58 @@ fn time_to_frames_preserves_coercion_and_small_durations() {
     }
 }
 
+#[test]
+fn timecode_strings_round_like_time_to_frames() {
+    let f = fx();
+    // Same rule as timeToFrames: absolute times round toward negative infinity, durations away from zero.
+    for (expression, expected) in [
+        ("timeToTimecode(0.01, 24)", "0:00:00:00"),
+        ("timeToTimecode(0.01, 24, true)", "0:00:00:01"),
+        ("timeToTimecode(61.01, 30, true)", "0:01:01:01"),
+        ("timeToTimecode(-0.01, 24)", "-0:00:00:01"),
+        ("timeToTimecode(-0.01, 24, true)", "-0:00:00:01"),
+        ("timeToTimecode(-1e-10, 24)", "0:00:00:00"),
+        ("timeToCurrentFormat(0.01, 30, true)", "0:00:00:01"),
+        ("timeToCurrentFormat(1, 29.97, true)", "0:00:01:00"),
+        ("timeToTimecode(2, 29.97)", "0:00:01:29"),
+        ("timeToFeetAndFrames(0.01, 24, 16)", "0+00"),
+        ("timeToFeetAndFrames(0.01, 24, 16, true)", "0+01"),
+        ("timeToFeetAndFrames(-0.01, 24, 16)", "-0+01"),
+    ] {
+        assert_eq!(f.text(expression, 0.0), expected, "{expression}");
+    }
+}
+
+#[test]
+fn timecode_formatters_ignore_a_user_defined_time_to_frames() {
+    let f = fx();
+    // The runtime is reused, so each case puts the original back, even when the formatter throws.
+    for (call, expected) in [
+        ("timeToTimecode(0.01, 24, true)", "0:00:00:01"),
+        ("timeToTimecode(-0.01, 24)", "-0:00:00:01"),
+        ("timeToCurrentFormat(0.01, 30, true)", "0:00:00:01"),
+        ("timeToFeetAndFrames(0.01, 24, 16, true)", "0+01"),
+        ("timeToFeetAndFrames(-0.01, 24, 16)", "-0+01"),
+    ] {
+        let expression = format!(
+            "var saved = timeToFrames; timeToFrames = function () {{ return 7; }}; \
+             var out; try {{ out = {call}; }} finally {{ timeToFrames = saved; }} out"
+        );
+        assert_eq!(f.text(&expression, 0.0), expected, "{call}");
+    }
+    // The stand-in is gone again: timeToFrames is the built-in one.
+    assert_eq!(f.num("timeToFrames(0.05, 24, true)", 0.0), 2.0);
+}
+
+#[test]
+fn current_format_default_rate_is_the_exact_comp_rate() {
+    let mut f = fx();
+    f.p.comp_mut(f.cid).unwrap().frame_rate = FrameRate::FPS_29_97;
+    // One frame duration is one frame, not two (it would be with the rate rounded to 30).
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration, undefined, true)", 0.0), "0:00:00:01");
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration * 30, undefined, true)", 0.0), "0:00:01:00");
+}
+
 /// A layer is a property group too, as in After Effects: `thisLayer("transform")`, another
 /// layer's `("effects")("Slider Control")` or `(1)`, as the pick whip writes them with Compact
 /// English off (they failed: "not a callable function"). It is still a layer.
@@ -2103,8 +2240,10 @@ fn an_expression_cant_change_the_prelude_for_the_next() {
 }
 
 mod ae_layer_order;
+mod layer_param_call;
 mod line_endings;
 mod property_group;
+mod source_time;
 
 /// Layer A with an old-format CC Ball Action: Scatter Motion saved as `instabilityState`
 /// ("Instability State"), opened through the migration (#3197). Scatter Motion is 37 and keyed

@@ -335,7 +335,8 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
 }
 
 /// `effect.warning`: what Effect Controls warns about an effect (a custom OCIO config it can't
-/// read, or transforms it passes through), `null` when it renders as asked.
+/// read, or transforms it passes through; a Particle Playground grid drawn coarser than its
+/// Particles Across / Down), `null` when it renders as asked.
 fn warning(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "effect.warning";
     let (cid, lid, uid) = find_fx(s, p, cmd)?;

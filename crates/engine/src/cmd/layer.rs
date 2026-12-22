@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Layers",
             [],
             None,
-            "{layers: [id|@id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
+            "{layers: [id|@id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?, keepProperties? (selected property rows stay, except on a layer toggled off)}",
             has_comp,
             select
         ),

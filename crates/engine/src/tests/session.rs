@@ -573,6 +573,10 @@ fn time_navigation() {
     assert!(r["time"].as_f64().unwrap() > 0.0);
     s.execute("time.set", json!({"frame": 45})).unwrap();
     assert_eq!(s.execute("time.step", json!({"frames": 5})).unwrap()["frame"], 50);
+    // A step past the largest frame number lands on the last frame instead of overflowing.
+    let last = s.execute("time.end", json!({})).unwrap()["frame"].clone();
+    s.execute("time.set", json!({"frame": 10})).unwrap();
+    assert_eq!(s.execute("time.step", json!({"frames": i64::MAX})).unwrap()["frame"], last);
 }
 
 #[test]
@@ -685,7 +689,7 @@ fn params_docs_parse() {
 fn execute_checked_rejects_unknown_params() {
     let mut s = demo();
     let e = s.execute_checked("layer.select", json!({"index": 2})).unwrap_err().to_string();
-    assert!(e.contains("`index`") && e.contains("layers, add, toggle"), "{e}");
+    assert!(e.contains("`index`") && e.contains("layers, add, toggle, keepProperties"), "{e}");
     s.execute_checked("layer.select", json!({"layers": ["#2"]})).unwrap();
     assert_eq!(s.state.selected_layers.len(), 1);
     // Aliases and always-accepted keys.
