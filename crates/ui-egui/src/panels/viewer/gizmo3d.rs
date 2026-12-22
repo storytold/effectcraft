@@ -264,19 +264,28 @@ fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64)
     out
 }
 
+/// How 3D layer `l` is turned in its parent's space: its Orientation (or auto-orientation) and Rotations;
+/// a camera or light with a Point of Interest looks at it first, as `EvalCtx::local_matrix` has it.
+fn own_turn(ectx: &EvalCtx, l: &Layer) -> Option<Mat4> {
+    if l.is_camera() || l.is_light() {
+        return Some(three_d::camera::rig_rotation(ectx, l));
+    }
+    let [_, _, y] = rotation_frames(ectx, l)?;
+    Some(y * Mat4::rotate_z(ectx.f(l, l.transform()?, "rotation", 0.0)))
+}
+
 /// The unit vectors, in its parent's space, along 3D layer `l`'s own X, Y and Z axes whatever its
-/// Scale: its Orientation and Rotations, the other way where the axis' Scale is negative.
+/// Scale: as it is turned ([`own_turn`]), the other way where the axis' Scale is negative.
 pub(super) fn own_axes(ectx: &EvalCtx, l: &Layer) -> Option<[Vec3; 3]> {
     let tr = l.transform()?;
-    let [_, _, y] = rotation_frames(ectx, l)?;
-    let turned = y * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
+    let turned = own_turn(ectx, l)?;
     let way = ectx.v3(l, tr, "scale", [100.0; 3]).map(|s| if s < 0.0 { -1.0 } else { 1.0 });
     Some([vec3(way[0], 0.0, 0.0), vec3(0.0, way[1], 0.0), vec3(0.0, 0.0, way[2])].map(|u| turned.apply_vec(u)))
 }
 
-/// The frames the X, Y and Z Rotation of 3D layer `l` turn it in, in its parent's space: its
-/// Orientation (or auto-orientation), then that with X Rotation, then with X and Y Rotation, as
-/// `EvalCtx::local_matrix` composes them. Turning Rotation `k` turns the layer about axis `k` of
+/// The frames the X, Y and Z Rotation of 3D layer `l` (no camera or light: they have no rings) turn it
+/// in, in its parent's space: its Orientation (or auto-orientation), then that with X Rotation, then with
+/// X and Y Rotation, as `EvalCtx::local_matrix` composes them. Turning Rotation `k` turns the layer about axis `k` of
 /// frame `k`, whatever the other rotations are, and leaves that frame as it is.
 fn rotation_frames(ectx: &EvalCtx, l: &Layer) -> Option<[Mat4; 3]> {
     let tr = l.transform()?;

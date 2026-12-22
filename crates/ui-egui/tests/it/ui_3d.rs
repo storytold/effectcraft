@@ -1306,3 +1306,25 @@ fn a_z_arrow_leaves_a_selected_camera_the_view_looks_through() {
         settle(&mut h);
     }
 }
+
+/// With Axes: Object a selected two-node camera or light goes along its own Z axis, the way it looks at
+/// its Point of Interest, when another layer's Z arrow is dragged. Breaks if its aim is left out.
+#[test]
+fn a_z_arrow_moves_a_selected_camera_or_light_along_its_aim() {
+    for command in ["layer.newCamera", "layer.newLight"] {
+        let (mut h, solid) = gizmo_harness(200, 200);
+        let s = &mut h.state_mut().session;
+        let rig = s.execute(command, json!({"position": [820, 180, -500], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("view.3d.top", json!({})).unwrap();
+        s.execute("layer.select", json!({"layers": [solid, rig]})).unwrap();
+        settle(&mut h);
+        let (p0, r0) = (transform(&mut h, solid, "position"), transform(&mut h, rig, "position"));
+        let from = centre(&h, &format!("viewer.gizmo.{solid}.z"));
+        let way = (from - anchor(&h, solid)).normalized() * 40.0;
+        drag(&mut h, from, from + way);
+        let (d, r) = (moved_from(&mut h, solid, &p0), moved_from(&mut h, rig, &r0));
+        assert!(d[2] > 10.0 && d[..2] == [0.0; 2], "{command}: the solid goes along the world's Z, its own: {d:?}");
+        let along = d[2] * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((r[0] + along).abs() < 1e-3 && r[1].abs() < 1e-3 && (r[2] - along).abs() < 1e-3, "{command}: as far, toward its Point of Interest: {r:?}");
+    }
+}
