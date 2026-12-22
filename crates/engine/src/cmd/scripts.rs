@@ -297,12 +297,14 @@ pub(crate) fn run_named(s: &mut Session, name: &str) -> Result<Value> {
 
 /// The file of the installed script `name` (in [`SCRIPTS_DIR`]) when the settings store keeps
 /// its entries as files on disk; `None` for bundled scripts and for stores that keep them
-/// elsewhere (the web app's), whose scripts keep running by name.
+/// elsewhere (the web app's), whose scripts keep running by name. A path that is not valid UTF-8
+/// also runs by name: the runtime takes a string, and one with replaced characters would name a
+/// different file (or none), giving the script the wrong folder.
 fn installed_path(s: &Session, name: &str) -> Option<String> {
     let cfg = s.config.as_ref()?;
     let key = format!("{SCRIPTS_DIR}/{name}");
     cfg.read(&key)?;
-    Some(cfg.file_path(&key)?.to_string_lossy().into_owned())
+    cfg.file_path(&key)?.to_str().map(str::to_string)
 }
 
 /// The code a ScriptUI panel runs with: `this` is a dockable Panel titled after the script.
@@ -397,7 +399,8 @@ fn run_folder(s: &mut Session, dir: &str, quitting: bool) -> Value {
         let is_waiting = |r: &Result<Value>| r.as_ref().is_ok_and(|v| v.get("waiting").and_then(Value::as_bool) == Some(true));
         // In a settings folder on disk, the script runs as its file, so `#include`, `$.fileName`
         // and `$.evalFile` find the files beside it.
-        let path = s.config.as_ref().and_then(|c| c.dir()).map(|d| d.join(dir).join(&name).to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
+        // A path that is not valid UTF-8 runs by name: replaced characters would name another file.
+        let path = s.config.as_ref().and_then(|c| c.dir()).and_then(|d| d.join(dir).join(&name).to_str().map(str::to_string)).unwrap_or_else(|| name.clone());
         // Windows open before this script runs belong to other scripts, perhaps of the same name.
         let before: Vec<u32> = s.script_ui.windows.iter().map(|w| w.id).collect();
         let hosts_before = s.script_ui.task_hosts.clone();
