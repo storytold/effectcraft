@@ -2971,7 +2971,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         s.execute("layer.unprecompose", json!({"layers": layers, "dryRun": true})).unwrap()["warnings"].as_array().unwrap().clone()
     };
     let by_name = "thisComp.layer(\"A\").transform.opacity";
-    for text in [by_name, "thisComp .layer (\"A\").transform.opacity"] {
+    for text in [by_name, "thisComp .layer (\"A\").transform.opacity", "thisComp[ 'layer' ](\"A\").transform.opacity"] {
         // Alone it keeps its names.
         let (mut s, pre) = scene(text);
         assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
@@ -3011,6 +3011,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     for (call, why) in [
         ("comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
         ("comp('Main') .layer(1)", "refers to “Other”"),
+        ("comp('Main')[\"layer\"](1)", "refers to “Other”"),
         ("comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(1 + 0)", "picks a layer by a computed value"),
         ("var c = comp(\"Main\"); c.layer(1)", "refers to “Other”"),

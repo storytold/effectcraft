@@ -571,9 +571,14 @@ fn ends_in_word(text: &str, word: &str) -> bool {
 fn layer_calls(text: &str) -> Vec<(On<'_>, LayerArg<'_>)> {
     text.match_indices("layer")
         .filter_map(|(at, word)| {
-            let rest = text.get(at + word.len()..).unwrap_or("").trim_start().strip_prefix('(')?.trim_start();
-            let before = text.get(..at).unwrap_or("");
-            let on = match before.trim_end().strip_suffix('.').map(str::trim_end) {
+            let (before, after) = (text.get(..at).unwrap_or(""), text.get(at + word.len()..).unwrap_or(""));
+            // `thisComp["layer"](…)` is the same call.
+            let member = ['"', '\'']
+                .into_iter()
+                .find_map(|q| Some((before.strip_suffix(q)?.trim_end().strip_suffix('[')?, after.strip_prefix(q)?.trim_start().strip_prefix(']')?)));
+            let owner = member.map(|(owner, _)| owner).or_else(|| before.trim_end().strip_suffix('.')).map(str::trim_end);
+            let rest = member.map_or(after, |(_, rest)| rest).trim_start().strip_prefix('(')?.trim_start();
+            let on = match owner {
                 Some(owner) if ends_in_word(owner, "thisComp") => On::Own,
                 Some(owner) => On::Comp(called_comp(owner)),
                 // Another word's end (`player(…)`) is no such call.
