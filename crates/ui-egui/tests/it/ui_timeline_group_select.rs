@@ -129,11 +129,12 @@ fn shift_click_selects_the_shape_items_between() {
     click(&mut h, items[3], Modifiers::SHIFT);
     assert_eq!(picked(&h), [3], "Shift-click with nothing selected beside the item adds it alone");
     // One selected inside another item is not beside it.
-    let inner = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find_group(items[0]).unwrap().groups().next().unwrap().uid;
+    let inside = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find_group(items[0]).unwrap().sub("contents").unwrap();
+    let inner = inside.groups().next().unwrap().uid;
     h.state_mut().ui.timeline.open_groups.insert(items[0]);
     h.run_steps(3);
-    h.state_mut().session.state.selected_props = vec![(LayerId(layer), inner)];
-    h.step();
+    click(&mut h, inner, Modifiers::NONE);
+    assert_eq!(h.state().session.state.selected_props, [(LayerId(layer), inner)], "it has a row");
     click(&mut h, items[3], Modifiers::SHIFT);
     assert_eq!(h.state().session.state.selected_props, [(LayerId(layer), inner), (LayerId(layer), items[3])], "nothing between is added");
 
