@@ -84,8 +84,8 @@ fn rows(app: &mut EffectcraftApp) -> Arc<[Row]> {
 
 /// Open the window when it is due and nothing is in its way: its project's footage check or a search for the files
 /// still running, another dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its
-/// answer), or a mouse button held down, whose drag a dialog would cut off. A window whose project was replaced closes
-/// without a word.
+/// answer), a mouse button held down, whose drag a dialog would cut off, or text being typed, which a dialog would end
+/// half typed. A window whose project was replaced closes without a word.
 pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let seen = (app.session.script_ui.project_epoch, app.session.script_ui.opened_epoch);
     let state = &mut app.dialog_state.missing_footage;
@@ -105,11 +105,15 @@ pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
         || super::precomp::modal_open(app)
         || app.file_dialogs.any()
         || app.session.tasks.iter().any(|t| t.kind == "footageCheck" || t.kind == "relink")
+        // The pass that ends the typing gets past this: no repaint is needed.
+        || app.session.state.text_edit.is_some()
+        || ctx.text_edit_focused()
     {
         return;
     }
-    if ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
-        // The release may be the last event for a while.
+    // An Escape that ended the typing would dismiss the window in the same pass.
+    if ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.key_pressed(egui::Key::Escape)) {
+        // The release or the key may be the last event for a while.
         ctx.request_repaint();
         return;
     }

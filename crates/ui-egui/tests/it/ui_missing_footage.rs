@@ -414,6 +414,65 @@ fn the_window_does_not_cut_off_a_running_drag() {
     assert!(h.state().session.history.merge_key.is_none(), "the drag ended: the next one is an undo step of its own");
 }
 
+fn type_text(h: &mut Harness<'_, EffectcraftApp>, text: &str) {
+    h.input_mut().events.push(Event::Text(text.into()));
+    h.run_steps(2);
+}
+
+/// The check can end while a name is being typed: the window waits until the field is left, so the name is neither
+/// cut short nor committed half typed.
+#[test]
+fn the_window_does_not_cut_off_a_name_being_typed() {
+    let (_dir, path) = unplugged();
+    let disk = Disk::new(true);
+    let mut h = open_on(&path, &disk);
+    let item = h.state().session.project.items.values().find(|i| i.name == "Main").unwrap().id;
+    let name = |h: &Harness<'_, EffectcraftApp>| h.state().session.project.item(item).unwrap().name.clone();
+    let field = format!("project.item.{}.nameEdit", item.0);
+    h.state_mut().session.execute("project.select", json!({"items": [item.0]})).unwrap();
+    effectcraft_ui_egui::panels::project::begin_rename(h.state(), &h.ctx);
+    h.run_steps(3);
+    type_text(&mut h, "Back");
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1);
+    assert_eq!(name(&h), "Main", "the half-typed name is not committed");
+    assert!(!showing(&h), "no window while the name is typed");
+    assert!(h.state().auto.find(&field).is_some(), "the field is still open");
+    type_text(&mut h, "ground");
+    h.key_press(Key::Enter);
+    assert!(wait_for(&mut h, 10, showing), "typed: the window opens");
+    assert_eq!(name(&h), "Background");
+}
+
+/// The same for text typed in the viewer. The Escape that ends it does not dismiss the window as well.
+#[test]
+fn the_window_does_not_cut_off_text_typed_in_the_viewer() {
+    let (_dir, path) = unplugged();
+    let disk = Disk::new(true);
+    let mut h = open_on(&path, &disk);
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(2);
+    click(&mut h, "viewer.comp");
+    let layer = h.state().session.state.text_edit.as_ref().expect("setup: the click starts a text").layer;
+    let text = |h: &Harness<'_, EffectcraftApp>| effectcraft_engine::commands::text_edit::layer_doc(&h.state().session, layer).unwrap().text;
+    type_text(&mut h, "Back");
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1);
+    assert!(!showing(&h), "no window while the text is typed");
+    type_text(&mut h, "ground");
+    assert_eq!(text(&h), "Background");
+    h.key_press(Key::Escape);
+    assert!(wait_for(&mut h, 10, showing), "typed: the window opens");
+    assert!(h.state().session.state.text_edit.is_none(), "Escape ended the edit");
+    h.run_steps(5);
+    assert!(showing(&h), "and only the edit");
+    assert_eq!(text(&h), "Background");
+}
+
 /// Where no check runs on open (the web app), nothing looks for the files: a project saved with an item missing opens
 /// without the window.
 #[test]
