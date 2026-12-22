@@ -715,7 +715,7 @@ fn log_dropdown(app: &mut EffectcraftApp, ui: &mut egui::Ui, row: &ItemRow, it: 
     let ld = Rect::from_min_size(pos2(r.max.x - 190.0, r.min.y + 3.0), vec2(150.0, ROW_H - 6.0));
     lp.text(pos2(ld.min.x - 6.0, r.center().y), Align2::RIGHT_CENTER, tr("Log:"), Tokens::ui(11.5), t.text_dim);
     let lid = egui::Id::unique(("rq-log", it.id));
-    let log_resp = widgets::dropdown(ui, ld, it.log.label(), &t, lid);
+    let log_resp = widgets::dropdown(ui, ld, it.log.label(), &t, lid, lid);
     a11y::combo_box(&log_resp, tr("Log:").trim_end_matches(':'), it.log.label(), !rendering);
     if log_resp.clicked() && !rendering {
         widgets::open_popup(ui, lid);
@@ -764,7 +764,7 @@ fn output_to(
     lp.text(pos2(ox, r.center().y), Align2::LEFT_CENTER, tr("Output To:"), Tokens::ui(11.5), t.text_dim);
     let odd = Rect::from_min_size(pos2(ox + 62.0, r.min.y + 3.0), vec2(22.0, ROW_H - 6.0));
     let oid = egui::Id::unique(("rq-out", it.id));
-    let out_resp = widgets::dropdown(ui, odd, "", &t, oid);
+    let out_resp = widgets::dropdown(ui, odd, "", &t, oid, oid);
     a11y::combo_box(
         &out_resp,
         tr("Output To:").trim_end_matches(':'),
@@ -1142,7 +1142,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let dd = Rect::from_min_size(pos2(ix + 70.0, r.min.y + 3.0), vec2(220.0, ROW_H - 6.0));
             let did = egui::Id::unique(("rq-dd", it.id, sub));
             let shown: String = if summary.chars().count() > 31 { summary.chars().take(30).chain(std::iter::once('…')).collect() } else { summary.clone() };
-            let dd_resp = widgets::dropdown(ui, dd, &shown, &t, did);
+            let dd_resp = widgets::dropdown(ui, dd, &shown, &t, did, did);
             a11y::combo_box(&dd_resp, label.trim_end_matches(':'), &summary, !rendering);
             if dd_resp.clicked() && !rendering {
                 widgets::open_popup(ui, did);

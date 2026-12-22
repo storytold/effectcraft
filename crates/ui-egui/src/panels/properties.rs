@@ -406,7 +406,7 @@ fn text_section(
     y += 28.0;
     let sr = Rect::from_min_size(pos2(x0, y), vec2(w, 22.0));
     let spop = egui::Id::unique("props-style-pop");
-    if widgets::dropdown(ui, sr, &doc.style, &t, egui::Id::unique("props-style")).clicked() {
+    if widgets::dropdown(ui, sr, &doc.style, &t, egui::Id::unique("props-style"), spop).clicked() {
         widgets::open_popup(ui, spop);
     }
     app.auto.add("properties.text.style", sr, "Font style");

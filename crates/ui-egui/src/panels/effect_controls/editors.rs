@@ -189,7 +189,7 @@ fn channel_popup(
     p.text(pos2(x, cy), Align2::LEFT_CENTER, crate::i18n::tr("Channel:"), Tokens::ui(12.0), t.text_dim);
     let dr = Rect::from_min_size(pos2(x + 58.0, cy - 9.0), vec2(80.0, 18.0));
     let pop = id.with("pop");
-    if widgets::dropdown(ui, dr, names.get(cur).copied().unwrap_or(""), &t, id).clicked() {
+    if widgets::dropdown(ui, dr, names.get(cur).copied().unwrap_or(""), &t, id, pop).clicked() {
         widgets::open_popup(ui, pop);
     }
     app.auto.add(auto, dr, "Channel");
@@ -234,7 +234,7 @@ pub(super) fn curves_editor(
     }
     let pencil = app.ui.fx_curve_pencil.contains(&euid);
     let mr = Rect::from_min_size(pos2(x0 + 146.0, cy - 9.0), vec2(56.0, 18.0));
-    if widgets::dropdown(ui, mr, if pencil { "Pencil" } else { "Bezier" }, &t, egui::Id::unique(("ec-cmode", euid))).clicked() {
+    if widgets::dropdown(ui, mr, if pencil { "Pencil" } else { "Bezier" }, &t, egui::Id::unique(("ec-cmode", euid)), None).clicked() {
         if pencil {
             app.ui.fx_curve_pencil.remove(&euid);
         } else {

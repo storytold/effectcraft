@@ -130,7 +130,8 @@ fn tab_reaches_every_control_of_a_row() {
 }
 
 /// #5278: a drop-down says it is expanded while its list is open, and only then: the Render
-/// Queue's, which are named, and one that is only a `widgets::dropdown` (the Tracker's).
+/// Queue's, which are named, and two that are only a `widgets::dropdown`: the Tracker's, and the
+/// viewer's, whose list has an id of its own.
 #[test]
 fn drop_downs_say_whether_their_list_is_open() {
     let mut h = harness();
@@ -148,9 +149,12 @@ fn drop_downs_say_whether_their_list_is_open() {
     h.state_mut().show_panel(PanelKind::Tracker);
     h.run_steps(4);
     let open = |h: &Harness<'_, EffectcraftApp>| h.get_all_by_role(Role::ComboBox).filter(|n| n.accesskit_node().data().is_expanded() == Some(true)).count();
-    assert_eq!(open(&h), 0);
-    click(&mut h, "tracker.motionSource");
-    assert_eq!(open(&h), 1, "the Tracker's Motion Source");
+    for control in ["tracker.motionSource", "viewer.resolution"] {
+        assert_eq!(open(&h), 0, "{control}, closed");
+        click(&mut h, control);
+        assert_eq!(open(&h), 1, "{control}, open");
+        key(&mut h, Key::Escape, Modifiers::NONE);
+    }
 }
 
 #[test]

@@ -177,7 +177,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let dd = Rect::from_min_size(pos2(field_x, y), vec2(field_w, 20.0));
     let name = source.and_then(|s| srcs.iter().find(|(l, _)| *l == s)).map(|(_, n)| n.clone()).unwrap_or_else(|| "None".into());
     let did = egui::Id::unique("tracker-source-dd");
-    if widgets::dropdown(ui, dd, &name, &t, did).clicked() {
+    if widgets::dropdown(ui, dd, &name, &t, did, did).clicked() {
         widgets::open_popup(ui, did);
     }
     app.auto.add("tracker.motionSource", dd, "Motion Source");
@@ -201,7 +201,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let dd = Rect::from_min_size(pos2(field_x, y), vec2(field_w, 20.0));
     let cname = cur.and_then(|(_, u)| trackers.iter().find(|(g, _)| *g == u)).map(|(_, n)| n.clone()).unwrap_or_else(|| "None".into());
     let did = egui::Id::unique("tracker-current-dd");
-    if widgets::dropdown(ui, dd, &cname, &t, did).clicked() && !trackers.is_empty() {
+    if widgets::dropdown(ui, dd, &cname, &t, did, did).clicked() && !trackers.is_empty() {
         widgets::open_popup(ui, did);
     }
     app.auto.add("tracker.currentTrack", dd, "Current Track");
@@ -231,7 +231,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let dd = Rect::from_min_size(pos2(field_x, y), vec2(field_w, 20.0));
     let kind = settings.as_ref().map(|s| s.kind).unwrap_or_default();
     let did = egui::Id::unique("tracker-type-dd");
-    if widgets::dropdown(ui, dd, if enabled { kind.label() } else { "" }, &t, did).clicked() && enabled {
+    if widgets::dropdown(ui, dd, if enabled { kind.label() } else { "" }, &t, did, did).clicked() && enabled {
         widgets::open_popup(ui, did);
     }
     app.auto.add("tracker.trackType", dd, "Track Type");
@@ -380,7 +380,7 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
     let method = app.session.state.mask_track_method;
     let dd = Rect::from_min_size(pos2(field_x, y), vec2(field_w, 20.0));
     let did = egui::Id::unique("tracker-mask-method-dd");
-    if widgets::dropdown(ui, dd, method.label(), &t, did).clicked() {
+    if widgets::dropdown(ui, dd, method.label(), &t, did, did).clicked() {
         widgets::open_popup(ui, did);
     }
     app.auto.add("tracker.mask.method", dd, "Method");

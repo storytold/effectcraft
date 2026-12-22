@@ -1444,7 +1444,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let id = egui::Id::unique("project-status");
     let pop = id.with("popup");
     let status = app.ui.project_status;
-    let response = widgets::dropdown_tip(ui, filter, crate::i18n::tr(status.label()), Some(crate::i18n::tr("Filter by footage status")), &t, id);
+    let response = widgets::dropdown_tip(ui, filter, crate::i18n::tr(status.label()), Some(crate::i18n::tr("Filter by footage status")), &t, id, pop);
     app.auto.add("project.status", filter, status.label());
     if response.clicked() {
         widgets::open_popup(ui, pop);

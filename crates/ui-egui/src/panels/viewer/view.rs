@@ -367,7 +367,7 @@ fn pane_selector(
     let r = selector_rect(area);
     let pane = pos + 1;
     let pid = selector_id(pos);
-    let response = widgets::dropdown(ui, r, &super::pane_view_label(views, comp, pos), &t, pid);
+    let response = widgets::dropdown(ui, r, &super::pane_view_label(views, comp, pos), &t, pid, pid);
     if response.clicked() {
         let open = widgets::popup_is_open(ui, pid);
         ui.data_mut(|d| d.insert_temp(pid.with("open"), !open));

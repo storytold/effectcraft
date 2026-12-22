@@ -23,7 +23,7 @@ fn label(p: &egui::Painter, x: f32, y: f32, s: &str, t: &Tokens) {
 fn choice(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, auto: &str, options: &[&str], cur: usize) -> Option<usize> {
     let t = app.tokens;
     let id = egui::Id::unique(("animtool-dd", auto));
-    if widgets::dropdown(ui, r, options.get(cur).copied().unwrap_or(""), &t, id).clicked() {
+    if widgets::dropdown(ui, r, options.get(cur).copied().unwrap_or(""), &t, id, id).clicked() {
         widgets::open_popup(ui, id);
     }
     app.auto.add(auto, r, options.get(cur).copied().unwrap_or(""));
