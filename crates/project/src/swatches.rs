@@ -343,18 +343,16 @@ pub struct Synced {
     comps: Vec<(ItemId, std::sync::Arc<crate::Comp>)>,
 }
 
-/// [`sync`] for an edit. Gives what [`Synced::resync`] needs, or `None` when the edited project
-/// has no swatch to link to (the first pass has then unlinked everything).
-///
-/// When neither `before` nor `p` has swatches, only the comps the edit changed are looked at: a
-/// link there can only have come in pasted (a layer or effect copied before its palette was
-/// deleted), and it is dropped, keeping the colour. Solids can't gain a link without a swatch.
+/// [`sync`] for an edit, which does nothing when neither `before` nor `p` has swatches: links to
+/// swatches that aren't there are dropped when a file is read ([`repair`]) or a copy is pasted
+/// ([`unlink_missing`]), and an import relinks them, so none are left to fix. Gives what
+/// [`Synced::resync`] needs, or `None` when the edited project has no swatch to link to (the
+/// first pass has then unlinked everything).
 ///
 /// Call it before the Essential Properties follow their comps, whose copies of a linked colour
 /// (the control's targets) the second pass has to check, so `resync` after them.
 pub fn sync_edit(before: &Project, p: &mut Project) -> Option<Synced> {
     if before.swatches.is_empty() && p.swatches.is_empty() {
-        sync_properties(before, p, false, &HashMap::new());
         return None;
     }
     let table_changed = p.swatches != before.swatches || p.settings.working_space != before.settings.working_space;
@@ -692,6 +690,17 @@ pub fn relink<'a>(items: impl Iterator<Item = &'a mut crate::Item>, map: &HashMa
 /// group read from outside it (a preset) must not link to whatever swatch has that id here.
 pub fn unlink_group(group: &mut crate::PropGroup) {
     group.walk_mut(&mut |pr| pr.swatch = None);
+}
+
+/// Drop the links in `group` to swatches `swatches` doesn't have, keeping the colours. A copy
+/// pasted after its swatch was deleted must not link to a swatch that is gone. Links to the
+/// swatches the project has stay.
+pub fn unlink_missing(swatches: &Swatches, group: &mut crate::PropGroup) {
+    group.walk_mut(&mut |pr| {
+        if pr.swatch.is_some_and(|id| swatches.get(id).is_none()) {
+            pr.swatch = None;
+        }
+    });
 }
 
 /// The swatches the `items` of `project` link to (the properties of its comps, and solids among

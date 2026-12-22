@@ -323,7 +323,11 @@ pub(crate) fn cut_rows(s: &mut Session, kind: &str, rows: &[(LayerId, Uid)]) -> 
 /// copies are selected.
 pub(crate) fn paste_contents(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.paste";
-    let clip = s.state.contents_clipboard.clone();
+    let mut clip = s.state.contents_clipboard.clone();
+    // A shape item copied before its swatch was deleted keeps its colour but not the link (#3362).
+    for g in &mut clip {
+        effectcraft_project::swatches::unlink_missing(&s.project.swatches, g);
+    }
     let (cid, ids) = layers_p(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let targets: Vec<LayerId> =

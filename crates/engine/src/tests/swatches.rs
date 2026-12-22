@@ -780,6 +780,53 @@ fn a_copied_effect_pasted_after_its_palette_is_deleted_is_not_linked() {
 }
 
 #[test]
+fn a_copied_layer_pasted_after_its_palette_is_deleted_is_not_linked() {
+    let (mut s, _, l) = setup();
+    let navy = run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}))["id"].as_u64().unwrap();
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    run(&mut s, "edit.copy", json!({"layers": [l]}));
+    let kept = run(&mut s, "edit.paste", json!({}))[0].as_u64().unwrap();
+    assert_eq!(fill(&s, kept).swatch, Some(navy), "a copy pasted while Navy is there stays linked");
+    run(&mut s, "swatch.deletePalette", json!({"palette": "Palette"}));
+    assert!(s.project.swatches.is_empty());
+    let pasted = run(&mut s, "edit.paste", json!({}))[0].as_u64().unwrap();
+    assert_eq!(fill(&s, pasted).swatch, None, "no link to a swatch that is gone");
+    assert!(close(rgb(stored(&s, pasted)), NAVY), "the colour stays the copied one");
+}
+
+/// The uid of shape layer `l`'s top item, and its first colour property.
+fn shape_fill(s: &Session, l: u64) -> (u64, effectcraft_project::Property) {
+    let item = s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("contents").unwrap().groups().next().unwrap();
+    let mut colour = None;
+    item.walk("", &mut |_, pr| {
+        if colour.is_none() && matches!(pr.value, effectcraft_project::Value::Color(_)) {
+            colour = Some(pr.clone());
+        }
+    });
+    (item.uid, colour.unwrap())
+}
+
+#[test]
+fn a_copied_shape_item_pasted_after_its_palette_is_deleted_is_not_linked() {
+    let (mut s, _, _) = setup();
+    let a = run(&mut s, "layer.newShape", json!({"kind": "rect"}))["layer"].as_u64().unwrap();
+    let b = run(&mut s, "layer.newShape", json!({"kind": "rect", "name": "B"}))["layer"].as_u64().unwrap();
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    let (rect, colour) = shape_fill(&s, a);
+    run(&mut s, "swatch.link", json!({"layer": a, "prop": colour.uid, "swatch": "Navy"}));
+    run(&mut s, "prop.select", json!({"layer": a, "prop": rect}));
+    assert_eq!(run(&mut s, "edit.copy", json!({}))["contents"], json!(1));
+    run(&mut s, "swatch.deletePalette", json!({"palette": "Palette"}));
+    assert!(s.project.swatches.is_empty());
+    run(&mut s, "layer.select", json!({"layers": [b]}));
+    run(&mut s, "edit.paste", json!({}));
+    let (_, pr) = shape_fill(&s, b);
+    assert_eq!(pr.swatch, None, "no link to a swatch that is gone");
+    let effectcraft_project::Value::Color(c) = pr.value else { panic!("not a colour: {:?}", pr.value) };
+    assert!(close(rgb(c), NAVY), "the colour stays the copied one: {c:?}");
+}
+
+#[test]
 fn reverting_keeps_copied_links_to_the_swatches_the_project_still_has() {
     let (mut s, _, l) = setup();
     let navy = run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}))["id"].as_u64().unwrap();
