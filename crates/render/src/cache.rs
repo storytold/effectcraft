@@ -294,7 +294,7 @@ impl LayerCache {
                 let (buf, mut files) = store.get_layer(layer_disk_key(key), id.as_deref())?;
                 files.note_since(since);
                 let files = Arc::new(files);
-                Some(self.insert_mem(key, buf, files, Some(read.elapsed())))
+                Some(self.insert_mem(key, buf, files, Some(read.elapsed()), &|| true))
             }
         }
     }
@@ -314,6 +314,13 @@ impl LayerCache {
     /// memory. A list that doesn't say counts as made before every drop. A buffer made of values
     /// its key doesn't capture ([`ReadFiles::is_unkeyed`]) stays in memory.
     pub fn insert(&self, key: u64, buf: Arc<Buf>, files: Arc<ReadFiles>) -> (Arc<Buf>, Arc<ReadFiles>) {
+        self.insert_while(key, buf, files, &|| true)
+    }
+
+    /// [`LayerCache::insert`] for a render that can be called off, as its project closes: the
+    /// buffer stays in memory only if it is still `wanted`, asked with the cache locked. Closing
+    /// clears the cache after that, so it clears what was kept before, and nothing is kept later.
+    pub(crate) fn insert_while(&self, key: u64, buf: Arc<Buf>, files: Arc<ReadFiles>, wanted: &dyn Fn() -> bool) -> (Arc<Buf>, Arc<ReadFiles>) {
         if self.gated() {
             return (buf, files);
         }
@@ -338,7 +345,7 @@ impl LayerCache {
                 store.put_layer(layer_disk_key(key), &buf, &entry, since);
             }
         }
-        self.insert_mem(key, buf, files, started.map(|t| t.elapsed()))
+        self.insert_mem(key, buf, files, started.map(|t| t.elapsed()), wanted)
     }
 
     /// The buffer kept in memory under `key` with its files, if it is not made of a file dropped
@@ -390,18 +397,25 @@ impl LayerCache {
         self.persistent().map(|s| s.drop_generation())
     }
 
-    /// See [`LayerCache::insert`]: the buffer kept under `key` and its files (`buf` and `files`,
-    /// unless one was kept first or `buf` is too large to keep).
+    /// See [`LayerCache::insert_while`]: the buffer kept under `key` and its files (`buf` and
+    /// `files`, unless one was kept first, or `buf` is too large to keep or no longer `wanted`).
     /// `took`: what making it took (`None`: not timed; a typical cost is assumed,
     /// [`crate::memory::DEFAULT_LAYER_US_PER_MB`]).
-    fn insert_mem(&self, key: u64, buf: Arc<Buf>, files: Arc<ReadFiles>, took: Option<std::time::Duration>) -> (Arc<Buf>, Arc<ReadFiles>) {
+    fn insert_mem(
+        &self,
+        key: u64,
+        buf: Arc<Buf>,
+        files: Arc<ReadFiles>,
+        took: Option<std::time::Duration>,
+        wanted: &dyn Fn() -> bool,
+    ) -> (Arc<Buf>, Arc<ReadFiles>) {
         let bytes = buf.img.data.len() * std::mem::size_of::<effectcraft_raster::Px>();
         let cost_us = took.map_or_else(
             || crate::memory::default_cost(bytes, crate::memory::DEFAULT_LAYER_US_PER_MB),
             |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
         );
         let Ok(mut g) = self.inner.lock() else { return (buf, files) };
-        if bytes > g.budget / 4 {
+        if bytes > g.budget / 4 || !wanted() {
             return (buf, files);
         }
         g.clock += 1;
@@ -464,6 +478,11 @@ impl LayerCache {
 
     pub fn stats(&self) -> CacheStats {
         self.inner.lock().map(|g| CacheStats { entries: g.map.len(), bytes: g.bytes, hits: g.hits, misses: g.misses }).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.inner.try_lock().is_err()
     }
 }
 
@@ -1151,7 +1170,7 @@ mod shared_insert_tests {
                     let mut img = Image::new(4, 4);
                     img.set(0, 0, [key as f32, 0.0, 0.0, 1.0]);
                     let buf = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
-                    cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(20)))
+                    cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(20)), &|| true)
                 });
                 assert_eq!(buf.img.data[0][0], key as f32);
                 assert!(cache.stats().bytes <= cache.budget());
@@ -1174,7 +1193,7 @@ mod shared_insert_tests {
         let put = |key, micros| {
             assert!(cache.get(key).is_none());
             let buf = Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 });
-            cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(micros)));
+            cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(micros)), &|| true);
         };
         // Overflow to three entries. A refill of 1 signals a scan.
         for key in 1..=5 {

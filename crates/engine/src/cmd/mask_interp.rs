@@ -191,7 +191,7 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let work = MaskWork {
         project: s.project.clone(),
-        footage: s.footage.clone(),
+        footage: s.footage_while_open(),
         expr: s.expr.clone(),
         cache: s.layer_cache.clone(),
         comp: cid,

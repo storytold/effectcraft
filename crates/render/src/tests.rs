@@ -765,6 +765,29 @@ fn a_called_off_render_keeps_nothing_in_the_layer_cache() {
     assert!(cache.stats().entries > 0, "a render that runs to the end keeps its layers");
 }
 
+/// A project can close, which calls its renders off and then empties the layer cache, up to the
+/// moment that a layer is kept.
+#[test]
+fn a_render_called_off_at_the_last_moment_keeps_no_layer() {
+    /// Called off once the cache is locked.
+    struct Closing<'a>(&'a crate::LayerCache);
+    impl crate::FootageSource for Closing<'_> {
+        fn frame(&self, _: ItemId, _: &effectcraft_project::Footage, _: Tick) -> Option<std::sync::Arc<crate::Image>> {
+            None
+        }
+        fn called_off(&self) -> bool {
+            self.0.is_locked()
+        }
+    }
+    let (p, cid) = cache_scene();
+    let cache = crate::LayerCache::default();
+    let closing = Closing(&cache);
+    let mut r = crate::Renderer::new(&p, &closing, crate::RenderOpts::default());
+    r.cache = Some(&cache);
+    r.comp_frame(cid, Tick::from_seconds_f64(0.5));
+    assert_eq!(cache.stats().entries, 0);
+}
+
 /// [`add_effect`] for a 200×100 layer.
 fn add_effect_200(p: &mut Project, l: &mut effectcraft_project::Layer, id: &str, vals: &[(&str, Value)]) {
     add_effect(p, l, id, [200.0, 100.0], vals);
