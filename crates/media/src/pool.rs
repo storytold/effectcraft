@@ -128,8 +128,9 @@ struct Entry {
 /// silent from then on (#324); version 3 files were written from movies the pool now refuses when
 /// they open (Dolby Vision profile 5), whose sound they went on playing. A file is written only
 /// from a source the pool opened, and so admitted, from the file it is named after: a build that
-/// refuses more sources bumps this again.
-const CONFORM_VERSION: u32 = 4;
+/// refuses more sources bumps this again. Version 4 files downmixed AAC configuration 7’s
+/// outside front pair at the surround gain.
+const CONFORM_VERSION: u32 = 5;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
@@ -3087,7 +3088,7 @@ mod tests {
         let conformed = dir.path().join("conformed");
         let (rate, frames) = (48_000, 1024);
 
-        // An earlier session admits the movie and conforms its sound (version 4).
+        // An earlier session admits the movie and conforms its sound (current version).
         let earlier = MediaPool::new();
         earlier.set_conform_folder(Some(conformed.clone()));
         assert!(earlier.audio_samples(&footage, Tick::ZERO, frames, rate).iter().any(|v| *v != 0.0), "the movie plays");
