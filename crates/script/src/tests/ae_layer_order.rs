@@ -106,16 +106,21 @@ fn an_unused_time_remap_is_a_property() {
         var inner = app.project.items.addComp("I", 200, 200, 1, 2, 30);
         var l = c.layers.add(inner);
         function read(p) { return [p.propertyType === PropertyType.PROPERTY, p.propertyIndex, p.matchName, p.propertyValueType === PropertyValueType.OneD]; }
-        function refused(f) { try { f(); return false; } catch (e) { return true; } }
-        var off = l.property(2), before = read(off);
+        function refusedWhileOff(f) { try { f(); return false; } catch (e) { return String(e).indexOf("while it is off") >= 0; } }
+        var off = l.property(2), before = read(off), position = l.transform.position;
         var rest = [off.numKeys, off.value, off.isTimeVarying, off.canSetExpression, off.selected, off.parentProperty.name,
-          refused(function () { off.setValue(1); }), refused(function () { off.setValueAtTime(0, 1); }), refused(function () { off.expression = "1"; })];
+          refusedWhileOff(function () { off.setValue(1); }),
+          refusedWhileOff(function () { off.setValueAtTime(0, 1); }),
+          refusedWhileOff(function () { off.expression = "1"; }),
+          refusedWhileOff(function () { off.selected = true; }),
+          refusedWhileOff(function () { off.dimensionsSeparated = true; }),
+          l.selectedProperties.length, position.dimensionsSeparated];
         l.timeRemapEnabled = true;
         [before, read(l.property("ADBE Time Remapping")), l.property(2).numKeys > 0, rest]
         "#,
     );
     let read = json!([true, 2, "ADBE Time Remapping", true]);
-    assert_eq!(o.result, json!([read, read, true, [0, 0, false, false, false, "I", true, true, true]]));
+    assert_eq!(o.result, json!([read, read, true, [0, 0, false, false, false, "I", true, true, true, true, true, 0, false]]));
 }
 
 #[test]
