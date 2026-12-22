@@ -585,6 +585,19 @@ fn a_muted_end_of_a_run_of_roving_keys_is_left_out() {
     let muted = evaluate(&keys, s(0.3), true);
     assert_eq!(bits(muted.clone()), bits(evaluate(&active, s(0.3), true)));
     assert_ne!(bits(muted), bits(unmuted), "the far end shapes the first segment");
+    // So does the key before a run: an auto-Bezier start reads its speed from there. (A strong ease, as
+    // the eases stored in the roving keys can't stand in for it.)
+    let mut run: Vec<Keyframe> = [0.0, 300.0, 400.0].iter().enumerate().map(|(i, x)| Keyframe::new(s(i as f64), Value::Vec2([*x, 0.0])).eased()).collect();
+    run[0].out_ease = vec![Ease { speed: 0.0, influence: 0.95 }];
+    run[2].in_ease = run[0].out_ease.clone();
+    run[1].roving = true;
+    retime_roving(&mut run, true);
+    run[0].auto_bezier = true;
+    let mut full = vec![Keyframe::new(s(-1.0), Value::Vec2([-50.0, 0.0]))];
+    full[0].muted = true;
+    full.extend(run.iter().cloned());
+    let t = Tick((run[1].time.0 + run[2].time.0) / 2);
+    assert_eq!(bits(evaluate(&full, t, true)), bits(evaluate(&run, t, true)));
 }
 
 /// An ease that would carry the layer back along its path can't time the roving keys, so they

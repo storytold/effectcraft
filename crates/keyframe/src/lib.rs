@@ -745,9 +745,9 @@ thread_local! {
 
 /// Whether the keys that decide the value at `t` are all unmuted, so evaluating the full list
 /// gives what evaluating only the unmuted keys would. That is the end key when `t` is at or past
-/// an end, else the two keys around `t` and their neighbours (auto tangents and auto eases read
-/// one key to each side), and in a run of roving keys the fixed keys at its ends. A muted key anywhere else changes nothing, so the keys need no
-/// filtering for it and the lookup stays a binary search.
+/// an end, else the two keys around `t` (in a run of roving keys: the fixed keys at its ends) and
+/// their neighbours (auto tangents and auto eases read one key to each side). A muted key anywhere
+/// else changes nothing, so the keys need no filtering for it and the lookup stays a binary search.
 fn unmuted_around(keys: &[Keyframe], t: Tick) -> bool {
     let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return false };
     if t <= first.time {
@@ -765,8 +765,8 @@ fn unmuted_around(keys: &[Keyframe], t: Tick) -> bool {
         return all_unmuted();
     }
     let fixed = |k: &Keyframe| !k.roving;
-    let from = keys.iter().take(i + 1).rposition(fixed).unwrap_or(0).min(i.saturating_sub(1));
-    let to = keys.iter().skip(i + 1).position(fixed).map_or(usize::MAX, |n| i + 1 + n).max(i + 2).min(keys.len() - 1);
+    let from = keys.iter().take(i + 1).rposition(fixed).unwrap_or(0).saturating_sub(1);
+    let to = keys.iter().skip(i + 1).position(fixed).map_or(usize::MAX, |n| i + 2 + n).min(keys.len() - 1);
     keys.get(from..=to).is_some_and(|w| w.iter().all(|k| !k.muted))
 }
 

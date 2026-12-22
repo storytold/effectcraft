@@ -1089,7 +1089,7 @@ fn named_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(ItemId, Vec
 }
 
 /// The key selection of comp `cid`: the live one of the active comp, or the one kept for another.
-fn comp_key_selection(st: &mut crate::EditorState, cid: ItemId) -> Option<&mut Vec<KeyRef>> {
+pub(crate) fn comp_key_selection(st: &mut crate::EditorState, cid: ItemId) -> Option<&mut Vec<KeyRef>> {
     if st.active_comp == Some(cid) { Some(&mut st.selected_keys) } else { st.comp_selections.get_mut(&cid).map(|sel| &mut sel.keys) }
 }
 

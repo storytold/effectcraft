@@ -298,6 +298,29 @@ fn a_new_ease_on_a_fixed_key_moves_its_roving_keys() {
     let after = prop(&s, l, "transform/position").keys[1].time;
     assert!(after > before, "a slower start reaches the roving key later: {before:?} -> {after:?}");
     assert_eq!(s.state.selected_keys[0].time, after, "the selection follows the roving key");
+    // The selection kept for a comp that is not open follows too.
+    let comp = s.active_comp_id().unwrap();
+    s.execute("comp.new", json!({"name": "Other"})).unwrap();
+    s.execute("keys.setEase", json!({"comp": comp.0, "layer": l, "path": "transform/position", "time": 0.0, "side": "out", "influence": 20})).unwrap();
+    s.execute("comp.open", json!({"comp": comp.0})).unwrap();
+    let back = prop(&s, l, "transform/position").keys[1].time;
+    assert!(back < after);
+    assert_eq!(s.state.selected_keys[0].time, back);
+}
+
+/// Without a motion path there is no run to ease: an ease set on a roving key itself stays.
+#[test]
+fn an_ease_on_a_roving_key_without_a_motion_path_stays() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (0.5, json!(60)), (2.0, json!(100))]);
+    let uid = prop(&s, l, "transform/opacity").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.5}]})).unwrap();
+    s.execute("keys.interpolation", json!({"roving": true})).unwrap();
+    let time = prop(&s, l, "transform/opacity").keys[1].time.seconds();
+    s.execute("keys.setEase", json!({"layer": l, "path": "transform/opacity", "time": time, "side": "out", "influence": 80})).unwrap();
+    let k = prop(&s, l, "transform/opacity").keys[1].clone();
+    assert!(k.roving);
+    assert_eq!((k.out_interp, k.out_ease[0].influence), (Interp::Bezier, 0.8));
 }
 
 #[test]
