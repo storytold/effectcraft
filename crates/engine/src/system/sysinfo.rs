@@ -3,7 +3,7 @@
 //! System Compatibility Report.
 //!
 //! Pure Rust and dependency-free: the values come from the operating system's own reporting
-//! (`/proc/meminfo` on Linux, `sysctl`/`vm_stat` on macOS, `df` on Unix, `wmic`/PowerShell on
+//! (`/proc/meminfo` and the cgroup memory limit on Linux, `sysctl`/`vm_stat` on macOS, `df` on Unix, `wmic`/PowerShell on
 //! Windows). Every query may fail (sandboxes, the web): callers treat `None` as "unknown" and
 //! keep their configured budgets. The periodic readings behind the cache budgets run on a
 //! background thread ([`Watch`]): on Windows they start PowerShell, which takes about a second.
@@ -128,6 +128,35 @@ pub fn parse_meminfo(text: &str) -> Option<SysMemory> {
     Some(SysMemory { total, available })
 }
 
+/// Cap a reading at the memory limit of the process's control group: inside a container
+/// `/proc/meminfo` still shows the host's memory, and going over the limit gets the process
+/// killed. `cgroups` is `/proc/self/cgroup` and `read` reads a limit file (`memory.max` on v2,
+/// `memory.limit_in_bytes` on v1). The tightest limit of the group and its ancestors counts; a
+/// missing file or `max` is no limit.
+pub fn cap_to_cgroup(mem: SysMemory, cgroups: &str, read: impl Fn(&std::path::Path) -> Option<String>) -> SysMemory {
+    let mut cap = u64::MAX;
+    for line in cgroups.lines() {
+        let mut fields = line.splitn(3, ':').skip(1);
+        let (Some(controllers), Some(path)) = (fields.next(), fields.next()) else { continue };
+        let (root, file) = if controllers.is_empty() {
+            ("/sys/fs/cgroup", "memory.max")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        // A container may see its own group at the mount root while `path` names it as the
+        // host does: walking up to the root covers both.
+        let own = std::path::Path::new(root).join(path.trim_start_matches('/'));
+        for dir in own.ancestors().take_while(|d| d.starts_with(root)) {
+            if let Some(limit) = read(&dir.join(file)).and_then(|v| v.trim().parse::<u64>().ok()) {
+                cap = cap.min(limit);
+            }
+        }
+    }
+    SysMemory { total: mem.total.min(cap), available: mem.available.min(cap) }
+}
+
 /// Parse macOS `vm_stat` output: free + inactive + speculative + purgeable pages.
 pub fn parse_vm_stat(text: &str, total: u64) -> Option<SysMemory> {
     let page: u64 = text.split("page size of ").nth(1)?.split_whitespace().next()?.parse().ok()?;
@@ -166,11 +195,14 @@ pub fn process_memory() -> Option<u64> {
     }
 }
 
-/// Total and available physical memory, when the system reports them.
+/// Total and available physical memory, when the system reports them. On Linux both are capped
+/// at the control group's memory limit ([`cap_to_cgroup`]).
 pub fn memory() -> Option<SysMemory> {
     #[cfg(target_os = "linux")]
     {
-        return parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?);
+        let host = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+        let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        return Some(cap_to_cgroup(host, &cgroups, |p| std::fs::read_to_string(p).ok()));
     }
     #[cfg(target_os = "macos")]
     {
@@ -434,6 +466,22 @@ mod tests {
         let m = parse_vm_stat(vm, 8 << 30).unwrap();
         assert_eq!(m.available, 4100 * 16384);
         assert!(m.is_low());
+    }
+
+    #[test]
+    fn a_cgroup_limit_caps_the_memory_reading() {
+        let host = SysMemory { total: 128 << 30, available: 100 << 30 };
+        let limited = SysMemory { total: 8 << 30, available: 8 << 30 };
+        let capped = |cgroups: &str, file: &str, value: &str| cap_to_cgroup(host, cgroups, |p| (p == std::path::Path::new(file)).then(|| value.to_string()));
+        // v2 and v1, seen from inside a container.
+        assert_eq!(capped("0::/\n", "/sys/fs/cgroup/memory.max", "8589934592\n"), limited);
+        assert_eq!(capped("5:memory:/docker/abc\n", "/sys/fs/cgroup/memory/memory.limit_in_bytes", "8589934592\n"), limited);
+        // A limit set on an ancestor group.
+        assert_eq!(capped("0::/a.slice/b.scope\n", "/sys/fs/cgroup/a.slice/memory.max", "8589934592\n"), limited);
+        // No limit: `max` on v2, a huge number on v1, or no files at all.
+        assert_eq!(capped("0::/\n", "/sys/fs/cgroup/memory.max", "max\n"), host);
+        assert_eq!(capped("5:memory:/\n", "/sys/fs/cgroup/memory/memory.limit_in_bytes", "9223372036854771712\n"), host);
+        assert_eq!(cap_to_cgroup(host, "", |_| None), host);
     }
 
     /// The default temp folder may be a `tmpfs`; a nested disk mount under `/tmp` or a nested
