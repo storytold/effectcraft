@@ -199,9 +199,6 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
         }
         n_geos += p.geos.len() as u32;
     }
-    if (mattes.len() * 4) as u64 > e.g.device.limits().max_storage_buffer_binding_size {
-        return None;
-    }
     let mut lights = Words::default();
     for l in &run.lights {
         write_light(&mut lights, l);
@@ -210,11 +207,11 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     for c in &run.casters {
         casters.0.extend_from_slice(&(*c as u32).to_le_bytes());
     }
-    let pb = e.bytes(planes.at_least(PLANE_BYTES));
-    let gb = e.bytes(geos.at_least(GEO_BYTES));
-    let lb = e.bytes(lights.at_least(LIGHT_BYTES));
-    let cb = e.bytes(casters.at_least(16));
-    let mb = e.data(&mattes);
+    let pb = e.try_bytes(planes.at_least(PLANE_BYTES))?;
+    let gb = e.try_bytes(geos.at_least(GEO_BYTES))?;
+    let lb = e.try_bytes(lights.at_least(LIGHT_BYTES))?;
+    let cb = e.try_bytes(casters.at_least(16))?;
+    let mb = e.try_bytes(bytemuck::cast_slice(&mattes).to_vec())?;
     let mut p = Params::default();
     p.u[0] = [run.planes.len() as u32, run.lights.len() as u32, run.casters.len() as u32, 0];
     let out = e.scratch(w, h);
