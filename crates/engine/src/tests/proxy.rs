@@ -1368,3 +1368,19 @@ fn tone_mapped_hlg_views_take_the_comps_blend_space_round_trip() {
         assert_ne!(key, plain_key, "{settings}: Blend Colors Using 1.0 Gamma kept the thumbnail");
     }
 }
+
+#[test]
+fn create_proxy_from_a_script_needs_the_permission_to_write_files() {
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16, "frameRate": 10, "duration": 1})).unwrap();
+    let queued = s.project.render_queue.len();
+    for (allowed, ok) in [(false, false), (true, true)] {
+        s.prefs.scripting.allow_scripts_write_files = allowed;
+        let r = s.execute_for_script("file.createProxy", json!({"kind": "movie", "output": "/elsewhere/proxy.mov"}));
+        assert_eq!(r.is_ok(), ok, "{r:?}");
+    }
+    // Only the permitted call queued a render, and the refused one named no output of its own.
+    assert_eq!(s.project.render_queue.len(), queued + 1);
+    s.prefs.scripting.allow_scripts_write_files = false;
+    assert!(s.execute_checked("file.createProxy", json!({"kind": "movie", "output": "/elsewhere/proxy.mov"})).is_ok(), "the user's own command is not gated");
+}

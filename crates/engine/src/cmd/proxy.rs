@@ -164,6 +164,8 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
         "movie" => false,
         k => return Err(bad(C, format!("kind: still|movie, not `{k}`"))),
     };
+    // A script can run this command directly (`app.run`): the proxy it renders is a file written.
+    s.refuse_script_write(str_p(p, "path").or(str_p(p, "output")).unwrap_or("the proxy file"))?;
     let mut it = RenderQueueItem::new(0, cid);
     // The Movie / Still Proxy Default templates, at draft quality and the proxy resolution.
     let templates = &s.project.render_templates;
