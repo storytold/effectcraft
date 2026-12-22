@@ -224,17 +224,18 @@ pub(super) fn draw_shape_ghost(painter: &egui::Painter, map: &ViewerMap, app: &E
         return;
     }
     let tool = &app.session.state.shape_tool;
-    let (fill, line) = match d.target {
+    // The caption is in the outline's colour, but text in the accent takes the theme's readable one.
+    let (fill, line, text) = match d.target {
         ShapeTarget::Mask => {
             let [r, g, b] = effectcraft_engine::prefs::mask_color(app.session.prefs.appearance.cycle_mask_colors, d.mask_index);
-            (Color32::from_rgb(r, g, b).gamma_multiply(0.25), Color32::from_rgb(r, g, b))
+            let mask = Color32::from_rgb(r, g, b);
+            (mask.gamma_multiply(0.25), mask, mask)
         }
         _ => {
             let stroke_on = tool.stroke.kind != PaintKind::None && tool.stroke_width > 0.0;
-            (
-                if tool.fill.kind == PaintKind::None { Color32::TRANSPARENT } else { paint_rgb(tool.fill.color, tool.fill.opacity, 0.45) },
-                if stroke_on { paint_rgb(tool.stroke.color, tool.stroke.opacity, 1.0) } else { t.accent },
-            )
+            let stroke = paint_rgb(tool.stroke.color, tool.stroke.opacity, 1.0);
+            let (line, text) = if stroke_on { (stroke, stroke) } else { (t.accent, t.accent_text) };
+            (if tool.fill.kind == PaintKind::None { Color32::TRANSPARENT } else { paint_rgb(tool.fill.color, tool.fill.opacity, 0.45) }, line, text)
         }
     };
     let Some(bounds) = bounds_of(&pts) else { return };
@@ -243,10 +244,10 @@ pub(super) fn draw_shape_ghost(painter: &egui::Painter, map: &ViewerMap, app: &E
     // Caption it with where the shape lands: a mask, a group in the selected shape layer or a
     // new layer.
     let font = Tokens::ui(11.0);
-    let galley = painter.layout_no_wrap(d.target.label(&d.layer_name), font, line);
+    let galley = painter.layout_no_wrap(d.target.label(&d.layer_name), font, text);
     let caption = Rect::from_min_size(pos2(bounds.left(), bounds.top() - 5.0 - galley.size().y), galley.size());
     painter.rect_filled(caption.expand(3.0), 2.0, Color32::from_black_alpha(150));
-    painter.galley(caption.min, galley, line);
+    painter.galley(caption.min, galley, text);
 }
 
 /// The bounds of points on screen, or `None` for an empty set.

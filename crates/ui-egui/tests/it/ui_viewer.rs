@@ -8,7 +8,9 @@ use effectcraft_engine::commands::shape_tool::PaintKind;
 use effectcraft_engine::project::LayerId;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
-use egui::{Event, Pos2, Rect, pos2, vec2};
+use effectcraft_ui_egui::theme::ThemeKind;
+use egui::epaint::{ColorMode, Shape};
+use egui::{Color32, Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
@@ -1021,6 +1023,57 @@ fn shape_drag_ghost_shows_where_the_shape_will_land() {
     release(&mut h, b, egui::Modifiers::default());
     let comp = h.state().session.active_comp().unwrap();
     assert_eq!(comp.layer(plate).unwrap().props.sub("masks").unwrap().groups().count(), 1, "the drag drew a mask");
+}
+
+/// The colours of the ghost's closed 1.5 px outline and of its caption in the last frame.
+fn ghost_colors(h: &Harness<'_, EffectcraftApp>, caption: &str) -> (Vec<Color32>, Vec<Color32>) {
+    fn walk(s: &Shape, caption: &str, out: &mut (Vec<Color32>, Vec<Color32>)) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, caption, out)),
+            Shape::Path(p) if p.closed && p.stroke.width == 1.5 => {
+                if let ColorMode::Solid(c) = p.stroke.color {
+                    out.0.push(c);
+                }
+            }
+            Shape::Text(t) if t.galley.text() == caption => out.1.extend(t.galley.job.sections.iter().map(|s| s.format.color)),
+            _ => {}
+        }
+    }
+    let mut out = (vec![], vec![]);
+    for c in &h.output().shapes {
+        walk(&c.shape, caption, &mut out);
+    }
+    out
+}
+
+/// Without a tool Stroke, the ghost's outline takes the theme's accent and its caption the accent
+/// text colour, which Charcoal keeps lighter to be readable. A tool Stroke colours both.
+#[test]
+fn shape_drag_ghost_caption_uses_the_accent_text_colour() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    for theme in [ThemeKind::Charcoal, ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+        h.state_mut().set_theme(&ctx, theme);
+        for stroked in [false, true] {
+            let tool = &mut h.state_mut().session.state.shape_tool;
+            tool.stroke.kind = PaintKind::Solid;
+            tool.stroke.color = [1.0, 0.0, 0.0];
+            tool.stroke.opacity = 100.0;
+            tool.stroke_width = if stroked { 4.0 } else { 0.0 };
+            h.state_mut().ui.tool = Tool::Rectangle;
+            h.run_steps(3);
+            let t = h.state().tokens;
+            let (a, b) = (screen(&h, [140.0, 100.0]), screen(&h, [400.0, 300.0]));
+            drag_while_pressed(&mut h, a, b, egui::Modifiers::default());
+            let want = if stroked { (Color32::RED, Color32::RED) } else { (t.accent, t.accent_text) };
+            let (outline, caption) = ghost_colors(&h, "New shape layer");
+            assert_eq!(outline, [want.0], "{theme:?}, stroke {stroked}: the outline");
+            assert_eq!(caption, [want.1], "{theme:?}, stroke {stroked}: the caption");
+            release(&mut h, b, egui::Modifiers::default());
+            h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+            h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
+        }
+    }
 }
 
 /// Dragging a layer moves its picture while the button is still down. Every pointer move replaces
