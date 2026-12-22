@@ -106,8 +106,13 @@ fn open_on(path: &str, disk: &Arc<Disk>) -> Harness<'static, EffectcraftApp> {
 }
 
 fn open_with(path: &str, mut s: Session) -> Harness<'static, EffectcraftApp> {
-    s.importer.get_or_insert_with(|| Arc::new(Probe::default()));
     s.check_footage_on_open = true;
+    open_in(path, s)
+}
+
+/// `path` opened in `s` as it is, with or without a footage check after the open.
+fn open_in(path: &str, mut s: Session) -> Harness<'static, EffectcraftApp> {
+    s.importer.get_or_insert_with(|| Arc::new(Probe::default()));
     s.execute("file.open", json!({"path": path})).unwrap();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))
@@ -407,6 +412,23 @@ fn the_window_does_not_cut_off_a_running_drag() {
     assert!(wait_for(&mut h, 10, showing), "released: the window opens");
     assert_eq!(h.state().session.history.undo.len(), 1);
     assert!(h.state().session.history.merge_key.is_none(), "the drag ended: the next one is an undo step of its own");
+}
+
+/// Where no check runs on open (the web app), nothing looks for the files: a project saved with an item missing opens
+/// without the window.
+#[test]
+fn without_a_check_on_open_there_is_no_window() {
+    let (_dir, path) = unplugged_with(|s, _| {
+        for item in Arc::make_mut(&mut s.project).items.values_mut() {
+            if let ItemKind::Footage(f) = &mut item.kind {
+                f.missing = true;
+            }
+        }
+    });
+    let mut h = open_in(&path, Session::default());
+    h.run_steps(10);
+    assert_eq!(missing(&h), 1, "setup: the item was saved as missing");
+    assert!(!showing(&h), "no window");
 }
 
 /// Storage that does not answer holds up the look for the files, not the window: Reload asks the disk nothing on the

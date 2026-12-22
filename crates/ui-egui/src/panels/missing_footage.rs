@@ -4,7 +4,8 @@
 //! and Close. The footage watcher looks again by itself every few seconds, so plugging the drive back in is enough: the
 //! rows of the files found again leave the list, and the window closes when none is left. A stored path that is not
 //! followed ([`effectcraft_engine::doc_path`]) is not looked for; its row says why. Proxies that are missing are not
-//! listed (the original plays).
+//! listed (the original plays). Only the desktop app checks on open ([`effectcraft_engine::Session::check_footage_on_open`]):
+//! the web app, where nothing looks for the files and no folder can be searched, has no such window.
 //!
 //! The window is offered once per opened project. Only Close and Escape dismiss it: it comes back when something else
 //! took its place (a Find in Folder… that leaves files missing, a cancelled Unsaved Changes prompt) and when the open
@@ -96,6 +97,9 @@ pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
         if app.dialog == Some(Dialog::MissingFootage) {
             app.dialog = None;
         }
+    }
+    if !app.session.check_footage_on_open {
+        app.dialog_state.missing_footage.due = false;
     }
     if !app.dialog_state.missing_footage.due
         || super::precomp::modal_open(app)
