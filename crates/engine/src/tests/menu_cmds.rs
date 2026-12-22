@@ -3014,15 +3014,29 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(1 + 0)", "picks a layer by a computed value"),
         ("var c = comp(\"Main\"); c.layer(1)", "refers to “Other”"),
+        ("comp(\"Ma\" + \"in\").layer(\"Other\")", "refers to “Other”"),
+        ("var parent_thisComp = comp(\"Main\"); parent_thisComp.layer(\"Other\")", "refers to “Other”"),
     ] {
         let (mut s, pre, other) = with_other(&format!("{call}.transform.opacity"));
         let w = warnings(&mut s, &[pre, other]);
-        assert!(w.iter().any(|w| w.as_str().unwrap().starts_with("“Other”: layer “B” Opacity") && w.as_str().unwrap().contains(why)), "{call}: {w:?}");
+        assert!(
+            w.iter().any(|w| w.as_str().unwrap().starts_with("“Other”: layer “B” in “Inner” Opacity") && w.as_str().unwrap().contains(why)),
+            "{call}: {w:?}"
+        );
         // The one that reads it is left alone, and still reads it.
         s.execute("prop.set", json!({"layer": pre, "path": "transform/opacity", "value": 50})).unwrap();
         let e = s.execute("layer.unprecompose", json!({"layers": [pre, other]})).unwrap_err().to_string();
         assert!(e.contains(why), "{call}: {e}");
+        // So is a locked one, and it need not even be selected.
+        s.execute("layer.setSwitch", json!({"layers": [pre], "switch": "locked", "value": true})).unwrap();
+        for layers in [vec![pre, other], vec![other]] {
+            let e = s.execute("layer.unprecompose", json!({"layers": layers})).unwrap_err().to_string();
+            assert!(e.contains(why), "{call}: {e}");
+        }
     }
+    // A pre-comp read from inside itself.
+    let (mut s, pre, _) = with_other("comp(\"Main\").layer(\"Inner\").transform.opacity");
+    warned_then_forced(&mut s, pre, "layer “B” in “Inner” Opacity has an expression that refers to “Inner”");
     // One layer in the place of another keeps every number, but a computed one can still be it.
     let mut s = precomp_scene();
     let (a, c) = (id_named(&s, "A"), id_named(&s, "C"));

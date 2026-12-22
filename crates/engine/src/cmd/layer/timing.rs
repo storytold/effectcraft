@@ -460,7 +460,7 @@ fn expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, added: u
         o.props.walk("", &mut |_, p| {
             let Some(e) = &p.expr else { return };
             let named = quoted.iter().any(|q| e.text.contains(q.as_str()));
-            out.extend(reference_warning(comp, layer, added, named, layer_args(&e.text)).map(|why| format!("layer “{}” {} {why}", o.name, p.name)));
+            out.extend(reference_warning(comp, layer, added, named, &layer_args(&e.text)).map(|why| format!("layer “{}” {} {why}", o.name, p.name)));
         });
     }
     out
@@ -468,7 +468,7 @@ fn expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, added: u
 
 /// What an expression that calls `layer(…)` of `comp` with `calls` (and is `named` to refer to
 /// `layer` anyway) loses when the `added` layers replace `layer` there.
-fn reference_warning(comp: &effectcraft_project::Comp, layer: &Layer, added: usize, named: bool, calls: Vec<LayerArg>) -> Option<String> {
+fn reference_warning(comp: &effectcraft_project::Comp, layer: &Layer, added: usize, named: bool, calls: &[LayerArg]) -> Option<String> {
     let index = comp.layers.iter().position(|l| l.id == layer.id).map_or(0, |i| i.saturating_add(1));
     if named || calls.contains(&LayerArg::Name(&layer.name)) || calls.contains(&LayerArg::Index(index)) {
         return Some(format!("has an expression that refers to “{}” (it will no longer find it)", layer.name));
@@ -505,30 +505,30 @@ fn inner_expression_warnings(nested: &effectcraft_project::Comp, after: &effectc
     out
 }
 
-/// One warning per property in `others`, the compositions of the other selected pre-comp layers,
-/// whose expression picks a layer of `comp` (named `name`) from there (`comp("Main").layer("Pre")`) and loses it
-/// when the `added` layers replace `layer`. Detection is by text, as in [`expression_warnings`].
-fn cross_expression_warnings<'a>(
-    (name, comp): (&str, &effectcraft_project::Comp),
-    layer: &Layer,
-    added: usize,
-    others: impl Iterator<Item = &'a effectcraft_project::Comp>,
-) -> Vec<String> {
-    let quoted = [format!("\"{name}\""), format!("'{name}'")];
+/// An expression of another comp and what it calls `layer(…)` of the comp being changed with.
+struct Outside<'a> {
+    /// `layer “B” in “Inner” Opacity`.
+    place: String,
+    calls: Vec<LayerArg<'a>>,
+}
+
+/// The expressions of the project's other comps that can read a layer of comp `cid`
+/// (`comp("Main").layer("Pre")`): unpacking keeps those comps, pre-comps included. A call on a comp
+/// that only shows as it runs counts. Detection is by text, as in [`expression_warnings`].
+fn outside_expressions(proj: &effectcraft_project::Project, cid: effectcraft_project::ItemId) -> Vec<Outside<'_>> {
+    let name_of = |id| proj.items.get(id).map_or("", |i| i.name.as_str());
     let mut out = vec![];
-    for o in others.flat_map(|nested| nested.layers.iter()) {
-        o.props.walk("", &mut |_, p| {
-            let Some(e) = &p.expr else { return };
-            // A variable can hold `comp` only when the text names it.
-            let on_comp = |on: &On| match on {
-                On::Own => false,
-                On::Comp(None) => quoted.iter().any(|q| e.text.contains(q.as_str())),
-                On::Comp(Some(on)) => *on == name,
-            };
-            let calls = layer_calls(&e.text).into_iter().filter(|(on, _)| on_comp(on)).map(|(_, arg)| arg).collect();
-            let why = reference_warning(comp, layer, added, false, calls).map(|why| format!("layer “{}” {} {why}", o.name, p.name));
-            out.extend(why.filter(|why| !out.contains(why)));
-        });
+    for (id, comp) in proj.comps().filter(|(id, _)| **id != cid) {
+        for l in comp.layers.iter() {
+            l.props.walk("", &mut |_, p| {
+                let calls = p.expr.as_ref().map(|e| layer_calls(&e.text)).unwrap_or_default().into_iter();
+                let calls: Vec<_> =
+                    calls.filter(|(on, _)| matches!(on, On::Comp(name) if name.is_none_or(|n| n == name_of(&cid)))).map(|(_, arg)| arg).collect();
+                if !calls.is_empty() {
+                    out.push(Outside { place: format!("layer “{}” in “{}” {}", l.name, name_of(id), p.name), calls });
+                }
+            });
+        }
     }
     out
 }
@@ -563,7 +563,7 @@ fn layer_calls(text: &str) -> Vec<(On<'_>, LayerArg<'_>)> {
             let rest = text.get(at + word.len()..).unwrap_or("").trim_start().strip_prefix('(')?.trim_start();
             let before = text.get(..at).unwrap_or("");
             let on = match before.trim_end().strip_suffix('.').map(str::trim_end) {
-                Some(owner) if owner.ends_with("thisComp") => On::Own,
+                Some(owner) if owner.strip_suffix("thisComp").is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || "_$.".contains(c))) => On::Own,
                 Some(owner) => On::Comp(called_comp(owner)),
                 // Another word's end (`player(…)`) is no such call.
                 None if before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') => return None,
@@ -686,9 +686,9 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         let why = if skipped.is_empty() { "select a pre-comp layer".to_string() } else { skipped.join("; ") };
         return Err(bad(c, why));
     }
-    // The compositions of those left alone stay, and so do the expressions in them.
-    let selected = targets.clone();
-    let mut reasons = unprecompose_reasons(&s.project, cid, &targets, &selected)?;
+    let project = s.project.clone();
+    let outside = outside_expressions(&project, cid);
+    let mut reasons = unprecompose_reasons(&project, cid, &targets, &outside)?;
     // With several layers each reason says whose it is.
     let several = targets.len() > 1;
     let named =
@@ -715,10 +715,10 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
                 hold(target.0, why);
             }
         }
-        reasons = unprecompose_reasons(&s.project, cid, &targets, &selected)?;
+        reasons = unprecompose_reasons(&project, cid, &targets, &outside)?;
         while let Some(at) = reasons.iter().position(|why| !why.is_empty()) {
             hold(targets.remove(at).0, reasons.remove(at));
-            reasons = unprecompose_reasons(&s.project, cid, &targets, &selected)?;
+            reasons = unprecompose_reasons(&project, cid, &targets, &outside)?;
         }
     }
     if targets.is_empty() {
@@ -744,24 +744,23 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// For each of `targets` (pre-comp layers of comp `cid` and their compositions), why expanding all
-/// of them would change the picture or drop something, `selected` being those and the ones left
-/// alone. They are expanded on a copy, for the names
+/// of them would change the picture or drop something. They are expanded on a copy, for the names
 /// and numbers the layers get when all are in.
 fn unprecompose_reasons(
     proj: &effectcraft_project::Project,
     cid: effectcraft_project::ItemId,
     targets: &[(&Layer, effectcraft_project::Comp)],
-    selected: &[(&Layer, effectcraft_project::Comp)],
+    outside: &[Outside],
 ) -> Result<Vec<Vec<String>>> {
     let mut trial = proj.clone();
     let copies = targets.iter().map(|(layer, nested)| expand_precomp(&mut trial, cid, layer, nested)).collect::<Result<Vec<_>>>()?;
     let (comp, after) = (proj.comp(cid).ok_or(EngineError::NoComp)?, trial.comp(cid).ok_or(EngineError::NoComp)?);
-    let name = proj.items.get(&cid).map_or("", |i| i.name.as_str());
     let reasons = targets.iter().zip(&copies).map(|((layer, nested), made)| {
         let mut why = unprecompose_warnings(comp, layer, nested);
         why.extend(inner_expression_warnings(nested, after, made));
-        let others = selected.iter().filter(|(o, _)| o.id != layer.id).map(|(_, nested)| nested);
-        why.extend(cross_expression_warnings((name, comp), layer, nested.layers.len(), others));
+        for o in outside {
+            why.extend(reference_warning(comp, layer, nested.layers.len(), false, &o.calls).map(|w| format!("{} {w}", o.place)));
+        }
         why
     });
     Ok(reasons.collect())
