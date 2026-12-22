@@ -359,6 +359,16 @@ fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {
     assert_close!(f.num("var o = { in: 0 }, n = 0;\nfor (o.in of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
 }
 
+/// A comment between a member named like a keyword and its `.` leaves it a member: the `/` after
+/// it divides and does not hide the rest of the source from the scan.
+#[test]
+fn a_division_after_a_commented_keyword_member_in_a_template_is_a_division() {
+    let f = fx();
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o.// c\ntypeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
+}
+
 /// The text of a template inside a `${…}` is text: a `//` in a URL there must not end the outer
 /// template's token at the end of the source, which left the code after it without array maths.
 #[test]
