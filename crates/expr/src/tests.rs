@@ -345,6 +345,18 @@ fn an_expression_keeps_a_built_in_name_after_a_comment_or_a_regex_in_a_template(
     assert_close!(f.num("`${/* } */ '`', length=5}`; length === 5 ? 1 : 0", 0.0), 1.0);
     assert_close!(f.num("`${/[/*]/.test('*') ? 'a' : 'b'}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
     assert_close!(f.num("`${'a/b'.replace(/\\//g, '-')}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    // A regex after a keyword that takes an operand, or an operator, hides its `/*` too.
+    assert_close!(f.num("`${typeof /[/*]/}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    assert_close!(f.num("`${typeof /[/*]/}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'a' + /[/*]/.source}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// A loop whose target is a member named like a keyword is followed by a regex, not a division.
+#[test]
+fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {
+    let f = fx();
+    assert_close!(f.num("var o = { default: 0 }, n = 0;\nfor (o.default of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
+    assert_close!(f.num("var o = { in: 0 }, n = 0;\nfor (o.in of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
 }
 
 /// The text of a template inside a `${…}` is text: a `//` in a URL there must not end the outer

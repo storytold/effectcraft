@@ -164,7 +164,8 @@ fn regex_allowed(prev: &[Tok]) -> bool {
         // anywhere else it is a name (`var of = 6; of / 2`). `let` cannot be followed by a regex, so
         // it is a name wherever a `/` follows it. (`yield` and `await` can be either, which only a
         // parse could tell apart: they stay keywords.)
-        Kind::Ident if t.is_kw(&["of"]) => prev.len().checked_sub(2).is_some_and(|k| ends_value(&prev[k])),
+        // The target before it may be a keyword-named member (`for (o.default of /a/.exec(s))`).
+        Kind::Ident if t.is_kw(&["of"]) => prev.len().checked_sub(2).is_some_and(|k| ends_value(&prev[k]) || is_member_name(prev, k)),
         Kind::Ident if t.is_kw(&["let"]) => false,
         Kind::Ident => t.is_kw(DELIM_KW) || t.is_kw(PREFIX_KW),
         Kind::Punct => !matches!(t.text.as_str(), ")" | "]" | "}" | "++" | "--"),
@@ -188,12 +189,72 @@ fn skip_string(c: &[char], mut i: usize) -> usize {
     (i + 1).min(c.len())
 }
 
+/// The index in `c` where the name that ends at `at` (inclusive) starts.
+fn word_start(c: &[char], at: usize) -> usize {
+    let mut b = at;
+    while b > 0 && is_ident_part(c[b - 1]) {
+        b -= 1;
+    }
+    b
+}
+
+/// The index of the last character that is not white space before `end`, if any.
+fn code_before(c: &[char], end: usize) -> Option<usize> {
+    (0..end.min(c.len())).rev().find(|&k| !is_space(c[k]))
+}
+
+/// Is the name that starts at `start` a member's name (`a.x`, `a?.x`, `this.#x`)? A `...` is not.
+fn member_at(c: &[char], start: usize) -> bool {
+    code_before(c, start).is_some_and(|k| c[k] == '#' || (c[k] == '.' && !(k > 0 && c[k - 1] == '.')))
+}
+
+/// Does the name `word` at `start` end a value (`o.default`, `x`), not a keyword that takes an operand?
+fn word_ends_value(c: &[char], start: usize, word: &str) -> bool {
+    member_at(c, start) || !(DELIM_KW.contains(&word) || PREFIX_KW.contains(&word))
+}
+
+/// Can a `/` after the character `prev` (at that index of `c`) start a regular expression? The
+/// same question as [`regex_allowed`], read from characters: after an operator or a keyword
+/// that takes an operand (`typeof /[/*]/`), yes; after a value, no.
+fn regex_may_start(c: &[char], prev: Option<(char, usize)>) -> bool {
+    let Some((p, at)) = prev else { return true };
+    if "(,=:[!&|?{;<>~^%*".contains(p) {
+        return true;
+    }
+    if p == '+' || p == '-' {
+        // `a++ / 2` divides.
+        return !at.checked_sub(1).is_some_and(|k| c[k] == p);
+    }
+    if !is_ident_part(p) || at >= c.len() {
+        return false;
+    }
+    let start = word_start(c, at);
+    let word: String = c[start..=at].iter().collect();
+    if member_at(c, start) {
+        return false;
+    }
+    match word.as_str() {
+        "let" => false,
+        // A keyword only after a loop's target (`for (x of /a/.exec(s))`); else a name.
+        "of" => code_before(c, start).is_some_and(|k| {
+            let ch = c[k];
+            if is_ident_part(ch) {
+                let s = word_start(c, k);
+                word_ends_value(c, s, &c[s..=k].iter().collect::<String>())
+            } else {
+                matches!(ch, ')' | ']' | '}' | '\'' | '"' | '`')
+            }
+        }),
+        w => DELIM_KW.contains(&w) || PREFIX_KW.contains(&w),
+    }
+}
+
 /// For a `/` at `i` in the code of a template's `${…}`: the index after the comment or the regular
 /// expression literal that starts there, or `None` when it is a division. `prev` is the last
-/// character of code before it (not white space, not a comment), `None` at the start of the code.
-/// A `/` after a character that ends a value is a division; after one that cannot is the start
-/// of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
-fn skip_slash(c: &[char], i: usize, prev: Option<char>) -> Option<usize> {
+/// character of code before it (not white space, not a comment) and its index, `None` at the
+/// start of the code. A `/` after something that ends a value is a division; after something that
+/// cannot is the start of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
+fn skip_slash(c: &[char], i: usize, prev: Option<(char, usize)>) -> Option<usize> {
     match c.get(i + 1) {
         Some('*') => {
             let mut k = i + 2;
@@ -209,7 +270,7 @@ fn skip_slash(c: &[char], i: usize, prev: Option<char>) -> Option<usize> {
             }
             Some(k)
         }
-        _ if prev.is_none_or(|p| "(,=:[!&|?{;".contains(p)) => Some(skip_regex(c, i)),
+        _ if regex_may_start(c, prev) => Some(skip_regex(c, i)),
         _ => None,
     }
 }
@@ -221,7 +282,7 @@ fn skip_slash(c: &[char], i: usize, prev: Option<char>) -> Option<usize> {
 /// character of code in that substitution.
 fn skip_template(c: &[char], mut i: usize) -> usize {
     i += 1;
-    let mut stack: Vec<(usize, Option<char>)> = vec![(0, None)];
+    let mut stack: Vec<(usize, Option<(char, usize)>)> = vec![(0, None)];
     while i < c.len() {
         let Some(&(depth, prev)) = stack.last() else { break };
         let top = stack.len() - 1;
@@ -242,14 +303,14 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
             '}' if depth > 0 => stack[top].0 -= 1,
             '\'' | '"' if depth > 0 => {
                 i = skip_string(c, i);
-                stack[top].1 = Some('"');
+                stack[top].1 = Some(('"', i));
                 continue;
             }
             // A brace in a comment or a regex closes nothing.
             '/' if depth > 0 => {
                 if let Some(end) = skip_slash(c, i, prev) {
                     if !matches!(c.get(i + 1), Some('*' | '/')) {
-                        stack[top].1 = Some('/');
+                        stack[top].1 = Some(('/', i));
                     }
                     i = end;
                     continue;
@@ -262,7 +323,7 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
             && !ch.is_whitespace()
             && let Some(t) = stack.last_mut()
         {
-            t.1 = Some(ch);
+            t.1 = Some((ch, i));
         }
         i += 1;
     }
@@ -849,7 +910,7 @@ fn substitutions(template: &str) -> Vec<String> {
             '$' if c.get(i + 1) == Some(&'{') => {
                 let start = i + 2;
                 let (mut j, mut depth) = (start, 0usize);
-                let mut prev: Option<char> = None;
+                let mut prev: Option<(char, usize)> = None;
                 while j < c.len() {
                     match c[j] {
                         '{' => depth += 1,
@@ -857,19 +918,19 @@ fn substitutions(template: &str) -> Vec<String> {
                         '}' => depth -= 1,
                         '\'' | '"' => {
                             j = skip_string(&c, j);
-                            prev = Some('"');
+                            prev = Some(('"', j));
                             continue;
                         }
                         '`' => {
                             j = skip_template(&c, j);
-                            prev = Some('`');
+                            prev = Some(('`', j));
                             continue;
                         }
                         // A brace in a comment or a regex closes nothing.
                         '/' => {
                             if let Some(end) = skip_slash(&c, j, prev) {
                                 if !matches!(c.get(j + 1), Some('*' | '/')) {
-                                    prev = Some('/');
+                                    prev = Some(('/', j));
                                 }
                                 j = end;
                                 continue;
@@ -877,14 +938,14 @@ fn substitutions(template: &str) -> Vec<String> {
                         }
                         // An escaped character (in a name, a regex) is no comment or brace.
                         '\\' => {
-                            prev = Some('\\');
+                            prev = Some(('\\', j));
                             j += 2;
                             continue;
                         }
                         _ => {}
                     }
                     if !c[j].is_whitespace() {
-                        prev = Some(c[j]);
+                        prev = Some((c[j], j));
                     }
                     j += 1;
                 }
@@ -1422,6 +1483,37 @@ mod tests {
         assert_eq!(n(&rewrite("for (x of /a+b/.exec(s)) {}")), n("for (x of /a+b/.exec(s)) {}"));
         assert_eq!(n(&rewrite("for (var [k] of /a+b/g[0]) {}")), n("for (var [k] of /a+b/g[0]) {}"));
         assert_eq!(written_names("var of = 6; var a = of / 2; length = 5"), ["of", "a", "length"]);
+        // A loop's target may be a member named like a keyword: its `of` still takes a regex.
+        let src = "for (o.default of /a+b/.exec(s)) {}";
+        assert_eq!(n(&rewrite(src)), n(src));
+        assert_eq!(n(&rewrite("for (o.in of /a+b/.exec(s)) {}")), n("for (o.in of /a+b/.exec(s)) {}"));
+        // And a division after `of` that is a member's name stays a division.
+        assert_eq!(n(&rewrite("var a = o.of / 2; x + 1")), n("var a = __div(o.of, 2); __add(x,  1)"));
+    }
+
+    /// In a substitution's code a `/` after a keyword that takes an operand or after an operator
+    /// starts a regex, whose `/*` or `}` starts no comment and closes nothing; after a value, or a
+    /// keyword-named member, it divides.
+    #[test]
+    fn a_slash_after_a_keyword_or_an_operator_in_a_substitution_starts_a_regex() {
+        for head in ["typeof", "void", "delete", "new", "in", "instanceof", "return", "yield", "a +", "a -", "a ?", "a ||", "a <", "a *", "a %", "a ~", "a ^"] {
+            let t = format!("`${{{head} /[/*]/}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("{head} /[/*]/"), "b".to_string()], "{head}");
+            let t = format!("`${{{head} /}}/}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("{head} /}}/"), "b".to_string()], "{head}");
+        }
+        let t = "`${typeof /[/*]/}`; a + b";
+        assert_eq!(n(&rewrite(t)), n("`${typeof /[/*]/}`; __add(a,  b)"));
+        // A division: after a value, `++`, `--`, a name that is a member, `let`, a plain `of`.
+        for head in ["a", "1", "a++", "a--", "o.typeof", "o?.in", "this.#in", "let", "of", "var of = 1; of", "x) + (y", "'s'"] {
+            let t = format!("`${{{head} / {{a: 1}}.a}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("{head} / {{a: 1}}.a"), "b".to_string()], "{head}");
+        }
+        // After a loop's target `of` takes a regex, a keyword-named member target included.
+        for head in ["for (x of", "for (o.default of", "for (var [k] of", "for (o['in'] of"] {
+            let t = format!("`${{{head} /[/*]/.exec(s)) {{}}}} ${{b}}`");
+            assert_eq!(substitutions(&t), [format!("{head} /[/*]/.exec(s)) {{}}"), "b".to_string()], "{head}");
+        }
     }
 
     #[test]
