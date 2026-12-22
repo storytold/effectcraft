@@ -5,6 +5,7 @@ use effectcraft_keyframe::{Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Expression, Layer, LayerSource, Node, ParamUi, PropGroup};
 use effectcraft_time::Tick;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
@@ -326,6 +327,32 @@ fn set_path(g: &mut PropGroup, path: &str, v: &Value, keys: Option<&Value>, at: 
 
 const COMPOSED_CURSOR_PREFIX: &str = "/* EffectCraft typewriter cursor animators=";
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CursorProgressBinding {
+    name: String,
+    start_uid: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CursorPaintBinding {
+    name: String,
+    paint_uid: u64,
+    fill_uid: u64,
+    stroke_uid: u64,
+    stroke_width_uid: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CursorBindings {
+    progress: Vec<CursorProgressBinding>,
+    paint: CursorPaintBinding,
+}
+
+enum CursorComposition {
+    Bound { original: String, bindings: CursorBindings },
+    Legacy,
+}
+
 fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -345,34 +372,92 @@ fn decode_hex(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn composed_cursor_source(expression: &str) -> Option<(String, Vec<String>)> {
+fn composed_cursor_source(expression: &str) -> Option<CursorComposition> {
     let marker = expression.lines().next()?.strip_prefix(COMPOSED_CURSOR_PREFIX)?.strip_suffix(" */")?;
-    let (names, source) = marker.split_once(" source=")?;
+    let (refs, source) = marker.split_once(" source=")?;
     let original = decode_hex(source)?;
-    Some((original, names.split(',').map(str::to_string).filter(|name| !name.is_empty()).collect()))
+    if let Some(encoded) = refs.strip_prefix(" bindings=") {
+        let json = decode_hex(encoded)?;
+        let bindings = serde_json::from_str(&json).ok()?;
+        Some(CursorComposition::Bound { original, bindings })
+    } else {
+        Some(CursorComposition::Legacy)
+    }
 }
 
-fn compose_source_text_expression(body: &str, original: &str, animator_names: &[String]) -> std::result::Result<String, String> {
-    let literal = serde_json::to_string(original).map_err(|error| format!("cannot preserve the Source Text expression: {error}"))?;
-    let names_json = serde_json::to_string(animator_names).map_err(|error| format!("cannot encode cursor animator names: {error}"))?;
+fn compose_source_text_expression(body: &str, original: &str, bindings: &CursorBindings) -> std::result::Result<String, String> {
+    let rewritten = effectcraft_expr::rewrite::rewrite(original);
+    let literal = serde_json::to_string(&rewritten).map_err(|error| format!("cannot preserve the Source Text expression: {error}"))?;
+    let bindings_json = serde_json::to_string(bindings).map_err(|error| format!("cannot encode cursor animator bindings: {error}"))?;
     let encoded_source = original.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let names_marker = animator_names.join(",");
+    let encoded_bindings = bindings_json.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let progress_names = serde_json::to_string(&bindings.progress.iter().map(|binding| binding.name.as_str()).collect::<Vec<_>>())
+        .map_err(|error| format!("cannot encode cursor animator names: {error}"))?;
+    let progress_uids = serde_json::to_string(&bindings.progress.iter().map(|binding| binding.start_uid.to_string()).collect::<Vec<_>>())
+        .map_err(|error| format!("cannot encode cursor animator bindings: {error}"))?;
+    let paint_name = serde_json::to_string(&bindings.paint.name).map_err(|error| format!("cannot encode cursor animator name: {error}"))?;
     let style_source = if original.trim() == "value" {
         "text.sourceText.style"
     } else {
-        "__cursorSourceValue && __cursorSourceValue.doc ? __cursorSourceValue : text.sourceText.style.setText(String(__cursorSourceValue))"
+        "__cursorSourceValue && __cursorSourceValue.__isTextStyle ? __cursorSourceValue : text.sourceText.style.setText(String(__cursorSourceValue))"
     };
     let setup = format!(
-        "{COMPOSED_CURSOR_PREFIX}{names_marker} source={encoded_source} */\nvar __cursorSourceValue = (function() {{ return eval({literal}); }}).call(this);\nvar __cursorSourceStyle = {style_source};\nvar chars = Array.from(String(__cursorSourceValue));"
+        "{COMPOSED_CURSOR_PREFIX} bindings={encoded_bindings} source={encoded_source} */\nvar __cursorSourceValue = (function() {{ return eval({literal}); }}).call(this);\nvar __cursorSourceStyle = {style_source};\nvar chars = Array.from(String(__cursorSourceValue));"
     );
     let composed = body
-        .replace("var __cursorGroupNames = [\"Typewriter Cursor\"];", &format!("var __cursorGroupNames = {names_json};"))
+        .replace("var __cursorGroupNames = [\"Typewriter Cursor\"];", &format!("var __cursorGroupNames = {progress_names};"))
+        .replace("var __cursorProgressUids = [\"0\"];", &format!("var __cursorProgressUids = {progress_uids};"))
         .replace("var chars = Array.from(String(value));", &setup)
         .replace("text.sourceText.style.setText(cursor, n)", "__cursorSourceStyle.setText(cursor, n)");
+    let mut composed = composed.replace("\"Cursor Color\"", &paint_name);
+    for (property_name, variable, uid) in [
+        ("Cursor Paint", "cursorPaint", bindings.paint.paint_uid),
+        ("Fill Color", "cursorFill", bindings.paint.fill_uid),
+        ("Stroke Color", "cursorStroke", bindings.paint.stroke_uid),
+        ("Cursor Stroke Width", "cursorStrokeWidth", bindings.paint.stroke_width_uid),
+    ] {
+        let property_json = serde_json::to_string(property_name).map_err(|error| format!("cannot encode cursor property name: {error}"))?;
+        let needle = format!("var {variable} = thisLayer.text.animators({paint_name}).properties({property_json}).value;");
+        let replacement = format!(
+            "var __cursor{variable} = thisLayer.text.animators({paint_name}).properties({property_json});\nif (String(__cursor{variable}.__uid) !== \"{uid}\") throw new Error(\"Typewriter cursor animator binding is broken; restore its name\");\nvar {variable} = __cursor{variable}.value;"
+        );
+        composed = composed.replace(&needle, &replacement);
+    }
     if composed == body {
         return Err("the cursor preset's Source Text expression could not be composed".into());
     }
     Ok(composed)
+}
+
+fn cursor_animator_by_name<'a>(layer: &'a Layer, name: &str) -> std::result::Result<&'a PropGroup, String> {
+    let animators = layer.props.group("text/animators").ok_or("the cursor animator binding is broken")?;
+    let mut matches = animators.groups().filter(|animator| animator.name.eq_ignore_ascii_case(name));
+    let animator = matches.next().ok_or("the cursor animator binding is broken")?;
+    if animator.name != name || matches.next().is_some() {
+        return Err("the cursor animator binding is ambiguous; restore its original name".into());
+    }
+    Ok(animator)
+}
+
+fn validate_cursor_bindings(layer: &Layer, bindings: &CursorBindings) -> std::result::Result<(), String> {
+    for binding in &bindings.progress {
+        let animator = cursor_animator_by_name(layer, &binding.name)?;
+        if animator.prop("selectors/rangeSelector/start").map(|property| property.uid) != Some(binding.start_uid) {
+            return Err("the cursor animator binding is broken; restore its name".into());
+        }
+    }
+    let paint = cursor_animator_by_name(layer, &bindings.paint.name)?;
+    for (path, uid) in [
+        ("properties/cursorPaint", bindings.paint.paint_uid),
+        ("properties/fillColor", bindings.paint.fill_uid),
+        ("properties/strokeColor", bindings.paint.stroke_uid),
+        ("properties/cursorStrokeWidth", bindings.paint.stroke_width_uid),
+    ] {
+        if paint.prop(path).map(|property| property.uid) != Some(uid) {
+            return Err("the cursor animator binding is broken; restore its name".into());
+        }
+    }
+    Ok(())
 }
 
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -387,7 +472,23 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let layer = s.project.comp(cid).and_then(|comp| comp.layer(lid)).ok_or_else(|| bad(C, "no layer"))?;
     let source_expr = layer.props.prop("text/sourceText").and_then(|prop| prop.expr.as_ref()).filter(|expr| !expr.text.trim().is_empty()).cloned();
     let cursor_preset = preset.get("id").and_then(Value::as_str) == Some("typewriterCursor");
-    let prior_cursor = cursor_preset.then(|| source_expr.as_ref().and_then(|expr| composed_cursor_source(&expr.text))).flatten();
+    let source_body = preset.get("expr").and_then(|expr| expr.get("text/sourceText")).and_then(Value::as_str);
+    let prior_cursor = if cursor_preset { source_expr.as_ref().and_then(|expr| composed_cursor_source(&expr.text)) } else { None };
+    let prior_cursor = match prior_cursor {
+        Some(CursorComposition::Bound { original, bindings }) => {
+            validate_cursor_bindings(layer, &bindings).map_err(|error| bad(C, error))?;
+            let body = source_body.ok_or_else(|| bad(C, "the cursor preset has no Source Text expression"))?;
+            let expected = compose_source_text_expression(body, &original, &bindings).map_err(|error| bad(C, error))?;
+            if source_expr.as_ref().is_some_and(|expr| expr.text != expected) {
+                return Err(bad(C, "the cursor Source Text expression was edited; refusing to overwrite the change"));
+            }
+            Some((original, bindings))
+        }
+        Some(CursorComposition::Legacy) => {
+            return Err(bad(C, "this legacy cursor expression cannot be safely reapplied; remove it before applying the cursor preset again"));
+        }
+        None => None,
+    };
     let compose_source_expr = if cursor_preset {
         source_expr
             .as_ref()
@@ -396,7 +497,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
-    let mut cursor_animator_names = prior_cursor.map_or_else(Vec::new, |(_, names)| names);
+    let mut cursor_bindings = prior_cursor.map(|(_, bindings)| bindings);
     let preserve_disabled_source_expr = source_expr.as_ref().is_some_and(|expr| !expr.enabled);
     let now = s.time();
     let uids = s.edit(&format!("Apply Text Preset {name}"), None, |proj, _| {
@@ -425,9 +526,6 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                 if !(cursor_preset && base_name == "Typewriter Cursor") {
                     expr_animator_names.push((base_name.to_string(), aname.clone()));
                 }
-            }
-            if cursor_preset && base_name == "Typewriter Cursor" {
-                cursor_animator_names.push(aname.clone());
             }
             let mut g = build::text_animator(&mut ids, &aname, vec![]);
             let ease = a.get("ease").and_then(Value::as_bool).unwrap_or(false);
@@ -480,6 +578,33 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            if cursor_preset && base_name == "Typewriter Cursor" {
+                let start_uid =
+                    g.prop("selectors/rangeSelector/start").map(|property| property.uid).ok_or_else(|| bad(C, "cursor animator has no range start"))?;
+                cursor_bindings.get_or_insert_with(|| CursorBindings {
+                    progress: Vec::new(),
+                    paint: CursorPaintBinding { name: String::new(), paint_uid: 0, fill_uid: 0, stroke_uid: 0, stroke_width_uid: 0 },
+                });
+                if let Some(bindings) = cursor_bindings.as_mut() {
+                    bindings.progress.push(CursorProgressBinding { name: aname.clone(), start_uid });
+                }
+            }
+            if cursor_preset && base_name == "Cursor Color" {
+                let prop_uid = |path| g.prop(path).map(|property| property.uid).ok_or_else(|| bad(C, format!("cursor paint animator has no {path} property")));
+                cursor_bindings.get_or_insert_with(|| CursorBindings {
+                    progress: Vec::new(),
+                    paint: CursorPaintBinding { name: String::new(), paint_uid: 0, fill_uid: 0, stroke_uid: 0, stroke_width_uid: 0 },
+                });
+                if let Some(bindings) = cursor_bindings.as_mut() {
+                    bindings.paint = CursorPaintBinding {
+                        name: aname.clone(),
+                        paint_uid: prop_uid("properties/cursorPaint")?,
+                        fill_uid: prop_uid("properties/fillColor")?,
+                        stroke_uid: prop_uid("properties/strokeColor")?,
+                        stroke_width_uid: prop_uid("properties/cursorStrokeWidth")?,
+                    };
+                }
+            }
             uids.push(g.uid);
             anims.children.push(g.into());
         }
@@ -498,8 +623,9 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     if path == "text/sourceText"
                         && cursor_preset
                         && let Some(existing) = compose_source_expr.as_ref()
+                        && let Some(bindings) = cursor_bindings.as_ref()
                     {
-                        body = compose_source_text_expression(&body, existing, &cursor_animator_names).map_err(|error| bad(C, error))?;
+                        body = compose_source_text_expression(&body, existing, bindings).map_err(|error| bad(C, error))?;
                     }
                     pr.expr = Some(Expression { text: body, enabled: !(path == "text/sourceText" && preserve_disabled_source_expr) });
                 }

@@ -212,7 +212,9 @@ fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
     let layer = &s.active_comp().unwrap().layers[0];
     let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
     assert!(expression.starts_with("/* EffectCraft typewriter cursor animators="), "{expression}");
-    assert!(expression.contains("value + \\\"!\\\""), "{expression}");
+    assert!(expression.contains("source=76616c7565202b20222122"), "{expression}");
+    assert!(expression.contains("eval(\"__add(value,"), "{expression}");
+    assert!(expression.contains("__cursorSourceValue.__isTextStyle"), "{expression}");
     assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 2);
 
     s.execute("time.set", json!({"time": 1.0})).unwrap();
@@ -226,6 +228,36 @@ fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
     assert!((second_start.keys.last().unwrap().time.seconds() - 3.0).abs() < 0.01);
     assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 4);
     assert!(layer.props.prop("text/sourceText").unwrap().has_expression());
+}
+
+#[test]
+fn cursor_preset_refuses_to_replace_an_edited_composed_expression() {
+    let (mut s, t) = session();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr.as_mut().unwrap().text.push_str("\n// user edit");
+    let animator_count = layer.props.group("text/animators").unwrap().groups().count();
+
+    assert!(s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).is_err());
+    assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), animator_count);
+}
+
+#[test]
+fn cursor_preset_refuses_to_reapply_unverifiable_legacy_compositions() {
+    let (mut s, t) = session();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap();
+    let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    let (marker, rest) = expression.split_once(" bindings=").unwrap();
+    let (_, source) = rest.split_once(" source=").unwrap();
+    let legacy_expression = format!("{marker}Typewriter Cursor,Cursor Color source={source}");
+    layer.props.prop_mut("text/sourceText").unwrap().expr.as_mut().unwrap().text = legacy_expression;
+    let animator_count = layer.props.group("text/animators").unwrap().groups().count();
+
+    assert!(s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).is_err());
+    assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), animator_count);
 }
 
 #[test]

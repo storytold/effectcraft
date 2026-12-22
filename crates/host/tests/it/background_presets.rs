@@ -156,7 +156,9 @@ fn typewriter_cursor_composes_and_animates_existing_source_text_expression() {
 
     s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
     let layer_doc = &s.active_comp().unwrap().layers[0];
-    assert!(layer_doc.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text.contains("value + \\\"!\\\""));
+    let composed = &layer_doc.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    assert!(composed.contains("eval(\"__add(value,"), "{composed}");
+    assert!(composed.contains("source=76616c7565202b20222122"), "{composed}");
     let initial_animator_count = s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count();
     assert_eq!(initial_animator_count, 2);
 
@@ -176,6 +178,38 @@ fn typewriter_cursor_composes_and_animates_existing_source_text_expression() {
     assert_eq!(second_application_animator_count, initial_animator_count + 2, "each application adds its own two animators");
     let done_after_second = s.execute("prop.get", json!({"layer": layer, "path": "text/sourceText", "time": 3.6})).unwrap();
     assert_eq!(done_after_second["evaluated"], "Score!", "{done_after_second}");
+}
+
+#[test]
+fn typewriter_cursor_rewrites_arithmetic_inside_the_preserved_expression() {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "TC rewrite", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap();
+    let layer = s.execute("layer.newText", json!({"text": "unused", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.setExpression", json!({"layer": layer, "path": "text/sourceText", "expression": "String([1, 2] * 2)"})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+
+    let result = s.execute("prop.get", json!({"layer": layer, "path": "text/sourceText", "time": 2.6})).unwrap();
+    assert_eq!(result["evaluated"], "2,4", "{result}");
+}
+
+#[test]
+fn typewriter_cursor_preserves_text_style_expressions_and_rejects_rebound_animators() {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "TC style", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap();
+    let layer = s.execute("layer.newText", json!({"text": "Score", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.setExpression", json!({"layer": layer, "path": "text/sourceText", "expression": "text.sourceText.style.setFillColor([1, 0, 0, 1], 0, 5)"}))
+        .unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+
+    let image = frame(&s, 2.6).0;
+    assert!(image.iter().any(|pixel| pixel[3] > 0.5 && pixel[0] > 0.7 && pixel[1] < 0.2 && pixel[2] < 0.2), "source TextStyle operation is retained");
+
+    let cursor_uid = s.active_comp().unwrap().layers[0].props.group("text/animators/#1").unwrap().uid;
+    s.execute("prop.renameGroup", json!({"layer": layer, "prop": cursor_uid, "name": "Renamed Cursor"})).unwrap();
+    let animator_count = s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count();
+    let error = s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap_err();
+    assert!(error.to_string().contains("cursor animator binding"), "{error}");
+    assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), animator_count);
 }
 
 #[test]
