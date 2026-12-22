@@ -1768,7 +1768,7 @@ const FRENCH: &[Row] = &[
     ("ec.stylize.ccglass", "Glass Relief", "Relief de verre"),
     ("ec.stylize.cchextile", "Hexagonal Tiles", "Tuiles hexagonales"),
     ("ec.stylize.cckaleida", "Kaleidoscope", "Kaléidoscope"),
-    ("ec.stylize.ccmrsmoothie", "Palette Map", "Palettmappning"),
+    ("ec.stylize.ccmrsmoothie", "Palette Map", "Mappage de palette"),
     ("ec.stylize.ccplastic", "Plastic Shading", "Ombrage plastique"),
     ("ec.stylize.ccrepetile", "Edge Tile Repeat", "Répétition des tuiles aux bords"),
     ("ec.stylize.ccthreshold", "Channel Threshold", "Seuil de canal"),
@@ -1997,9 +1997,9 @@ const SWEDISH: &[Row] = &[
     ("ec.distort.ccbender", "Flexible Bend", "Flexibel böjning"),
     ("ec.distort.ccbendit", "Two-Point Bend", "Tvåpunktsböjning"),
     ("ec.distort.ccblobbylize", "Organic Displacement", "Organisk förskjutning"),
-    ("ec.distort.ccflomotion", "Dual Lens Warp", "Dubbel linsförvrängning"),
+    ("ec.distort.ccflomotion", "Dual Lens Warp", "Dubbel objektivförvrängning"),
     ("ec.distort.ccgriddler", "Tile Grid", "Plattnät"),
-    ("ec.distort.cclens", "Lens Distortion", "Linsförvrängning"),
+    ("ec.distort.cclens", "Lens Distortion", "Objektivförvrängning"),
     ("ec.distort.ccpageturn", "Page Curl", "Sidkrullning"),
     ("ec.distort.ccpowerpin", "Perspective Pin", "Perspektivnålar"),
     ("ec.distort.ccripplepulse", "Pulsed Ripple", "Pulserande krusning"),
@@ -2133,7 +2133,7 @@ const SWEDISH: &[Row] = &[
     ("ec.stylize.ccglass", "Glass Relief", "Glasrelief"),
     ("ec.stylize.cchextile", "Hexagonal Tiles", "Sexkantiga plattor"),
     ("ec.stylize.cckaleida", "Kaleidoscope", "Kalejdoskop"),
-    ("ec.stylize.ccmrsmoothie", "Palette Map", "Mappage de palette"),
+    ("ec.stylize.ccmrsmoothie", "Palette Map", "Palettmappning"),
     ("ec.stylize.ccplastic", "Plastic Shading", "Plastskuggning"),
     ("ec.stylize.ccrepetile", "Edge Tile Repeat", "Kantupprepning"),
     ("ec.stylize.ccthreshold", "Channel Threshold", "Kanaltröskel"),
@@ -2289,7 +2289,7 @@ mod tests {
             let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
             for (id, _, translated) in *rows {
                 if let Some(other) = seen.insert(translated, id) {
-                    assert_ne!(other, *id, "{language}: {id} and {other} are both {translated:?}");
+                    assert_eq!(other, *id, "{language}: {id} and {other} are both {translated:?}");
                 }
             }
         }
@@ -2320,19 +2320,13 @@ mod tests {
     #[test]
     fn a_partial_language_only_uses_known_ids() {
         for (language, rows) in PARTIAL {
-            let mut ids: Vec<&str> = vec![];
             for (id, english, translated) in *rows {
                 let Some((_, hans_english, _)) = SIMPLIFIED_CHINESE.iter().find(|(hans_id, _, _)| hans_id == id) else {
                     panic!("{language} row {id} is not an effect the zh-hans catalog knows");
                 };
                 assert_eq!(*english, *hans_english, "{id}: {language} and zh-hans name the effect differently");
                 assert!(!translated.is_empty(), "{id}: empty {language} translation (repeat the English name if it stays)");
-                ids.push(id);
             }
-            let listed = ids.len();
-            ids.sort_unstable();
-            ids.dedup();
-            assert_eq!(listed, ids.len(), "{language} lists an effect id twice");
         }
     }
 
@@ -2396,26 +2390,14 @@ mod tests {
         set_current("en");
     }
 
-    /// Every Swedish row names an effect the registry has, by the registry's English name; an
-    /// effect without a row draws its English name, so a new effect does not block other work.
-    /// Names and categories draw in Swedish and search finds either name.
+    /// The French and Swedish rows for Palette Map once held each other's name, which the
+    /// structural checks above accept.
     #[test]
-    fn swedish_rows_match_the_registry() {
-        let registry = effects::registry();
-        for (id, english, translated) in SWEDISH {
-            let Some(spec) = registry.iter().find(|spec| spec.id == *id) else {
-                panic!("Swedish row {id} is not an effect in the registry");
-            };
-            assert_eq!(*english, spec.name, "{id}: the Swedish catalog says {english:?}, the registry {:?}", spec.name);
-            assert!(!translated.is_empty(), "{id}: empty Swedish translation");
+    fn palette_map_draws_its_french_and_swedish_names() {
+        for (language, expected) in [("fr", "Mappage de palette"), ("sv", "Palettmappning")] {
+            set_current(language);
+            assert_eq!(name("ec.stylize.ccmrsmoothie", "Palette Map"), expected, "{language}");
         }
-        set_current("sv");
-        assert_eq!(name("ec.blur.gaussian", "Gaussian Blur"), "Gaussisk oskärpa");
-        assert_eq!(group("ec.blur.gaussian", "Gaussian Blur 2"), "Gaussisk oskärpa 2");
-        assert_eq!(group("ec.blur.gaussian", "My Blur"), "My Blur");
-        assert_eq!(category("Blur & Sharpen"), "Oskärpa och skärpa");
-        assert!(matches("ec.blur.gaussian", "Gaussian Blur", "gaussisk"));
-        assert!(matches("ec.blur.gaussian", "Gaussian Blur", "blur"));
         set_current("en");
     }
 

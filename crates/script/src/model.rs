@@ -4,6 +4,7 @@
 
 use effectcraft_engine::Session;
 use effectcraft_engine::color::Label;
+use effectcraft_engine::commands::key_comp_time;
 use effectcraft_keyframe::{Interp, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
@@ -33,6 +34,7 @@ fn layer_of<'a>(s: &'a Session, a: &J) -> Result<(ItemId, &'a Comp, &'a Layer), 
     Ok((cid, c, l))
 }
 
+/// Answers a script model query of the given `kind` against the session, dispatching to the matching reader, and errors on an unknown kind.
 pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
     match kind {
         "project" => Ok(project(s)),
@@ -52,13 +54,7 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
             let i = u(a, "index").unwrap_or(0) as usize;
             Ok(effectcraft_engine::command_specs().get(i.wrapping_sub(1)).map(|c| json!(c.id)).unwrap_or(J::Null))
         }
-        "exprError" => {
-            let code = a.get("code").and_then(J::as_str).unwrap_or("");
-            Ok(match s.expr_check {
-                Some(check) => json!(check(code).err().unwrap_or_default()),
-                None => json!(""),
-            })
-        }
+        "exprError" => expr_error(s, a),
         "labels" => Ok(json!(Label::ALL.iter().map(|l| l.name()).collect::<Vec<_>>())),
         "effects" => Ok(json!(
             effectcraft_engine::effects::all()
@@ -332,7 +328,7 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
     let node = *ch.last().ok_or("bad property")?;
     let parent_group: &PropGroup = if ch.len() >= 2 { ch[ch.len() - 2].as_group().ok_or("bad tree")? } else { &l.props };
     let top = if ch.len() == 1 { ae_order::ae_index(l, node.match_id()) } else { None };
-    let index = top.unwrap_or_else(|| parent_group.children.iter().position(|x| x.uid() == uid).map(|i| i + 1).unwrap_or(0));
+    let index = top.unwrap_or_else(|| matchnames::number_of(parent_group, uid).unwrap_or(0));
     let parent_uid = if ch.len() >= 2 { ch[ch.len() - 2].uid() } else { l.props.uid };
     let match_name = matchnames::node(&ch);
     let instance_parent = indexed_parade(parent_group) && ch.len() >= 2 || (ch.len() == 2 && ch[0].match_id() == "contents");
@@ -347,7 +343,7 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
             let instance = matches!(g.kind, GroupKind::Indexed | GroupKind::Effect { .. } | GroupKind::Mask { .. } | GroupKind::Tracker { .. });
             o["kind"] = json!("group");
             o["numProperties"] = json!(g.children.len());
-            o["children"] = json!(g.children.iter().map(Node::uid).collect::<Vec<_>>());
+            o["children"] = json!(matchnames::numbered(g).into_iter().map(Node::uid).collect::<Vec<_>>());
             o["propertyType"] = json!(if indexed_parade(g) { "INDEXED_GROUP" } else { "NAMED_GROUP" });
             o["enabled"] = json!(g.enabled);
             o["canSetEnabled"] = json!(instance);
@@ -498,7 +494,7 @@ fn child(s: &Session, a: &J) -> R {
         };
     }
     let found = match &key {
-        J::Number(n) => n.as_u64().and_then(|i| g.children.get((i as usize).checked_sub(1)?)),
+        J::Number(n) => n.as_u64().and_then(|i| matchnames::nth(g, usize::try_from(i).ok()?)),
         J::String(k) => find_child(l, g, k, NESTED_CHILD_DEPTH),
         _ => None,
     };
@@ -532,6 +528,7 @@ fn text_json(d: &TextDoc) -> J {
     doc
 }
 
+/// Returns the property's value at the requested time, evaluating its expression unless `pre` is set.
 fn value(s: &Session, a: &J) -> R {
     let (cid, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").ok_or("missing uid")?;
@@ -541,14 +538,26 @@ fn value(s: &Session, a: &J) -> R {
     let v = if pre || !p.has_expression() {
         p.value_at(l.layer_time(t))
     } else {
-        let mut ctx = EvalCtx::new(&s.project, cid, c, t);
-        ctx.expr = s.expr.as_deref();
         // Sample expressions (`sampleImage`) read footage through the session's source; without
         // it footage layers sample as transparent (#1000).
-        ctx.footage = Some(s.footage.as_ref());
-        ctx.value(l, p)
+        effectcraft_engine::commands::expr_tools::eval_ctx(s, cid, c, t).value(l, p)
     };
     Ok(js_value(c, &v))
+}
+
+/// `Property.expressionError`: why the property's expression fails at the comp's current time
+/// (where After Effects evaluates it; the prelude sends no `time`, a direct query may give one
+/// in comp seconds). The message is the one `expr.errors` gives: an evaluation error (an
+/// exception or a non-finite result) or the syntax error that disabled it; `""` when it
+/// evaluates (#3219).
+fn expr_error(s: &Session, a: &J) -> R {
+    let (cid, c, l) = layer_of(s, a)?;
+    let uid = u(a, "uid").ok_or("missing uid")?;
+    let p = l.props.find(uid).ok_or("the property no longer exists (it was deleted)")?;
+    let t = f(a, "time").map(Tick::from_seconds_f64).unwrap_or_else(|| s.time_of(cid));
+    // With the footage source, like `value`: `sampleImage` must not fail for want of it (#1000).
+    let ctx = EvalCtx { footage: Some(s.footage.as_ref()), expr: s.expr.as_deref(), ..EvalCtx::new(&s.project, cid, c, t) };
+    Ok(json!(effectcraft_engine::commands::expr_tools::property_error(&ctx, s.expr_check, l, p).unwrap_or_default()))
 }
 
 fn interp(i: Interp) -> &'static str {
@@ -584,7 +593,7 @@ fn keys(s: &Session, a: &J) -> R {
         // Spatial tangents as the motion path plays (auto-Bezier and continuous keys too).
         let (spatial_in, spatial_out) = if p.spatial { effectcraft_keyframe::spatial_tangents(&p.keys, i) } else { (k.spatial_in, k.spatial_out) };
         json!({
-            "time": l.comp_time(k.time).seconds(),
+            "time": key_comp_time(l, k.time).seconds(),
             "layerTime": k.time.seconds(),
             "value": js_value(c, &k.value),
             "inInterp": interp(k.in_interp), "outInterp": interp(k.out_interp),

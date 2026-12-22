@@ -29,7 +29,7 @@ pub(crate) mod icc;
 mod keys;
 mod markers;
 mod masks;
-mod plan;
+pub(crate) mod plan;
 mod report;
 mod settings;
 mod shapes;

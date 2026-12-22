@@ -115,7 +115,9 @@ impl EffectcraftApp {
         // keep up (#2473).
         let lead = if video { self.sound_frame(fr, wa, wb, plan.map_or(1, |p| p.step)).unwrap_or(cur) } else { cur };
         let ahead = self.prefetch_ahead(ctx, now);
-        let queued = self.frames.inflight();
+        // Other comps' frames are called off while only the active comp caches; one still
+        // finishing must not take this preview's prefetch slots.
+        let queued = if self.ui.only_cache_active_comp { self.frames.inflight_for(cid) } else { self.frames.inflight() };
         let series = self.frame_series(cid, scale);
         // The preview's position orders prefetch and eviction (#595).
         let playhead = plan.filter(|p| p.video).map(|p| frames::Playhead { series, cur: lead, start: p.start, end: p.end, step: p.step, looping: p.looping });
@@ -140,7 +142,7 @@ impl EffectcraftApp {
             return;
         }
         let step = plan.map_or(1, |p| p.step);
-        let fit_ahead = self.frames_that_fit(&c, scale) - 1;
+        let fit_ahead = self.frames.prefetch_window(self.native_preview(&c, scale), self.frame_bytes(&c, scale), self.playback.playing);
         self.prefetch_playback(&PlaybackPass { cur: lead, ..pass }, fit_ahead);
         self.wake_silent_preview();
         self.pump_meters(ctx, now);
@@ -194,7 +196,8 @@ impl EffectcraftApp {
             let mut cut = p;
             (cut.start, cut.end) = (p.first, (p.first + (fit - 1) * p.step).min(p.end));
             self.playback.plan = Some(cut);
-            self.toast = Some((format!("Preview cut to {fit} of {n} frames: no more fit in the RAM preview (Settings ▸ Memory & CPU)"), now));
+            let message = crate::i18n::tr_args("Preview shortened to {} of {} frames to fit the preview cache.", &[&fit, &n]);
+            self.toast = Some((message, now));
             ctx.request_repaint();
             return true;
         }
@@ -237,7 +240,7 @@ impl EffectcraftApp {
                 Some(if f > wb { wa + (f - wb - 1).rem_euclid((wb - wa + 1).max(1)) } else { f })
             }
         };
-        let cached = self.frames.cached_frames(&series);
+        let cached = self.frames.cached_snapshot(&series);
         let uncached = |f: i64| cached.binary_search(&f).is_err();
         let first = match plan.filter(|_| self.playback.playing) {
             Some(p) => (0..fit_ahead.min((p.end - p.start) / p.step.max(1) + 1))
@@ -298,14 +301,15 @@ impl EffectcraftApp {
         self.playback.start_frame = cur;
         // `prefetch_playback` requests every uncached frame of offsets 0..window from here.
         let window = (ahead * 3).min(fit - 1);
-        let need = self.frames.get(&FrameKey { frame: cur, ..series }).map(|img| startup_frames(ahead, window, self.frames.budget(), img.bytes()));
+        let budget = self.frames.preview_budget(self.native_preview(comp, scale));
+        let need = self.frames.get(&FrameKey { frame: cur, ..series }).map(|img| startup_frames(ahead, window, budget, img.bytes()));
         if need.is_some() && self.playback.first_cached.is_none() {
             self.playback.first_cached = Some(now);
         }
         // Don't wait for frames the RAM preview can't hold (not even one frame fits), for the
         // frames ahead longer than STARTUP_WAIT once the first is in, nor longer than
         // STARTUP_LIMIT in all (a frame that never gets cached).
-        let give_up = (self.frames.budget() as f64) < self.frame_bytes(comp, scale)
+        let give_up = (budget as f64) < self.frame_bytes(comp, scale)
             || self.playback.first_cached.is_some_and(|t| now - t >= STARTUP_WAIT)
             || now - self.playback.starting_since >= STARTUP_LIMIT;
         if !give_up && !need.is_some_and(|n| self.cached_ahead(&p, &series, cur, n)) {
@@ -421,7 +425,7 @@ impl EffectcraftApp {
     /// (a picture off the plan's frame step) or never reach (a sound behind the picture).
     fn latest_cached_before(&self, pass: &PlaybackPass<'_>, target: i64) -> Option<i64> {
         let PlaybackPass { plan, series, cur, window, looping, .. } = *pass;
-        let cached = self.frames.cached_frames(&series);
+        let cached = self.frames.cached_snapshot(&series);
         let mut best = None;
         for k in 1..=(window.last - window.first + 1).max(1) {
             let Some(f) = plan.map_or(Some(cur + k), |p| p.frame_after(cur, k)) else { break };
@@ -551,7 +555,7 @@ impl EffectcraftApp {
     /// near the end of a preview that doesn't loop: its cached tail is a full lead). See
     /// [`lead_of`].
     fn cached_lead(&self, pass: &PlaybackPass<'_>, max: i64) -> (i64, i64) {
-        lead_of(|k| pass.frame_after(pass.cur, k), &self.frames.cached_frames(&pass.series), max)
+        lead_of(|k| pass.frame_after(pass.cur, k), &self.frames.cached_snapshot(&pass.series), max)
     }
 
     /// Settings ▸ Previews ▸ Lower Resolution When Playback Can't Keep Up: a preview at
@@ -566,7 +570,9 @@ impl EffectcraftApp {
         let since = pb.adaptive.map_or(pb.starting_since, |(_, t)| t);
         let step = pb.plan.map_or(1, |p| p.step).max(1) as f64;
         let lower = scale * 0.5;
-        if !self.session.prefs.previews.adaptive_playback
+        if (self.ui.viewer.cpu_preview != craft_preview_policy::Mode::Adaptive
+            && self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, scale)))
+            || !self.session.prefs.previews.adaptive_playback
             || pb.res.is_some()
             || !self.viewer_res().is_auto()
             || now - since < 2.0
@@ -631,7 +637,8 @@ impl EffectcraftApp {
         let fit = self.frames_that_fit(comp, scale).min(n);
         // One thread each (`Frames::request_background`), so every frame thread takes one.
         let slots = self.frames_parallelism().max(1);
-        let mut queued = self.frames.inflight();
+        let cid = ItemId(series.comp);
+        let mut queued = if self.ui.only_cache_active_comp { self.frames.inflight_for(cid) } else { self.frames.inflight() };
         let mut pending = false;
         for k in 0..fit {
             let f = wa + (cur - wa + k).rem_euclid(n);
@@ -650,24 +657,27 @@ impl EffectcraftApp {
         }
     }
 
-    /// How many viewer frames of `comp` at `scale` the RAM preview budget holds (90 % of it,
-    /// at least one).
     /// The frames of `plan` from `cur` to its end, or as many as fit in the RAM preview, are
     /// cached: sound can play from `cur` in real time.
     fn cached_ahead(&self, plan: &effectcraft_engine::preview::PreviewPlan, series: &FrameKey, cur: i64, fit: i64) -> bool {
-        let cached = self.frames.cached_frames(series);
+        let cached = self.frames.cached_snapshot(series);
         (0..fit).map_while(|k| plan.frame_after(cur, k)).take_while(|f| *f >= cur).all(|f| cached.binary_search(&f).is_ok())
     }
 
     fn frames_that_fit(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> i64 {
-        ((self.frames.budget() as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
+        ((self.frames.preview_budget(self.native_preview(comp, scale)) as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
+    }
+
+    fn native_preview(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> bool {
+        self.gpu.is_some() && self.session.project.settings.gpu_acceleration && self.gpu_display() && self.native_window_fits(comp, scale)
     }
 
     /// Bytes of one comp-sized viewer frame at `scale` (Extended Viewer frames are larger; 32 bpc
     /// frames are half floats, twice the bytes of 8-bit ones).
-    fn frame_bytes(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> f64 {
+    pub(super) fn frame_bytes(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> f64 {
         let side = |n: u32| (n as f64 * scale).ceil().max(1.0);
-        side(comp.width) * side(comp.height) * frames::frame_pixel_bytes(&self.session.project.settings) as f64
+        let pixel = if self.f16_viewer_frames() { frames::F16_PIXEL_BYTES } else { 4 };
+        side(comp.width) * side(comp.height) * pixel as f64
     }
 
     /// Frames rendered at once by a preview or idle caching: the lanes (in the browser the frame

@@ -22,7 +22,7 @@ use effectcraft_effects::{Buf, Coverage, EffectCtx};
 use effectcraft_raster::Image;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::GBuf;
+use crate::effects::{GBuf, rgb, run};
 use crate::fx_pixel2::gauss_plane;
 
 /// Compute entry points in `fx_gen2.wgsl`.
@@ -46,25 +46,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.obsolete.lightning",
-    "ec.generate.advancedlightning",
-    "ec.generate.beam",
-    "ec.generate.lensflare",
-    "ec.generate.radiowaves",
-    "ec.generate.vegas",
-    "ec.generate.stroke",
-    "ec.generate.scribble",
-    "ec.generate.writeon",
-    "ec.generate.paintbucket",
-    "ec.generate.eyedropperfill",
-    "ec.generate.ccgluegun",
-    "ec.generate.ccthreads",
-    "ec.generate.audiospectrum",
-    "ec.generate.audiowaveform",
-    "ec.obsolete.basictext",
-    "ec.obsolete.pathtext",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::GEN2;
 
 /// Largest item table (floats) the raster kernels take; bigger plans render on the CPU.
 const MAX_FLOATS: usize = 1 << 24;
@@ -91,14 +73,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// A same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, aux, &out, data);
-    b.img = out;
-    Some(b)
-}
-
 /// The buffer on the CPU for building a plan: its pixels when `pixels` (read back), else only
 /// its geometry.
 fn cpu_buf(e: &mut Enc, b: &GBuf, pixels: bool) -> Option<Buf> {
@@ -106,11 +80,7 @@ fn cpu_buf(e: &mut Enc, b: &GBuf, pixels: bool) -> Option<Buf> {
     Some(Buf { img, offset: b.offset, scale: b.scale })
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
-}
-
-// ---------------------------------------------------------------- tiled item raster
+// tiled item raster
 
 /// Items with their integer pixel bounds, binned into 16 × 16 tiles.
 struct Items {
@@ -259,7 +229,7 @@ fn coverage(e: &mut Enc, w: u32, h: u32, cov: &Coverage) -> Option<GpuImage> {
     }
 }
 
-// ---------------------------------------------------------------- Stroke, Scribble, Vegas, Write-on
+// Stroke, Scribble, Vegas, Write-on
 
 fn paint(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, effectcraft_effects::plan_reads_pixels(id, ctx))?;
@@ -279,7 +249,7 @@ fn paint(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_paint", &p, b, Some(&cov), None)
 }
 
-// ---------------------------------------------------------------- Audio Spectrum / Waveform
+// Audio Spectrum / Waveform
 
 fn marks(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -294,7 +264,7 @@ fn marks(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_marks", &p, b, Some(&cov), None)
 }
 
-// ---------------------------------------------------------------- Lightning / Advanced Lightning
+// Lightning / Advanced Lightning
 
 fn lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -302,7 +272,7 @@ fn lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (w, h) = (b.img.width, b.img.height);
     let core = Variant { mul: plan.core, min: 0.3, ..Variant::plain(0.6) };
     let cov = raster_segs(e, w, h, plan.segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[Variant::plain(0.0), core])?;
-    let glow = gauss_plane(e, &cov, plan.width * 0.5, plan.width * 0.5);
+    let glow = gauss_plane(e, &cov, plan.width * 0.5, plan.width * 0.5)?;
     let m = e.scratch(w, h);
     e.pixels("fg2_pair", &Params::default(), &cov, Some(&glow), &m, None);
     let mut p = Params::default();
@@ -322,7 +292,7 @@ fn advanced_lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let linear = Variant { linear: true, ..Variant::plain(0.0) };
     let core = raster_segs(e, w, h, segs.iter().map(|(a, z, i)| ([a.0, a.1], [z.0, z.1], core_r, *i)), &[linear])?;
     let glow = glow_r > 0.5;
-    let blurred = if glow { gauss_plane(e, &core, glow_r / 3.0, glow_r / 3.0) } else { core.clone() };
+    let blurred = if glow { gauss_plane(e, &core, glow_r / 3.0, glow_r / 3.0)? } else { core.clone() };
     let m = e.scratch(w, h);
     e.pixels("fg2_pair", &Params::default(), &core, Some(&blurred), &m, None);
     let mut p = Params::default();
@@ -333,7 +303,7 @@ fn advanced_lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_adv_bolt", &p, b, Some(&m), None)
 }
 
-// ---------------------------------------------------------------- Basic Text / Path Text
+// Basic Text / Path Text
 
 fn text(e: &mut Enc, id: &str, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -357,8 +327,6 @@ fn text(e: &mut Enc, id: &str, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     }
     Some(b)
 }
-
-// ---------------------------------------------------------------- Radio Waves
 
 fn radio_waves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -414,7 +382,7 @@ fn radio_waves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_radio", &p, b, sdf.as_ref(), Some(&buf))
 }
 
-// ---------------------------------------------------------------- Beam / Lens Flare
+// Beam / Lens Flare
 
 fn beam(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -438,6 +406,7 @@ fn lens_flare(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let f = b.to_px(pr.v2("flareCenter"));
     let lens = pr.e("lensType");
+    let (rotation, length, flare_color, spike_color) = effectcraft_effects::flare_style(pr);
     let (w, h) = (ctx.layer_size[0] * b.scale, ctx.layer_size[1] * b.scale);
     let c = (b.offset[0] + w * 0.5, b.offset[1] + h * 0.5);
     let diag = (w * w + h * h).sqrt().max(1.0);
@@ -452,15 +421,31 @@ fn lens_flare(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.u[0][0] = ghosts.len() as u32;
     p.f[0] = [f.0 as f32, f.1 as f32, c.0 as f32, c.1 as f32];
     p.f[1] = [diag as f32, core_k, rays, halo_r];
-    p.f[2] = [(pr.f("flareBrightness") / 100.0) as f32, (pr.f("blendWithOriginal") / 100.0) as f32, 0.0, 0.0];
+    p.f[2] = [(pr.f("flareBrightness") / 100.0) as f32, (pr.f("blendWithOriginal") / 100.0) as f32, rotation as f32, length as f32];
+    p.f[3] = rgb(flare_color);
+    p.f[4] = rgb(spike_color);
     let buf = e.data(&data);
     run(e, "fg2_flare", &p, b, None, Some(&buf))
 }
 
-// ---------------------------------------------------------------- CC Glue Gun / CC Threads
+// CC Glue Gun / CC Threads
 
 fn glue_gun(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
+    // Not on the GPU path: Wobble, Light or Shading away from their defaults (the kernel draws
+    // the default light); the CPU effect renders them.
+    let spec = effectcraft_effects::find("ec.generate.ccgluegun")?;
+    let custom = spec.params.iter().filter(|ps| ps.id.starts_with("wobble") || ps.id.starts_with("light/") || ps.id.starts_with("shading/")).any(|ps| {
+        let default = effectcraft_effects::default_value(ps, ctx.layer_size);
+        match (pr.get(ps.id), &default) {
+            (Some(effectcraft_keyframe::Value::Vec2(v)), effectcraft_keyframe::Value::Vec2(d)) => (v[0] - d[0]).abs() > 1e-6 || (v[1] - d[1]).abs() > 1e-6,
+            (Some(v), d) => v != d,
+            (None, _) => false,
+        }
+    });
+    if custom {
+        return None;
+    }
     let q = b.to_px(pr.v2("brushPosition"));
     let rad = (pr.f("strokeWidth") * b.scale * 0.5).max(0.5);
     let refl = pr.f("reflection").to_radians();
@@ -500,7 +485,7 @@ fn threads(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_threads", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- Paint Bucket / Eyedropper Fill
+// Paint Bucket / Eyedropper Fill
 
 fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -528,7 +513,7 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cov = match pr.e("stroke") {
         1 => {
             let s = pr.f("featherSoftness") * sc * 0.5;
-            if s > 0.05 { gauss_plane(e, &region, s, s) } else { region }
+            if s > 0.05 { gauss_plane(e, &region, s, s)? } else { region }
         }
         2 => morph_frac(e, &region, pr.f("spreadRadius") * sc, DILATE_X),
         3 => morph_frac(e, &region, pr.f("spreadRadius") * sc, ERODE_X),
@@ -539,7 +524,7 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             cov_kernel(e, 2, &out, &inn)
         }
         _ => {
-            let blurred = gauss_plane(e, &region, 0.5, 0.5);
+            let blurred = gauss_plane(e, &region, 0.5, 0.5)?;
             cov_kernel(e, 0, &region, &blurred)
         }
     };

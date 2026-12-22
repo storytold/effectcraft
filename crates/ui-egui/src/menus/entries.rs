@@ -55,9 +55,22 @@ pub(crate) fn panel_shown(app: &EffectcraftApp, p: PanelKind) -> bool {
     }
 }
 
-/// The command a menu entry runs when chosen from a menu: Window ▸ `<panel>` closes a panel whose
-/// entry is checked, as in After Effects (#1630). Shortcuts and agents calling `window.panel`
-/// still only show the panel.
+/// Whether panel `p` is loaded in the workspace: docked in a group (front tab or not, covered by a
+/// maximized panel or not) or floating. Window ▸ `<panel>` is checked then, as in After Effects
+/// (#5006); it is unchecked only when the panel is in no group.
+pub(crate) fn panel_loaded(app: &EffectcraftApp, p: PanelKind) -> bool {
+    app.ui.dock.is_open(p)
+}
+
+/// Whether the ScriptUI panel of the script `name` (File ▸ Scripts ▸ ScriptUI Panels) is loaded.
+pub(crate) fn script_panel_loaded(app: &EffectcraftApp, name: &str) -> bool {
+    app.session.script_ui.windows.iter().any(|w| w.kind == effectcraft_engine::scriptui::WindowKind::Panel && w.script == name)
+}
+
+/// The command a menu entry runs when chosen from a menu: Window ▸ `<panel>` closes a panel that
+/// is on screen, as in After Effects (#1630). A panel loaded behind another tab (checked too) is
+/// brought to the front instead, by `window.panel` itself (#5006). Shortcuts and agents calling
+/// `window.panel` still only show the panel.
 pub(crate) fn menu_choice(app: &EffectcraftApp, id: String, params: Value) -> (String, Value) {
     if id == "window.panel"
         && let Some(p) = params.get("panel").and_then(Value::as_str).and_then(PanelKind::from_name)
@@ -84,7 +97,8 @@ pub(crate) fn entry_checked(app: &EffectcraftApp, e: &MenuEntry) -> Option<bool>
         "playback.audio" => Some(app.session.prefs.preview.active().include_audio),
         "window.workspace" => Some(pstr("name").is_some_and(|n| n == app.ui.workspace)),
         // The Tools panel is the header toolbar: always on screen.
-        "window.panel" => Some(pstr("panel").is_some_and(|n| n.eq_ignore_ascii_case("tools") || PanelKind::from_name(n).is_some_and(|p| panel_shown(app, p)))),
+        "window.panel" => Some(pstr("panel").is_some_and(|n| n.eq_ignore_ascii_case("tools") || PanelKind::from_name(n).is_some_and(|p| panel_loaded(app, p)))),
+        "window.scriptPanel" if pstr("name").is_some() => Some(pstr("name").is_some_and(|n| script_panel_loaded(app, n))),
         "view.panelBackground" if e.params.get("pick").is_none() => {
             let cur = match v.pasteboard {
                 None => "mediumGray",
@@ -101,6 +115,12 @@ pub(crate) fn entry_checked(app: &EffectcraftApp, e: &MenuEntry) -> Option<bool>
 }
 
 pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
+    // A disabled macOS menu item lets its key through, so a native file dialog gets Cmd+A, C, V
+    // (and Z) instead of the Edit menu acting on the window behind it (#1986). Only macOS: the
+    // native menu bar owns the keys there, and Linux's portal dialog is a separate window.
+    if cfg!(target_os = "macos") && e.command.starts_with("edit.") && app.file_dialogs.count() > 0 {
+        return false;
+    }
     // The Project-panel enabled rules mirror the invoke redirects, so they stand down for the
     // same reason (see the redirect block): while a text edit is open the menu items must be
     // enabled by what their routed command can do, or the menu grays out commands that work.
@@ -125,8 +145,13 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
     if e.command == "edit.clear" && app.ui.focused == PanelKind::RenderQueue {
         return !app.session.is_rendering() && !app.session.project.render_queue.is_empty();
     }
+    // Edit ▸ Duplicate copies the selected Render Queue item while that panel has focus
+    // (#3668); the redirect in `invoke` needs the same rule so the entry is not grayed out.
+    if e.command == "edit.duplicate" && app.ui.focused == PanelKind::RenderQueue {
+        return !app.session.is_rendering() && !app.session.project.render_queue.is_empty();
+    }
     if e.command == "file.close" && super::invoke::no_params(&e.params) && app.ui.focused == PanelKind::RenderQueue {
-        return !app.ui.dock.locked;
+        return !app.ui.dock_locked;
     }
     if e.command == "window.panel" {
         return true;

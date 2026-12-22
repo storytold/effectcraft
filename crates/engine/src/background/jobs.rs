@@ -33,6 +33,8 @@ struct TaskState {
     total: u64,
     message: String,
     finished: bool,
+    /// The work panicked: the task failed even if a cancel was asked first.
+    panicked: bool,
 }
 
 impl TaskCtl {
@@ -56,8 +58,15 @@ impl TaskCtl {
 
 type Work = Box<dyn FnOnce(&TaskCtl) -> Result<Apply, String> + Send>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskScope {
+    Project,
+    Cache,
+}
+
 /// A generic background task.
 pub struct Task {
+    scope: TaskScope,
     pub id: u64,
     pub kind: &'static str,
     pub label: String,
@@ -65,6 +74,26 @@ pub struct Task {
     started: web_time::Instant,
     result: Arc<Mutex<Option<Result<Apply, String>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) on_cancel: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Task {
+    fn drop(&mut self) {
+        // An abandoned timeline export must stop writing before teardown returns.
+        // Drop its result without publishing the document.
+        if self.kind == "exportTimeline"
+            && let Some(worker) = self.thread.take()
+        {
+            self.ctl.cancel.store(true, Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some(tx) = self.on_cancel.take() {
+                let _ = tx.send(());
+            }
+            let _ = worker.join();
+        }
+    }
 }
 
 /// A finished job (kept for the Progress panel and agents).
@@ -122,19 +151,49 @@ impl Session {
         wait: bool,
         work: impl FnOnce(&TaskCtl) -> Result<Apply, String> + Send + 'static,
     ) -> crate::Result<Value> {
+        self.start_task(TaskScope::Project, kind, label.into(), wait, Box::new(work))
+    }
+
+    pub(crate) fn spawn_cache_task(
+        &mut self,
+        kind: &'static str,
+        label: &str,
+        wait: bool,
+        work: impl FnOnce(&TaskCtl) -> Result<Value, String> + Send + 'static,
+    ) -> crate::Result<Value> {
+        self.start_task(
+            TaskScope::Cache,
+            kind,
+            label.into(),
+            wait,
+            Box::new(move |ctl| {
+                let report = work(ctl)?;
+                Ok(Box::new(move |_| Ok(report)))
+            }),
+        )
+    }
+
+    fn start_task(&mut self, scope: TaskScope, kind: &'static str, label: String, wait: bool, work: Work) -> crate::Result<Value> {
         let id = self.next_task_id;
         self.next_task_id += 1;
         let ctl = Arc::new(TaskCtl::default());
         let result: Arc<Mutex<Option<Result<Apply, String>>>> = Arc::new(Mutex::new(None));
-        let label = label.into();
         let wait = wait || cfg!(target_arch = "wasm32");
-        let work: Work = Box::new(work);
         let run = {
             let (ctl, result) = (ctl.clone(), result.clone());
             move || {
-                let r = work(&ctl);
+                // On this thread no command guard runs: a panic in the work becomes the task's
+                // error, so the task still finishes (as failed) instead of listing as running
+                // until the project closes.
+                let what = format!("background task `{kind}`");
+                let (r, panicked) = match crate::guard::guarded(&what, || Ok(work(&ctl))) {
+                    Ok(r) => (r, false),
+                    Err(e) => (Err(e.to_string()), true),
+                };
                 *lock(&result) = Some(r);
-                lock(&ctl.state).finished = true;
+                let mut st = lock(&ctl.state);
+                st.panicked = panicked;
+                st.finished = true;
             }
         };
         let thread = if wait {
@@ -143,7 +202,18 @@ impl Session {
         } else {
             Some(std::thread::Builder::new().name(format!("task-{kind}")).spawn(run).map_err(|e| crate::EngineError::Other(e.to_string()))?)
         };
-        self.tasks.push(Task { id, kind, label, ctl, started: web_time::Instant::now(), result, thread });
+        self.tasks.push(Task {
+            scope,
+            id,
+            kind,
+            label,
+            ctl,
+            started: web_time::Instant::now(),
+            result,
+            thread,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            on_cancel: None,
+        });
         if wait {
             let rec = self.finish_task(self.tasks.len() - 1);
             return match rec.status.as_str() {
@@ -154,13 +224,25 @@ impl Session {
         Ok(json!({"job": format!("task:{id}"), "started": true}))
     }
 
+    /// Desktop shutdown can terminate the process before session destructors run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn discard_timeline_exports(&mut self) {
+        for task in &self.tasks {
+            if task.kind == "exportTimeline" {
+                task.ctl.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.tasks.retain(|t| t.kind != "exportTimeline");
+    }
+
     fn finish_task(&mut self, i: usize) -> JobRecord {
         let mut t = self.tasks.remove(i);
         if let Some(th) = t.thread.take() {
             let _ = th.join();
         }
         let r = lock(&t.result).take();
-        let cancelled = t.ctl.cancelled();
+        let panicked = lock(&t.ctl.state).panicked;
+        let cancelled = t.scope == TaskScope::Project && t.ctl.cancelled();
         let (status, message, result) = match r {
             Some(Ok(apply)) if !cancelled => match apply(self) {
                 // A task may say how it went (`toast`: "Imported 3 items").
@@ -168,10 +250,14 @@ impl Session {
                 Err(e) => ("failed", e.to_string(), Value::Null),
             },
             Some(Ok(_)) => ("cancelled", String::new(), Value::Null),
+            // The work never returned, so a cancel asked before the panic did not end it.
+            Some(Err(e)) if panicked => ("failed", e, Value::Null),
             Some(Err(e)) if cancelled || e == crate::render_queue::CANCELLED => ("cancelled", String::new(), Value::Null),
             Some(Err(e)) => ("failed", e, Value::Null),
             None => ("failed", "the task stopped".into(), Value::Null),
         };
+        let has_errors = result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
+        let status = if t.scope == TaskScope::Cache && has_errors { "failed" } else { status };
         let rec = JobRecord {
             id: format!("task:{}", t.id),
             kind: t.kind.into(),
@@ -187,7 +273,7 @@ impl Session {
             "cancelled" => format!("{} cancelled", t.label),
             _ => format!("{} failed: {message}", t.label),
         };
-        self.events.push(crate::Event::Toast { message: toast, error: status == "failed" });
+        self.events.push(crate::Event::Toast { message: toast, error: status == "failed" || has_errors });
         self.job_log.push(rec.clone());
         if self.job_log.len() > 50 {
             self.job_log.remove(0);
@@ -263,7 +349,7 @@ impl Session {
         if let Some(p) = self.roto_progress()
             && !p.finished
         {
-            out.push(info("roto", "roto", "Roto Brush propagation".into(), p.done, p.total, true, String::new()));
+            out.push(info("roto", "roto", "Roto Brush propagation".into(), p.done, p.total, true, p.preparing.map_or_else(String::new, |_| p.banner())));
         }
         if let Some(j) = self.offloaded(crate::offload::JobKind::WarpPlan) {
             out.push(info("warpPlan", "warp", "Warp Stabilizer: Stabilizing".into(), j.progress.done, j.progress.total, true, String::new()));
@@ -297,7 +383,14 @@ impl Session {
                 let Some(n) = id.strip_prefix("task:").and_then(|n| n.parse::<u64>().ok()) else { return false };
                 match self.tasks.iter().find(|t| t.id == n) {
                     Some(t) => {
+                        // (checked and flagged under the state lock the task finishes under, so
+                        // it can't finish between the two)
+                        let state = lock(&t.ctl.state);
+                        if t.scope == TaskScope::Cache && state.finished {
+                            return false;
+                        }
                         t.ctl.cancel.store(true, Ordering::Relaxed);
+                        drop(state);
                         true
                     }
                     None => false,
@@ -317,15 +410,43 @@ impl Session {
         h.merge_key = None;
     }
 
-    /// Cancel and drop every task (new/open project).
-    pub(crate) fn drop_tasks(&mut self) {
-        for t in &self.tasks {
+    pub(crate) fn drop_project_tasks(&mut self) {
+        let project_tasks: Vec<_> = self.tasks.extract_if(.., |t| t.scope == TaskScope::Project).collect();
+        for t in &project_tasks {
             t.ctl.cancel.store(true, Ordering::Relaxed);
         }
-        for mut t in std::mem::take(&mut self.tasks) {
+        for mut t in project_tasks {
             if let Some(th) = t.thread.take() {
                 let _ = th.join();
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn a_late_cancel_preserves_the_completed_disk_purge_failure() {
+    for already_finished in [false, true] {
+        let mut s = Session::default();
+        let (release, ready) = std::sync::mpsc::channel();
+        let r = s
+            .spawn_cache_task("diskPurge", "Cache cleanup", false, move |_| {
+                ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                Ok(json!({"left": 1, "errors": ["undeleted"], "toast": "undeleted"}))
+            })
+            .unwrap();
+        let id = r["job"].as_str().unwrap();
+        if already_finished {
+            release.send(()).unwrap();
+            s.tasks[0].thread.take().unwrap().join().unwrap();
+            assert!(!s.cancel_job(id));
+        } else {
+            assert!(s.cancel_job(id));
+            release.send(()).unwrap();
+        }
+        s.wait_jobs();
+        let job = s.job_log.last().unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(job.result["left"], 1);
     }
 }

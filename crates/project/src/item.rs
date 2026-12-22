@@ -124,6 +124,7 @@ impl Default for Project {
             render_queue: Vec::new(),
             render_templates: Default::default(),
             render_prefs: Default::default(),
+            instance_ids: Default::default(),
         }
     }
 }
@@ -279,10 +280,6 @@ impl Project {
     pub fn folder_named(&self, name: &str) -> Option<ItemId> {
         self.items.values().find(|i| i.is_folder() && i.name == name).map(|i| i.id)
     }
-    /// Find the comp that contains `layer`.
-    pub fn comp_of_layer(&self, layer: LayerId) -> Option<ItemId> {
-        self.comps().find(|(_, c)| c.layer(layer).is_some()).map(|(id, _)| *id)
-    }
     /// The compositions whose layers use `item` as their source (footage, solid, 3D model or
     /// precomp), each with how many of its layers do, ordered by comp name then id. Only direct
     /// layers count, as in After Effects' Project panel ("used 3 times"): a solid inside a precomp
@@ -302,13 +299,15 @@ impl Project {
     }
     /// Whether comp `inner` is (transitively) nested inside comp `outer` (to prevent cycles).
     pub fn comp_contains(&self, outer: ItemId, inner: ItemId) -> bool {
+        outer == inner || self.comp_any_source(outer, |s| matches!(s, LayerSource::Comp { item } if *item == inner))
+    }
+    /// Whether a layer of comp `outer`, or of a comp nested in it at any depth, has a source
+    /// `f` holds for.
+    pub fn comp_any_source(&self, outer: ItemId, mut f: impl FnMut(&LayerSource) -> bool) -> bool {
         // A walk with a stack and a visited set rather than recursion (#1237): a damaged project
-        // may hold a precomp cycle that doesn't pass `inner` (recursion never ended), a long
-        // chain must not use up the call stack, and comps shared by many paths are visited once
-        // (recursion re-walked them for every path).
-        if outer == inner {
-            return true;
-        }
+        // may hold a precomp cycle (recursion never ended), a long chain must not use up the
+        // call stack, and comps shared by many paths are visited once (recursion re-walked them
+        // for every path).
         let mut seen = std::collections::HashSet::new();
         let mut stack = vec![outer];
         while let Some(id) = stack.pop() {
@@ -317,13 +316,13 @@ impl Project {
             }
             let Some(c) = self.comp(id) else { continue };
             for l in &c.layers {
-                if let LayerSource::Comp { item } = l.source {
-                    if item == inner {
-                        return true;
-                    }
-                    if !seen.contains(&item) {
-                        stack.push(item);
-                    }
+                if f(&l.source) {
+                    return true;
+                }
+                if let LayerSource::Comp { item } = l.source
+                    && !seen.contains(&item)
+                {
+                    stack.push(item);
                 }
             }
         }

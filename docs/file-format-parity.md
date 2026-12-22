@@ -1,6 +1,6 @@
 # File format parity
 
-> **Last reviewed:** 2026-10-19 · **Last updated:** 2026-11-05 · **Change:** ProRes alpha final-run conformance; previously `.aep` / `.aepx` import and `.aep` export (`crates/aep`: `container`, `import`, `export`) · **Target:** Adobe After Effects 2026
+> **Last reviewed:** 2026-10-19 · **Last updated:** 2026-12-20 · **Change:** Shared render log permissions and recovery · **Target:** Adobe After Effects 2026
 
 Every format After Effects reads or writes, with EffectCraft's support. After Effects' list comes
 from its installed bundle (26.5.0.89: `Info.plist` `CFBundleDocumentTypes`, `Plug-ins/Format`,
@@ -32,7 +32,7 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 | Binary scripts `.jsxbin` | R (run) | none | — | No public specification: out of scope | — |
 | Motion graphics JSON `.mgjson` | R (data) | none | none | Media Browser lists it; import accepts only `.json` / `.csv` / `.tsv` data | — |
 | Captions `.aecap`, graphics `.aegraphic` | R/W | none | none | — | — |
-| Native `.ecproj` | — | yes | yes | Versioned JSON; schema migrations tested; absolute footage paths, no relinking (gap 18) | engine project tests |
+| Native `.ecproj` | — | yes | yes | Versioned JSON with schema migrations; moved footage can be recovered on open or [relinked explicitly](footage.md#replacing-and-reloading) | engine project tests |
 
 ## Footage: stills
 
@@ -41,9 +41,9 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 | PNG | R/W | yes | yes (sequence) | good |
 | JPEG | R/W | yes | yes (sequence) | good |
 | TIFF | R/W | yes | yes (sequence) | good |
-| OpenEXR (multi-layer, Cryptomatte) | R/W | yes | yes (scan-line sequence, half or 32-bit float, every compression but HTJ2K) | good; written files carry a `chromaticities` attribute for the output space's primaries and white; HTJ2K compression fails (#482); a multi-layer frame decodes once for its picture and EXtractoR / Cryptomatte from the first frame on, except Media Replacement items, which are learned at their first frame, and files whose picture the `image` crate still decodes (#474); footage alone keeps only its picture's channels, though a single-part file still decompresses every channel's pixels; decoded channels are held as f32 |
+| OpenEXR (multi-layer, Cryptomatte) | R/W | yes | yes (scan-line sequence, half or 32-bit float, every compression but HTJ2K) | good; written files carry a `chromaticities` attribute for the output space's primaries and white; single-part files tagged with the ACES primaries (AP0, AP1) import as ACES2065-1 / ACEScg ([footage.md](footage.md#multi-layer-openexr)), multi-part files aren't detected yet; HTJ2K compression fails (#482); a multi-layer frame decodes once for its picture and EXtractoR / Cryptomatte from the first frame on, except Media Replacement items, which are learned at their first frame, and files whose picture the `image` crate still decodes (#474); footage alone keeps only its picture's channels, though a single-part file still decompresses every channel's pixels; decoded channels are held as f32 |
 | Photoshop PSD / PSB | R (footage, composition) / W (layers, sequence) | yes (layers, groups, masks, styles, smart objects) | Save Frame As ▸ Photoshop Layers; no Photoshop sequence output | good, from Adobe's published spec |
-| Illustrator `.ai`, PDF, EPS | R | yes (vector, Continuously Rasterize, Create Shapes; Composition and Composition - Retain Layer Sizes, #1536) | — | partial: no JPX / JBIG2 images, no Illustrator procset EPS |
+| Illustrator `.ai`, PDF, EPS | R | yes (vector, Continuously Rasterize, Create Shapes; Composition and Composition - Retain Layer Sizes, #1536) | — | partial: no JPX / JBIG2 images, no Illustrator procset EPS; `.epsf` and `.epsi` files read as EPS; the Media Browser's Media only view and folder imports include all five extensions, each file imported on its own (never as a sequence) |
 | SVG | R | yes | — | good; SVG markup on the clipboard pastes as a shape layer (26.3, #738); Illustrator's own clipboard data (PDF/AI) doesn't |
 | GIF | R/W | yes | yes (animated) | good |
 | BMP | R | yes | — | good |
@@ -60,7 +60,7 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 | Format | After Effects | Read | Write | Fidelity / notes |
 |---|---|---|---|---|
 | MP4 / MOV with H.264 | R/W | yes | yes (own encoder, + AAC) | decoder bit-exact on conformance streams (FilmCraft) |
-| HEVC (H.265) | R/W | yes | yes (MP4 `hvc1`, Main / Main 10) | encoder bit-exact with ffmpeg's decode; no B-frames / SAO, larger files |
+| HEVC (H.265) | R/W | yes | yes (MP4 `hvc1`, Main / Main 10) | encoder bit-exact with ffmpeg's decode; no B-frames / SAO, larger files. Dolby Vision (`hvc1`, `dvh1`, `dvhe`): the base layer is shown, without the Dolby Vision metadata, and the configuration is named in the footage's information (`Dolby Vision 8.4 (HLG base layer)`); profile 5, with no HDR10, SDR, HLG or Ultra HD Blu-ray base layer, a base layer whose ID Dolby hasn't published (3, 5, 7, 8 to 15), and a movie whose configuration changes partway are refused, at import and when footage that names one is read |
 | AV1 | R | yes | yes (MP4 `av01`, WebM) | beyond After Effects' export; no B-frames / CDEF |
 | Apple ProRes (422 family, 4444) | R/W | yes | yes | alpha final-run syntax checked in exported MOVs (#293); 4444 colour tag wrong (#340); no ProRes RAW |
 | WebM / Matroska (VP9, AV1, Opus) | R (limited) | yes, incl. VP9 alpha | yes | beyond After Effects |
@@ -116,10 +116,18 @@ project file. It checks every output module and segment before dispatching the i
 item is marked Failed with its reason; other valid queued items can still render. Render logs
 are checked too. No render parameter overrides this protection.
 
-Checks compare normalized paths and native file identities, so an existing symbolic link,
-hard link, junction or Windows short name cannot disguise a source as another output file.
-Source identities are indexed once per check and matching identities are verified. The index
-does not keep file handles open for the lifetime of a long sequence.
+Checks compare paths by name once resolved: made absolute, `.` and `..` resolved, either
+separator, a Windows verbatim prefix (`\\?\`) as the plain path, and without case on Windows and
+macOS. No source file is opened, so a check costs the same for a sequence of thousands of frames
+on a network share. When an output's path matches no source but a source has the same file name,
+the output's folder and that source's folder are resolved on disk (each folder once per check) and
+compared again, so a folder reached through a symbolic link or junction, on either side, does not
+get around the check. On Windows a mapped network drive and its UNC path (`P:\` and
+`\\server\share\`) are one place, and so are a `subst` drive and its folder. A drive letter's root
+is looked up only when the output and the sources are not all on one letter, or not all UNC
+paths, and what it resolves to is kept for a minute. A file-level symbolic link or hard link to a
+source under another name is not recognised, nor another Unicode normalization of its name on
+macOS. The check runs before the render starts; a link changed after it is not seen.
 
 Default output names move aside when they would replace a protected file. This also applies to
 Create Proxy: recreating a proxy chooses a new default name and attaches the new proxy, leaving
@@ -140,16 +148,44 @@ defaults for the CLI, scripts or MCP. Replacement consent and staging ordinary o
 belong to the exporter. The source check runs before export; filesystem changes between that
 check and a write still require exporter-side revalidation.
 
+### Shared render logs
+
+On Unix, EffectCraft requests mode `0660` for a new render log, so it asks for no
+world access. The output folder’s creation rules determine the actual permissions.
+Without a default access control list
+(ACL), a umask of `002` lets the group update the log and `077` keeps it private.
+On Linux a default ACL takes precedence over the umask. Check the folder’s default
+ACL for group and named account access before rendering sensitive material.
+
+EffectCraft prepares new Unix logs in an owner-only staging directory until
+publication. A renderer updating an ordinary log in place needs read and write
+access to the file and permission to create a backup in its folder. That update
+preserves the file’s owner, group, mode and ACL.
+
+If the log already has another hard link, EffectCraft replaces the requested
+directory entry. The other names still refer to the old log. On Unix, only the
+mode bits are copied. Check the replacement’s owner, group and ACL before relying
+on its access settings. If a new link is detected at the last check before an
+in-place write, the update is skipped.
+
+A media render can succeed even when the log update fails. If a hard link appears
+during a failed write, EffectCraft refuses to restore through the shared file.
+Both names may show partial contents. The renderer account or an administrator
+should check the warning for the private backup. If the folder moved, look for
+the reported filename in the moved folder. Verify the backup, then restore it
+as a separate file to avoid overwriting other links.
+
 ## Estimate
 
 **≈ 130–230 h**: `.aep` / `.aepx` 80–160 h (import and export of the common scope are in `crates/aep`; the rest is in [aep-import.md](aep-import.md)), wiring TGA / DPX /
 HDR / MXF / AVI / DNx import and DPX output 10–20 h, FBX animation and skinning, USD and Substance 20–40 h,
-relinking 6–12 h, `.mogrt`-compatible templates 15–30 h (partly parallel with the rest).
+`.mogrt`-compatible templates 15–30 h (partly parallel with the rest).
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-20 | minor | Shared render log permissions and recovery (#5191) |
 | 2026-11-05 | minor | ProRes encoder pin and export regression for final alpha runs; native macOS decode validated, Resolve still unverified (#293) |
 | 2026-10-30 | minor | Render-queue source-protection behavior and limits consolidated here from the standalone page |
 | 2026-10-12 | minor | #324 and #514 marked closed; open `.aep` PRs #251 and #860 noted |
