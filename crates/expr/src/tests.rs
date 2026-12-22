@@ -2510,3 +2510,15 @@ fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
         assert!(pixel[0] > 0.99 && pixel[3] > 0.99, "postEffect={post}: {pixel:?}");
     }
 }
+
+/// A `%` keeps no brackets of its own, which on a new line would call the line before it.
+#[test]
+fn a_line_can_start_with_a_remainder() {
+    let f = fx();
+    assert_close!(f.num("var n = 5\nn % 2", 0.0), 1.0);
+    assert_close!(f.num("n = Math.floor(7.5)\nn % 4", 0.0), 3.0);
+    assert_close!(f.num("var a = [1, 2]\na[0] % 2 == 0 ? 10 : 20", 0.0), 20.0);
+    assert_close!(f.num("var n = 5\nn % 3 * 4 + 17 % 10 % 4", 0.0), 11.0);
+    assert_close!(f.num("var n = 5;\n-n % 3 - 2 ** 3 % 5", 0.0), -5.0);
+    assert_eq!(f.pos("var n = 5;\n[n % 3, n % 2] * 2 + [1, 1]", 0.0), [5.0, 3.0, 0.0]);
+}
