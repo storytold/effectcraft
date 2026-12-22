@@ -1194,6 +1194,101 @@ fn collapsed_precomps_join_the_advanced_3d_scene() {
     assert!(render(&p, cid).data.iter().all(|q| q[3] == 0.0));
 }
 
+/// A layer's motion in [`through_collapsed_precomps`].
+#[derive(Clone, Copy)]
+struct Motion {
+    /// Pixels per frame to the right.
+    speed: f64,
+    /// The layer's Motion Blur switch.
+    blur: bool,
+}
+
+const STILL: Motion = Motion { speed: 0.0, blur: false };
+
+/// An Advanced 3D comp showing a 20×20 square through one collapsed 3D precomp per entry of
+/// `precomps` (innermost first).
+fn collapsed_precomps(square: Motion, precomps: &[Motion]) -> (Project, ItemId) {
+    let (mut p, _) = project(1, 1);
+    let mut src = LayerSource::Solid { item: solid(&mut p, [1.0; 3], 20, 20) };
+    let mut anchor = [10.0, 10.0, 0.0];
+    let mut top = None;
+    for m in std::iter::once(&square).chain(precomps) {
+        let mut c = Comp::new(80, 30, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        c.renderer = R3::Advanced3D;
+        c.motion_blur_samples = 4;
+        let id = p.add_item("C", Default::default(), None, ItemKind::Comp(c.into()));
+        add(&mut p, id, src, |l| {
+            l.switches.three_d = true;
+            l.switches.collapse = true;
+            l.switches.motion_blur = m.blur;
+            set(l, "transform/anchor", Value::Vec3(anchor));
+            l.props.prop_mut("transform/position").unwrap().keys = [-1.0, 1.0]
+                .map(|s| effectcraft_keyframe::Keyframe::new(Tick::from_seconds_f64(s), Value::Vec3([40.0 + s * 30.0 * m.speed, 15.0, 0.0])))
+                .to_vec();
+        });
+        (src, anchor, top) = (LayerSource::Comp { item: id }, [40.0, 15.0, 0.0], Some(id));
+    }
+    (p, top.unwrap())
+}
+
+/// The partly covered pixels of the square's middle row in [`collapsed_precomps`], and the row's
+/// summed alpha.
+fn through_collapsed_precomps(square: Motion, precomps: &[Motion]) -> (usize, f32) {
+    let (p, cid) = collapsed_precomps(square, precomps);
+    let img = render(&p, cid);
+    (partial(&img, 15), (0..80).map(|x| img.data[15 * 80 + x][3]).sum())
+}
+
+/// The shutter opens before the nested comps' first frame here: the sub-samples there still draw
+/// the square, as its whole coverage shows.
+#[test]
+fn a_nested_layer_blurs_without_the_precomp_layers_switch() {
+    for precomps in [&[STILL][..], &[STILL, STILL]] {
+        let (smear, covered) = through_collapsed_precomps(Motion { speed: 40.0, blur: true }, precomps);
+        assert!(smear > 10, "{} deep: smeared over {smear} px", precomps.len());
+        assert!((covered - 20.0).abs() < 0.5, "{} deep: {covered} px covered", precomps.len());
+    }
+}
+
+/// Such blending flattens a precomp. Here it is back at its default at the frame, but not in the
+/// sub-samples before it.
+#[test]
+fn a_precomp_collapsed_at_the_frame_keeps_its_nested_blur_while_its_blending_animates() {
+    let (mut p, cid) = collapsed_precomps(Motion { speed: 40.0, blur: true }, &[STILL]);
+    let plain = render(&p, cid);
+    assert!(partial(&plain, 15) > 10, "the square is blurred");
+    let mut next = p.next_id;
+    let precomp = &mut p.comp_mut(cid).unwrap().layers[0];
+    effectcraft_project::styles::add_blending_options(precomp, &mut build::Ids(&mut next), &Default::default()).unwrap();
+    precomp.props.prop_mut("layerStyles/blendingOptions/advancedBlending/fillOpacity").unwrap().keys =
+        [(-1.0, 0.0), (0.0, 100.0)].map(|(s, fill)| effectcraft_keyframe::Keyframe::new(Tick::from_seconds_f64(s), Value::Scalar(fill))).to_vec();
+    p.next_id = next;
+    assert!(render(&p, cid).data == plain.data, "the same picture as without the style");
+}
+
+/// The sub-samples move the camera for the layers beside it as well.
+#[test]
+fn an_invisible_precomp_asks_for_no_motion_blur() {
+    let (mut p, cid) = collapsed_precomps(Motion { speed: 40.0, blur: true }, &[STILL]);
+    let samples = |p: &Project| {
+        let r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
+        mb_samples(&r, &ctx, &[&ctx.comp.layers[0]])
+    };
+    assert_eq!(samples(&p), 4, "the square's switch is on");
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "transform/opacity", Value::Scalar(0.0));
+    assert_eq!(samples(&p), 1);
+}
+
+#[test]
+fn a_collapsed_precomp_layers_switch_blurs_only_its_own_motion() {
+    let moving = Motion { speed: 40.0, blur: true };
+    let (smear, _) = through_collapsed_precomps(Motion { blur: false, ..moving }, &[Motion { speed: 0.0, ..moving }]);
+    assert!(smear <= 4, "the nested layer's motion with its switch off: {smear} px");
+    let (smear, _) = through_collapsed_precomps(STILL, &[moving]);
+    assert!(smear > 10, "the precomp layer's motion carries its contents: {smear} px");
+}
+
 #[test]
 fn extruded_strokes_render_as_bevelled_meshes() {
     let (mut p, cid) = project(200, 120);
