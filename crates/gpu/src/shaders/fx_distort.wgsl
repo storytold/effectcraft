@@ -320,14 +320,14 @@ fn dst_turbulent(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- Displacement Map (distort2)
 
-// Displacement uses straight, bounded colour and Rec. 601 luminance (util::SRC_ORDER).
+// util::pick for a straight colour (util::SRC_ORDER), also used by channel and matte effects.
 fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
     switch s {
         case 0u: { return c.x; }
         case 1u: { return c.y; }
         case 2u: { return c.z; }
         case 3u: { return a; }
-        case 4u: { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
+        case 4u: { return luminance(c); }
         case 5u: { return rgb_to_hsl(c).x; }
         case 6u: { return rgb_to_hsl(c).z; }
         case 7u: { return rgb_to_hsl(c).y; }
@@ -337,9 +337,9 @@ fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
     }
 }
 
-// Match the CPU's channel-specific alpha handling of the signed offset.
+// Displacement alone uses Rec. 601 luminance and channel-specific alpha handling.
 fn dst_displace_factor(s: u32, c: vec3<f32>, a: f32) -> f32 {
-    let v = dst_pick(s, c, a);
+    let v = select(dst_pick(s, c, a), dot(c, vec3<f32>(0.299, 0.587, 0.114)), s == 4u);
     if (s <= 2u || s == 4u || s == 6u) {
         return (2.0 * v - 1.0) * a;
     }
