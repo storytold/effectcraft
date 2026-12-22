@@ -379,7 +379,8 @@ fn set_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let comp = ctx.params.b("compositeMatteWithOriginal");
     let pre = ctx.params.b("premultiplyMatteLayer");
     // Take Matte From Layer: another layer (stretched or centred), else the layer itself.
-    let matte = ctx.layer_param("takeMatteFromLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, ctx.params.b("stretchMatteToFit")));
+    let within = crate::buffer_extent(b.offset, b.scale, b.img.width, b.img.height);
+    let matte = ctx.layer_param_within("takeMatteFromLayer", true, within).map(|o| crate::util::fit_layer(ctx, &b, &o, ctx.params.b("stretchMatteToFit")));
     let own_matte = matte.is_none();
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let (c, a) = unpremul(*px);
