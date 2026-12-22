@@ -29,9 +29,9 @@ pub(crate) fn config(header: Option<&[u8]>, file: Option<&dyn ByteSource>) -> Op
     AudioSpecificConfig::parse(&asc).ok()
 }
 
-/// The track FilmCraft's MP4 source plays: the first audio track with samples, a sample
-/// description and a timescale, read from the whole file as it is (a fragmented movie's samples
-/// are in its fragments, not the `moov`).
+/// The track FilmCraft's MP4 source plays: the first AAC track with samples, a sample
+/// description and a timescale (the tracks before the AAC that plays can't be decoded), read from
+/// the whole file as it is (a fragmented movie's samples are in its fragments, not the `moov`).
 fn mp4(header: &[u8], file: Option<&dyn ByteSource>) -> Option<Vec<u8>> {
     let mp4 = match file {
         Some(f) => craft_media::isobmff::open(Head(f, f.len())),
@@ -41,21 +41,20 @@ fn mp4(header: &[u8], file: Option<&dyn ByteSource>) -> Option<Vec<u8>> {
     let playable = |t: &&craft_media::isobmff::Track| {
         t.kind == craft_media::isobmff::TrackKind::Audio && !t.samples.is_empty() && !t.entries.is_empty() && t.timescale > 0
     };
-    let track = mp4.tracks.iter().find(playable)?;
-    match &track.entries.first()?.codec {
+    mp4.tracks.iter().filter(playable).find_map(|t| match &t.entries.first()?.codec {
         craft_media::isobmff::CodecConfig::Aac(a) => Some(a.asc.clone()),
         _ => None,
-    }
+    })
 }
 
-/// The track FilmCraft's Matroska source plays: the first audio track with frames, found by
-/// indexing the clusters as that source does.
+/// The track FilmCraft's Matroska source plays: the first AAC track with frames, as for
+/// [`mp4`], found by indexing the clusters as that source does.
 fn matroska(file: &dyn ByteSource) -> Option<Vec<u8>> {
     let mkv = craft_media::matroska::open(Head(file, file.len())).ok()?;
-    match &mkv.tracks.iter().find(|t| t.kind == craft_media::matroska::TrackKind::Audio && !t.samples.is_empty())?.codec {
+    mkv.tracks.iter().filter(|t| t.kind == craft_media::matroska::TrackKind::Audio && !t.samples.is_empty()).find_map(|t| match &t.codec {
         craft_media::matroska::Codec::Aac { asc } => Some(asc.clone()),
         _ => None,
-    }
+    })
 }
 
 /// The configuration of the stream FilmCraft's MPEG source plays: the first audio stream whose

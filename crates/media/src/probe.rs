@@ -705,6 +705,21 @@ mod tests {
         assert_eq!(note(&["A_PCM/INT/LIT", "A_DTS"]), None);
     }
 
+    /// #5424: footage plays the first sound track, and was silent when nothing decodes that one.
+    #[test]
+    fn the_first_sound_track_that_can_be_decoded_plays() {
+        let bytes = sound_tracks(&["A_DTS", "A_TRUEHD", "A_PCM/INT/LIT"]);
+        let (footage, note) = probe_bytes_noting("clip.mka", bytes.clone()).unwrap();
+        assert_eq!(note.as_deref(), Some("clip.mka: its first sound track (DTS) can't be played, so sound track 3 (PCM 16-bit) plays instead"));
+        assert_eq!(footage.codec, "PCM 16-bit");
+        let pool = crate::MediaPool::new();
+        pool.add_bytes("clip.mka", bytes);
+        let sound = pool.audio_samples(&footage, Tick::ZERO, 8, 48_000);
+        assert!(sound.iter().all(|v| (v - 0.502).abs() < 0.001), "{sound:?}");
+        // A first track that plays stays the one that is heard.
+        assert_eq!(probe_bytes_noting("clip.mka", sound_tracks(&["A_PCM/INT/LIT", "A_PCM/INT/LIT", "A_DTS"])).unwrap().1, None);
+    }
+
     /// #2592: an encoder-delayed H.264 track's edit list shows 75 frames at 25 fps (3 s at a
     /// 1000 timescale), though its media runs a frame longer; empty edits and no edits leave it.
     #[test]
