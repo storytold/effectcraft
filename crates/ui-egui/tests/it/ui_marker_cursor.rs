@@ -88,3 +88,19 @@ fn a_layer_marker_shows_grab_and_a_locked_one_shows_no_drop() {
     let comp_marker = centre(&h, "timeline.marker.0");
     assert_eq!(cursor_at(&mut h, comp_marker), CursorIcon::Grab);
 }
+
+#[test]
+fn dragging_a_locked_layer_marker_shows_neither_grabbing_nor_no_drop() {
+    let (mut h, layer) = harness(true);
+    let at = centre(&h, &format!("timeline.layer.{layer}.marker.0"));
+    assert_eq!(cursor_at(&mut h, at), CursorIcon::NoDrop, "hovering shows that the marker is locked");
+    press(&mut h, at, true);
+    for k in 1..=6 {
+        h.event(Event::PointerMoved(at + vec2(10.0 * k as f32, 0.0)));
+        h.step();
+    }
+    let held = h.output().platform_output.cursor_icon;
+    assert_ne!(held, CursorIcon::Grabbing, "a locked marker is not moved, so it is not shown as held");
+    assert_ne!(held, CursorIcon::NoDrop, "the ignored drag is shown by the default cursor");
+    press(&mut h, at + vec2(60.0, 0.0), false);
+}
