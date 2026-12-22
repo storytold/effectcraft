@@ -590,6 +590,8 @@ enum Bracket {
     Statement,
     /// Any other `(` or `{`: an operator comes after it.
     Value,
+    /// The `{` of what can only be an object, from what is before it.
+    Object,
     /// The `${` of a template.
     Substitution,
 }
@@ -626,7 +628,7 @@ impl Code {
     /// Reads one comment, string, regular expression or character of code; how long it is.
     fn token(&mut self, rest: &str, c: char) -> usize {
         let comment = rest.starts_with("//") || rest.starts_with("/*");
-        self.unsure |= c == '/' && !comment && self.text.trim_end().ends_with('}');
+        self.unsure |= c == '/' && !comment && self.text.trim_end().ends_with('}') && self.closed != Some(Bracket::Object);
         let len = match rest.get(..2) {
             Some("//") => rest.find(LINE_ENDS).unwrap_or(rest.len()),
             Some("/*") => rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4),
@@ -654,7 +656,9 @@ impl Code {
         match c {
             '`' => self.in_template = true,
             '(' => self.open.push(if self.ends_in_any(&["if", "while", "for", "with"]) { Bracket::Statement } else { Bracket::Value }),
-            '{' => self.open.push(if self.at_block() { Bracket::Statement } else { Bracket::Value }),
+            '{' if self.at_block() => self.open.push(Bracket::Statement),
+            '{' if self.text.trim_end().ends_with(['=', '(', ',', '[', '?']) => self.open.push(Bracket::Object),
+            '{' => self.open.push(Bracket::Value),
             ')' | '}' => {
                 self.closed = self.open.pop();
                 if self.closed == Some(Bracket::Substitution) {
@@ -751,7 +755,16 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
                 ends_in_word(code.get(..at + name.len()).unwrap_or(""), name) && !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
             let next = after.trim_start();
             let set = next.starts_with('=') && !next.starts_with("==");
-            whole && (set || (name == "comp" && !next.starts_with('(')) || ["function", "var", "let", "const"].iter().any(|w| ends_in_word(before, w)))
+            // `{comp: 1}` only names a member.
+            let key = next.starts_with(':') && before.ends_with(['{', ',']);
+            let body = after.split_once(')').map_or("", |(_, body)| body.trim_start());
+            let parameter = next.starts_with("=>") || (next.starts_with([',', ')']) && (body.starts_with('{') || body.starts_with("=>")));
+            whole
+                && !key
+                && (set
+                    || parameter
+                    || (name == "comp" && !next.starts_with('('))
+                    || ["function", "var", "let", "const"].iter().any(|w| ends_in_word(before, w)))
         })
     };
     let (own_comp, own_this) = (rebound("comp"), rebound("thisComp"));
@@ -787,7 +800,8 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
             let next = rest.trim_start();
             let worked_with = next.starts_with(['+', '-', '*', '/', '%', '<', '>', '=', '&', '|', '^', '?']) && !next.starts_with("?.");
             let method = owner.is_some() && !longer && !worked_with;
-            return method.then_some((on, LayerArg::Computed));
+            // Whose layer that is depends on what it is called on (`call`), not on this comp.
+            return method.then_some((On::Comp(None), LayerArg::Computed));
         };
         let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');
         if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
