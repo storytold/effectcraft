@@ -195,6 +195,26 @@ fn liquify_refuses_an_explicit_effect_that_names_no_liquify_effect_and_keeps_the
 }
 
 #[test]
+fn place_zero_names_no_effect_or_mask_never_the_first() {
+    let (mut s, ids) = comp_of(1);
+    let layer = ids[0];
+    s.execute("effect.apply", json!({"layer": layer, "effect": "Gaussian Blur"})).unwrap();
+    s.execute("effect.apply", json!({"layer": layer, "effect": "Invert"})).unwrap();
+    assert!(refusal(&mut s, "effect.remove", json!({"layer": layer, "effect": 0})).contains('0'));
+    assert!(s.execute("effect.toggle", json!({"layer": layer, "effect": 0, "value": false})).is_err());
+    assert_eq!(effect_count(&s, layer), 2);
+    let fx = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().effects().unwrap();
+    assert!(fx.groups().all(|g| g.enabled), "a refused toggle changed an effect");
+    s.execute("layer.addMask", json!({"layer": layer})).unwrap();
+    let first_mask =
+        |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().masks().unwrap().groups().next().unwrap().clone();
+    let before = first_mask(&s);
+    assert!(s.execute("layer.setMask", json!({"layer": layer, "mask": 0, "inverted": true})).is_err());
+    let _ = s.execute("layer.mask.featherFalloff", json!({"layer": layer, "mask": 0, "mode": "linear"}));
+    assert_eq!(format!("{:?}", first_mask(&s)), format!("{before:?}"), "mask 0 reached the first mask");
+}
+
+#[test]
 fn an_id_past_u64_is_refused_for_layers_effects_masks_and_animators_never_read_as_a_name() {
     let (mut s, ids) = comp_of(2);
     let (layer, other) = (ids[0], ids[1]);

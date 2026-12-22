@@ -318,7 +318,7 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
     let g = match p.get("effect") {
         // A number that is not whole (`2.5`) names no effect: refused, never the first one.
         Some(v @ Value::Number(_)) => super::whole_u64(v)
-            .and_then(|n| fx.groups().find(|g| g.uid == n).or_else(|| usize::try_from(n.saturating_sub(1)).ok().and_then(|i| fx.groups().nth(i)))),
+            .and_then(|n| fx.groups().find(|g| g.uid == n).or_else(|| n.checked_sub(1).and_then(|i| usize::try_from(i).ok()).and_then(|i| fx.groups().nth(i)))),
         // `"@uid"`: the effect with that uid and no other, never a place or a name.
         Some(v @ Value::String(name)) => match super::id_ref(v) {
             Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),

@@ -130,7 +130,7 @@ pub(super) fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGro
         let g = match p.get("effect") {
             Some(Value::Number(n)) => {
                 let n = n.as_u64().unwrap_or(0);
-                fxg.groups().find(|g| g.uid == n).or_else(|| fxg.groups().nth((n as usize).saturating_sub(1)))
+                fxg.groups().find(|g| g.uid == n).or_else(|| fxg.groups().nth((n as usize).checked_sub(1)?))
             }
             Some(Value::String(name)) => fxg.groups().find(|g| &g.name == name),
             _ => s
