@@ -443,7 +443,11 @@ impl EffectcraftApp {
             && let Some(cid) = self.session.active_comp_id()
         {
             let (scale, active) = (self.last_viewer_scale.unwrap_or(1.0), self.input_active);
+            let before = self.session.time();
             self.advance_playback(ctx, scale, now, active, cid);
+            if let Some(pending) = &mut self.pending_svg_paste {
+                pending.advance_preview_time(before, self.session.time());
+            }
         }
         self.release_stale_frames(ctx);
         self.drain_control(ctx, now);
@@ -606,6 +610,7 @@ impl EffectcraftApp {
         // A later gesture can still be withdrawn. Acknowledge each request as soon as
         // its last batch has reached a non-discarded pass, even with more input queued.
         if !ctx.will_discard() {
+            self.as_person(|app| crate::menus::clipboard::poll(app, &ctx));
             for waiters in [&mut self.agent_waiters, &mut self.input_waiters] {
                 let completed = waiters.partition_point(|w| w.remaining == 0);
                 for waiter in waiters.drain(..completed) {

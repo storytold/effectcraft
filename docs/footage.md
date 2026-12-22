@@ -53,7 +53,8 @@ entry with its frame range and number of files, for example `shot_[0001-0250].pn
 several and each imports as its own sequence. With **Collapse sequences** off, pick any one
 numbered file of the run and turn on the file-type sequence option, such as **PNG Sequence**.
 The options below the list show the run it found (and any missing frames). **Import Folder**
-imports the picked folder, or the one shown. **System Dialog…** opens the system's file dialog
+imports the picked folder, or the one shown, each run as its own sequence (**Force alphabetical
+order** doesn't apply to it). **System Dialog…** opens the system's file dialog
 for this import; Settings ▸ Import ▸ Use System File Dialog for Import does so every time, and
 the *Import Image Sequence* dialog then asks after the pick. The options:
 

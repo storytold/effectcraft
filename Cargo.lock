@@ -270,9 +270,9 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "arboard"
-version = "3.6.1"
+version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0348a1c054491f4bfe6ab86a7b6ab1e44e45d899005de92f58b3df180b36ddaf"
+checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
 dependencies = [
  "clipboard-win",
  "image",
@@ -284,7 +284,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1944,22 +1944,32 @@ name = "craft-platform"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce614e68eaa6f767c8ede383085666f89264"
 dependencies = [
+ "arboard",
  "async-channel",
  "async-io",
  "async-process",
+ "clipboard-win",
  "craft-appkit",
  "craft-atomic",
  "craft-docpath",
  "craft-host",
  "craft-i18n",
+ "craft-png",
  "craft-theme",
+ "craft-wayland",
+ "craft-win32",
  "futures-lite",
+ "getrandom 0.3.4",
+ "image",
  "js-sys",
+ "libc",
  "log",
  "notify",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "rfd 0.17.2",
  "serde",
  "serde_json",
@@ -1971,9 +1981,19 @@ dependencies = [
  "web-time",
  "winapi-util",
  "windows 0.62.2",
+ "wl-clipboard-rs",
  "x11rb",
  "xcap",
  "zbus",
+]
+
+[[package]]
+name = "craft-png"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce614e68eaa6f767c8ede383085666f89264"
+dependencies = [
+ "png 0.18.1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2370,6 +2390,18 @@ dependencies = [
  "rav1e",
  "rayon",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-wayland"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce614e68eaa6f767c8ede383085666f89264"
+dependencies = [
+ "raw-window-handle",
+ "rustix 1.1.6",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -2902,13 +2934,15 @@ dependencies = [
 
 [[package]]
 name = "effectcraft"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "chrono",
  "cpal",
  "craft-automation",
  "craft-control",
+ "craft-host",
  "craft-nightly",
+ "craft-platform",
  "craft-update",
  "effectcraft-automation",
  "effectcraft-engine",
@@ -2938,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-aep"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-aep",
  "craft-cms",
@@ -2956,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-automation"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "cap-std",
  "chrono",
@@ -2978,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-cli"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "cpu-time",
  "craft-control",
@@ -2998,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-color"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-color-transform",
  "serde",
@@ -3006,7 +3040,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-effects"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "chrono",
  "craft-cms",
@@ -3025,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-engine"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "chrono",
  "craft-doc",
@@ -3071,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-export"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-audio",
  "craft-exr",
@@ -3102,7 +3136,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-expr"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "boa_engine",
  "craft-time",
@@ -3119,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-geom"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "proptest",
  "serde",
@@ -3127,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-gpu"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "bytemuck",
  "craft-color-transform",
@@ -3151,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-helper-host"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "bytemuck",
  "effectcraft-effects",
@@ -3162,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-host"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-media",
  "craft-time",
@@ -3192,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-interchange"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-time",
  "craft-timeline",
@@ -3210,7 +3244,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-keyframe"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-time",
  "effectcraft-color",
@@ -3222,7 +3256,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-lottie"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-docpath",
  "craft-lottie",
@@ -3241,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-media"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-audio",
  "craft-color",
@@ -3282,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-model"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-mesh",
  "effectcraft-geom",
@@ -3294,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-path"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "effectcraft-geom",
  "effectcraft-keyframe",
@@ -3307,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-pdf"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-doc",
  "craft-pdf",
@@ -3328,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-plugin"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "effectcraft-effects",
  "effectcraft-keyframe",
@@ -3339,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-project"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-ecproj-format",
  "craft-media",
@@ -3354,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-psd"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-codepage",
  "craft-psd",
@@ -3363,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-raster"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-exr",
  "effectcraft-color",
@@ -3374,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-render"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-texture",
  "craft-time",
@@ -3400,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-sam2"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "bytemuck",
  "candle-core",
@@ -3415,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-script"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "boa_engine",
  "craft-time",
@@ -3434,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-segment"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "miniz_oxide 0.9.1",
  "ndarray",
@@ -3444,7 +3478,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-svg"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-svg",
  "effectcraft-geom",
@@ -3458,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-text"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "effectcraft-keyframe",
  "harfrust 0.12.0",
@@ -3470,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-track"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-mime",
  "effectcraft-project",
@@ -3484,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-ui-egui"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "bytemuck",
  "chrono",
@@ -3535,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "effectcraft-web"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "craft-zip",
  "effectcraft-engine",
@@ -3877,7 +3911,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4310,7 +4344,7 @@ checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5348,7 +5382,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6833,7 +6867,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7776,7 +7810,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7789,7 +7823,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7856,7 +7890,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8914,7 +8948,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10103,7 +10137,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10505,7 +10539,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags 2.13.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10654,7 +10688,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.26.0"
+version = "0.27.1"
 dependencies = [
  "chrono",
  "pkg-config",

@@ -1,11 +1,17 @@
 use std::sync::OnceLock;
 
 use super::frames::frame_blend_mode;
-use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
+use super::pipeline::Placement;
+use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, GroupKind, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
+use effectcraft_geom::{Mat3, Vec2, vec2};
 
 /// Layer parameters and audio for effects (see [`effectcraft_effects::EffectHost`]). What it
 /// hands out is in effect space (see [`effect_bounds`]): the other layer's for its pixels, the
-/// running layer's for its own frames and the comp scene.
+/// running layer's for its own frames and the comp scene. Set Channels aligns continuously
+/// rasterized text or shape pixels with the receiving layer through composition space, at the
+/// scale of the receiving layer's buffer and, in perspective, over the part of it the effect
+/// reads. With Stretch Layers to Fit, it gets them placed on a comp-sized canvas instead, which
+/// it scales into the receiving layer.
 pub(crate) struct FxHost<'r, 'a, 'c> {
     pub(crate) r: &'r Renderer<'a>,
     pub(crate) ctx: &'c EvalCtx<'a>,
@@ -21,15 +27,125 @@ pub(crate) struct FxHost<'r, 'a, 'c> {
 }
 
 impl FxHost<'_, '_, '_> {
-    /// Another layer's pixels for a layer parameter, in its effect space; `layer_space`: `buf`
-    /// is still in layer space (its source or its content).
-    fn pixels(&self, other: &Layer, mut buf: Buf, layer_space: bool) -> LayerPixels {
-        let (size, origin) = if layer_space { self.ctx.source_effect_bounds(other) } else { self.ctx.effect_bounds(other) };
+    /// Another layer's pixels in source, effect or composition space. `within` is the rectangle
+    /// of the running layer's effect space the effect reads them in, when it says (see
+    /// [`EffectHost::layer_within`]).
+    fn pixels(&self, renderer: &Renderer, ctx: &EvalCtx, other: &Layer, mut buf: Buf, layer_space: bool, within: Option<kurbo::Rect>) -> LayerPixels {
+        let (size, origin) = if layer_space { ctx.source_effect_bounds(other) } else { ctx.effect_bounds(other) };
+        if other.id != self.layer.id
+            && self.layer.effects().and_then(|effects| effects.groups().nth(self.index)).is_some_and(|fx| channels_in_comp_space(&fx.kind, other))
+        {
+            let source_to_comp = if !layer_space && ctx.effects_in_comp(other) {
+                Mat3::IDENTITY
+            } else if layer_space {
+                ctx.layer_to_comp(other).0
+            } else {
+                ctx.layer_to_comp(other).0 * Mat3::translate(vec2(origin[0], origin[1]))
+            };
+            // An adjustment layer's stack buffer is the comp below at origin 0: comp coordinates,
+            // with no offset. It still reports its own effect size, so `fit_layer` (which
+            // compares it with the layer size) adds no shift or scale, stretched or not.
+            let own = ctx.effect_bounds(self.layer).0;
+            // Stretched into any other receiver, the source is a comp-sized canvas (the source
+            // placed in the comp) that `fit_layer` scales into the receiver's effect domain, as
+            // it does any comp-sized layer. Unstretched, it lands where the receiver covers it.
+            let stretched = !self.layer.switches.adjustment && self.stretches_layers();
+            let size = if stretched { [f64::from(ctx.comp.width), f64::from(ctx.comp.height)] } else { own };
+            // Canvas units per receiver unit when stretched (`fit_layer` leaves an empty receiver as is).
+            let fit = stretched.then(|| if own[0] > 0.0 && own[1] > 0.0 { [size[0] / own[0], size[1] / own[1]] } else { [1.0; 2] });
+            let effect_to_comp = if self.layer.switches.adjustment || stretched { Mat3::IDENTITY } else { ctx.effect_to_comp(self.layer) };
+            let source_to_effect = effect_to_comp.inverse().map(|comp_to_effect| comp_to_effect * source_to_comp);
+            // Finer where a stretch enlarges the canvas into the receiver.
+            let enlarged = fit.map_or(1.0, |[sx, sy]| 1.0 / sx.min(sy).min(1.0));
+            // A placement that only shifts the source needs no resample: its offset moves.
+            // (Equal matrices are one too, even when they can't be inverted.) An enlarging
+            // stretch still resamples, so the source is as fine as the receiver reads it.
+            let shift = if effect_to_comp == source_to_comp { Some(vec2(0.0, 0.0)) } else { source_to_effect.and_then(translation) };
+            if let Some(shift) = shift.filter(|_| enlarged == 1.0) {
+                buf.offset = [buf.offset[0] - shift.x * buf.scale, buf.offset[1] - shift.y * buf.scale];
+                return LayerPixels { buf, size };
+            }
+            let perspective = (!source_to_comp.is_affine() || source_to_effect.is_some_and(|m| !m.is_affine())).then(|| {
+                // What the effect reads: its buffer, which on text and shape layers (and after
+                // effects that grow it) reaches past the effect domain. A reader that doesn't
+                // say gets the domain (the comp below, for an adjustment layer) with a margin.
+                // Stretched, it reads its rectangle of the canvas scaled as `fit_layer` scales it.
+                let keep = match within {
+                    Some(r) => fit.map_or(r, |[sx, sy]| kurbo::Rect::new(r.x0 * sx, r.y0 * sy, r.x1 * sx, r.y1 * sy)),
+                    None => {
+                        let [w, h] = if self.layer.switches.adjustment { [f64::from(ctx.comp.width), f64::from(ctx.comp.height)] } else { size };
+                        kurbo::Rect::new(0.0, 0.0, w, h).inflate(w / 8.0, h / 8.0)
+                    }
+                };
+                (source_to_comp.0[2], keep)
+            });
+            // As fine as the buffer that reads it (`self.r`: the nested renderer drops the
+            // scale of a collapsed parent precomp).
+            let to = Placement { scale: self.r.effect_buffer_scale(self.ctx, self.layer) * enlarged, cover: None, perspective };
+            let placed = renderer.warp_effect_source(other, &buf, source_to_effect.as_slice(), &to);
+            return LayerPixels { buf: placed, size };
+        }
         if layer_space {
             buf.rebase(origin);
         }
         LayerPixels { buf, size }
     }
+
+    /// [`EffectHost::layer`], for a reader of `within` (see [`FxHost::pixels`]).
+    fn current(&self, id: u64, masks_and_effects: bool, within: Option<kurbo::Rect>) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if (other.id == self.layer.id && masks_and_effects) || self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let sub = self.r.nested();
+        // A 3D model or primitive layer has no 2D source of its own: an effect referencing one
+        // reads it as After Effects does — the layer rendered on its own through the comp's
+        // camera (Create 3D Layer Instance's effect), in the layer's effect space (the
+        // comp, centred on the layer's anchor).
+        if other.source.is_model() {
+            let buf = sub.solo_3d(self.ctx, other);
+            return Some(self.pixels(&sub, self.ctx, other, buf, false, within));
+        }
+        // The cached layer buffer is shared; effects get their own copy.
+        let buf = if masks_and_effects { (*sub.content_buf(self.ctx, other)?).clone() } else { sub.source(self.ctx, other)? };
+        Some(self.pixels(&sub, self.ctx, other, buf, !masks_and_effects || !self.ctx.effects_in_comp(other), within))
+    }
+
+    /// [`EffectHost::layer_masks`], for a reader of `within`.
+    fn current_masks(&self, id: u64, within: Option<kurbo::Rect>) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(&sub, self.ctx, other, sub.solo_3d(self.ctx, other), false, within));
+        }
+        let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
+        Some(self.pixels(&sub, self.ctx, other, buf, false, within))
+    }
+
+    /// Whether the running effect's Stretch Layers to Fit (Set Channels, see
+    /// [`channels_in_comp_space`]) is on, as the effect reads it now.
+    fn stretches_layers(&self) -> bool {
+        effect_param(self.layer, self.index, "stretchLayersToFit").is_some_and(|p| self.ctx.value(self.layer, p).as_bool())
+    }
+}
+
+/// The shift `m` makes when it only translates (a homography is the same at any positive factor).
+fn translation(m: Mat3) -> Option<Vec2> {
+    let w = m.0[2][2];
+    if w.is_nan() || w <= 0.0 {
+        return None;
+    }
+    let near = |i: usize, j: usize, to: f64, within: f64| (m.0[i][j] / w - to).abs() < within;
+    let only_shifts =
+        near(0, 0, 1.0, 1e-9) && near(1, 1, 1.0, 1e-9) && near(0, 1, 0.0, 1e-9) && near(1, 0, 0.0, 1e-9) && near(2, 0, 0.0, 1e-12) && near(2, 1, 0.0, 1e-12);
+    only_shifts.then(|| vec2(m.0[0][2] / w, m.0[1][2] / w))
+}
+
+pub(crate) fn channels_in_comp_space(effect: &GroupKind, source: &Layer) -> bool {
+    matches!(effect, GroupKind::Effect { effect } if effect == "ec.channel.setchannels") && matches!(source.source, LayerSource::Shape | LayerSource::Text)
 }
 
 /// The comp's camera and first light relative to `layer`, in its layer pixels (see
@@ -72,35 +188,21 @@ impl EffectHost for FxHost<'_, '_, '_> {
         self.r.active_accel().and_then(|a| a.particles())
     }
     fn layer(&self, id: u64, masks_and_effects: bool) -> Option<LayerPixels> {
-        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
-        if (other.id == self.layer.id && masks_and_effects) || self.r.depth > MAX_FX_DEPTH {
-            return None;
-        }
-        let sub = self.r.nested();
-        // A 3D model or primitive layer has no 2D source of its own: an effect referencing one
-        // reads it as After Effects does — the layer rendered on its own through the comp's
-        // camera (Create 3D Layer Instance's effect), in the layer's effect space (the
-        // comp, centred on the layer's anchor).
-        if other.source.is_model() {
-            let buf = sub.solo_3d(self.ctx, other);
-            return Some(self.pixels(other, buf, false));
-        }
-        // The cached layer buffer is shared; effects get their own copy.
-        let buf = if masks_and_effects { (*sub.content_buf(self.ctx, other)?).clone() } else { sub.source(self.ctx, other)? };
-        Some(self.pixels(other, buf, !masks_and_effects || !self.ctx.effects_in_comp(other)))
+        self.current(id, masks_and_effects, None)
     }
 
     fn layer_masks(&self, id: u64) -> Option<LayerPixels> {
-        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
-        if self.r.depth > MAX_FX_DEPTH {
-            return None;
+        self.current_masks(id, None)
+    }
+
+    fn layer_within(&self, id: u64, mode: u32, within: [f64; 4]) -> Option<LayerPixels> {
+        let [x0, y0, x1, y1] = within;
+        let within = Some(kurbo::Rect::new(x0, y0, x1, y1));
+        match mode {
+            0 => self.current(id, false, within),
+            1 => self.current_masks(id, within),
+            _ => self.current(id, true, within),
         }
-        let sub = self.r.nested();
-        if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(self.ctx, other), false));
-        }
-        let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
-        Some(self.pixels(other, buf, false))
     }
 
     /// The audio of footage layer `id` from `start`, or `None` when the layer is not footage.
@@ -182,15 +284,15 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+            return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }
         Some(if masks_and_effects {
-            self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), !ctx.effects_in_comp(other))
+            self.pixels(&sub, &ctx, other, (*sub.content_buf(&ctx, other)?).clone(), !ctx.effects_in_comp(other), None)
         } else if other.id == self.layer.id {
-            self.pixels(other, sub.source(&ctx, other)?, true)
+            self.pixels(&sub, &ctx, other, sub.source(&ctx, other)?, true, None)
         } else {
             // Preserve other-layer reads: time effects historically see source + masks.
-            self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false)
+            self.pixels(&sub, &ctx, other, (*sub.layer_input(&ctx, other, 0)?).clone(), false, None)
         })
     }
 
@@ -202,9 +304,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+            return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }
-        Some(self.pixels(other, sub.source(&ctx, other)?, true))
+        Some(self.pixels(&sub, &ctx, other, sub.source(&ctx, other)?, true, None))
     }
 
     fn comp_time_at_layer(&self, layer_time: f64) -> Option<f64> {
@@ -223,10 +325,10 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+            return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }
         // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
-        Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
+        Some(self.pixels(&sub, &ctx, other, (*sub.layer_input(&ctx, other, 0)?).clone(), false, None))
     }
 }
 

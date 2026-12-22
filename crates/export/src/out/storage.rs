@@ -24,7 +24,7 @@ pub(crate) struct Written {
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
     #[cfg(unix)]
-    folder_locks: std::collections::HashMap<Identity, File>,
+    folder_locks: std::collections::HashMap<Identity, LockedOutput>,
 }
 
 // One private directory per output folder, reserved while there is still
@@ -444,12 +444,13 @@ impl Identity {
     }
 }
 
-// Hold a nonblocking lock from the first read through the last write. A
-// competing exporter must leave this frame alone, including during rollback.
-// Unix locks are advisory, so also check the bytes before restoring a frame.
+// Explicitly release an output file or folder lock when its owner ends.
 struct LockedOutput(File);
 
 impl Identity {
+    // A competing exporter must leave this frame alone from the first read
+    // through the last write, including during rollback. Unix locks are
+    // advisory, so also check the bytes before restoring a frame.
     fn lock_output(&self, path: &str) -> io::Result<LockedOutput> {
         let file = self.open(path)?;
         file.try_lock().map_err(|e| io::Error::other(format!("cannot lock output: {e}")))?;
@@ -459,7 +460,7 @@ impl Identity {
 
 impl Drop for LockedOutput {
     fn drop(&mut self) {
-        // The identity can retain a duplicate handle after this copy closes.
+        // A duplicate handle can keep the lock held after this copy closes.
         let _ = self.0.unlock();
     }
 }
@@ -641,7 +642,7 @@ impl Written {
         };
         match lock() {
             Ok(Some((id, dir))) => {
-                self.folder_locks.insert(id, dir);
+                self.folder_locks.insert(id, LockedOutput(dir));
             }
             Err(fs::TryLockError::WouldBlock) => {
                 self.refused_folder = true;
@@ -865,21 +866,10 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
                 still_named(&id, path)?;
                 single_link(&file)?;
                 // A partial in-place write would mix old and new contents.
-                // Stage a recoverable copy first; on failure put it back
-                // (content and mode survive, the entry is replaced).
+                // Keep a private copy first; restore through this handle so
+                // recovery preserves the original inode, owner, group and ACL.
                 let mut backup = tempfile::NamedTempFile::new_in(dir)?;
-                io::copy(&mut file, &mut backup)?;
-                file.seek(SeekFrom::Start(0))?;
-                backup.as_file().set_permissions(meta.permissions())?;
-                let written = file.write_all(data).and_then(|()| file.set_len(data.len() as u64));
-                if let Err(e) = written {
-                    let named = still_named(&id, path).is_ok();
-                    drop(file);
-                    if named {
-                        let _ = backup.persist(target);
-                    }
-                    return Err(e);
-                }
+                update_log(&id, path, &mut file, &mut backup, data, |file, bytes| file.write_all(bytes))?;
                 return Ok(());
             }
             keep_mode = Some(meta.permissions());
@@ -889,21 +879,108 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
-    if keep_mode.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
-    let mut temp = builder.tempfile_in(dir)?;
-    temp.write_all(data)?;
+    let result = {
+        let (stage, temp) = stage_log(dir, keep_mode.is_some())?;
+        publish_staged(stage, temp, target, data, keep_mode, replace_link, |temp, data| temp.write_all(data))
+    };
+    #[cfg(not(unix))]
+    let result = {
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(data)?;
+        if let Some(mode) = keep_mode {
+            temp.as_file().set_permissions(mode)?;
+        }
+        if replace_link {
+            temp.persist(target)?;
+        } else {
+            temp.persist_noclobber(target)?;
+        }
+        Ok(())
+    };
+    result
+}
+
+// Publish a staged log once its contents are complete. Parameters drop in
+// reverse declaration order, so on an early return the staged file is
+// deleted before the staging directory retires; retiring first would see
+// the file, leave the directory in place, and strand it empty.
+#[cfg(unix)]
+fn publish_staged(
+    stage: CleanupDir,
+    mut temp: tempfile::NamedTempFile,
+    target: &Path,
+    data: &[u8],
+    keep_mode: Option<fs::Permissions>,
+    replace_link: bool,
+    write: impl FnOnce(&mut tempfile::NamedTempFile, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    write(&mut temp, data)?;
     if let Some(mode) = keep_mode {
         temp.as_file().set_permissions(mode)?;
     }
+    stage.verify()?;
     if replace_link {
         temp.persist(target)?;
     } else {
         temp.persist_noclobber(target)?;
+    }
+    Ok(())
+}
+
+// Create with the final directory policy, but keep the file inside an
+// owner-only directory until its complete contents are ready to publish.
+#[cfg(unix)]
+fn stage_log(dir: &Path, preserve_mode: bool) -> io::Result<(CleanupDir, tempfile::NamedTempFile)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stage = CleanupDir::create(dir)?;
+    let mut builder = tempfile::Builder::new();
+    if !preserve_mode {
+        // Mode 0660, not 0664. Group write stays, so a group-shared output folder
+        // (umask 002, #5191/#5200) can still update the log. World access is
+        // removed (Sonar S2612 flags any world bit). The umask only removes bits
+        // from this request. Linux default ACLs can still grant group access
+        // despite the umask.
+        builder.permissions(fs::Permissions::from_mode(0o660));
+    }
+    let temp = builder.tempfile_in(&stage.path)?;
+    Ok((stage, temp))
+}
+
+/// Update an existing render log in place, retaining a private recovery copy
+/// if a failed write cannot be rolled back through the opened destination.
+#[cfg(not(target_arch = "wasm32"))]
+fn update_log(
+    identity: &Identity,
+    path: &str,
+    file: &mut File,
+    backup: &mut tempfile::NamedTempFile,
+    data: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let original_len = file.metadata()?.len();
+    file.rewind()?;
+    io::copy(file, backup)?;
+    backup.as_file().sync_all()?;
+    file.rewind()?;
+
+    let written = write(file, data).and_then(|()| file.set_len(data.len() as u64));
+    if let Err(write_error) = written {
+        let restored = still_named(identity, path).and_then(|()| restore(file, backup.as_file_mut(), 0..original_len, None));
+        if let Err(restore_error) = restored {
+            // Do not let a failed identity check discard the only remaining copy.
+            backup.disable_cleanup(true);
+            let backup_path = backup.path();
+            let location = if Identity::capture(backup.as_file()).and_then(|id| id.matches(backup_path)).unwrap_or(false) {
+                format!("private backup retained at {}", backup_path.display())
+            } else {
+                let name = backup_path.file_name().unwrap_or_default().to_string_lossy();
+                format!("current location unknown for private backup (search for filename {name})")
+            };
+            return Err(io::Error::other(format!("cannot update render log: {write_error}; cannot restore original log: {restore_error}; {location}")));
+        }
+        return Err(write_error);
     }
     Ok(())
 }
@@ -1209,16 +1286,196 @@ mod tests {
     }
 
     #[test]
-    fn new_and_symlink_replacing_logs_use_normal_creation_permissions() {
+    fn new_and_symlink_replacing_logs_use_capped_creation_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let reference = dir.path().join("reference");
-        let expected = File::create(&reference).unwrap().metadata().unwrap().mode();
+        fs::write(&reference, b"symlink target stays intact").unwrap();
+        // Ordinary creation masked to the 0660 request, so world access is excluded.
+        let expected = File::create(dir.path().join("mode reference")).unwrap().metadata().unwrap().mode() & 0o660;
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(reference, &link).unwrap();
-        for path in [dir.path().join("new"), link] {
+        std::os::unix::fs::symlink(&reference, &link).unwrap();
+        for path in [dir.path().join("new"), link.clone()] {
             diagnostic(path.to_str().unwrap(), b"log").unwrap();
-            assert_eq!(fs::symlink_metadata(path).unwrap().mode(), expected);
+            assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, expected & 0o777);
         }
+        assert!(!fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(reference).unwrap(), b"symlink target stays intact");
+    }
+
+    #[test]
+    fn new_log_stays_private_while_staged_then_publishes_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("RenderLog.txt");
+        let (stage, temp) = stage_log(dir.path(), false).unwrap();
+        assert_eq!(stage.handle.metadata().unwrap().mode() & 0o077, 0);
+        assert_eq!(temp.path().parent(), Some(stage.path.as_path()));
+        drop(temp);
+        drop(stage);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        diagnostic(target.to_str().unwrap(), b"rendered log").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"rendered log");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "only the published log remains");
+    }
+
+    #[test]
+    fn failed_staged_log_write_leaves_no_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("RenderLog.txt");
+        let (stage, temp) = stage_log(dir.path(), false).unwrap();
+        let error = publish_staged(stage, temp, &target, b"rendered log", None, false, |temp, _| {
+            temp.write_all(b"partial")?;
+            Err(io::Error::other("injected staged log write failure"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected staged log write failure"), "{error}");
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "neither the log nor its staging directory remains");
+    }
+
+    #[test]
+    fn diagnostic_new_log_honors_umask_and_caps_world_write() {
+        use std::os::unix::fs::PermissionsExt;
+        // Run each umask in a child so the process-global setting cannot race
+        // other tests in this binary.
+        if let Some(log) = std::env::var_os("EFFECTCRAFT_TEST_NEW_LOG_PATH") {
+            let log = std::path::PathBuf::from(log);
+            let dir = log.parent().unwrap();
+            // On Linux a default ACL may override the child umask. Compare a
+            // normal file in this same directory, masked to the 0660 request so
+            // world access is excluded.
+            let expected = File::create(dir.join("reference")).unwrap().metadata().unwrap().mode() & 0o660;
+            let target = dir.join("symlink-target");
+            let link = dir.join("symlink-log");
+            fs::write(&target, b"symlink target stays intact").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            diagnostic(log.to_str().unwrap(), b"log").unwrap();
+            diagnostic(link.to_str().unwrap(), b"log").unwrap();
+            for path in [&log, &link] {
+                let mode = fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, expected, "{} mode under child umask", path.display());
+                assert_eq!(mode & 0o002, 0, "world write is always capped");
+            }
+            assert!(!fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(target).unwrap(), b"symlink target stays intact");
+            return;
+        }
+
+        for umask in ["000", "002", "022", "077"] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("shot_RenderLog.txt");
+            let out = std::process::Command::new("sh")
+                .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "out::storage::tests::diagnostic_new_log_honors_umask_and_caps_world_write", "--nocapture"])
+                .env("EFFECTCRAFT_TEST_NEW_LOG_PATH", &log)
+                .output()
+                .unwrap();
+            let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && output.contains("1 passed"), "umask {umask} child failed:\n{output}");
+        }
+    }
+
+    #[test]
+    fn existing_render_log_updates_preserve_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing_RenderLog.txt");
+        for mode in [0o600, 0o664] {
+            fs::write(&path, b"old log").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            diagnostic(path.to_str().unwrap(), b"new log").unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+            assert_eq!(fs::read(&path).unwrap(), b"new log");
+        }
+    }
+
+    #[test]
+    fn failed_render_log_update_restores_the_same_inode_and_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared_RenderLog.txt");
+        fs::write(&path, b"original shared log").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let mut file = options().open(&path).unwrap();
+        let identity = Identity::capture(&file).unwrap();
+        let before = file.metadata().unwrap();
+        let mut backup = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+
+        let error = update_log(&identity, path.to_str().unwrap(), &mut file, &mut backup, b"replacement log", |file, _| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected log write failure"))
+        })
+        .unwrap_err();
+
+        let after = fs::metadata(&path).unwrap();
+        assert!(error.to_string().contains("injected log write failure"));
+        assert_eq!(fs::read(&path).unwrap(), b"original shared log");
+        assert_eq!(before.ino(), after.ino(), "rollback keeps the original inode");
+        assert_eq!(before.uid(), after.uid());
+        assert_eq!(before.gid(), after.gid());
+        assert_eq!(before.mode() & 0o777, after.mode() & 0o777);
+    }
+
+    #[test]
+    fn failed_render_log_rollback_keeps_a_private_recovery_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared_RenderLog.txt");
+        let alias = dir.path().join("alias");
+        fs::write(&path, b"original shared log").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let mut file = options().open(&path).unwrap();
+        let identity = Identity::capture(&file).unwrap();
+        let mut backup = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let backup_path = backup.path().to_path_buf();
+
+        let error = update_log(&identity, path.to_str().unwrap(), &mut file, &mut backup, b"replacement log", |file, _| {
+            file.write_all(b"partial")?;
+            file.set_len(b"partial".len() as u64)?;
+            fs::hard_link(&path, &alias)?;
+            Err(io::Error::other("injected log write failure"))
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("private backup retained at"));
+        assert!(error.to_string().contains(&backup_path.display().to_string()));
+        assert_eq!(fs::read(&backup_path).unwrap(), b"original shared log");
+        assert_eq!(fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&alias).unwrap(), b"partial");
+        drop(backup);
+        fs::remove_file(backup_path).unwrap();
+    }
+
+    #[test]
+    fn failed_render_log_rollback_does_not_report_a_stale_backup_path() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("logs");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("shared_RenderLog.txt");
+        fs::write(&path, b"original shared log").unwrap();
+        let mut file = options().open(&path).unwrap();
+        let identity = Identity::capture(&file).unwrap();
+        let mut backup = tempfile::NamedTempFile::new_in(&dir).unwrap();
+        let old_backup_path = backup.path().to_path_buf();
+        let moved_dir = parent.path().join("moved-logs");
+
+        let error = update_log(&identity, path.to_str().unwrap(), &mut file, &mut backup, b"replacement log", |file, _| {
+            file.write_all(b"partial")?;
+            file.set_len(b"partial".len() as u64)?;
+            fs::rename(&dir, &moved_dir)?;
+            fs::create_dir(&dir)?;
+            fs::write(dir.join(old_backup_path.file_name().unwrap()), b"replacement at stale path")?;
+            Err(io::Error::other("injected log write failure"))
+        })
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("current location unknown"), "{message}");
+        assert!(message.contains(old_backup_path.file_name().unwrap().to_str().unwrap()), "{message}");
+        assert!(!message.contains(&old_backup_path.display().to_string()), "{message}");
+        assert_eq!(fs::read(moved_dir.join(old_backup_path.file_name().unwrap())).unwrap(), b"original shared log");
+        assert_eq!(fs::read(&old_backup_path).unwrap(), b"replacement at stale path");
+        drop(backup);
+        fs::remove_file(moved_dir.join(old_backup_path.file_name().unwrap())).unwrap();
     }
 
     #[test]
@@ -1277,7 +1534,10 @@ mod tests {
         assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
         assert_eq!(fs::read(first).unwrap(), b"successor");
         let recovery = recovery.expect("recovery file named");
-        assert_eq!(recovery.0.parent(), Some(dir.path()));
+        // The recovery path is built from the canonicalised output folder, so on
+        // macOS its parent is /private/var/... where the temp dir says /var/...
+        let parent = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(recovery.0.parent(), Some(parent.as_path()));
         assert_eq!(fs::metadata(&recovery.0).unwrap().mode() & 0o077, 0);
     }
 
@@ -1388,6 +1648,33 @@ mod tests {
         assert!(later.frame(created.to_str().unwrap(), true, b"later").unwrap().is_none());
         later.publish(None).unwrap();
         assert_eq!(fs::read(&created).unwrap(), b"later");
+    }
+
+    #[test]
+    fn dropping_a_job_releases_a_folder_lock_even_with_a_duplicate_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let path = path.to_str().unwrap();
+        let mut duplicate = None;
+        let mut owner = Written::default();
+        owner
+            .reserve_folder_with(dir.path(), true, |file, strict| {
+                lock_folder(file, strict)?;
+                duplicate = Some(file.try_clone().map_err(fs::TryLockError::Error)?);
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(busy(Written::default().frame(path, true, b"early")));
+        drop(owner);
+
+        let mut later = Written::default();
+        let mut out = later.stream(path, true).unwrap();
+        out.write_all(b"late").unwrap();
+        out.finish().unwrap();
+        later.publish(None).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"late");
+        drop(duplicate);
     }
 
     #[test]

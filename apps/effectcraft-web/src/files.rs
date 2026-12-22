@@ -852,7 +852,7 @@ fn mib(bytes: usize) -> String {
 }
 
 /// Renders still to download: each part with Download or Retry, and Dismiss per render. Shown
-/// while a render has several parts or a failed download.
+/// while any batch remains, including an offered one the browser may have blocked.
 pub fn downloads_window(ctx: &egui::Context) {
     enum Act {
         Deliver(u64, usize),
@@ -864,7 +864,8 @@ pub fn downloads_window(ctx: &egui::Context) {
         if !d.needs_window() {
             return;
         }
-        let retained = d.pending_bytes();
+        // Retained, not pending: an offered-only window must not claim 0.0 MiB.
+        let retained = d.retained_bytes();
         let title = tr("Render Downloads");
         egui::Window::new(title).id(egui::Id::unique("render_downloads")).show(ctx, |ui| {
             ui.label(tr_args("Download each part before leaving this page. Pending files use {}.", &[&mib(retained)]));

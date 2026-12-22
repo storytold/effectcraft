@@ -5069,3 +5069,25 @@ mod stale {
         );
     }
 }
+
+/// #4982: a preview pool thread has the render queue's 8 MiB stack. The frame below recurses
+/// through 768 levels of 4 KiB each (about 3 MiB), more than rayon's 2 MiB default, so a pool
+/// built with that default would overflow and abort the process. Built through the same helper
+/// `with_lane_width` uses. Only a reference to each level's array goes through `black_box`:
+/// passing the array by value copies it in and out, about 16 KiB a level and 12 MiB in all in a
+/// debug build, which overflows the 8 MiB stack too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn preview_pool_threads_have_room_for_a_deep_frame() {
+    fn recurse(depth: usize) -> u64 {
+        let frame = [depth as u8; 4096];
+        let frame = std::hint::black_box(&frame);
+        if depth == 0 {
+            return 0;
+        }
+        recurse(depth - 1) + u64::from(frame[0])
+    }
+    let pool = preview_pool(1).build().expect("a preview pool");
+    let sum = pool.install(|| recurse(std::hint::black_box(768)));
+    assert!(sum > 0, "the deep frame finished");
+}

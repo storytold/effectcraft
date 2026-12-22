@@ -128,8 +128,9 @@ struct Entry {
 /// silent from then on (#324); version 3 files were written from movies the pool now refuses when
 /// they open (Dolby Vision profile 5), whose sound they went on playing. A file is written only
 /// from a source the pool opened, and so admitted, from the file it is named after: a build that
-/// refuses more sources bumps this again.
-const CONFORM_VERSION: u32 = 4;
+/// refuses more sources bumps this again. Version 4 files downmixed AAC configuration 7’s
+/// outside front pair at the surround gain.
+const CONFORM_VERSION: u32 = 5;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
@@ -746,6 +747,42 @@ struct Source {
     opened: [Mutex<OpenCell>; 2],
     #[cfg(not(target_arch = "wasm32"))]
     dispatch: Mutex<Dispatch>,
+    /// The decode jobs started on this source that still hold it (tests: [`DecodeJobs::wait_ended`]).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    jobs: Arc<DecodeJobs>,
+}
+
+/// How many decode jobs started on a [`Source`] still hold it: counted when one starts, counted
+/// off once its permit, and with it the job's hold on the source, has dropped (tests: a request
+/// returns as soon as its picture is sent, before that).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[derive(Default)]
+struct DecodeJobs {
+    running: Mutex<usize>,
+    ended: Condvar,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl DecodeJobs {
+    /// Blocks until every decode job started on the source has let go of it.
+    fn wait_ended(&self) {
+        let mut running = lock(&self.running);
+        while *running > 0 {
+            running = self.ended.wait(running).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Counts a decode job off [`DecodeJobs`] when dropped, on errors and unwinding too.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+struct DecodeJobEnded(Arc<DecodeJobs>);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Drop for DecodeJobEnded {
+    fn drop(&mut self) {
+        *lock(&self.0.running) -= 1;
+        self.0.ended.notify_all();
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -773,7 +810,15 @@ impl Source {
 
     fn start(self: &Arc<Self>, workers: &'static rayon::ThreadPool, job: DecodeJob) {
         let source = self.clone();
+        #[cfg(test)]
+        let jobs = {
+            *lock(&self.jobs.running) += 1;
+            self.jobs.clone()
+        };
         workers.spawn_fifo(move || {
+            // (declared first, so it drops after the permit and the source the permit holds)
+            #[cfg(test)]
+            let _ended = DecodeJobEnded(jobs);
             // Release on errors and unwinding too. Never hold the dispatch lock during a decode.
             let _permit = DecodePermit { source, workers };
             job();
@@ -3043,7 +3088,7 @@ mod tests {
         let conformed = dir.path().join("conformed");
         let (rate, frames) = (48_000, 1024);
 
-        // An earlier session admits the movie and conforms its sound (version 4).
+        // An earlier session admits the movie and conforms its sound (current version).
         let earlier = MediaPool::new();
         earlier.set_conform_folder(Some(conformed.clone()));
         assert!(earlier.audio_samples(&footage, Tick::ZERO, frames, rate).iter().any(|v| *v != 0.0), "the movie plays");
@@ -4211,9 +4256,19 @@ mod tests {
     }
 
     /// Closes the slot of `footage` beyond [`MAX_OPEN_SOURCES`], with nothing forgetting its path:
-    /// as many movies are asked for since (a missing file's slot is opened, to nothing).
+    /// as many movies are asked for since (a missing file's slot is opened, to nothing). First it
+    /// waits for the decodes started on the slot to let go of it: a request returns once its
+    /// picture is sent, before its decode job drops the slot, and a slot in use is not closed
+    /// (#5168/#5169). Then the asks cross the cap with nothing holding the slot.
     fn close_slot(pool: &MediaPool, footage: &Footage) {
-        for i in 0..MAX_OPEN_SOURCES {
+        // (the job count, not the slot: a slot held here would be in use too)
+        #[cfg(not(target_arch = "wasm32"))]
+        let jobs = lock(&pool.inner.sources).map.get(footage.path.as_str()).map(|(slot, _)| slot.jobs.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(jobs) = jobs {
+            jobs.wait_ended();
+        }
+        for i in 0..=MAX_OPEN_SOURCES {
             pool.inner.opened(&format!("/clips/{i}.mov").into(), false);
         }
         assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the movie, least recently used, stayed open");

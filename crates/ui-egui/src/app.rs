@@ -87,6 +87,8 @@ impl EffectcraftApp {
             control_budget: CONTROL_BUDGET,
             synthetic: vec![],
             forwarded: ForwardedInput::default(),
+            clipboard_copy_frame: None,
+            pending_svg_paste: None,
             input_waiters: vec![],
             job_waiters: vec![],
             script_waiters: vec![],

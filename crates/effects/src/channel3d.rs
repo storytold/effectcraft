@@ -418,16 +418,23 @@ fn identifier(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 /// Does `name` match a selection pattern (`*` wildcards, case-sensitive like the spec)?
 fn wild(pat: &str, name: &str) -> bool {
-    match pat.split_once('*') {
-        None => pat == name,
-        Some((pre, rest)) => {
-            let Some(tail) = name.strip_prefix(pre) else { return false };
-            if rest.is_empty() {
-                return true;
-            }
-            (0..=tail.len()).filter(|&k| tail.is_char_boundary(k)).any(|k| wild(rest, &tail[k..]))
-        }
+    let mut parts = pat.split('*');
+    let Some(first) = parts.next() else { return false };
+    let Some(mut rest) = name.strip_prefix(first) else { return false };
+    let mut parts = parts.peekable();
+    if parts.peek().is_none() {
+        return rest.is_empty();
     }
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            // The last piece must end the name (an empty one is a trailing `*`).
+            return rest.ends_with(part);
+        }
+        // A middle piece: take its first (leftmost) occurrence, which leaves the most room.
+        let Some(at) = rest.find(part) else { return false };
+        rest = &rest[at + part.len()..];
+    }
+    true
 }
 
 /// Split a selection at its commas. A name in double or single quotes stays whole, commas
