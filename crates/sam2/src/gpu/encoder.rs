@@ -1,8 +1,8 @@
 // Original work for EffectCraft; the maths follows the Hugging Face `transformers` SAM 2
 // implementation (Apache-2.0, see NOTICE).
 //! The vision encoder on the GPU: patch embedding, the Hiera blocks and the neck, with the decoder's two
-//! skip convolutions. Activations stay on the GPU between the kernels; only the three tensors the rest of
-//! the model needs come back.
+//! skip convolutions. Activations stay on the GPU between the kernels; the three tensors the rest of the model
+//! needs stay there too ([`GpuEncoder::encode_frame`]) or come back to the CPU ([`GpuEncoder::encode`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,6 +32,20 @@ pub struct GpuFeatures {
     /// The decoder's skip features: `conv_s0` of the highest level `[1, 32, 256, 256]` and `conv_s1` of the
     /// next `[1, 64, 128, 128]`.
     pub high: (Tensor, Tensor),
+}
+
+/// A frame's features left on the GPU, channels-last (tokens row by row): what the memory attention, the decoder and
+/// the memory encoder read there.
+#[derive(Clone)]
+pub struct GpuFrame {
+    /// The lowest-resolution neck level `[h * w, 256]`.
+    pub low: Buf,
+    /// The skip feature `conv_s0` of the highest level `[4h, 4w, 32]`.
+    pub s0: Buf,
+    /// The skip feature `conv_s1` of the next level `[2h, 2w, 64]`.
+    pub s1: Buf,
+    /// `(h, w)` of `low`, `s0` and `s1`.
+    pub sizes: [(usize, usize); 3],
 }
 
 pub struct GpuEncoder {
@@ -224,10 +238,32 @@ impl GpuEncoder {
         Ok((out, oh, ow))
     }
 
-    /// Encode normalised `[1, 3, H, W]` pixels (`H` and `W` multiples of 32).
+    /// Encode normalised `[1, 3, H, W]` pixels (`H` and `W` multiples of 32), the results read back to the CPU.
     pub fn encode(&self, pixels: &Tensor) -> Result<GpuFeatures> {
         let g = &self.gpu;
         let _turn = g.exclusive();
+        let f = self.queue(pixels)?;
+        g.flush()?;
+        let nchw = |buf: &Buf, (hh, ww): (usize, usize), ch: usize| -> Result<Tensor> {
+            let v = g.download(buf)?;
+            Ok(Tensor::from_vec(v, (1, hh, ww, ch), &Device::Cpu)?.permute((0, 3, 1, 2))?.contiguous()?)
+        };
+        let [low, s0, s1] = f.sizes;
+        Ok(GpuFeatures { low: nchw(&f.low, low, 256)?, high: (nchw(&f.s0, s0, 32)?, nchw(&f.s1, s1, 64)?) })
+    }
+
+    /// Encode as [`GpuEncoder::encode`], the features left on the GPU.
+    pub fn encode_frame(&self, pixels: &Tensor) -> Result<GpuFrame> {
+        let g = &self.gpu;
+        let _turn = g.exclusive();
+        let f = self.queue(pixels)?;
+        g.flush()?;
+        Ok(f)
+    }
+
+    /// The encoder's work (it submits once per block); the caller holds [`Gpu::exclusive`] and submits the rest.
+    fn queue(&self, pixels: &Tensor) -> Result<GpuFrame> {
+        let g = &self.gpu;
         let (_, c, ph, pw) = pixels.dims4()?;
         let window0 = self.cfg.windows.first().copied().unwrap_or(8);
         if c != 3 || ph == 0 || pw == 0 || ph % 4 != 0 || pw % 4 != 0 || (ph / 4) % window0 != 0 || (pw / 4) % window0 != 0 {
@@ -279,11 +315,6 @@ impl GpuEncoder {
         self.linear(&l0, h0 * w0, &self.skip0, &s0, Act::None, None)?;
         let s1 = g.zeros(h1 * w1 * 64)?;
         self.linear(&l1, h1 * w1, &self.skip1, &s1, Act::None, None)?;
-        g.flush()?;
-        let nchw = |buf: &Buf, hh: usize, ww: usize, ch: usize| -> Result<Tensor> {
-            let v = g.download(buf)?;
-            Ok(Tensor::from_vec(v, (1, hh, ww, ch), &Device::Cpu)?.permute((0, 3, 1, 2))?.contiguous()?)
-        };
-        Ok(GpuFeatures { low: nchw(&l2, h2, w2, 256)?, high: (nchw(&s0, h0, w0, 32)?, nchw(&s1, h1, w1, 64)?) })
+        Ok(GpuFrame { low: l2, s0, s1, sizes: [(h2, w2), (h0, w0), (h1, w1)] })
     }
 }

@@ -12,6 +12,7 @@ use effectcraft_engine::tracking::point_values;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
+use super::camera_tracker_ui::run;
 use super::viewer::ViewerMap;
 use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp, widgets};
@@ -84,19 +85,15 @@ fn label(p: &egui::Painter, pos: Pos2, s: &str, t: &Tokens) {
 /// A button that can be disabled (drawn dim and inert).
 fn button(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, text: &str, enabled: bool, id: &str) -> bool {
     let t = app.tokens;
+    // The automation label stays the English caption; only the drawn text is translated.
     app.auto.add(id, r, text);
+    let text = crate::i18n::tr(text);
     if !enabled {
         ui.painter().rect_filled(r, r.height() / 2.0, Color32::from_rgb(0x2a, 0x2a, 0x2a));
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), t.text_faint);
+        widgets::text_fit(ui.painter(), r.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), r.width(), t.text_faint);
         return false;
     }
     widgets::text_button(ui, r, text, false, &t, egui::Id::unique(id)).clicked()
-}
-
-fn run(app: &mut EffectcraftApp, ctx: &egui::Context, cmd: &str, p: serde_json::Value) {
-    if let Err(e) = crate::menus::invoke(app, ctx, cmd, p) {
-        app.ui.status = e;
-    }
 }
 
 /// Analyze button glyphs: ◀| ◀ ▶ |▶ (and ■ while analysing in that direction).
@@ -175,7 +172,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let field_x = x0 + 100.0;
     let field_w = (w - 100.0).max(80.0);
 
-    // Motion Source.
     label(&p, pos2(x0, y + 10.0), "Motion Source:", &t);
     let srcs: Vec<(LayerId, String)> =
         comp.layers.iter().enumerate().filter(|(_, l)| trackable(l)).map(|(i, l)| (l.id, format!("{}. {}", i + 1, l.name))).collect();
@@ -200,7 +196,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += ROW;
 
-    // Current Track.
     label(&p, pos2(x0, y + 10.0), "Current Track:", &t);
     let trackers: Vec<(Uid, String)> =
         source.and_then(|s| comp.layer(s)).map(|l| l.trackers().map(|(g, _)| (g.uid, g.name.clone())).collect()).unwrap_or_default();
@@ -233,7 +228,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         v
     };
 
-    // Track Type.
     label(&p, pos2(x0, y + 10.0), "Track Type:", &t);
     let dd = Rect::from_min_size(pos2(field_x, y), vec2(field_w, 20.0));
     let kind = settings.as_ref().map(|s| s.kind).unwrap_or_default();
@@ -257,9 +251,20 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ("scale", "Scale", settings.as_ref().is_some_and(|s| s.scale)),
     ] {
         let cr = Rect::from_min_size(pos2(xx, y + 2.0), vec2(16.0, 16.0));
-        let resp = ui.add_enabled_ui(transformish, |ui| widgets::checkbox(ui, cr, on && transformish, &t, egui::Id::unique(("tracker-cb", key)))).inner;
+        let right = xx + 80.0;
+        let label = widgets::label_painter(&p, right).text(
+            pos2(cr.max.x + 4.0, cr.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            Tokens::ui(12.0),
+            if transformish { t.text } else { t.text_faint },
+        );
+        let resp = ui
+            .add_enabled_ui(transformish, |ui| {
+                widgets::checkbox_labelled_within(ui, cr, label, right, on && transformish, &t, egui::Id::unique(("tracker-cb", key)))
+            })
+            .inner;
         app.auto.add(&format!("tracker.{key}"), cr, text);
-        p.text(pos2(cr.max.x + 4.0, cr.center().y), Align2::LEFT_CENTER, text, Tokens::ui(12.0), if transformish { t.text } else { t.text_faint });
         if resp.changed() && transformish {
             run(app, &ctx, "track.setType", with(json!({ key: !on })));
         }
@@ -267,7 +272,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += ROW;
 
-    // Motion Target.
     let target_name = settings
         .as_ref()
         .and_then(|s| s.target)
@@ -293,7 +297,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 32.0;
 
-    // Analyze.
     label(&p, pos2(x0, y + 11.0), "Analyze:", &t);
     let tracking = app.session.is_tracking();
     let running_dir = app.session.track_job.as_ref().map(|j| j.direction);
@@ -339,7 +342,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 32.0;
 
-    // Progress.
     if let Some(pr) = app.session.track_progress() {
         let bar = Rect::from_min_size(pos2(x0, y), vec2(w, 6.0));
         p.rect_filled(bar, 3.0, t.field_bg);
@@ -460,7 +462,7 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
     }
 }
 
-// ---------------------------------------------------------------- dialogs
+// dialogs
 
 pub fn open_options(app: &mut EffectcraftApp) -> Result<(), String> {
     let (l, u) = current(app).ok_or("no current track")?;
@@ -541,7 +543,7 @@ pub fn options_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens)
                 (LowConfidence::Adapt, "Adapt Feature"),
             ];
             let cur = actions.iter().find(|(a, _)| *a == d.opts.action).map(|(_, l)| *l).unwrap_or("Adapt Feature");
-            let r = craft_ui::ComboBox::from_id_salt("track-action")
+            let r = egui::ComboBox::from_id_salt("track-action")
                 .selected_text(cur)
                 .show_ui(ui, |ui| {
                     for (a, l) in actions {
@@ -594,7 +596,7 @@ pub fn target_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
         ui.horizontal(|ui| {
             ui.label(crate::i18n::tr("Layer:"));
             let cur = d.target.and_then(|id| layers.iter().find(|(l, _)| *l == id)).map(|(_, n)| n.clone()).unwrap_or_else(|| "None".into());
-            let r = craft_ui::ComboBox::from_id_salt("track-target")
+            let r = egui::ComboBox::from_id_salt("track-target")
                 .selected_text(cur)
                 .width(240.0)
                 .show_ui(ui, |ui| {
@@ -627,7 +629,7 @@ pub fn apply_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.horizontal(|ui| {
             ui.label(crate::i18n::tr("Apply Dimensions:"));
             let labels = [crate::i18n::tr("X and Y"), crate::i18n::tr("X only"), crate::i18n::tr("Y only")];
-            let r = craft_ui::ComboBox::from_id_salt("track-apply-dims")
+            let r = egui::ComboBox::from_id_salt("track-apply-dims")
                 .selected_text(labels[d.dims.min(2)])
                 .show_ui(ui, |ui| {
                     for (i, l) in labels.iter().enumerate() {
@@ -652,7 +654,7 @@ pub fn apply_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
 }
 
-// ---------------------------------------------------------------- viewer widgets
+// viewer widgets
 
 /// Which part of a track point a drag grabbed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,23 +695,6 @@ pub struct Drag {
 }
 
 const TRACK_COL: Color32 = Color32::from_rgb(0xf0, 0xc8, 0x3c);
-
-fn quad_contains(q: &[Pos2; 4], p: Pos2) -> bool {
-    let mut sign = 0.0f32;
-    for i in 0..4 {
-        let (a, b) = (q[i], q[(i + 1) % 4]);
-        let c = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-        if c.abs() < 1e-6 {
-            continue;
-        }
-        if sign == 0.0 {
-            sign = c.signum();
-        } else if c.signum() != sign {
-            return false;
-        }
-    }
-    true
-}
 
 /// Draw the current track's points (layer → comp matrix `m`) and return their hit areas, from the
 /// most to the least specific.
@@ -763,7 +748,7 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
         // Zoomed out the feature region can be smaller than the attach point's grab area: keep the
         // grab to the region's inner half so the rest of it still grabs the point.
         let fr = Rect::from_points(&fq);
-        let grab = if quad_contains(&fq, a) { 12.0f32.min(fr.width().min(fr.height()) * 0.5) } else { 12.0 };
+        let grab = if super::viewer_overlays::point_in_quad(a, &fq) { 12.0f32.min(fr.width().min(fr.height()) * 0.5) } else { 12.0 };
         let hr = Rect::from_center_size(a, vec2(grab, grab));
         hits.push(Hit { point: n, part: Part::Attach, rect: hr, quad: None });
         app.auto.add(&format!("viewer.track.{n}.attach"), hr, "Attach Point");
@@ -799,7 +784,7 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
 pub fn hit_at(hits: &[Hit], pos: Pos2) -> Option<Hit> {
     hits.iter()
         .find(|h| match h.quad {
-            Some(q) => quad_contains(&q, pos),
+            Some(q) => super::viewer_overlays::point_in_quad(pos, &q),
             None => h.rect.contains(pos),
         })
         .copied()

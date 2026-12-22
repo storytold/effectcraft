@@ -5,7 +5,8 @@
 //!
 //! Automation ids: `settings.page.<id>`, `settings.<key>` (e.g. `settings.general.undoLevels`),
 //! `settings.labels.<n>.name` / `.color`, `settings.button.<label>`, `settings.ok`,
-//! `settings.cancel`, `settings.previous`, `settings.next`.
+//! `settings.cancel`, `settings.previous`, `settings.next`, `settings.disk.cacheLimit` (the disk
+//! cache's limit in effect, a label).
 
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::prefs::{APPEARANCE_MODES, DARK_THEMES, Item, Kind, LIGHT_THEMES, Page, pages};
@@ -72,6 +73,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
             }
             Item::Labels => labels_ui(app, ui, cur, acts),
             Item::BrowserStorage => browser_storage_ui(app, ui, t, acts),
+            Item::MemoryUse => memory_use_ui(app, ui, t),
             Item::Models(task) => models_ui(app, ui, t, acts, task),
             Item::PluginLibrary => library_ui(app, ui, t, acts),
             Item::AudioDevices { key } => {
@@ -81,7 +83,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                     ui.add_sized(vec2(label_w, 18.0), egui::Label::new(tr("Default Output:")));
                     let shown = if sel.is_empty() { tr("System Default").to_string() } else { sel.clone() };
                     let shown_name = shown.clone();
-                    let r = craft_ui::ComboBox::from_id_salt(("settings", key)).selected_text(shown).width(260.0).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt(("settings", key)).selected_text(shown).width(260.0).show_ui(ui, |ui| {
                         if ui.selectable_label(sel.is_empty(), tr("System Default")).clicked() {
                             acts.push(Act::Set(key.into(), json!("")));
                         }
@@ -105,7 +107,9 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
             Item::Setting { key, label, kind, live } => {
                 let v = get(key);
                 let id = format!("settings.{key}");
-                let tip = (!live).then(|| tr("Stored, but not used by EffectCraft yet"));
+                let tip = (!live)
+                    .then(|| tr("Stored, but not used by EffectCraft yet"))
+                    .or_else(|| (key == "disk.networkFootageLocations").then(|| tr(LOCATIONS_HINT)));
                 let mut resp: Option<egui::Response> = None;
                 // What the control is set to, for assistive technology.
                 let mut value_text = String::new();
@@ -169,11 +173,17 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     let curv = v.as_str().map_or_else(|| v.to_string(), str::to_string);
                                     let shown = opts.iter().find(|o| o.1 == curv).map(|o| o.0).unwrap_or(curv.as_str()).to_string();
                                     value_text = tr(&shown).to_string();
-                                    craft_ui::ComboBox::from_id_salt(("settings", key))
+                                    egui::ComboBox::from_id_salt(("settings", key))
                                         .selected_text(tr(&shown))
                                         .width(220.0)
                                         .show_ui(ui, |ui| {
                                             for (l, val) in opts {
+                                                if key == "general.language"
+                                                    && *val == "ar"
+                                                    && (cfg!(target_arch = "wasm32") || !crate::i18n::has_arabic_catalog())
+                                                {
+                                                    continue;
+                                                }
                                                 if ui.selectable_label(*val == curv, tr(l)).clicked() {
                                                     acts.push(Act::Set(key.into(), json!(val)));
                                                 }
@@ -183,7 +193,11 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                 }
                                 Kind::Text | Kind::Path => {
                                     let mut s = v.as_str().unwrap_or("").to_string();
-                                    let r = ui.add(egui::TextEdit::singleline(&mut s).desired_width(if kind == Kind::Path { 230.0 } else { 260.0 }));
+                                    let mut edit = egui::TextEdit::singleline(&mut s).desired_width(if kind == Kind::Path { 230.0 } else { 260.0 });
+                                    if key == "disk.networkFootageLocations" {
+                                        edit = edit.hint_text(tr(LOCATIONS_HINT));
+                                    }
+                                    let r = ui.add(edit);
                                     value_text = s.clone();
                                     if r.changed() {
                                         acts.push(Act::Set(key.into(), json!(s)));
@@ -234,9 +248,126 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                     };
                     reg(app, &id, &r, label);
                 }
+                if key == "disk.diskCacheMaxGb" {
+                    disk_cache_limit_ui(app, ui, t);
+                }
+                if key == "disk.localizeFootage"
+                    && let Some(s) = app.session.localize_status()
+                {
+                    localize_status_ui(app, ui, t, &s);
+                }
             }
         }
     }
+}
+
+/// The hint of Network Footage Locations: what the field takes.
+const LOCATIONS_HINT: &str = "Folders or drives, separated by ;";
+
+/// How soon to draw the localizer's status again: while it has files to copy, every half
+/// second; idle, not at all.
+pub(crate) fn localize_repaint(s: &effectcraft_engine::render::LocalizeReport) -> Option<std::time::Duration> {
+    (s.queued > 0 || s.copying.is_some()).then(|| std::time::Duration::from_millis(500))
+}
+
+/// Settings ▸ Disk, under Localize Network Footage (#3271): the local copies, what is queued and
+/// being copied, and which locations count as network. Automation id
+/// `settings.disk.localizeStatus`, labelled `files=… bytes=… queued=… skipped=…`.
+fn localize_status_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, s: &effectcraft_engine::render::LocalizeReport) {
+    const GB: f64 = (1u64 << 30) as f64;
+    // (the status changes on its own while files are copied: drawn again until it is idle)
+    if let Some(after) = localize_repaint(s) {
+        ui.ctx().request_repaint_after(after);
+    }
+    let mut lines = vec![tr_args(
+        "Local copies: {} files, {} of {} GB; {} queued, {} skipped",
+        &[&s.files, &format!("{:.1}", s.bytes as f64 / GB), &format!("{:.1}", s.max_bytes as f64 / GB), &s.queued, &s.skipped],
+    )];
+    if let Some(p) = &s.copying {
+        lines.push(tr_args("Copying {}", &[p]));
+    }
+    let mut network = vec![tr("UNC paths (\\\\server\\share)").to_string()];
+    network.extend(s.network.iter().cloned());
+    lines.push(tr_args("Network footage: {}", &[&network.join(", ")]));
+    if s.reserve_limited {
+        lines.push(tr("Limited by free disk space").to_string());
+    }
+    let r = ui
+        .vertical(|ui| {
+            for line in &lines {
+                ui.label(RichText::new(line).color(t.text_dim));
+            }
+        })
+        .response;
+    let label = format!("files={} bytes={} queued={} skipped={}", s.files, s.bytes, s.queued, s.skipped);
+    app.auto.add("settings.disk.localizeStatus", r.rect, &label);
+}
+
+/// Settings ▸ Memory & CPU, under RAM Reserved for Other Applications: the memory EffectCraft's
+/// caches may use (one budget they share, `Session::memory_budget`), of the installed RAM.
+/// Automation id `settings.memory.use`, labelled `budgetMb=… installedMb=… reduced=…` (the same
+/// in every interface language; `installedMb=unknown` without a reading).
+fn memory_use_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let b = app.session.memory_budget();
+    let r = ui.label(RichText::new(memory_use_line(b.bytes as u64, b.installed)).color(t.text_dim));
+    let installed = b.installed.map_or_else(|| "unknown".to_string(), |i| (i >> 20).to_string());
+    app.auto.add("settings.memory.use", r.rect, &format!("budgetMb={} installedMb={installed} reduced={}", b.bytes >> 20, b.reduced));
+}
+
+/// The line [`memory_use_ui`] shows for a budget of `budget` bytes of `installed` bytes of RAM.
+pub(crate) fn memory_use_line(budget: u64, installed: Option<u64>) -> String {
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    match installed {
+        Some(i) => tr_args("EffectCraft may use: {} of {}", &[&gb(budget), &gb(i)]),
+        None => tr_args("EffectCraft may use: {} (installed RAM unknown)", &[&gb(budget)]),
+    }
+}
+
+/// Settings ▸ Disk, under Maximum Disk Cache Size: the limit in effect, and why it is lower when
+/// free disk space holds the cache below the setting (it never fills the disk). Automation id
+/// `settings.disk.cacheLimit`, labelled `limitMb=… maxMb=… reserveMb=… spaceLimited=… writes=…`
+/// (machine-readable, the same in every interface language). Nothing without an open disk cache.
+/// The maximum is the one applied: an edit applies at once (a dragged value on release).
+fn disk_cache_limit_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let Some(dc) = app.session.disk_cache.clone() else { return };
+    // (atomic reads: drawn every frame)
+    let (max, limit, reserve, writes) = (dc.max_bytes(), dc.limit_bytes(), dc.reserve_bytes(), dc.accepts_writes());
+    let lines = disk_cache_limit_lines(max, limit, reserve, writes);
+    let color = if limit < max { t.warning } else { t.text_dim };
+    let r = ui
+        .vertical(|ui| {
+            for line in &lines {
+                ui.label(RichText::new(line).color(color));
+            }
+        })
+        .response;
+    let label =
+        format!("limitMb={} maxMb={} reserveMb={} spaceLimited={} writes={writes}", limit.min(max) >> 20, max >> 20, reserve.unwrap_or(0) >> 20, limit < max);
+    app.auto.add("settings.disk.cacheLimit", r.rect, &label);
+}
+
+/// The lines [`disk_cache_limit_ui`] shows for a disk cache of `max` bytes (Maximum Disk Cache
+/// Size) whose limit in effect is `limit` bytes, leaving `reserve` bytes of its disk free (when
+/// known), and taking frame and layer writes (`writes`, [`DiskCache::accepts_writes`]).
+///
+/// [`DiskCache::accepts_writes`]: effectcraft_engine::render::disk_cache::DiskCache::accepts_writes
+pub(crate) fn disk_cache_limit_lines(max: u64, limit: u64, reserve: Option<u64>, writes: bool) -> Vec<String> {
+    use effectcraft_engine::render::disk_cache::{MAX_DISK_RESERVE, MIN_DISK_RESERVE};
+    const GB: f64 = (1u64 << 30) as f64;
+    let mut lines = vec![tr_args("Disk cache limit in effect: {} MB", &[&(limit.min(max) >> 20)])];
+    if limit < max {
+        lines.push(match reserve {
+            Some(r) => tr_args("Limited by free disk space: EffectCraft keeps {} GB of this disk free.", &[&format!("{:.1}", r as f64 / GB)]),
+            None => tr_args(
+                "Limited by free disk space: EffectCraft keeps 5% of the disk free (at least {} GB, at most {} GB).",
+                &[&(MIN_DISK_RESERVE >> 30), &(MAX_DISK_RESERVE >> 30)],
+            ),
+        });
+    }
+    if !writes {
+        lines.push(tr("No room left: nothing is written to the disk cache until disk space is freed.").to_string());
+    }
+    lines
 }
 
 /// A small EffectCraft window painted with theme `kind`'s tokens: the Tools bar, the Project
@@ -404,7 +535,7 @@ fn appearance_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, t: &T
     ui.horizontal(|ui| {
         ui.add_sized(vec2(250.0, 18.0), egui::Label::new(format!("{}:", tr("Appearance Mode"))).truncate());
         let shown = APPEARANCE_MODES.iter().find(|(_, v)| *v == mode).map_or(mode.as_str(), |(l, _)| *l);
-        let r = craft_ui::ComboBox::from_id_salt(("settings", "appearance.appearanceMode"))
+        let r = egui::ComboBox::from_id_salt(("settings", "appearance.appearanceMode"))
             .selected_text(tr(shown))
             .width(220.0)
             .show_ui(ui, |ui| {
@@ -604,7 +735,8 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(e) = info["error"].as_str() {
-        ui.label(RichText::new(e).color(t.danger));
+        let message = crate::i18n::catalog_unavailable_message(app, e).unwrap_or_else(|| tr(e).into());
+        ui.label(RichText::new(message).color(t.danger));
     }
     if let Some(f) = info["folder"].as_str() {
         ui.label(RichText::new(tr_args("Plug-ins folder: {}", &[&f])).color(t.text_faint));
@@ -938,8 +1070,54 @@ fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mu
 }
 
 /// Draw the Settings dialog, including its translated page list and the selected page's controls.
+/// The Agents page's id: drawn by the shared Agents page, not from the engine's schema.
+pub(crate) const AGENTS_PAGE: &str = "agents";
+
+/// The Agents page: the shared page of the Craft apps over the saved agent settings, shown with the
+/// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
+/// own). A change runs `agents.settings`, which saves it where `effectcraft-cli mcp` reads it.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut Vec<Act>) {
+    use craft_automation::agents::AgentSettings;
+    use craft_automation::ui::agents::AgentsPage;
+    use craft_ui::patterns::preferences::SettingsDraft;
+    const KEY: &str = "integrations";
+    let Some(agents) = app.agents() else { return };
+    let (settings, status) = (agents.settings().clone(), agents.status().clone());
+    ui.label(RichText::new(tr("These settings are saved as you change them; Cancel doesn't undo them.")).color(t.text_dim));
+    ui.add_space(4.0);
+    let mut draft = SettingsDraft::default();
+    if draft.replace(&json!({ KEY: &settings })).is_err() {
+        return;
+    }
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(true).show(ui);
+    if out.browsing.is_some() {
+        // EffectCraft gives the shared page no file service yet: say so rather than do nothing.
+        app.ui.status = tr("Browse… isn't available on this page yet: type the folder's path.").to_string();
+    }
+    if !out.changed {
+        return;
+    }
+    let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
+    acts.push(Act::Run(
+        crate::agents::SETTINGS_COMMAND.into(),
+        json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
+    ));
+}
+
+/// The Agents page, while this window takes agents and the suite's `AI-MCP` flag is on.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page_entry(app: &EffectcraftApp) -> Option<Page> {
+    app.agents().is_some_and(crate::agents::Agents::mcp_flag).then(|| Page { id: AGENTS_PAGE, title: "AI Agents", items: vec![] })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page_entry(_: &EffectcraftApp) -> Option<Page> {
+    None
+}
+
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
-    let all = pages();
+    let all: Vec<Page> = pages().into_iter().chain(agents_page_entry(app)).collect();
     let mut page = app.dialog_state.settings_page.clone();
     if !all.iter().any(|p| p.id == page) {
         page = "general".into();
@@ -1064,7 +1242,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 ui.label(RichText::new(crate::i18n::settings_page_title(p.title)).font(Tokens::semibold(14.0)).color(t.tab_text_active));
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height((body_h - 30.0).max(0.0)).auto_shrink([false, false]).show(ui, |ui| {
-                    page_ui(app, ui, p, &cur, t, &mut acts);
+                    if p.id == AGENTS_PAGE {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        agents_page(app, ui, t, &mut acts);
+                    } else {
+                        page_ui(app, ui, p, &cur, t, &mut acts);
+                    }
                 });
             });
         }
@@ -1086,7 +1269,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 if cmd.starts_with("prefs.") {
                     app.dialog_state.prefs_snapshot = Some(app.session.prefs.clone());
                 }
-                if app.dialog != Some(Dialog::Settings) && app.dialog != Some(Dialog::Info) {
+                if app.dialog != Some(Dialog::Settings) && !super::forms::opens_over_settings(app.dialog) {
                     app.dialog = Some(Dialog::Settings);
                 }
             }
@@ -1201,11 +1384,23 @@ pub fn recovery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unavailable_catalog_guidance_uses_the_localized_effect_menu() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
+        let error = effectcraft_engine::library::COMMUNITY_CATALOG_UNAVAILABLE;
+        let message = crate::i18n::catalog_unavailable_message(&app, error).unwrap();
+        assert!(message.contains("エフェクト ▸ "));
+        assert_eq!(crate::i18n::catalog_unavailable_message(&app, &format!("Plug-in Library: {error}")), Some(message));
+        assert!(crate::i18n::catalog_unavailable_message(&app, "download failed").is_none());
+    }
+
     /// Install-only models must not offer a download that the command will reject.
     #[test]
     fn sam2_settings_offer_file_installation_without_downloads() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let tokens = app.tokens;
         let mut actions = vec![];
         let mut output = ctx
@@ -1219,5 +1414,87 @@ mod tests {
             assert_eq!(app.auto.find(&format!("settings.roto.source.{id}")).unwrap().label, "model.safetensors");
         }
         assert!(actions.is_empty());
+    }
+
+    /// Settings ▸ Memory & CPU shows what EffectCraft's caches may use, of the installed RAM
+    /// (#3298: one budget instead of three cache sizes), machine-readable for agents.
+    #[test]
+    fn the_memory_page_shows_what_the_caches_may_use() {
+        assert_eq!(memory_use_line((464u64 << 30) / 10, Some(64 << 30)), "EffectCraft may use: 46.4 GB of 64.0 GB");
+        assert_eq!(memory_use_line(5 << 30, None), "EffectCraft may use: 5.0 GB (installed RAM unknown)");
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.sys_memory = Some(effectcraft_engine::sysinfo::SysMemory { total: 64 << 30, available: 60 << 30 });
+        let page = pages().into_iter().find(|p| p.id == "memory").unwrap();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let tokens = app.tokens;
+        let cur = serde_json::to_value(&app.session.prefs).unwrap();
+        let mut actions = vec![];
+        let mut output = ctx
+            .run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 900.0))), ..Default::default() }, |ui| {
+                page_ui(&mut app, ui, &page, &cur, &tokens, &mut actions)
+            });
+        output.textures_delta.clear();
+        let budget = (58u64 << 30) * 80 / 100;
+        assert_eq!(app.auto.find("settings.memory.use").unwrap().label, format!("budgetMb={} installedMb=65536 reduced=false", budget >> 20));
+        assert!(actions.is_empty());
+    }
+
+    /// Settings ▸ Disk shows the disk cache's limit in effect under Maximum Disk Cache Size, and
+    /// says when free disk space holds it lower (a 20 GB cache held at 0 showed nothing).
+    #[test]
+    fn the_disk_page_shows_the_limit_free_space_allows() {
+        use effectcraft_engine::render::disk_cache::DiskCache;
+        const GB: u64 = 1 << 30;
+        let dir = std::env::temp_dir().join(format!("ec-settings-disk-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let dc = DiskCache::open(&dir, 20 * GB).unwrap();
+        app.session.disk_cache = Some(dc.clone());
+        let page = pages().into_iter().find(|p| p.id == "disk").unwrap();
+        let shown = |app: &mut EffectcraftApp| {
+            // (one frame's elements: `find` returns the first match)
+            app.auto = Default::default();
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            let (tokens, cur) = (app.tokens, serde_json::to_value(&app.session.prefs).unwrap());
+            let mut actions = vec![];
+            let mut output = ctx
+                .run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 1200.0))), ..Default::default() }, |ui| {
+                    page_ui(app, ui, &page, &cur, &tokens, &mut actions)
+                });
+            output.textures_delta.clear();
+            app.auto.find("settings.disk.cacheLimit").map(|e| e.label.clone())
+        };
+        let text = || disk_cache_limit_lines(dc.max_bytes(), dc.limit_bytes(), dc.reserve_bytes(), dc.accepts_writes()).join(" ");
+        // A 4 TB disk with 190 GB free: the 20 GB setting holds.
+        dc.set_disk_space(Some((4096 * GB, 190 * GB)));
+        let label = shown(&mut app).expect("the limit is shown");
+        assert_eq!(label, "limitMb=20480 maxMb=20480 reserveMb=10240 spaceLimited=false writes=true");
+        assert_eq!(text(), "Disk cache limit in effect: 20480 MB");
+        // 3 GB free on a 4 TB disk: 10 GB stay free, nothing is left for the cache.
+        dc.set_disk_space(Some((4096 * GB, 3 * GB)));
+        assert_eq!(shown(&mut app).unwrap(), "limitMb=0 maxMb=20480 reserveMb=10240 spaceLimited=true writes=false");
+        assert_eq!(
+            text(),
+            "Disk cache limit in effect: 0 MB Limited by free disk space: EffectCraft keeps 10.0 GB of this disk free. No room left: nothing is written to the disk cache until disk space is freed."
+        );
+        // 12 GB free: 2 GB for the cache.
+        dc.set_disk_space(Some((4096 * GB, 12 * GB)));
+        assert_eq!(shown(&mut app).unwrap(), "limitMb=2048 maxMb=20480 reserveMb=10240 spaceLimited=true writes=true");
+        assert_eq!(text(), "Disk cache limit in effect: 2048 MB Limited by free disk space: EffectCraft keeps 10.0 GB of this disk free.");
+        // A 100 GB disk keeps 5 GB.
+        dc.set_disk_space(Some((100 * GB, 6 * GB)));
+        assert_eq!(shown(&mut app).unwrap(), "limitMb=1024 maxMb=20480 reserveMb=5120 spaceLimited=true writes=true");
+        // Without the disk's size, the rule from the constants.
+        assert_eq!(
+            disk_cache_limit_lines(20 * GB, GB, None, true)[1],
+            "Limited by free disk space: EffectCraft keeps 5% of the disk free (at least 2 GB, at most 10 GB)."
+        );
+        // No disk cache: no line.
+        app.session.disk_cache = None;
+        assert!(shown(&mut app).is_none());
+        drop(dc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

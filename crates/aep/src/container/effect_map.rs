@@ -4,8 +4,8 @@
 //! Plain data; the evidence for each row is in `docs/aep-format.md` 3.7 and the case numbers in
 //! the comments. The importer reads a file through it, the exporter writes the inverse.
 
-use crate::container::effects::ParamKind;
 use ParamKind as K;
+use craft_aep::ParamKind;
 
 /// How a stored parameter value becomes an EffectCraft value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,11 +38,26 @@ pub enum Conv {
     Skip,
 }
 
+impl Conv {
+    /// For a number (`Percent`, `Plain`, `Factor`): what a stored value is multiplied by to give
+    /// the value here. `None` for every other conversion.
+    pub fn number_scale(self) -> Option<f64> {
+        match self {
+            Conv::Percent { valid_max } => Some(100.0 / valid_max),
+            Conv::Plain { .. } => Some(1.0),
+            Conv::Factor { factor, .. } => Some(factor),
+            _ => None,
+        }
+    }
+}
+
 // After Effects' popup items as the corpus stores them (`pdnm`).
 /// 368.
 pub const RAMP_SHAPE: &[&str] = &["Linear Ramp", "Radial Ramp"];
 /// 389.
 pub const EXPOSURE_CHANNELS: &[&str] = &["Master", "Individual Channels"];
+/// The tone modes and separator recorded in the CC Toner `pdnm` (#4299).
+const CC_TONER_TONES: &[&str] = &["Duotone", "Tritone", "Pentone", "(-", "Solid"];
 /// 409.
 pub const INVERT_CHANNEL: &[&str] = &[
     "RGB",
@@ -141,10 +156,21 @@ pub enum Extra {
     Curves,
     /// Mesh Warp's Distortion Mesh (965, 985, `MeshData`).
     MeshWarp,
+    /// Lumetri Color: every parameter goes through its own table, keyed by match name
+    /// (`import/lumetri.rs`, 1200).
+    Lumetri,
+    /// EXtractoR's Channel Info (`ExtractorChannels`): the channels by name.
+    Extractor,
+    /// IDentifier's Channel Info (`identifier_channel_type`): the chosen channel by name.
+    Identifier,
     /// The Cryptomatte plug-in: the layer and selection in its Settings data
     /// (`CryptomatteData`), Output split over EffectCraft's Display and Matte Only; every
     /// parameter is handled by the importer's Cryptomatte step, none by the table.
     Cryptomatte,
+    /// Apply Color LUT: the LUT is embedded in the instance's sequence data (`sdat`) as an ICC
+    /// device link profile, imported as inline `.cube` text (`import/color_lut.rs`); the effect
+    /// has no value parameters, only the group markers.
+    ColorLut,
 }
 
 /// One mapped effect.
@@ -361,6 +387,8 @@ pub const SHUTTER_CONTROL: &[&str] = &["Manual", "Automatic"];
 pub const ECHO_OPERATOR: &[&str] = &["Add", "Maximum", "Minimum", "Screen", "Composite In Back", "Composite In Front", "Blend"];
 /// Color Stabilizer's Stabilize (`colstab-02`, `colstab-03`; the fresh default is Levels).
 pub const STABILIZE: &[&str] = &["Brightness", "Levels", "Curves"];
+/// IDentifier's Display (`identifier-04` ... `identifier-06`, `1300-thirdparty.aep`).
+pub const IDENTIFIER_DISPLAY: &[&str] = &["Colors", "Luma Matte", "Alpha Matte", "Raw"];
 
 /// The effects the importer converts.
 pub const EFFECTS: &[EffectMap] = &[
@@ -381,6 +409,20 @@ pub const EFFECTS: &[EffectMap] = &[
             pm(4, K::Color, "endColor", Conv::Color),
             pm(5, K::Popup, "shape", Conv::Popup { default: 1, items: RAMP_SHAPE }),
             pm(6, K::FixedSlider, "scatter", Conv::Plain { valid_max: 512.0 }),
+            pm(7, K::FixedSlider, "blend", Conv::Percent { valid_max: 1.0 }),
+        ],
+    ),
+    // CC Toner (#4299): observed in the After Effects 2025 project shared by ideoaves.
+    fx(
+        "CC Toner",
+        "ec.color.cctoner",
+        &[
+            pm(1, K::Popup, "tones", Conv::Popup { default: 2, items: CC_TONER_TONES }),
+            pm(2, K::Color, "highlights", Conv::Color),
+            pm(3, K::Color, "brights", Conv::Color),
+            pm(4, K::Color, "midtones", Conv::Color),
+            pm(5, K::Color, "darktones", Conv::Color),
+            pm(6, K::Color, "shadows", Conv::Color),
             pm(7, K::FixedSlider, "blend", Conv::Percent { valid_max: 1.0 }),
         ],
     ),
@@ -532,9 +574,15 @@ pub const EFFECTS: &[EffectMap] = &[
         ],
         extra: Extra::MeshWarp,
     },
+    // Lumetri Color (1200): the parameters are mapped by match name, not by `parT` index
+    // (`import/lumetri.rs`).
+    EffectMap { match_name: "ADBE Lumetri", effect: "ec.color.lumetri", params: &[], extra: Extra::Lumetri },
     // The Cryptomatte plug-in (docs/aep-format.md 3.7): 1 Settings data, 2 Output, 3 Selection
     // Mode, imported by the Cryptomatte step (`Extra::Cryptomatte`).
     EffectMap { match_name: "Cryptomatte", effect: "ec.3d.cryptomatte", params: &[], extra: Extra::Cryptomatte },
+    // Apply Color LUT (#3314): `parT` holds only a group start (`<LUT not set>`) and its end; the LUT
+    // is the device link profile in the instance's `sdat` (`Extra::ColorLut`).
+    EffectMap { match_name: "ADBE Apply Color LUT2", effect: "ec.utility.applylut", params: &[], extra: Extra::ColorLut },
     // Expression controls (070-077, 217-221, 310).
     // Directional Blur (711): Direction in degrees, Blur Length in pixels (valid max 1 000).
     fx(
@@ -947,6 +995,52 @@ pub const EFFECTS: &[EffectMap] = &[
             pm(6, K::Angle, "noisePhase", Conv::Angle),
         ],
     ),
+    // Remove Grain (#4604): positions and slider units from the project's parT. Masking and
+    // color matching have different controls here. Leave their saved values to the loss report.
+    fx(
+        "VISINF Grain Removal",
+        "ec.noise.removegrain",
+        &[
+            pm(1, K::Popup, "viewingMode", Conv::Popup { default: 1, items: &["Preview", "Noise Samples", "Blending Matte", "Final Output"] }),
+            pm(3, K::Point, "previewRegion/center", Conv::Point),
+            pm(4, K::IntSlider, "previewRegion/width", Conv::Plain { valid_max: 1024.0 }),
+            pm(5, K::IntSlider, "previewRegion/height", Conv::Plain { valid_max: 1024.0 }),
+            pm(6, K::Checkbox, "previewRegion/showBox", Conv::Checkbox),
+            pm(7, K::Color, "previewRegion/boxColor", Conv::Color),
+            pm(10, K::FixedSlider, "noiseReductionSettings/noiseReduction", Conv::Plain { valid_max: 100.0 }),
+            pm(11, K::IntSlider, "noiseReductionSettings/passes", Conv::Plain { valid_max: 6.0 }),
+            pm(12, K::Popup, "noiseReductionSettings/mode", Conv::Popup { default: 1, items: &["Multichannel", "Single Channel"] }),
+            pm(14, K::FixedSlider, "noiseReductionSettings/channelNoiseReduction/redNoiseReduction", Conv::Plain { valid_max: 100.0 }),
+            pm(15, K::FixedSlider, "noiseReductionSettings/channelNoiseReduction/greenNoiseReduction", Conv::Plain { valid_max: 100.0 }),
+            pm(16, K::FixedSlider, "noiseReductionSettings/channelNoiseReduction/blueNoiseReduction", Conv::Plain { valid_max: 100.0 }),
+            pm(20, K::FixedSlider, "fineTuning/chromaSuppression", Conv::Plain { valid_max: 10.0 }),
+            pm(21, K::FixedSlider, "fineTuning/texture", Conv::Plain { valid_max: 1.0 }),
+            pm(22, K::FixedSlider, "fineTuning/noiseSizeBias", Conv::Plain { valid_max: 1.0 }),
+            pm(23, K::FixedSlider, "fineTuning/cleanSolidAreas", Conv::Plain { valid_max: 1.0 }),
+            pm(26, K::Checkbox, "temporalFiltering/enabled", Conv::Checkbox),
+            pm(27, K::FixedSlider, "temporalFiltering/amount", Conv::Percent { valid_max: 100.0 }),
+            pm(28, K::FixedSlider, "temporalFiltering/motionSensitivity", Conv::Plain { valid_max: 1.0 }),
+            pm(31, K::FixedSlider, "unsharpMask/amount", Conv::Factor { valid_max: 5.0, factor: 100.0 }),
+            pm_limited(32, K::FixedSlider, "unsharpMask/radius", Conv::Plain { valid_max: 24.0 }, 0.1, 100.0),
+            pm(33, K::FixedSlider, "unsharpMask/threshold", Conv::Factor { valid_max: 1.0, factor: 255.0 }),
+            pm(36, K::IntSlider, "sampling/sourceFrame", Conv::Plain { valid_max: 100000.0 }),
+            pm(37, K::IntSlider, "sampling/numberOfSamples", Conv::Plain { valid_max: 10.0 }),
+            pm(38, K::IntSlider, "sampling/sampleSize", Conv::Plain { valid_max: 256.0 }),
+            pm(39, K::Color, "sampling/sampleBoxColor", Conv::Color),
+            pm(40, K::Popup, "sampling/samplingProcess", Conv::Popup { default: 1, items: &["Automatic", "Manual"] }),
+            pm(42, K::Point, "sampling/noiseSamplePoints/point1", Conv::Point),
+            pm(43, K::Point, "sampling/noiseSamplePoints/point2", Conv::Point),
+            pm(44, K::Point, "sampling/noiseSamplePoints/point3", Conv::Point),
+            pm(45, K::Point, "sampling/noiseSamplePoints/point4", Conv::Point),
+            pm(46, K::Point, "sampling/noiseSamplePoints/point5", Conv::Point),
+            pm(47, K::Point, "sampling/noiseSamplePoints/point6", Conv::Point),
+            pm(48, K::Point, "sampling/noiseSamplePoints/point7", Conv::Point),
+            pm(49, K::Point, "sampling/noiseSamplePoints/point8", Conv::Point),
+            pm(50, K::Point, "sampling/noiseSamplePoints/point9", Conv::Point),
+            pm(51, K::Point, "sampling/noiseSamplePoints/point10", Conv::Point),
+            pm(55, K::FixedSlider, "blendWithOriginal/amount", Conv::Percent { valid_max: 100.0 }),
+        ],
+    ),
     // Scatter (903, 904 E20).
     fx(
         "ADBE Scatter",
@@ -1076,6 +1170,40 @@ pub const EFFECTS: &[EffectMap] = &[
             pm(5, K::FixedSlider, "sampleSize", Conv::Plain { valid_max: 50.0 }),
         ],
     ),
+    // CC Color Neutralizer (importer block 2026-11-05, `ccneutral-*`): Pinning and Blend w.
+    // Original are float sliders in percent (valid 0..100). After Effects' correction is the Red /
+    // Green / Blue slider of each range (3-5, 9-11, 15-17; the Unbalance colours are pickers that
+    // set them and keep no record), then View (22) and Black / White Point (23, 24):
+    // EffectCraft's CC Color Neutralizer has none of them, so they are reported when stored.
+    fx(
+        "CS Color Neutralizer",
+        "ec.color.cccolorneutralizer",
+        &[pm(19, K::FloatSlider, "pinning", Conv::Plain { valid_max: 100.0 }), pm(20, K::FloatSlider, "blendWOriginal", Conv::Plain { valid_max: 100.0 })],
+    ),
+    // EXtractoR (`extractor-*`): 1 Channel Info (arbitrary data, `Extra::Extractor`), 2 / 6 the
+    // Process group, Black and White Point float sliders (valid ±3.4e38, the float32 range),
+    // UnMult. EffectCraft's Clip has no counterpart and stays off.
+    EffectMap {
+        match_name: "EXtractoR",
+        effect: "ec.3d.extractor",
+        params: &[
+            pm(3, K::FloatSlider, "blackPoint", Conv::Plain { valid_max: F32_MAX }),
+            pm(4, K::FloatSlider, "whitePoint", Conv::Plain { valid_max: F32_MAX }),
+            pm(5, K::Checkbox, "unMult", Conv::Checkbox),
+        ],
+        extra: Extra::Extractor,
+    },
+    // IDentifier (`identifier-*`): 1 Channel Info (arbitrary data, `Extra::Identifier`), 2 Display,
+    // 3 ID an integer slider (valid 0..2 147 483 647).
+    EffectMap {
+        match_name: "IDentifier",
+        effect: "ec.3d.identifier",
+        params: &[
+            pm(2, K::Popup, "display", Conv::Popup { default: 1, items: IDENTIFIER_DISPLAY }),
+            pm(3, K::IntSlider, "id", Conv::Plain { valid_max: 2_147_483_647.0 }),
+        ],
+        extra: Extra::Identifier,
+    },
     // Layer Control (076, 220, 320, 321): the default is the owning layer, None is unset.
     fx("ADBE Layer Control", "ec.control.layer", &[pm(1, K::Layer, "layer", Conv::LayerRef { own: true })]),
     fx("ADBE Slider Control", "ec.control.slider", &[pm(1, K::FloatSlider, "slider", Conv::Plain { valid_max: 1_000_000.0 })]),
@@ -1089,14 +1217,63 @@ pub const EFFECTS: &[EffectMap] = &[
 pub const EXPOSURE: Conv = Conv::Plain { valid_max: 100.0 };
 pub const OFFSET: Conv = Conv::Plain { valid_max: 2.0 };
 pub const GAMMA: Conv = Conv::Plain { valid_max: 10.0 };
+/// The largest float32, the valid maximum of EXtractoR's Black and White Point.
+pub const F32_MAX: f64 = f32::MAX as f64;
 /// The valid maximum of Glow's A & B Midpoint (16.16 of 0.99, 427).
 pub const GLOW_MIDPOINT_MAX: f64 = 0.990_005_493_164_062_5;
 
 /// The key a popup item is matched by between the two programs: trimmed, lower case, and
 /// Set Matte's "Red Channel" ... "Alpha Channel" are EffectCraft's "Red" ... "Alpha" (904 E24).
+///
+/// Lower case is Unicode's, not only ASCII's: After Effects stores popup items in its UI
+/// language, so an item can start with a capital outside ASCII (French "Écran"), and its key must
+/// be the same as for the same word in lower case.
 pub fn popup_key(item: &str) -> String {
-    let s = item.trim().to_ascii_lowercase();
-    s.strip_suffix(" channel").map(str::to_string).unwrap_or(s)
+    // The whole string is lowered at once: Unicode's lower case depends on the context (a Greek
+    // capital sigma ends a word as final sigma), which a per-character mapping loses.
+    popup_stem(item).to_lowercase()
+}
+
+/// [`popup_key`] before the lower-casing, borrowed: `item` trimmed, without a final ` channel`
+/// in any case (the suffix is ASCII, so the cut is on a character boundary).
+pub(crate) fn popup_stem(item: &str) -> &str {
+    let t = item.trim();
+    let cut = t.len().saturating_sub(SUFFIX.len());
+    match (t.as_bytes().get(cut..), t.get(..cut)) {
+        (Some(end), Some(stem)) if t.len() >= SUFFIX.len() && end.eq_ignore_ascii_case(SUFFIX) => stem,
+        _ => t,
+    }
+}
+
+const SUFFIX: &[u8] = b" channel";
+
+/// Whether two popup items have the same [`popup_key`], without building either key.
+pub(crate) fn popup_keys_match(a: &str, b: &str) -> bool {
+    let (a, b) = (popup_stem(a), popup_stem(b));
+    // ASCII lowers per byte without a key; anything else lowers as a whole string (see `popup_key`).
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
+}
+
+/// The English [`popup_key`] a non-English After Effects popup item name stands for, when this
+/// table knows it; `None` otherwise. EffectCraft's own popup options are English only, so a
+/// project saved by an After Effects set to another UI language never matches them by name and
+/// the parameter falls back to its default (observed on a real "Niveaux" project, French After
+/// Effects 2026 26.0.0x67: Levels' Channel and Clip to Output Black / White). Add an entry only
+/// from a confirmed After Effects label, never a guess at a whole menu's translation.
+pub fn popup_alias(key: &str) -> Option<&'static str> {
+    Some(match key {
+        // French: Levels' Channel popup (`ADBE Easy Levels2-0001`). "Alpha" is the same word in
+        // both languages, so it needs no entry.
+        "rvb" => "rgb",
+        "rouge" => "red",
+        "vert" => "green",
+        "bleu" => "blue",
+        // French: Levels' Clip to Output Black / White popups (`-0008`, `-0009`).
+        "activé" => "on",
+        "désactivé" => "off",
+        "désactivé pour la couleur 32 bpc" => "off for 32 bpc color",
+        _ => return None,
+    })
 }
 
 /// The table row of an After Effects match name.
@@ -1116,3 +1293,69 @@ pub const HUE_SATURATION_MASTER: [&str; 3] = ["hue", "saturation", "lightness"];
 /// The EffectCraft parameters Levels' RGB channel values (`Extra::Levels`) go to, in the order of
 /// the data (input black, input white, gamma, output black, output white: 512-516).
 pub const LEVELS_RGB: [&str; 5] = ["inBlack", "inWhite", "gamma", "outBlack", "outWhite"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key as it was built before the borrowed form (the reference for the differential test).
+    fn old_key(item: &str) -> String {
+        let s = item.trim().to_lowercase();
+        s.strip_suffix(" channel").map(str::to_string).unwrap_or(s)
+    }
+
+    #[test]
+    fn the_borrowed_popup_key_matches_the_owned_one() {
+        let items = [
+            "",
+            " ",
+            "(-",
+            "Red",
+            "red channel",
+            "Red Channel",
+            " Alpha CHANNEL ",
+            "channel",
+            " channel",
+            "x channel",
+            "Xchannel",
+            "\u{c4} channel",
+            "Gr\u{fc}n Channel",
+            "\u{e9}",
+            "\u{dc}nit  channel",
+            "a channel channel",
+            "Luminance",
+            "\u{c9}CRAN",
+            "\u{e9}cran",
+            // Greek: a capital sigma at the end of a word lowers to the final form.
+            "\u{39f}\u{3a3}",
+            "\u{3bf}\u{3c2}",
+            "\u{3bf}\u{3c3}",
+            "\u{39f}\u{3a3} Channel",
+            "\u{3a3}\u{39f}\u{3a3}",
+        ];
+        for a in items {
+            assert_eq!(popup_key(a), old_key(a), "{a:?}");
+            for b in items {
+                assert_eq!(popup_keys_match(a, b), old_key(a) == old_key(b), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    /// A capital outside ASCII has the same key as its lower case; ASCII keys are unchanged.
+    #[test]
+    fn popup_key_lowers_non_ascii_capitals() {
+        assert_eq!(popup_key("\u{c9}CRAN"), popup_key("\u{e9}cran"));
+        assert_eq!(popup_key(" D\u{e9}sactiv\u{e9} "), "d\u{e9}sactiv\u{e9}");
+        assert_eq!(popup_key("Off for 32 bpc Color"), "off for 32 bpc color");
+        assert_eq!(popup_key("Red Channel"), "red");
+    }
+
+    /// Lower case is context sensitive: a capital sigma at the end of a word is a final sigma.
+    #[test]
+    fn popup_key_keeps_the_final_sigma() {
+        assert_eq!(popup_key("\u{39f}\u{3a3}"), "\u{3bf}\u{3c2}");
+        assert!(popup_keys_match("\u{39f}\u{3a3}", "\u{3bf}\u{3c2}"));
+        assert!(!popup_keys_match("\u{39f}\u{3a3}", "\u{3bf}\u{3c3}"));
+        assert_eq!(popup_key("\u{3a3}\u{39f}\u{3a3} Channel"), "\u{3c3}\u{3bf}\u{3c2}");
+    }
+}

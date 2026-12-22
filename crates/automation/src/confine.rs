@@ -6,13 +6,13 @@
 //! `engine.batch`) is checked before it runs: its file parameters must be absolute paths inside
 //! the roots (symbolic links resolved, no `..`), any other absolute path in its parameters too,
 //! and commands that write to a file they are not given (Save, Increment and Save, rendering the
-//! Render Queue, a template's extracted media) are checked against where they would write.
-//! Queueing a render without naming its output needs a saved project, because the default
-//! output of an unsaved one is the home folder. In a headless session the footage and other files
-//! a project or an imported file names are read only inside the roots ([`ConfinedFootage`],
-//! [`ConfinedServices`]). Commands that run code or open other applications (scripts, ScriptUI
-//! panels and the events that reach them, Execute File, effect helpers, Reveal in Finder…) are
-//! refused while confined, as is granting scripts the file and network access the user withheld.
+//! Render Queue, the media a template import extracts beside the template) are checked against
+//! where they would write. Queueing a render without naming its output needs a saved project, because the default output of an unsaved one is the home
+//! folder. In a headless session the footage and other files a project or an imported file names
+//! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). Commands that run
+//! code or open other applications (scripts, ScriptUI panels and the events that reach them,
+//! Execute File, effect helpers, Reveal in Finder…) are refused while confined, as is granting scripts the file
+//! and network access the user withheld.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use effectcraft_engine::Services;
 use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
-use effectcraft_engine::render::{FloatCurve, FootageSource};
+use effectcraft_engine::render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_engine::time::Tick;
 use serde_json::Value;
 
@@ -33,11 +33,35 @@ pub enum Access {
     Write,
 }
 
+#[cfg(unix)]
+type DirectoryIdentity = same_file::Handle;
+#[cfg(windows)]
+type DirectoryIdentity = (u64, u64, Option<u64>);
+
+#[cfg(any(unix, windows))]
+fn directory_identity(dir: cap_std::fs::Dir) -> std::io::Result<DirectoryIdentity> {
+    let file = dir.into_std_file();
+    #[cfg(unix)]
+    return same_file::Handle::from_file(file);
+    #[cfg(windows)]
+    effectcraft_engine::windows_file_id(&file)
+}
+
+fn needs_headless(id: &str) -> Error {
+    Error::BadArgs(format!(
+        "`{id}` can make the window read footage outside this client's automation roots. Start a separate session with --headless and omit --bridge. Grant only folders allowed by both the client and desktop agent settings. Headless does not inherit desktop restrictions."
+    ))
+}
+
 /// The folders an agent may read and write.
 #[derive(Clone, Debug)]
 pub struct Confinement {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// Remember each grant's identity. On Windows the non-share-delete
+    /// directory handle is held only while opening a candidate.
+    #[cfg(any(unix, windows))]
+    directories: Arc<Vec<(PathBuf, DirectoryIdentity)>>,
 }
 
 /// Commands that run code, act outside the project or open other applications, besides the
@@ -59,12 +83,16 @@ const REFUSED: &[&str] = &[
     "scriptui.set",
     "scriptui.mouse",
     "scriptui.close",
+    // Hands a script the file it waits on, so its code goes on.
+    "scriptui.fileDialog",
     "file.executeFile",
     "effect.helpers.scan",
     "effect.helpers.load",
     "file.revealInFinder",
     "layer.openSource",
     "help.revealLogFile",
+    // Hands the footage file to the platform's default application.
+    "edit.editOriginal",
     "file.autoSave",
     // The Plug-in Library downloads code, installs it to load at start-up and reads `file://` catalogs.
     "library.refresh",
@@ -73,14 +101,21 @@ const REFUSED: &[&str] = &[
     "library.uninstall",
     "library.loadInstalled",
     "library.preview",
+    // Watch Folder renders the projects it finds to the outputs they name and writes status
+    // files into the watched folder: neither is a path the agent gives, so neither is checked.
+    "file.watchFolder",
+    "file.watchFolder.poll",
 ];
+
+/// Most numbered folders `check_render_folder` inspects for one output; more are refused.
+const MAX_NUMBERED_FOLDERS: usize = 4096;
 
 /// Commands that read files named by these parameters.
 const READS: &[(&str, &[&str])] = &[
     ("file.open", &["path"]),
     ("file.openRecent", &["path"]),
     ("file.import", &["path", "paths"]),
-    ("file.importMultiple", &["paths"]),
+    ("file.importMultiple", &["path", "paths"]),
     ("file.importRecent", &["path"]),
     ("file.importLottie", &["path"]),
     ("file.importAep", &["path"]),
@@ -88,7 +123,6 @@ const READS: &[(&str, &[&str])] = &[
     ("file.replaceFootage", &["path"]),
     ("file.relinkFootage", &["folder"]),
     ("file.setProxy", &["path"]),
-    ("file.watchFolder", &["folder"]),
     ("anim.applyPreset", &["path"]),
     ("anim.applyRecentPreset", &["path"]),
     ("keys.rpfCameraImport", &["path"]),
@@ -102,12 +136,11 @@ const READS: &[(&str, &[&str])] = &[
     // unchecked.
     ("essential.templateInfo", &["path"]),
     ("file.importProject", &["path"]),
-    ("file.watchFolder.poll", &["folder"]),
     ("footage.relink", &["path"]),
     ("layer.newModel", &["path"]),
     ("mediaBrowser.fileInfo", &["path"]),
     ("mediaBrowser.list", &["path"]),
-    ("mediaBrowser.import", &["paths"]),
+    ("mediaBrowser.import", &["path", "paths"]),
     ("mediaBrowser.removeFavorite", &["path"]),
     ("face.model.install", &["path"]),
     ("roto.model.install", &["path"]),
@@ -143,6 +176,8 @@ const WRITES: &[(&str, &[&str])] = &[
     ("shortcuts.export", &["path"]),
     ("renderQueue.add", &["output", "path"]),
     ("file.exportTimeline", &["path"]),
+    ("journal.export", &["path"]),
+    ("help.exportRepro", &["path"]),
     // `path` / `output` may also be a file-name template, as for render.preRender.
     ("file.createProxy", &["path", "output"]),
 ];
@@ -156,16 +191,18 @@ const QUEUES_AN_OUTPUT: &[&str] = &["renderQueue.add", "render.preRender", "file
 /// What must be looked up before an implicitly writing command may run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
-    /// The open project's file (`project.summary` → `path`).
+    /// The open project's file (`project.summary` → `path`), which the command writes.
     ProjectFile,
+    /// The open project's file, which the command reads again (`file.revert`).
+    ProjectRead,
     /// Every output of the queued Render Queue items (`renderQueue.list`).
     RenderOutputs,
     /// Whether the open project has a file (`project.summary` → `path`): a render queued without
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
     QueueDefault,
-    /// Where importing the template at this path writes its media
-    /// (`essential.templateInfo` → `mediaFolder`, when `mediaFiles` > 0).
+    /// Where importing the template at this path extracts its media (`essential.templateInfo` →
+    /// `mediaFiles`, `mediaFolder`): the `<name> Media` folder beside it, written to (#2121).
     TemplateMedia(String),
 }
 
@@ -176,7 +213,58 @@ impl Confinement {
         let real = |p: &PathBuf| p.canonicalize().map_err(|e| Error::BadArgs(format!("automation root {}: {e}", p.display())));
         let read = read.iter().map(real).collect::<Result<Vec<_>>>()?;
         let write = write.iter().map(real).collect::<Result<Vec<_>>>()?;
-        Ok(Self { read, write })
+        #[cfg(any(unix, windows))]
+        let directories = {
+            let mut directories = Vec::new();
+            for root in read.iter().chain(&write) {
+                // A root that is a file, or a folder this system will not open for
+                // listing (some Unix systems require read permission, Windows may refuse
+                // it), still grants its ordinary reads and writes. Only picture
+                // recovery needs the directory pinned, so it is refused through a grant
+                // whose identity could not be pinned, while everything else works.
+                let pinned = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).and_then(directory_identity);
+                if let Ok(identity) = pinned {
+                    directories.push((root.clone(), identity));
+                }
+            }
+            directories
+        };
+        Ok(Self {
+            read,
+            write,
+            #[cfg(any(unix, windows))]
+            directories: Arc::new(directories),
+        })
+    }
+
+    /// The read roots (resolved); the write roots may be read too.
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    /// The write roots (resolved).
+    pub fn write_roots(&self) -> &[PathBuf] {
+        &self.write
+    }
+
+    /// The check the desktop app runs before each command of an agent's request
+    /// (`Session::command_gate`): [`Confinement::check_command`], with its lookups made in the
+    /// session the command runs in, as [`crate::Backend::exec`] makes them headless.
+    pub fn gate(self) -> effectcraft_engine::CommandGate {
+        Arc::new(move |session: &mut effectcraft_engine::Session, id: &str, params: &Value| {
+            let empty = Value::Object(Default::default());
+            let params = if params.is_null() { &empty } else { params };
+            for lookup in self.check_command(id, params).map_err(|e| e.to_string())? {
+                let (query, query_params) = match &lookup {
+                    Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => ("project.summary", empty.clone()),
+                    Lookup::RenderOutputs => ("renderQueue.list", empty.clone()),
+                    Lookup::TemplateMedia(path) => ("essential.templateInfo", serde_json::json!({ "path": path })),
+                };
+                let found = session.execute(query, query_params).map_err(|e| e.to_string())?;
+                self.check_lookup(&lookup, &found).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     fn roots(&self, access: Access) -> impl Iterator<Item = &PathBuf> {
@@ -203,9 +291,108 @@ impl Confinement {
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
     }
 
+    /// A render output's folder holds no symbolic link that leads outside the write roots. An
+    /// image sequence is written to numbered names (`out_[#####].png` → `out_00001.png`, and a
+    /// sequence output without `#` gets `_00001` too) that the check of its template never
+    /// resolved, and each frame file is created through whatever link already sits at its name,
+    /// truncating the file it points to. A link that can't be resolved counts as outside: the
+    /// render would create its target. When the frame number is in a folder name, the same goes for
+    /// each existing numbered folder and the folder it holds the frames in.
+    fn check_render_folder(&self, output: &str) -> Result<()> {
+        let real = self.check(output, Access::Write)?;
+        if let Some(dir) = real.parent() {
+            self.check_no_outward_links(dir, output)?;
+        }
+        // The frame number may sit in a folder name (`shots_[##]/f_[#####].png`): the folders the
+        // frames go to are the numbered ones that exist, which the template's own parent is not.
+        let (before, _, after) = effectcraft_engine::project::render_queue::sequence_parts(output);
+        let sep = ['/', '\\'];
+        let Some((dir_tail, rest)) = after.split_once(sep) else { return Ok(()) };
+        let (parent, prefix) = before.rsplit_once(sep).unwrap_or(("", &before));
+        // A parent that doesn't exist has no numbered folders; one that can't be listed might.
+        let scan = if parent.is_empty() { Path::new("/") } else { Path::new(parent) };
+        let entries = match std::fs::read_dir(scan) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::BadArgs(format!("cannot render to `{output}`: its numbered folders in `{}` can't be checked: {e}", scan.display()))),
+        };
+        let mut seen = 0;
+        for e in entries {
+            let e =
+                e.map_err(|e| Error::BadArgs(format!("cannot render to `{output}`: its numbered folders in `{}` can't be checked: {e}", scan.display())))?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(digits) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(dir_tail)) else { continue };
+            if !digits.strip_prefix('-').unwrap_or(digits).bytes().all(|b| b.is_ascii_digit()) || digits.is_empty() {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_NUMBERED_FOLDERS {
+                return Err(Error::BadArgs(format!("cannot render to `{output}`: more than {MAX_NUMBERED_FOLDERS} numbered folders already exist to check")));
+            }
+            // The numbered folder itself may be a link out; `check` resolves every existing part.
+            let frame_file = e.path().join(rest);
+            let frame_file = frame_file.to_string_lossy();
+            self.check(&frame_file, Access::Write)?;
+            if let Some(dir) = Path::new(&*frame_file).parent().and_then(resolve) {
+                self.check_no_outward_links(&dir, output)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `dir` holds no symbolic link that leads outside the write roots.
+    fn check_no_outward_links(&self, dir: &Path, output: &str) -> Result<()> {
+        // A folder that does not exist yet holds no link; one that can't be listed might.
+        let cannot = |e: std::io::Error| Error::BadArgs(format!("cannot render to `{output}`: its folder `{}` can't be checked for links: {e}", dir.display()));
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(cannot(e)),
+        };
+        for e in entries {
+            let e = e.map_err(cannot)?;
+            if !e.file_type().map_err(cannot)?.is_symlink() {
+                continue;
+            }
+            let link = e.path();
+            if !link.canonicalize().is_ok_and(|r| self.write.iter().any(|w| r.starts_with(w))) {
+                return Err(Error::BadArgs(format!(
+                    "cannot render to `{output}`: its folder holds `{}`, a link that leads outside the automation write roots, where a numbered frame could be written",
+                    link.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Check engine command `id` with `params` before it runs. Returns what must still be looked
     /// up and passed to [`Confinement::check_lookup`] for commands that write implicitly.
     pub fn check_command(&self, id: &str, params: &Value) -> Result<Vec<Lookup>> {
+        self.check_command_for_target(id, params, false)
+    }
+
+    pub(crate) fn check_command_for_target(&self, id: &str, params: &Value, bridge: bool) -> Result<Vec<Lookup>> {
+        // The control channel carries explicit arguments, not this client's directory grants.
+        // Opening a project starts a desktop footage check. Relink and Replace can also probe
+        // companions, and reload reads stored paths. Only the owning session can guard those reads.
+        if bridge
+            && matches!(
+                id,
+                "file.open"
+                    | "file.openRecent"
+                    | "file.revert"
+                    | "file.importProject"
+                    | "file.importAep"
+                    | "footage.check"
+                    | "footage.relink"
+                    | "file.relinkFootage"
+                    | "file.replaceFootage"
+                    | "file.reloadFootage"
+                    | "footage.reloadChanged"
+            )
+        {
+            return Err(needs_headless(id));
+        }
         if REFUSED.contains(&id) || effectcraft_engine::commands::scripts::RUNS_SCRIPTS.contains(&id) {
             return Err(Error::BadArgs(format!("`{id}` is not available while file access is confined (--automation-read-root/--automation-write-root)")));
         }
@@ -222,15 +409,21 @@ impl Confinement {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
                 let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else { continue };
                 let inner_params = step.get("params").cloned().unwrap_or(Value::Null);
+                // A whole `params` given as a `$N` reference becomes an earlier step's result
+                // only as the batch runs, so none of its file paths would have been checked
+                // (`essential.templateInfo` returns a manifest naming any file at all).
+                if !matches!(inner_params, Value::Null | Value::Object(_)) {
+                    return Err(Error::BadArgs(format!("`{inner}` in a batch: `params` must be an object while file access is confined")));
+                }
                 let named = keys_of(READS, inner).or_else(|| keys_of(WRITES, inner)).unwrap_or(&[]);
                 let mixed = keys_of(MIXED_WRITES, inner).unwrap_or(&[]);
                 // A step's `$N` reference is resolved only as the batch runs: never for a file.
                 if named.iter().chain(mixed).filter_map(|k| inner_params.get(*k)).any(has_reference) {
                     return Err(Error::BadArgs(format!("`{inner}` in a batch: file paths can't be `$N` references while file access is confined")));
                 }
-                if !self.check_command(inner, &inner_params)?.is_empty() {
+                if !self.check_command_for_target(inner, &inner_params, bridge)?.is_empty() {
                     return Err(Error::BadArgs(format!(
-                        "`{inner}` writes files it isn't given (its project's, the queue's or a template's media): run it on its own while file access is confined"
+                        "`{inner}` writes to its project's or queue's files, or extracts a template's media: run it on its own while file access is confined"
                     )));
                 }
             }
@@ -259,8 +452,25 @@ impl Confinement {
                 match p.as_str() {
                     Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) => {}
                     Some(s) => {
+                        // These commands can delegate to prepare_import, which merges
+                        // project files before probing the remaining footage.
+                        if bridge
+                            && matches!(id, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import" | "layer.newModel")
+                            && (effectcraft_engine::commands::is_project_path(s) || effectcraft_engine::commands::is_aep_path(s))
+                        {
+                            return Err(needs_headless(id));
+                        }
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
+                        if id == "file.exportTimeline" {
+                            // The engine stages movies beside the supplied name. A document
+                            // link can resolve inside a grant while its parent is outside.
+                            let folder = Path::new(s).parent().ok_or_else(|| Error::BadArgs("expected a timeline file path".into()))?;
+                            self.check(&folder.to_string_lossy(), Access::Write)?;
+                        }
+                        if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
+                            self.check_render_folder(s)?;
+                        }
                     }
                     None => return Err(Error::BadArgs(format!("`{id}`: `{key}` must be a path"))),
                 }
@@ -282,8 +492,13 @@ impl Confinement {
             self.check(&s, access)?;
         }
         // An entry of a recent list by index is a path the agent didn't give.
-        if matches!(id, "file.openRecent" | "file.importRecent" | "anim.applyRecentPreset") && !given {
+        if (id == "file.importRecent" && !gave_a_file) || (matches!(id, "file.openRecent" | "anim.applyRecentPreset") && !given) {
             return Err(Error::BadArgs(format!("`{id}`: give `path` while file access is confined")));
+        }
+        // The default repro destination is the settings store, not an automation write root.
+        // Require a single explicit path so missing, null or array parameters cannot bypass it.
+        if id == "help.exportRepro" && params.get("path").and_then(Value::as_str).is_none() {
+            return Err(Error::BadArgs("`help.exportRepro`: give `path` inside an automation write root while file access is confined".into()));
         }
         let mut lookups = vec![];
         // An output the agent did not name is derived from where the project sits: the Default
@@ -294,14 +509,21 @@ impl Confinement {
         if QUEUES_AN_OUTPUT.contains(&id) && !gave_a_file {
             lookups.push(Lookup::QueueDefault);
         }
-        // Importing a template extracts its media into a folder next to it (#1227).
+        // Save with a `path` writes there, checked above; with anything else (an array, which it
+        // ignores) it writes the open project's file.
+        if IMPLICIT_WRITES.contains(&id) && !(gave_a_file && id == "file.save") {
+            lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
+        }
+        // Revert reads the open project's file again, wherever it is.
+        if id == "file.revert" {
+            lookups.push(Lookup::ProjectRead);
+        }
+        // Importing a template extracts its media into a folder beside it, which it is not given
+        // (#2121, #1227); the path itself was checked for reading above.
         if id == "essential.importTemplate"
             && let Some(path) = params.get("path").and_then(Value::as_str)
         {
             lookups.push(Lookup::TemplateMedia(path.to_string()));
-        }
-        if IMPLICIT_WRITES.contains(&id) && !(given && id == "file.save") {
-            lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
         }
         Ok(lookups)
     }
@@ -314,6 +536,8 @@ impl Confinement {
                 Some(p) => self.check(p, Access::Write).map(drop),
                 None => Err(Error::BadArgs("the project has no file yet: give `path` (Save As) inside an automation write root".into())),
             },
+            // Without a file there is nothing to read; the command says so itself.
+            Lookup::ProjectRead => found.get("path").and_then(Value::as_str).map_or(Ok(()), |p| self.check(p, Access::Read).map(drop)),
             // A saved project's default output sits beside it, and rendering checks it then.
             Lookup::QueueDefault => match found.get("path").and_then(Value::as_str) {
                 Some(_) => Ok(()),
@@ -325,21 +549,28 @@ impl Confinement {
                 let items = found.get("items").or(Some(found)).and_then(Value::as_array).cloned().unwrap_or_default();
                 for it in items.iter().filter(|it| it.get("render").and_then(Value::as_bool) != Some(false)) {
                     let extra = it.get("extraOutputs").and_then(Value::as_array).into_iter().flatten().map(|o| o.get("outputPath"));
-                    for p in std::iter::once(it.get("outputPath")).chain(extra).chain([it.get("logPath")]).flatten() {
+                    for p in std::iter::once(it.get("outputPath")).chain(extra).flatten() {
                         if let Some(p) = p.as_str() {
                             self.check(p, Access::Write)?;
+                            self.check_render_folder(p)?;
                         }
+                    }
+                    // Every Log setting writes beside the output when a render fails, even with no
+                    // `logPath` shown yet.
+                    if let Some(p) = it.get("outputPath").and_then(Value::as_str) {
+                        self.check(&effectcraft_engine::project::render_queue::log_path(p), Access::Write)?;
                     }
                 }
                 Ok(())
             }
-            Lookup::TemplateMedia(_) => {
+            // A template with nothing to extract only needs to be readable.
+            Lookup::TemplateMedia(path) => {
                 if found.get("mediaFiles").and_then(Value::as_u64).unwrap_or(0) == 0 {
                     return Ok(());
                 }
                 match found.get("mediaFolder").and_then(Value::as_str) {
-                    Some(dir) => self.check(dir, Access::Write).map(drop),
-                    None => Err(Error::BadArgs("the template's media folder is unknown: it can't be imported while file access is confined".into())),
+                    Some(folder) => self.check(folder, Access::Write).map(drop),
+                    None => Err(Error::BadArgs(format!("cannot import `{path}`: where its media would be extracted is unknown"))),
                 }
             }
         }
@@ -366,39 +597,127 @@ impl ConfinedFootage {
     fn inside(&self, f: &Footage) -> bool {
         std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()).all(|p| self.confinement.check(p, Access::Read).is_ok())
     }
+
+    fn access_problem(&self, footage: &Footage) -> Option<String> {
+        (!self.inside(footage)).then(|| format!("{} is outside the automation read roots, so it is not read", footage.path))
+    }
+
+    /// [`Self::inside`] for a read: a refused one is counted on this thread, so the render
+    /// [`recording`](FootageSource::recording) it can't list what it made without the footage.
+    fn readable(&self, f: &Footage) -> bool {
+        let inside = self.inside(f);
+        if !inside {
+            let _ = REFUSED_READS.try_with(|n| n.set(n.get().wrapping_add(1)));
+        }
+        inside
+    }
+}
+
+thread_local! {
+    /// Footage reads refused on this thread (see [`ConfinedFootage::readable`]).
+    static REFUSED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of reads this thread has refused for lying outside the allowed roots.
+fn refused_reads() -> u64 {
+    REFUSED_READS.try_with(std::cell::Cell::get).unwrap_or(0)
 }
 
 impl FootageSource for ConfinedFootage {
+    /// The frame from the inner source, or `None` when the footage lies outside the allowed roots.
     fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
-        self.inside(footage).then(|| self.inner.frame(item, footage, t)).flatten()
+        self.readable(footage).then(|| self.inner.frame(item, footage, t)).flatten()
     }
+    /// The frame scaled to `width` by `height`, or `None` when the footage lies outside the allowed roots.
     fn frame_at_size(&self, item: ItemId, footage: &Footage, t: Tick, width: u32, height: u32) -> Option<Arc<Image>> {
-        self.inside(footage).then(|| self.inner.frame_at_size(item, footage, t, width, height)).flatten()
+        self.readable(footage).then(|| self.inner.frame_at_size(item, footage, t, width, height)).flatten()
     }
+    /// The frame with an explicit size and float curve, or `None` when the footage lies outside the allowed roots.
     fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        self.inside(footage).then(|| self.inner.frame_with(item, footage, t, size, float)).flatten()
+        self.readable(footage).then(|| self.inner.frame_with(item, footage, t, size, float)).flatten()
     }
+    /// Some rows of the frame, or `None` when the footage lies outside the allowed roots.
+    fn frame_rows(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, rows: (i64, i64)) -> Option<Arc<Image>> {
+        self.readable(footage).then(|| self.inner.frame_rows(item, footage, t, size, float, rows)).flatten()
+    }
+    /// Whether the inner source reads only the rows asked for (footage outside the roots: no).
+    fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
+        self.readable(footage) && self.inner.reads_rows(footage, t)
+    }
+    /// The frame as 8-bit levels, or `None` when the footage lies outside the allowed roots.
+    fn frame8(
+        &self,
+        item: ItemId,
+        footage: &Footage,
+        t: Tick,
+        size: Option<(u32, u32)>,
+        float: FloatCurve,
+    ) -> Option<Arc<effectcraft_engine::render::disk_cache::Frame8>> {
+        self.readable(footage).then(|| self.inner.frame8(item, footage, t, size, float)).flatten()
+    }
+    /// The footage audio from the inner source, or `None` when the footage lies outside the allowed roots.
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
-        self.inside(footage).then(|| self.inner.audio(item, footage, t, frames, rate)).flatten()
+        self.readable(footage).then(|| self.inner.audio(item, footage, t, frames, rate)).flatten()
     }
+    /// The fallible footage audio from the inner source, or `None` when the footage lies outside the allowed roots.
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> std::result::Result<Option<Vec<f32>>, String> {
+        if !self.readable(footage) {
+            return Ok(None);
+        }
+        self.inner.try_audio(item, footage, t, frames, rate)
+    }
+    /// The auxiliary channels of the footage frame, or `None` when the footage lies outside the allowed roots.
     fn aux(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<AuxChannels>> {
-        self.inside(footage).then(|| self.inner.aux(item, footage, t)).flatten()
+        self.readable(footage).then(|| self.inner.aux(item, footage, t)).flatten()
     }
+    /// The channels `need` reads of the footage frame, or `None` when the footage lies outside the allowed roots.
+    fn aux_for(&self, item: ItemId, footage: &Footage, t: Tick, need: &effectcraft_engine::raster::channels3d::AuxNeed) -> Option<Arc<AuxChannels>> {
+        self.readable(footage).then(|| self.inner.aux_for(item, footage, t, need)).flatten()
+    }
+    /// The channel names of the footage frame, or `None` when the footage lies outside the allowed roots.
+    fn aux_names(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<AuxChannels>> {
+        self.readable(footage).then(|| self.inner.aux_names(item, footage, t)).flatten()
+    }
+    /// Forwards the auxiliary footage paths to the inner source.
     fn set_aux_footage(&self, paths: &[String]) {
         self.inner.set_aux_footage(paths)
     }
-    fn model(&self, item: ItemId, footage: &Footage) -> Option<Arc<effectcraft_model::Model>> {
-        self.inside(footage).then(|| self.inner.model(item, footage)).flatten()
+    /// Forwards the localizer settings to the inner source.
+    fn set_localizer(&self, config: Option<effectcraft_engine::render::LocalizeConfig>) {
+        self.inner.set_localizer(config)
     }
+    /// The inner source's localizer state.
+    fn localize_status(&self) -> Option<effectcraft_engine::render::LocalizeReport> {
+        self.inner.localize_status()
+    }
+    /// Forwards the disk cache to the inner source.
+    fn set_disk_cache(&self, cache: Option<Arc<effectcraft_engine::render::disk_cache::DiskCache>>) {
+        self.inner.set_disk_cache(cache)
+    }
+    /// Forwards what effects read of each auxiliary footage to the inner source.
+    fn set_aux_needs(&self, needs: &[(String, effectcraft_engine::raster::channels3d::AuxNeed)]) {
+        self.inner.set_aux_needs(needs)
+    }
+    /// The 3D model for the footage, or `None` when the footage lies outside the allowed roots.
+    fn model(&self, item: ItemId, footage: &Footage) -> Option<Arc<effectcraft_model::Model>> {
+        self.readable(footage).then(|| self.inner.model(item, footage)).flatten()
+    }
+    /// The rasterised vector footage at `scale`, or `None` when the footage lies outside the allowed roots.
     fn vector_frame(&self, item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
-        self.inside(footage).then(|| self.inner.vector_frame(item, footage, scale)).flatten()
+        self.readable(footage).then(|| self.inner.vector_frame(item, footage, scale)).flatten()
+    }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        if !self.readable(footage) {
+            return Some("Movie outside the automation read roots".into());
+        }
+        self.inner.clock_problem(footage)
     }
     /// Says why footage outside the roots shows nothing, so the agent can act on it.
     fn problem(&self, footage: &Footage) -> Option<String> {
-        if !self.inside(footage) {
-            return Some(format!("{} is outside the automation read roots, so it is not read", footage.path));
-        }
-        self.inner.problem(footage)
+        self.access_problem(footage).or_else(|| self.inner.problem(footage))
+    }
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.access_problem(footage).or_else(|| self.inner.render_problem(footage, usage))
     }
     fn set_cache_budget(&self, bytes: usize) {
         self.inner.set_cache_budget(bytes)
@@ -412,14 +731,28 @@ impl FootageSource for ConfinedFootage {
     fn set_conform_folder(&self, folder: Option<PathBuf>) {
         self.inner.set_conform_folder(folder)
     }
+    /// The inner source's cache budget.
     fn cache_budget(&self) -> Option<usize> {
         self.inner.cache_budget()
     }
+    /// Runs `f` under the inner source's cancel flag.
     fn cancellable(&self, cancel: &Arc<AtomicBool>, f: &mut dyn FnMut()) {
         self.inner.cancellable(cancel, f)
     }
+    /// Whether the inner source has been called off.
     fn called_off(&self) -> bool {
         self.inner.called_off()
+    }
+    /// The files read inside the roots, as the inner source notes them. Footage outside reads
+    /// nothing, and what is made without it can't be listed by its files: a refused read makes
+    /// the list incomplete, so it never outlives the session in a disk cache (another session
+    /// with other roots would read the footage).
+    fn recording(&self, reads: &effectcraft_engine::render::reads::ReadLog, f: &mut dyn FnMut()) {
+        let refused = refused_reads();
+        self.inner.recording(reads, f);
+        if refused_reads() != refused {
+            reads.mark_incomplete();
+        }
     }
 }
 
@@ -436,24 +769,87 @@ impl ConfinedServices {
         Self { inner, confinement }
     }
 
+    /// A picture recovery read must use the directory that granted it.
+    /// A replacement at the same path needs a new grant for recovery.
+    #[cfg(any(unix, windows))]
+    fn recovery_dir<'a>(&self, resolved: &'a Path) -> std::io::Result<(cap_std::fs::Dir, &'a Path)> {
+        // Nested grants are independent. A stale ancestor cannot invalidate
+        // a directory which is still reachable under its own grant.
+        self.confinement
+            .directories
+            .iter()
+            .find_map(|(root, dir)| {
+                let relative = resolved.strip_prefix(root).ok()?;
+                let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
+                let now = directory_identity(current.try_clone().ok()?).ok()?;
+                (*dir == now).then_some((current, relative))
+            })
+            .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
+    }
+
     fn inside(&self, path: &str) -> bool {
         self.confinement.check(path, Access::Read).is_ok()
     }
 }
 
 impl Services for ConfinedServices {
+    #[cfg(any(unix, windows))]
+    fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+        use std::io::ErrorKind;
+        // This policy may belong to the project rather than the caller.
+        // Refuse the read without exposing its list of granted folders.
+        let resolved = self.confinement.check(path, Access::Read).map_err(|_| ErrorKind::PermissionDenied)?;
+        let (dir, relative) = self.recovery_dir(&resolved)?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = dir.open_with(relative, &options)?.into_std();
+        if !file.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.inner.verify_picture_file(path, &file)?;
+        Ok(file)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_picture_file(&self, path: &str, file: &std::fs::File) -> std::io::Result<()> {
+        // Each policy opens through its own directory handle. Only publish a
+        // handle to the decoder if all policies granted the same file.
+        let granted = self.open_picture_file(path)?;
+        if same_file::Handle::from_file(granted)? != same_file::Handle::from_file(file.try_clone()?)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.inner.read_file(path)
     }
+    fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
+        self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        self.inner.file_fingerprint(path)
+    }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.write_file(path, data)
+    }
+    fn allows(&self, path: &str) -> bool {
+        self.inside(path) && self.inner.allows(path)
     }
     fn exists(&self, path: &str) -> bool {
         self.inside(path) && self.inner.exists(path)
     }
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-        if self.inside(path) { self.inner.stamp(path) } else { None }
+        // Like read_file, saves and watchers follow the permitted path. Only
+        // picture recovery needs the retained directory in open_picture_file.
+        if !self.inside(path) {
+            return None;
+        }
+        self.inner.stamp(path)
     }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.store_file(path, data)
@@ -582,6 +978,118 @@ mod tests {
         "track.setTarget",
     ];
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_uses_a_regular_file_in_a_granted_directory() {
+        use std::io::Read;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shots/clip.ts");
+        std::fs::create_dir(tmp.path().join("shots")).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        for (read, write) in [(vec![tmp.path().to_owned()], vec![]), (vec![], vec![tmp.path().to_owned()])] {
+            let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&read, &write).unwrap());
+            let mut file = services.open_picture_file(&path.to_string_lossy()).unwrap();
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "original");
+            assert!(services.open_picture_file(&tmp.path().join("shots").to_string_lossy()).is_err());
+        }
+        let no_roots = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&[], &[]).unwrap());
+        assert!(no_roots.open_picture_file(&path.to_string_lossy()).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_stops_when_the_granted_directory_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("shots");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("clip.ts");
+        std::fs::write(&path, b"original").unwrap();
+        let grant = Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
+        let name = path.to_string_lossy();
+        assert!(services.stamp(&name).is_some());
+        assert!(services.open_picture_file(&name).is_ok());
+        std::fs::rename(&root, tmp.path().join("previous")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(services.open_picture_file(&name).is_err());
+        assert!(services.picture_input(&name).is_err());
+        // Ordinary project saves and file watchers still follow the permitted path.
+        assert_eq!(services.read_file(&name).unwrap(), b"replacement");
+        assert_eq!(services.stamp(&name).unwrap().0, b"replacement".len() as u64);
+        assert!(services.stamp(&tmp.path().join("previous/clip.ts").to_string_lossy()).is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_uses_a_surviving_nested_grant_in_either_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("project");
+        let shots = parent.join("shots");
+        let previous = tmp.path().join("previous");
+        std::fs::create_dir_all(&shots).unwrap();
+        let clip = shots.join("clip.ts");
+        std::fs::write(&clip, b"clip").unwrap();
+        let scopes = [[parent.clone(), shots.clone()], [shots.clone(), parent.clone()]]
+            .map(|roots| ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&roots, &[]).unwrap()));
+        // Both grants must survive a move without locking either folder.
+        // Only the original nested directory returns to its old path.
+        let held = tmp.path().join("held");
+        std::fs::rename(&shots, &held).unwrap();
+        std::fs::rename(&parent, &previous).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::rename(&held, &shots).unwrap();
+        for scope in scopes {
+            assert!(scope.stamp(&clip.to_string_lossy()).is_some());
+            assert!(scope.open_picture_file(&clip.to_string_lossy()).is_ok());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_requires_both_project_and_request_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shots = tmp.path().join("shots");
+        std::fs::create_dir(&shots).unwrap();
+        let inside = shots.join("clip.ts");
+        let other = tmp.path().join("other.ts");
+        std::fs::write(&inside, b"clip").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let narrow = Confinement::new(&[shots], &[]).unwrap();
+        let wide = Confinement::new(&[tmp.path().to_owned()], &[]).unwrap();
+        let broad = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), wide.clone());
+        let different = broad.open_picture_file(&other.to_string_lossy()).unwrap();
+        assert!(broad.verify_picture_file(&inside.to_string_lossy(), &different).is_err());
+        for (project, request) in [(narrow.clone(), wide.clone()), (wide, narrow)] {
+            let inner = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), project);
+            let services = ConfinedServices::new(Arc::new(inner), request);
+            assert!(services.open_picture_file(&inside.to_string_lossy()).is_ok());
+            let denial = services.open_picture_file(&other.to_string_lossy()).unwrap_err();
+            assert_eq!(denial.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!denial.to_string().contains("shots"), "a nested refusal should not list the other policy's folders");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picture_recovery_rejects_a_pipe_without_waiting_for_a_writer() {
+        use effectcraft_engine::FsServices;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clip.ts");
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let grant = Confinement::new(&[tmp.path().to_owned()], &[]).unwrap();
+        let confined = ConfinedServices::new(Arc::new(FsServices), grant);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let path = path.to_string_lossy();
+            let refused = FsServices.open_picture_file(&path).is_err() && confined.open_picture_file(&path).is_err();
+            let _ = tx.send(refused);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("opening a pipe blocked"));
+    }
+
     /// Every engine command with a parameter named like a file is classified, so a new one
     /// can't silently skip confinement (#1243): it reads or writes the files it is given, is
     /// refused, writes where it isn't told (checked by a lookup), sets Render Queue outputs
@@ -610,6 +1118,76 @@ mod tests {
         // And every listed command exists.
         for id in READS.iter().chain(WRITES).chain(MIXED_WRITES).map(|(c, _)| *c).chain(NOT_FILES.iter().copied()) {
             assert!(effectcraft_engine::command_specs().iter().any(|s| s.id == id), "{id} is not a command");
+        }
+    }
+
+    /// Footage outside the roots shows nothing: a render that asked for it can't be listed by its
+    /// files (#3184), or a disk cache would keep the empty picture for a session with other
+    /// roots. Reads inside the roots record as the inner source tells.
+    #[test]
+    fn a_refused_footage_read_makes_the_render_unlisted() {
+        use effectcraft_engine::render::reads::{FileStamp, ReadFile, ReadLog};
+        /// Reads every file, noting it.
+        struct Noting;
+        impl FootageSource for Noting {
+            /// Returns a 1x1 frame and notes the footage path it was asked for.
+            fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
+                NOTED.with(|n| n.borrow_mut().push(f.path.clone()));
+                Some(Arc::new(Image::new(1, 1)))
+            }
+            fn render_problem(&self, _: &Footage, usage: RenderRead) -> Option<String> {
+                matches!(usage, RenderRead::Continuous { .. }).then(|| "continuous draw failed".to_string())
+            }
+            /// Runs `f`, then reports every path noted meanwhile to `reads` as a file with a missing stamp.
+            fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
+                f();
+                for p in NOTED.with(|n| std::mem::take(&mut *n.borrow_mut())) {
+                    reads.note(ReadFile::new(p, FileStamp::Missing));
+                }
+            }
+        }
+        thread_local! {
+            static NOTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // (a fresh directory, removed when the test ends, panicking or not)
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let (inside, outside) = (base.join("in"), base.join("elsewhere"));
+        for d in [&inside, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(std::slice::from_ref(&inside), &[]).unwrap();
+        let src = ConfinedFootage::new(Arc::new(Noting), c);
+        let footage = |d: &std::path::Path| Footage { path: d.join("a.png").to_string_lossy().into_owned(), ..Default::default() };
+        assert_eq!(src.render_problem(&footage(&inside), RenderRead::Ordinary), None);
+        assert_eq!(
+            src.render_problem(&footage(&inside), RenderRead::Continuous { scale: Some(1.0), fallback_failed: false }).as_deref(),
+            Some("continuous draw failed")
+        );
+        for usage in [RenderRead::Ordinary, RenderRead::Continuous { scale: None, fallback_failed: true }, RenderRead::Fallback] {
+            assert!(src.render_problem(&footage(&outside), usage).unwrap().contains("outside the automation read roots"));
+        }
+        let read = |f: &Footage| {
+            let log = ReadLog::new();
+            let mut got = None;
+            src.recording(&log, &mut || got = src.frame(ItemId(1), f, Tick::ZERO));
+            (got.is_some(), log.into_files())
+        };
+        let (shown, files) = read(&footage(&inside));
+        assert!(shown && files.is_complete() && files.len() == 1, "inside the roots: {files:?}");
+        let (shown, files) = read(&footage(&outside));
+        assert!(!shown && !files.is_complete(), "outside the roots: {files:?}");
+        // The next render on the thread is not affected.
+        assert!(read(&footage(&inside)).1.is_complete());
+    }
+
+    #[test]
+    fn watch_folder_and_edit_original_are_refused_while_confined() {
+        let dir = std::env::temp_dir();
+        let c = Confinement::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        for id in ["file.watchFolder", "file.watchFolder.poll", "edit.editOriginal"] {
+            let e = c.check_command(id, &serde_json::json!({"folder": dir.to_string_lossy()})).unwrap_err().to_string();
+            assert!(e.contains("not available while file access is confined"), "{id}: {e}");
         }
     }
 
@@ -675,6 +1253,170 @@ mod tests {
         ] {
             assert!(c.check_command("effect.plugins.install", &params).is_err(), "{params}");
         }
+    }
+
+    #[test]
+    fn a_batch_step_whose_params_are_a_reference_is_refused() {
+        let base = std::env::temp_dir().join(format!("ec-confine-batch-ref-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        let (read, write) = (base.join("in"), base.join("out"));
+        for d in [&read, &write] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let info = read.join("t.ectemplate").to_string_lossy().into_owned();
+        // Step 2's params are step 1's result, which can name any `path`.
+        let steps = serde_json::json!({"steps": [
+            {"command": "essential.templateInfo", "params": {"path": info}},
+            {"command": "file.saveAs", "params": "$1"},
+        ]});
+        let e = c.check_command("engine.batch", &steps).unwrap_err().to_string();
+        assert!(e.contains("must be an object"), "{e}");
+        for params in [serde_json::json!("$1.manifest"), serde_json::json!(["$1"]), serde_json::json!(7)] {
+            let steps = serde_json::json!({"steps": [{"command": "file.saveAs", "params": params}]});
+            assert!(c.check_command("engine.batch", &steps).is_err(), "{params}");
+        }
+        // Object params (or none) are checked as before.
+        let saved = write.join("p.ecproj").to_string_lossy().into_owned();
+        let steps = serde_json::json!({"steps": [{"command": "file.saveAs", "params": {"path": saved}}, {"command": "edit.undo"}]});
+        assert!(c.check_command("engine.batch", &steps).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeline_export_requires_a_writable_media_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let doc = out.join("Cut.xml");
+        std::fs::write(&doc, b"previous timeline").unwrap();
+        let link = dir.path().join("Cut.xml");
+        std::os::unix::fs::symlink(&doc, &link).unwrap();
+        let c = Confinement::new(&[], &[out]).unwrap();
+        assert!(c.check_command("file.exportTimeline", &serde_json::json!({"path":doc})).is_ok());
+        assert!(c.check_command("file.exportTimeline", &serde_json::json!({"path":link})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_render_folder_with_a_link_out_of_the_write_roots_is_refused() {
+        let base = std::env::temp_dir().join(format!("ec-confine-seq-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, write, outside) = (base.join("in"), base.join("out"), base.join("elsewhere"));
+        for d in [&read, &write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let template = write.join("frames_[#####].png").to_string_lossy().into_owned();
+        let add = serde_json::json!({"output": template});
+        let queue = serde_json::json!({"items": [{"outputPath": template}]});
+        assert!(c.check_command("renderQueue.add", &add).is_ok());
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_ok());
+        // A link inside the write root is fine.
+        std::os::unix::fs::symlink(write.join("kept.png"), write.join("frames_00002.png")).unwrap();
+        std::fs::write(write.join("kept.png"), b"x").unwrap();
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_ok());
+        // Frame 1's name leads outside: rendering would truncate that file.
+        std::os::unix::fs::symlink(outside.join("victim"), write.join("frames_00001.png")).unwrap();
+        assert!(c.check_command("renderQueue.add", &add).is_err());
+        assert!(c.check_command("render.preRender", &add).is_err());
+        let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
+        assert!(e.contains("frames_00001.png"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_render_folder_that_cannot_be_listed_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ec-confine-seq-nolist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let write = base.join("out");
+        std::fs::create_dir_all(&write).unwrap();
+        let template = write.join("frames_[#####].png").to_string_lossy().into_owned();
+        let add = serde_json::json!({"output": template});
+        // Writable and searchable but not listable: a link in it could not be seen.
+        std::fs::set_permissions(&write, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        assert!(c.check_command("file.saveAs", &serde_json::json!({"path": write.join("cut.ecproj")})).is_ok());
+        // A user who can list it anyway (root) sees no difference to test.
+        if std::fs::read_dir(&write).is_err() {
+            assert!(c.check_command("renderQueue.add", &add).is_err());
+        }
+        std::fs::set_permissions(&write, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(c.check_command("renderQueue.add", &add).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_errors_only_render_log_linked_out_of_the_write_roots_is_refused_without_log_path() {
+        let base = std::env::temp_dir().join(format!("ec-confine-log-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (write, outside) = (base.join("out"), base.join("elsewhere"));
+        for d in [&write.join("sub"), &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        // The output is a link to another folder inside the root, so scanning the output's real
+        // folder for links does not see the log's name beside the output.
+        std::fs::write(write.join("sub/shot.mp4"), b"x").unwrap();
+        std::os::unix::fs::symlink(write.join("sub/shot.mp4"), write.join("shot.mp4")).unwrap();
+        let output = write.join("shot.mp4").to_string_lossy().into_owned();
+        let log = effectcraft_engine::project::render_queue::log_path(&output);
+        let item = serde_json::json!({"outputPath": output, "logLabel": "Errors Only"});
+        let queue = serde_json::json!({"items": [item]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_ok());
+        std::fs::write(outside.join("victim"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), &log).unwrap();
+        let with_log = serde_json::json!({"items": [{"outputPath": output, "logLabel": "Errors Only", "logPath": log}]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &with_log).is_err(), "refused when the item names its log");
+        // An Errors Only item that has not failed reports no `logPath`, but a failed render would
+        // still write its log there.
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_err(), "refused when the item names no log");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numbered_render_folders_with_links_out_of_the_write_roots_are_refused() {
+        let base = std::env::temp_dir().join(format!("ec-confine-seq-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (write, outside) = (base.join("out"), base.join("elsewhere"));
+        for d in [&write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        let template = write.join("shot_[###]/f_[#####].png").to_string_lossy().into_owned();
+        let add = serde_json::json!({"output": template});
+        assert!(c.check_command("renderQueue.add", &add).is_ok(), "no numbered folder exists yet");
+        // A numbered folder inside the roots holding a link out is refused.
+        std::fs::create_dir(write.join("shot_001")).unwrap();
+        assert!(c.check_command("renderQueue.add", &add).is_ok());
+        std::os::unix::fs::symlink(outside.join("victim"), write.join("shot_001/f_00001.png")).unwrap();
+        assert!(c.check_command("renderQueue.add", &add).is_err());
+        std::fs::remove_file(write.join("shot_001/f_00001.png")).unwrap();
+        // A numbered folder that is itself a link out is refused.
+        std::os::unix::fs::symlink(&outside, write.join("shot_002")).unwrap();
+        assert!(c.check_command("render.preRender", &add).is_err());
+        // Unrelated names are left alone.
+        std::fs::remove_file(write.join("shot_002")).unwrap();
+        std::os::unix::fs::symlink(&outside, write.join("shot_notes")).unwrap();
+        assert!(c.check_command("renderQueue.add", &add).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A root that is a file has no directory to pin: it still grants its own path, and only
+    /// picture recovery through it is refused.
+    #[test]
+    fn a_root_that_is_a_file_still_starts_and_grants_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clip.ts");
+        std::fs::write(&path, b"original").unwrap();
+        let grant = Confinement::new(std::slice::from_ref(&path), &[]).unwrap();
+        assert!(grant.check(&path.to_string_lossy(), Access::Read).is_ok());
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
+        assert!(services.open_picture_file(&path.to_string_lossy()).is_err());
     }
 }

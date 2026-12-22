@@ -1,15 +1,9 @@
-//! File ▸ Export ▸ After Effects Project… through the command registry.
+//! File ▸ Export ▸ Adobe After Effects Project… through the command registry.
 
 use serde_json::json;
 
+use super::tmp;
 use crate::Session;
-
-/// A path `name` in a folder of its own that is removed with the returned guard.
-fn tmp(name: &str) -> (tempfile::TempDir, String) {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join(name).to_string_lossy().to_string();
-    (d, path)
-}
 
 fn session() -> Session {
     let mut s = Session::default();
@@ -73,11 +67,12 @@ fn bad_input_is_an_error_not_a_crash() {
     assert!(empty.execute_checked("file.exportAep", json!({"path": path})).is_ok());
 }
 
+/// File ▸ Export ▸ Adobe After Effects Project… is in the menu under that label.
 #[test]
 fn aep_export_menu_entry_exists() {
     let entries = crate::menus::entries();
     let find = |cmd: &str| entries.iter().find(|(_, e)| e.command == cmd).map(|(p, e)| (p.join(" > "), e.label.clone()));
-    assert_eq!(find("file.exportAep"), Some(("File > Export".into(), "After Effects Project...".into())));
+    assert_eq!(find("file.exportAep"), Some(("File > Export".into(), "Adobe After Effects Project...".into())));
 }
 
 #[test]
