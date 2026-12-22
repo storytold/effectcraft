@@ -90,6 +90,32 @@ fn earliest_key<'a>(groups: impl IntoIterator<Item = &'a PropGroup>) -> Option<T
 
 // presets
 
+/// A fresh template import allocates new control ids. Keep the ordinary path for
+/// older readers and record the control's position among namesakes in display order.
+fn essential_namesakes(layer: &Layer, name: &str) -> Vec<Uid> {
+    let mut ids = Vec::new();
+    if let Some(group) = effectcraft_project::essential::group(layer) {
+        group.walk("", &mut |_, p| {
+            if p.name == name {
+                ids.push(p.uid);
+            }
+        });
+    }
+    ids
+}
+
+fn preset_path(layer: &Layer, path: &str, control: Option<&Value>) -> Option<String> {
+    let Some(control) = control.filter(|_| path.starts_with("essential/")) else {
+        return Some(resolve_effect_path(layer, path));
+    };
+    let name = control["name"].as_str()?;
+    if layer.props.prop(path).is_some_and(|p| p.name == name) {
+        return Some(path.to_owned());
+    }
+    let index = usize::try_from(control["index"].as_u64()?).ok()?;
+    essential_namesakes(layer, name).get(index).map(|uid| format!("@{uid}"))
+}
+
 fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("anim.savePreset", "missing `path`"))?.to_string();
     s.refuse_export(&path)?;
@@ -111,7 +137,8 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let (Some(pr), Some(mp)) = (l.props.find(uid), match_path_of(&l.props, uid)) else { continue };
         let version = cineon_gamma_version(&s.project, l, uid, Some(t), NESTING);
-        props.push((l.layer_time(t), mp, pr.clone(), version));
+        let index = if mp.starts_with("essential/") { essential_namesakes(l, &pr.name).iter().position(|id| *id == uid) } else { None };
+        props.push((index, mp, pr.clone(), version));
     }
     if props.is_empty() && effects.is_empty() && animators.is_empty() {
         return Err(bad("anim.savePreset", "select properties or effects to save"));
@@ -128,12 +155,15 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let props_json: Vec<Value> = props
         .iter()
-        .map(|(_, mp, pr, version)| {
+        .map(|(index, mp, pr, version)| {
             let mut pr = pr.clone();
             for k in &mut pr.keys {
                 k.time -= first;
             }
             let mut v = json!({"path": mp, "value": pr.value, "keys": pr.keys, "expression": pr.expr});
+            if let Some(index) = index {
+                v["essentialControl"] = json!({"name": pr.name, "index": index});
+            }
             if let Some((version, _)) = version {
                 v["cineonVersion"] = json!(version);
             }
@@ -220,7 +250,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The Cineon Converter version of each saved Gamma; a format 1 to 3 preset holds version 1 Gammas.
     let legacy = doc[PRESET_TAG].as_u64().unwrap_or(1) < PRESET_VERSION;
-    let props: Vec<(String, Property, Option<f64>)> = doc["properties"]
+    let props: Vec<_> = doc["properties"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -233,7 +263,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     pr.keys = keys;
                     pr.expr = expr;
                     let version = v["cineonVersion"].as_f64().or(legacy.then_some(1.0));
-                    Some((path, pr, version))
+                    Some((path, pr, version, v.get("essentialControl")))
                 })
                 .collect()
         })
@@ -246,15 +276,15 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             let l = s.project.comp(cid).and_then(|c| c.layer(*lid));
             props
                 .iter()
-                .map(|(path, _, _)| {
+                .map(|(path, _, _, control)| {
                     let l = l?;
-                    let pr = l.props.prop(&resolve_effect_path(l, path))?;
+                    let pr = l.props.prop(&preset_path(l, path, *control)?)?;
                     cineon_gamma_version(&s.project, l, pr.uid, Some(s.time()), NESTING).and_then(|(v, direct)| (!direct).then_some(v))
                 })
                 .collect()
         })
         .collect();
-    let saved_3d = props.iter().any(|(path, src, _)| path == "text/perChar3d" && src.value.as_bool());
+    let saved_3d = props.iter().any(|(path, src, _, _)| path == "text/perChar3d" && src.value.as_bool());
     let t = s.time();
     // Effect bounds per layer size the point defaults of parameters added since the preset was saved.
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -294,11 +324,11 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     applied += 1;
                 }
             }
-            for (pi, (path, src, version)) in props.iter().enumerate() {
+            for (pi, (path, src, version, control)) in props.iter().enumerate() {
                 // A Gamma of a Cineon Converter whose Version is keyframed is converted to that
                 // Version, and skipped when the keys hold more than one version or an expression
                 // sets the Version. A preset that holds the Version too sets it.
-                let version_path = cineon_version_path(path).filter(|vp| !props.iter().any(|(p, v, _)| p == vp && matches!(v.value, KV::Scalar(_))));
+                let version_path = cineon_version_path(path).filter(|vp| !props.iter().any(|(p, v, _, _)| p == vp && matches!(v.value, KV::Scalar(_))));
                 let keyed = match (version, &version_path) {
                     (Some(_), Some(vp)) => {
                         l.props.prop(&resolve_effect_path(l, vp)).filter(|pr| pr.has_expression() || pr.keys.iter().any(|k| !k.muted)).map(constant_version)
@@ -329,7 +359,10 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     _ => src,
                 };
-                let resolved = resolve_effect_path(l, path);
+                let Some(resolved) = preset_path(l, path, *control) else {
+                    skipped.push(path.clone());
+                    continue;
+                };
                 match l.props.prop_mut(&resolved) {
                     // A property that can't be animated takes the preset's first value alone.
                     Some(pr) if pr.static_only && std::mem::discriminant(&pr.value) == std::mem::discriminant(&src.value) => {
@@ -399,7 +432,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Without this, a preset that fits no layer does nothing and says nothing.
         if applied == 0 && !skipped.is_empty() {
-            let legacy_text = doc[PRESET_TAG].as_u64().unwrap_or(1) < TEXT_ANIMATORS && props.iter().any(|(path, _, _)| path.starts_with("text/animators/"));
+            let legacy_text = doc[PRESET_TAG].as_u64().unwrap_or(1) < TEXT_ANIMATORS && props.iter().any(|(path, _, _, _)| path.starts_with("text/animators/"));
             let message = if legacy_text {
                 "nothing in this preset fits the layer. A text animation preset saved by an earlier version only updates animators a layer already has: save it again"
             } else {

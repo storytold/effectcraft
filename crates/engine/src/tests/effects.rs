@@ -1278,6 +1278,50 @@ fn presets_convert_exposed_cineon_gamma_to_the_driven_version() {
     }
 }
 
+/// #1746: different template imports allocate different control ids, including for namesakes.
+#[test]
+fn presets_match_essential_controls_across_imports() {
+    let mut s = Session::default();
+    let mut sources = vec![];
+    for name in ["Source", "Target"] {
+        s.execute("comp.new", json!({"name": name})).unwrap();
+        let mut controls = vec![];
+        for _ in 0..2 {
+            let solid = s.execute("layer.newSolid", json!({"width": 8, "height": 8})).unwrap()["layer"].clone();
+            let result = s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity", "name": "Fade"})).unwrap();
+            controls.push(result["controls"][0].as_u64().unwrap());
+        }
+        sources.push((s.active_comp_id().unwrap(), controls));
+    }
+    assert_ne!(sources[0].1[1], sources[1].1[1]);
+    s.execute("comp.new", json!({"name": "Main"})).unwrap();
+    let source = s.execute("layer.addItem", json!({"item": sources[0].0.0})).unwrap()["layer"].clone();
+    let target = s.execute("layer.addItem", json!({"item": sources[1].0.0})).unwrap()["layer"].clone();
+    let path = |id| format!("essential/{}", effectcraft_project::essential::match_id(id));
+    let saved = sources[0].1[1];
+    s.execute("essential.set", json!({"layer": source, "control": saved, "value": 27.0})).unwrap();
+    s.execute("prop.select", json!({"layer": source, "path": path(saved)})).unwrap();
+    let file = std::env::temp_dir().join(format!("ec-essential-preset-{}.ecpreset", std::process::id()));
+    s.execute("anim.savePreset", json!({"path": file})).unwrap();
+    let mut preset: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(preset["properties"][0]["path"], path(saved));
+    let result = s.execute("anim.applyPreset", json!({"preset": preset, "layers": [target]})).unwrap();
+    assert_eq!(result["skipped"], json!([]));
+    for (&id, expected) in sources[1].1.iter().zip([100.0, 27.0]) {
+        assert_eq!(s.execute("prop.get", json!({"layer": target, "path": path(id)})).unwrap()["value"], json!(expected));
+    }
+    // A missing control must not overwrite an unrelated property even when the id exists.
+    preset["properties"][0]["essentialControl"]["name"] = json!("Missing");
+    preset["properties"].as_array_mut().unwrap().push(json!({"path": "transform/opacity", "value": KV::Scalar(80.0), "keys": []}));
+    let result = s.execute("anim.applyPreset", json!({"preset": preset, "layers": [source]})).unwrap();
+    assert_eq!(result["skipped"], json!([path(saved)]));
+    // Legacy presets had only the id path.
+    preset["properties"][0].as_object_mut().unwrap().remove("essentialControl");
+    let result = s.execute("anim.applyPreset", json!({"preset": preset, "layers": [source]})).unwrap();
+    assert_eq!(result["skipped"], json!([]));
+}
+
 /// #410: `effect.warning` reports what an OCIO effect can't render as asked (Effect Controls
 /// shows it under the effect's name): a transform of its custom config that passes colours
 /// through, a colour space the config lacks or a config it can't read; nothing for the
