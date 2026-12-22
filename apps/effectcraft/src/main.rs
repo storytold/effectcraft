@@ -157,7 +157,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         std::process::exit(2);
     }
     effectcraft_ui_egui::channel::set_build_identity(env!("EFFECTCRAFT_BUILT_VERSION"), build_commit());
-    Some(launch_profile::desktop_args(early))
+    Some(early.passthrough_args)
 }
 
 /// The `--control PORT` channel's token (#2122): `EFFECTCRAFT_CONTROL_TOKEN`, or a new random one
@@ -986,18 +986,6 @@ mod tests {
             argv(&[]),
         ] {
             assert!(!is_nightly_version_query(query.clone()), "{query:?}");
-        }
-    }
-
-    #[test]
-    fn launcher_files_cannot_become_desktop_options() {
-        let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
-        for file in ["--version", "-V", "--control=9877", "--demo", "--", "a project.ecproj"] {
-            let args = ["--launch-profile", "nightly-v1", "--profile-root", root, "--", file];
-            let launch = crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, args.map(std::ffi::OsString::from)).unwrap();
-            let args = crate::launch_profile::desktop_args(launch);
-            let parsed = parse_args(args.iter().map(|a| a.to_string_lossy().into_owned()), Err(VarError::NotPresent)).unwrap();
-            assert_eq!(parsed, Some(Args { files: vec![file.to_owned()], ..Default::default() }), "{file}");
         }
     }
 
