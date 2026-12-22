@@ -518,8 +518,15 @@ fn color_emboss(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// How much of the lens falloff Amount (percent) applies: 0.8 of it at 100, which matched After
+/// Effects 2026 within 1/255 at corners, edges and centre for Amount 30 and 45 (#1944). Shared
+/// with the GPU.
+pub fn vignette_strength(amount: f64) -> f32 {
+    (amount * 0.8 / 100.0) as f32
+}
+
 fn vignette(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let amt = ctx.params.f("amount") as f32 / 100.0;
+    let amt = vignette_strength(ctx.params.f("amount"));
     let fov = ctx.params.f("angleOfView").clamp(0.0, 179.0).to_radians();
     if amt == 0.0 || fov <= 0.0 {
         return b;
@@ -1007,6 +1014,19 @@ mod tests {
         let out = run_at("ec.stylize.ccvignette", &[("amount", num(100.0)), ("center", Value::Vec2([20.0, 20.0]))], img, 0.0);
         assert!(out.img.get(0, 0)[0] < out.img.get(20, 20)[0] - 0.05);
         assert!((out.img.get(20, 20)[0] - 0.8).abs() < 0.01);
+    }
+
+    /// #1944: Amount 100 doesn't take the full cos⁴ falloff. At the default Angle of View (60) the
+    /// corner of the layer lies 30° off the axis, where the full falloff keeps 9/16 of the light.
+    #[test]
+    fn vignette_is_weaker_than_the_full_lens_falloff() {
+        let corner = |amount: f64| {
+            let img = Image::filled(400, 400, [0.8, 0.8, 0.8, 1.0]);
+            run_at("ec.stylize.ccvignette", &[("amount", num(amount)), ("center", Value::Vec2([200.0, 200.0]))], img, 0.0).img.get(0, 0)[0] / 0.8
+        };
+        let full = 9.0 / 16.0;
+        assert!(corner(100.0) > full + 0.05 && corner(100.0) < corner(45.0), "{} {}", corner(100.0), corner(45.0));
+        assert!(corner(-100.0) < 2.0 - full - 0.05 && corner(-100.0) > 1.0, "{}", corner(-100.0));
     }
 
     #[test]
