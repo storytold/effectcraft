@@ -183,11 +183,11 @@ pub(crate) fn stand_in(app: &EffectcraftApp, ctx: &egui::Context, cid: effectcra
 /// After the main window's panels, once per pass of its own: a viewer not drawn since the last
 /// check (its panel closed or behind another tab, no comp open), in the main window or in a
 /// window of its own, has no side pane, so no layout position waits for a frame.
-/// A layer drag the viewer is not there to end is over once the button is up ([`end_layer_drag`]).
+/// A layer drag the viewer is not there to end is over once no button is down ([`end_layer_drag`]).
 pub(crate) fn upkeep(app: &EffectcraftApp, ctx: &egui::Context) {
     if !multiview::take_drawn(ctx) {
         app.frames.retain_panes(&[]);
-        if !ctx.input(|i| i.pointer.primary_down()) {
+        if !ctx.input(|i| i.pointer.any_down()) {
             end_layer_drag(ctx);
         }
     }
@@ -295,10 +295,10 @@ fn forget_drag(ctx: &egui::Context, gid: egui::Id) {
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
-    // A layer drag still stored with the button up since an earlier frame is one whose release the
-    // viewer missed (egui tells a panel disabled behind a dialog of no drag's end). Asked of this
-    // window's own input: the viewer may be in a window of its own.
-    if ui.input(|i| !i.pointer.primary_down() && !i.pointer.primary_released()) {
+    // A layer drag still stored with no button down since an earlier frame is one whose release the
+    // viewer missed (egui tells a panel disabled behind a dialog of no drag's end). Any button can hold
+    // such a drag. Asked of this window's own input: the viewer may be in a window of its own.
+    if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
         end_layer_drag(&ctx);
     }
     let Some(cid) = app.session.active_comp_id() else {
@@ -1433,7 +1433,8 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
     if !middle || !resp.is_pointer_button_down_on() || (primary && ui.data(|d| d.get_temp::<Gesture>(v.gid)).is_some()) {
         return false;
     }
-    // No left button: a stored gesture is one whose release the viewer missed.
+    // No left button: a stored gesture is one whose release the viewer missed, or one of another button,
+    // which this press ends.
     ui.data_mut(|d| d.remove::<Gesture>(v.gid));
     crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Middle);
     // Movement from before the press (in its frame) is not part of the drag.

@@ -1365,6 +1365,65 @@ fn after_a_drag_whose_viewer_was_hidden_the_axis_keys_are_shortcuts_again() {
     assert_eq!(tool_after_z(&mut h), Tool::Zoom, "Z picks its tool with the viewer hidden");
 }
 
+/// A layer drag follows the pointer to the release whichever button holds it.
+#[test]
+fn a_layer_drag_with_another_button_goes_the_pointer_s_whole_way() {
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Extra1] {
+        let (mut h, solid) = gizmo_harness(200, 200);
+        let a0 = anchor(&h, solid);
+        let from = a0 + egui::vec2(-50.0, -50.0);
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        h.event(egui::Event::PointerMoved(from));
+        h.step();
+        h.event(press(from, true));
+        h.step();
+        let by = egui::vec2(80.0, 45.0);
+        for k in 1..=8 {
+            h.event(egui::Event::PointerMoved(from + by * (k as f32 / 8.0)));
+            h.step();
+        }
+        h.event(press(from + by, false));
+        h.run_steps(3);
+        let went = anchor(&h, solid) - a0;
+        // (snapping may add a few points)
+        assert!((went - by).length() < 12.0, "{button:?}: {went:?}");
+    }
+}
+
+/// The middle button pressed during a layer drag with the right button pans instead. The layer drag it ends
+/// keeps an undo step of its own: the next drag does not join it.
+#[test]
+fn a_layer_drag_ended_by_a_middle_press_keeps_its_own_undo_step() {
+    use egui::PointerButton::{Middle, Secondary};
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let from = anchor(&h, solid) + egui::vec2(-50.0, -50.0);
+    let press = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(press(from, Secondary, true));
+    h.step();
+    let to = from + egui::vec2(40.0, 25.0);
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.step();
+    }
+    let p1 = transform(&mut h, solid, "position");
+    h.event(press(to, Middle, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(to + egui::vec2(30.0, 10.0)));
+    h.step();
+    assert_eq!(transform(&mut h, solid, "position"), p1, "the middle button leaves the layer");
+    h.event(press(to, Middle, false));
+    h.step();
+    h.event(press(to, Secondary, false));
+    h.run_steps(2);
+    let from = anchor(&h, solid) + egui::vec2(-50.0, -50.0);
+    drag(&mut h, from, from + egui::vec2(40.0, 0.0));
+    assert_ne!(transform(&mut h, solid, "position"), p1, "the next drag runs");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(transform(&mut h, solid, "position"), p1, "the next drag is its own undo step");
+}
+
 /// The Z arrow of a layer leaves a selected camera the view looks through where it is, as the X and Y
 /// arrows do: it has no axis on screen. Its Position gets no key.
 #[test]
