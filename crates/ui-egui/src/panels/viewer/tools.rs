@@ -249,8 +249,8 @@ fn is_above(comp: &Comp, up: LayerId, id: LayerId) -> bool {
 /// first of `layers` that has. An arrow counts for this only with its anchor point in front of the camera,
 /// unless no layer has such a one: the camera the view looks through shows a Z axis too, but at no depth
 /// that the others' travel could be measured by. A layer whose own arrow the camera's near plane clips away
-/// shows no direction to keep to and keeps its free drag. A 2D layer has no depth: X and Y keep
-/// the drag's horizontal or vertical part and Z holds it still. `None` while a layer is not in the comp yet.
+/// shows no direction to keep to and keeps its free drag, which Shift then does not hold to the screen's
+/// horizontal or vertical. A 2D layer has no depth: X and Y keep the drag's horizontal or vertical part and Z holds it still. `None` while a layer is not in the comp yet.
 ///
 /// A drag of the arrow itself leaves two kinds of layer where they are that this moves: a 2D layer, also
 /// one that carries a 3D layer parented to it, which then has no travel of its own; and a selected camera

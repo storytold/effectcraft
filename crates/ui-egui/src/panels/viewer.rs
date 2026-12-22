@@ -2099,7 +2099,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             }
             Gesture::Move { layers, start, snap_src, grabbed, on_arrow, applied_path } => {
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
-                let mut d = one_axis(raw, mods.shift);
+                // A drag kept on an axis takes the pointer's whole way along it: Shift, which keeps a free
+                // drag to the screen's horizontal or vertical, would cut off a part of that.
+                let on_axis = on_arrow || held_axis(app, &ctx).is_some();
+                let mut d = one_axis(raw, mods.shift && !on_axis);
                 let (moved, snap_to) = axis_key_move(app, ui, ectx, start, (grabbed, &layers), snap_src, &map);
                 if let Some(src) = snap_to {
                     let ids: Vec<LayerId> = moved.iter().map(|x| x.0).collect();

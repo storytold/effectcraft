@@ -1212,6 +1212,28 @@ fn shift_leaves_an_axis_key_an_axis_key() {
     assert!(d[0] > 5.0 && (d[0] - d[1]).abs() < 1e-3 * d[0] && d[2] == 0.0, "along the layer's own X: {d:?}");
 }
 
+/// Shift takes nothing off a drag kept on an axis, by a key or by the arrow: the layer goes as far as
+/// without it, also when the pointer goes further across the screen's axes than along the layer's.
+#[test]
+fn shift_leaves_a_drag_along_an_axis_its_whole_travel() {
+    let (mut h, solid) = turned_gizmo_harness();
+    let p0 = transform(&mut h, solid, "position");
+    for (by_key, by) in [(true, [15.0, 40.0]), (true, [40.0, 15.0]), (false, [15.0, 40.0]), (false, [40.0, 15.0])] {
+        // (F20 has no shortcut: it only carries Shift into the arrow's drag)
+        let (from, key) =
+            if by_key { (anchor(&h, solid) + egui::vec2(-50.0, 0.0), egui::Key::X) } else { (centre(&h, &format!("viewer.gizmo.{solid}.x")), egui::Key::F20) };
+        let [plain, shift] = [egui::Modifiers::NONE, egui::Modifiers::SHIFT].map(|mods| {
+            drag_with_keys_and(&mut h, from, from + egui::Vec2::from(by), &[(4, key, true)], mods);
+            let d = moved_from(&mut h, solid, &p0);
+            h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+            settle(&mut h);
+            d
+        });
+        assert!(plain[0] > 10.0, "key {by_key} {by:?}: along the layer's own X: {plain:?}");
+        assert!((0..3).all(|k| (plain[k] - shift[k]).abs() < 1e-6), "key {by_key} {by:?}: as far with Shift: {plain:?} {shift:?}");
+    }
+}
+
 /// A 2D layer dragged with Z held, a 3D layer and the camera the view looks through selected too: the
 /// 3D layer goes as far in depth whichever of the two was selected first. Breaks if the camera, whose
 /// own anchor point is the eye, sets the measure of the drag.
