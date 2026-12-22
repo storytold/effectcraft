@@ -663,3 +663,45 @@ fn replacement_media_is_checked_in_place_of_the_footage_it_replaces() {
     let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
     assert!(e.contains("there.mov") && !e.contains("gone.mov"), "the replacement is the one reported: {e}");
 }
+
+#[test]
+fn a_deleted_picture_clock_movie_needs_relinking_even_after_a_failed_open() {
+    let mut f = Fixture::new("deleted-clock");
+    let clip = f.footage("clip.ts");
+    queue(&mut f, "Main", clip, "main.mp4");
+    let ItemKind::Footage(movie) = &mut Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().kind else { panic!("footage") };
+    movie.kind = FootageKind::Video;
+    movie.mpeg_picture_clock = true;
+    f.s.footage = Arc::new(effectcraft_media::MediaPool::new());
+    let queued = f.s.project.render_queue[0].id;
+    let error = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(error.contains("clip.ts") && !error.contains("is missing"), "{error}");
+    std::fs::remove_file(f.path("clip.ts")).unwrap();
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    let error = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(error.contains("clip.ts is missing") && error.contains("Relink"), "{error}");
+}
+
+#[test]
+fn a_cold_audio_read_checks_the_saved_picture_clock_behind_a_proxy() {
+    let mut f = Fixture::new("cold-clock-sound");
+    let clip = f.footage("clip.ts");
+    queue(&mut f, "Main", clip, "main.mp4");
+    f.write("clip.ts", b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\nFRAME\n123456");
+    f.write("proxy.mov", b"PROXY");
+    let proxy = Footage { path: f.text("proxy.mov"), kind: FootageKind::Video, has_video: true, ..Default::default() };
+    let item = Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap();
+    item.proxy = Some(Box::new(effectcraft_project::Proxy { footage: proxy, enabled: true }));
+    let ItemKind::Footage(original) = &mut item.kind else { panic!("footage") };
+    original.kind = FootageKind::Video;
+    original.has_audio = true;
+    original.mpeg_picture_clock = true;
+    f.s.footage = Arc::new(effectcraft_media::MediaPool::new());
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "all"})).unwrap();
+    let error = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(error.contains("clip.ts") && error.contains("Reload"), "{error}");
+    assert!(!f.path("main.mp4").exists());
+    f.s.execute("renderQueue.setOutputModule", json!({"item": queued, "audio":"off"})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+}

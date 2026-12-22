@@ -332,11 +332,18 @@ impl Project {
     pub fn fix_next_id(&mut self) {
         let mut m = self.next_id;
         for (id, it) in &self.items {
-            // Saturating: a damaged file's ids must not overflow (the import then refuses it).
+            // Saturating: a damaged file's ids must not overflow (loading then refuses it,
+            // see `limits::MAX_NEXT_ID`).
             m = m.max(id.0.saturating_add(1));
             if let ItemKind::Comp(c) = &it.kind {
                 for l in &c.layers {
                     m = m.max(l.id.0.saturating_add(1)).max(l.props.max_uid().saturating_add(1));
+                }
+                // Essential Graphics controls take their ids from the same counter.
+                if let Some(eg) = &c.essential {
+                    for ctl in eg.flat() {
+                        m = m.max(ctl.id.saturating_add(1));
+                    }
                 }
             }
         }
@@ -364,8 +371,9 @@ impl Project {
     }
     /// The project file's text: the project with the version that wrote it (`savedBy`), checked
     /// to read back, so a save never writes a file that can't be opened. Values JSON can't hold
-    /// (NaN or infinity, written as `null`, and nesting too deep to parse) are refused on every
-    /// save; debug builds also read the text back.
+    /// (NaN or infinity, written as `null`, and nesting too deep to parse) and an id counter past
+    /// [`limits::MAX_NEXT_ID`] (which loading refuses) are refused on every save; debug builds
+    /// also read the text back.
     pub fn to_file_json(&self) -> Result<String, ProjectError> {
         self.to_file_json_with_view(&SavedView::default(), false)
     }
@@ -374,6 +382,7 @@ impl Project {
     pub fn to_file_json_with_view(&self, view: &SavedView, compact: bool) -> Result<String, ProjectError> {
         craft_ecproj_format::check_schema(self.schema)
             .map_err(|e| ProjectError::Invalid(format!("the project can't be saved: it holds a value a project file can't store ({e})")))?;
+        self.check_next_id_savable()?;
         let file = craft_ecproj_format::File::new(APP_VERSION, view, self);
         file_check::check(&file)
             .map_err(|e| ProjectError::Invalid(format!("the project can't be saved: it holds a value a project file can't store ({e})")))?;
@@ -384,6 +393,23 @@ impl Project {
             .map_err(|e| ProjectError::Invalid(format!("the project can't be saved: it holds a value a project file can't store ({e})")))?;
         Ok(text)
     }
+    /// Refuses an id counter past [`limits::MAX_NEXT_ID`]: loading refuses a file with one, so a
+    /// file written with it could not be opened again (a project loaded at the limit passes it
+    /// with its next new id). Every writer of a project file that opens again (save, Collect
+    /// Files, template export, auto-save) checks this before [`Project::to_json`] or
+    /// [`Project::to_json_compact`], which don't.
+    pub fn check_next_id_savable(&self) -> Result<(), ProjectError> {
+        if self.next_id > limits::MAX_NEXT_ID {
+            return Err(ProjectError::Invalid(format!(
+                "the project can't be saved: its ids reach {}, past the largest a project file can hold ({})",
+                self.next_id,
+                limits::MAX_NEXT_ID
+            )));
+        }
+        Ok(())
+    }
+    /// The project as pretty JSON, unchecked: call [`Project::check_next_id_savable`] first when
+    /// the text is written to a file.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
@@ -397,10 +423,32 @@ impl Project {
     /// [`Project::from_json`], also returning one line per value that was out of [`limits`] and
     /// was corrected (a composition of a billion pixels, a zero frame rate…), so a corrupt or
     /// hostile file still opens, within bounds, and the user can be told what changed.
+    ///
+    /// A file whose id counter is past [`limits::MAX_NEXT_ID`] is refused; for the app's own copy
+    /// of the open project (which may have allocated past it since it was opened) use
+    /// [`Project::from_json_transfer`].
     pub fn from_json_repaired(s: &str) -> Result<(Project, Vec<String>), ProjectError> {
+        Project::read_json(s, true)
+    }
+    /// [`Project::from_json`] for a copy of the open project handed to another engine instance (a
+    /// render or analysis worker, the web frame worker): the same repairs, but no file-open
+    /// refusal of an id counter past [`limits::MAX_NEXT_ID`]. A project loaded at the limit that
+    /// then allocated is still the user's open project, and the worker must run its jobs; only
+    /// writing it to a file is refused ([`Project::check_next_id_savable`]).
+    pub fn from_json_transfer(s: &str) -> Result<Project, ProjectError> {
+        Project::read_json(s, false).map(|(p, _)| p)
+    }
+    fn read_json(s: &str, file_open: bool) -> Result<(Project, Vec<String>), ProjectError> {
         let mut p: Project = serde_json::from_str(s).map_err(|e| ProjectError::Invalid(e.to_string()))?;
         craft_ecproj_format::check_schema(p.schema).map_err(|e| ProjectError::Invalid(e.to_string()))?;
         p.fix_next_id();
+        if file_open && p.next_id > limits::MAX_NEXT_ID {
+            return Err(ProjectError::Invalid(format!(
+                "project ids reach {}, past the largest this version can allocate safely ({})",
+                p.next_id,
+                limits::MAX_NEXT_ID
+            )));
+        }
         let mut notes = vec![];
         for item in p.items.values_mut() {
             limits::repair_item(item, &mut notes);
