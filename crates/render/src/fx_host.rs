@@ -10,7 +10,8 @@ use effectcraft_geom::{Mat3, Vec2, vec2};
 /// running layer's for its own frames and the comp scene. Set Channels aligns continuously
 /// rasterized text or shape pixels with the receiving layer through composition space, at the
 /// scale of the receiving layer's buffer and, in perspective, over the part of it the effect
-/// reads.
+/// reads. With Stretch Layers to Fit, it gets them placed on a comp-sized canvas instead, which
+/// it scales into the receiving layer.
 pub(crate) struct FxHost<'r, 'a, 'c> {
     pub(crate) r: &'r Renderer<'a>,
     pub(crate) ctx: &'c EvalCtx<'a>,
@@ -43,9 +44,16 @@ impl FxHost<'_, '_, '_> {
             };
             // An adjustment layer's stack buffer is the comp below at origin 0: comp coordinates,
             // with no offset. It still reports its own effect size, so `fit_layer` (which
-            // compares it with the layer size) adds no shift or scale.
-            let size = ctx.effect_bounds(self.layer).0;
-            let effect_to_comp = if self.layer.switches.adjustment { Mat3::IDENTITY } else { ctx.effect_to_comp(self.layer) };
+            // compares it with the layer size) adds no shift or scale, stretched or not.
+            let own = ctx.effect_bounds(self.layer).0;
+            // Stretched into any other receiver, the source is a comp-sized canvas (the source
+            // placed in the comp) that `fit_layer` scales into the receiver's effect domain, as
+            // it does any comp-sized layer. Unstretched, it lands where the receiver covers it.
+            let stretched = !self.layer.switches.adjustment && self.stretches_layers();
+            let size = if stretched { [f64::from(ctx.comp.width), f64::from(ctx.comp.height)] } else { own };
+            // Canvas units per receiver unit when stretched (`fit_layer` leaves an empty receiver as is).
+            let fit = stretched.then(|| if own[0] > 0.0 && own[1] > 0.0 { [size[0] / own[0], size[1] / own[1]] } else { [1.0; 2] });
+            let effect_to_comp = if self.layer.switches.adjustment || stretched { Mat3::IDENTITY } else { ctx.effect_to_comp(self.layer) };
             let source_to_effect = effect_to_comp.inverse().map(|comp_to_effect| comp_to_effect * source_to_comp);
             // A placement that only shifts the source needs no resample: its offset moves.
             // (Equal matrices are one too, even when they can't be inverted.)
@@ -58,15 +66,20 @@ impl FxHost<'_, '_, '_> {
                 // What the effect reads: its buffer, which on text and shape layers (and after
                 // effects that grow it) reaches past the effect domain. A reader that doesn't
                 // say gets the domain (the comp below, for an adjustment layer) with a margin.
-                let keep = within.unwrap_or_else(|| {
-                    let [w, h] = if self.layer.switches.adjustment { [f64::from(ctx.comp.width), f64::from(ctx.comp.height)] } else { size };
-                    kurbo::Rect::new(0.0, 0.0, w, h).inflate(w / 8.0, h / 8.0)
-                });
+                // Stretched, it reads its rectangle of the canvas scaled as `fit_layer` scales it.
+                let keep = match within {
+                    Some(r) => fit.map_or(r, |[sx, sy]| kurbo::Rect::new(r.x0 * sx, r.y0 * sy, r.x1 * sx, r.y1 * sy)),
+                    None => {
+                        let [w, h] = if self.layer.switches.adjustment { [f64::from(ctx.comp.width), f64::from(ctx.comp.height)] } else { size };
+                        kurbo::Rect::new(0.0, 0.0, w, h).inflate(w / 8.0, h / 8.0)
+                    }
+                };
                 (source_to_comp.0[2], keep)
             });
             // As fine as the buffer that reads it (`self.r`: the nested renderer drops the
-            // scale of a collapsed parent precomp).
-            let to = Placement { scale: self.r.effect_buffer_scale(self.ctx, self.layer), cover: None, perspective };
+            // scale of a collapsed parent precomp), and finer where a stretch enlarges the canvas.
+            let enlarged = fit.map_or(1.0, |[sx, sy]| 1.0 / sx.min(sy).min(1.0));
+            let to = Placement { scale: self.r.effect_buffer_scale(self.ctx, self.layer) * enlarged, cover: None, perspective };
             let placed = renderer.warp_effect_source(other, &buf, source_to_effect.as_slice(), &to);
             return LayerPixels { buf: placed, size };
         }
@@ -108,6 +121,12 @@ impl FxHost<'_, '_, '_> {
         }
         let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
         Some(self.pixels(&sub, self.ctx, other, buf, false, within))
+    }
+
+    /// Whether the running effect's Stretch Layers to Fit (Set Channels, see
+    /// [`channels_in_comp_space`]) is on, as the effect reads it now.
+    fn stretches_layers(&self) -> bool {
+        effect_param(self.layer, self.index, "stretchLayersToFit").is_some_and(|p| self.ctx.value(self.layer, p).as_bool())
     }
 }
 
