@@ -145,8 +145,9 @@ Commands (CLI, MCP, control channel):
 - `threeD.defaultRenderer`: Default 3D Renderer
 - `labels.N.name` / `labels.N.color`: the 16 label names and colours, used by the Label menu,
   the timeline, project panel, render queue and viewer handles
-- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) and Motion
-  Blur switches limit the layers of the nested comp (viewer, Render Queue, `render`)
+- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) switch limits
+  the layers of the nested comp, and a nested comp follows the Enable Motion Blur switch of the
+  comp it is rendered in instead of its own (viewer, Render Queue, `render`)
 - `general.preserveConstantVertexCount`: adding or deleting mask / shape path vertices at one
   keyframe does the same on every other keyframe (added vertices split the matching segment)
 - `general.syncTimeRelatedItems`: moving the current time moves it in the comps nested in this
