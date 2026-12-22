@@ -1,8 +1,10 @@
 //! For a trusted desktop host only. Registry inputs come from EffectCraft's
 //! installation and user profile, never from the project or its directory.
 use super::{ItemId, Project, Session, media};
-use effectcraft_project::{GroupKind, ItemKind};
+use effectcraft_project::{GroupKind, ItemKind, LayerSource};
+use effectcraft_render::audio::audible;
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -73,6 +75,32 @@ fn missing(effect: &str) -> String {
     message
 }
 
+/// An offline file whose sound belongs to the mix of `ids`. The mix reads the original even
+/// while a proxy supplies its picture, and an offline original would play as silence.
+fn offline_sound<'a>(project: &'a Project, ids: &[ItemId]) -> Option<&'a str> {
+    let mut seen: HashSet<ItemId> = ids.iter().copied().collect();
+    let mut comps = ids.to_vec();
+    while let Some(comp) = comps.pop().and_then(|id| project.comp(id)) {
+        // The layers `mix_comp` hears.
+        let solo = comp.layers.iter().any(|l| l.switches.solo && audible(project, l));
+        for layer in comp.layers.iter().filter(|l| audible(project, l) && (!solo || l.switches.solo)) {
+            match layer.source {
+                LayerSource::Comp { item } if project.comp(item).is_some() && seen.insert(item) => comps.push(item),
+                LayerSource::Footage { item } => {
+                    if let Some(ItemKind::Footage(f)) = project.item(item).map(|i| &i.kind)
+                        && f.has_audio
+                        && f.missing
+                    {
+                        return Some(&f.path);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn load(mut project: Project, ids: &[ItemId], path: &Path) -> Result<Session, String> {
     let document = path.to_str().ok_or("invalid EffectCraft project path")?;
     let mut session = effectcraft_host::render_session();
@@ -102,6 +130,9 @@ pub(super) fn load(mut project: Project, ids: &[ItemId], path: &Path) -> Result<
                 }
             }
         }
+    }
+    if let Some(path) = offline_sound(&project, ids) {
+        return Err(format!("Missing EffectCraft footage with audio: {path}"));
     }
     session.footage_cap = Some(usize::try_from(effectcraft_engine::prefs::HEADLESS_MEDIA_CACHE).unwrap_or(usize::MAX));
     session.apply_cache_budgets();
@@ -147,6 +178,27 @@ mod tests {
         Ok((p, id))
     }
 
+    /// An enabled proxy stands in for the picture of an offline original, never for its sound.
+    /// Runs in the child process of `approved_desktop_snapshot`, on its own profile.
+    fn proxies_replace_only_the_picture(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let original = |has_audio, missing| effectcraft_project::Footage { has_audio, missing, ..crate::test_plate("offline.mov") };
+        let (path, id) = crate::proxied_project(dir, original(false, true))?;
+        let mut silent = Footage::open_trusted(&path, id, &std::fs::read(&path)?)?;
+        assert!(!silent.has_audio());
+        crate::assert_proxy_picture(&silent.render_cpu(Tick::ZERO)?);
+        crate::proxied_project(dir, original(true, true))?;
+        let saved = std::fs::read(&path)?;
+        let error = validate_trusted_selection(&path, &[id], &saved).expect_err("offline sound was dropped");
+        assert!(error.contains("offline.mov"), "{error}");
+        assert!(Footage::open_trusted(&path, id, &saved).is_err());
+        // Not yet marked offline in the saved project: reading the sound fails.
+        crate::proxied_project(dir, original(true, false))?;
+        let source = Footage::open_trusted(&path, id, &std::fs::read(&path)?)?;
+        assert!(source.has_audio());
+        assert!(source.audio(Tick::ZERO, 1024, 48_000).is_err());
+        Ok(())
+    }
+
     #[test]
     fn approved_desktop_snapshot() -> Result<(), Box<dyn std::error::Error>> {
         // Never start the developer's installed helpers or load their plug-ins.
@@ -182,6 +234,7 @@ mod tests {
         assert!(Footage::open_trusted(&path, id, &approved).is_err());
         assert!(validate_trusted_selection(&path, &[id], &approved).is_err());
 
+        proxies_replace_only_the_picture(temp.path())?;
         for (name, expected_error) in [("org.test.broken", "test helper unavailable"), ("org.test.padding", "failed padding")] {
             let manifest = serde_json::from_value(json!({"id":name,"api":1,"name":"Broken","category":"Test"}))?;
             let spec = register_plugin(Arc::new(Broken(manifest)))?;

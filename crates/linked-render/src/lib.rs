@@ -486,6 +486,39 @@ impl Composition {
 }
 
 #[cfg(test)]
+fn test_plate(path: &str) -> effectcraft_project::Footage {
+    effectcraft_project::Footage { path: path.into(), has_video: true, width: 32, height: 24, ..Default::default() }
+}
+
+/// Save `proxied.ecproj` in `dir`: one composition of `original` with an enabled green proxy.
+#[cfg(test)]
+fn proxied_project(dir: &Path, original: effectcraft_project::Footage) -> Result<(PathBuf, ItemId), Box<dyn std::error::Error>> {
+    use effectcraft_color::{ColorSpace, Label};
+    use effectcraft_project::{BitDepth, Comp, ItemKind, Proxy, build};
+    std::fs::write(dir.join("proxy.png"), effectcraft_automation::encode_png(32, 24, [0, 255, 0, 255].repeat(32 * 24), 0)?)?;
+    let mut project = Project::default();
+    project.settings.bit_depth = BitDepth::Bpc32;
+    project.settings.working_space = Some(ColorSpace::Srgb);
+    let item = project.add_item("Plate", Label::Red, None, ItemKind::Footage(original));
+    project.item_mut(item).ok_or("missing plate")?.proxy = Some(Box::new(Proxy { footage: test_plate("proxy.png"), enabled: true }));
+    let mut comp = Comp::new(32, 24, effectcraft_time::FrameRate::FPS_30, Tick::from_seconds_f64(1.));
+    let layer = build::layer(&mut project, &comp, "Plate", LayerSource::Footage { item }, (32, 24), None);
+    comp.layers.push(layer);
+    let id = project.add_item("Shot", Label::Red, None, ItemKind::Comp(comp.into()));
+    let path = dir.join("proxied.ecproj");
+    std::fs::write(&path, project.to_json())?;
+    Ok((path, id))
+}
+
+/// The frame has the size of [`proxied_project`]'s composition and shows its opaque green proxy.
+#[cfg(test)]
+fn assert_proxy_picture(rgba: &[f32]) {
+    assert_eq!(rgba.len(), 32 * 24 * 4);
+    let pixel = &rgba[(12 * 32 + 16) * 4..][..4];
+    assert!(pixel.iter().zip([0., 1., 0., 1.]).all(|(a, b)| (a - b).abs() < 1e-3), "{pixel:?}");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use effectcraft_color::Label;
@@ -570,6 +603,54 @@ mod tests {
         assert!(next.render_into(Tick(-1), 1, &image).is_err());
         drop(next);
         assert!(host.idle.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_enabled_proxy_draws_the_frame_of_an_offline_silent_original() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let (path, id) = proxied_project(temp.path(), test_plate("offline.mov"))?;
+        assert_proxy_picture(&Footage::open(&path, id)?.render_cpu(Tick::ZERO)?);
+
+        let gpu = match Gpu::try_headless() {
+            Ok(gpu) => gpu,
+            Err(error) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").as_deref() == Ok("1") => return Err(error.into()),
+            Err(_) => return Ok(()),
+        };
+        let buffer = |usage| gpu.device().create_buffer(&wgpu::BufferDescriptor { label: None, size: 32 * 24 * 16, usage, mapped_at_creation: false });
+        let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let mut linked = Composition {
+            path: path.clone(),
+            selected: Some(id),
+            revision: 1,
+            pinned: false,
+            restore_upload_budget: None,
+            scene: Scene::load(&path, Some(id), &gpu.device().limits())?,
+            gpu: gpu.clone(),
+            cache: None,
+        };
+        linked.render_into(Tick::ZERO, 1, &output)?;
+        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&output, 0, &read, 0, 32 * 24 * 16);
+        gpu.context().queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |mapped| mapped.expect("map"));
+        gpu.device().poll(wgpu::PollType::wait_indefinitely())?;
+        let bytes = read.slice(..).get_mapped_range()?.to_vec();
+        let rgba: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        assert_proxy_picture(&rgba);
+        Ok(())
+    }
+
+    #[test]
+    fn an_offline_original_with_audio_is_refused_despite_its_proxy() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        for missing in [false, true] {
+            let original = effectcraft_project::Footage { has_audio: true, missing, ..test_plate("offline.mov") };
+            let (path, id) = proxied_project(temp.path(), original)?;
+            assert!(Scene::load(&path, Some(id), &wgpu::Limits::default()).is_err(), "missing={missing}");
+            assert!(Footage::open(&path, id).is_err(), "missing={missing}");
+        }
         Ok(())
     }
 
