@@ -194,12 +194,14 @@ fn skip_string(c: &[char], mut i: usize) -> usize {
 /// for a comment or a `.`: a `/*` in a string (`routes["/*"]./*c*/default`) is never taken for one.
 #[derive(Default)]
 struct Code {
-    /// The last character of code (not white space, not in a comment) and its index; a string,
-    /// a template or a regex counts as one character (`"`, `` ` ``, `/`).
+    /// The last character of code (not white space, not in a comment) and its index; a string or a
+    /// regex counts as one `"`, a template as one `` ` ``, so a `/` here is a division.
     last: Option<(char, usize)>,
     /// When `last` ends a name: where the name starts and whether it is a member's name (`a.x`,
     /// `a?.x`, `this.#x`; not after `...`).
     word: Option<(usize, bool)>,
+    /// Whether the word before that name is a loop's `for` (`for await (`).
+    after_for: bool,
     /// Whether what came before that name ends a value (`x`, `o.default`, `)`), for a loop's `of`.
     before_ends_value: bool,
     /// For each open `(`, whether it opens a control header (`if (`), and whether the last one
@@ -213,10 +215,10 @@ impl Code {
     fn note(&mut self, c: &[char], ch: char, i: usize) {
         match ch {
             '(' => {
-                let header = self
-                    .last
-                    .zip(self.word)
-                    .is_some_and(|((_, at), (start, member))| !member && HEADER_KW.iter().any(|k| c[start..=at].iter().copied().eq(k.chars())));
+                let header = self.last.zip(self.word).is_some_and(|((_, at), (start, member))| {
+                    let is = |k: &str| c[start..=at].iter().copied().eq(k.chars());
+                    !member && (HEADER_KW.iter().any(|k| is(k)) || (self.after_for && is("await")))
+                });
                 self.parens.push(header);
             }
             ')' => self.header_closed = self.parens.pop().unwrap_or(false),
@@ -231,6 +233,7 @@ impl Code {
                     (Some((p, _)), None) => matches!(p, ')' | ']' | '}' | '"' | '\'' | '`'),
                     (None, _) => false,
                 };
+                self.after_for = self.last.zip(self.word).is_some_and(|((_, at), (start, m))| !m && c[start..=at] == ['f', 'o', 'r']);
                 self.word = Some((i, member));
             }
         } else {
@@ -245,12 +248,12 @@ impl Code {
     /// however commented (`o./*c*/typeof / 2`), no.
     fn regex_may_start(&self, c: &[char]) -> bool {
         let Some((p, at)) = self.last else { return true };
-        if "(,=:[!&|?{;<>~^%*".contains(p) {
+        if "(,=:[!&|?{;<>~^%*/".contains(p) {
             return true;
         }
         if p == '+' || p == '-' {
-            // `a++ / 2` divides.
-            return !at.checked_sub(1).is_some_and(|k| c[k] == p);
+            // `a++ / 2` divides; the last `+` of `a+++/re/` is an operator of its own.
+            return c[..=at].iter().rev().take_while(|x| **x == p).count() % 2 == 1;
         }
         if p == ')' {
             return self.header_closed;
@@ -276,12 +279,22 @@ fn is_operand_keyword(word: &[char]) -> bool {
     DELIM_KW.iter().chain(PREFIX_KW).any(|k| word.iter().copied().eq(k.chars()))
 }
 
+/// Where the last `*/` in `c` is, or 0. Looked up once per text, so many unclosed `/*` cost one scan.
+fn last_comment_close(c: &[char]) -> usize {
+    c.windows(2).rposition(|w| w == ['*', '/']).unwrap_or(0)
+}
+
 /// For a `/` at `i` in the code of a template's `${…}`: the index after the comment or the regular
 /// expression literal that starts there, or `None` when it is a division. `code` is what that code
 /// held before it. A `/` after something that ends a value is a division; after something that
 /// cannot is the start of a regex, whose `/` or `*` inside (`/\//`, `/[/*]/`) starts no comment.
-fn skip_slash(c: &[char], i: usize, code: &Code) -> Option<usize> {
+///
+/// `last_close` is [`last_comment_close`]'s: a `/*` that nothing closes is no comment, which would
+/// be a syntax error, but part of a regex whose start was not recognized (after a block, `/[/*]/`
+/// looks the same as after an object). Its characters are read one by one, so it hides no code.
+fn skip_slash(c: &[char], i: usize, code: &Code, last_close: usize) -> Option<usize> {
     match c.get(i + 1) {
+        Some('*') if last_close < i + 2 => None,
         Some('*') => {
             let mut k = i + 2;
             while k < c.len() && !(c[k] == '*' && c.get(k + 1) == Some(&'/')) {
@@ -306,7 +319,7 @@ fn skip_slash(c: &[char], i: usize, code: &Code) -> Option<usize> {
 /// check): one entry per open template with the brace depth of its current substitution (0 while
 /// in its text, where nothing is code: `` `${`http://x`}` `` has no comment) and what the code
 /// of that substitution held last.
-fn skip_template(c: &[char], mut i: usize) -> usize {
+fn skip_template(c: &[char], mut i: usize, last_close: usize) -> usize {
     i += 1;
     let mut stack: Vec<(usize, Code)> = vec![(0, Code::default())];
     while i < c.len() {
@@ -334,9 +347,9 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
             }
             // A brace in a comment or a regex closes nothing.
             '/' if depth > 0 => {
-                if let Some(end) = skip_slash(c, i, &stack[top].1) {
+                if let Some(end) = skip_slash(c, i, &stack[top].1, last_close) {
                     if !matches!(c.get(i + 1), Some('*' | '/')) {
-                        stack[top].1.note(c, '/', i);
+                        stack[top].1.note(c, '"', i);
                     }
                     i = end;
                     continue;
@@ -347,7 +360,7 @@ fn skip_template(c: &[char], mut i: usize) -> usize {
         // What the code of the template now open (after a nested one closed, the outer one) last
         // held. Its text is no code, and a new substitution starts afresh.
         if let Some(&ch) = c.get(i)
-            && !ch.is_whitespace()
+            && !is_space(ch)
             && let Some((d, t)) = stack.last_mut()
             && *d > 0
         {
@@ -426,14 +439,14 @@ fn punct_len(c: &[char], i: usize) -> usize {
 
 fn tokenize(src: &str) -> (Vec<Tok>, String) {
     let c: Vec<char> = src.chars().collect();
-    let (toks, ws, _) = lex(&c, 0, false);
+    let (toks, ws, _) = lex(&c, 0, false, last_comment_close(&c));
     (toks, ws)
 }
 
 /// The tokens of `c` from `i`, and the white space after the last. With `to_close`, it stops at
 /// the first `}` that closes no `{` of its own (the end of a template's `${…}`) and gives its
 /// index too.
-fn lex(c: &[char], mut i: usize, to_close: bool) -> (Vec<Tok>, String, Option<usize>) {
+fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize) -> (Vec<Tok>, String, Option<usize>) {
     let mut out: Vec<Tok> = Vec::new();
     let mut ws = String::new();
     let mut depth = 0usize;
@@ -468,7 +481,7 @@ fn lex(c: &[char], mut i: usize, to_close: bool) -> (Vec<Tok>, String, Option<us
             i = skip_string(c, i);
             Kind::Str
         } else if ch == '`' {
-            i = skip_template(c, i);
+            i = skip_template(c, i, last_close);
             Kind::Template
         } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             i = skip_number(c, i);
@@ -930,6 +943,7 @@ fn inner_depth(text: &str) -> usize {
 /// The code of a template literal's `${…}` substitutions (the outermost ones).
 fn substitutions(template: &str) -> Vec<String> {
     let c: Vec<char> = template.chars().collect();
+    let last_close = last_comment_close(&c);
     let mut out = vec![];
     let mut i = 1;
     while i < c.len() {
@@ -951,14 +965,14 @@ fn substitutions(template: &str) -> Vec<String> {
                         }
                         '`' => {
                             code.note(&c, '`', j);
-                            j = skip_template(&c, j);
+                            j = skip_template(&c, j, last_close);
                             continue;
                         }
                         // A brace in a comment or a regex closes nothing.
                         '/' => {
-                            if let Some(end) = skip_slash(&c, j, &code) {
+                            if let Some(end) = skip_slash(&c, j, &code, last_close) {
                                 if !matches!(c.get(j + 1), Some('*' | '/')) {
-                                    code.note(&c, '/', j);
+                                    code.note(&c, '"', j);
                                 }
                                 j = end;
                                 continue;
@@ -972,7 +986,7 @@ fn substitutions(template: &str) -> Vec<String> {
                         }
                         _ => {}
                     }
-                    if !c[j].is_whitespace() {
+                    if !is_space(c[j]) {
                         code.note(&c, c[j], j);
                     }
                     j += 1;
@@ -1234,6 +1248,7 @@ fn template_written(t: &Tok, names: &mut Names) {
         return;
     }
     let c: Vec<char> = t.text.chars().collect();
+    let last_close = last_comment_close(&c);
     let mut i = 1;
     while i < c.len() {
         match c[i] {
@@ -1244,7 +1259,7 @@ fn template_written(t: &Tok, names: &mut Names) {
             }
             '$' if c.get(i + 1) == Some(&'{') => {
                 let start = i + 2;
-                match lex(&c, start, true) {
+                match lex(&c, start, true, last_close) {
                     (toks, _, Some(end)) if certain_end(&toks, &c[start..end]) => {
                         collect_written(&build(toks), names);
                         i = end + 1;
@@ -1497,6 +1512,35 @@ mod tests {
             let t = format!("`${{{value} / b}} ${{c / d}}`");
             assert_eq!(substitutions(&t), [format!("{value} / b"), "c / d".to_string()], "{t}");
         }
+    }
+
+    /// More places where a `/` in a `${…}` starts a regex, and where it divides.
+    #[test]
+    fn a_slash_in_a_substitution_is_read_by_what_comes_before_it() {
+        for code in [
+            "(async () => { for await (x of y) /[/*]/.test(s); })()",
+            "8 / /[/*]/.test(s)",
+            "a+++/[/*]/.source",
+            "typeof\u{feff}/[/*]/",
+            // Nothing tells the end of a block from an object's: the `/*` that nothing closes does.
+            "(() => { if (a) {} /[/*]/; })()",
+        ] {
+            let t = format!("`${{{code}}}`");
+            assert_eq!(n(&rewrite(&format!("{t}; a + b"))), n(&format!("{t}; __add(a,  b)")), "{t}");
+            assert_eq!(substitutions(&t), [code], "{t}");
+        }
+        for value in ["/a/", "/a/g", "a++", "a--", "({})"] {
+            let t = format!("`${{{value} / b}} ${{c / d}}`");
+            assert_eq!(substitutions(&t), [format!("{value} / b"), "c / d".to_string()], "{t}");
+        }
+    }
+
+    /// A `/*` that nothing closes is looked for once, not once per `/*`.
+    #[test]
+    fn many_unclosed_comment_marks_scan_quickly() {
+        let start = std::time::Instant::now();
+        written_names(&"`${a] /*}`;".repeat(100_000));
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     /// `for await (length of …)` writes its target like any other loop.
