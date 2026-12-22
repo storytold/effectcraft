@@ -32,6 +32,9 @@ use effectcraft_render::color::Pipe;
 use effectcraft_time::{FrameRate, Tick};
 
 pub(crate) mod legacy;
+mod precomps;
+
+pub use precomps::Precomps;
 
 /// The version of the text, its first word: a later change to what it writes bumps it.
 const VERSION: &str = "frames/1";
@@ -44,7 +47,11 @@ const MAX_DEPTH: usize = 32;
 const MAX_NESTING: usize = 32;
 
 fn fnv(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv_on(0xcbf2_9ce4_8422_2325, s)
+}
+
+/// The hash of a text that goes on with `s`, `h` being that of what is before it.
+fn fnv_on(mut h: u64, s: &str) -> u64 {
     for b in s.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
@@ -139,11 +146,11 @@ const ANALYSIS_VERSION: &str = "analysis/1";
 /// precomp's contents (#3535), blurred as `comp`'s Enable Motion Blur switch says. The instance's
 /// own settings and the effects below it are not part of it.
 pub(crate) fn analysis_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
-    analysis_key_of(signature(p, comp, layer), p, comp, layer, uid)
+    analysis_key_of(signature(p, comp, layer), p, comp, layer, uid, &mut Precomps::default())
 }
 
 /// An [`analysis_key`] from a [`signature`] (today's, or the previous representation's).
-fn analysis_key_of(signature: String, p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
+fn analysis_key_of(signature: String, p: &Project, comp: ItemId, layer: &Layer, uid: Uid, precomps: &mut Precomps) -> String {
     let mut t = Text::new();
     t.word(ANALYSIS_VERSION);
     t.word(&signature);
@@ -153,8 +160,13 @@ fn analysis_key_of(signature: String, p: &Project, comp: ItemId, layer: &Layer, 
     }
     // While it is off the renderer skips the whole effect stack: the effects above draw nothing.
     t.inputs_above(layer, uid, layer.switches.effects);
-    t.precomp(p, comp, layer);
-    hex(&t.0)
+    let LayerSource::Comp { item } = layer.source else { return hex(&t.0) };
+    // A precomp's contents: its Essential Properties (they set values inside it) and what its comp draws.
+    if let Some(e) = layer.props.group(essential::GROUP) {
+        t.word("essential");
+        t.group(e, 0);
+    }
+    format!("{:016x}", precomps.hash_with(fnv(&t.0), p, comp, item))
 }
 
 /// Whether `saved`, the key saved with the analysis of instance `uid` of `layer` in `after`, is
@@ -173,26 +185,28 @@ fn analysis_key_of(signature: String, p: &Project, comp: ItemId, layer: &Layer, 
 /// are the ones they were (judged as it stands for a layer or instance new in `after`), and
 /// only for the frames [`previous_signature`] can still take it for.
 pub(crate) fn analysis_key_matches(
-    before: &Project,
-    after: &Project,
+    (before, after): (&Project, &Project),
     comp: ItemId,
     layer: &Layer,
     uid: Uid,
     saved: &str,
     key: impl Fn(String) -> String,
+    precomps: &mut Precomps,
 ) -> bool {
-    let now = analysis_key(after, comp, layer, uid);
+    let now = analysis_key_of(signature(after, comp, layer), after, comp, layer, uid, precomps);
     if key(now.clone()) == saved {
         return true;
     }
     let old = before.comp(comp).and_then(|c| c.layer(layer.id)).filter(|l| l.props.find_group(uid).is_some());
     let earlier = match old {
-        Some(old) => key_matches(before, comp, old, saved, |s, _| key(s)) && analysis_key(before, comp, old, uid) == now,
+        Some(old) => {
+            key_matches(before, comp, old, saved, |s, _| key(s)) && analysis_key_of(signature(before, comp, old), before, comp, old, uid, precomps) == now
+        }
         None => key_matches(after, comp, layer, saved, |s, _| key(s)),
     };
     earlier
         || (old.is_none_or(|old| media_entries(before, old) == media_entries(after, layer))
-            && previous_signature(after, comp, layer).is_some_and(|s| key(analysis_key_of(s, after, comp, layer, uid)) == saved))
+            && previous_signature(after, comp, layer).is_some_and(|s| key(analysis_key_of(s, after, comp, layer, uid, precomps)) == saved))
 }
 
 /// Whether `saved`, a key saved with an analysis of `layer`, is for the layer's current frames.
@@ -692,20 +706,14 @@ impl Text {
         }
     }
 
-    /// A precomp layer's contents: its Essential Properties (they set values inside it) and what
-    /// its comp draws, nested precomps included.
-    fn precomp(&mut self, p: &Project, comp: ItemId, layer: &Layer) {
-        let LayerSource::Comp { item } = layer.source else { return };
-        if let Some(e) = layer.props.group(essential::GROUP) {
-            self.word("essential");
-            self.group(e, 0);
-        }
-        // An analysis renders with Switches Affect Nested Comps on, whatever the preference
-        // (`offload::analysis_opts`): this comp's switch decides at every depth.
-        let blur = p.comp(comp).is_some_and(|c| c.enable_motion_blur);
+    /// What comp `item` draws in a precomp layer of comp `host`, nested precomps included. Returns the
+    /// comps written. What else this comes to read of the project, [`Precomps`] has to compare.
+    fn precomp_contents(&mut self, p: &Project, host: ItemId, item: ItemId, blur: bool) -> HashSet<ItemId> {
         // A precomp never draws the comp it is in.
-        let mut seen = HashSet::from([comp]);
+        let mut seen = HashSet::from([host]);
         self.comp_contents(p, item, blur, 0, &mut seen);
+        seen.remove(&host);
+        seen
     }
 
     /// What comp `id` draws. Each comp is written once per key, where it is first reached; a
@@ -1354,7 +1362,7 @@ mod tests {
         // The key the previous release saved: today's text, from the signature without the override.
         let previous = {
             let l = layer(&s);
-            analysis_key_of(previous_signature(&s.project, outer, &l).unwrap(), &s.project, outer, &l, uid)
+            analysis_key_of(previous_signature(&s.project, outer, &l).unwrap(), &s.project, outer, &l, uid, &mut Precomps::default())
         };
         assert_ne!(previous, analysis_key(&s.project, outer, &layer(&s), uid));
         let analysed = |s: &crate::Session| matches!(&layer(s).props.find_group(uid).unwrap().prop(ANALYSIS).unwrap().value, Value::Str(a) if !a.is_empty());
@@ -1376,7 +1384,7 @@ mod tests {
         s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
         let previous = {
             let l = layer(&s);
-            analysis_key_of(previous_signature(&s.project, outer, &l).unwrap(), &s.project, outer, &l, uid)
+            analysis_key_of(previous_signature(&s.project, outer, &l).unwrap(), &s.project, outer, &l, uid, &mut Precomps::default())
         };
         analyse(&mut s, &previous);
         let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };

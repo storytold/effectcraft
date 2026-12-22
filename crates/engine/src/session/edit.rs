@@ -65,13 +65,14 @@ impl Session {
         // Every template instance has an identity, so a caller can tell when its instance is gone.
         effectcraft_project::essential::assign_instance_ids(&mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
-        for w in warp::invalidate(&before, &mut p) {
+        self.precomp_keys.next_edit();
+        for w in warp::invalidate(&before, &mut p, &mut self.precomp_keys) {
             if !self.warp_pending.contains(&w) {
                 self.warp_pending.push(w);
             }
         }
         // So are 3D Camera Tracker tracks (and solves made with other settings).
-        for w in camera_track::invalidate(&before, &mut p) {
+        for w in camera_track::invalidate(&before, &mut p, &mut self.precomp_keys) {
             if !self.camera_pending.contains(&w) {
                 self.camera_pending.push(w);
             }
@@ -305,6 +306,7 @@ impl Session {
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();
+        self.precomp_keys = Default::default();
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
