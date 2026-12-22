@@ -533,43 +533,53 @@ fn chain(items: &[Item], i: usize) -> Option<(Piece, usize)> {
 /// conditional around it (`a ? x += 1 : y`) or a line on which a new statement starts.
 fn assignment_end(items: &[Item], i: usize) -> usize {
     let mut j = i;
-    let mut conditionals = 0usize;
+    // The open `? :`, and the functions and classes whose `{ … }` comes yet.
+    let (mut conditionals, mut bodies) = (0usize, 0usize);
     while let Some(it) = items.get(j) {
         let outer_colon = it.is(":") && conditionals == 0;
-        if it.is(";") || it.is(",") || outer_colon || (j > i && starts_new_line_statement(items, j)) {
+        let brace = it.group() == Some("{");
+        if it.is(";") || it.is(",") || outer_colon || (j > i && !(brace && bodies > 0) && starts_new_line_statement(items, j)) {
             break;
         }
         if it.is("?") {
             conditionals += 1;
         } else if it.is(":") {
             conditionals -= 1;
+        } else if brace {
+            bodies = bodies.saturating_sub(1);
+        } else if it.tok().is_some_and(|t| t.is_kw(&["function", "class"])) && !names_a_member(items, j) {
+            bodies += 1;
         }
         j += 1;
     }
     j
 }
 
-/// Does the item at `j` start a statement because it is on a new line (automatic semicolon
-/// insertion)? Only when a value ends before the line break and the item cannot continue it: an
-/// operator, a `.`, a `(` or a `[` does, as does the body of a function whose `{` has its own line.
+/// Does the item at `j` of a right-hand side start a statement because it is on a new line
+/// (automatic semicolon insertion)? Only when a value ends before the line break and the item
+/// cannot continue it: an operator, a `.`, a `(` or a `[` does. After a `yield` every line break
+/// ends the statement. (`of` is a name here: a loop's comes in no assignment.)
 fn starts_new_line_statement(items: &[Item], j: usize) -> bool {
     let (Some(it), Some(prev)) = (items.get(j), j.checked_sub(1)) else { return false };
     if !it.nl() {
         return false;
     }
-    let member = prev.checked_sub(1).is_some_and(|k| items[k].is(".") || items[k].is("?.") || items[k].is("#"));
-    let value = items[prev].tok().is_none_or(|t| ends_value(t) || (member && t.kind == Kind::Ident));
-    value
-        && match it {
-            Item::Tok(t) => starts_statement(t),
-            Item::Group { open, .. } => open.is("{") && !ends_function_header(&items[..j]),
-        }
+    let (value, yields) = match items[prev].tok() {
+        Some(t) if t.kind == Kind::Ident && names_a_member(items, prev) => (true, false),
+        Some(t) => (ends_value(t) || t.is_kw(&["of"]), t.is_kw(&["yield"])),
+        None => (true, false),
+    };
+    yields
+        || (value
+            && match it {
+                Item::Tok(t) => starts_statement(t) || t.is_kw(&["of"]),
+                Item::Group { open, .. } => open.is("{"),
+            })
 }
 
-/// Do these items end with `function [*] [name] (args)`?
-fn ends_function_header(items: &[Item]) -> bool {
-    let Some((args, before)) = items.split_last() else { return false };
-    args.group() == Some("(") && before.iter().rev().take_while(|x| x.is("*") || x.tok().is_some_and(|t| t.kind == Kind::Ident)).any(is_function)
+/// Is the item at `j` a member's name (`a.x`, `a?.x`, `this.#x`)?
+fn names_a_member(items: &[Item], j: usize) -> bool {
+    j.checked_sub(1).is_some_and(|k| items[k].is(".") || items[k].is("?.") || items[k].is("#"))
 }
 
 /// Rewrite a sequence of items. `stmts`: the sequence is a statement list (the whole expression
@@ -1013,15 +1023,21 @@ mod tests {
         assert_eq!(n(&rewrite("x += c\n ? a\n : b\ny")), n("x = __add(x, (c\n? a\n: b))\ny"));
         assert_eq!(n(&rewrite("x += typeof\n a")), n("x = __add(x, (typeof\n a))"));
         assert_eq!(n(&rewrite("x += function f(a)\n{ return a }(4)")), n("x = __add(x, (function f(a)\n{ return a }(4)))"));
+        assert_eq!(n(&rewrite("x += class C extends B\n{ m() {} }\ny")), n("x = __add(x, (class C extends B\n{ m() {} }))\ny"));
         // A conditional's `:` ends it, but not that of one inside.
         assert_eq!(n(&rewrite("c ? x += 5 : x -= 5")), n("c ? x = __add(x, (5)) : x = __sub(x, (5))"));
         assert_eq!(n(&rewrite("c ? x += d ? 1 : 2 : y")), n("c ? x = __add(x, (d ? 1 : 2)) : y"));
         // A new statement on the next line.
-        for next in ["y = 2", "++y", "if (a) y = 2", "else y = 2", "{ y = 2 }", "'s'", "!y"] {
+        for next in ["y = 2", "of = 2", "++y", "if (a) y = 2", "else y = 2", "{ y = 2 }", "'s'", "!y"] {
             assert_eq!(n(&rewrite(&format!("x += a\n{next}"))), n(&format!("x = __add(x, (a))\n{next}")), "{next}");
             assert_eq!(n(&rewrite(&format!("x += i++\n{next}"))), n(&format!("x = __add(x, (i++))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += of\n{next}"))), n(&format!("x = __add(x, (of))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += o.function()\n{next}"))), n(&format!("x = __add(x, (o.function()))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += class {{}}\n{next}"))), n(&format!("x = __add(x, (class {{}}))\n{next}")), "{next}");
             assert_eq!(n(&rewrite(&format!("x += o.in\n{next}"))), n(&format!("x = __add(x, (o.in))\n{next}")), "{next}");
         }
+        // Every line break ends a `yield`.
+        assert_eq!(n(&rewrite("function* g() { x += yield\n(2) }")), n("function* g() { x = __add(x, (yield))\n(2) }"));
     }
 
     #[test]
