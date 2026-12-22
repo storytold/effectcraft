@@ -401,7 +401,16 @@ impl EffectcraftApp {
         let ime = NativeIme::new(&shown.layout().floating, &self.live_dock.windows, &self.unpublished_viewports);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("effectcraft-dock-area"));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
-        let mut panels = EffectPanels { app: &mut *self, tokens: t, locks: Vec::new(), menu: None, bodies: Vec::new(), ime, focused_windows: Vec::new() };
+        let mut panels = EffectPanels {
+            app: &mut *self,
+            tokens: t,
+            locks: Vec::new(),
+            menu: None,
+            bodies: Vec::new(),
+            ime,
+            focused_windows: Vec::new(),
+            in_use: Vec::new(),
+        };
         let output = {
             let mut area = DockArea::new("Panels", Bind::given(Arc::clone(&shown)), &specs, &mut panels, dock_config());
             if let Some(panel) = maximized {
@@ -415,7 +424,8 @@ impl EffectcraftApp {
             }
             area.show(&mut child)
         };
-        let EffectPanels { locks, menu, bodies, ime, focused_windows, .. } = panels;
+        let EffectPanels { locks, menu, bodies, ime, focused_windows, in_use, .. } = panels;
+        self.dialog_state.missing_footage.panel_windows = in_use.into_iter().map(|(_, used)| used).max().unwrap_or_default();
         self.live_dock.specs = specs;
         let DockAreaOutput { actions, requested, events, focused, pressed, picked, error, float_space, windows, window_files, sources, .. } = output;
         self.dock_rects = bodies;
@@ -704,6 +714,8 @@ struct EffectPanels<'a> {
     ime: NativeIme,
     /// The native windows in which a widget had the keyboard after their last body.
     focused_windows: Vec<egui::ViewportId>,
+    /// What each native window was in the middle of after its last body.
+    in_use: Vec<(egui::ViewportId, panels::missing_footage::InUse)>,
 }
 
 impl DockPanels<PanelKind> for EffectPanels<'_> {
@@ -733,6 +745,8 @@ impl DockPanels<PanelKind> for EffectPanels<'_> {
             if crate::framework::widget_has_keyboard(ui.ctx()) {
                 self.focused_windows.push(viewport);
             }
+            self.in_use.retain(|(window, _)| *window != viewport);
+            self.in_use.push((viewport, panels::missing_footage::in_use(ui.ctx())));
         }
         // The body fills its frame; allocating it lets a floated panel keep its full size.
         ui.allocate_rect(rect, Sense::hover());

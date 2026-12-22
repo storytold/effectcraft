@@ -36,6 +36,38 @@ pub struct State {
     look: Option<Look>,
     /// The rows at a project epoch and revision: a long image sequence is not gone through on every frame.
     listed: Option<((u64, u64), Arc<[Row]>)>,
+    /// What the panels in OS windows of their own were in the middle of when the dock last drew them.
+    pub(crate) panel_windows: InUse,
+}
+
+/// What a window's user is in the middle of, which a dialog would cut off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InUse {
+    #[default]
+    No,
+    /// A text field has the keyboard.
+    Typing,
+    /// A menu, a popup list or a colour picker is open, a mouse button is down or was just released, or Escape was
+    /// just pressed.
+    Holding,
+}
+
+/// What the window of the running pass is in the middle of. Each OS window knows only its own input, focus and menus,
+/// so a panel in one of its own asks this in its pass.
+pub(crate) fn in_use(ctx: &egui::Context) -> InUse {
+    let popup = egui::Popup::is_any_open(ctx)
+        || crate::menu_keys::active(ctx)
+        || crate::widgets::popup_list_drawn(ctx)
+        || crate::color_picker::drawn(ctx)
+        || ctx.data(|d| d.get_temp::<super::OpenPanelMenu>(egui::Id::unique("panel-menu"))).is_some();
+    // An Escape that ended the typing or closed a menu would dismiss the window in the same pass.
+    if popup || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.key_pressed(egui::Key::Escape)) {
+        InUse::Holding
+    } else if ctx.text_edit_focused() {
+        InUse::Typing
+    } else {
+        InUse::No
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -85,11 +117,13 @@ fn rows(app: &mut EffectcraftApp) -> Arc<[Row]> {
 
 /// Open the window when it is due and nothing is in its way: its project's footage check or a search for the files
 /// still running, another dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its
-/// answer), a mouse button held down, whose drag a dialog would cut off, or text being typed, which a dialog would end
-/// half typed. A window whose project was replaced closes without a word.
+/// answer), or something its user is in the middle of ([`InUse`]) in the main window or in a panel's own OS window,
+/// which takes no input either while a dialog is up. A window whose project was replaced closes without a word.
 pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let seen = (app.session.script_ui.project_epoch, app.session.script_ui.opened_epoch);
     let state = &mut app.dialog_state.missing_footage;
+    // Taken: the dock draws no panel windows while Home is up.
+    let mut panel_windows = std::mem::take(&mut state.panel_windows);
     if state.seen != Some(seen) {
         // The same opening: the open project was only read again, so a dismissed window stays dismissed.
         state.due |= state.seen.is_none_or(|(_, opened)| opened != seen.1);
@@ -106,17 +140,23 @@ pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
         || super::precomp::modal_open(app)
         || app.file_dialogs.any()
         || app.session.tasks.iter().any(|t| t.kind == "footageCheck" || t.kind == "relink")
-        // The pass that ends the typing gets past this: no repaint is needed.
         || app.session.state.text_edit.is_some()
-        || ctx.text_edit_focused()
     {
         return;
     }
-    // An Escape that ended the typing would dismiss the window in the same pass.
-    if ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.key_pressed(egui::Key::Escape)) {
-        // The release or the key may be the last event for a while.
-        ctx.request_repaint();
-        return;
+    // A field left with the focus in a panel's window is not typed in once the main window has the keyboard.
+    if panel_windows == InUse::Typing && ctx.input(|i| i.viewport().focused == Some(true)) {
+        panel_windows = InUse::No;
+    }
+    match in_use(ctx).max(panel_windows) {
+        InUse::No => {}
+        // The pass that ends the typing gets past this: no repaint is needed.
+        InUse::Typing => return,
+        InUse::Holding => {
+            // The release, the key or the click that closed the menu may be the last event for a while.
+            ctx.request_repaint();
+            return;
+        }
     }
     if rows(app).is_empty() {
         app.dialog_state.missing_footage.due = false;

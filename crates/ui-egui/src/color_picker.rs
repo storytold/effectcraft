@@ -114,6 +114,11 @@ pub fn open_recently(ctx: &egui::Context) -> bool {
     pass.is_some_and(|p| p.saturating_add(1) >= ctx.cumulative_pass_nr())
 }
 
+/// Whether the running pass of this window drew a colour picker that stayed open.
+pub(crate) fn drawn(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(open_pass_id())) == Some(ctx.cumulative_pass_nr())
+}
+
 /// The armed eyedropper of a picker: the picker's popup id, the pass it was last drawn in, and the
 /// colour the viewer sampled for it, if one is waiting for the picker's next draw. It lives in the
 /// egui context, since the viewer that samples has no picker in hand.

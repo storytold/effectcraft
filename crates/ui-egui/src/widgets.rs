@@ -1209,6 +1209,12 @@ fn popup_list_pass_id() -> egui::Id {
     egui::Id::unique("popup-list-pass")
 }
 
+/// Whether the running pass of this window drew a [`popup_list`]. Windows count their passes apart, so
+/// [`any_menu_open`] is right only in the main window.
+pub(crate) fn popup_list_drawn(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(popup_list_pass_id())) == Some(ctx.cumulative_pass_nr())
+}
+
 /// Whether a menu, context menu or popup list is open, or the menu bar has the keyboard (as of
 /// the last frame): the app's keyboard shortcuts wait until it closes (#279).
 pub fn any_menu_open(ctx: &egui::Context) -> bool {

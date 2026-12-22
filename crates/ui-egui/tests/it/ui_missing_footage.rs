@@ -14,6 +14,8 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
+use crate::native_menu_text_keys::{Host, native_windows, to_window};
+
 /// Waits, off the interface thread, while `held` (30 s at most, so a failed test ends).
 fn wait_while(held: &AtomicBool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -576,4 +578,154 @@ fn a_find_relinks_a_path_on_another_computer() {
     h.run_steps(5);
     assert_eq!(missing(&h), 0, "the file was found");
     assert!(!showing(&h));
+}
+
+fn item(h: &Harness<'_, EffectcraftApp>, name: &str) -> u64 {
+    h.state().session.project.items.values().find(|i| i.name == name).unwrap().id.0
+}
+
+/// The check can end while a menu or a popup list is open: the window waits until it is closed, and the Escape that
+/// closes it does not dismiss the window as well.
+#[test]
+fn the_window_waits_for_an_open_menu_or_list() {
+    for (part, button) in [("", PointerButton::Secondary), (".label", PointerButton::Primary)] {
+        let (_dir, path) = unplugged();
+        let disk = Disk::new(true);
+        let mut h = open_on(&path, &disk);
+        let at = rect(&h, &format!("project.item.{}{part}", item(&h, "Main"))).center();
+        h.input_mut().events.push(Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+        let open = |h: &Harness<'_, EffectcraftApp>| effectcraft_ui_egui::widgets::any_menu_open(&h.ctx);
+        assert!(open(&h), "setup: {button:?} opens it");
+        disk.hold(false);
+        assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+        h.run_steps(5);
+        assert_eq!(missing(&h), 1);
+        assert!(!showing(&h), "no window over what {button:?} opened");
+        h.key_press(Key::Escape);
+        assert!(wait_for(&mut h, 10, showing), "closed: the window opens");
+        h.run_steps(5);
+        assert!(showing(&h) && !open(&h), "and the Escape did not dismiss it");
+    }
+}
+
+/// The same for a colour picker, whose colour an Escape meant for the window would take back.
+#[test]
+fn the_window_waits_for_an_open_colour_picker() {
+    use effectcraft_engine::project::LayerId;
+    let (_dir, path) = unplugged_with(|s, _| {
+        let layer = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#40b080"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("effect.apply", json!({"layer": layer, "effect": "Multi-Tone Tint"})).unwrap();
+    });
+    let disk = Disk::new(true);
+    let mut h = open_on(&path, &disk);
+    let (layer, uid) = {
+        let comp = h.state().session.active_comp().unwrap();
+        let layer = comp.layers.iter().find(|l| l.name == "Plate").unwrap();
+        let mut found = None;
+        layer.props.walk("", &mut |_, p| {
+            if p.match_id == "midtones" {
+                found = Some(p.uid);
+            }
+        });
+        (layer.id.0, found.unwrap())
+    };
+    let colour =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find(uid).unwrap().value.as_color();
+    h.state_mut().session.state.selected_layers = vec![LayerId(layer)];
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::EffectControls);
+    h.state_mut().toggle_maximize(effectcraft_ui_egui::dock::PanelKind::EffectControls);
+    h.run_steps(4);
+    let before = colour(&h);
+    click(&mut h, &format!("effectControls.prop.{uid}.value"));
+    let field = h.get_by_label("Color field").rect();
+    for pressed in [true, false] {
+        button(&mut h, field.left_top() + vec2(4.0, 4.0), pressed);
+    }
+    h.run_steps(3);
+    let picked = colour(&h);
+    assert_ne!(picked, before, "setup: the colour applies as it is picked");
+    disk.hold(false);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(5);
+    assert_eq!(missing(&h), 1);
+    assert!(!showing(&h), "no window over the picker");
+    let ok = h.get_by_label("OK").rect().center();
+    for pressed in [true, false] {
+        button(&mut h, ok, pressed);
+    }
+    assert!(wait_for(&mut h, 10, showing), "closed: the window opens");
+    assert_eq!(colour(&h), picked, "the picked colour is kept");
+}
+
+/// `path` opened with the Project panel in an OS window of its own, which has the keyboard.
+fn open_with_a_project_window(path: &str, disk: &Arc<Disk>) -> (Harness<'static, EffectcraftApp>, Host) {
+    let mut h = open_on(path, disk);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panelWindow", json!({"panel": "Project", "window": true})).unwrap();
+    let host = native_windows(&mut h);
+    (h, host)
+}
+
+fn press_in(h: &mut Harness<'_, EffectcraftApp>, host: &Host, pos: Pos2, pressed: bool) {
+    to_window(host, Event::PointerMoved(pos));
+    h.step();
+    to_window(host, Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    h.step();
+}
+
+/// A panel in an OS window of its own takes no input while a dialog is up: the window waits for the text typed, the
+/// button held and the list open there too.
+#[test]
+fn the_window_waits_for_what_is_done_in_a_panels_own_window() {
+    let (_dir, path) = unplugged();
+    let ended = |h: &mut Harness<'_, EffectcraftApp>, disk: &Arc<Disk>, what: &str| {
+        disk.hold(false);
+        assert!(wait_for(h, 10, checked), "setup: the footage check finished");
+        h.run_steps(5);
+        assert_eq!(missing(h), 1);
+        assert!(!showing(h), "no window while {what}");
+    };
+
+    let disk = Disk::new(true);
+    let (mut h, host) = open_with_a_project_window(&path, &disk);
+    let search = rect(&h, "project.search").center();
+    for pressed in [true, false] {
+        press_in(&mut h, &host, search, pressed);
+    }
+    to_window(&host, Event::Text("Back".into()));
+    h.run_steps(2);
+    ended(&mut h, &disk, "text is typed");
+    to_window(&host, Event::Text("ground".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().ui.project_search, "Background");
+    to_window(&host, Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    assert!(wait_for(&mut h, 10, showing), "typed: the window opens");
+
+    let disk = Disk::new(true);
+    let (mut h, host) = open_with_a_project_window(&path, &disk);
+    let row = rect(&h, &format!("project.item.{}", item(&h, "Main"))).center();
+    press_in(&mut h, &host, row, true);
+    ended(&mut h, &disk, "the button is down");
+    press_in(&mut h, &host, row, false);
+    assert!(wait_for(&mut h, 10, showing), "released: the window opens");
+
+    let disk = Disk::new(true);
+    let (mut h, host) = open_with_a_project_window(&path, &disk);
+    let label = rect(&h, &format!("project.item.{}.label", item(&h, "Main"))).center();
+    for pressed in [true, false] {
+        press_in(&mut h, &host, label, pressed);
+    }
+    h.run_steps(3);
+    ended(&mut h, &disk, "a list is open");
+    for pressed in [true, false] {
+        press_in(&mut h, &host, search, pressed);
+    }
+    to_window(&host, Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    assert!(wait_for(&mut h, 10, showing), "closed: the window opens");
 }
