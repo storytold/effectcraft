@@ -183,9 +183,13 @@ pub(crate) fn stand_in(app: &EffectcraftApp, ctx: &egui::Context, cid: effectcra
 /// After the main window's panels, once per pass of its own: a viewer not drawn since the last
 /// check (its panel closed or behind another tab, no comp open), in the main window or in a
 /// window of its own, has no side pane, so no layout position waits for a frame.
+/// A layer drag the viewer is not there to end is over once the button is up ([`end_layer_drag`]).
 pub(crate) fn upkeep(app: &EffectcraftApp, ctx: &egui::Context) {
     if !multiview::take_drawn(ctx) {
         app.frames.retain_panes(&[]);
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            end_layer_drag(ctx);
+        }
     }
 }
 
@@ -268,10 +272,35 @@ struct Vw<'a> {
     puppet_layers: Vec<(&'a Layer, super::puppet_tool::Overlay)>,
 }
 
+/// Forgets the layer drag still stored, if any, as the end of a drag does: X, Y and Z are shortcuts
+/// again ([`axis_keys_live`]) and the next drag is an undo step of its own.
+fn end_layer_drag(ctx: &egui::Context) {
+    let gid = egui::Id::unique("viewer-gesture");
+    if matches!(ctx.data(|d| d.get_temp::<Gesture>(gid)), Some(Gesture::Move { .. })) {
+        forget_drag(ctx, gid);
+    }
+}
+
+/// Removes the stored drag and what belongs to it, and moves on to the next drag's merge key.
+fn forget_drag(ctx: &egui::Context, gid: egui::Id) {
+    ctx.data_mut(|d| {
+        d.remove::<Gesture>(gid);
+        d.remove::<AxisWeights>(axis_weights_id());
+        let n: u64 = d.get_temp(egui::Id::unique("viewer-drag-n")).unwrap_or(0);
+        d.insert_temp(egui::Id::unique("viewer-drag-n"), n + 1);
+    });
+}
+
 /// Draws the viewer panel in `rect` for the active comp and handles its input.
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
+    // A layer drag still stored with the button up since an earlier frame is one whose release the
+    // viewer missed (egui tells a panel disabled behind a dialog of no drag's end). Asked of this
+    // window's own input: the viewer may be in a window of its own.
+    if ui.input(|i| !i.pointer.primary_down() && !i.pointer.primary_released()) {
+        end_layer_drag(&ctx);
+    }
     let Some(cid) = app.session.active_comp_id() else {
         empty_state(app, ui, rect);
         return;
@@ -2366,12 +2395,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                 _ => {}
             }
         }
-        ui.data_mut(|d| {
-            d.remove::<Gesture>(gid);
-            d.remove::<AxisWeights>(axis_weights_id());
-            let n: u64 = d.get_temp(egui::Id::unique("viewer-drag-n")).unwrap_or(0);
-            d.insert_temp(egui::Id::unique("viewer-drag-n"), n + 1);
-        });
+        forget_drag(ui.ctx(), gid);
     }
     v.vertex_hits = vertex_hits;
     v.pin_hits = pin_hits;

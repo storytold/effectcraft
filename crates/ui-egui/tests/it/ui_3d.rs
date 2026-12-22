@@ -1211,3 +1211,71 @@ fn shift_leaves_an_axis_key_an_axis_key() {
     let d = moved_from(&mut h, solid, &p0);
     assert!(d[0] > 5.0 && (d[0] - d[1]).abs() < 1e-3 * d[0] && d[2] == 0.0, "along the layer's own X: {d:?}");
 }
+
+/// Starts a drag of `layer` (the button stays down) and returns where the pointer is.
+fn start_layer_drag(h: &mut Harness<'_, EffectcraftApp>, layer: u64) -> egui::Pos2 {
+    let from = anchor(h, layer) + egui::vec2(-50.0, -50.0);
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    let to = from + egui::vec2(40.0, 25.0);
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.step();
+    }
+    to
+}
+
+fn release(h: &mut Harness<'_, EffectcraftApp>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+}
+
+/// Presses Z and lets it go: the tool it leaves.
+fn tool_after_z(h: &mut Harness<'_, EffectcraftApp>) -> Tool {
+    h.event(key_event(egui::Key::Z, true));
+    h.step();
+    h.event(key_event(egui::Key::Z, false));
+    h.step();
+    h.state().ui.tool
+}
+
+/// A dialog opened during a layer drag takes the button's release from the viewer. Once it is closed X,
+/// Y and Z are shortcuts again, and the next drag is an undo step of its own.
+#[test]
+fn after_a_drag_whose_release_a_dialog_took_the_axis_keys_are_shortcuts_again() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let p0 = transform(&mut h, solid, "position");
+    let to = start_layer_drag(&mut h, solid);
+    let p1 = transform(&mut h, solid, "position");
+    assert_ne!(p1, p0, "the drag runs");
+    h.state_mut().dialog = Some(effectcraft_ui_egui::Dialog::CompSettings);
+    h.step();
+    release(&mut h, to);
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    let from = anchor(&h, solid) + egui::vec2(-50.0, -50.0);
+    drag(&mut h, from, from + egui::vec2(40.0, 0.0));
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(transform(&mut h, solid, "position"), p1, "the next drag is its own undo step");
+
+    let to = start_layer_drag(&mut h, solid);
+    h.state_mut().dialog = Some(effectcraft_ui_egui::Dialog::CompSettings);
+    h.step();
+    release(&mut h, to);
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    assert_eq!(tool_after_z(&mut h), Tool::Zoom, "Z picks its tool");
+}
+
+/// The same when another panel is maximized during the drag, so the viewer is not drawn at all.
+#[test]
+fn after_a_drag_whose_viewer_was_hidden_the_axis_keys_are_shortcuts_again() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let to = start_layer_drag(&mut h, solid);
+    h.state_mut().ui.maximized = Some(effectcraft_ui_egui::dock::PanelKind::Timeline);
+    h.step();
+    release(&mut h, to);
+    assert_eq!(tool_after_z(&mut h), Tool::Zoom, "Z picks its tool with the viewer hidden");
+}
