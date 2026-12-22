@@ -76,19 +76,18 @@ impl MediaSource {
         let MediaSource::Film(s) = self else { return None };
         let info = s.info();
         let codec = codec_name(info.audio()?);
-        silent(&**s).then(|| format!("{}: its sound{codec} can't be played, so it stays silent", info.name))
+        undecodable(&**s, 0).then(|| format!("{}: its sound{codec} can't be played, so it stays silent", info.name))
     }
 }
 
-/// Reads the first sample of sound track `track` of `source`.
-fn first_sample(source: &dyn filmcraft_media::MediaSource, track: usize) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
-    let rate = source.info().audio_streams.get(track).map_or(0, |t| t.sample_rate);
-    source.audio_stream(track, 0, 1, rate)
-}
-
-/// Whether nothing decodes the first sound track of `source`.
-fn silent(source: &dyn filmcraft_media::MediaSource) -> bool {
-    matches!(first_sample(source, 0), Err(filmcraft_media::MediaError::Unsupported(_)))
+/// Whether nothing decodes sound track `track` of `source`. A reader looks for a decoder at the
+/// first packet it reads. At the end of the file that is the last one. At the start there is none
+/// yet if the sound starts late.
+fn undecodable(source: &dyn filmcraft_media::MediaSource, track: usize) -> bool {
+    let info = source.info();
+    let rate = info.audio_streams.get(track).map_or(0, |t| t.sample_rate);
+    let end = (info.duration.seconds() * f64::from(rate)) as i64;
+    matches!(source.audio_stream(track, end, 1, rate), Err(filmcraft_media::MediaError::Unsupported(_)))
 }
 
 /// The codec of `track` in brackets, or nothing when it isn't known.
@@ -147,10 +146,10 @@ fn film_fallback(source: filmcraft_media::SharedSource, note: Option<crate::craf
 /// first track, and would be silent (#5424).
 fn with_sound_that_plays(source: filmcraft_media::SharedSource) -> filmcraft_media::SharedSource {
     let tracks = source.info().audio_streams.len();
-    if tracks < 2 || !silent(&*source) {
+    if tracks < 2 || !undecodable(&*source, 0) {
         return source;
     }
-    let Some(played) = (1..tracks).find(|track| first_sample(&*source, *track).is_ok()) else { return source };
+    let Some(played) = (1..tracks).find(|track| !undecodable(&*source, *track)) else { return source };
     let mut info = source.info().clone();
     let [first, other] = [0, played].map(|track| info.audio_streams.get(track).map(codec_name).unwrap_or_default());
     crate::probe::note_left_out(format!("{}: its first sound track{first} can't be played, so sound track {}{other} plays instead", info.name, played + 1));

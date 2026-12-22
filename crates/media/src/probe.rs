@@ -681,17 +681,19 @@ fn averaged_rate(timescale: u32, durations: impl Iterator<Item = u32>) -> Option
 mod tests {
     use super::*;
 
-    /// A Matroska file with a sound track of each of these codecs.
-    fn sound_tracks(codecs: &[&str]) -> Arc<[u8]> {
+    /// A Matroska file with a sound track of each of these codecs, which starts at this time (ms).
+    fn sound_tracks(tracks: &[(&str, i64)]) -> Arc<[u8]> {
         use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
-        let track = |codec: &&str| {
+        let track = |(codec, _): &(&str, i64)| {
             let mut sound = TrackSpec::new(TrackKind::Audio, *codec);
             sound.audio = Some((48_000.0, 2, Some(16)));
             sound
         };
-        let mut mkv = MkvWriter::new(std::io::Cursor::new(Vec::new()), codecs.iter().map(track).collect(), MuxOptions::default()).unwrap();
-        for track in 0..codecs.len() {
-            mkv.write_frame(track, 0, true, &[0x40; 64], None).unwrap();
+        let mut mkv = MkvWriter::new(std::io::Cursor::new(Vec::new()), tracks.iter().map(track).collect(), MuxOptions::default()).unwrap();
+        let mut frames: Vec<(i64, usize)> = tracks.iter().enumerate().map(|(i, (_, start))| (*start, i)).collect();
+        frames.sort_unstable();
+        for (start, track) in frames {
+            mkv.write_frame(track, start * 1_000_000, true, &[0x40; 64], None).unwrap();
         }
         mkv.finish().unwrap().into_inner().into()
     }
@@ -699,25 +701,31 @@ mod tests {
     /// #1545: such a file plays silent, and only the log said why.
     #[test]
     fn a_file_whose_sound_nothing_decodes_says_so() {
-        let note = |codecs: &[&str]| probe_bytes_noting("clip.mka", sound_tracks(codecs)).unwrap().1;
-        assert_eq!(note(&["A_DTS"]).as_deref(), Some("clip.mka: its sound (DTS) can't be played, so it stays silent"));
+        let note = |tracks: &[(&str, i64)]| probe_bytes_noting("clip.mka", sound_tracks(tracks)).unwrap().1;
+        for tracks in [&[("A_DTS", 0)][..], &[("A_DTS", 500), ("A_DTS", 0)]] {
+            assert_eq!(note(tracks).as_deref(), Some("clip.mka: its sound (DTS) can't be played, so it stays silent"), "{tracks:?}");
+        }
         // (the first track is the one that plays; the second one brings the file to the same reader)
-        assert_eq!(note(&["A_PCM/INT/LIT", "A_DTS"]), None);
+        assert_eq!(note(&[("A_PCM/INT/LIT", 0), ("A_DTS", 0)]), None);
     }
 
     /// #5424: footage plays the first sound track, and was silent when nothing decodes that one.
     #[test]
     fn the_first_sound_track_that_can_be_decoded_plays() {
-        let bytes = sound_tracks(&["A_DTS", "A_TRUEHD", "A_PCM/INT/LIT"]);
-        let (footage, note) = probe_bytes_noting("clip.mka", bytes.clone()).unwrap();
-        assert_eq!(note.as_deref(), Some("clip.mka: its first sound track (DTS) can't be played, so sound track 3 (PCM 16-bit) plays instead"));
-        assert_eq!(footage.codec, "PCM 16-bit");
-        let pool = crate::MediaPool::new();
-        pool.add_bytes("clip.mka", bytes);
-        let sound = pool.audio_samples(&footage, Tick::ZERO, 8, 48_000);
-        assert!(sound.iter().all(|v| (v - 0.502).abs() < 0.001), "{sound:?}");
+        // (the first two start with the third one, or half a second after it)
+        for start in [0, 500] {
+            let bytes = sound_tracks(&[("A_DTS", start), ("A_TRUEHD", start), ("A_PCM/INT/LIT", 0)]);
+            let (footage, note) = probe_bytes_noting("clip.mka", bytes.clone()).unwrap();
+            assert_eq!(note.as_deref(), Some("clip.mka: its first sound track (DTS) can't be played, so sound track 3 (PCM 16-bit) plays instead"), "{start}");
+            assert_eq!(footage.codec, "PCM 16-bit");
+            let pool = crate::MediaPool::new();
+            pool.add_bytes("clip.mka", bytes);
+            let sound = pool.audio_samples(&footage, Tick::ZERO, 8, 48_000);
+            assert!(sound.iter().all(|v| (v - 0.502).abs() < 0.001), "{sound:?}");
+        }
         // A first track that plays stays the one that is heard.
-        assert_eq!(probe_bytes_noting("clip.mka", sound_tracks(&["A_PCM/INT/LIT", "A_PCM/INT/LIT", "A_DTS"])).unwrap().1, None);
+        let playing_first = sound_tracks(&[("A_PCM/INT/LIT", 0), ("A_PCM/INT/LIT", 0), ("A_DTS", 0)]);
+        assert_eq!(probe_bytes_noting("clip.mka", playing_first).unwrap().1, None);
     }
 
     /// #2592: an encoder-delayed H.264 track's edit list shows 75 frames at 25 fps (3 s at a
