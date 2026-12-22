@@ -579,6 +579,10 @@ struct Code {
     /// A `/` came right after a `}`: only a parser can tell for every case what that is, a labelled
     /// block or a function's body for one.
     unsure: bool,
+    /// A name is spelled with an escape (`\u006cayer`).
+    escaped_name: bool,
+    /// How often its comments say `layer`.
+    in_comments: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -625,6 +629,7 @@ impl Code {
     fn token(&mut self, rest: &str, c: char) -> usize {
         let comment = rest.starts_with("//") || rest.starts_with("/*");
         self.unsure |= c == '/' && !comment && self.text.trim_end().ends_with('}');
+        self.escaped_name |= c == '\\';
         let len = match rest.get(..2) {
             Some("//") => rest.find(LINE_ENDS).unwrap_or(rest.len()),
             Some("/*") => rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4),
@@ -632,6 +637,9 @@ impl Code {
             _ => 0,
         };
         if len > 0 {
+            if comment {
+                self.in_comments += rest.get(..len).unwrap_or("").matches("layer").count();
+            }
             self.text.push(' ');
             return len;
         }
@@ -721,7 +729,12 @@ fn regex_len(text: &str) -> Option<usize> {
 
 /// Each `layer(…)` call in the code of expression `text`, with what it is called on.
 fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
-    let Code { text: code, strings, unsure, .. } = Code::of(text);
+    let Code { text: code, strings, unsure, escaped_name, in_comments, .. } = Code::of(text);
+    let on = |owner: &str| {
+        // `comp("Main")?.layer(…)` is the same call too.
+        let owner = owner.trim_end().trim_end_matches("?.").trim_end_matches('?').trim_end();
+        if ends_in_word(owner, "thisComp") { On::Own } else { On::Comp(called_comp(owner).map(str::to_string)) }
+    };
     let call = |at: usize| {
         let end = at + "layer".len();
         let (owner, rest) = match strings.iter().find(|r| r.contains(&at)) {
@@ -732,11 +745,8 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
             Some(_) => return None,
             None => (code.get(..at)?.trim_end().strip_suffix('.'), code.get(end..)?),
         };
-        // `comp("Main")?.layer?.(…)` is the same call too.
-        let owner = owner.map(|o| o.trim_end().trim_end_matches("?.").trim_end_matches('?'));
-        let on = match owner.map(str::trim_end) {
-            Some(owner) if ends_in_word(owner, "thisComp") => On::Own,
-            Some(owner) => On::Comp(called_comp(owner).map(str::to_string)),
+        let on = match owner {
+            Some(owner) => on(owner),
             // Another word's end (`player(…)`) is no such call.
             None if code.get(..at)?.ends_with(|c: char| c.is_alphanumeric() || c == '_') => return None,
             None => On::Own,
@@ -761,11 +771,21 @@ fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
         let index = rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits));
         Some((on, index.map_or(LayerArg::Computed, LayerArg::Index)))
     };
+    // `thisComp[key](…)` can be one too, unless the key is a number or written out as it is.
+    let by_key = |at: usize| {
+        let (rest, (owner, key)) = (code.get(at + 1..)?.trim_start(), code.get(..at)?.rsplit_once('[')?);
+        let key = key.trim();
+        let quoted = key.chars().next().is_some_and(|q| matches!(q, '"' | '\'') && string_len(key, q) == key.len()) && !key.contains('\\');
+        let plain = quoted || key.chars().all(|c| c.is_ascii_digit());
+        let called = rest.strip_prefix("?.").unwrap_or(rest).trim_start().starts_with('(');
+        (called && !plain).then(|| (on(owner), LayerArg::Computed))
+    };
     let mut calls: Vec<_> = code.match_indices("layer").filter_map(|(at, _)| call(at)).collect();
-    if unsure && calls.len() < text.matches("layer").count() {
+    if escaped_name || (unsure && calls.len() + in_comments < text.matches("layer").count()) {
         // One may have been taken for text.
         calls.push((On::Comp(None), LayerArg::Computed));
     }
+    calls.extend(code.match_indices(']').filter_map(|(at, _)| by_key(at)));
     calls
 }
 
