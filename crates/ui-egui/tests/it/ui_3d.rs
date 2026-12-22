@@ -1279,3 +1279,30 @@ fn after_a_drag_whose_viewer_was_hidden_the_axis_keys_are_shortcuts_again() {
     release(&mut h, to);
     assert_eq!(tool_after_z(&mut h), Tool::Zoom, "Z picks its tool with the viewer hidden");
 }
+
+/// The Z arrow of a layer leaves a selected camera the view looks through where it is, as the X and Y
+/// arrows do: it has no axis on screen. Its Position gets no key.
+#[test]
+fn a_z_arrow_leaves_a_selected_camera_the_view_looks_through() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": solid, "path": "transform/position", "value": [420.0, 180.0, 0.0]})).unwrap();
+    let cam = s.execute("layer.newCamera", json!({"position": [320, 180, -900], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.addKey", json!({"layer": cam, "path": "transform/position", "time": 0.0, "value": [320.0, 180.0, -900.0]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid, cam]})).unwrap();
+    settle(&mut h);
+    let (p0, c0) = (transform(&mut h, solid, "position"), transform(&mut h, cam, "position"));
+    for axis in ["x", "z"] {
+        let from = centre(&h, &format!("viewer.gizmo.{solid}.{axis}"));
+        let way = (from - anchor(&h, solid)).normalized() * 30.0;
+        drag(&mut h, from, from + way);
+        let moved = moved_from(&mut h, solid, &p0);
+        assert!(moved.iter().any(|d| d.abs() > 10.0), "{axis}: the layer moves: {moved:?}");
+        assert_eq!(transform(&mut h, cam, "position"), c0, "{axis}: the camera stays");
+        let got = h.state_mut().session.execute("prop.get", json!({"layer": cam, "path": "transform/position"})).unwrap();
+        assert_eq!(got["keys"].as_array().map(Vec::len), Some(1), "{axis}: and gets no key");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+    }
+}

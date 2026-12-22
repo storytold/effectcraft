@@ -1701,12 +1701,15 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         // The arrow of one selected layer moves every selected 3D layer along that
                         // axis by the same travel ([`axis_follow`]), as a held X, Y or Z key does.
                         // One whose arrow the camera's near plane clips away has no such axis on
-                        // screen and stays. A 2D layer has no 3D axis and stays too, as an arrow
-                        // drag left it before.
+                        // screen and stays, and so does one whose anchor point is at or behind the
+                        // camera, whichever way its axis points: the camera the view looks through,
+                        // for one. A 2D layer has no 3D axis and stays too, as an arrow drag left it
+                        // before.
                         let object = gizmo3d::object_axes(app);
                         let lead = comp.layer(lid).and_then(|l| axis_lead(ectx, l, axis, &map, object));
                         let mut layers = vec![(lid, p0, ax, ay)];
-                        for o in selected_others(app, comp, lid).into_iter().filter(|o| axis_lead(ectx, o, axis, &map, object).is_some()) {
+                        let follows = |o: &&Layer| anchor_in_comp(ectx, o).is_some() && axis_lead(ectx, o, axis, &map, object).is_some();
+                        for o in selected_others(app, comp, lid).into_iter().filter(follows) {
                             let Some(tr) = o.transform() else { continue };
                             if let Some((wx, wy)) = lead.as_ref().and_then(|lead| axis_follow(ectx, lead, o, axis, &map, object)) {
                                 layers.push((o.id, ectx.v3(o, tr, "position", [0.0; 3]), wx, wy));
