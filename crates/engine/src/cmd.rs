@@ -1,9 +1,10 @@
 //! The command registry. Ids follow After Effects' menu structure; every menu item, panel button,
 //! shortcut and viewer/timeline gesture maps to one of these.
 
+mod aep;
 mod align;
 mod align_data;
-mod anim;
+pub(crate) mod anim;
 mod anim_presets;
 pub mod anim_tools;
 mod animation;
@@ -18,8 +19,8 @@ pub mod content_fill;
 mod create;
 mod edit;
 mod effect;
-pub use effect::CryptoProbeJob;
-pub(crate) use effect::{CryptoProbeSlot, crypto_probe_job, crypto_probe_ready, keep_crypto_probe, kept_crypto_probe};
+pub use effect::{CryptoCoverage, CryptoProbeJob, PLUGINS_DIR};
+pub(crate) use effect::{CryptoProbeSlot, crypto_coverage, crypto_probe_job, crypto_probe_ready, keep_crypto_probe, kept_crypto_probe, moves};
 pub mod essential;
 pub mod expr_tools;
 mod file;
@@ -30,6 +31,7 @@ pub(crate) mod frame_export;
 mod frontend;
 mod help;
 mod import_project;
+mod journal;
 mod key_labels;
 mod key_transform;
 mod keys_more;
@@ -47,7 +49,7 @@ mod nav_more;
 pub mod paint;
 pub mod panels_cmds;
 pub(crate) mod path_nulls;
-mod paths;
+pub(crate) mod paths;
 mod project_items;
 pub(crate) mod prop;
 mod prop_groups;
@@ -65,7 +67,6 @@ pub mod scripts;
 mod settings;
 pub mod shape_stroke;
 pub mod shape_tool;
-mod stubs;
 mod styles;
 mod text_anim;
 pub mod text_edit;
@@ -82,6 +83,7 @@ pub(crate) mod watch_folder;
 #[cfg(test)]
 pub(crate) use app_more::report_text as report_text_for_tests;
 pub(crate) use app_more::view_command;
+pub(crate) use edit::check_expect;
 #[cfg(test)]
 pub(crate) use file::open as open_for_tests;
 #[cfg(test)]
@@ -160,13 +162,20 @@ mod params;
 mod schema;
 
 use super::commands;
+pub use aep::is_aep_path;
+pub(crate) use batch::refused_in_batch;
 pub use enabled::always;
-pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection, not_yet, not_yet_run};
-pub use params::match_path_of;
+pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection};
+pub use file_more::interpretation_targets;
+pub use import_project::is_project_path;
+pub use layer_menu::{mask_bounds, mask_shape_check, mask_shape_preview, mask_shape_target};
 pub(crate) use params::{
-    b_p, bad, comp_id, f_p, frontend, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path, resolve_layer, selectable,
-    selected_leaf_props, str_p, time_p, unlocked, visible_p,
+    b_p, bad, check_merge, comp_id, f_p, fit, frontend, given_items, id_ref, int_p, item_ids, item_p, layer_mut, layer_p, layers_or, layers_p, merge_p,
+    popup_options, resolve_effect_path, resolve_layer, resolve_layers_skipping, selectable, selected_leaf_props, str_p, time_p, uint_fit, uint_of, uint_p,
+    unlocked, visible_p,
 };
+pub use params::{inexact_decimal_hint, match_path_of, whole_i64, whole_u64};
+pub use prop::key_comp_time;
 pub use schema::{accepted_params, check_params, params_schema};
 
 pub fn command_specs() -> &'static [CommandSpec] {
@@ -175,6 +184,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(file::specs());
         v.extend(crate::models::specs());
+        v.extend(crate::library::specs());
         v.extend(edit::specs());
         v.extend(comp::specs());
         v.extend(layer::specs());
@@ -199,6 +209,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(nav_more::specs());
         v.extend(render_queue::specs());
         v.extend(help::specs());
+        v.extend(journal::specs());
         v.extend(query::specs());
         v.extend(batch::specs());
         v.extend(layer_menu::specs());
@@ -217,6 +228,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(relink::specs());
         v.extend(relink_moved::specs());
         v.extend(lottie::specs());
+        v.extend(aep::specs());
         v.extend(import_project::specs());
         v.extend(timeline::specs());
         v.extend(comp_more::specs());
@@ -248,7 +260,6 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(align_data::specs());
         v.extend(align::specs());
         v.extend(content_fill::specs());
-        v.extend(stubs::specs());
         v.extend(crate::storage::specs());
         v.extend(crate::learn::specs());
         v.extend(crate::templates::specs());

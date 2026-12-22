@@ -71,7 +71,7 @@ impl ShapePath {
                     }
                 }
             } else if f.segment >= i {
-                f.segment += 1;
+                f.segment = f.segment.saturating_add(1);
             }
         }
     }
@@ -124,38 +124,44 @@ impl ShapePath {
             feather: Vec::new(),
         }
     }
-    fn lerp(&self, o: &ShapePath, t: f64) -> ShapePath {
+    /// Interpolate at progress `t`. The discrete parts (closure, vertex count, feather segments)
+    /// stay the source's until `at_end`, then are the destination's; eased progress may pass 1
+    /// before the destination keyframe, so `at_end` is separate from `t`.
+    fn lerp(&self, o: &ShapePath, t: f64, at_end: bool) -> ShapePath {
         if self.len() != o.len() {
-            return if t < 1.0 { self.clone() } else { o.clone() };
+            return if at_end { o.clone() } else { self.clone() };
         }
-        let l = |a: &[[f64; 2]], b: &[[f64; 2]]| a.iter().zip(b).map(|(p, q)| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]).collect();
+        let interpolate = |p: [f64; 2], q: [f64; 2]| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+        let handles = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+            (0..self.len()).map(|i| interpolate(a.get(i).copied().unwrap_or_default(), b.get(i).copied().unwrap_or_default())).collect()
+        };
         ShapePath {
-            vertices: l(&self.vertices, &o.vertices),
-            in_tangents: l(&self.in_tangents, &o.in_tangents),
-            out_tangents: l(&self.out_tangents, &o.out_tangents),
-            closed: self.closed,
+            vertices: self.vertices.iter().zip(&o.vertices).map(|(&p, &q)| interpolate(p, q)).collect(),
+            in_tangents: handles(&self.in_tangents, &o.in_tangents),
+            out_tangents: handles(&self.out_tangents, &o.out_tangents),
+            closed: if at_end { o.closed } else { self.closed },
             // Feather points interpolate when both keys have the same points.
             feather: if self.feather.len() == o.feather.len() {
                 self.feather
                     .iter()
                     .zip(&o.feather)
                     .map(|(a, b)| FeatherPoint {
-                        segment: if t < 1.0 { a.segment } else { b.segment },
+                        segment: if at_end { b.segment } else { a.segment },
                         t: if a.segment == b.segment {
                             a.t + (b.t - a.t) * t
-                        } else if t < 1.0 {
-                            a.t
-                        } else {
+                        } else if at_end {
                             b.t
+                        } else {
+                            a.t
                         },
                         radius: a.radius + (b.radius - a.radius) * t,
                         tension: a.tension + (b.tension - a.tension) * t,
                     })
                     .collect()
-            } else if t < 1.0 {
-                self.feather.clone()
-            } else {
+            } else if at_end {
                 o.feather.clone()
+            } else {
+                self.feather.clone()
             },
         }
     }
@@ -210,7 +216,13 @@ impl Gradient {
     }
 }
 
+/// Most stops (colour or opacity) a gradient is sampled through. Gradients are sampled per
+/// pixel, so the stop count multiplies every painted pixel's work: stops past this are ignored
+/// when sampling, and a gradient written as JSON with more is refused.
+pub const MAX_GRADIENT_STOPS: usize = 256;
+
 fn sample_stops<T: Copy>(stops: &[(f64, T)], t: f64, lerp: impl Fn(T, T, f64) -> T) -> Option<T> {
+    let stops = &stops[..stops.len().min(MAX_GRADIENT_STOPS)];
     let first = stops.first()?;
     if t <= first.0 {
         return Some(first.1);
@@ -222,6 +234,12 @@ fn sample_stops<T: Copy>(stops: &[(f64, T)], t: f64, lerp: impl Fn(T, T, f64) ->
         }
     }
     stops.last().map(|s| s.1)
+}
+
+/// Orders two gradient stop positions for a stable sort. `-0.0` and `0.0` are the same position
+/// (`total_cmp` would put `-0.0` first and so reorder stops given at one position).
+fn cmp_position(a: f64, b: f64) -> std::cmp::Ordering {
+    if a == b { std::cmp::Ordering::Equal } else { a.total_cmp(&b) }
 }
 
 /// A gradient written the way people (and agents) write it: `{colors: [[pos, color]…],
@@ -243,7 +261,7 @@ fn gradient_json(j: &serde_json::Value) -> Option<Gradient> {
     }
     fn stops(a: &[J]) -> Option<Vec<(f64, [f32; 4])>> {
         let n = a.len();
-        if n < 2 {
+        if !(2..=MAX_GRADIENT_STOPS).contains(&n) {
             return None;
         }
         a.iter()
@@ -259,6 +277,7 @@ fn gradient_json(j: &serde_json::Value) -> Option<Gradient> {
         J::Object(o) => {
             let colors = stops(o.get("colors")?.as_array()?)?;
             let op = match o.get("opacities") {
+                Some(J::Array(a)) if a.len() > MAX_GRADIENT_STOPS => return None,
                 Some(J::Array(a)) => Some(
                     a.iter()
                         .map(|s| {
@@ -274,8 +293,10 @@ fn gradient_json(j: &serde_json::Value) -> Option<Gradient> {
         _ => return None,
     };
     let mut colors = colors;
-    colors.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    colors.sort_by(|a, b| cmp_position(a.0, b.0));
+    let mut opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    // The sampler reads stops in ascending position. The sort is stable: stops at one position keep their order.
+    opacities.sort_by(|a, b| cmp_position(a.0, b.0));
     Some(Gradient { colors: colors.into_iter().map(|(p, c)| (p, [c[0], c[1], c[2], 1.0])).collect(), opacities })
 }
 
@@ -339,8 +360,13 @@ impl Value {
         matches!(self, Value::Scalar(_) | Value::Vec2(_) | Value::Vec3(_) | Value::Color(_) | Value::Path(_) | Value::Gradient(_))
     }
     pub fn lerp(&self, o: &Value, t: f64) -> Value {
+        self.lerp_at(o, t, t >= 1.0)
+    }
+    /// [`Value::lerp`] at eased progress `t`, which may leave 0..1 before the destination keyframe:
+    /// values that cannot be interpolated switch to the destination only when `at_end`.
+    pub(crate) fn lerp_at(&self, o: &Value, t: f64, at_end: bool) -> Value {
         match (self, o) {
-            (Value::Path(a), Value::Path(b)) => Value::Path(a.lerp(b, t)),
+            (Value::Path(a), Value::Path(b)) => Value::Path(a.lerp(b, t, at_end)),
             (Value::Gradient(a), Value::Gradient(b)) if a.colors.len() == b.colors.len() && a.opacities.len() == b.opacities.len() => {
                 let colors = a
                     .colors
@@ -363,10 +389,10 @@ impl Value {
                 self.with_components(&a.iter().zip(&b).map(|(x, y)| x + (y - x) * t).collect::<Vec<_>>())
             }
             _ => {
-                if t < 1.0 {
-                    self.clone()
-                } else {
+                if at_end {
                     o.clone()
+                } else {
+                    self.clone()
                 }
             }
         }
@@ -461,17 +487,47 @@ impl Value {
                     t.set_text(s);
                     Some(Value::Text(Box::new(t)))
                 } else {
-                    serde_json::from_value::<TextDoc>(j.clone()).ok().map(|mut t| {
-                        t.normalize();
-                        Value::Text(Box::new(t))
-                    })
+                    // Every `TextDoc` field has a default, so a tagged value of another kind would read as an empty document.
+                    let mut doc = if j.get("t").is_some() {
+                        match serde_json::from_value::<Value>(j.clone()).ok()? {
+                            Value::Text(t) => *t,
+                            _ => return None,
+                        }
+                    } else {
+                        serde_json::from_value::<TextDoc>(j.clone()).ok()?
+                    };
+                    doc.normalize();
+                    Some(Value::Text(Box::new(doc)))
                 }
             }
-            Value::Layer(_) => Some(Value::Layer(j.as_u64())),
-            Value::Path(_) => serde_json::from_value::<ShapePath>(j.clone()).ok().map(Value::Path).or_else(|| serde_json::from_value::<Value>(j.clone()).ok()),
-            Value::Gradient(_) => {
-                serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Gradient(_))).or_else(|| gradient_json(j).map(Value::Gradient))
+            // A number (or `null`) names the layer, or none; any other kind of value is a mismatch.
+            Value::Layer(_) => match j {
+                J::Null => Some(Value::Layer(None)),
+                J::Number(_) => Some(Value::Layer(j.as_u64())),
+                _ => serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Layer(_))),
+            },
+            // An explicit type tag decides first: a plain path object has no `t`, and every `ShapePath` field has a default,
+            // so a tagged value of another kind would otherwise read as a plain path.
+            Value::Path(_) => {
+                if j.get("t").is_some() {
+                    serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Path(_)))
+                } else {
+                    serde_json::from_value::<ShapePath>(j.clone()).ok().map(Value::Path)
+                }
             }
+            Value::Gradient(_) => serde_json::from_value::<Value>(j.clone())
+                .ok()
+                .filter(|v| matches!(v, Value::Gradient(g) if g.colors.len() <= MAX_GRADIENT_STOPS && g.opacities.len() <= MAX_GRADIENT_STOPS))
+                .map(|v| match v {
+                    // Stops given out of order sample as if in order, as the plain form's do.
+                    Value::Gradient(mut g) => {
+                        g.colors.sort_by(|a, b| cmp_position(a.0, b.0));
+                        g.opacities.sort_by(|a, b| cmp_position(a.0, b.0));
+                        Value::Gradient(g)
+                    }
+                    v => v,
+                })
+                .or_else(|| gradient_json(j).map(Value::Gradient)),
         }
     }
     /// JSON for display/automation (numbers/arrays for numeric kinds).
@@ -488,6 +544,29 @@ impl Value {
             Value::Layer(l) => json!(l),
             Value::Text(t) => json!(t.text),
             v => serde_json::to_value(v).unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Keyframe, ShapePath, Value, evaluate};
+    use effectcraft_time::Tick;
+
+    #[test]
+    fn animated_paths_treat_missing_handles_as_corners() {
+        let mut corner = ShapePath::polygon(&[[0.0, 0.0], [80.0, 0.0]], false);
+        corner.in_tangents.truncate(1);
+        corner.out_tangents.clear();
+        let mut curve = corner.clone();
+        curve.in_tangents = vec![[0.0; 2], [-16.0, 8.0]];
+        curve.out_tangents = vec![[0.0, 40.0], [0.0; 2]];
+
+        for (first, last) in [(&corner, &curve), (&curve, &corner)] {
+            let keys = [Keyframe::new(Tick(0), Value::Path(first.clone())), Keyframe::new(Tick(100), Value::Path(last.clone()))];
+            let Some(Value::Path(mid)) = evaluate(&keys, Tick(50), false) else { panic!("expected a sampled path") };
+            assert_eq!(mid.in_tangents, [[0.0; 2], [-8.0, 4.0]]);
+            assert_eq!(mid.out_tangents, [[0.0, 20.0], [0.0; 2]]);
         }
     }
 }

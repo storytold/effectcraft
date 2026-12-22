@@ -1,20 +1,67 @@
 //! Layer ▸ Create: Convert to Editable Text (Photoshop type layers), Create Shapes from Text,
 //! Create Masks from Text, Create Shapes from Vector Layer (SVG footage) and Create 3D Layer
-//! Instance (a 2D copy of a 3D model layer that 2D effects can be applied to).
+//! Instance (a 2D copy of a 3D model layer that 2D effects can be applied to). Null Controllers for
+//! Path Points, Nulls Following Path Points and Null Tracing Along Path (`nullsPathPoints` ->
+//! `paths.pointsFollowNulls`, `nullsFollowing` -> `paths.nullsFollowPoints`, `nullTracing` ->
+//! `paths.tracePath`) work on one path. The layer is `layers[0]` (it beats `layer`), else `layer`, else
+//! the selection; when a layer is named, the path selected on that layer wins, else its first path (a
+//! path selected on another layer is not used). With no layer named, the selected path wins, else the
+//! first path of the first selected layer. Further `layers` entries are ignored, and an empty
+//! `layers` is refused. They return the result of the `paths.*` command (`nulls` or `null`, plus
+//! `layer` and `prop`), not `layers` and `skipped`.
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value as KV;
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{ItemKind, LayerSource, Solid};
+use effectcraft_project::{ItemKind, LayerSource, MatteKind, Solid, TrackMatte};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, has_layers, layers_p, str_p};
 use crate::{EngineError, Result, Session, cmd};
 
-const OPS: &str = "editableText|shapesFromText|masksFromText|shapesFromVector|instance3d";
+const OPS: &str = "editableText|shapesFromText|masksFromText|shapesFromVector|instance3d|nullsPathPoints|nullsFollowing|nullTracing";
 
+/// Layer ▸ Create (`layer.create`): the `op` ([`OPS`]) on the given or selected layers; returns
+/// the created layer ids and what was skipped (`{layers, skipped}`). The three null ops
+/// (`nullsPathPoints`, `nullsFollowing`, `nullTracing`) instead return the result of their `paths.*`
+/// command: `{nulls, layer, prop}` (`{null, layer, prop}` for `nullTracing`), with no `layers` or
+/// `skipped`.
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let op = str_p(p, "op").ok_or_else(|| bad("layer.create", format!("missing `op` ({OPS})")))?;
+    // The Layer ▸ Create null entries are the Create Nulls From Paths commands. They work on one path:
+    // the layer is `layers[0]` when `layers` is given (it beats `layer`, as for the other ops), else
+    // `layer`, else the selection; the path is then the one selected on that layer, else its first.
+    let paths_cmd = match op {
+        "nullsPathPoints" => Some("paths.pointsFollowNulls"),
+        "nullsFollowing" => Some("paths.nullsFollowPoints"),
+        "nullTracing" => Some("paths.tracePath"),
+        _ => None,
+    };
+    if let Some(c) = paths_cmd {
+        let mut t = serde_json::Map::new();
+        for k in ["comp", "layer"] {
+            if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
+                t.insert(k.into(), v.clone());
+            }
+        }
+        match p.get("layers") {
+            Some(Value::Array(a)) => match a.first() {
+                Some(first) if first.is_null() => return Err(bad("layer.create", "`layers` must name a layer")),
+                Some(first) => {
+                    t.insert("layer".into(), first.clone());
+                }
+                None => return Err(bad("layer.create", "select a layer first")),
+            },
+            Some(Value::Null) | None => {}
+            Some(_) => return Err(bad("layer.create", "`layers` must be an array")),
+        }
+        // Only the path, and `loop` for the tracing null, go on to the `paths.*` command.
+        let mut q = super::path_nulls::path_params(s, &Value::Object(t))?;
+        if let ("nullTracing", Some(l), Some(o)) = (op, p.get("loop"), q.as_object_mut()) {
+            o.insert("loop".into(), l.clone());
+        }
+        return s.execute(c, q);
+    }
     let (cid, lids) = layers_p(s, p)?;
     if lids.is_empty() {
         return Err(bad("layer.create", "select a layer first"));
@@ -75,7 +122,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     c.layers.insert(0, l);
                     ids.push(id);
                 }
-                st.selected_layers = ids.clone();
+                super::layer::set_layers(st, ids.clone());
                 Ok(ids)
             })?;
             created.extend(ids.iter().map(|i| i.0));
@@ -84,6 +131,24 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("layer.create", skipped.join("; ")));
         }
         return Ok(json!({"layers": created, "skipped": skipped}));
+    }
+    // Each conversion commits its own edit and may write embedded images. Read and
+    // parse every vector source first, so a later failure leaves the selection intact.
+    // Reuse each fitted document for every layer that refers to the same footage item.
+    let mut vectors = std::collections::HashMap::new();
+    if op == "shapesFromVector" {
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        for &lid in &lids {
+            let Some(item) = comp.layer(lid).and_then(|l| l.source.item()) else { continue };
+            let Some(ItemKind::Footage(f)) = s.project.item(item).map(|it| &it.kind) else { continue };
+            if !crate::vector::is_vector(f) || vectors.contains_key(&item) {
+                continue;
+            }
+            let bytes = s.services.read_file(&f.path).map_err(|e| EngineError::Other(format!("cannot read {}: {e}", f.path)))?;
+            let doc = crate::vector::footage_doc(f, &bytes).unwrap_or_else(|| Err(format!("{}: not a vector file", f.path))).map_err(EngineError::Other)?;
+            // A placed page fills the stored footage size (#3099).
+            vectors.insert(item, crate::vector::fitted_to_footage(doc, f));
+        }
     }
     for lid in lids {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
@@ -94,17 +159,13 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         });
         match op {
             "shapesFromVector" => {
-                let Some(f) = footage.filter(crate::vector::is_vector) else {
+                let Some((f, doc)) = footage.zip(src.source.item().and_then(|item| vectors.get(&item))) else {
                     skipped.push(format!("{}: not a vector (SVG, PDF, AI or EPS) footage layer", src.name));
                     continue;
                 };
-                let bytes = s.services.read_file(&f.path).map_err(|e| EngineError::Other(format!("cannot read {}: {e}", f.path)))?;
-                let doc = crate::vector::vector_doc(&f.path, &bytes, f.layer.as_ref(), f.page)
-                    .unwrap_or_else(|| Err(format!("{}: not a vector file", f.path)))
-                    .map_err(EngineError::Other)?;
                 // Images become footage layers (PNG files written next to the source and
                 // imported), parented to the shape layer below it.
-                let (images, masks) = crate::vector::vector_images(&doc);
+                let (images, masks) = crate::vector::vector_images(doc);
                 if masks > 0 {
                     skipped.push(format!("{}: {masks} soft mask(s) not converted (shape layers have no soft masks)", src.name));
                 }
@@ -122,8 +183,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 let ids = s.edit("Create Shapes from Vector Layer", None, |proj, st| {
                     // Without images: one shape layer. With images: the shapes between them
                     // in layers of their own, so the stack keeps the document's paint order.
-                    let segments = if image_items.is_empty() { vec![doc.clone()] } else { crate::vector::split_at_images(&doc) };
-                    let top = crate::vector::shapes_from_vector(proj, &comp, &src, segments.last().unwrap_or(&doc));
+                    let segments = if image_items.is_empty() { vec![doc.clone()] } else { crate::vector::split_at_images(doc) };
+                    let mut top = crate::vector::shapes_from_vector(proj, &comp, &src, segments.last().unwrap_or(doc));
                     // Top to bottom: the last segment, image n, segment n − 1, … image 1, segment 0.
                     let mut stack = vec![];
                     for k in (0..segments.len().saturating_sub(1)).rev() {
@@ -140,14 +201,30 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         sl.name = format!("{} {}", top.name, k + 1);
                         stack.push(sl);
                     }
+                    // A placed page shows only its frame (the footage's raster ends there): every
+                    // layer made from it takes a hidden frame layer as its track matte (#3099).
+                    let matte = crate::vector::frame_matte(proj, &comp, &src, &f);
+                    if let Some(m) = &matte {
+                        let tm = Some(TrackMatte { layer: m.id, kind: MatteKind::Alpha });
+                        top.track_matte = tm;
+                        for l in &mut stack {
+                            l.track_matte = tm;
+                        }
+                    }
                     let mut ids = vec![top.id];
                     ids.extend(stack.iter().filter(|l| matches!(l.source, LayerSource::Shape)).map(|l| l.id));
-                    // Each directly above the source: the top layer first.
+                    // The frame matte is made too (last: the selection stays on the top layer).
+                    ids.extend(matte.as_ref().map(|m| m.id));
+                    // Each directly above the source: the frame matte (when there is one) above
+                    // all, then the top layer first.
+                    if let Some(m) = matte {
+                        insert_above(proj, cid, lid, m, true)?;
+                    }
                     insert_above(proj, cid, lid, top, true)?;
                     for l in stack {
                         insert_above(proj, cid, lid, l, true)?;
                     }
-                    st.selected_layers = vec![ids[0]];
+                    super::layer::set_layers(st, vec![ids[0]]);
                     Ok(ids)
                 })?;
                 skipped.extend(notes);
@@ -164,7 +241,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         .ok_or_else(|| bad("layer.create", "the text layer has no glyphs"))?;
                     let id = l.id;
                     insert_above(proj, cid, lid, l, true)?;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);
@@ -193,7 +270,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     l.out_point = src.out_point;
                     let id = l.id;
                     insert_above(proj, cid, lid, l, true)?;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);
@@ -212,7 +289,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
                     let at = c.layers.iter().position(|x| x.id == lid).ok_or(EngineError::NoComp)?;
                     c.layers[at] = l;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);
@@ -264,5 +341,17 @@ fn insert_above(
 }
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![cmd!("layer.create", "Create", [], None, "{op: editableText|shapesFromText|masksFromText|shapesFromVector|instance3d, layers?}", has_layers, create)]
+    vec![cmd!(
+        "layer.create",
+        "Create",
+        [],
+        None,
+        "{op: editableText|shapesFromText|masksFromText|shapesFromVector|instance3d|\
+        nullsPathPoints|nullsFollowing|nullTracing, layers?, loop?} (nullsPathPoints = paths.pointsFollowNulls, \
+        nullsFollowing = paths.nullsFollowPoints, nullTracing = paths.tracePath, which also takes loop: they use the path selected on \
+        layers[0] (else the selection), else its first path; extra layers are ignored, an empty layers is refused; they return the \
+        paths command's result: {nulls, layer, prop}, or {null, layer, prop} for nullTracing, not {layers, skipped})",
+        has_layers,
+        create
+    )]
 }

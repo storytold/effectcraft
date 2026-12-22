@@ -172,6 +172,7 @@ fn evaluate_out(
         footage: ctx.footage,
         property_overrides: ctx.property_overrides,
         media_overrides: ctx.media_overrides,
+        reads: ctx.reads,
     };
     let comp = ctx.comp_id.0;
     let path = layer.props.path_of(prop.uid).unwrap_or_else(|| format!("@{}", prop.uid));
@@ -188,6 +189,10 @@ fn evaluate_out(
         frame_duration: ctx.comp.frame_duration().seconds(),
         text_sel,
         selector,
+        evaluation: runtime::EVALUATIONS.with(|e| {
+            e.set(e.get().wrapping_add(1));
+            f64::from(e.get())
+        }),
     };
     // Answer the requests nearly every expression makes up front.
     let mut frame = Frame { owner: Some(owner), ..Frame::default() };

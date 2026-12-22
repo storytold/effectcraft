@@ -3,8 +3,14 @@
 //! pickers, a small deterministic RNG and per-pixel helpers.
 
 use effectcraft_color::{luminance, rgb_to_hsl};
+use effectcraft_keyframe::Value;
+use effectcraft_project::build::Ids;
+use effectcraft_project::{ParamUi, Property};
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
+
+use crate::warp_stab::param;
+use crate::{Buf, EffectCtx, Params};
 
 /// Below this many pixels, `Plane::transpose` and `Plane::map_rows` run on the calling thread:
 /// the rayon dispatch costs more than the work on small crops (the Match Grain sample boxes).
@@ -115,17 +121,33 @@ fn box_row(src: &[f32], dst: &mut [f32], r: usize) {
         dst.copy_from_slice(src);
         return;
     }
-    let get = |i: isize| src[i.clamp(0, n as isize - 1) as usize];
-    let norm = 1.0 / (2 * r + 1) as f32;
-    let mut acc = 0.0f64;
-    for i in -(r as isize)..=(r as isize) {
-        acc += get(i) as f64;
+    // Past the row the window only adds more copies of the edge pixels; the radius is clamped
+    // so the index arithmetic below cannot overflow (the means are unchanged in practice).
+    let r = r.min(MAX_BOX_RADIUS);
+    let (last, ri) = (n - 1, r as i64);
+    let get = |i: i64| src[i.clamp(0, last as i64) as usize];
+    let norm = 1.0 / (2.0 * r as f64 + 1.0);
+    // The first window, -r..=r: the edge pixels it repeats are counted, not visited, so the
+    // work depends on the row length and not on the radius.
+    let inside = r.min(last);
+    let mut acc = (r as f64 + 1.0) * src[0] as f64 + src[1..=inside].iter().map(|v| *v as f64).sum::<f64>();
+    // Only when the window actually repeats the last pixel: 0 * inf would be NaN otherwise.
+    if r > inside {
+        acc += (r - inside) as f64 * src[last] as f64;
     }
     for x in 0..n {
-        dst[x] = acc as f32 * norm;
-        acc += get(x as isize + r as isize + 1) as f64 - get(x as isize - r as isize) as f64;
+        dst[x] = (acc * norm) as f32;
+        let xi = x as i64;
+        acc += get(xi + ri + 1) as f64 - get(xi - ri) as f64;
     }
 }
+
+/// Largest box radius [`box_row`] uses (larger radii come from absurd blur amounts in a
+/// project, such as a Mocha shape's feather).
+const MAX_BOX_RADIUS: usize = 1 << 30;
+
+/// Largest sigma [`box_radii`] spreads into boxes (see [`MAX_BOX_RADIUS`]).
+const MAX_BOX_SIGMA: f64 = 1e8;
 
 /// Separable box mean with radii `rx`, `ry` (edges repeated).
 pub fn box_plane(p: &Plane, rx: usize, ry: usize) -> Plane {
@@ -138,9 +160,10 @@ pub fn box_plane(p: &Plane, rx: usize, ry: usize) -> Plane {
 
 /// Box radii for `n` passes approximating a Gaussian of `sigma`.
 pub fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
-    if sigma <= 0.0 {
+    if sigma.is_nan() || sigma <= 0.0 || n == 0 {
         return vec![0; n];
     }
+    let sigma = sigma.min(MAX_BOX_SIGMA);
     let w_ideal = (12.0 * sigma * sigma / n as f64 + 1.0).sqrt();
     let mut wl = w_ideal.floor() as i64;
     if wl % 2 == 0 {
@@ -440,6 +463,84 @@ pub fn remap(src: &Image, clamp: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)
     out
 }
 
+/// [`remap`] with an optional Best Quality antialiasing pass: when `high`, every output pixel
+/// averages a 2x2 grid of sub-pixel samples (premultiplied), which smooths the jagged edges of
+/// steep warps. A pixel the warp leaves in place at its centre (a pinned edge, or outside the
+/// warp) keeps its exact value, as with `high` off. With `high` off this is exactly [`remap`].
+pub fn remap_q(src: &Image, clamp: bool, high: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)> + Sync) -> Image {
+    if !high {
+        return remap(src, clamp, f);
+    }
+    let mut out = Image::new(src.width, src.height);
+    out.rows_mut().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            if let Some((sx, sy)) = f(cx, cy)
+                && (sx - cx).abs() < 1e-9
+                && (sy - cy).abs() < 1e-9
+            {
+                *px = src.get(x as i64, y as i64);
+                continue;
+            }
+            let mut acc = [0.0f32; 4];
+            for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                if let Some((sx, sy)) = f(x as f64 + ox, y as f64 + oy) {
+                    // Pixels the warp leaves alone keep their exact value.
+                    let (px_x, px_y) = (x as f64 + ox, y as f64 + oy);
+                    let (sx, sy) = if (sx - px_x).abs() < 1e-9 && (sy - px_y).abs() < 1e-9 { (x as f64 + 0.5, y as f64 + 0.5) } else { (sx, sy) };
+                    let s = sample(src, sx, sy, clamp);
+                    for (a, v) in acc.iter_mut().zip(s) {
+                        *a += v * 0.25;
+                    }
+                }
+            }
+            *px = acc;
+        }
+    });
+    out
+}
+
+/// The comp's first light as an effect with its own light settings uses it (buffer pixels).
+#[derive(Clone, Copy, Debug)]
+pub struct AeLight {
+    /// Colour x intensity.
+    pub color: [f32; 3],
+    /// A point or spot light (else parallel).
+    pub point: bool,
+    /// Position in buffer pixels.
+    pub pos: (f64, f64),
+    /// Height above the layer plane in buffer pixels.
+    pub height_px: f64,
+    /// Unit vector towards a parallel light (x, y in the image plane, z out of it).
+    pub to_light: [f64; 3],
+}
+
+/// Where an effect with a `Using` popup (Effect Light / AE Lights) takes its light from.
+pub enum LightSource {
+    /// The effect's own light controls.
+    Effect,
+    /// The comp's first light; `None` when the comp has none (the effect is unlit).
+    Comp(Option<AeLight>),
+}
+
+/// Resolve the light source selected by the popup `using_id` (1 = AE Lights).
+pub fn light_source(ctx: &crate::EffectCtx, b: &crate::Buf, using_id: &str) -> LightSource {
+    if ctx.params.e(using_id) != 1 {
+        return LightSource::Effect;
+    }
+    let light = ctx.env.host.and_then(|h| h.comp_scene()).and_then(|sc| sc.light).filter(|l| l.kind < 2);
+    LightSource::Comp(light.map(|l| {
+        let n = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2]).sqrt().max(1e-9);
+        AeLight {
+            color: l.color,
+            point: l.kind == 1,
+            pos: (l.pos[0] * b.scale + b.offset[0], l.pos[1] * b.scale + b.offset[1]),
+            height_px: -l.pos[2] * b.scale,
+            to_light: [-l.dir[0] / n, -l.dir[1] / n, l.dir[2] / n],
+        }
+    }))
+}
+
 /// Layer rectangle in buffer pixels: (x0, y0, width, height).
 pub fn layer_rect(ctx: &crate::EffectCtx, b: &crate::Buf) -> (f64, f64, f64, f64) {
     layer_rect_at(ctx, b.offset, b.scale)
@@ -505,12 +606,44 @@ pub fn params_key(ctx: &crate::EffectCtx, b: &crate::Buf, salt: u64) -> u64 {
     params_key_except(ctx, b, salt, &[])
 }
 
+/// Whether a flattened parameter is one of the paths in `skip`.
+///
+/// [`crate::flatten_params`] gives a grouped parameter both its canonical path (for example
+/// `producer/position`) and a positional alias (for example `#1/position`). The aliases carry
+/// the same value, so skipping only the canonical path would still let the current producer
+/// position change a simulation key. Group metadata maps each alias back to its canonical path.
+fn skipped_param(ctx: &crate::EffectCtx, id: &str, skip: &[&str]) -> bool {
+    if skip.iter().any(|s| id.starts_with(s)) {
+        return true;
+    }
+    if !id.contains('#') {
+        return false;
+    }
+    let mut canonical = String::new();
+    let mut prefix = String::new();
+    for part in id.split('/') {
+        let group = part.strip_prefix('#').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|_| {
+            let metadata = format!("{prefix}{part}/@match");
+            match ctx.params.values.get(&metadata) {
+                Some(crate::Value::Str(group)) => Some(group.as_str()),
+                _ => None,
+            }
+        });
+        canonical.push_str(group.unwrap_or(part));
+        canonical.push('/');
+        prefix.push_str(part);
+        prefix.push('/');
+    }
+    canonical.pop();
+    skip.iter().any(|s| canonical.starts_with(s))
+}
+
 /// [`params_key`] without the parameters whose ids start with one of `skip` (ones that only
 /// change how the simulation is viewed, so animating them doesn't restart it).
 pub fn params_key_except(ctx: &crate::EffectCtx, b: &crate::Buf, salt: u64, skip: &[&str]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut keys: Vec<&String> = ctx.params.values.keys().filter(|k| !skip.iter().any(|s| k.starts_with(s))).collect();
+    let mut keys: Vec<&String> = ctx.params.values.keys().filter(|k| !skipped_param(ctx, k, skip)).collect();
     keys.sort();
     for k in keys {
         k.hash(&mut h);
@@ -545,13 +678,22 @@ struct SimEntry<S> {
 /// Checkpoint every this many steps.
 pub const SIM_CHECKPOINT: u64 = 15;
 
+/// Most steps a simulation runs: three hours of layer time at 60 steps per second. The layer
+/// time comes from the project (start time, stretch), so without a limit a tiny file could ask
+/// for years of steps; past this the state stays where it is.
+pub const MAX_SIM_STEPS: u64 = 60 * 60 * 60 * 3;
+
+/// Most checkpoints kept per simulation (and made by one run, which spaces them further apart
+/// as it goes).
+const MAX_SIM_CHECKPOINTS: usize = 256;
+
 impl<S: Clone> SimCache<S> {
     pub const fn new(cap: usize) -> SimCache<S> {
         SimCache { inner: std::sync::Mutex::new(Vec::new()), cap }
     }
 
-    /// State after `target` steps. `init` builds step 0; `step(state, i)` advances from step
-    /// `i` to `i + 1`.
+    /// State after `target` steps (at most [`MAX_SIM_STEPS`]). `init` builds step 0;
+    /// `step(state, i)` advances from step `i` to `i + 1`.
     pub fn run(&self, key: u64, target: u64, init: impl FnOnce() -> S, step: impl FnMut(&mut S, u64)) -> std::sync::Arc<S> {
         self.run_where(key, target, init, step, |_, _| true)
     }
@@ -569,6 +711,7 @@ impl<S: Clone> SimCache<S> {
         valid: impl Fn(u64, &S) -> bool,
     ) -> std::sync::Arc<S> {
         use std::sync::Arc;
+        let target = target.min(MAX_SIM_STEPS);
         let start = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let tick = g.iter().map(|e| e.used).max().unwrap_or(0) + 1;
@@ -587,11 +730,17 @@ impl<S: Clone> SimCache<S> {
         if !had_start {
             fresh.push((0, Arc::new(st.clone())));
         }
+        let mut every = SIM_CHECKPOINT;
         while i < target {
             step(&mut st, i);
             i += 1;
-            if i % SIM_CHECKPOINT == 0 && i != target {
+            if i % every == 0 && i != target {
                 fresh.push((i, Arc::new(st.clone())));
+                // A long run keeps a bounded number of states: spread them twice as far apart.
+                if fresh.len() > MAX_SIM_CHECKPOINTS {
+                    every = every.saturating_mul(2);
+                    fresh.retain(|(s, _)| s % every == 0);
+                }
             }
         }
         let out = Arc::new(st);
@@ -611,19 +760,23 @@ impl<S: Clone> SimCache<S> {
         };
         let e = &mut g[idx];
         e.used = tick;
-        for (s, st) in fresh {
-            e.checkpoints.retain(|(c, _)| *c != s);
-            e.checkpoints.push((s, st));
-        }
-        // Keep memory bounded: drop unaligned (exact-target) checkpoints first, then thin.
-        if e.checkpoints.len() > 256 {
-            e.checkpoints.retain(|(s, _)| s % SIM_CHECKPOINT == 0);
+        // Fresh checkpoints replace those at the same step (one pass, not one per checkpoint).
+        let steps: std::collections::HashSet<u64> = fresh.iter().map(|(s, _)| *s).collect();
+        e.checkpoints.retain(|(c, _)| !steps.contains(c));
+        e.checkpoints.extend(fresh);
+        // Keep memory bounded: drop unaligned (exact-target) checkpoints first, then thin. The
+        // state just asked for keeps its slot, so asking for it again is answered from the cache.
+        if e.checkpoints.len() > MAX_SIM_CHECKPOINTS {
+            e.checkpoints.retain(|(s, _)| s % SIM_CHECKPOINT == 0 && *s != target);
             e.checkpoints.sort_by_key(|(s, _)| *s);
-            let mut k = 0;
+            // Drop only the excess, evenly spaced, so the rest keep their seek distance.
+            let (len, excess) = (e.checkpoints.len(), (e.checkpoints.len() + 1).saturating_sub(MAX_SIM_CHECKPOINTS));
+            let mut i = 0;
             e.checkpoints.retain(|_| {
-                k += 1;
-                k % 2 == 1
+                i += 1;
+                (i * excess) / len == ((i - 1) * excess) / len
             });
+            e.checkpoints.push((target, out.clone()));
         }
         out
     }
@@ -781,6 +934,77 @@ pub fn poly_point_at(pts: &[[f64; 2]], closed: bool, s: f64) -> ([f64; 2], [f64;
     (pts[n - 1], [1.0, 0.0])
 }
 
+/// Premultiplied "over": `src` on top of `dst`.
+#[inline]
+pub(crate) fn over(dst: Px, src: Px) -> Px {
+    let k = 1.0 - src[3];
+    [src[0] + dst[0] * k, src[1] + dst[1] * k, src[2] + dst[2] * k, src[3] + dst[3] * k]
+}
+
+pub(crate) fn norm3(v: [f64; 3]) -> [f64; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+pub(crate) fn dims_xy(dim: u32) -> (f64, f64) {
+    match dim {
+        1 => (1.0, 0.0),
+        2 => (0.0, 1.0),
+        _ => (1.0, 1.0),
+    }
+}
+
+pub(crate) fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
+    b
+}
+
+pub(crate) fn hidden(ids: &mut Ids, m: &str, v: Value) -> Property {
+    let mut p = ids.prop(m, m, v).with_ui(ParamUi::Hidden);
+    p.static_only = true;
+    p
+}
+
+pub(crate) fn fnv(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+pub(crate) type JsonCache<T> = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<T>>>>;
+
+pub(crate) fn parsed<T>(cache: &JsonCache<T>, j: &str, cap: usize, parse: impl FnOnce(&str) -> Option<T>) -> Option<std::sync::Arc<T>> {
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    fnv(&mut h, j.as_bytes());
+    let c = cache.get_or_init(Default::default);
+    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
+        return Some(d.clone());
+    }
+    let d = std::sync::Arc::new(parse(j)?);
+    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > cap {
+        m.clear();
+    }
+    m.insert(h, d.clone());
+    Some(d)
+}
+
+pub(crate) fn f(params: &Params, id: &str) -> f64 {
+    param(params, id).map(Value::as_f64).unwrap_or(0.0)
+}
+pub(crate) fn e(params: &Params, id: &str) -> u32 {
+    param(params, id).map(Value::as_enum).unwrap_or(0)
+}
+pub(crate) fn b(params: &Params, id: &str) -> bool {
+    param(params, id).map(Value::as_bool).unwrap_or(false)
+}
+pub(crate) fn s<'a>(params: &'a Params, id: &str) -> &'a str {
+    match param(params, id) {
+        Some(Value::Str(s)) => s,
+        _ => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,6 +1023,45 @@ mod tests {
         assert_eq!(b, direct);
         assert_eq!(a, c);
         assert_eq!(d, e);
+    }
+
+    /// Layer time from a project cannot run a simulation without end, and a long run keeps a
+    /// bounded number of checkpoints that still give the same answer when seeking.
+    #[test]
+    fn sim_cache_bounds_steps_and_checkpoints() {
+        let c: SimCache<u64> = SimCache::new(2);
+        let count = |s: &mut u64, _: u64| *s += 1;
+        assert_eq!(*c.run(1, u64::MAX, || 0, count), MAX_SIM_STEPS);
+        let n = c.inner.lock().map(|g| g.iter().map(|e| e.checkpoints.len()).max().unwrap_or(0)).unwrap_or(0);
+        assert!(n <= MAX_SIM_CHECKPOINTS + 1, "{n} checkpoints");
+        let fresh: SimCache<u64> = SimCache::new(2);
+        let step = |s: &mut u64, i: u64| *s = s.wrapping_mul(6364136223846793005).wrapping_add(i);
+        let far = *fresh.run(1, 100_000, || 7, step);
+        let mid = *fresh.run(1, 54_321, || 7, step);
+        let again: SimCache<u64> = SimCache::new(2);
+        assert_eq!(*again.run(1, 54_321, || 7, step), mid);
+        assert_eq!(*again.run(1, 100_000, || 7, step), far);
+    }
+
+    /// A request that leaves the cache over its checkpoint cap still finds its own state there.
+    #[test]
+    fn sim_cache_keeps_the_requested_state_when_trimming() {
+        let c: SimCache<u64> = SimCache::new(2);
+        let steps = std::cell::Cell::new(0u64);
+        let count = |s: &mut u64, _: u64| {
+            steps.set(steps.get() + 1);
+            *s += 1;
+        };
+        let target = SIM_CHECKPOINT * (MAX_SIM_CHECKPOINTS as u64 - 1) + SIM_CHECKPOINT - 1;
+        assert_eq!(*c.run(1, target, || 0, count), target);
+        let n = c.inner.lock().map(|g| g.iter().map(|e| e.checkpoints.len()).max().unwrap_or(0)).unwrap_or(0);
+        assert!(n <= MAX_SIM_CHECKPOINTS, "{n} checkpoints");
+        steps.set(0);
+        assert_eq!(*c.run(1, target, || 0, count), target);
+        assert_eq!(steps.get(), 0, "the second request is answered from the cache");
+        // Only the excess is dropped: the other aligned checkpoints stay.
+        let kept = c.inner.lock().map(|g| g[0].checkpoints.len()).unwrap_or(0);
+        assert_eq!(kept, MAX_SIM_CHECKPOINTS, "trimmed to the cap, not halved");
     }
 
     #[test]
@@ -840,5 +1103,38 @@ mod tests {
         let p = Plane { w: 16, h: 16, data: vec![0.7; 256] };
         let o = guided_filter(&g, &p, 2, 1e-3);
         assert!(o.data.iter().all(|v| (v - 0.7).abs() < 1e-3));
+    }
+
+    /// The box mean counts repeated edge pixels instead of visiting them: the same means as a
+    /// direct sum, and a huge radius (a Mocha feather of 1e300) costs a row's worth of work.
+    #[test]
+    fn box_row_matches_a_direct_sum_and_bounds_the_radius() {
+        let src = [1.0f32, 2.0, 3.0, 5.0, 8.0];
+        for r in [0usize, 1, 2, 4, 5, 9, 40] {
+            let mut dst = [0.0f32; 5];
+            box_row(&src, &mut dst, r);
+            for (x, d) in dst.iter().enumerate() {
+                let ri = r as i64;
+                let sum: f64 = (x as i64 - ri..=x as i64 + ri).map(|i| src[i.clamp(0, 4) as usize] as f64).sum();
+                let want = (sum / (2 * r + 1) as f64) as f32;
+                assert!((d - want).abs() < 1e-5, "r={r} x={x}: {d} vs {want}");
+            }
+        }
+        // An infinite last pixel inside the window still yields a finite first mean.
+        let mut inf = [0.0f32; 3];
+        box_row(&[1.0, 2.0, f32::INFINITY], &mut inf, 1);
+        assert!((inf[0] - 4.0 / 3.0).abs() < 1e-6, "{inf:?}");
+        let mut one = [0.0f32];
+        box_row(&[0.25], &mut one, usize::MAX);
+        assert!((one[0] - 0.25).abs() < 1e-6);
+        let mut dst = [0.0f32; 5];
+        box_row(&src, &mut dst, usize::MAX);
+        assert!(dst.iter().all(|v| v.is_finite() && (1.0..=8.0).contains(v)), "{dst:?}");
+        for sigma in [1e300, f64::MAX, f64::INFINITY, f64::NAN, -1.0] {
+            assert_eq!(box_radii(sigma, 3).len(), 3);
+        }
+        let p = Plane { w: 4, h: 3, data: vec![0.5; 12] };
+        let g = gauss_plane(&p, 1e300, 1e300);
+        assert!(g.data.iter().all(|v| (v - 0.5).abs() < 1e-4), "{:?}", g.data);
     }
 }

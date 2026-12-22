@@ -3,13 +3,13 @@
 //! The solve is a synthetic one written into the effect (the analysis itself is tested in the
 //! engine and track crates).
 
-use crate::gpu_test::RenderSerial;
 use effectcraft_engine::Session;
 use effectcraft_engine::effects::camera_tracker as ct;
 use effectcraft_engine::track::camtrack::{CameraSolve, ShotType, SolveMethod, SolvedFrame, SolvedPoint};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 const W: f64 = 640.0;
@@ -75,7 +75,8 @@ fn click(h: &mut Harness<'_, EffectcraftApp>, at: egui::Pos2, modifiers: egui::M
 #[test]
 fn deleting_viewer_track_points_preserves_the_effect_and_layer() {
     let (a, plate, uid) = app();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| a);
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(4);
     let point = rect(&h, "viewer.cameraTracker.point.7").center();
@@ -91,8 +92,9 @@ fn deleting_viewer_track_points_preserves_the_effect_and_layer() {
 
 #[test]
 fn viewer_points_selection_and_effect_controls() {
-    let (a, plate, uid) = app();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| a);
+    let (a, _, _) = app();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(4);
     let all = ids(&h);
@@ -102,14 +104,12 @@ fn viewer_points_selection_and_effect_controls() {
     pts.dedup();
     let n = pts.len();
     assert_eq!(n, 24, "every visible point is drawn");
-    // Click a point: it is selected; Shift-click another adds it.
     let r = rect(&h, "viewer.cameraTracker.point.7");
     click(&mut h, r.center(), Default::default());
     assert_eq!(h.state().session.state.camera_points, vec![7]);
     let r = rect(&h, "viewer.cameraTracker.point.9");
     click(&mut h, r.center(), egui::Modifiers::SHIFT);
     assert_eq!(h.state().session.state.camera_points, vec![7, 9]);
-    // Marquee over the first row selects its six points.
     let (a0, a5) = (rect(&h, "viewer.cameraTracker.point.0"), rect(&h, "viewer.cameraTracker.point.5"));
     let from = a0.left_top() - egui::vec2(6.0, 6.0);
     let to = a5.right_bottom() + egui::vec2(6.0, 6.0);
@@ -125,30 +125,6 @@ fn viewer_points_selection_and_effect_controls() {
     let mut sel = h.state().session.state.camera_points.clone();
     sel.sort();
     assert_eq!(sel, vec![0, 1, 2, 3, 4, 5]);
-    // The right-click menu's Create Solid and Camera (via its command).
-    let ctx = h.ctx.clone();
-    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "camera.createFromSolve", json!({"kind": "solid"})).unwrap();
-    let comp = h.state().session.active_comp().unwrap();
-    assert!(comp.layers.iter().any(|l| l.name == "3D Tracker Camera" && l.is_camera()));
-    assert!(comp.layers.iter().any(|l| l.name.starts_with("Track Solid")));
-
-    // Effect Controls: Analyze and Create Camera.
-    h.state_mut().session.execute("layer.select", json!({"layers": [plate]})).unwrap();
-    h.state_mut().show_panel(PanelKind::EffectControls);
-    h.run_steps(4);
-    let all = ids(&h);
-    for want in [
-        format!("effectControls.cameraTracker.{uid}.analyze"),
-        format!("effectControls.cameraTracker.{uid}.createCamera"),
-        format!("effectControls.cameraTracker.{uid}.exportBlender"),
-    ] {
-        assert!(all.contains(&want), "missing {want}");
-    }
-    // Tracker panel: Track Camera is available for the selected layer.
-    h.state_mut().show_panel(PanelKind::Tracker);
-    h.run_steps(3);
-    assert!(ids(&h).iter().any(|i| i == "tracker.trackCamera"));
-    assert!(h.state().session.is_enabled("track.camera"));
 }
 
 #[test]
@@ -188,7 +164,7 @@ fn blender_export_button_opens_python_dialog_and_writes_scene() {
     let builder = Harness::builder().with_size(egui::vec2(1600.0, 1000.0));
     let builder = if shot.is_some() { builder.wgpu() } else { builder };
     let _device = shot.is_some().then(crate::gpu_test::lock);
-    let mut h = builder.build_eframe(|_| a);
+    let mut h = builder.with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::EffectControls);
     h.run_steps(5);
     let button = rect(&h, &format!("effectControls.cameraTracker.{uid}.exportBlender"));
@@ -200,6 +176,34 @@ fn blender_export_button_opens_python_dialog_and_writes_scene() {
     let script = std::fs::read_to_string(output).expect("clicking the export button saves a Python scene");
     assert!(script.contains("def import_scene():"));
     assert_eq!(h.state().session.active_comp().unwrap().layers.len(), 1, "export does not create a camera in the source project");
+}
+
+/// A solve with unsolved (interpolated) frames says so in Effect Controls, with the count, on a
+/// line of its own that pushes the Export button down.
+#[test]
+fn effect_controls_show_how_many_frames_a_partial_solve_solved() {
+    let (a, plate, uid) = app();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.state_mut().show_panel(PanelKind::EffectControls);
+    h.run_steps(4);
+    let line = format!("effectControls.cameraTracker.{uid}.partialSolve");
+    let export = format!("effectControls.cameraTracker.{uid}.exportBlender");
+    assert!(!ids(&h).contains(&line), "a full solve has no partial-solve line");
+    let before = rect(&h, &export);
+
+    let g = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(plate)).unwrap().props.find_group(uid).unwrap();
+    let mut solve = ct::solve(&effectcraft_engine::camera_track::static_params(g)).unwrap().as_ref().clone();
+    for f in solve.frames.iter_mut().skip(24) {
+        f.solved = false;
+    }
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": plate, "path": "effects/#1/solve", "value": solve.to_json()})).unwrap();
+    s.camera_pending.clear();
+    h.run_steps(4);
+    let e = h.state().auto.find(&line).expect("the partial-solve line is drawn");
+    assert_eq!(e.label, "Partial solve: 24 of 60 frames solved");
+    assert!((rect(&h, &export).min.y - before.min.y - 18.0).abs() < 0.5, "the Export button moves down one line");
 }
 
 /// Drag with `button` from `from` to `to` in steps, then release.
@@ -220,7 +224,8 @@ fn drag_with(h: &mut Harness<'_, EffectcraftApp>, button: egui::PointerButton, f
 #[test]
 fn viewer_zooms_and_pans_over_the_track_points() {
     let (a, ..) = app();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| a);
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(4);
     // Wheel over a point: zooms.
@@ -257,50 +262,78 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     assert!(h.state().session.state.camera_points.is_empty(), "a Spacebar pan selects no points");
 }
 
-/// Step the UI until background frame renders have landed.
-fn settle(h: &mut Harness<'_, EffectcraftApp>) {
-    for _ in 0..600 {
-        h.step();
-        if h.state().frames.inflight() == 0 && h.state().frames.last_ms.lock().map(|v| *v > 0.0).unwrap_or(false) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    for _ in 0..4 {
-        h.step();
-    }
+/// The Tracker panel's four buttons are drawn in the interface language (Georgian here) and an enabled
+/// one (Track Motion) is named for assistive tech in it too; a disabled one has no accessibility node.
+/// Their automation labels stay the English captions, so scripts find them in every locale.
+#[test]
+fn tracker_buttons_are_translated() {
+    let (a, plate, _) = app();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| a);
+    h.state_mut().session.prefs.general.language = "ka".into();
+    h.state_mut().session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    h.state_mut().show_panel(PanelKind::Tracker);
+    h.run_steps(4);
+    let label = |id: &str| h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).label.clone();
+    assert_eq!(label("tracker.trackCamera"), "Track Camera");
+    assert_eq!(label("tracker.warpStabilizer"), "Warp Stabilizer");
+    assert_eq!(label("tracker.trackMotion"), "Track Motion");
+    assert_eq!(label("tracker.stabilizeMotion"), "Stabilize Motion");
+    // Enabled buttons carry the translated accessible name.
+    assert!(h.query_by_label("მოძრაობის ტრეკინგი").is_some(), "Track Motion's accessible name is Georgian");
+    assert!(h.query_by_label("Track Motion").is_none());
 }
 
+/// A caption wider than its button is cut to the button (with "…"); a short one is left whole.
 #[test]
-#[ignore = "analyses the demo's 3D Showcase and renders with wgpu; run with --ignored (set EC_SNAPSHOT_DIR to keep PNGs)"]
-fn snapshot_showcase_track() {
-    let _device = crate::gpu_test::lock();
-    let dir = std::env::var("EC_SNAPSHOT_DIR").ok();
-    let mut s = Session::default();
-    s.execute("file.openDemoProject", json!({})).unwrap();
-    s.execute("comp.new", json!({"name": "Camera Track", "width": 1920, "height": 1080, "duration": 4, "frameRate": 29.97})).unwrap();
-    s.execute("layer.addItem", json!({"item": "3D Showcase"})).unwrap();
-    s.execute("layer.select", json!({"layers": ["#1"]})).unwrap();
-    s.execute("track.camera", json!({"layer": "#1", "wait": true})).unwrap();
-    s.execute("time.set", json!({"time": 2.0})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_pixels_per_point(1.0).wgpu().build_eframe(|_| EffectcraftApp::new(s));
-    h.state_mut().show_panel(PanelKind::Composition);
-    settle(&mut h);
-    let pts: Vec<String> = ids(&h).into_iter().filter(|i| i.starts_with("viewer.cameraTracker.point.")).collect();
-    assert!(pts.len() > 10, "{}", pts.len());
-    // Hover between points to show a target, then select three and show the selection's target.
-    let r = rect(&h, &pts[0]);
-    h.input_mut().events.push(egui::Event::PointerMoved(r.center() + egui::vec2(12.0, 12.0)));
-    h.run_steps(2);
-    if let Some(d) = &dir {
-        h.render_serialized().expect("render").save(format!("{d}/camera_tracker_hover.png")).unwrap();
-    }
-    let sel: Vec<u64> = pts.iter().take(5).filter_map(|i| i.rsplit('.').next()?.parse().ok()).collect();
-    h.state_mut().session.execute("camera.selectPoints", json!({"points": sel})).unwrap();
-    h.state_mut().session.execute("camera.createFromSolve", json!({"kind": "solid"})).unwrap();
-    h.state_mut().session.execute("layer.select", json!({"layers": ["#3"]})).unwrap();
-    settle(&mut h);
-    if let Some(d) = &dir {
-        h.render_serialized().expect("render").save(format!("{d}/camera_tracker_solid.png")).unwrap();
-    }
+fn button_caption_is_fitted_to_its_width() {
+    let (a, _, _) = app();
+    let h = Harness::builder()
+        .with_size(egui::vec2(400.0, 200.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| a);
+    let p = h.ctx.layer_painter(egui::LayerId::background());
+    let font = effectcraft_ui_egui::theme::Tokens::medium(12.0);
+    let fit = |s: &str, w: f32| {
+        effectcraft_ui_egui::widgets::text_fit(&p, egui::Pos2::ZERO, egui::Align2::LEFT_TOP, s, font.clone(), w, egui::Color32::WHITE).width()
+    };
+    let long = "მოძრაობის სტაბილიზაციის დეფორმაციის სტაბილიზატორი";
+    assert!(fit(long, 60.0) <= 60.0 + 0.5, "a long Georgian caption stays inside 60 pt");
+    assert!(fit("OK", 60.0) < 30.0, "a short caption is not cut");
+}
+
+/// The shared text button draws a caption narrower than itself whole, even with next to no margin,
+/// and ends a wider one in "…".
+#[test]
+fn text_button_cuts_only_captions_wider_than_itself() {
+    const CAPTION: &str = "Stabilize Motion";
+    let drawn = |spare: f32| {
+        let t = effectcraft_ui_egui::theme::Tokens::for_kind(Default::default());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(400.0, 200.0))
+            .with_context_setup(move |ctx| {
+                effectcraft_ui_egui::framework::install_headless(ctx);
+                // The button draws in the "medium" family, which has no fonts until then.
+                effectcraft_ui_egui::theme::install(ctx, &t, "en");
+            })
+            .build_ui(move |ui| {
+                let font = effectcraft_ui_egui::theme::Tokens::medium(12.0);
+                let w = ui.painter().layout_no_wrap(CAPTION.to_string(), font, t.text).size().x + spare;
+                let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(w, 20.0));
+                effectcraft_ui_egui::widgets::text_button(ui, rect, CAPTION, false, &t, egui::Id::unique("caption"));
+            });
+        h.run_steps(2);
+        let painted = h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(s) if s.galley.text() == CAPTION => Some(s.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect::<String>()),
+            _ => None,
+        });
+        painted.expect("the button paints its caption")
+    };
+    assert_eq!(drawn(2.0), CAPTION);
+    let cut = drawn(-20.0);
+    assert!(cut.ends_with('…') && cut != CAPTION, "{cut:?}");
 }

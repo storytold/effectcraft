@@ -8,7 +8,7 @@ use effectcraft_render::RenderOpts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, merge_p, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, merge_p, str_p, uint_fit};
 use crate::viewer::{Channel, CustomRgb, SimProfile, Simulation, SnapFeatures, Snapshot};
 use crate::{EngineError, Result, Session, VertexRef, cmd, query};
 
@@ -102,6 +102,10 @@ impl Default for ViewOptions {
 pub struct LockedViewer {
     pub comp: effectcraft_project::ItemId,
     pub view: effectcraft_render::three_d::View3D,
+    /// The camera layer picked in the main view when the viewer was split, for the Active Camera
+    /// view: the locked viewer looks through it instead of the comp's active camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<effectcraft_project::LayerId>,
 }
 
 fn snapping(s: &mut Session, p: &Value) -> Result<Value> {
@@ -159,9 +163,14 @@ fn take_snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let t = s.time_of(cid);
     let scale = f_p(p, "scale").unwrap_or(1.0).clamp(0.05, 1.0);
-    let img = s.render(cid, t, RenderOpts { scale, guides: true, view: s.view_camera(cid).filter(|_| comp.has_3d()), ..Default::default() });
+    // 32 bpc: without the HDR step, so viewer exposure reaches the over-range values (the
+    // display pass applies the step, as for viewer frames).
+    let skip_hdr_step = s.project.settings.bit_depth.levels().is_none();
+    let opts = RenderOpts { scale, guides: true, view: s.view_camera(cid).filter(|_| comp.has_3d()), skip_hdr_step, ..Default::default() };
+    let img = s.render(cid, t, opts);
     let (w, h) = (img.width, img.height);
-    s.snapshot = Some(Snapshot { comp: cid, time: t, scale, image: std::sync::Arc::new(img) });
+    let encoding = crate::viewer::FrameEncoding::of(&s.project.settings, skip_hdr_step);
+    s.snapshot = Some(Snapshot { comp: cid, time: t, scale, image: std::sync::Arc::new(img), encoding });
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
     Ok(json!({"width": w, "height": h, "time": t.seconds()}))
 }
@@ -200,7 +209,7 @@ fn fast_previews(s: &mut Session, p: &Value) -> Result<Value> {
 fn guide_index(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::ItemId, usize)> {
     let cid = comp_id(s, p)?;
     let n = s.project.comp(cid).ok_or(EngineError::NoComp)?.guides.len();
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "missing `index`"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(cmd, "missing `index`"))?;
     if i >= n {
         return Err(bad(cmd, format!("no guide {i} (the comp has {n})")));
     }
@@ -277,10 +286,11 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
         path.vertices.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), v| ([lo[0].min(v[0]), lo[1].min(v[1])], [hi[0].max(v[0]), hi[1].max(v[1])]));
     let bounds = [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]];
     let name = str_p(p, "name").map(str::to_string);
+    let span = super::layer::new_layer_span(s, &comp);
     let (lid, group, path_uid) = s.edit("Pen Tool", None, |proj, st| {
         let lid = match target {
             Some(l) => l,
-            None => super::shape_tool::new_shape_layer(proj, st, &comp, cid, name.as_deref(), None)?,
+            None => super::shape_tool::new_shape_layer(proj, st, &comp, cid, name.as_deref(), None, span)?,
         };
         let mut next = proj.next_id;
         let mut ids = Ids(&mut next);
@@ -291,22 +301,27 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
         let g = build::shape_group(&mut ids, "Shape 1", items);
         proj.next_id = next;
         let group = super::shape_tool::add_to_contents(proj, cid, lid, g, [0.0, 0.0], "shape.newPath")?;
-        st.selected_layers = vec![lid];
+        super::layer::set_layers(st, vec![lid]);
         st.selected_vertices = vec![VertexRef { layer: lid, mask: path_uid, index: n - 1 }];
         Ok((lid, group, path_uid))
     })?;
+    if target.is_none() {
+        super::layer::show_span(s, cid, span);
+    }
     Ok(json!({"layer": lid.0, "group": group, "path": path_uid}))
 }
 
-/// Snapshot image as straight 8-bit RGBA rows (for frontends / `--out`).
+/// Snapshot image as straight 8-bit RGBA rows (for frontends / `--out`), with the HDR step a
+/// 32 bpc snapshot was taken without.
 pub fn snapshot_rgba8(s: &Session) -> Option<(u32, u32, Vec<u8>)> {
     let snap = s.snapshot.as_ref()?;
     let img = &snap.image;
     let mut out = Vec::with_capacity(img.data.len() * 4);
     for p in &img.data {
         let a = p[3].clamp(0.0, 1.0);
-        let un = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
-        out.extend([un(p[0]), un(p[1]), un(p[2]), a].map(|v| (v * 255.0 + 0.5) as u8));
+        let un = |c: f32| if a > 0.0 { c / a } else { 0.0 };
+        let c = snap.encoding.finish([un(p[0]), un(p[1]), un(p[2])]).map(|v| v.clamp(0.0, 1.0));
+        out.extend([c[0], c[1], c[2], a].map(|v| (v * 255.0 + 0.5) as u8));
     }
     Some((img.width, img.height, out))
 }
@@ -315,7 +330,7 @@ fn shape_layer_or_none(s: &Session) -> std::result::Result<(), String> {
     has_comp(s)
 }
 
-// ---------------------------------------------------------------- display colour, locked viewer
+// display colour, locked viewer
 
 /// View ▸ Use Display Color Management (toggle, or `value`).
 fn display_cm(s: &mut Session, p: &Value) -> Result<Value> {
@@ -450,9 +465,21 @@ fn split_locked(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => effectcraft_render::three_d::View3D::from_id(v).ok_or_else(|| bad("view.splitLockedViewer", format!("unknown view `{v}`")))?,
         None => s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default(),
     };
-    s.state.locked_viewer = Some(LockedViewer { comp: cid, view });
+    // Split from a main view that looks through a picked camera, the locked viewer keeps that camera.
+    let camera = if view == effectcraft_render::three_d::View3D::ActiveCamera { s.view_camera_layer(cid) } else { None };
+    let locked = LockedViewer { comp: cid, view, camera };
+    s.state.locked_viewer = Some(locked);
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
-    Ok(json!({"comp": cid.0, "view": view.id()}))
+    Ok(locked_json(&locked))
+}
+
+/// The locked viewer's JSON: `camera` appears only when a camera is picked, as in the struct.
+fn locked_json(l: &LockedViewer) -> Value {
+    let mut out = json!({"comp": l.comp.0, "view": l.view.id()});
+    if let Some(c) = l.camera {
+        out["camera"] = json!(c.0);
+    }
+    out
 }
 
 fn close_locked(s: &mut Session, _: &Value) -> Result<Value> {
@@ -475,7 +502,7 @@ fn display_color_state(s: &mut Session, _: &Value) -> Result<Value> {
         "display": s.prefs.previews.display_profile,
         "workingSpace": s.project.settings.working_space.map(|w| w.id()),
         "active": crate::viewer::DisplayColor::of(s).is_some(),
-        "lockedViewer": s.state.locked_viewer.map(|l| json!({"comp": l.comp.0, "view": l.view.id()})),
+        "lockedViewer": s.state.locked_viewer.as_ref().map(locked_json),
     }))
 }
 

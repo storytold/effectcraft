@@ -8,7 +8,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::prop::prop_ref;
-use super::{CommandSpec, b_p, bad, f_p, has_comp, has_keys, merge_p};
+use super::{CommandSpec, b_p, bad, f_p, fit, has_comp, has_keys, merge_p, uint_fit, uint_of};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 fn v3(v: Option<&Value>) -> Option<[f64; 3]> {
@@ -31,9 +31,6 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(g), Some((_, b))) if gesture => (g.from.clone(), Some(b.clone())),
         _ => (s.state.selected_keys.clone(), None),
     };
-    if from_start {
-        s.key_move = merge.map(|m| crate::KeyMove { merge: m.to_string(), from: sel.clone(), total: Tick::ZERO });
-    }
     // The comp as it was when the drag started (its keys are what the transform applies to).
     let start = base.clone().unwrap_or_else(|| s.project.clone());
     let comp = start.comp(cid).ok_or(EngineError::NoComp)?;
@@ -44,10 +41,19 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     let voff = f_p(p, "valueOffset").unwrap_or(0.0);
     let va = f_p(p, "valueAnchor").unwrap_or(0.0);
     // `dim` (one dimension) or `dims` (several); none = every dimension.
-    let dims: Option<Vec<usize>> = match (p.get("dim").and_then(Value::as_u64), p.get("dims").and_then(Value::as_array)) {
-        (Some(d), _) => Some(vec![d as usize]),
-        (None, Some(a)) => Some(a.iter().filter_map(Value::as_u64).map(|d| d as usize).collect()),
-        _ => None,
+    let dims = match (uint_fit::<usize>(p, "dim")?, p.get("dims")) {
+        (Some(d), _) => Some(vec![d]),
+        (None, Some(Value::Array(a))) => {
+            let mut dimensions = Vec::new();
+            for d in a {
+                if let Some(d) = uint_of(Some(d), "dims")? {
+                    dimensions.push(fit::<usize>(d, "dims")?);
+                }
+            }
+            Some(dimensions)
+        }
+        (None, None | Some(Value::Null)) => None,
+        (None, Some(_)) => return Err(bad("keys.transform", "`dims` is a list of dimension indices")),
     };
     if !ts.is_finite() || ts <= 0.0 {
         return Err(bad("keys.transform", "`timeScale` must be positive"));
@@ -60,7 +66,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         fr.snap_nearest(Tick::from_seconds_f64(x.max(0.0)))
     };
     let touch_values = vs != 1.0 || voff != 0.0;
-    s.edit("Transform Keyframes", merge, |proj, st| {
+    let result = s.edit("Transform Keyframes", merge, |proj, st| {
         if let Some(b) = base {
             *proj = (*b).clone();
         }
@@ -110,7 +116,11 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         st.selected_keys = new_sel;
         Ok(json!({"keys": st.selected_keys.len()}))
-    })
+    })?;
+    if from_start {
+        s.key_move = merge.map(|m| crate::KeyMove { merge: m.to_string(), from: sel, total: Tick::ZERO });
+    }
+    Ok(result)
 }
 
 /// Spatial tangents of one key of a spatial property (motion path handles), relative to the key

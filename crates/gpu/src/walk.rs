@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
-use effectcraft_project::{ItemId, Layer, Quality};
+use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, Renderer, styles};
 use effectcraft_time::Tick;
@@ -17,22 +17,59 @@ use effectcraft_time::Tick;
 use crate::context::{Enc, GpuImage};
 use crate::ops;
 
-/// The size [`render`] renders `comp_id` at, without rendering it.
+/// Full output dimensions for the YUV encoder, which only accepts whole frames.
 pub(crate) fn frame_size(r: &Renderer, comp_id: ItemId, t: Tick) -> Option<(u32, u32)> {
     let ctx = r.eval_ctx(comp_id, t)?;
     Some(effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale))
+}
+
+/// Only shrink the destination canvas. Renderer::placement already subtracts the
+/// ROI origin. Source effects, their sampling grids and layer cache keys stay intact.
+/// Decline scenes that require a full canvas, destination coordinates or a 3D camera.
+fn roi_size(r: &Renderer, ctx: &EvalCtx, full: (u32, u32)) -> Option<(u32, u32)> {
+    let [x, y, w, h] = r.opts.roi?;
+    if r.depth() != 0
+        || ![x, y, w, h, r.opts.scale].into_iter().all(f64::is_finite)
+        || r.opts.scale <= 0.0
+        || x < 0.0
+        || y < 0.0
+        || x + w > f64::from(ctx.comp.width)
+        || y + h > f64::from(ctx.comp.height)
+        || ctx.comp.has_3d()
+    {
+        return None;
+    }
+    let (left, top, width, height) = r.roi_offset()?;
+    // Independent rounding of origin and size can add a pixel at reduced scale.
+    if left + f64::from(width) > f64::from(full.0) || top + f64::from(height) > f64::from(full.1) {
+        return None;
+    }
+    for layer in r.visible_layers(ctx) {
+        if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape)
+            || layer.switches.adjustment
+            || (r.opts.motion_blur && ctx.comp.enable_motion_blur && layer.switches.motion_blur)
+            || layer.blend_mode != BlendMode::Normal
+            || layer.preserve_transparency
+            || layer.track_matte.is_some()
+            || r.quality(layer) == Quality::Wireframe
+            || styles::active(ctx, layer)
+        {
+            return None;
+        }
+    }
+    Some((width, height))
 }
 
 /// Render a comp frame into a GPU image (the canvas in the output space, as
 /// `Renderer::comp_frame_cpu` returns it). `None` when something cannot run here (the caller
 /// renders on the CPU instead).
 pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick) -> Option<GpuImage> {
-    // Region-of-interest frames are cropped on the CPU path.
-    if r.opts.roi.is_some() {
+    if r.opts.roi.is_some() && (cfg!(target_arch = "wasm32") || e.g.deferred.is_some()) {
         return None;
     }
     let ctx = r.eval_ctx(comp_id, t)?;
-    let (w, h) = effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale);
+    let full = effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale);
+    let (w, h) = if r.opts.roi.is_some() { roi_size(r, &ctx, full)? } else { full };
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
@@ -45,8 +82,9 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
     if let Some(l) = pipe.levels {
         canvas = ops::quantize(e, &canvas, l);
     }
+    let out = r.output_pipe();
     if r.depth() == 0
-        && let Some(c) = pipe.output()
+        && let Some(c) = out.output()
     {
         canvas = ops::convert(e, &canvas, &c);
         if let Some(l) = pipe.levels {
@@ -54,7 +92,7 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
         }
     }
     if r.depth() == 0
-        && let Some((lin, mode, enc)) = pipe.output_hdr()
+        && let Some((lin, mode, enc)) = out.output_hdr()
     {
         on_cpu(e, &mut canvas, |img| {
             effectcraft_render::color::output_hdr(img, lin, mode, enc);
@@ -213,6 +251,12 @@ fn draw_collapsed<'a>(
 }
 
 fn draw_layer(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
+    let out = draw_layer_on(e, r, ctx, layer, canvas);
+    e.mem_gate();
+    out
+}
+
+fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     if layer.switches.adjustment {
         if draw_adjustment(e, r, ctx, layer, canvas).is_some() {
             return Some(());
@@ -228,37 +272,78 @@ fn draw_layer(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &
     if opacity <= 0.0 {
         return Some(());
     }
+    if r.paired_effect_motion(ctx, layer) {
+        let backdrop = canvas.clone();
+        let mut accumulated = e.zeros(canvas.width, canvas.height);
+        r.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
+            let mut image = backdrop.clone();
+            draw_layer(e, sample, at, layer, &mut image)?;
+            accumulated = ops::warp(
+                e,
+                &accumulated,
+                &image,
+                &effectcraft_geom::Mat3::IDENTITY,
+                ops::WarpOptions { sampling: effectcraft_raster::Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 },
+                Some(weight),
+            );
+            Some(())
+        })?;
+        *canvas = accumulated;
+        return Some(());
+    }
     if let Some(done) = draw_precomp(e, r, ctx, layer, canvas, opacity) {
         return done;
     }
     if let Some(done) = draw_resident_fx(e, r, ctx, layer, canvas, opacity) {
         return done;
     }
+    if let Some(done) = draw_picture(e, r, ctx, layer, canvas, opacity) {
+        return done;
+    }
     let Some(st) = r.styled_layer(ctx, layer) else { return Some(()) };
     if st.plain {
         return composite_layer(e, r, ctx, layer, &st.body, canvas, opacity);
     }
-    // Layer styles: exterior passes with their own modes, then the body; the layer's opacity
-    // fades the whole stack; knockout and channel switches as on the CPU.
+    // Layer styles: exterior passes with their own modes and the body with the layer's mode,
+    // the outside of a Stroke combined beside the body where they share a pixel; the layer's
+    // opacity fades the whole stack; knockout, channel switches and motion blur sub-samples
+    // (a Dissolve body averaged first, then dissolved once) as on the CPU.
     let bl = styles::blending(ctx, layer);
     let (w, h) = (canvas.width, canvas.height);
+    let pl = r.styled_placement(ctx, layer, &st);
+    let mut passes = Vec::with_capacity(st.passes.len());
+    for ((b, m), at) in st.passes.iter().zip(pl.passes) {
+        passes.push((Placed::upload(e, b, at)?, *m));
+    }
+    let body = Placed::upload(e, &st.body, pl.body)?;
     if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
-        let mut iso = e.zeros(w, h);
-        for (b, m) in &st.passes {
-            iso = place(e, r, ctx, layer, b, &iso, *m, 1.0, None)?;
-        }
-        iso = place(e, r, ctx, layer, &st.body, &iso, BlendMode::Normal, 1.0, None)?;
+        let clear = e.zeros(w, h);
+        let iso = average_samples(e, &clear, pl.samples, |e, i, img| warp_stack(e, img, &passes, &body, i, BlendMode::Normal));
         return composite_iso(e, r, ctx, layer, iso, canvas, opacity);
     }
-    let mut tmp = canvas.clone();
-    if bl.knockout > 0 {
-        let k = place(e, r, ctx, layer, &st.content, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-        tmp = ops::knockout(e, &tmp, &k);
-    }
-    for (b, m) in &st.passes {
-        tmp = place(e, r, ctx, layer, b, &tmp, *m, 1.0, None)?;
-    }
-    tmp = place(e, r, ctx, layer, &st.body, &tmp, layer.blend_mode, 1.0, None)?;
+    let content = if bl.knockout > 0 { Some(Placed::upload(e, &st.content, pl.content)?) } else { None };
+    let knock = |e: &mut Enc, i: usize, mut img: GpuImage| {
+        if let Some(c) = &content {
+            let clear = e.zeros(w, h);
+            let k = c.warp(e, clear, i, BlendMode::Normal);
+            img = ops::knockout(e, &img, &k);
+        }
+        img
+    };
+    let tmp = if matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
+        let below = average_samples(e, canvas, pl.samples, |e, i, img| {
+            let img = knock(e, i, img);
+            warp_passes(e, img, &passes, i)
+        });
+        let clear = e.zeros(w, h);
+        let averaged = average_samples(e, &clear, pl.samples, |e, i, img| body.warp(e, img, i, BlendMode::Normal));
+        ops::blend_full(e, &below, &averaged, layer.blend_mode, 1.0, body.at.seed, None)
+    } else {
+        average_samples(e, canvas, pl.samples, |e, i, img| {
+            let img = knock(e, i, img);
+            warp_stack(e, img, &passes, &body, i, layer.blend_mode)
+        })
+    };
     *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity);
     Some(())
 }
@@ -272,23 +357,58 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     if !layer.switches.effects
         || layer.effects().is_none_or(|f| f.children.is_empty())
         || styles::active(ctx, layer)
-        || layer.preserve_transparency
-        || r.track_matte(ctx, layer).is_some()
         // Unchanged since the last frame: the cached result uploads once (the usual path).
         || r.layer_is_static(ctx, layer)
     {
         return None;
     }
-    let input = r.layer_input(ctx, layer, 0)?;
-    if input.img.is_empty() {
-        return Some(Some(()));
+    // Keep animated effects on the device through isolation, matte / Preserve Transparency
+    // and blend. Leave CPU stacks, profiling and unavailable accelerators on the old path.
+    let isolated = layer.preserve_transparency || r.track_matte(ctx, layer).is_some();
+    if isolated {
+        if r.profile.is_some() {
+            return None;
+        }
+        let accel = r.active_accel()?;
+        let mut enabled = layer.effects()?.groups().filter(|g| g.enabled).peekable();
+        enabled.peek()?;
+        for group in enabled {
+            let effectcraft_project::GroupKind::Effect { effect } = &group.kind else { return None };
+            let spec = effectcraft_effects::find(effect)?;
+            if !spec.gpu || !accel.supports_effect(spec.id) || spec.id == "ec.channel.cccomposite" {
+                return None;
+            }
+        }
     }
-    let Some(src) = e.g.upload_buf(&input) else { return Some(None) };
+    // Share the footage picture with all layers that use the same frame and colour conversion.
+    // For other inputs use the cached layer buffer.
+    let (src, offset, scale) = match picture(r, ctx, layer) {
+        Some(p) => {
+            if p.img.is_empty() {
+                return Some(Some(()));
+            }
+            let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+            (src, p.effect_offset, p.scale)
+        }
+        None => {
+            let input = r.layer_input(ctx, layer, 0)?;
+            if input.img.is_empty() {
+                return Some(Some(()));
+            }
+            let Some(src) = e.g.upload_buf(&input) else { return Some(None) };
+            (src, input.offset, input.scale)
+        }
+    };
     let pipe = r.pipe();
     // `layer_input` is in effect space: run the stack there, then back to layer space.
-    let mut fx = crate::effects::GpuFx::new(e, src, input.offset, input.scale, pipe.levels);
+    let mut fx = crate::effects::GpuFx::new(e, src, offset, scale, pipe.levels);
+    if isolated {
+        fx.require_resident();
+    }
     let origin = r.run_layer_effects_on(ctx, layer, &mut fx);
-    let Some((mut img, mut offset, scale)) = fx.finish() else { return Some(None) };
+    let Some((mut img, mut offset, scale)) = fx.finish() else {
+        return if isolated && e.g.check_health().is_ok() { None } else { Some(None) };
+    };
     offset = [offset[0] - origin[0] * scale, offset[1] - origin[1] * scale];
     if img.width == 0 || img.height == 0 {
         return Some(Some(()));
@@ -298,7 +418,60 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     }
     // The placement only reads the buffer's size, offset and scale.
     let shape = Buf { img: Image { width: img.width, height: img.height, data: Vec::new() }, offset, scale };
-    Some(place_src(e, r, ctx, layer, &shape, img, canvas, layer.blend_mode, opacity, pipe.levels).map(|c| *canvas = c))
+    #[cfg(test)]
+    if isolated {
+        ISOLATED_DRAWS.with(|count| count.set(count.get() + 1));
+    }
+    Some(composite_src(e, r, ctx, layer, &shape, img, canvas, opacity))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ISOLATED_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Shared footage pictures ([`picture`]); tests turn it off to compare.
+pub(crate) static SHARED_PICTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The layer's source as a shareable footage picture (`Renderer::footage_picture`), unless
+/// sharing is off or per-layer timings are being recorded (those time the layer-cache path).
+fn picture(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_render::FootagePicture> {
+    if !SHARED_PICTURES.load(std::sync::atomic::Ordering::Relaxed) || r.profile.is_some() {
+        return None;
+    }
+    r.footage_picture(ctx, layer)
+}
+
+/// A plain footage layer with a shareable picture (`Renderer::footage_picture`) and no
+/// conversion to the blending space. Place it using the texture shared by all layers with
+/// the same input frame and working-space conversion. `None` lets other paths handle the
+/// layer. `Some(None)` reports a GPU failure.
+fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32) -> Option<Option<()>> {
+    if (layer.switches.effects && layer.effects().is_some_and(|f| !f.children.is_empty())) || styles::active(ctx, layer) || r.pipe().to_blend().is_some() {
+        return None;
+    }
+    let p = picture(r, ctx, layer)?;
+    if p.img.is_empty() {
+        return Some(Some(()));
+    }
+    let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+    // The placement only reads the buffer's size, offset and scale.
+    let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
+    Some(composite_src(e, r, ctx, layer, &shape, src, canvas, opacity))
+}
+
+/// [`composite_layer`] of a GPU image `src` shaped like `shape`.
+#[allow(clippy::too_many_arguments)]
+fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape: &Buf, src: GpuImage, canvas: &mut GpuImage, opacity: f32) -> Option<()> {
+    if opacity <= 0.0 {
+        return Some(());
+    }
+    if r.track_matte(ctx, layer).is_none() && !layer.preserve_transparency {
+        *canvas = place_src(e, r, ctx, layer, shape, src, canvas, layer.blend_mode, opacity, r.pipe().levels)?;
+        return Some(());
+    }
+    let iso = place_src(e, r, ctx, layer, shape, src, &e.zeros(canvas.width, canvas.height), BlendMode::Normal, 1.0, None)?;
+    composite_iso(e, r, ctx, layer, iso, canvas, opacity)
 }
 
 /// A 2D precomp layer, its nested comp rendered resident on the GPU (`walk::render` one level
@@ -446,6 +619,75 @@ fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: Gpu
         }
     };
     Some(ops::matte(e, &img, &mimg, kind))
+}
+
+/// A styled layer's buffer on the GPU (none when empty) and where it lands.
+struct Placed {
+    src: Option<GpuImage>,
+    at: effectcraft_render::Placement,
+}
+
+impl Placed {
+    fn upload(e: &mut Enc, buf: &Arc<Buf>, at: effectcraft_render::Placement) -> Option<Self> {
+        let src = if buf.img.is_empty() { None } else { Some(e.g.upload_buf(buf)?) };
+        Some(Self { src, at })
+    }
+
+    fn warp(&self, e: &mut Enc, target: GpuImage, sample: usize, mode: BlendMode) -> GpuImage {
+        let Some(src) = &self.src else {
+            // An empty stencil covers nothing, so nothing below it shows through.
+            return if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) { e.zeros(target.width, target.height) } else { target };
+        };
+        let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
+        ops::warp_q(e, &target, src, &self.at.matrices[sample], opts, None, None)
+    }
+}
+
+/// The exterior passes, bottom first, each composited in its own mode (the outside of a
+/// Stroke included, for a Dissolve body drawn over them afterwards).
+fn warp_passes(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], sample: usize) -> GpuImage {
+    for (pass, blend) in passes {
+        img = pass.warp(e, img, sample, blend.mode);
+    }
+    img
+}
+
+/// One sub-sample of the stack, as the CPU's `warp_stack`: the `Own` passes in their modes,
+/// then the body in `body_mode`, combined beside the outside of a Stroke where they share a
+/// pixel (each share placed on transparency, then `ops::blend_beside` over the backdrop).
+fn warp_stack(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], body: &Placed, sample: usize, body_mode: BlendMode) -> GpuImage {
+    let mut beside = None;
+    for (pass, blend) in passes {
+        match blend.coverage {
+            styles::PassCoverage::Own => img = pass.warp(e, img, sample, blend.mode),
+            styles::PassCoverage::BodyGap => beside = Some((pass, blend.mode)),
+        }
+    }
+    match beside {
+        Some((pass, mode)) => {
+            let (w, h) = (img.width, img.height);
+            let placed_body = body.warp(e, e.zeros(w, h), sample, BlendMode::Normal);
+            let placed_ring = pass.warp(e, e.zeros(w, h), sample, BlendMode::Normal);
+            ops::blend_beside(e, &img, &placed_body, &placed_ring, body_mode, mode, body.at.seed)
+        }
+        None => body.warp(e, img, sample, body_mode),
+    }
+}
+
+/// The stack `draw` composites over `backdrop`, averaged over `samples` motion-blur sub-samples
+/// as the CPU's `composite_styled` does.
+fn average_samples(e: &mut Enc, backdrop: &GpuImage, samples: usize, draw: impl Fn(&mut Enc, usize, GpuImage) -> GpuImage) -> GpuImage {
+    if samples <= 1 {
+        return draw(e, 0, backdrop.clone());
+    }
+    let mut acc = e.zeros(backdrop.width, backdrop.height);
+    let k = 1.0 / samples as f32;
+    for i in 0..samples {
+        let sample = draw(e, i, backdrop.clone());
+        let opts = ops::WarpOptions { sampling: effectcraft_raster::Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        acc = ops::warp(e, &acc, &sample, &effectcraft_geom::Mat3::IDENTITY, opts, Some(k));
+    }
+    acc
 }
 
 /// Draw a processed layer buffer onto `target` (transform, motion blur sub-samples), quantising

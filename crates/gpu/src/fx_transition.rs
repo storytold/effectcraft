@@ -15,8 +15,10 @@
 use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_raster::Image;
 
+use rayon::prelude::*;
+
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, f4, gaussian_blur, kernel};
 
 /// Compute entry points in `fx_transition.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -47,26 +49,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.transition.blockdissolve",
-    "ec.transition.ccglasswipe",
-    "ec.transition.ccgridwipe",
-    "ec.transition.ccimagewipe",
-    "ec.transition.ccjaws",
-    "ec.transition.cclinesweep",
-    "ec.transition.ccradialscalewipe",
-    "ec.transition.ccscalewipe",
-    "ec.transition.cctwister",
-    "ec.transition.ccwarpomatic",
-    "ec.perspective.radialshadow",
-    "ec.distort.ccbender",
-    "ec.distort.ccblobbylize",
-    "ec.perspective.cccylinder",
-    "ec.perspective.ccsphere",
-    "ec.perspective.ccspotlight",
-    "ec.perspective.ccenvironment",
-    "ec.perspective.3dglasses",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::TRANSITION;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -93,22 +76,11 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-// ---------------------------------------------------------------- helpers
-
-/// A same-size per-pixel kernel over `src` (the buffer's size).
-fn kernel(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
-    let out = e.scratch(src.width, src.height);
-    e.pixels(entry, p, src, aux, &out, data);
-    out
-}
+// helpers
 
 fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
     b.img = kernel(e, entry, p, &b.img, aux, data);
     Some(b)
-}
-
-fn f4(v: [f64; 4]) -> [f32; 4] {
-    v.map(|x| x as f32)
 }
 
 fn rgb(c: [f32; 4], w: f32) -> [f32; 4] {
@@ -162,7 +134,7 @@ fn completion(ctx: &EffectCtx) -> f64 {
     (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0)
 }
 
-// ---------------------------------------------------------------- Block Dissolve (transition.rs)
+// Block Dissolve (transition.rs)
 
 fn block_dissolve(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let done = completion(ctx) as f32;
@@ -190,38 +162,29 @@ fn block_dissolve(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_mul", &Params::default(), b, Some(&mask), None)
 }
 
-// ---------------------------------------------------------------- CC Grid Wipe / Radial ScaleWipe / Scale Wipe (transition.rs)
-
-/// transition::max_corner_dist.
-fn max_corner_dist(b: &GBuf, c: (f64, f64), metric: impl Fn(f64, f64) -> f64) -> f64 {
-    let (w, h) = (b.img.width as f64, b.img.height as f64);
-    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().map(|(x, y)| metric(x - c.0, y - c.1)).fold(1e-6, f64::max)
-}
+// CC Grid Wipe / Radial ScaleWipe / Scale Wipe (transition.rs)
 
 fn grid_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let done = completion(ctx);
     if done <= 0.0 {
         return Some(b);
     }
-    let pr = ctx.params;
-    let c = b.to_px(pr.v2("center"));
-    let rot = pr.f("rotation").to_radians();
-    let border = pr.f("border").max(0.0) * b.scale;
-    let tiles = pr.f("tiles").round().clamp(1.0, 500.0);
-    let shape = pr.e("shape");
-    let cs = (ctx.layer_size[0] * b.scale / tiles).max(1.0);
-    let (s, co) = rot.sin_cos();
-    let metric = |dx: f64, dy: f64| match shape {
-        0 => dx.abs(),
-        2 => dx.abs().max(dy.abs()),
-        _ => dx.hypot(dy),
-    };
-    let maxd = max_corner_dist(&b, c, |dx, dy| metric(dx * co + dy * s, -dx * s + dy * co));
-    let mut p = Params::default();
-    p.u[0] = [shape, pr.b("reverse") as u32, 0, 0];
-    p.f[0] = f4([c.0, c.1, s, co]);
-    p.f[1] = f4([cs, maxd, done, border]);
-    run(e, "ftr_grid", &p, b, None, None)
+    // Decide discontinuous tile coverage in the CPU effect's f64 geometry.
+    // Only a scalar mask is uploaded; source pixels and multiplication stay resident.
+    let count = (b.img.width as usize).checked_mul(b.img.height as usize)?;
+    if count.checked_mul(4)? > e.g.device.limits().max_storage_buffer_binding_size as usize {
+        return None;
+    }
+    let geometry = shape(&b);
+    let grid = effectcraft_effects::GridWipe::new(ctx, &geometry);
+    let mut mask = vec![0.0; count];
+    mask.par_chunks_mut((b.img.width as usize).max(1)).enumerate().for_each(|(y, row)| {
+        for (x, value) in row.iter_mut().enumerate() {
+            *value = grid.coverage(x as u32, y as u32);
+        }
+    });
+    let data = e.data(&mask);
+    run(e, "ftr_grid", &Params::default(), b, None, Some(&data))
 }
 
 fn radial_scale_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -230,7 +193,7 @@ fn radial_scale_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     let c = b.to_px(ctx.params.v2("center"));
-    let maxd = max_corner_dist(&b, c, f64::hypot);
+    let maxd = effectcraft_effects::max_corner_dist((b.img.width, b.img.height), c, f64::hypot);
     let mut p = Params::default();
     p.u[0][0] = ctx.params.b("reverse") as u32;
     p.f[0] = f4([c.0, c.1, maxd, done]);
@@ -250,7 +213,7 @@ fn scale_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_scale", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- CC Glass Wipe / Image Wipe / WarpoMatic (transition2.rs)
+// CC Glass Wipe / Image Wipe / WarpoMatic (transition2.rs)
 
 fn glass_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let c = completion(ctx) as f32;
@@ -323,7 +286,7 @@ fn warpomatic(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_warpo", &p, b, Some(&m), data.as_ref())
 }
 
-// ---------------------------------------------------------------- CC Jaws / Line Sweep / Twister (transition2.rs)
+// CC Jaws / Line Sweep / Twister (transition2.rs)
 
 fn jaws(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let c = completion(ctx);
@@ -390,7 +353,7 @@ fn twister(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_twister", &p, b, back.as_ref(), None)
 }
 
-// ---------------------------------------------------------------- Radial Shadow / CC Cylinder / CC Sphere / CC Spotlight (perspective.rs)
+// Radial Shadow / CC Cylinder / CC Sphere / CC Spotlight (perspective.rs)
 
 fn radial_shadow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -439,6 +402,10 @@ fn shading(ctx: &EffectCtx, b: &GBuf, p: &mut Params) {
 }
 
 fn cylinder(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Rotation Order, Position Z or Metal; the CPU effect renders it.
+    if ctx.params.e("rotationOrder") != 0 || ctx.params.f("positionZ") != 0.0 || ctx.params.f("metal") != 0.0 {
+        return None;
+    }
     let pr = ctx.params;
     let (w, h) = (ctx.layer_size[0] * b.scale, ctx.layer_size[1] * b.scale);
     let r = (pr.f("radius") / 100.0 * w / std::f64::consts::TAU).max(0.5);
@@ -466,19 +433,14 @@ fn rot_xyz(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
     let mx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
     let my = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
     let mz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
-    let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
-        let mut o = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-            }
-        }
-        o
-    };
-    mul(mz, mul(my, mx))
+    effectcraft_color::space::mul(&mz, &effectcraft_color::space::mul(&my, &mx))
 }
 
 fn sphere(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Rotation Order, Metal, Reflective, Internal Shadows or Transparency Falloff; the CPU effect renders it.
+    if ctx.params.e("rotationOrder") != 0 || ["metal", "reflective", "internalShadows", "transparencyFalloff"].iter().any(|k| ctx.params.f(k) != 0.0) {
+        return None;
+    }
     let pr = ctx.params;
     let r = (pr.f("radius") * b.scale).max(0.5);
     let c = b.to_px(pr.v2("offset"));
@@ -495,6 +457,10 @@ fn sphere(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn spotlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: a Gel Layer; the CPU effect renders it.
+    if matches!(ctx.params.get("gelLayer"), Some(effectcraft_keyframe::Value::Layer(Some(_)))) {
+        return None;
+    }
     let pr = ctx.params;
     let (w, h) = (ctx.layer_size[0] * b.scale, ctx.layer_size[1] * b.scale);
     let from = b.to_px(pr.v2("from"));
@@ -511,9 +477,13 @@ fn spotlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_spot", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- CC Environment / 3D Glasses (perspective2.rs)
+// CC Environment / 3D Glasses (perspective2.rs)
 
 fn environment(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Horizontal Pan; the CPU effect renders it.
+    if ctx.params.f("horizontalPan") != 0.0 {
+        return None;
+    }
     let pr = ctx.params;
     let (mut env, es, eo, esz) = match ctx.layer_param("environment", true) {
         Some(o) => (e.g.upload_image(&o.buf.img)?, o.buf.scale, o.buf.offset, o.size),
@@ -560,7 +530,7 @@ fn glasses(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- CC Bender / CC Blobbylize (distort3.rs)
+// CC Bender / CC Blobbylize (distort3.rs)
 
 fn bender(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -582,6 +552,10 @@ fn bender(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn blobbylize(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Using AE Lights; the CPU effect renders it.
+    if ctx.params.e("using") == 1 {
+        return None;
+    }
     let pr = ctx.params;
     let soft = pr.f("softness").max(0.0) * b.scale;
     let blob = layer_or_self(e, ctx, &b, "blobLayer")?;

@@ -7,6 +7,8 @@
 use effectcraft_engine::commands::shape_tool::PaintKind;
 use effectcraft_engine::effects::puppet::PinKind;
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
+use std::sync::Arc;
+
 use effectcraft_engine::project::{Comp, Layer, LayerId, LayerSource};
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::render::three_d::{self, CameraState, View3D};
@@ -39,6 +41,18 @@ pub(crate) fn view3d_label(v: View3D) -> &'static str {
     crate::i18n::command_label(id, v.label())
 }
 
+/// A row of a 3D View menu in the interface's language: a camera layer by its name, a view by
+/// [`view3d_label`].
+pub(crate) fn choice_label(c: &three_d::ViewChoice) -> String {
+    c.camera.as_ref().map_or_else(|| view3d_label(c.view).to_string(), |(_, name)| name.clone())
+}
+
+/// The name of the view at layout position `pos`: the camera layer picked by name, else
+/// [`view3d_label`].
+pub(crate) fn pane_view_label(views: &three_d::Views3D, comp: &Comp, pos: usize) -> String {
+    views.picked_camera_name(comp, pos).map_or_else(|| view3d_label(views.view_at(pos)).to_string(), str::to_string)
+}
+
 /// Viewer mapping published each frame (for the control channel and other panels).
 #[derive(Clone, Copy, Debug)]
 pub struct ViewerMap {
@@ -61,6 +75,87 @@ impl ViewerMap {
 /// The `egui::Id` under which the last pass's `ViewerMap` is published.
 fn map_id() -> egui::Id {
     egui::Id::unique("viewer-map")
+}
+
+/// The egui data key (an `egui::Pos2`) of a right-click on the viewer that an overlay sensed:
+/// the viewer opens its context menu there on the next pass.
+pub(crate) const FORWARDED_SECONDARY: &str = "viewer-forwarded-secondary";
+
+/// The egui data key (`(egui::Pos2, egui::Modifiers, u64)`: point, keys, egui pass) of a primary
+/// press an overlay sensed but does not want (the Selection tool's Cryptomatte picking, #2839, when
+/// the pointer left the layer in the pass of the press): the viewer clicks there on the next pass.
+pub(crate) const FORWARDED_PRIMARY: &str = "viewer-forwarded-primary";
+
+/// The egui data key (`()`) of a primary press an overlay claimed although egui handed it to the
+/// viewer (the Selection tool's Cryptomatte picking, #2839, when the pointer arrived on the layer
+/// and pressed in one pass, as a touch or a pen without hover does): the viewer neither clicks
+/// nor drags with it, and lets go of the claim once the button is up.
+pub(crate) const CLAIMED_PRIMARY: &str = "viewer-claimed-primary";
+
+/// Whether an overlay claimed the primary press in progress ([`CLAIMED_PRIMARY`]).
+fn press_claimed(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<()>(egui::Id::unique(CLAIMED_PRIMARY))).is_some()
+}
+
+/// What the viewer's own handles reach this pass, for overlays drawn on top of it.
+#[derive(Clone, Default)]
+struct Grabs {
+    handles: Vec<Pos2>,
+    vertices: Vec<Pos2>,
+    keys: Vec<Pos2>,
+    lights: Vec<Rect>,
+    axes: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    /// Region-of-interest handles.
+    roi: Vec<Pos2>,
+    /// Visible, unlocked guides on screen: (x or y, vertical).
+    guides: Vec<(f32, bool)>,
+}
+
+/// The egui data key of the viewer's [`Grabs`] for the current pass.
+fn grabs_id() -> egui::Id {
+    egui::Id::unique("viewer-grabs")
+}
+
+/// Whether a Selection-tool press at `pos` grabs one of the viewer's own controls (a layer's
+/// bounding-box handle or gizmo arrow, a mask vertex or tangent, a motion-path key, a guide, a
+/// region-of-interest handle) instead of the layer under it, with the reach the viewer gives
+/// them. An overlay that takes presses on a layer leaves these to the viewer.
+pub(crate) fn grabs_at(ctx: &egui::Context, pos: Pos2) -> bool {
+    ctx.data(|d| {
+        let Some(g) = d.get_temp::<Grabs>(grabs_id()) else { return false };
+        let reach = vertex_grab_radius(pos, g.handles.iter().copied());
+        g.handles.iter().any(|h| h.distance(pos) < HANDLE + 2.0)
+            || g.vertices.iter().any(|v| v.distance(pos) < reach)
+            || g.keys.iter().any(|k| k.distance(pos) < 6.0)
+            || g.lights.iter().any(|r| r.contains(pos))
+            || axis_at(&g.axes, pos).is_some()
+            || g.roi.iter().any(|h| h.distance(pos) < 6.0)
+            || g.guides.iter().any(|&(at, vertical)| (if vertical { pos.x } else { pos.y } - at).abs() < 4.0)
+    })
+}
+
+/// The viewer's `zoom` and `pan` are the active pane's: after a pane of the active comp became
+/// active since the viewer's last pass (`view.activatePane`), its own framing comes out now, so a
+/// control request that reads or sets them acts on that pane.
+pub(crate) fn sync_framing(app: &mut EffectcraftApp) {
+    if let Some(cid) = app.session.active_comp_id() {
+        multiview::sync_framing(app, cid);
+    }
+}
+
+/// See [`multiview::stand_in`]: the picture that stands in for the frame on screen of another
+/// layout position, right after a pane became active.
+pub(crate) fn stand_in(app: &EffectcraftApp, ctx: &egui::Context, cid: effectcraft_engine::project::ItemId) -> Option<Option<egui::TextureId>> {
+    multiview::stand_in(app, ctx, cid)
+}
+
+/// After the main window's panels, once per pass of its own: a viewer not drawn since the last
+/// check (its panel closed or behind another tab, no comp open), in the main window or in a
+/// window of its own, has no side pane, so no layout position waits for a frame.
+pub(crate) fn upkeep(app: &EffectcraftApp, ctx: &egui::Context) {
+    if !multiview::take_drawn(ctx) {
+        app.frames.retain_panes(&[]);
+    }
 }
 
 pub fn comp_to_screen(ctx: &egui::Context, p: [f32; 2]) -> Option<Pos2> {
@@ -129,6 +224,7 @@ struct Vw<'a> {
     gesture: Option<Gesture>,
     handle_hits: Vec<(LayerId, usize, Pos2, egui::CursorIcon)>,
     axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    light_handles: Vec<tools::LightHandle>,
     vertex_hits: Vec<VertexHit>,
     vertex_marks: Vec<ov::VertexMark>,
     key_hits: Vec<ov::KeyHit>,
@@ -139,6 +235,7 @@ struct Vw<'a> {
     puppet_layers: Vec<(&'a Layer, super::puppet_tool::Overlay)>,
 }
 
+/// Draws the viewer panel in `rect` for the active comp and handles its input.
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
@@ -146,6 +243,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         empty_state(app, ui, rect);
         return;
     };
+    // A press in an inactive pane of the view layout activates it first: this pass then runs in
+    // that pane, through its view and with its framing, and takes the same press.
+    multiview::pre_activate(app, ui, cid, rect);
+    multiview::sync_framing(app, cid);
+    view::hand_over(app, &ctx, cid);
     let comp = app.session.project.comp_arc(cid).unwrap_or_else(|| effectcraft_engine::project::Comp::new(1920, 1080, Default::default(), Tick::ZERO).into());
     let comp_name = app.session.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let p = ui.painter().clone();
@@ -185,6 +287,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         gesture: None,
         handle_hits: vec![],
         axis_hits: vec![],
+        light_handles: vec![],
         vertex_hits: vec![],
         vertex_marks: vec![],
         key_hits: vec![],
@@ -208,20 +311,25 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
+        reads: None,
     };
     phase_guides(app, &ectx, &mut v);
     phase_layers(app, ui, &ectx, &mut v);
     phase_scene(app, &ectx, &mut v);
+    ov::draw_form_preview(app, &v.painter, &v.map, &ectx);
     phase_rigs(app, ui, &ectx, &mut v);
     let resp = phase_menu(app, ui, &ectx, &mut v);
     phase_hover(app, ui, &ectx, &resp, &mut v);
     phase_press(app, ui, &ectx, &resp, &mut v);
-    phase_dragstart(app, ui, &ectx, &resp, &mut v);
-    phase_drag(app, ui, &ectx, &resp, &mut v);
-    phase_stopped(app, ui, &ectx, &resp, &mut v);
-    phase_clicked(app, &ectx, &resp, &mut v);
-    phase_dblclick(app, &ectx, &resp, &mut v);
+    if !middle_pan(app, ui, &resp, &v) {
+        phase_dragstart(app, ui, &ectx, &resp, &mut v);
+        phase_drag(app, ui, &ectx, &resp, &mut v);
+        phase_stopped(app, ui, &ectx, &resp, &mut v);
+        phase_clicked(app, &ectx, &resp, &mut v);
+        phase_dblclick(app, &ectx, &resp, &mut v);
+    }
     phase_tail(app, ui, &ectx, &mut v);
+    multiview::active_border(app, &ctx, &v.p, cid);
 }
 
 fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw<'_>) {
@@ -234,15 +342,68 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
     let nav_h = if super::precomp::has_flow(app) { 0.0 } else { 24.0 };
     let nav = Rect::from_min_size(rect.min, vec2(rect.width(), nav_h));
     p.rect_filled(nav, 0.0, t.panel_bg);
-    let mut x = nav.min.x + 10.0;
     let open = if nav_h > 0.0 { app.session.state.open_comps.clone() } else { vec![] };
-    for oc in open {
-        let name = app.session.project.item(oc).map(|i| i.name.clone()).unwrap_or_default();
-        let g = p.layout_no_wrap(name.clone(), Tokens::ui(11.5), t.text);
-        let r = Rect::from_min_size(pos2(x, nav.min.y + 3.0), vec2(g.size().x + 16.0, 18.0));
-        let resp = ui.interact(r, egui::Id::unique(("nav", oc.0)), Sense::click());
+    let chips: Vec<(effectcraft_engine::project::ItemId, String, std::sync::Arc<egui::Galley>)> = open
+        .into_iter()
+        .map(|oc| {
+            let name = app.session.project.item(oc).map(|i| i.name.clone()).unwrap_or_default();
+            let g = p.layout_no_wrap(name.clone(), Tokens::ui(11.5), t.text);
+            (oc, name, g)
+        })
+        .collect();
+    let padding = 10.0;
+    let mut bounds = Vec::with_capacity(chips.len());
+    let mut start = padding;
+    for (_, _, g) in &chips {
+        let width = g.size().x + 16.0;
+        bounds.push((start, width));
+        start += width + 4.0;
+    }
+    // A row longer than the viewer scrolls sideways: the mouse wheel or a trackpad swipe over it,
+    // the arrows at its ends, or a composition button taking the keyboard focus (#4721). The
+    // offset is kept per viewer position, and the composition shown is scrolled into view when
+    // it changes.
+    let content_w = bounds.last().map_or(0.0, |&(start, width)| start + width + padding);
+    let overflow = content_w > nav.width();
+    let arrow_w = if overflow { 18.0 } else { 0.0 };
+    let inner = Rect::from_min_max(pos2(nav.min.x + arrow_w, nav.min.y), pos2(nav.max.x - arrow_w, nav.max.y));
+    let max_off = (content_w - inner.width()).max(0.0);
+    let off_id = egui::Id::unique(("viewer-nav-offset", nav.min.x.round() as i32, nav.min.y.round() as i32));
+    let (mut offset, shown_before) = ui.data(|d| d.get_temp::<(f32, u64)>(off_id)).unwrap_or((0.0, u64::MAX));
+    if overflow && ui.rect_contains_pointer(nav) {
+        let d = ui.input(|i| i.smooth_scroll_delta);
+        offset -= if d.x.abs() > d.y.abs() { d.x } else { d.y };
+    }
+    let reveal = |offset: f32, i: usize| -> f32 {
+        let Some(&(start, width)) = bounds.get(i) else { return offset };
+        let end = start + width;
+        if start - padding < offset {
+            start - padding
+        } else if end + padding > offset + inner.width() {
+            end + padding - inner.width()
+        } else {
+            offset
+        }
+    };
+    if shown_before != cid.0
+        && let Some(i) = chips.iter().position(|(oc, ..)| *oc == cid)
+    {
+        offset = reveal(offset, i);
+    }
+    offset = offset.clamp(0.0, max_off);
+    let drawn_offset = offset;
+    let row = p.with_clip_rect(inner);
+    let mut newly_focused = None;
+    for (i, ((oc, name, g), &(start, width))) in chips.into_iter().zip(&bounds).enumerate() {
+        let x = inner.min.x + start - offset;
+        let r = Rect::from_min_size(pos2(x, nav.min.y + 3.0), vec2(width, 18.0));
         let active = oc == cid;
-        p.rect_filled(
+        let resp = ui.interact(r.intersect(inner), egui::Id::unique(("nav", oc.0)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &name));
+        if resp.gained_focus() {
+            newly_focused = Some(i);
+        }
+        row.rect_filled(
             r,
             9.0,
             if active {
@@ -253,13 +414,40 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
                 Color32::TRANSPARENT
             },
         );
-        p.galley_with_override_text_color(pos2(r.min.x + 8.0, r.center().y - g.size().y / 2.0), g, if active { t.tab_text_active } else { t.text_dim });
-        app.auto.add(&format!("viewer.nav.{}", oc.0), r, &name);
+        row.galley_with_override_text_color(pos2(r.min.x + 8.0, r.center().y - g.size().y / 2.0), g, if active { t.tab_text_active } else { t.text_dim });
+        app.auto.add(&format!("viewer.nav.{}", oc.0), r.intersect(inner), &name);
         if resp.clicked() {
             app.session.open_comp(oc);
         }
-        x = r.max.x + 4.0;
     }
+    if let Some(i) = newly_focused {
+        offset = reveal(offset, i);
+    }
+    if overflow {
+        for (back, id, label) in [(true, "viewer.nav.back", "Scroll compositions left"), (false, "viewer.nav.forward", "Scroll compositions right")] {
+            let r = if back {
+                Rect::from_min_size(nav.min, vec2(arrow_w, nav_h))
+            } else {
+                Rect::from_min_size(pos2(nav.max.x - arrow_w, nav.min.y), vec2(arrow_w, nav_h))
+            };
+            let can = if back { offset > 0.5 } else { offset < max_off - 0.5 };
+            let resp = ui.interact(r, egui::Id::unique((id, nav.min.x.round() as i32, nav.min.y.round() as i32)), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, crate::i18n::tr(label)));
+            if can && resp.hovered() {
+                p.rect_filled(r, 0.0, t.hover);
+            }
+            p.text(r.center(), egui::Align2::CENTER_CENTER, if back { "‹" } else { "›" }, Tokens::ui(14.0), if can { t.text } else { t.text_faint });
+            app.auto.add(id, r, label);
+            if can && resp.clicked() {
+                offset += if back { -inner.width() * 0.6 } else { inner.width() * 0.6 };
+            }
+        }
+    }
+    let offset = offset.clamp(0.0, max_off);
+    if offset != drawn_offset {
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(off_id, (offset, cid.0)));
     v.nav = nav;
 }
 
@@ -278,8 +466,8 @@ fn phase_layout(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut
     let err_bar = Rect::from_min_max(pos2(rect.min.x, bar.min.y - err_h), pos2(rect.max.x, bar.min.y));
     let full = Rect::from_min_max(pos2(rect.min.x, nav.max.y), pos2(rect.max.x, err_bar.min.y));
     let pasteboard = app.ui.viewer.pasteboard.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(t.pasteboard);
-    // View ▸ Switch View Layout: extra views (Top / Front / Right) beside the main view, which
-    // keeps the overlays and the interaction.
+    // View ▸ Switch View Layout: the viewer runs in the active pane, with the overlays and the
+    // interaction; the other panes are drawn beside it.
     let full = locked_pane(app, ui, full, pasteboard);
     let area = aux_views(app, ui, comp, cid, full, pasteboard);
     p.rect_filled(area, 0.0, pasteboard);
@@ -288,17 +476,11 @@ fn phase_layout(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut
     let area = vt::inset(app, area);
 
     let (cw, ch) = (comp.width as f32, comp.height as f32);
-    let fit = ((area.width() - 40.0) / cw).min((area.height() - 40.0) / ch).max(0.01);
-    // Fit up to 100% follows the panel's size like Fit does, and stops at 100%.
-    let fit = if app.ui.viewer.fit_up_to_100 { fit.min(1.0 / ctx.pixels_per_point()) } else { fit };
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("viewer-fit"), fit));
-    let zoom = app.ui.viewer.zoom.unwrap_or(fit);
-    let center = area.center() + vec2(app.ui.viewer.pan[0], app.ui.viewer.pan[1]);
-    // On the physical pixel grid, so at 100 % every comp pixel covers exactly one screen pixel
-    // instead of being blended with its neighbour (#882).
     let ppp = ctx.pixels_per_point();
-    let origin = snap_to_pixels(center - vec2(cw * zoom / 2.0, ch * zoom / 2.0), ppp);
-    let map = ViewerMap { origin, zoom, comp: [cw, ch], area };
+    let frame = crate::state::PaneFrame { zoom: app.ui.viewer.zoom, pan: app.ui.viewer.pan };
+    let (map, fit) = multiview::fit_map(area, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("viewer-fit"), fit));
+    let (origin, zoom) = (map.origin, map.zoom);
     ctx.data_mut(|d| d.insert_temp(map_id(), map));
     let comp_rect = Rect::from_min_size(origin, vec2(cw * zoom, ch * zoom));
     let painter = p.with_clip_rect(area);
@@ -329,6 +511,7 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     let painter = v.painter.clone();
     let comp = v.comp;
     // Frame.
+    app.viewer_base_scale = Some((cid, app.viewer_res().scale(zoom, ppp)));
     let scale = app.viewer_scale(zoom, ppp);
     if !app.playback.playing {
         // Queue the frame on screen before any prefetch.
@@ -342,17 +525,24 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the
     // same frame keeps the picture following the pointer instead of freezing until it stops.
-    if let Some((k, img)) = app.frames.get_for_viewer(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+    if let Some(frame) = app.frames.viewer_frame(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+        let k = frame.key;
         let stale = app.viewer_shown.as_ref().is_none_or(|(_, s)| *s != k);
         // A CPU frame goes up again when the magnification calls for another factor.
         let minify = minify_factor(app.session.prefs.viewer_zoom_smooth(), scale, (zoom * ppp) as f64);
-        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|(_, _, m)| *m != minify);
+        // (Half-float frames have no such texture: the display pass makes mips.)
+        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|t| t.minify != minify);
         if stale || refit {
-            show_frame(app, &ctx, k, img, minify);
+            show_frame(app, &ctx, frame, minify);
         } else if let Some((_, s)) = app.viewer_shown.as_mut() {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
         }
+        // The frame on screen is the active pane's, also when that pane became active on the
+        // frame already there (two panes on the same view and magnification). It covers the
+        // current region: the region is part of the key's view.
+        app.ui.viewer.shown_for = Some((cid.0, multiview::active_pos(app, cid)));
+        app.ui.viewer.shown_region = Some((k, app.viewer_region(cid)));
     }
     if app.ui.viewer.transparency_grid {
         checker(&painter, comp_rect);
@@ -465,9 +655,6 @@ fn phase_guides(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {
 
 fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &mut Vw<'_>) {
     let t = v.t;
-    let zoom = v.zoom;
-    let cw = v.cw;
-    let ch = v.ch;
     let map = v.map;
     let time = v.time;
     let ctx = v.ctx.clone();
@@ -487,7 +674,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
     let sel_vertices = app.session.state.selected_vertices.clone();
     // Pen path in progress ends when the tool changes or its mask is gone; Esc / Enter also end
     // free transform.
-    let finish = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) && !ctx.egui_wants_keyboard_input();
+    let finish = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) && !crate::framework::widget_has_keyboard(&ctx);
     if app.ui.tool != Tool::Pen || finish {
         ui.data_mut(|d| d.remove::<(LayerId, u64)>(pen_id()));
     }
@@ -519,8 +706,12 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
         // selected from the Timeline; its controls are interactive once selected.
         for l in comp.layers.iter().filter(|l| selected.contains(&l.id) && l.is_active_at(time) && (l.switches.video || l.source.is_av())) {
             let col = if label_handles { t.label(l.label) } else { t.accent };
-            // Motion path of animated position (keyframes and spatial tangents are draggable).
-            ov::motion_path(app, &painter, &map, ectx, l, col, &mut key_hits, &mut motion_frames);
+            if l.is_3d() {
+                ov::motion_path_3d(app, &painter, &map, ectx, l, col, &cam_state(ectx));
+            } else {
+                // In 2D the projected keys and spatial tangents can also be dragged.
+                ov::motion_path(app, &painter, &map, ectx, l, col, &mut key_hits, &mut motion_frames);
+            }
             // Masks and shape paths.
             if app.ui.viewer.show_masks {
                 let pen = ui.data(|d| d.get_temp::<(LayerId, u64)>(pen_id()));
@@ -591,35 +782,14 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 painter.line_segment([s - vec2(9.0, 0.0), s + vec2(9.0, 0.0)], Stroke::new(1.0, Color32::WHITE));
                 painter.line_segment([s - vec2(0.0, 9.0), s + vec2(0.0, 9.0)], Stroke::new(1.0, Color32::WHITE));
                 app.auto.add(&format!("viewer.anchor.{}", l.id.0), Rect::from_center_size(s, vec2(12.0, 12.0)), "anchor point");
-                // 3D axis gizmo.
+                // 3D axis gizmo (the side panes of a view layout draw the same arrows).
                 if l.is_3d() {
-                    let w = ectx.world_matrix(l);
-                    let pc = cam_state(ectx).projection(cw as f64, ch as f64) * w;
-                    let a3 = effectcraft_engine::geom::vec3(a[0], a[1], a[2]);
-                    let len = 60.0 / zoom as f64;
-                    let pinv = parent_world_inverse(ectx, l);
-                    for (axis, col, name) in [
-                        (effectcraft_engine::geom::vec3(len, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
-                        (effectcraft_engine::geom::vec3(0.0, len, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
-                        (effectcraft_engine::geom::vec3(0.0, 0.0, len), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
-                    ] {
-                        // (clipped at the camera's near plane, #572)
-                        let Some([o, e]) = project_segment(&pc, a3, a3 + axis) else { continue };
-                        // An axis pointing at the camera (Z in the default front view) projects to
-                        // a dot: draw it as a short diagonal stub so it can still be grabbed.
-                        let mut s = [e[0] - o[0], e[1] - o[1]];
-                        if (s[0] * s[0] + s[1] * s[1]).sqrt() * (zoom as f64) < 12.0 {
-                            let k = 24.0 / zoom as f64;
-                            s = [k, -k];
-                        }
-                        let (so, se) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
-                        painter.arrow(so, se - so, Stroke::new(2.0, col));
+                    for g in axis_arrows(ectx, l, a, &map) {
+                        painter.arrow(g.tail, g.tip - g.tail, Stroke::new(2.0, g.color));
                         if !l.switches.locked {
-                            let dir = pinv.apply_vec(w.apply_vec(axis));
-                            let (ax, ay) = axis_drag([dir.x, dir.y, dir.z], s);
                             // The inner part stays on the anchor point, which drags the layer freely.
-                            axis_hits.push((l.id, [so + (se - so) * 0.35, se], ax, ay));
-                            app.auto.add(&format!("viewer.gizmo.{}.{name}", l.id.0), Rect::from_center_size(se, vec2(12.0, 12.0)), "3D axis");
+                            axis_hits.push((l.id, [g.tail + (g.tip - g.tail) * 0.35, g.tip], g.drag.0, g.drag.1));
+                            app.auto.add(&format!("viewer.gizmo.{}.{}", l.id.0, g.name), Rect::from_center_size(g.tip, vec2(12.0, 12.0)), "3D axis");
                         }
                     }
                 }
@@ -773,12 +943,14 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 
     // Cameras and lights (wireframes) and the 3D view name.
     if comp.has_3d() {
-        let through_active = VIEW_CAM.with(|c| c.get()).is_none();
-        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through_active, None);
-        let view = app.session.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
-        let label = match (view, comp.active_camera(time)) {
-            (View3D::ActiveCamera, Some(c)) => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
-            (v, _) => view3d_label(v).to_string(),
+        let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
+        let active = views.active();
+        let through = views.through_camera(comp, time, active);
+        let handles = (app.ui.tool == Tool::Selection && app.layer_controls_visible()).then_some(&mut v.light_handles);
+        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through.map(|l| l.id), None, handles);
+        let label = match (views.view_at(active), through) {
+            (View3D::ActiveCamera, Some(c)) if views.picked_camera_name(comp, active).is_none() => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
+            _ => pane_view_label(&views, comp, active),
         };
         painter.text(area.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, Tokens::ui(12.0), t.text_dim);
     }
@@ -823,25 +995,48 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     // Project items, files and effects dropped on the viewer.
     super::viewer_drop::show(app, ui, &painter, &map, ectx);
 
-    // Interaction.
-    let resp = ui.interact(area, egui::Id::unique("viewer-interact"), Sense::click_and_drag());
+    // Each pane of the view layout has its own id: a press that activated this pane in this pass
+    // (`multiview::pre_activate`) was its sensor's, and is this interaction's now.
+    let viewer = multiview::input_id(multiview::active_pos(app, cid));
+    let resp = ui.interact(area, viewer, Sense::click_and_drag());
+    crate::framework::host_canvas(ui.ctx(), viewer);
     let menu_hits_id = egui::Id::unique(("viewer-menu-hits", cid.0));
-    if resp.secondary_clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        // Picking an already selected layer preserves the group; an unselected hit
-        // becomes the target, using the same visible/unlocked hit test as left-click.
-        pick(app, ectx, map.to_comp(pos), false);
+    // A right-click an overlay took (the Cryptomatte eyedropper's) opens the menu too.
+    let forwarded = ui.data_mut(|d| d.remove_temp::<egui::Pos2>(egui::Id::unique(FORWARDED_SECONDARY)));
+    if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()).or(forwarded) {
+        // The layer a left click there would select: the topmost one, keeping the group when it
+        // is already selected (#1535), or the selected layer whose shown path is under the
+        // pointer. The menu's list reaches the layers under it.
+        if ov::segment_at(&v.paths, &map, pos, 6.0).is_none() {
+            click_pick(app, ectx, map.to_comp(pos), false);
+        }
         let point = map.to_comp(pos);
         let hits: Vec<(u64, String)> = layers_at(ectx, point).map(|l| (l.id.0, l.name.clone())).collect();
         ui.data_mut(|d| d.insert_temp(menu_hits_id, hits));
     }
     let context_layers: Vec<u64> =
         app.session.state.selected_layers.iter().filter(|id| comp.layer(**id).is_some_and(|l| !l.switches.locked)).map(|id| id.0).collect();
+    // With a Type tool active, a right-click on text opens the text menu instead of the layer menu.
+    let type_menu_layers: Vec<u64> = if matches!(app.ui.tool, Tool::Type | Tool::TypeVertical) {
+        context_layers.iter().copied().filter(|id| comp.layer(LayerId(*id)).is_some_and(|l| matches!(l.source, LayerSource::Text))).collect()
+    } else {
+        Vec::new()
+    };
     let mut context_actions = Vec::new();
-    let copy_frame = crate::i18n::label(app, "comp.copyFrame", "Copy Frame to Clipboard");
-    crate::widgets::context_menu(&resp, |ui| {
+    let menu = egui::Popup::context_menu(&resp).style(crate::widgets::menu_style);
+    let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
+    if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
         let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
+        if !type_menu_layers.is_empty() {
+            // The text layer that was right-clicked (the topmost one under the pointer) leads the
+            // menu, as a right-click on an already selected layer keeps the selection's order.
+            let mut layers = type_menu_layers.clone();
+            if let Some(i) = hits.iter().find_map(|(id, _)| layers.iter().position(|l| l == id)) {
+                layers[..=i].rotate_right(1);
+            }
+            super::viewer_text::context_menu(app, ui, &layers, &mut context_actions);
+            return;
+        }
         if !hits.is_empty() {
             ui.menu_button(crate::i18n::tr("Select"), |ui| {
                 crate::widgets::menu_scroll(ui, false, |ui| {
@@ -856,7 +1051,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             ui.separator();
         }
         if context_layers.is_empty() {
-            ui.label(crate::i18n::tr("No unlocked layer selected"));
+            super::timeline::new_layer_menu(ui, &mut app.auto, "viewer.context", &[], &mut context_actions);
         } else {
             let caps = context_layers.iter().filter_map(|id| comp.layer(effectcraft_engine::project::LayerId(*id))).fold(
                 super::timeline::LayerMenuCaps::default(),
@@ -865,30 +1060,89 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
                     caps.vector |= c.vector;
                     caps.text |= c.text;
                     caps.source |= c.source;
+                    caps.fit_mask |= c.fit_mask;
                     caps
                 },
             );
             super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
         }
         ui.separator();
-        if ui.button(copy_frame).clicked() {
-            context_actions.push(("comp.copyFrame".to_owned(), serde_json::json!({"comp": cid.0})));
+        if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
+            context_actions.push(action);
             ui.close();
         }
-        // The comp this viewer shows, which is not always the active one.
-        let settings = ui.button(crate::i18n::tr("Composition Settings…"));
-        app.auto.add("viewer.context.settings", settings.rect, "Composition Settings…");
-        if settings.clicked() {
-            context_actions.push(("comp.settings".to_owned(), serde_json::json!({"comp": cid.0})));
-            ui.close();
-        }
+        let preview = ui.menu_button(crate::i18n::command_label("", "Preview"), |ui| {
+            let params = serde_json::json!({});
+            let label = "Play Current Preview";
+            let play = ui.button(crate::i18n::context_item("playback.toggle", &params, label));
+            app.auto.add_response("viewer.context.preview.play", &play, label);
+            if play.clicked() {
+                context_actions.push(("playback.toggle".into(), params.clone()));
+                ui.close();
+            }
+            for (key, command, label, checked) in [
+                ("cacheWhenIdle", "playback.cacheWhenIdle", "Cache Frames When Idle", app.ui.cache_when_idle),
+                ("audio", "playback.audio", "Audio", app.session.prefs.preview.active().include_audio),
+            ] {
+                let response = ui.selectable_label(checked, crate::i18n::context_item(command, &params, label));
+                app.auto.add_response(&format!("viewer.context.preview.{key}"), &response, label);
+                if response.clicked() {
+                    context_actions.push((command.into(), params.clone()));
+                    ui.close();
+                }
+            }
+        });
+        app.auto.add_response("viewer.context.preview", &preview.response, "Preview");
+        let layout = ui.menu_button(crate::i18n::command_label("", "Switch View Layout"), |ui| {
+            for (views, label) in [(1, "1 View"), (2, "2 Views"), (4, "4 Views")] {
+                let params = serde_json::json!({"views": views});
+                let text = crate::i18n::context_item("view.layout", &params, label);
+                let response = ui.selectable_label(app.session.state.view_layout.max(1) == views, text);
+                app.auto.add_response(&format!("viewer.context.layout.{views}"), &response, label);
+                if response.clicked() {
+                    context_actions.push(("view.layout".into(), params));
+                    ui.close();
+                }
+            }
+        });
+        app.auto.add_response("viewer.context.layout", &layout.response, "Switch View Layout");
     });
     for (id, params) in context_actions {
-        if let Err(e) = crate::menus::invoke(app, &ctx, &id, params) {
-            app.ui.status = e;
+        match crate::menus::invoke(app, &ctx, &id, params) {
+            // The edit starts typing at once, as a double-click on the text does.
+            Ok(_) if id == "text.edit" => ui.memory_mut(|m| m.request_focus(super::viewer_text::focus_id())),
+            Ok(_) => {}
+            Err(e) => app.ui.status = e,
         }
     }
     resp
+}
+
+const COMP_ENTRIES: [(&str, &str, &str, bool); 4] = [
+    ("copyFrame", "comp.copyFrame", "Copy Frame to Clipboard", true),
+    ("settings", "comp.settings", "Composition Settings…", false),
+    ("essentialGraphics", "comp.openInEssentialGraphics", "Open in Essential Graphics", false),
+    ("revealComp", "comp.revealInProject", "Reveal Composition in Project", false),
+];
+
+pub(crate) fn comp_entries(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    session: &effectcraft_engine::Session,
+    scope: &str,
+    comp: effectcraft_engine::project::ItemId,
+) -> Option<(String, serde_json::Value)> {
+    let params = serde_json::json!({"comp": comp.0});
+    let mut picked = None;
+    for (key, command, label, at_shown_time) in COMP_ENTRIES {
+        let response = ui.button(crate::i18n::context_item(command, &params, label));
+        auto.add(&format!("{scope}.{key}"), response.rect, label);
+        if response.clicked() {
+            let params = if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { params.clone() };
+            picked = Some((command.to_owned(), params));
+        }
+    }
+    picked
 }
 
 /// Frames to step when wheel scrubbing is on, or `None` when this gesture should zoom or pan.
@@ -909,6 +1163,7 @@ fn wheel_scrub_frames(ctx: &egui::Context, pref: bool, scroll: &super::ViewerScr
     scrub.then_some((scroll.wheel_lines.round() as i64).clamp(-30, 30))
 }
 
+/// Handles the pointer moving over the viewer without a drag: hover feedback, cursors and tool hints.
 fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let area = v.area;
     let zoom = v.zoom;
@@ -917,6 +1172,9 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     let map = v.map;
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
+    // An overlay on top of the viewer (e.g. the camera tracker points) takes the hover, but the pointer is still over the viewer: keep wheel zoom working.
+    let hover_pos = resp.hover_pos().or_else(|| if resp.contains_pointer() { ui.input(|i| i.pointer.hover_pos()) } else { None });
+    let pen_hover = hover_pos.filter(|_| app.ui.tool == Tool::Pen).map(|hp| pen_action_at(v, ectx, hp, ui.input(|i| i.modifiers)));
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let axis_hits = std::mem::take(&mut v.axis_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
@@ -932,8 +1190,6 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
     let gid = egui::Id::unique("viewer-gesture");
-    // An overlay on top of the viewer (e.g. the camera tracker points) takes the hover, but the pointer is still over the viewer: keep wheel zoom working.
-    let hover_pos = resp.hover_pos().or_else(|| if resp.contains_pointer() { ui.input(|i| i.pointer.hover_pos()) } else { None });
     if let Some(hp) = hover_pos {
         app.pointer_comp = Some({
             let c = map.to_comp(hp);
@@ -942,16 +1198,19 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         let cursor = match app.ui.tool {
             Tool::Hand => egui::CursorIcon::Grab,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
-            Tool::Type | Tool::TypeVertical => egui::CursorIcon::Text,
-            Tool::Orbit => egui::CursorIcon::Alias,
-            Tool::PanCamera => egui::CursorIcon::Move,
-            Tool::Dolly => egui::CursorIcon::ResizeVertical,
+            Tool::Type | Tool::TypeVertical => super::viewer_text::type_tool_cursor(app, ectx, &map, &ctx, hp),
+            Tool::Orbit | Tool::OrbitScene | Tool::OrbitTarget => egui::CursorIcon::Alias,
+            Tool::PanCamera | Tool::PanTarget => egui::CursorIcon::Move,
+            Tool::Dolly | Tool::DollyToCursor | Tool::DollyTarget => egui::CursorIcon::ResizeVertical,
+            Tool::Pen => match pen_hover.map_or(pen::PenCursor::Glyph(crate::icons::Icon::Pen), |a| a.cursor()) {
+                pen::PenCursor::Glyph(icon) => {
+                    pen_cursor(&ctx, hp, icon);
+                    egui::CursorIcon::None
+                }
+                pen::PenCursor::System(cursor) => cursor,
+            },
             t if t.is_pen() => {
-                pen_cursor(
-                    &ctx,
-                    hp,
-                    pen_cursor_icon(t, ov::segment_at(&paths, &map, hp, 5.0).is_some() || ov::motion_frame_at(&motion_frames, &key_hits, hp).is_some()),
-                );
+                pen_cursor(&ctx, hp, pen_cursor_icon(t));
                 egui::CursorIcon::None
             }
             t if t.is_shape() => egui::CursorIcon::Crosshair,
@@ -979,7 +1238,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
                 } else if vertex_at(hp, true).or_else(|| vertex_at(hp, false)).is_some() {
                     // A path point under a box handle is grabbed first: no resize cursor.
                     egui::CursorIcon::PointingHand
-                } else if axis_at(&axis_hits, hp).is_some() {
+                } else if axis_at(&axis_hits, hp).is_some() || tools::light_handle_at(&v.light_handles, hp).is_some() {
                     egui::CursorIcon::Move
                 } else if let Some((.., cursor)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(hp) < HANDLE) {
                     *cursor
@@ -1027,25 +1286,41 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     v.gid = gid;
 }
 
+/// What the Pen does at `pos`: the hover's pointer and the press both ask this, so they agree.
+fn pen_action_at(v: &Vw<'_>, ectx: &EvalCtx, pos: Pos2, mods: egui::Modifiers) -> pen::PenAction {
+    let scene = pen::PenScene {
+        map: v.map,
+        vertex_hits: &v.vertex_hits,
+        handles: &v.handle_hits,
+        key_hits: &v.key_hits,
+        motion_frames: &v.motion_frames,
+        paths: &v.paths,
+        current: pen::current_path(&v.ctx, ectx),
+    };
+    scene.action(pos, mods)
+}
+
 fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let map = v.map;
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
-    let key_hits = std::mem::take(&mut v.key_hits);
-    let motion_frames = std::mem::take(&mut v.motion_frames);
-    let paths = std::mem::take(&mut v.paths);
     app.ui.viewer.interacting = resp.dragged();
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
-    // Pen tool: each press places a vertex (dragging pulls Bezier tangents); pressing on the
-    // first vertex closes the path, pressing an open path's last vertex resumes it.
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        ui.data_mut(|d| d.remove::<pen::PenAction>(pen::action_id()));
+        pen::disarm(&ctx);
+    }
     if app.ui.tool == Tool::Pen
         && !space_pan
         && resp.hovered()
         && ui.input(|i| i.pointer.primary_pressed())
         && let Some(pos) = ui.input(|i| i.pointer.press_origin())
     {
-        pen_press(app, ui, ectx, &map, &paths, ov::motion_frame_at(&motion_frames, &key_hits, pos), pos, mods);
+        let action = pen_action_at(v, ectx, pos, mods);
+        ui.data_mut(|d| d.insert_temp(pen::action_id(), action));
+        pen_press(app, ui, ectx, &map, action, pos, mods);
+        pen::arm(&ctx, &app.session);
     }
     // A pen click (press + release without a drag) ends its tangent gesture on release.
     if ui.input(|i| i.pointer.primary_released())
@@ -1056,12 +1331,112 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     }
     // On-canvas text editing (Type tool, double-click a text layer) owns its clicks and drags.
     let text_owns = super::viewer_text::hook(app, ui, &painter, &map, ectx, resp, space_pan);
-    v.key_hits = key_hits;
-    v.motion_frames = motion_frames;
-    v.paths = paths;
     v.mods = mods;
     v.space_pan = space_pan;
     v.text_owns = text_owns;
+}
+
+/// A middle-drag pans with any tool and doesn't enter the gesture phases, so nothing else can
+/// happen under it (#2854). A left-button gesture already running keeps going until it ends.
+fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v: &Vw<'_>) -> bool {
+    let (middle, primary) = ui.input(|i| (i.pointer.middle_down(), i.pointer.primary_down() || i.pointer.primary_released()));
+    if !middle || !resp.is_pointer_button_down_on() || (primary && ui.data(|d| d.get_temp::<Gesture>(v.gid)).is_some()) {
+        return false;
+    }
+    // No left button: a stored gesture is one whose release the viewer missed.
+    ui.data_mut(|d| d.remove::<Gesture>(v.gid));
+    crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Middle);
+    // Movement from before the press (in its frame) is not part of the drag.
+    let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { egui::Vec2::ZERO } else { i.pointer.delta() });
+    if d != egui::Vec2::ZERO && d.x.is_finite() && d.y.is_finite() {
+        app.ui.viewer.pan = [app.ui.viewer.pan[0] + d.x, app.ui.viewer.pan[1] + d.y];
+    }
+    v.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    true
+}
+
+/// One layer of a Move: its id, start Position and the Position's per-comp-axis weights.
+type MoveLayer = (LayerId, [f64; 3], [f64; 3], [f64; 3]);
+
+/// The merge key of the drag in progress: every step it writes folds into one undo step.
+fn drag_merge_key(ui: &egui::Ui) -> String {
+    format!("viewer-drag-{}", ui.data(|d| d.get_temp::<u64>(egui::Id::unique("viewer-drag-n")).unwrap_or(0)))
+}
+
+/// Duplicate the layers of an Alt-drag (`edit.duplicate`, selecting the copies) and return the move
+/// entries re-pointed at the copies. If the duplicate fails the originals are dragged as they were.
+fn alt_duplicate(app: &mut EffectcraftApp, ui: &egui::Ui, layers: Vec<MoveLayer>) -> Vec<MoveLayer> {
+    let ids: Vec<u64> = layers.iter().map(|l| l.0.0).collect();
+    // A key left over from the previous drag would fold this copy into that drag's undo step.
+    app.session.history.merge_key = None;
+    let made = app.session.execute("edit.duplicate", json!({"layers": ids, "merge": drag_merge_key(ui)}));
+    let Ok(copies) = made.map(|v| serde_json::from_value::<Vec<u64>>(v).unwrap_or_default()) else { return layers };
+    layers.into_iter().zip(copies).map(|((_, p0, ax, ay), copy)| (LayerId(copy), p0, ax, ay)).collect()
+}
+
+/// For each layer of a Move, whether one of its ancestors is in the Move as well: it follows that
+/// parent, so its own Position must not get the drag too. The copies `alt_duplicate` makes keep
+/// this order and are parented to each other the same way.
+fn led_by_a_moved_ancestor(comp: &Comp, layers: &[MoveLayer]) -> Vec<bool> {
+    let moved: std::collections::HashSet<LayerId> = layers.iter().map(|l| l.0).collect();
+    let led = |id: LayerId| {
+        let mut up = comp.layer(id).and_then(|l| l.parent);
+        // (bounded: a parent cycle in a broken file must not hang the viewer)
+        for _ in 0..comp.layers.len() {
+            let Some(p) = up else { return false };
+            if moved.contains(&p) {
+                return true;
+            }
+            up = comp.layer(p).and_then(|l| l.parent);
+        }
+        false
+    };
+    layers.iter().map(|l| led(l.0)).collect()
+}
+
+/// Starts the gesture a new primary drag begins (pan, move, scale, a handle, a vertex, a marquee),
+/// unless an overlay claimed the press.
+/// The Puppet layer a pin tool's click at comp point `cpt` puts a pin on: the one whose mesh is
+/// under it, else one whose art is under it and takes a pin there. A press, a click and the end of
+/// a drag that placed a pin all ask this, so they agree on where a pin goes.
+fn puppet_click_layer(app: &EffectcraftApp, ectx: &EvalCtx, layers: &[(&Layer, super::puppet_tool::Overlay)], cpt: [f64; 2]) -> Option<LayerId> {
+    super::puppet_tool::target(ectx, layers, cpt, |l| layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt))
+}
+
+/// Drag a path point (and the other selected ones), selecting it first (Shift: adding it).
+fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
+    let inv = h.l2c.inverse()?;
+    let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
+    let selected = app.session.state.selected_vertices.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index);
+    if !selected {
+        let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift}));
+    }
+    let src = h.l2c.apply(gv2(h.vertex[0], h.vertex[1]));
+    Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer })
+}
+
+/// Pull new symmetric tangents out of a path point.
+fn pull_tangents(h: &VertexHit, press: Pos2) -> Option<Gesture> {
+    let inv = h.l2c.inverse()?;
+    Some(Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press })
+}
+
+fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
+    let comp = app.session.active_comp()?;
+    let selected = app.session.state.selected_vertices.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index);
+    // A press that keeps the current selection (it is on a selected point, or Shift adds to it) is
+    // refused while that selection holds a locked point. This is checked before `begin_vertex_drag`
+    // changes the selection, so a refused press leaves the selection as it was.
+    if (selected || mods.shift) && app.session.state.selected_vertices.iter().any(|v| ov::on_locked_mask(comp, v)) {
+        app.ui.status = crate::i18n::tr(pen::LOCKED_POINTS).to_string();
+        return None;
+    }
+    begin_vertex_drag(app, map, h, press, mods)
+}
+
+fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
+    let inv = h.l2c.inverse()?;
+    Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
 }
 
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
@@ -1092,26 +1467,29 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
         }
-        super::puppet_tool::target(ectx, &puppet_layers, cpt, |l| layers_at(ectx, cpt).any(|h| h.id == l.id))
+        puppet_click_layer(app, ectx, &puppet_layers, cpt)
     };
     if resp.drag_started()
         && !text_owns
+        && !press_claimed(ui.ctx())
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let cpt = map.to_comp(pos);
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-        let tool = if space_pan || resp.dragged_by(egui::PointerButton::Middle) { Tool::Hand } else { app.ui.tool };
+        let tool = if space_pan { Tool::Hand } else { app.ui.tool };
+        let light_handle = tools::light_handle_at(&v.light_handles, press);
         let g = match tool {
             Tool::Hand => Some(Gesture::Pan { start_pan: app.ui.viewer.pan }),
             // Region of Interest armed: the drag draws it.
             _ if app.ui.viewer.roi_draw => Some(Gesture::Overlay(ov::Drag::Roi { start: map.to_comp(press), keep: [None, None] })),
             // A region of interest handle: resize it from the opposite corner / edge.
             _ if roi_drag(app, &map, comp_rect, zoom, press).is_some() => roi_drag(app, &map, comp_rect, zoom, press).map(Gesture::Overlay),
+            Tool::Selection if light_handle.is_some() => light_handle.and_then(|handle| tools::begin_light_drag(ectx, handle, map.to_comp(press))),
             Tool::Selection if ft.as_ref().and_then(|f| ov::begin_ft_drag(f, press, &map)).is_some() => {
                 ft.as_ref().and_then(|f| ov::begin_ft_drag(f, press, &map)).map(Gesture::Overlay)
             }
             Tool::Selection if key_hits.iter().any(|h| h.pos.distance(press) < 6.0) => {
-                ov::begin_key_drag(app, &key_hits, press, map.to_comp(press), mods.shift).map(Gesture::Overlay)
+                ov::begin_key_drag(app, ectx, &key_hits, press, map.to_comp(press), mods.shift).map(Gesture::Overlay)
             }
             Tool::Selection if vt::guide_at(app, comp, &map, press).is_some() => {
                 vt::guide_at(app, comp, &map, press).map(|(index, vertical)| Gesture::Overlay(ov::Drag::Guide { index, vertical }))
@@ -1119,29 +1497,43 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             // Alt-drag a vertex with the Selection tool (or drag one with Convert Vertex): pull
             // new tangents out of it.
             Tool::Selection | Tool::PenConvert if (mods.alt || tool == Tool::PenConvert) && vertex_at(press, false).is_some() => {
-                vertex_at(press, false).map(|h| {
-                    let inv = h.l2c.inverse().unwrap_or(Mat3::IDENTITY);
-                    Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press }
-                })
+                vertex_at(press, false).and_then(|h| pull_tangents(&h, press))
             }
-            Tool::MaskFeather => ov::begin_feather(app, ectx, &paths, &map, press).map(Gesture::Overlay),
-            Tool::Rotate => pick(app, ectx, cpt, mods.shift).map(|l| {
-                let others = selected_others(app, comp, l).into_iter().filter_map(|o| Some((o.id, ectx.f(o, o.transform()?, "rotation", 0.0)))).collect();
-                let layer = comp.layer(l).cloned();
-                let center = layer
-                    .as_ref()
-                    .and_then(|l| l.transform().map(|tr| ectx.v3(l, tr, "position", [0.0; 3])))
-                    .map(|p| map.to_screen([p[0], p[1]]))
-                    .unwrap_or(pos);
-                let rot = layer.as_ref().and_then(|l| l.transform().map(|tr| ectx.f(l, tr, "rotation", 0.0))).unwrap_or(0.0);
-                Gesture::Rotate {
-                    layer: l,
-                    center,
-                    last_angle: ((pos.y - center.y) as f64).atan2((pos.x - center.x) as f64).to_degrees(),
-                    turned: 0.0,
-                    start_rot: rot,
-                    others,
+            Tool::Pen if pen::interrupted(ui.ctx(), &app.session) => {
+                app.ui.status = crate::i18n::tr(pen::INTERRUPTED).to_string();
+                None
+            }
+            Tool::Pen => match ui.data(|d| d.get_temp::<pen::PenAction>(pen::action_id())) {
+                Some(pen::PenAction::SelectMoveVertex { hit, .. }) => pen_vertex_drag(app, &map, &hit, press, mods),
+                Some(pen::PenAction::ConvertVertex(hit)) => pull_tangents(&hit, press),
+                Some(pen::PenAction::DragTangent { hit, one_side }) => tangent_drag(&hit, one_side),
+                // The press's own Shift (`add`, stored at press) decides whether the drag adds to the selection,
+                // as the click it becomes would have.
+                Some(pen::PenAction::MotionKey { add, .. }) => ov::begin_key_drag(app, ectx, &key_hits, press, map.to_comp(press), add).map(Gesture::Overlay),
+                Some(pen::PenAction::DragMotionTangent) => {
+                    ov::begin_key_drag(app, ectx, &key_hits, press, map.to_comp(press), mods.shift).map(Gesture::Overlay)
                 }
+                _ => None,
+            },
+            Tool::MaskFeather => ov::begin_feather(app, ectx, &paths, &map, press).map(Gesture::Overlay),
+            // The layer under the press is the one that turns.
+            Tool::Rotate => pick(app, ectx, map.to_comp(press), mods.shift).map(|l| {
+                let layer = comp.layer(l).cloned();
+                let sign = layer.as_ref().map_or(1.0, |l| rotation_sign(ectx, l));
+                let others = selected_others(app, comp, l)
+                    .into_iter()
+                    .filter_map(|o| Some((o.id, ectx.f(o, o.transform()?, "rotation", 0.0), rotation_sign(ectx, o) * sign)))
+                    .collect();
+                let anchor = layer.as_ref().and_then(|l| anchor_in_comp(ectx, l));
+                let pivot = anchor.unwrap_or(cpt);
+                let rot = layer.as_ref().and_then(|l| l.transform().map(|tr| ectx.f(l, tr, "rotation", 0.0))).unwrap_or(0.0);
+                // The turn counts from where the button went down, as in After Effects: by the
+                // time the drag registers the pointer has already swept some way round the anchor.
+                // A press on the anchor (or with no anchor to turn about) has no direction, so
+                // the turn then counts from where the drag registered.
+                let seed = if anchor.is_some() && press.distance(map.to_screen(pivot)) > 3.0 { map.to_comp(press) } else { cpt };
+                let last_angle = (seed[1] - pivot[1]).atan2(seed[0] - pivot[0]).to_degrees();
+                Gesture::Rotate { layer: l, pivot, sign, last_angle, turned: 0.0, start_rot: rot, others }
             }),
             Tool::PanBehind => pick(app, ectx, cpt, false).and_then(|l| {
                 let layer = comp.layer(l)?;
@@ -1166,17 +1558,40 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             t if t.is_shape() => Some(Gesture::Create { tool: t, start: map.to_comp(press) }),
             Tool::ObjectMatte => Some(Gesture::ObjectMatteBox { start: press }),
             t if t.puppet_kind().is_some() && super::puppet_tool::hit(&pin_hits, press).is_none() => {
-                // Off the pins: Alt or a press outside the art drags a marquee that selects pins.
-                (mods.alt || puppet_layer(app, cpt).is_none()).then_some(Gesture::PinMarquee { start: press })
+                // Off the pins: Alt or a press outside the art drags a marquee that selects pins. Asked
+                // of where the button went down: the pointer may be over the art by the time this is a drag.
+                let at = map.to_comp(press);
+                match if mods.alt { None } else { puppet_layer(app, at) } {
+                    None => Some(Gesture::PinMarquee { start: press }),
+                    // ⌘/Ctrl records an existing pin; on the art it places nothing.
+                    Some(_) if mods.command => None,
+                    // On the art (After Effects): the pin goes down where the button did and follows
+                    // the pointer while it is held, so placing and moving it is one gesture and one
+                    // undo step (`merge`). Starch and Overlap pins are placed where the drag ends, on the
+                    // mesh there; a Bend pin has no position to drag and stays where it was placed.
+                    Some(l) => comp.layer(l).zip(t.puppet_kind()).and_then(|(l, kind)| {
+                        // A key left over from the previous drag would fold this pin into that drag's undo step.
+                        app.session.history.merge_key = None;
+                        let merge = drag_merge_key(ui);
+                        let (pin, made_mesh) = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
+                        let inv = fx2c(ectx, l).inverse()?;
+                        (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap"), made_mesh })
+                    }),
+                }
             }
             t if t.puppet_kind().is_some() => super::puppet_tool::hit(&pin_hits, press).and_then(|(h, part)| {
                 use super::puppet_tool::PinPart;
                 let angle = (press - h.pos).angle();
+                // The drawn overlay may be one a worker rendered for an earlier revision or time,
+                // so the pin's turn and scale are read from the project, not from the hit: both
+                // gestures write an absolute value and would otherwise undo the current one.
+                let now = comp.layer(h.layer).and_then(|l| super::puppet_tool::pin_now(app, ectx.comp_id, l, h.pin, ectx.time));
+                let (rotation, scale) = now.unwrap_or((h.rotation, h.scale));
                 match part {
-                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: angle, rotation: h.rotation }),
+                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: angle, rotation }),
                     PinPart::Scale => {
                         let start = h.pos.distance(press).max(1.0);
-                        return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale: h.scale });
+                        return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale });
                     }
                     // A Bend pin has no position: it turns and scales by its ring only.
                     PinPart::Center if h.kind == PinKind::Bend => return None,
@@ -1196,9 +1611,11 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     };
                     return Some(Gesture::PuppetRecord { layer: h.layer, pin: h.pin, others, inv, began, cti: time, samples: vec![(0.0, [lp.x, lp.y])] });
                 }
-                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv })
+                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false, made_mesh: None })
             }),
-            Tool::Orbit | Tool::PanCamera | Tool::Dolly => Some(Gesture::Camera { tool }),
+            // The cursor variants turn about / pan at / dolly towards the point under the press;
+            // the engine resolves it on the first step and the drag keeps it (`pivot`).
+            t if t.is_camera() => Some(Gesture::Camera { tool, cursor: map.to_comp(press), pivot: None }),
             Tool::Selection if super::tracker::hit_at(&track_hits, press).is_some() => {
                 let hit = super::tracker::hit_at(&track_hits, press);
                 track_cur.zip(hit).and_then(|((tl, tu), hit)| {
@@ -1207,38 +1624,24 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     super::tracker::begin_drag(layer, tu, time, &m, hit, map.to_comp(press)).map(|drag| Gesture::Track { layer: tl, tracker: tu, drag })
                 })
             }
-            Tool::Selection if vertex_at(press, true).is_some() => vertex_at(press, true).map(|h| Gesture::Tangent {
-                layer: h.layer,
-                mask: h.mask,
-                index: h.index,
-                out: h.tangent == Some(true),
-                vertex: h.vertex,
-                inv: h.l2c.inverse().unwrap_or(Mat3::IDENTITY),
-            }),
-            Tool::Selection if vertex_at(press, false).is_some() => vertex_at(press, false).map(|h| {
-                let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
-                let selected = app.session.state.selected_vertices.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index);
-                if !selected {
-                    let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift}));
-                }
-                let src = h.l2c.apply(gv2(h.vertex[0], h.vertex[1]));
-                Gesture::Vertices {
-                    start: map.to_comp(press),
-                    src: [src.x, src.y],
-                    applied: [0.0; 2],
-                    inv: h.l2c.inverse().unwrap_or(Mat3::IDENTITY),
-                    layer: h.layer,
-                }
-            }),
+            Tool::Selection if vertex_at(press, true).is_some() => vertex_at(press, true).and_then(|h| tangent_drag(&h, false)),
+            Tool::Selection if vertex_at(press, false).is_some() => vertex_at(press, false).and_then(|h| begin_vertex_drag(app, &map, &h, press, mods)),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
             Tool::Selection => {
                 let cpt = map.to_comp(press);
+                let move_path = app.session.prefs.composition.move_entire_motion_path;
                 // A gizmo arrow is drawn over the box handles, so it is grabbed first: move along
                 // that axis only, without snapping.
                 if let Some((lid, _, ax, ay)) = axis_at(&axis_hits, press) {
                     let p0 = comp.layer(lid).and_then(|l| Some(ectx.v3(l, l.transform()?, "position", [0.0; 3])));
-                    p0.map(|p0| Gesture::Move { layers: vec![(lid, p0, ax, ay)], start: cpt, snap_src: None })
+                    p0.map(|p0| {
+                        // Alt duplicates the layer and moves the copy along the axis.
+                        let layers = vec![(lid, p0, ax, ay)];
+                        let layers = if mods.alt { alt_duplicate(app, ui, layers) } else { layers };
+                        let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
+                        Gesture::Move { layers, start: cpt, snap_src: None, applied_path }
+                    })
                 } else if let Some((lid, hi, ..)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0).cloned() {
                     let layer = comp.layer(lid).cloned();
                     layer.and_then(|layer| {
@@ -1264,7 +1667,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         })
                     })
                 } else if let Some(l) = pick(app, ectx, cpt, mods.shift) {
-                    let layers: Vec<(LayerId, [f64; 3], [f64; 3], [f64; 3])> = app
+                    let layers: Vec<MoveLayer> = app
                         .session
                         .state
                         .selected_layers
@@ -1286,7 +1689,15 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                             da.total_cmp(&db)
                         })
                     });
-                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src })
+                    // A layer whose parent (or grandparent…) is dragged too rides along with it:
+                    // moving it as well would add the drag twice. It is still duplicated.
+                    let led = led_by_a_moved_ancestor(comp, &layers);
+                    // Alt-drag duplicates the dragged layers and moves the copies; the copy and the
+                    // drag are one undo step.
+                    let layers = if mods.alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
+                    let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
+                    let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
+                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src, applied_path })
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
                     // selected); otherwise it starts from a clean selection.
@@ -1305,6 +1716,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         };
         if let Some(g) = g {
             ui.data_mut(|d| d.insert_temp(gid, g));
+            pen::rearm(ui.ctx(), &app.session);
         }
     }
     v.ft = ft;
@@ -1351,6 +1763,70 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
 }
 
+/// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
+/// known, the point it works about. Returns the point the first step found, for the drag to keep.
+fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Option<[f64; 3]>, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
+    let (id, mode) = tool.camera_command()?;
+    if d == egui::Vec2::ZERO {
+        return None;
+    }
+    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
+    let mut params = match id {
+        "camera.orbit" => json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4}),
+        "camera.pan" => json!({"dx": dx, "dy": dy}),
+        _ => json!({"amount": -dy * 2.0}),
+    };
+    params["mode"] = json!(mode);
+    params["merge"] = json!(merge);
+    params["cursor"] = json!(cursor);
+    if let Some(pv) = pivot {
+        params["point"] = json!(pv);
+    }
+    match app.session.execute(id, params) {
+        // Keep the point the first step found for the rest of the drag.
+        Ok(r) if pivot.is_none() => r["pivot"].as_array().and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])),
+        Ok(_) => None,
+        Err(e) => {
+            app.ui.status = e.to_string();
+            None
+        }
+    }
+}
+
+/// Continues the viewer gesture that `phase_dragstart` began, applying the pointer's movement to it.
+/// Undo or another edit replaced the state an incremental whole-path move had offset: drop the gesture.
+fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
+    let Some(Gesture::Move { applied_path: Some((_, project)), .. }) = gesture else { return false };
+    if std::ptr::eq(project.as_ptr(), Arc::as_ptr(&app.session.project)) {
+        return false;
+    }
+    ui.data_mut(|d| d.remove::<Gesture>(gid));
+    true
+}
+
+/// Let the gestures that follow a wrapped pointer carry on past the edge of the screen.
+fn track_wrapped_drag(resp: &egui::Response, gesture: Option<&Gesture>) {
+    if gesture.is_some_and(Gesture::follows_a_wrapped_pointer) {
+        crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Primary);
+    }
+}
+
+/// Offset every moved layer's whole Position animation by the comp-space drag step.
+fn offset_move_layers(app: &mut EffectcraftApp, layers: &[MoveLayer], step: [f64; 2], merge: &str) {
+    for (lid, _, ax, ay) in layers {
+        let delta: [f64; 3] = std::array::from_fn(|i| ax[i] * step[0] + ay[i] * step[1]);
+        let _ = app.session.execute("layer.transform", json!({"layer": lid.0, "op": "offsetPosition", "delta": delta, "merge": merge}));
+    }
+}
+
+/// Set every moved layer's Position to its start plus the comp-space drag offset.
+fn set_move_positions(app: &mut EffectcraftApp, layers: &[MoveLayer], d: [f64; 2], merge: &str) {
+    for (lid, p0, ax, ay) in layers {
+        let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge, "editAllSelected": true}));
+    }
+}
+
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let t = v.t;
     let zoom = v.zoom;
@@ -1360,10 +1836,20 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
+    if drop_stale_move(app, ui, gid, gesture.as_ref()) {
+        return;
+    }
+    if gesture.is_some() && pen::interrupted(&ctx, &app.session) {
+        ui.data_mut(|d| d.remove::<Gesture>(gid));
+        pen::disarm(&ctx);
+        app.ui.status = crate::i18n::tr(pen::INTERRUPTED).to_string();
+        return;
+    }
+    track_wrapped_drag(resp, gesture.as_ref());
     if let (Some(g), Some(pos)) = (gesture.clone(), resp.interact_pointer_pos()) {
         let map = edge_pan(app, &ctx, &g, map, pos);
         let cpt = map.to_comp(pos);
-        let merge = format!("viewer-drag-{}", ui.data(|d| d.get_temp::<u64>(egui::Id::unique("viewer-drag-n")).unwrap_or(0)));
+        let merge = drag_merge_key(ui);
         match g {
             Gesture::Pan { start_pan } => {
                 // No total drag on the release frame: keep the pan reached so far (it used to
@@ -1372,78 +1858,102 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.ui.viewer.pan = [start_pan[0] + d.x, start_pan[1] + d.y];
                 }
             }
-            Gesture::Move { layers, start, snap_src } => {
-                let mut d = one_axis([cpt[0] - start[0], cpt[1] - start[1]], mods.shift);
+            Gesture::Move { layers, start, snap_src, applied_path } => {
+                let raw = [cpt[0] - start[0], cpt[1] - start[1]];
+                let mut d = one_axis(raw, mods.shift);
                 if let Some(src) = snap_src {
                     let ids: Vec<LayerId> = layers.iter().map(|x| x.0).collect();
-                    let c = vt::snap(app, &ctx, ectx, &map, &ids, &[[src[0] + d[0], src[1] + d[1]]], mods);
+                    // Shift: only the coordinate along the axis snaps, so the layer stays on it (#3229).
+                    let q = vt::SnapQuery { exclude: &ids, sources: &[[src[0] + d[0], src[1] + d[1]]], mods, extra: &[], along_x: drag_axis(raw, mods.shift) };
+                    let c = vt::snap_with(app, &ctx, ectx, &map, &q);
                     d = [d[0] + c[0], d[1] + c[1]];
                     if vt::snapping_on(app, mods) {
                         vt::draw_handle(&painter, map.to_screen([src[0] + d[0], src[1] + d[1]]));
                     }
                 }
-                for (lid, p0, ax, ay) in layers {
-                    let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
+                if let Some((previous, _)) = applied_path {
+                    let step = [d[0] - previous[0], d[1] - previous[1]];
+                    if step != [0.0; 2] {
+                        offset_move_layers(app, &layers, step, &merge);
+                        ui.data_mut(|dd| {
+                            dd.insert_temp(gid, Gesture::Move { layers, start, snap_src, applied_path: Some((d, Arc::downgrade(&app.session.project))) })
+                        });
+                    }
+                } else {
+                    set_move_positions(app, &layers, d, &merge);
+                }
+            }
+            Gesture::Light { layer, path, start, initial, ax, ay } => {
+                let [dx, dy] = one_axis([cpt[0] - start[0], cpt[1] - start[1]], mods.shift);
+                let value = [0, 1, 2].map(|i| initial[i] + ax[i] * dx + ay[i] * dy);
+                if let Err(e) = app.session.execute("prop.set", json!({"layer": layer.0, "path": path, "value": value, "merge": merge})) {
+                    app.ui.status = e.to_string();
                 }
             }
             Gesture::Scale { layer, start_scale, start_local, handle, anchor, axes, l2c, inv, others } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
-                let uniform = mods.shift && axes == [true, true];
+                let uniform = mods.shift;
                 let f = drag_ratio(start_local, [lp.x - anchor[0], lp.y - anchor[1]], axes, uniform);
                 // The handle snaps (to the comp's and other layers' edges, corners and centres),
                 // so a layer scales exactly to them, e.g. to the comp's size.
-                let f = snap_handle(f, handle, anchor, &l2c, axes, uniform, |p| vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods));
+                let f = snap_handle(f, &HandleDrag::new(handle, anchor, &l2c, axes, uniform), vt::SNAP_PX / map.zoom.max(1e-3) as f64, |p| {
+                    vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods)
+                });
+                let landed = l2c.apply(gv2(anchor[0] + f[0] * handle[0], anchor[1] + f[1] * handle[1]));
+                vt::snap_landed(&ctx, [landed.x, landed.y]);
                 for (lid, s0) in std::iter::once((layer, start_scale)).chain(others) {
                     let v = [s0[0] * f[0], s0[1] * f[1], s0[2]];
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
-            Gesture::Rotate { layer, center, last_angle, turned, start_rot, others } => {
+            Gesture::Rotate { layer, pivot, sign, last_angle, turned, start_rot, others } => {
                 // Count the turn incrementally: the absolute angle wraps at ±180°, so writing it
                 // straight would jump a revolution back each time the pointer went round.
-                let ang = ((pos.y - center.y) as f64).atan2((pos.x - center.x) as f64).to_degrees();
-                let turned = turned + turn_delta(last_angle, ang);
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Rotate { layer, center, last_angle: ang, turned, start_rot, others: others.clone() }));
+                let ang = (cpt[1] - pivot[1]).atan2(cpt[0] - pivot[0]).to_degrees();
+                let turned = turned + sign * turn_delta(last_angle, ang);
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Rotate { layer, pivot, sign, last_angle: ang, turned, start_rot, others: others.clone() }));
                 // Shift snaps the accumulated value (so 405° snaps to 1x +45°, not to 45°).
                 let r = rotate_value(start_rot, turned, mods.shift);
-                let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/rotation", "value": r, "merge": merge}));
-                for (lid, r0) in others {
-                    let _ =
-                        app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/rotation", "value": r0 + (r - start_rot), "merge": merge}));
+                let _ = app
+                    .session
+                    .execute("prop.set", json!({"layer": layer.0, "path": "transform/rotation", "value": r, "merge": merge, "editAllSelected": true}));
+                for (lid, r0, other) in others {
+                    let v = r0 + other * (r - start_rot);
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": lid.0, "path": "transform/rotation", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Anchor { layer, start_anchor, start_pos, start, inv, l2p, own, anchor_only } => {
                 // Pan Behind snaps the anchor point (to its own layer's box, other layers' features,
                 // guides and the grid); Shift keeps the move to one axis.
-                let d = one_axis([cpt[0] - start[0], cpt[1] - start[1]], mods.shift);
+                let raw = [cpt[0] - start[0], cpt[1] - start[1]];
+                let d = one_axis(raw, mods.shift);
                 let anchor_c = inv.inverse().map(|m| m.apply(gv2(start_anchor[0], start_anchor[1]))).unwrap_or(gv2(start[0], start[1]));
                 let want = [anchor_c.x + d[0], anchor_c.y + d[1]];
-                let sc = vt::snap_with(app, &ctx, ectx, &map, &vt::SnapQuery { exclude: &[layer], sources: &[want], mods, extra: &own });
+                let q = vt::SnapQuery { exclude: &[layer], sources: &[want], mods, extra: &own, along_x: drag_axis(raw, mods.shift) };
+                let sc = vt::snap_with(app, &ctx, ectx, &map, &q);
                 let a = inv.apply(gv2(start[0], start[1]));
                 let b = inv.apply(gv2(start[0] + d[0] + sc[0], start[1] + d[1] + sc[1]));
                 let dl = gv2(b.x - a.x, b.y - a.y);
                 let na = [start_anchor[0] + dl.x, start_anchor[1] + dl.y, start_anchor[2]];
-                let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/anchor", "value": na, "merge": merge}));
+                let _ = app
+                    .session
+                    .execute("prop.set", json!({"layer": layer.0, "path": "transform/anchor", "value": na, "merge": merge, "editAllSelected": true}));
                 // Position follows so the layer stays put, unless Alt moves the anchor point alone.
                 if !anchor_only {
                     let dp = l2p.apply_vec(dl);
                     let np = [start_pos[0] + dp.x, start_pos[1] + dp.y, start_pos[2]];
-                    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge, "editAllSelected": true}));
                 }
             }
-            Gesture::Camera { tool } => {
-                let d = resp.drag_delta();
-                if d != egui::Vec2::ZERO {
-                    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
-                    let (id, params) = match tool {
-                        Tool::Orbit => ("camera.orbit", json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4, "merge": merge})),
-                        Tool::PanCamera => ("camera.pan", json!({"dx": dx, "dy": dy, "merge": merge})),
-                        _ => ("camera.dolly", json!({"amount": -dy * 2.0, "merge": merge})),
-                    };
-                    if let Err(e) = app.session.execute(id, params) {
-                        app.ui.status = e.to_string();
-                    }
+            Gesture::Camera { tool, cursor, pivot } => {
+                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
+                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
                 }
             }
             Gesture::Create { tool, start } => {
@@ -1453,15 +1963,21 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             }
             Gesture::Vertices { start, src, applied, inv, layer } => {
                 // The grabbed vertex snaps (to other layers' vertices and features, guides, grid);
-                // Shift keeps it to one axis, as a layer move does (#1964).
-                let want = one_axis([cpt[0] - start[0], cpt[1] - start[1]], mods.shift);
-                let c = vt::snap(app, &ctx, ectx, &map, &[layer], &[[src[0] + want[0], src[1] + want[1]]], mods);
+                // Shift keeps it to one axis, as a layer move does (#1964), snapping too (#3229).
+                let raw = [cpt[0] - start[0], cpt[1] - start[1]];
+                let want = one_axis(raw, mods.shift);
+                let at = [src[0] + want[0], src[1] + want[1]];
+                let q = vt::SnapQuery { exclude: &[layer], sources: &[at], mods, extra: &[], along_x: drag_axis(raw, mods.shift) };
+                let c = vt::snap_with(app, &ctx, ectx, &map, &q);
                 let total = [want[0] + c[0], want[1] + c[1]];
-                let d = inv.apply_vec(gv2(total[0] - applied[0], total[1] - applied[1]));
-                if d.x != 0.0 || d.y != 0.0 {
-                    let _ = app.session.execute("mask.moveVertices", json!({"delta": [d.x, d.y], "merge": merge}));
+                let origin = [src[0] + applied[0], src[1] + applied[1]];
+                let delta = [total[0] - applied[0], total[1] - applied[1]];
+                if let Some(d) = path_vertex_delta(&inv, origin, delta) {
+                    if d != [0.0; 2] {
+                        let _ = app.session.execute("mask.moveVertices", json!({"delta": d, "merge": merge}));
+                    }
+                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Vertices { start, src, applied: total, inv, layer }));
                 }
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Vertices { start, src, applied: total, inv, layer }));
             }
             Gesture::Overlay(d) => match d {
                 ov::Drag::Guide { index, vertical } => {
@@ -1474,18 +1990,18 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
                 }
                 d => {
-                    let mut snapper = |a: &EffectcraftApp, p: [f64; 2], l: LayerId| vt::snap(a, &ctx, ectx, &map, &[l], &[p], mods);
+                    let mut snapper = |a: &EffectcraftApp, p: [f64; 2], l: &[LayerId]| vt::snap(a, &ctx, ectx, &map, l, &[p], mods);
                     if let Some(nd) = ov::update(app, &d, cpt, pos, mods, &merge, zoom, &mut snapper) {
                         ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Overlay(nd)));
                     }
                 }
             },
-            Gesture::Tangent { layer, mask, index, out, vertex, inv } => {
+            Gesture::Tangent { layer, mask, index, out, vertex, inv, one_side } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
                 let t = [lp.x - vertex[0], lp.y - vertex[1]];
                 let mut params = json!({"layer": layer.0, "mask": mask, "index": index, "merge": merge});
                 params[if out { "out" } else { "in" }] = json!(t);
-                if !mods.alt {
+                if !one_side {
                     params[if out { "in" } else { "out" }] = json!([-t[0], -t[1]]);
                 }
                 let _ = app.session.execute("mask.setVertex", params);
@@ -1525,7 +2041,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.ui.status = e.to_string();
                 }
             }
-            Gesture::PuppetPin { layer, pin, inv } => {
+            Gesture::PuppetPin { layer, pin, inv, .. } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
                 if let Err(e) = app.session.execute("puppet.movePin", json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "merge": merge})) {
                     app.ui.status = e.to_string();
@@ -1554,6 +2070,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.accent), StrokeKind::Middle);
             }
         }
+        pen::rearm(&ctx, &app.session);
     }
     v.gesture = gesture;
 }
@@ -1567,6 +2084,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     let gid = v.gid;
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let pin_hits = std::mem::take(&mut v.pin_hits);
+    let puppet_layers = std::mem::take(&mut v.puppet_layers);
     let gesture = v.gesture.clone();
     let comp = v.comp;
     if resp.drag_stopped() {
@@ -1601,7 +2119,23 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         Err(e) => app.ui.status = e.to_string(),
                     }
                 }
-                Gesture::PuppetPin { layer, pin, .. } => super::puppet_tool::reveal_pin(app, layer, pin),
+                Gesture::PuppetPin { layer, pin, inv, place, made_mesh } => {
+                    let c = map.to_comp(pos);
+                    // The new pin goes where a click at the release point would put one (the mesh
+                    // there, or a new mesh on unmeshed art), in the gesture's undo step. Where a click
+                    // would place nothing on this layer (off the art, on another layer), the pin
+                    // stays on its mesh. A mesh the press made for the pin goes if the pin leaves it
+                    // empty (`madeMesh`): a click at the release point would not have made it.
+                    if place && puppet_click_layer(app, ectx, &puppet_layers, c) == Some(layer) {
+                        let lp = inv.apply(gv2(c[0], c[1]));
+                        let q =
+                            json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "place": true, "madeMesh": made_mesh, "merge": drag_merge_key(ui)});
+                        if let Err(e) = app.session.execute("puppet.movePin", q) {
+                            app.ui.status = e.to_string();
+                        }
+                    }
+                    super::puppet_tool::reveal_pin(app, layer, pin)
+                }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
                 Gesture::Create { tool, start } => {
                     let end = map.to_comp(pos);
@@ -1652,8 +2186,11 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     }
     v.vertex_hits = vertex_hits;
     v.pin_hits = pin_hits;
+    v.puppet_layers = puppet_layers;
 }
 
+/// Acts on a click in the viewer for the active tool (select, zoom, add or delete vertices),
+/// including a click an overlay passed on, and not one an overlay claimed.
 fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let area = v.area;
     let zoom = v.zoom;
@@ -1680,12 +2217,18 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
         }
-        super::puppet_tool::target(ectx, &puppet_layers, cpt, |l| layers_at(ectx, cpt).any(|h| h.id == l.id))
+        puppet_click_layer(app, ectx, &puppet_layers, cpt)
     };
-    if resp.clicked()
-        && !text_owns
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
+    // A press an overlay passed on in the pass before (FORWARDED_PRIMARY) is a click here.
+    let pass = ctx.cumulative_pass_nr();
+    let forwarded = ctx
+        .data_mut(|d| d.remove_temp::<(Pos2, egui::Modifiers, u64)>(egui::Id::unique(FORWARDED_PRIMARY)))
+        .filter(|f| f.2.saturating_add(1) == pass)
+        .map(|f| (f.0, f.1));
+    // A press an overlay claimed (CLAIMED_PRIMARY) is not a click here.
+    let claimed = press_claimed(&ctx);
+    let clicked = if resp.clicked() && !text_owns && !claimed { resp.interact_pointer_pos().map(|p| (p, mods)) } else { None };
+    if let Some((pos, mods)) = clicked.or(forwarded) {
         let cpt = map.to_comp(pos);
         match app.ui.tool {
             Tool::Zoom => {
@@ -1697,7 +2240,20 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                 app.ui.viewer.pan = [pan.x, pan.y];
             }
             Tool::Type | Tool::TypeVertical => {}
-            Tool::Pen | Tool::MaskFeather => {}
+            Tool::Pen => {
+                let pressed = ctx.data_mut(|d| {
+                    let action = d.get_temp::<pen::PenAction>(pen::action_id());
+                    d.remove::<pen::PenAction>(pen::action_id());
+                    action
+                });
+                if pen::interrupted(&ctx, &app.session) {
+                    app.ui.status = crate::i18n::tr(pen::INTERRUPTED).to_string();
+                } else if let Some(action) = pressed {
+                    pen_click(app, &ctx, &key_hits, action);
+                }
+                pen::disarm(&ctx);
+            }
+            Tool::MaskFeather => {}
             // On a motion path (After Effects): Add Vertex adds a keyframe where it is clicked,
             // Delete Vertex removes the keyframe, Convert Vertex switches it between Linear and
             // Auto Bezier spatial interpolation.
@@ -1710,29 +2266,22 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             }
             Tool::PenDelete => {
                 if let Some(h) = vertex_at(pos, false) {
-                    let _ = app.session.execute("mask.deleteVertices", json!({"vertices": [{"layer": h.layer.0, "mask": h.mask, "index": h.index}]}));
-                } else if let Some(k) = ov::motion_key_at(&key_hits, pos)
-                    && select_motion_key(app, &k)
-                {
-                    let _ = app.session.execute("keys.delete", json!({}));
+                    delete_vertex(app, &h);
+                } else if let Some(k) = ov::motion_key_at(&key_hits, pos) {
+                    delete_motion_key(app, &k);
                 }
             }
             Tool::PenConvert => {
                 if let Some(h) = vertex_at(pos, false) {
-                    let _ = app.session.execute("mask.convertVertex", json!({"layer": h.layer.0, "mask": h.mask, "index": h.index}));
+                    convert_vertex(app, &h);
                 } else if let Some(k) = ov::motion_key_at(&key_hits, pos) {
-                    // A key showing direction handles becomes Linear; one without, Auto Bezier.
-                    // Separated X / Y Position have no spatial interpolation to convert.
-                    let curved = key_hits.iter().any(|h| h.tangent.is_some() && h.layer == k.layer && h.prop == k.prop && h.time == k.time);
-                    if k.axes.is_none() && select_motion_key(app, &k) {
-                        let spatial = if curved { "linear" } else { "autoBezier" };
-                        let _ = app.session.execute("keys.interpolation", json!({"spatial": spatial}));
-                    }
+                    convert_motion_key(app, &key_hits, &k);
                 }
             }
+            Tool::Selection if tools::light_handle_at(&v.light_handles, pos).is_some() => {}
             Tool::Selection if mods.alt && vertex_at(pos, false).is_some() => {
                 if let Some(h) = vertex_at(pos, false) {
-                    let _ = app.session.execute("mask.convertVertex", json!({"layer": h.layer.0, "mask": h.mask, "index": h.index}));
+                    convert_vertex(app, &h);
                 }
             }
             Tool::Selection if ft.is_some() && ft.as_ref().and_then(|f| ov::begin_ft_drag(f, pos, &map)).is_none() => {
@@ -1745,17 +2294,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     // Click selects the pin; Shift-click adds or removes it.
                     let _ = app.session.execute("puppet.selectPins", json!({"layer": h.layer.0, "pins": [h.pin], "toggle": mods.shift}));
                 } else if let Some(l) = puppet_layer(app, cpt).and_then(|l| comp.layer(l))
-                    && let Some(inv) = fx2c(ectx, l).inverse()
+                    && let Some(kind) = t.puppet_kind()
                 {
-                    let lp = inv.apply(gv2(cpt[0], cpt[1]));
-                    match app.session.execute("puppet.addPin", json!({"layer": l.id.0, "kind": t.puppet_kind(), "position": [lp.x, lp.y]})) {
-                        Ok(r) => {
-                            if let Some(pin) = r["pin"].as_u64() {
-                                super::puppet_tool::reveal_pin(app, l.id, pin);
-                            }
-                        }
-                        Err(e) => app.ui.status = e.to_string(),
-                    }
+                    super::puppet_tool::add_pin(app, ectx, l, kind, cpt, None);
                 }
             }
             Tool::Selection if vertex_at(pos, false).is_some() => {
@@ -1766,15 +2307,21 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             }
             // The Roto Brush paints in the Layer panel only: select as usual and say so.
             rt if rt.roto_kind(false).is_some() => {
-                if pick(app, ectx, cpt, mods.shift).is_none() {
+                if click_pick(app, ectx, cpt, mods.shift).is_none() {
                     let _ = app.session.execute("edit.deselectAll", json!({}));
                 }
                 app.ui.status = crate::i18n::tr(ROTO_HINT).to_string();
             }
             _ => {
-                if pick(app, ectx, cpt, mods.shift).is_none() {
+                let on_path = ov::segment_at(&paths, &map, pos, 6.0).is_some();
+                if app.ui.tool == Tool::Selection && !mods.shift && !on_path && shapes::pick_shape_group(app, ectx, cpt) {
+                    // Clicks on painted shape contents select their group in the Timeline.
+                } else if on_path && !mods.shift {
+                    // A click on a path of a selected layer stays on that layer, even where a
+                    // layer in front covers it, so a double-click there free-transforms the path.
+                } else if click_pick(app, ectx, cpt, mods.shift).is_none() {
                     let _ = app.session.execute("edit.deselectAll", json!({}));
-                } else if !mods.shift && !app.session.state.selected_vertices.is_empty() && ov::segment_at(&paths, &map, pos, 6.0).is_none() {
+                } else if !mods.shift && !app.session.state.selected_vertices.is_empty() && !on_path {
                     // A click away from the paths, even on their layer, deselects the mask
                     // points (the layer stays selected), as in After Effects (#513).
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": []}));
@@ -1792,10 +2339,24 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
     v.puppet_layers = puppet_layers;
 }
 
+/// Acts on a double-click: a path's points into a Free Transform box, or a precomp opened; lets
+/// go of an overlay's claim on the press once the button is up.
 fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let map = v.map;
-    let text_owns = v.text_owns;
     let ctx = v.ctx.clone();
+    // A press an overlay claimed (CLAIMED_PRIMARY) is no double-click here either; the claim
+    // ends with the button up (after this pass's click and double-click).
+    let claimed = press_claimed(&ctx);
+    if claimed && !ctx.input(|i| i.pointer.primary_down()) {
+        ctx.data_mut(|d| d.remove::<()>(egui::Id::unique(CLAIMED_PRIMARY)));
+    }
+    let text_owns = v.text_owns || claimed;
+    if resp.double_clicked()
+        && app.ui.tool == Tool::Selection
+        && resp.interact_pointer_pos().is_some_and(|pos| tools::light_handle_at(&v.light_handles, pos).is_some())
+    {
+        return;
+    }
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let paths = std::mem::take(&mut v.paths);
@@ -1825,7 +2386,8 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
     {
         let cpt = map.to_comp(pos);
         let roto = app.ui.tool.roto_kind(false).is_some();
-        if let Some(l) = pick(app, ectx, cpt, false).and_then(|l| comp.layer(l)) {
+        // The topmost layer, as the double-click's first click selected it (#1535).
+        if let Some(l) = click_pick(app, ectx, cpt, false).and_then(|l| comp.layer(l)) {
             match &l.source {
                 effectcraft_engine::project::LayerSource::Comp { item } => app.session.open_comp(*item),
                 // With a Roto Brush tool, double-clicking a layer opens it in the Layer panel,
@@ -1846,6 +2408,8 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
     v.paths = paths;
 }
 
+/// Runs the overlays drawn on top of the viewer (effect, gradient and text handles), after
+/// recording the viewer's own controls for them, and draws the status chips.
 fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &mut Vw<'_>) {
     let t = v.t;
     let cid = v.cid;
@@ -1860,6 +2424,33 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let comp = v.comp;
+    // The viewer's own controls, which overlays on top leave to it (#2839).
+    let roi = app.session.state.region_of_interest.map(|[rx, ry, rw, rh]| {
+        let r = Rect::from_min_size(v.comp_rect.min + vec2(rx as f32 * zoom, ry as f32 * zoom), vec2(rw as f32 * zoom, rh as f32 * zoom));
+        roi_handles(r).to_vec()
+    });
+    let guides = if app.ui.viewer.guides && !app.ui.viewer.lock_guides {
+        comp.guides
+            .iter()
+            .map(|g| {
+                let px = g.px(comp.width, comp.height);
+                let s = map.to_screen([px, px]);
+                (if g.vertical { s.x } else { s.y }, g.vertical)
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let grabs = Grabs {
+        handles: v.handle_hits.iter().map(|h| h.2).collect(),
+        vertices: v.vertex_hits.iter().map(|h| h.pos).collect(),
+        keys: v.key_hits.iter().map(|h| h.pos).collect(),
+        lights: v.light_handles.iter().map(|h| h.rect).collect(),
+        axes: v.axis_hits.clone(),
+        roi: roi.unwrap_or_default(),
+        guides,
+    };
+    ctx.data_mut(|d| d.insert_temp(grabs_id(), grabs));
     // 3D Camera Tracker points, targets and their menu (on top of the viewer's gestures while
     // the effect is selected), and its analysis banner.
     super::camera_tracker_ui::viewer_hook(app, ui, &painter, &map, ectx, &|c, l| l2c(c, l).0);
@@ -1871,10 +2462,24 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     crate::panels::text_range_handles::viewer_hook(app, ui, &painter, &map, ectx, &|c, l| l2c(c, l).0);
 
     // Status chips (render time / caching).
+    // The caching chip stays up a moment after the last wait, so gaps between uncached frames
+    // don't make it flicker.
+    // ponytail: fixed 0.6 s hold; tie it to the prefetch queue being empty if gaps outlast it.
+    let chip_id = egui::Id::unique("viewer-caching-chip");
+    let now = ctx.input(|i| i.time);
     if app.playback.playing && app.playback.waiting {
-        let r = Rect::from_min_size(area.min + vec2(10.0, 10.0), vec2(150.0, 22.0));
-        painter.rect_filled(r, 11.0, Color32::from_black_alpha(170));
-        painter.text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("Caching frames…"), Tokens::ui(11.5), t.cache_green);
+        ctx.data_mut(|d| d.insert_temp(chip_id, now + 0.6));
+    }
+    let until = ctx.data(|d| d.get_temp::<f64>(chip_id)).unwrap_or(0.0);
+    if app.playback.playing && now < until {
+        if !app.playback.waiting {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+        }
+        let text = painter.layout_no_wrap(crate::i18n::tr("Caching frames").to_string(), Tokens::ui(10.5), t.text_dim);
+        let r = Rect::from_min_size(area.min + vec2(8.0, 8.0), vec2(text.size().x + 30.0, 18.0));
+        painter.rect_filled(r, 9.0, Color32::from_black_alpha(140));
+        ui.put(Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(10.0, 10.0)), egui::Spinner::new().size(10.0).color(t.cache_green));
+        painter.galley(pos2(r.min.x + 22.0, r.center().y - text.size().y / 2.0), text, t.text_dim);
     }
     if app.video_preview_off().is_some() {
         let r = Rect::from_min_size(area.min + vec2(10.0, 10.0), vec2(330.0, 22.0));
@@ -1895,25 +2500,32 @@ pub(crate) use crate::widgets::hex_rgb;
 mod frame;
 mod geometry;
 mod gesture;
+mod multiview;
+mod pen;
+#[doc(hidden)]
+pub use view::shown_frame_key;
 mod shapes;
 mod tools;
 mod view;
 
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
-#[cfg(test)]
-use geometry::{box_corners, project_clipped};
 use geometry::{
-    cam_state, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box, rotate_value, selected_others,
-    snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, quad_intersects_box, rotate_value,
+    rotation_sign, selected_others, snap_handle, turn_delta,
 };
-pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad};
-use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
-use shapes::{create_shape, draw_shape_ghost, shape_drag};
-pub(crate) use shapes::{layer_at, layer_at_including_locked, layers_at, pick, selectable_layers};
 #[cfg(test)]
-use tools::constrain_45;
-use tools::{add_motion_key, axis_at, axis_drag, drag_axes, draw_rigs, parent_world_inverse, pen_cursor, pen_cursor_icon, pen_press, select_motion_key};
+use geometry::{box_corners, project_clipped, project_segment};
+pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
+use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
+pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
+use shapes::{create_shape, draw_shape_ghost, shape_drag};
+use tools::{
+    add_motion_key, axis_arrows, axis_at, convert_motion_key, convert_vertex, delete_motion_key, delete_vertex, drag_axes, draw_rigs, pen_click, pen_cursor,
+    pen_cursor_icon, pen_press,
+};
+#[cfg(test)]
+use tools::{axis_drag, constrain_45};
 pub(crate) use view::checker;
 use view::{aux_views, locked_pane};
 

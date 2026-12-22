@@ -1,8 +1,8 @@
 // Original work for EffectCraft (wgpu compute kernels); the maths follows the Hugging Face
 // `transformers` SAM 2 implementation (Apache-2.0, see NOTICE).
-//! An optional GPU path for the heavy parts of SAM 2 (the Hiera backbone, the neck and the memory
-//! attention), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike, where candle has
-//! no backend for the first. The CPU path stays the reference: every kernel is tested against it,
+//! An optional GPU path for SAM 2 (the Hiera backbone, the neck, the memory attention, the mask
+//! decoder and the memory encoder), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike,
+//! where candle has no backend for the first. The CPU path stays the reference: every kernel is tested against it,
 //! and any GPU failure (no adapter, an out-of-memory error, a lost device) is an `Err` the caller
 //! answers by running the CPU path.
 
@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 
 use crate::{Error, Result};
 
-const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"));
+const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"), include_str!("gpu/kernels_decoder.wgsl"));
 /// Words in a kernel's parameter block.
 const PARAM_WORDS: usize = 24;
 
@@ -79,6 +79,18 @@ pub struct Gpu {
     adapter: String,
 }
 
+/// Exclusive access to the shared command encoder. Unsubmitted work is dropped at the end of the job.
+pub struct GpuTurn<'a> {
+    gpu: &'a Gpu,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for GpuTurn<'_> {
+    fn drop(&mut self) {
+        drop(self.gpu.encoder.lock().unwrap_or_else(PoisonError::into_inner).take());
+    }
+}
+
 fn words(v: &[u32]) -> [u32; PARAM_WORDS] {
     let mut out = [0u32; PARAM_WORDS];
     for (o, x) in out.iter_mut().zip(v) {
@@ -87,7 +99,7 @@ fn words(v: &[u32]) -> [u32; PARAM_WORDS] {
     out
 }
 
-fn u32_of(v: usize, what: &str) -> Result<u32> {
+pub(crate) fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Compute(format!("{what} {v} does not fit a GPU index")))
 }
 
@@ -99,12 +111,37 @@ pub fn half_weights() -> bool {
 /// The process's one GPU device, once something has asked for it.
 static DEVICE: std::sync::OnceLock<std::result::Result<Arc<Gpu>, String>> = std::sync::OnceLock::new();
 
+/// The adapter SAM 2 refused and its instance, kept for the life of the process, as the device made on it used to be.
+/// Dropping them crashed the tests with a segmentation fault on WSL2's OpenGL driver (Mesa 23.2 on D3D12). At most one:
+/// [`Gpu::new`] runs once.
+static REFUSED: std::sync::OnceLock<(wgpu::Instance, wgpu::Adapter)> = std::sync::OnceLock::new();
+
+/// SAM 2's wgpu instance reads wgpu's environment variables (`WGPU_BACKEND`, `WGPU_VALIDATION`,
+/// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`…), as the render context's does, so both choose among the same adapters.
+fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    wgpu::InstanceDescriptor::new_without_display_handle().with_env()
+}
+
+/// Why SAM 2 does not use an adapter, if it does not: a software one (the CPU path is faster), or one without compute
+/// shaders (OpenGL ES 3.0, for one), where every kernel would fail validation. Checked before a device is made there.
+fn refusal(name: &str, backend: wgpu::Backend, device_type: wgpu::DeviceType, downlevel: wgpu::DownlevelFlags) -> Option<String> {
+    if device_type == wgpu::DeviceType::Cpu {
+        return Some(format!("only a software adapter ({name}) is available"));
+    }
+    (!downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)).then(|| format!("the GPU adapter {name} ({backend:?}) has no compute shaders"))
+}
+
 impl Gpu {
     /// The process's one GPU device, created on first use. Several devices at once upset some Vulkan loaders
     /// (a crash when two threads create or drop them together), and one is all SAM 2 needs: models come and go,
     /// the device stays. An error (no GPU) is remembered too.
     pub fn shared() -> Result<Arc<Gpu>> {
-        DEVICE.get_or_init(|| Gpu::new().map(Arc::new).map_err(|e| e.to_string())).clone().map_err(Error::Compute)
+        // The message alone is kept, so the error says "SAM 2 compute:" once.
+        let keep = |e: Error| match e {
+            Error::Compute(m) => m,
+            e => e.to_string(),
+        };
+        DEVICE.get_or_init(|| Gpu::new().map(Arc::new).map_err(keep)).clone().map_err(Error::Compute)
     }
 
     /// Whether the shared device has been looked for yet, and found: `None` before anything has asked
@@ -114,16 +151,17 @@ impl Gpu {
         DEVICE.get().map(|d| d.is_ok())
     }
 
-    /// A device on the best real GPU (a software adapter is refused: the CPU path is faster).
+    /// A device on the best real GPU (high performance unless `WGPU_POWER_PREF` says otherwise; see [`refusal`] for the
+    /// adapters the CPU path runs instead of).
     fn new() -> Result<Gpu> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
-        )
-        .map_err(|e| Error::Compute(format!("no GPU adapter: {e}")))?;
+        let instance = wgpu::Instance::new(instance_descriptor());
+        let power_preference = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference, ..Default::default() }))
+            .map_err(|e| Error::Compute(format!("no GPU adapter: {e}")))?;
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            return Err(Error::Compute(format!("only a software adapter ({}) is available", info.name)));
+        if let Some(why) = refusal(&info.name, info.backend, info.device_type, adapter.get_downlevel_capabilities().flags) {
+            let _ = REFUSED.set((instance, adapter));
+            return Err(Error::Compute(why));
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("effectcraft sam2"),
@@ -147,8 +185,8 @@ impl Gpu {
 
     /// One GPU pass at a time: a caller holds this while it queues, flushes and reads back a whole job, so
     /// two threads never interleave their dispatches in one command stream.
-    pub fn exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn exclusive(&self) -> GpuTurn<'_> {
+        GpuTurn { gpu: self, _lock: self.turn.lock().unwrap_or_else(PoisonError::into_inner) }
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -206,15 +244,21 @@ impl Gpu {
         Buf { buffer, len: data.len(), f16: true }
     }
 
-    /// A zeroed buffer of `len` elements.
-    pub fn zeros(&self, len: usize) -> Result<Buf> {
+    /// Size of a storage buffer of `len` floats if it fits the device limits.
+    fn buffer_size(&self, len: usize) -> Result<u64> {
         let bytes = (len.max(1) as u64).checked_mul(4).ok_or_else(|| Error::Budget("GPU buffer size overflows".into()))?;
-        if bytes > self.device.limits().max_buffer_size || bytes > self.device.limits().max_storage_buffer_binding_size {
+        let limits = self.device.limits();
+        if bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size {
             return Err(Error::Budget(format!("a {} MB GPU buffer is over this GPU's limit", bytes >> 20)));
         }
+        Ok(bytes)
+    }
+
+    /// A zeroed buffer of `len` elements.
+    pub fn zeros(&self, len: usize) -> Result<Buf> {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: bytes,
+            size: self.buffer_size(len)?,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -298,6 +342,51 @@ impl Gpu {
         Ok(out)
     }
 
+    /// Copy several buffers back to the CPU (after submitting everything queued) with one submission and one wait.
+    pub fn download_many(&self, bufs: &[&Buf]) -> Result<Vec<Vec<f32>>> {
+        let sizes: Vec<u64> = bufs.iter().map(|b| b.len as u64 * 4).collect();
+        let total: u64 = sizes.iter().sum();
+        if total == 0 {
+            return Ok(bufs.iter().map(|_| vec![]).collect());
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            self.encoder.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        let mut at = 0;
+        for (b, bytes) in bufs.iter().zip(&sizes) {
+            if *bytes > 0 {
+                enc.copy_buffer_to_buffer(&b.buffer, 0, &staging, at, *bytes);
+            }
+            at += bytes;
+        }
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.take_error()?;
+        rx.recv().map_err(|_| Error::Compute("GPU readback never completed".into()))?.map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+        let out = {
+            let view = staging.get_mapped_range(..).map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+            let all = bytemuck::cast_slice::<u8, f32>(&view);
+            let mut parts = Vec::with_capacity(bufs.len());
+            let mut start = 0usize;
+            for b in bufs {
+                parts.push(all.get(start..start + b.len).map(<[f32]>::to_vec).ok_or_else(|| Error::Compute("GPU readback is short".into()))?);
+                start += b.len;
+            }
+            parts
+        };
+        staging.unmap();
+        Ok(out)
+    }
+
     /// Queue `C[b] = act(alpha * A[b] . B[b] + bias) (+ residual)`.
     pub fn matmul(&self, op: &Matmul<'_>) -> Result<()> {
         let (a, sa) = op.a;
@@ -368,20 +457,91 @@ impl Gpu {
                 &dummy_res
             }
         };
-        self.run(
-            if b.f16 { "matmul_w16" } else { "matmul" },
-            &[(0, a), (1, b), (2, bias), (3, c), (4, res)],
-            &params,
-            (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?, u32_of(op.batch, "batch")?),
-        );
+        let entry = if b.f16 { "matmul_w16" } else { "matmul" };
+        let groups = (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?, params[3]);
+        let limit = self.device.limits().max_compute_workgroups_per_dimension;
+        if groups.0 > limit || groups.1 > limit || groups.2 > limit {
+            return Err(Error::Input("matmul dispatch exceeds this GPU's workgroup limit".into()));
+        }
+        let partial = SplitDispatch::new(op, limit).and_then(|dispatch| {
+            // Native wgpu reports allocation errors when creating the buffer. Catch only OOM for this optional scratch.
+            let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let buffer = self.zeros(dispatch.len);
+            if pollster::block_on(oom.pop()).is_some() { None } else { buffer.ok().map(|buffer| (dispatch, buffer)) }
+        });
+        let Some((dispatch, partial)) = partial else {
+            self.run(entry, &[(0, a), (1, b), (2, bias), (3, c), (4, res)], &params, groups);
+            return Ok(());
+        };
+        let mut params = params.to_vec();
+        params.extend([dispatch.splits, dispatch.k_per_split]);
+        self.run(entry, &[(0, a), (1, b), (2, bias), (3, &partial), (4, res)], &params, (groups.0, groups.1, dispatch.z));
+        self.run("matmul_reduce", &[(0, &partial), (2, bias), (3, c), (4, res)], &params, dispatch.reduce);
         Ok(())
     }
 }
 
+/// Workgroups (64 x 64 tiles of C) a matrix product should have to keep a large GPU busy.
+const BUSY_GROUPS: usize = 1024;
+/// The least k every split of a matrix product but the last covers; the last takes what is left and can be shorter.
+const MIN_SPLIT_K: usize = 256;
+
+/// Into how many parts a matrix product splits its k (1: none). A product with few output tiles and a long k, like
+/// attention's `scores . v` (4096 x 256 outputs, 28736 long), would leave most of a large GPU idle: each split of k
+/// runs as its own workgroups, and a second pass sums them.
+fn split_k(m: usize, n: usize, k: usize, batch: usize) -> usize {
+    let Some(tiles) = m.div_ceil(64).checked_mul(n.div_ceil(64)).and_then(|tiles| tiles.checked_mul(batch)) else { return 1 };
+    let splits = BUSY_GROUPS.div_ceil(tiles.max(1)).min(k / MIN_SPLIT_K);
+    if splits < 2 {
+        return 1;
+    }
+    let Some(span) = split_span(k, splits) else { return 1 };
+    // The splits actually needed once each covers a multiple of 16.
+    k.div_ceil(span)
+}
+
+fn split_span(k: usize, splits: usize) -> Option<usize> {
+    k.div_ceil(splits).div_ceil(16).checked_mul(16)
+}
+
+struct SplitDispatch {
+    splits: u32,
+    k_per_split: u32,
+    z: u32,
+    len: usize,
+    reduce: (u32, u32, u32),
+}
+
+impl SplitDispatch {
+    fn new(op: &Matmul<'_>, limit: u32) -> Option<Self> {
+        let splits = u32::try_from(split_k(op.m, op.n, op.k, op.batch)).ok()?;
+        if splits < 2 {
+            return None;
+        }
+        let k_per_split = u32::try_from(split_span(op.k, splits as usize)?).ok()?;
+        // The shader uses u32 both for the end of the last split and for scratch indexing.
+        splits.checked_mul(k_per_split)?;
+        let z = u32::try_from(op.batch).ok()?.checked_mul(splits)?;
+        if z > limit {
+            return None;
+        }
+        let elements = op.batch.checked_mul(op.m)?.checked_mul(op.n)?;
+        let len = elements.checked_mul(splits as usize)?;
+        u32::try_from(len).ok()?;
+        let groups = u32::try_from(elements.div_ceil(256)).ok()?;
+        let x = groups.min(limit);
+        let y = groups.div_ceil(x);
+        (y <= limit).then_some(Self { splits, k_per_split, z, len, reduce: (x, y, 1) })
+    }
+}
+
+pub mod decoder;
 pub mod encoder;
 pub mod memattn;
 pub mod memenc;
 mod ops;
+
+pub use ops::{Map, Post, Resize};
 
 /// A linear layer's weight `[out, in]` and bias `[out]` on the GPU.
 pub struct GLinear {
@@ -468,4 +628,4 @@ impl Gpu {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

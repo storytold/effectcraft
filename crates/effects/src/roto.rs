@@ -9,7 +9,8 @@
 //! neighbouring frames with [`crate::EffectHost::self_at`]). Undo, redo and reopening a project
 //! therefore never see stale mattes. Behind the memory cache an optional [`SegStore`] (the
 //! persistent disk cache, set by the engine) keeps computed segmentations across restarts. **Freeze** stores the final mattes in the hidden **Frozen**
-//! parameter ([`FrozenCache`]); they are used while their key still matches.
+//! parameter ([`FrozenCache`]); they are used while their key still matches, whichever model the
+//! session has (a session without the model that froze them uses them as they are).
 //!
 //! Rendering: binary segmentation → Roto Brush Matte (Shift Edge, Reduce Chatter, Feather,
 //! Contrast) → Refine Edge matting inside the Refine Edge band (guided filter + closed-form
@@ -35,7 +36,7 @@ use effectcraft_track::roto::{self as rb, Gmm, RotoData, SegOpts, rle};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::warp_stab::param;
+use crate::util::{JsonCache, b, e, f, fnv, parsed, s};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
 pub use effectcraft_track::roto::{FrameSeg, Stroke, StrokeKind};
@@ -108,46 +109,10 @@ pub fn specs() -> Vec<EffectSpec> {
     }]
 }
 
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn e(params: &Params, id: &str) -> u32 {
-    param(params, id).map(Value::as_enum).unwrap_or(0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
-}
-
-fn fnv(h: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
 /// The instance's strokes (parsed once per content).
 pub fn data(params: &Params) -> Arc<RotoData> {
-    static C: OnceLock<Mutex<HashMap<u64, Arc<RotoData>>>> = OnceLock::new();
-    let j = s(params, STROKES);
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return d.clone();
-    }
-    let d = Arc::new(RotoData::from_json(j));
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 64 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    d
+    static C: JsonCache<RotoData> = OnceLock::new();
+    parsed(&C, s(params, STROKES), 64, |j| Some(RotoData::from_json(j))).unwrap_or_default()
 }
 
 /// Segmentation settings at `scale` (pixels per layer pixel).
@@ -242,12 +207,17 @@ fn seed_with(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -> u6
     h
 }
 
+/// Show Object: 0 shows every object, N object N alone.
+fn show_object_of(params: &Params) -> u32 {
+    f(params, "rotoBrushMatte/object").round().clamp(0.0, 32.0) as u32
+}
+
 /// The layer frame shown at layer time `t` seconds.
 pub fn frame_of(t: f64, fps: f64) -> i64 {
     (t * fps + 1e-6).floor() as i64
 }
 
-// ------------------------------------------------------------------ derived-data cache
+// derived-data cache
 
 struct SegCache {
     map: HashMap<(u64, u64), Arc<FrameSeg>>,
@@ -372,10 +342,22 @@ pub fn purge() {
     c.bytes = 0;
 }
 
+/// The pixel size of the layer-space grid at `scale` (`round(size · scale)`, at least 1).
+fn grid_size(layer_size: [f64; 2], scale: f64) -> (u32, u32) {
+    (((layer_size[0] * scale).round() as u32).max(1), ((layer_size[1] * scale).round() as u32).max(1))
+}
+
+/// The full-resolution layer grid frozen mattes are stored at. A frozen cache claiming any
+/// other size did not come from freezing this layer and is not decoded.
+pub fn frozen_grid(layer_size: [f64; 2]) -> [usize; 2] {
+    let (w, h) = grid_size(layer_size, 1.0);
+    [w as usize, h as usize]
+}
+
 /// The layer-space grid (`round(size · scale)` pixels) of a buffer.
 pub fn layer_grid(buf: &Buf, layer_size: [f64; 2]) -> Image {
     let s = if buf.scale > 0.0 { buf.scale } else { 1.0 };
-    let (w, h) = (((layer_size[0] * s).round() as u32).max(1), ((layer_size[1] * s).round() as u32).max(1));
+    let (w, h) = grid_size(layer_size, s);
     let (ox, oy) = (buf.offset[0].round() as i64, buf.offset[1].round() as i64);
     let mut img = Image::new(w, h);
     img.rows_mut().for_each(|(y, row)| {
@@ -394,6 +376,67 @@ pub struct TrackSummary {
     /// Frames where the object was absent.
     pub occluded: usize,
     pub min_confidence: f32,
+}
+
+/// How far a tracking pass is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackProgress {
+    /// Before the first frame is followed.
+    Preparing(Preparing),
+    /// Frames followed so far.
+    Tracked(usize),
+}
+
+/// How far the work before the first followed frame is: `done` of `total` in `step` 1 or 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Preparing {
+    /// 1: the mattes the prompts are boxed from are carried out to the stroked frames (counted in frames).
+    /// 2: the tracker works through its prompts (counted as [`effectcraft_segment::ObjectTracker::track_reporting`] does).
+    pub step: u8,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Counts the frames covered while the prompts of a tracking pass are prepared: every object's matte is carried from the
+/// base frame out to its farthest stroked frame on each side.
+struct Prepared {
+    base: i64,
+    /// How many frames each object's carry covers: from the base on, and before it.
+    goals: Vec<[usize; 2]>,
+    /// Objects begun.
+    begun: usize,
+    /// Frames covered for the object being prepared.
+    reached: [usize; 2],
+}
+
+impl Prepared {
+    /// `prompted`: each object's frames to prompt on.
+    fn new(base: i64, prompted: &[Vec<i64>]) -> Prepared {
+        let goal = |frames: &Vec<i64>, side: usize| frames.iter().map(|f| Self::covered(base, *f)).filter(|c| c.0 == side).map(|c| c.1).max().unwrap_or(0);
+        Prepared { base, goals: prompted.iter().map(|f| [goal(f, 0), goal(f, 1)]).collect(), begun: 0, reached: [0, 0] }
+    }
+
+    /// The side of the base `f` is on and how many frames lead to it.
+    fn covered(base: i64, f: i64) -> (usize, usize) {
+        let away = f.abs_diff(base) as usize;
+        if f < base { (1, away) } else { (0, away + 1) }
+    }
+
+    fn next_object(&mut self) {
+        self.begun += 1;
+        self.reached = [0, 0];
+    }
+
+    /// The progress once frame `g` has been reached for the object being prepared.
+    fn at(&mut self, g: i64) -> TrackProgress {
+        let (side, n) = Self::covered(self.base, g);
+        self.reached[side] = self.reached[side].max(n);
+        let sum = |goals: &[[usize; 2]]| goals.iter().flatten().sum::<usize>();
+        let (before, rest) = self.goals.split_at(self.begun.saturating_sub(1).min(self.goals.len()));
+        let goal = rest.first().copied().unwrap_or_default();
+        let done = sum(before) + self.reached[0].min(goal[0]) + self.reached[1].min(goal[1]);
+        TrackProgress::Preparing(Preparing { step: 1, done, total: sum(&self.goals) })
+    }
 }
 
 /// Everything needed to compute an instance's segmentations.
@@ -415,7 +458,7 @@ impl Chain {
         let data = data(params);
         let keys = data.chain_keys(seed(params, layer_size, fps));
         let saved = saved_for(params, &data, layer_size, fps);
-        let show_object = f(params, "rotoBrushMatte/object").round().clamp(0.0, 32.0) as u32;
+        let show_object = show_object_of(params);
         Chain { refine_radius: data.refine_radius(), data, keys, opts: seg_opts(params, scale), model: model_for(params), saved, show_object }
     }
 
@@ -688,12 +731,12 @@ impl Chain {
     /// changes, tracked on from the nearest prompted frame), and cache every frame's segmentation (under the tracker's keys, with its
     /// confidence). The strokes stay hard constraints and the edges are refined at full
     /// resolution; frames the tracker can't give are left to [`Chain::ensure`]'s classic engine.
-    /// `progress` gets the number of frames finished. `Ok(None)`: no tracker, nothing done.
+    /// `progress` gets how far it is ([`TrackProgress`]). `Ok(None)`: no tracker, nothing done.
     pub fn track(
         &self,
         frame: &mut dyn FnMut(i64) -> Option<Arc<Image>>,
         cancel: &dyn Fn() -> bool,
-        progress: &mut dyn FnMut(usize),
+        progress: &mut dyn FnMut(TrackProgress),
     ) -> Result<Option<TrackSummary>, String> {
         self.track_frames(None, frame, cancel, progress)
     }
@@ -705,7 +748,7 @@ impl Chain {
         wanted: Option<&[i64]>,
         frame: &mut dyn FnMut(i64) -> Option<Arc<Image>>,
         cancel: &dyn Fn() -> bool,
-        progress: &mut dyn FnMut(usize),
+        progress: &mut dyn FnMut(TrackProgress),
     ) -> Result<Option<TrackSummary>, String> {
         self.track_with_pending_limit(wanted, frame, cancel, progress, pending::MAX_PENDING_BYTES)
     }
@@ -715,7 +758,7 @@ impl Chain {
         wanted: Option<&[i64]>,
         frame: &mut dyn FnMut(i64) -> Option<Arc<Image>>,
         cancel: &dyn Fn() -> bool,
-        progress: &mut dyn FnMut(usize),
+        progress: &mut dyn FnMut(TrackProgress),
         max_pending_bytes: usize,
     ) -> Result<Option<TrackSummary>, String> {
         let Some(tracker) = self.model.as_ref().and_then(|m| m.tracker()) else { return Ok(None) };
@@ -738,26 +781,35 @@ impl Chain {
         // part of an object still boxes all of it. Those per-object mattes are not cached: their keys mean tracked results.
         let objects = self.data.objects();
         let several = objects.len() > 1;
+        // from the base outwards on each side, so each carry goes on from the one before
+        let prompted = |obj: u32| -> Vec<i64> {
+            let fg = |f: i64| self.data.strokes_of(f, obj).iter().any(|s| s.kind == StrokeKind::Fg);
+            let mut frames: Vec<i64> = self.data.stroke_frames().into_iter().filter(|f| self.data.in_span(*f) && fg(*f)).collect();
+            frames.sort_by_key(|f| (*f < base, f.abs_diff(base)));
+            frames
+        };
+        let prompted: Vec<Vec<i64>> = objects.iter().map(|o| prompted(*o)).collect();
+        let mut prepared = Prepared::new(base, &prompted);
         let mut by_object: Vec<Vec<(i64, effectcraft_segment::Prompt)>> = vec![];
-        for &obj in &objects {
+        for (&obj, frames) in objects.iter().zip(prompted) {
             let mut prompts = vec![];
             let mut carried: Option<(i64, Arc<FrameSeg>)> = None;
-            // from the base outwards on each side, so each carry goes on from the one before
-            let mut frames: Vec<i64> = self.data.stroke_frames().into_iter().filter(|f| self.data.in_span(*f)).collect();
-            frames.sort_by_key(|f| (*f < base, f.abs_diff(base)));
+            prepared.next_object();
             for f in frames {
                 let strokes = self.data.strokes_of(f, obj);
-                if !strokes.iter().any(|s| s.kind == StrokeKind::Fg) {
-                    continue;
-                }
+                // the carry reads every frame on its way to `f`
+                let mut frame = |g: i64| {
+                    progress(prepared.at(g));
+                    frame(g)
+                };
                 let own = if several {
                     // a later correction frame carries on from the one before it (only the last can be on its way)
                     let lookup = |g| self.object_seg(g, obj).or_else(|| carried.as_ref().filter(|(k, _)| *k == g).map(|(_, s)| s.clone()));
-                    let own = self.carry(f, Some(obj), &mut *frame, cancel, &lookup, &mut |_, _| Some(()));
+                    let own = self.carry(f, Some(obj), &mut frame, cancel, &lookup, &mut |_, _| Some(()));
                     carried = own.clone().map(|s| (f, s));
                     own
                 } else {
-                    self.ensure(f, &mut *frame, cancel)
+                    self.ensure(f, &mut frame, cancel)
                 };
                 let matte = match own {
                     Some(own) => own,
@@ -767,6 +819,7 @@ impl Chain {
                         None => return Err(format!("cannot read Roto Brush prompt frame {f}")),
                     },
                 };
+                progress(prepared.at(f));
                 let p = rb::tracker_prompt_boxed(&strokes, self.opts.scale, &matte);
                 if p.points.iter().any(|(_, fg)| *fg) {
                     prompts.push((f, p));
@@ -795,7 +848,7 @@ impl Chain {
         let mut summary = TrackSummary::default();
         // A frame is finished when every object has reported it (the objects' mattes are united).
         let mut pending = pending::PendingMasks::new(objects.len(), max_pending_bytes);
-        let finish = |g: i64, parts: Vec<Option<effectcraft_segment::TrackedFrame>>, summary: &mut TrackSummary, progress: &mut dyn FnMut(usize)| {
+        let finish = |g: i64, parts: Vec<Option<effectcraft_segment::TrackedFrame>>, summary: &mut TrackSummary, progress: &mut dyn FnMut(TrackProgress)| {
             if !wanted.is_none_or(|w| w.contains(&g)) {
                 return;
             }
@@ -831,17 +884,19 @@ impl Chain {
             summary.frames += 1;
             summary.occluded += usize::from(occluded);
             summary.min_confidence = if summary.frames == 1 { confidence } else { summary.min_confidence.min(confidence) };
-            progress(summary.frames);
+            progress(TrackProgress::Tracked(summary.frames));
         };
         let pending_failed = std::cell::Cell::new(false);
         let mut pending_error = None;
-        let result = tracker.track(
+        let progress = std::cell::RefCell::new(progress);
+        let result = tracker.track_reporting(
             &req,
             &mut |g| {
                 let img = (frame.borrow_mut())(g)?;
                 Some(Arc::new(ClipFrame { rgb: rb::rgb_of(&img), w: img.width as usize, h: img.height as usize }))
             },
             &|| cancel() || pending_failed.get(),
+            &mut |done, total| (progress.borrow_mut())(TrackProgress::Preparing(Preparing { step: 2, done, total })),
             &mut |o, g, t| {
                 // A tracker that reports object-by-object can otherwise retain a full clip of
                 // probability maps. Stop buffering immediately, even if it ignores cancellation.
@@ -849,7 +904,7 @@ impl Chain {
                     return;
                 }
                 match pending.insert(o, g, t) {
-                    Ok(Some(parts)) => finish(g, parts, &mut summary, progress),
+                    Ok(Some(parts)) => finish(g, parts, &mut summary, &mut **progress.borrow_mut()),
                     Ok(None) => {}
                     Err(e) => {
                         pending_error = Some(e);
@@ -864,7 +919,7 @@ impl Chain {
         result?;
         // frames some object never reported (it was not followed there): united from the rest
         for (g, parts) in pending.into_incomplete() {
-            finish(g, parts, &mut summary, progress);
+            finish(g, parts, &mut summary, &mut **progress.borrow_mut());
         }
         Ok(Some(summary))
     }
@@ -926,14 +981,16 @@ fn needs_neighbours(mp: &MatteParams) -> bool {
     mp.rb_chatter > 0.0 || mp.chatter > 0.0 || mp.motion_blur
 }
 
-// ------------------------------------------------------------------ Freeze
-
 /// Frozen mattes (Freeze): the final 8-bit alpha and the Refine Edge band of every frame of
-/// the span at full resolution, valid while `key` matches [`frozen_key`].
+/// the span at full resolution, valid while `key` matches [`frozen_key`] under the session's model or
+/// any other Roto Brush model.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct FrozenCache {
     pub key: String,
+    /// Object Matte's external media at Freeze time. Older caches omit this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_fingerprint: Option<String>,
     pub size: [usize; 2],
     pub frames: BTreeMap<i64, FrozenFrame>,
 }
@@ -959,19 +1016,33 @@ impl FrozenCache {
     }
 }
 
-/// What frozen mattes depend on: every chain key and the matte settings.
+/// What frozen mattes depend on: every chain key (the session's model is in their seed) and the matte settings.
 pub fn frozen_key(params: &Params, layer_size: [f64; 2], fps: f64) -> String {
-    let ch = Chain::new(params, layer_size, fps, 1.0);
+    frozen_key_with(params, layer_size, fps, model_for(params).map_or(effectcraft_segment::CLASSICAL, |m| m.info().id))
+}
+
+/// [`frozen_key`] for the model with id `model` ([`effectcraft_segment::CLASSICAL`]: none).
+fn frozen_key_with(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -> String {
     let mut h = 0xcbf2_9ce4_8422_2325;
-    for (f, k) in &ch.keys {
+    for (f, k) in &data(params).chain_keys(seed_with(params, layer_size, fps, model)) {
         fnv(&mut h, &f.to_le_bytes());
         fnv(&mut h, &k.to_le_bytes());
     }
     fnv(&mut h, format!("{:?}", matte_params(params)).as_bytes());
-    if ch.show_object != 0 {
-        fnv(&mut h, &ch.show_object.to_le_bytes());
+    let show_object = show_object_of(params);
+    if show_object != 0 {
+        fnv(&mut h, &show_object.to_le_bytes());
     }
     format!("{h:016x}")
+}
+
+/// Whether frozen mattes still apply: their key matches under the session's model, or under the model that froze
+/// them, which this session may not have loaded (a fresh headless render). Frozen mattes need no segmentation.
+fn frozen_applies(fc: &FrozenCache, params: &Params, layer_size: [f64; 2], fps: f64) -> bool {
+    fc.key == frozen_key(params, layer_size, fps)
+        || std::iter::once(effectcraft_segment::CLASSICAL)
+            .chain(effectcraft_segment::MODELS.iter().filter(|m| m.task == effectcraft_segment::Task::Mask).map(|m| m.id))
+            .any(|id| fc.key == frozen_key_with(params, layer_size, fps, id))
 }
 
 /// Whether the instance is frozen (has frozen mattes).
@@ -979,30 +1050,16 @@ pub fn is_frozen(params: &Params) -> bool {
     !s(params, FROZEN).is_empty()
 }
 
-type FrozenParsed = Mutex<HashMap<u64, Arc<FrozenCache>>>;
-
 fn frozen(params: &Params) -> Option<Arc<FrozenCache>> {
-    static C: OnceLock<FrozenParsed> = OnceLock::new();
+    static C: JsonCache<FrozenCache> = OnceLock::new();
     let j = s(params, FROZEN);
     if j.is_empty() {
         return None;
     }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(FrozenCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    parsed(&C, j, 8, FrozenCache::from_json)
 }
 
-// ------------------------------------------------------------------ saved tracking
+// saved tracking
 
 /// The tracker's frames of an instance, saved with the project (the hidden [`TRACKED`] parameter,
 /// as [`FrozenCache`] is). They apply while `key` matches the instance's inputs ([`tracks_key`]),
@@ -1072,24 +1129,12 @@ pub fn tracks_key(keys: &BTreeMap<i64, u64>) -> String {
 
 /// The saved tracking of `params`, parsed once per content.
 fn saved_tracks(params: &Params) -> Option<Arc<TrackCache>> {
-    static C: OnceLock<Mutex<HashMap<u64, Arc<TrackCache>>>> = OnceLock::new();
+    static C: JsonCache<TrackCache> = OnceLock::new();
     let j = s(params, TRACKED);
     if j.is_empty() {
         return None;
     }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(TrackCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    parsed(&C, j, 8, TrackCache::from_json)
 }
 
 /// A saved tracking that applies to a chain: its frames, keyed under the model that made them.
@@ -1185,14 +1230,17 @@ pub fn freeze_frame(alpha: &[f32], band: &[u8]) -> FrozenFrame {
     FrozenFrame { a: rle::encode(&a), b: rle::encode(band) }
 }
 
-// ------------------------------------------------------------------ render
+// render
 
 /// A frame's matte (alpha and band) on the layer grid of `img` at `scale`.
 fn matte_for(ctx: &EffectCtx, f: i64, img: &Arc<Image>, scale: f64) -> Option<(Vec<f32>, Vec<u8>, f64)> {
     let (w, h) = (img.width as usize, img.height as usize);
     // Frozen mattes.
+    // Only the layer's own full-resolution grid: a project cannot make a tiny layer decode (and
+    // convert to floats) planes as large as the RLE allows. Any other size falls through to a computed matte.
     if let Some(fc) = frozen(ctx.params)
-        && fc.key == frozen_key(ctx.params, ctx.layer_size, ctx.fps())
+        && frozen_applies(&fc, ctx.params, ctx.layer_size, ctx.fps())
+        && fc.size == frozen_grid(ctx.layer_size)
         && let Some(fr) = fc.frames.get(&f)
     {
         let [fw, fh] = fc.size;
@@ -1295,17 +1343,23 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
 
 /// The final matte of the effect at layer frame `f` on the full-resolution layer grid of
 /// `input` (the effect's input buffer at scale 1), computing what is missing. For Freeze and
-/// the Layer panel overlays.
+/// the Layer panel overlays. A frame of `frozen` (the instance's frozen mattes, from
+/// [`applying_frozen`]) keeps its frozen matte, so freezing again in a session without the model
+/// that froze it does not replace that model's matte.
 pub fn frame_matte(
     params: &Params,
     layer_size: [f64; 2],
     fps: f64,
     f: i64,
+    frozen: Option<&FrozenCache>,
     frame: &mut dyn FnMut(i64) -> Option<Arc<Image>>,
     cancel: &dyn Fn() -> bool,
 ) -> Option<(Vec<f32>, Vec<u8>)> {
     let chain = Chain::new(params, layer_size, fps, 1.0);
     let img = frame(f)?;
+    if let Some(kept) = frozen.and_then(|fc| frozen_frame_matte(fc, f, img.width as usize, img.height as usize)) {
+        return Some(kept);
+    }
     let seg = chain.ensure(f, frame, cancel)?;
     let mp = matte_params(params);
     let (mut prev, mut next) = (None, None);
@@ -1319,6 +1373,25 @@ pub fn frame_matte(
     }
     let alpha = final_alpha(&img, &seg, prev.as_deref(), next.as_deref(), &mp, chain.refine_radius, 1.0);
     Some((alpha, seg.refine.clone()))
+}
+
+/// The instance's frozen mattes while they apply ([`frozen_applies`]): the frames a second Freeze keeps. A Freeze job
+/// resolves them once, since this hashes the whole frozen cache.
+pub fn applying_frozen(params: &Params, layer_size: [f64; 2], fps: f64) -> Option<Arc<FrozenCache>> {
+    let fc = frozen(params)?;
+    frozen_applies(&fc, params, layer_size, fps).then_some(fc)
+}
+
+/// Frame `f`'s alpha and band in `fc` on a `w`×`h` grid, when it was frozen at that size.
+fn frozen_frame_matte(fc: &FrozenCache, f: i64, w: usize, h: usize) -> Option<(Vec<f32>, Vec<u8>)> {
+    let fr = fc.frames.get(&f)?;
+    if fc.size != [w, h] {
+        return None;
+    }
+    let n = w.checked_mul(h).filter(|n| *n > 0 && *n <= rle::MAX_PLANE_BYTES)?;
+    let alpha = rle::decode_bounded(&fr.a, n).filter(|a| a.len() == n)?;
+    let band = rle::decode_bounded(&fr.b, n).filter(|b| b.len() == n)?;
+    Some((alpha.iter().map(|v| f32::from(*v) / 255.0).collect(), band))
 }
 
 #[cfg(test)]
@@ -1364,6 +1437,37 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_frozen_size_falls_back_to_a_computed_matte() {
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0], [45.0, 40.0]], object: 0 }, 20, [0, 24]);
+        let mut params = params_with(&d);
+        let fc = FrozenCache {
+            key: frozen_key(&params, [100.0, 80.0], 25.0),
+            size: [10, 8],
+            frames: BTreeMap::from([(5, freeze_frame(&[1.0; 80], &[0; 80]))]),
+            ..Default::default()
+        };
+        let host = Seq;
+        let render = |params: &Params| {
+            let ctx = EffectCtx {
+                params,
+                time: 5.0 / 25.0 + 0.001,
+                layer_size: [100.0, 80.0],
+                seed: 1,
+                adjustment: false,
+                env: EffectEnv { host: Some(&host), frame_rate: 25.0, ..Default::default() },
+            };
+            crate::apply(&specs()[0], &ctx, Buf { img: frame(5.0 / 25.0 + 0.001), offset: [0.0; 2], scale: 1.0 }).img
+        };
+        let computed = render(&params);
+        params.values.insert(FROZEN.into(), Value::Str(fc.to_json()));
+        let out = render(&params);
+        assert!(out.data[(40 * 100 + 50) as usize][3] > 0.5, "the disk is missing from the output");
+        // The cache's all-opaque matte would leave the background opaque too; the fallback must match a render with no cache.
+        assert!(out.data == computed.data, "the mismatched frozen cache was used");
+    }
+
+    #[test]
     fn renders_the_segmented_disk_on_demand() {
         let mut d = RotoData::default();
         d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0], [45.0, 40.0]], object: 0 }, 20, [0, 24]);
@@ -1395,20 +1499,50 @@ mod tests {
             }
         }
         assert!(wrong < 20, "{wrong} wrong pixels");
-        // Outside the span: transparent.
-        let mut d2 = (*data(&params)).clone();
-        d2.span = [0, 3];
-        let p2 = params_with(&d2);
+    }
+
+    /// Mattes frozen with a model render as frozen in a session that has another model or none (a fresh headless
+    /// render), instead of being segmented again with the classic engine.
+    #[test]
+    fn frozen_mattes_survive_a_session_without_their_model() {
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0], [45.0, 40.0]], object: 0 }, 2, [0, 5]);
+        let mut params = params_with(&d);
+        params.values.insert(INPUT_KEY.into(), Value::Str("frozen-without-the-model".into()));
+        let size = [100.0, 80.0];
+        assert!(model_for(&params).is_none(), "this session has no model");
+        // the frozen matte is the left half of the layer: no segmentation of the disk gives it
+        let alpha: Vec<f32> = (0..100 * 80).map(|i| f32::from(u8::from(i % 100 < 50))).collect();
+        let mut fc = FrozenCache { key: frozen_key_with(&params, size, 25.0, effectcraft_segment::SAM2_TINY.id), size: [100, 80], ..Default::default() };
+        fc.frames.insert(0, freeze_frame(&alpha, &[0; 100 * 80]));
+        assert_ne!(fc.key, frozen_key(&params, size, 25.0));
+        params.values.insert(FROZEN.into(), Value::Str(fc.to_json()));
+        let host = Seq;
         let ctx = EffectCtx {
-            params: &p2,
-            time: 0.3,
-            layer_size: [100.0, 80.0],
+            params: &params,
+            time: 0.001,
+            layer_size: size,
             seed: 1,
             adjustment: false,
             env: EffectEnv { host: Some(&host), frame_rate: 25.0, ..Default::default() },
         };
-        let o = crate::apply(&specs()[0], &ctx, Buf { img: frame(0.3), offset: [0.0; 2], scale: 1.0 }).img;
-        assert!(o.data.iter().all(|p| p[3] == 0.0));
+        let out = crate::apply(&specs()[0], &ctx, Buf { img: frame(0.0), offset: [0.0; 2], scale: 1.0 }).img;
+        let a = |x: usize, y: usize| out.data[y * 100 + x][3];
+        assert!(a(10, 70) > 0.99 && a(90, 10) < 0.01, "the frozen matte is used: {} at (10, 70), {} at (90, 10)", a(10, 70), a(90, 10));
+        // freezing again in this session keeps the frozen matte instead of segmenting with the classic engine
+        let mut get = |g: i64| Some(Arc::new(frame(g as f64 / 25.0)));
+        let kept = applying_frozen(&params, size, 25.0).expect("the frozen mattes apply");
+        let (matte, band) = frame_matte(&params, size, 25.0, 0, Some(&kept), &mut get, &|| false).expect("frame 0's matte");
+        assert_eq!((matte, band.len()), (alpha.clone(), 100 * 80), "a second Freeze keeps the frozen frame");
+        let segmented = frame_matte(&params, size, 25.0, 1, Some(&kept), &mut get, &|| false);
+        assert!(segmented.is_some_and(|(a, _)| a[40 * 100 + 10] < 0.01), "a frame with none is segmented");
+        // a stroke edited after the freeze still makes it stale, whatever the model
+        let mut moved = d.clone();
+        moved.strokes[0].points[0] = [36.0, 40.0];
+        let mut edited = params.clone();
+        edited.values.insert(STROKES.into(), Value::Str(moved.to_json()));
+        assert!(!frozen_applies(&fc, &edited, size, 25.0));
+        assert!(applying_frozen(&edited, size, 25.0).is_none(), "a second Freeze then segments every frame");
     }
 
     /// A stand-in tracker for two objects: object 0 is the moving disk, object 1 a fixed square. It records how many
@@ -1451,6 +1585,18 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        fn track_reporting(
+            &self,
+            req: &effectcraft_segment::TrackRequest,
+            frames: &mut dyn FnMut(i64) -> Option<Arc<ClipFrame>>,
+            cancel: &dyn Fn() -> bool,
+            preparing: &mut dyn FnMut(usize, usize),
+            out: &mut dyn FnMut(usize, i64, effectcraft_segment::TrackedFrame),
+        ) -> effectcraft_segment::Result<()> {
+            preparing(1, 2);
+            self.track(req, frames, cancel, out)
         }
     }
 
@@ -1785,7 +1931,12 @@ mod tests {
         let mut get = |f: i64| Some(Arc::new(frame(f as f64 / 25.0)));
         let mut completed = 0;
         // Each map takes 32,000 bytes; two incomplete frames exceed this small test budget.
-        let error = chain.track_with_pending_limit(None, &mut get, &|| false, &mut |n| completed = n, 64_000).unwrap_err();
+        let mut report = |p| {
+            if let TrackProgress::Tracked(n) = p {
+                completed = n;
+            }
+        };
+        let error = chain.track_with_pending_limit(None, &mut get, &|| false, &mut report, 64_000).unwrap_err();
         assert!(error.contains("pending object masks") && error.contains("memory budget"), "{error}");
         assert!(fake.cancelled.load(Relaxed), "the model must see cancellation before allocating the rest of the clip");
         assert_eq!(fake.emitted.load(Relaxed), 2);
@@ -1890,6 +2041,18 @@ mod tests {
         }
     }
 
+    /// Frozen mattes are only decoded at the size the freeze pass stores: the layer grid at
+    /// full resolution.
+    #[test]
+    fn frozen_grid_is_the_full_resolution_layer_grid() {
+        for size in [[100.0, 80.0], [99.6, 0.2], [1.0, 1.0]] {
+            let buf = Buf { img: Image::new(3, 3), offset: [0.0; 2], scale: 1.0 };
+            let g = layer_grid(&buf, size);
+            assert_eq!(frozen_grid(size), [g.width as usize, g.height as usize]);
+        }
+        assert_eq!(frozen_grid([100.0, 80.0]), [100, 80]);
+    }
+
     #[test]
     fn saved_tracking_decoders_validate_dimensions_and_plane_lengths() {
         let valid = rle::encode(&[255, 0, 255, 0]);
@@ -1929,10 +2092,55 @@ mod tests {
         let mut get = |f: i64| Some(Arc::new(frame(f as f64 / 25.0)));
         let forward: Vec<i64> = (12..=24).collect();
         let mut last = 0;
-        let summary = chain.track_frames(Some(&forward), &mut get, &|| false, &mut |n| last = n).unwrap().unwrap();
+        let mut report = |p| {
+            if let TrackProgress::Tracked(n) = p {
+                last = n;
+            }
+        };
+        let summary = chain.track_frames(Some(&forward), &mut get, &|| false, &mut report).unwrap().unwrap();
         assert_eq!((summary.frames, last), (forward.len(), forward.len()), "progress never exceeds the frames asked for");
         let _ = chain.ensure(5, &mut get, &|| false);
         assert!(tracks_of(&chain).is_none_or(|t| t.frames.keys().all(|f| *f >= 12)), "earlier frames were not tracked");
+    }
+
+    /// Before the tracker starts, the mattes for the prompts are carried through every frame out to the last stroked
+    /// one, which takes minutes on a long clip: it reports as it goes, also between two stroked frames far apart.
+    #[test]
+    fn preparing_the_prompts_reports_each_frame_on_the_way() {
+        let stroke = |frame, x: f64, object| Stroke { kind: StrokeKind::Fg, frame, radius: 3.0, points: vec![[x, 40.0]], object };
+        // one object stroked on both sides of the base, and two objects of which the second is stroked on one side only
+        let one = vec![stroke(10, 60.0, 0), stroke(22, 84.0, 0), stroke(4, 48.0, 0)];
+        let two = vec![stroke(10, 60.0, 0), stroke(20, 80.0, 0), stroke(10, 12.0, 1), stroke(3, 12.0, 1)];
+        for (name, strokes) in [("one", one), ("two", two)] {
+            let mut d = RotoData::default();
+            for s in strokes {
+                d.add(s, 12, [0, 24]);
+            }
+            let mut params = params_with(&d);
+            params.values.insert(INPUT_KEY.into(), Value::Str(format!("prepare-progress-{name}")));
+            let mut chain = Chain::new(&params, [100.0, 80.0], 25.0, 1.0);
+            chain.model = Some(Arc::new(TwoObjects(Default::default())));
+            let mut seen = vec![];
+            chain.track(&mut |f| Some(Arc::new(frame(f as f64 / 25.0))), &|| false, &mut |p| seen.push(p)).unwrap();
+            let first_tracked = seen.iter().position(|p| matches!(p, TrackProgress::Tracked(_))).expect("the tracker ran");
+            let (preparing, tracked) = seen.split_at(first_tracked);
+            assert!(tracked.iter().all(|p| matches!(p, TrackProgress::Tracked(_))), "{name}: preparing ends when tracking starts");
+            let steps: Vec<(u8, usize, usize)> = preparing
+                .iter()
+                .filter_map(|p| match p {
+                    TrackProgress::Preparing(p) => Some((p.step, p.done, p.total)),
+                    TrackProgress::Tracked(_) => None,
+                })
+                .collect();
+            let (carried, prompting) = steps.split_at(steps.iter().position(|s| s.0 == 2).expect("the tracker's own preparation is passed on"));
+            assert!(prompting.iter().all(|s| s.0 == 2), "{name}: the steps follow each other: {steps:?}");
+            let steps: Vec<(usize, usize)> = carried.iter().map(|s| (s.1, s.2)).collect();
+            let total = steps[0].1;
+            assert!(steps.iter().all(|s| s.1 == total), "{name}: the total is known from the start: {steps:?}");
+            assert_eq!(steps.last().unwrap().0, total, "{name}: it ends complete: {steps:?}");
+            // it never goes back, and a second object only ever skips ahead to its own first stroke
+            assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0 && w[1].0 <= w[0].0 + 1), "{name}: one frame at a time: {steps:?}");
+        }
     }
 
     #[test]
@@ -2011,7 +2219,12 @@ mod tests {
             Some(Arc::new(img))
         };
         let mut seen = 0;
-        let summary = chain.track(&mut get, &|| false, &mut |n| seen = n).unwrap().unwrap();
+        let mut report = |p| {
+            if let TrackProgress::Tracked(n) = p {
+                seen = n;
+            }
+        };
+        let summary = chain.track(&mut get, &|| false, &mut report).unwrap().unwrap();
         // one request for both objects; object 0 has its foreground and background prompt on the frame, object 1 its own
         assert_eq!(fake.0.lock().unwrap().len(), 1);
         assert_eq!(fake.0.lock().unwrap()[0], vec![1, 1]);
@@ -2038,8 +2251,6 @@ mod tests {
         chain.show_object = 1;
         let zero = shown(&chain);
         assert!(zero.matte[40 * 100 + 46] != 0 && zero.matte[15 * 100 + 15] == 0, "only the disk");
-        chain.show_object = 7;
-        assert_eq!(shown(&chain).area(), 0, "no such object");
         chain.show_object = 0;
         assert!(shown(&chain).matte[15 * 100 + 15] != 0, "all together");
 

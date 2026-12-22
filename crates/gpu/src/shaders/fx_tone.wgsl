@@ -1,10 +1,11 @@
 // GPU effects (tonal and colour correction family): see src/fx_tone.rs. Each operation mirrors
-// the CPU effect in effectcraft-effects operation for operation. Every name here is prefixed
-// `fxt_` (the family files share one module).
+// the CPU effect in effectcraft-effects operation for operation, except Levels' overflow handling
+// (see the Levels helpers in common.wgsl). Every name here is prefixed `fxt_` (the family files
+// share one module).
 
 fn fxt_straight(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
-        return px.xyz / px.w;
+        return unpremul_rgb(px.xyz, px.w);
     }
     return vec3<f32>(0.0);
 }
@@ -20,39 +21,45 @@ fn fxt_rem360(x: f32) -> f32 {
 }
 
 // Levels (Individual Controls) channel `i` (data: 5 × (ib, iw, g, ob, ow, identity)).
-// color_fx::levels_gamma: unclipped values below 0 mirror the curve.
-fn fxt_gamma(t: f32, g: f32) -> f32 {
-    if (t >= 0.0) {
-        return powz(t, 1.0 / g);
-    }
-    return -powz(-t, 1.0 / g);
-}
-
 fn fxt_lv(i: u32, v: f32, clip_b: bool, clip_w: bool) -> f32 {
     let o = i * 6u;
     if (data[o + 5u] != 0.0) {
         return v;
     }
-    var t = (v - data[o]) / max(data[o + 1u] - data[o], 1e-6);
-    if (clip_b) {
-        t = max(t, 0.0);
+    let input = levels_input(v, data[o], data[o + 1u], clip_b, clip_w);
+    let t = input.value;
+    // The CPU's infinite normalised input takes the Levels IC curve cap, even with high
+    // gamma. Keep the overflow flag instead of applying gamma to the finite stand-in.
+    // For finite inputs above the cap, branch before pow so WGSL never evaluates an overflow.
+    let g = max(data[o + 2u], 0.01);
+    var curve = sign(t) * 1e30;
+    if (!input.beyond_f32 && !(abs(t) > 1.0 && log2(abs(t)) / g > 99.7)) {
+        curve = clamp(levels_gamma(t, g), -1e30, 1e30);
     }
-    if (clip_w) {
-        t = min(t, 1.0);
-    }
-    return data[o + 3u] + (data[o + 4u] - data[o + 3u]) * fxt_gamma(t, max(data[o + 2u], 0.01));
+    return data[o + 3u] + (data[o + 4u] - data[o + 3u]) * curve;
 }
 
 // color_fx::level (data offset o: ib, iw, g, ob, ow, clip black, clip white).
 fn fxt_level(o: u32, v: f32) -> f32 {
-    var t = (v - data[o]) / max(data[o + 1u] - data[o], 1e-6);
-    if (data[o + 5u] != 0.0) {
-        t = max(t, 0.0);
+    return levels_level(v, data[o], data[o + 1u], data[o + 2u], data[o + 3u], data[o + 4u], data[o + 5u] != 0.0, data[o + 6u] != 0.0);
+}
+
+fn fxt_level_restraight(q: vec4<f32>, straight: vec3<f32>) -> vec3<f32> {
+    // Written so a NaN alpha is transparent too, as in fxt_straight and the CPU's unpremul.
+    if (!(q.w > 1e-6)) {
+        return vec3<f32>(0.0);
     }
-    if (data[o + 6u] != 0.0) {
-        t = min(t, 1.0);
+    var c = straight;
+    for (var i = 0u; i < 3u; i++) {
+        if (abs(straight[i]) < 0x1p+127f) {
+            c[i] = q[i] / q.w;
+        }
     }
-    return data[o + 3u] + (data[o + 4u] - data[o + 3u]) * fxt_gamma(t, data[o + 2u]);
+    return c;
+}
+
+fn fxt_level_alpha(o: u32, v: f32) -> f32 {
+    return levels_alpha(v, data[o], data[o + 1u], data[o + 2u], data[o + 3u], data[o + 4u], data[o + 5u] != 0.0, data[o + 6u] != 0.0);
 }
 
 fn fxt_level_ident(o: u32) -> bool {
@@ -129,16 +136,17 @@ fn fxt_knee(v: f32, start: f32, limit: f32) -> f32 {
     return start + r * (1.0 - exp(-(v - start) / r));
 }
 
-// PS Arbitrary Map lookup (map in data, n entries; f[0].x = phase offset in entries).
+// PS Arbitrary Map: CPU-rounded interval starts, values and slopes in data.
 fn fxt_lookup(v: f32, n: u32) -> f32 {
-    let nf = f32(n);
-    var x = clamp(v, 0.0, 1.0) * (nf - 1.0) + P.f[0].x;
-    x = x - nf * floor(x / nf);
-    let fl = floor(x);
-    let i0 = u32(fl) % n;
-    let i1 = select(i0, i0 + 1u, i0 + 1u < n);
-    let t = x - fl;
-    return data[i0] + (data[i1] - data[i0]) * t;
+    let x = clamp(v, 0.0, 1.0);
+    var lo = 0u;
+    var hi = n;
+    while (lo + 1u < hi) {
+        let mid = lo + (hi - lo) / 2u;
+        if (x < data[mid * 3u]) { hi = mid; } else { lo = mid; }
+    }
+    let i = lo * 3u;
+    return data[i + 1u] + (x - data[i]) * data[i + 2u];
 }
 
 fn fxt_eq_look(table: u32, n: u32, v: f32) -> f32 {
@@ -447,7 +455,11 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 12u: {
             let n = u0.z;
             let aa = max(a, 0.0);
-            let r = vec3<f32>(fxt_lookup(c.x, n), fxt_lookup(c.y, n), fxt_lookup(c.z, n));
+            var straight = vec3<f32>(0.0);
+            if (a > 1e-6) {
+                straight = vec3<f32>(unit_div(px.x, a), unit_div(px.y, a), unit_div(px.z, a));
+            }
+            let r = vec3<f32>(fxt_lookup(straight.x, n), fxt_lookup(straight.y, n), fxt_lookup(straight.z, n));
             var na = aa;
             if (u0.y != 0u) {
                 na = fxt_lookup(aa, n);
@@ -523,7 +535,10 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             var r = c;
             if (!straight_skip) {
                 for (var i = 0u; i < 3u; i++) {
-                    r[i] = fxt_level(0u, c[i]);
+                    // Levels saturates its own infinite inputs after clipping and gamma.
+                    // Keep that case distinct from a finite colour that needed scaled division.
+                    let v = select(c[i], px[i], a > 1e-6 && levels_is_inf(px[i]));
+                    r[i] = fxt_level(0u, v);
                 }
             }
             // The master pass writes premultiplied values; the channel pass reads them back.
@@ -531,7 +546,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (!straight_skip) {
                 q = vec4<f32>(r * a, a);
             }
-            let qc = fxt_straight(q);
+            let qc = fxt_level_restraight(q, r);
             let qa = max(q.w, 0.0);
             var any_ch = false;
             for (var k = 0u; k < 4u; k++) {
@@ -552,7 +567,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             var na = qa;
             if (!fxt_level_ident(28u)) {
-                na = clamp(fxt_level(28u, qa), 0.0, 1.0);
+                na = fxt_level_alpha(28u, qa);
             }
             o = vec4<f32>(oc * na, na);
         }

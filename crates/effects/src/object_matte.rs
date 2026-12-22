@@ -34,6 +34,7 @@ use effectcraft_track::roto::{FrameSeg, RotoData, SegOpts, Stroke, StrokeKind, r
 use rayon::prelude::*;
 
 use crate::roto::{self, Chain, FROZEN, FrozenCache, INPUT_KEY};
+use crate::util::{b, f, fnv, s};
 use crate::warp_stab::param;
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
@@ -83,30 +84,10 @@ pub fn specs() -> Vec<EffectSpec> {
     }]
 }
 
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
 fn v2(params: &Params, id: &str) -> Option<[f64; 2]> {
     let v = param(params, id)?.as_vec2();
     v.iter().all(|c| c.is_finite()).then_some(v)
 }
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
-}
-
-fn fnv(h: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
 /// A frame count parameter (finite, clamped to `lo..=hi`).
 fn frames(params: &Params, id: &str, lo: f64, hi: f64) -> i64 {
     let v = f(params, id);
@@ -191,14 +172,14 @@ pub fn roto_data(params: &Params, layer_size: [f64; 2], f: i64, with_model: bool
 /// Seed of the chain keys: what the frames are (the Input Key), the layer size, the frame rate,
 /// the mode and the model. The prompt is in each frame's key.
 pub fn seed(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> u64 {
-    seed_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id))
+    seed_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id), s(params, INPUT_KEY))
 }
 
 /// [`seed`] for the model with id `model` ([`effectcraft_segment::CLASSICAL`]: no model).
-fn seed_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -> u64 {
+fn seed_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str, input_key: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325;
     fnv(&mut h, ID.as_bytes());
-    fnv(&mut h, s(params, INPUT_KEY).as_bytes());
+    fnv(&mut h, input_key.as_bytes());
     for v in [layer_size[0], layer_size[1], fps] {
         fnv(&mut h, &v.to_bits().to_le_bytes());
     }
@@ -260,12 +241,12 @@ pub fn frame_keys(params: &Params, layer_size: [f64; 2], fps: f64, frames: &[i64
 /// What frozen mattes depend on: what the frames are (the seed: Input Key, size, rate, mode,
 /// model), the prompt, the tracked span and the matte settings.
 pub fn frozen_key(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> String {
-    frozen_key_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id))
+    frozen_key_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id), s(params, INPUT_KEY))
 }
 
 /// [`frozen_key`] for the model with id `model` ([`effectcraft_segment::CLASSICAL`]: no model).
-fn frozen_key_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -> String {
-    let mut h = seed_of(params, layer_size, fps, model);
+fn frozen_key_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str, input_key: &str) -> String {
+    let mut h = seed_of(params, layer_size, fps, model, input_key);
     let base = reference_frame(params);
     if let Some(st) = prompt_strokes(params, layer_size, base, model != effectcraft_segment::CLASSICAL) {
         fnv(&mut h, serde_json::to_string(&st).unwrap_or_default().as_bytes());
@@ -275,6 +256,23 @@ fn frozen_key_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -
     }
     fnv(&mut h, format!("{:?}", matte_params(params)).as_bytes());
     format!("{h:016x}")
+}
+
+fn known_models() -> impl Iterator<Item = &'static str> {
+    std::iter::once(effectcraft_segment::CLASSICAL).chain(effectcraft_segment::MODELS.iter().map(|m| m.id))
+}
+
+/// Reassign the Input Key of a freeze whose matte settings and original key still match.
+/// The native-project importer does this after reassigning the IDs of otherwise unchanged inputs.
+pub fn rekey_frozen_input(params: &Params, layer_size: [f64; 2], fps: f64, input_key: &str, media_fingerprint: &str) -> Option<String> {
+    let mut cache = FrozenCache::from_json(s(params, FROZEN))?;
+    if cache.media_fingerprint.as_deref().unwrap_or_default() != media_fingerprint {
+        return None;
+    }
+    let old_input = s(params, INPUT_KEY);
+    let model = known_models().find(|id| cache.key == frozen_key_of(params, layer_size, fps, id, old_input))?;
+    cache.key = frozen_key_of(params, layer_size, fps, model, input_key);
+    Some(cache.to_json())
 }
 
 /// Whether the instance is frozen (has frozen mattes).
@@ -292,16 +290,16 @@ pub fn frozen_alpha(params: &Params, layer_size: [f64; 2], fps: f64, f: i64, w: 
         return None;
     }
     let fc = frozen_cache(j)?;
-    if fc.key != frozen_key(params, layer_size, fps, model) {
-        let ids = std::iter::once(effectcraft_segment::CLASSICAL).chain(effectcraft_segment::MODELS.iter().map(|m| m.id));
-        if !ids.into_iter().any(|id| fc.key == frozen_key_of(params, layer_size, fps, id)) {
-            return None;
-        }
+    if fc.key != frozen_key(params, layer_size, fps, model)
+        && !known_models().any(|id| fc.key == frozen_key_of(params, layer_size, fps, id, s(params, INPUT_KEY)))
+    {
+        return None;
     }
     let fr = fc.frames.get(&f)?;
     let [fw, fh] = fc.size;
     let expected = fw.checked_mul(fh)?;
-    if fw == 0 || fh == 0 || expected > rle::MAX_PLANE_BYTES {
+    // Only the layer's own full-resolution grid (see Roto Brush's frozen mattes).
+    if fc.size != roto::frozen_grid(layer_size) || fw == 0 || fh == 0 || expected > rle::MAX_PLANE_BYTES {
         return None;
     }
     let a = rle::decode_bounded(&fr.a, expected)?;
@@ -324,22 +322,8 @@ pub fn frozen_alpha(params: &Params, layer_size: [f64; 2], fps: f64, f: i64, w: 
 
 /// The parsed Frozen parameter (parsed once per content).
 fn frozen_cache(j: &str) -> Option<Arc<FrozenCache>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static C: OnceLock<Mutex<HashMap<u64, Arc<FrozenCache>>>> = OnceLock::new();
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(FrozenCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    static C: crate::util::JsonCache<FrozenCache> = std::sync::OnceLock::new();
+    crate::util::parsed(&C, j, 8, FrozenCache::from_json)
 }
 
 /// Segmentation settings at `scale` (Roto Brush's defaults).
@@ -718,6 +702,12 @@ mod tests {
         fc2.size = [usize::MAX, 2];
         p.values.insert("objectPoint".into(), Value::Vec2([40.0, 40.0]));
         p.values.insert(FROZEN.into(), Value::Str(fc2.to_json()));
+        assert_eq!(frozen_alpha(&p, [100.0, 80.0], 25.0, 2, 100, 80, None), None);
+        // A compact plane claiming a size other than the layer's grid is not decoded.
+        let mut fc3 = fc.clone();
+        fc3.size = [4000, 4000];
+        fc3.frames.insert(2, roto::freeze_frame(&vec![1.0; 4000 * 4000], &[]));
+        p.values.insert(FROZEN.into(), Value::Str(fc3.to_json()));
         assert_eq!(frozen_alpha(&p, [100.0, 80.0], 25.0, 2, 100, 80, None), None);
     }
 
