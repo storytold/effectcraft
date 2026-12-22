@@ -1016,8 +1016,9 @@ mod tests {
         assert!((out.img.get(20, 20)[0] - 0.8).abs() < 0.01);
     }
 
-    /// #1944: Amount 100 doesn't take the full cos⁴ falloff. At the default Angle of View (60) the
+    /// #1944: Amount doesn't take the full cos⁴ falloff. At the default Angle of View (60) the
     /// corner of the layer lies 30° off the axis, where the full falloff keeps 9/16 of the light.
+    /// After Effects 2026 took 0.8 of it at Amount 30 and 45, measured to about 1/255.
     #[test]
     fn vignette_is_weaker_than_the_full_lens_falloff() {
         let corner = |amount: f64| {
@@ -1025,6 +1026,10 @@ mod tests {
             run_at("ec.stylize.ccvignette", &[("amount", num(amount)), ("center", Value::Vec2([200.0, 200.0]))], img, 0.0).img.get(0, 0)[0] / 0.8
         };
         let full = 9.0 / 16.0;
+        for amount in [30.0, 45.0] {
+            let ae = 1.0 - 0.8 * amount as f32 / 100.0 * (1.0 - full);
+            assert!((corner(amount) - ae).abs() < 1.0 / 255.0, "Amount {amount}: {} vs AE {ae}", corner(amount));
+        }
         assert!(corner(100.0) > full + 0.05 && corner(100.0) < corner(45.0), "{} {}", corner(100.0), corner(45.0));
         assert!(corner(-100.0) < 2.0 - full - 0.05 && corner(-100.0) > 1.0, "{}", corner(-100.0));
     }
