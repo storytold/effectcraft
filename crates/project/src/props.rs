@@ -372,7 +372,46 @@ pub fn parse_path(s: &str) -> Vec<Seg> {
         .collect()
 }
 
+/// The match id an expression's After Effects attribute name stands for (`anchorPoint` is
+/// `anchor`); any other key is itself.
+pub fn expression_alias(key: &str) -> &str {
+    match key {
+        "anchorPoint" => "anchor",
+        "xRotation" => "rotationX",
+        "yRotation" => "rotationY",
+        "zRotation" => "rotation",
+        "pointOfInterest" => "poi",
+        "maskPath" => "path",
+        "maskOpacity" => "opacity",
+        "maskFeather" => "feather",
+        "maskExpansion" => "expansion",
+        "effect" => "effects",
+        "mask" => "masks",
+        "content" => "contents",
+        "strokeWidth" => "width",
+        k => k,
+    }
+}
+
+/// A name with its spaces dropped and lowercased, as an expression's lookup compares them.
+pub fn compact_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+}
+
 impl PropGroup {
+    /// The child an expression's `group("name")` (or `content("name")`) finds by name, before the
+    /// fallbacks only effects have: by match id (an attribute name through
+    /// [`expression_alias`]), else by name with case aside, else with spaces aside too.
+    pub fn expression_child(&self, name: &str) -> Option<&Node> {
+        let m = expression_alias(name);
+        let c = compact_name(name);
+        self.children
+            .iter()
+            .find(|n| n.match_id() == m)
+            .or_else(|| self.children.iter().find(|n| n.name().eq_ignore_ascii_case(name)))
+            .or_else(|| self.children.iter().find(|n| compact_name(n.name()) == c || compact_name(n.match_id()) == c))
+    }
+
     /// An instance in an indexed list (effect, mask, shape item, text animator, tracker): these
     /// can be renamed, removed, duplicated and reordered; fixed groups (Transform…) can't.
     pub fn is_instance(&self) -> bool {
