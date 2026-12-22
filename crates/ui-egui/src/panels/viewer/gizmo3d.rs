@@ -245,24 +245,30 @@ fn scale_handle(layer: LayerId, axis: usize, tail: Pos2, tip: Pos2, along: Optio
 /// nearly) and for every axis when the anchor point is behind the camera.
 fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> [Option<Vec2>; 3] {
     let none = [None; 3];
-    let (Some(tr), Some(frames)) = (l.transform(), rotation_frames(ectx, l)) else { return none };
-    let turned = frames[2] * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
-    let scale = ectx.v3(l, tr, "scale", [100.0; 3]);
+    let Some(axes) = own_axes(ectx, l) else { return none };
     let r = ARROW / (map.zoom as f64).max(1e-6) * size;
     let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
     let centre = ectx.world_matrix(l).apply(Vec3::from(a));
     let parent = ectx.parents_matrix(l);
-    let unit = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)];
     let mut out = none;
-    for (k, (dir, u)) in out.iter_mut().zip(unit).enumerate() {
-        let way = if scale.get(k).is_some_and(|s| *s < 0.0) { -r } else { r };
-        let Some([o, e]) = project_segment(&pc, centre, centre + parent.apply_vec(turned.apply_vec(u * way))) else { return none };
+    for (dir, axis) in out.iter_mut().zip(axes) {
+        let Some([o, e]) = project_segment(&pc, centre, centre + parent.apply_vec(axis * r)) else { return none };
         let along = map.to_screen(e) - map.to_screen(o);
         if f64::from(along.length()) >= AXIS_DOT {
             *dir = Some(along.normalized());
         }
     }
     out
+}
+
+/// The unit vectors, in its parent's space, along 3D layer `l`'s own X, Y and Z axes whatever its
+/// Scale: its Orientation and Rotations, the other way where the axis' Scale is negative.
+pub(super) fn own_axes(ectx: &EvalCtx, l: &Layer) -> Option<[Vec3; 3]> {
+    let tr = l.transform()?;
+    let [_, _, y] = rotation_frames(ectx, l)?;
+    let turned = y * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
+    let way = ectx.v3(l, tr, "scale", [100.0; 3]).map(|s| if s < 0.0 { -1.0 } else { 1.0 });
+    Some([vec3(way[0], 0.0, 0.0), vec3(0.0, way[1], 0.0), vec3(0.0, 0.0, way[2])].map(|u| turned.apply_vec(u)))
 }
 
 /// The frames the X, Y and Z Rotation of 3D layer `l` turn it in, in its parent's space: its

@@ -1664,26 +1664,28 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     let p0 = comp.layer(lid).and_then(|l| Some(ectx.v3(l, l.transform()?, "position", [0.0; 3])));
                     p0.map(|p0| {
                         // The arrow of one selected layer moves every selected 3D layer along that
-                        // axis: the others take the weights of the same axis at their own anchor
-                        // points, as a held X, Y or Z key gives them. One whose arrow the camera's
-                        // near plane clips away has no such axis on screen and stays. A 2D layer
-                        // has no 3D axis and stays too, as an arrow drag left it before.
+                        // axis by the same travel ([`axis_follow`]), as a held X, Y or Z key does.
+                        // One whose arrow the camera's near plane clips away has no such axis on
+                        // screen and stays. A 2D layer has no 3D axis and stays too, as an arrow
+                        // drag left it before.
                         let object = gizmo3d::object_axes(app);
+                        let lead = comp.layer(lid).and_then(|l| axis_lead(ectx, l, axis, &map, object));
                         let mut layers = vec![(lid, p0, ax, ay)];
-                        for o in selected_others(app, comp, lid).into_iter().filter(|o| o.is_3d()) {
+                        for o in selected_others(app, comp, lid).into_iter().filter(|o| axis_lead(ectx, o, axis, &map, object).is_some()) {
                             let Some(tr) = o.transform() else { continue };
-                            if let Some((wx, wy)) = axis_key_weights(ectx, o, axis, &map, object) {
+                            if let Some((wx, wy)) = lead.as_ref().and_then(|lead| axis_follow(ectx, lead, o, axis, &map, object)) {
                                 layers.push((o.id, ectx.v3(o, tr, "position", [0.0; 3]), wx, wy));
                             }
                         }
-                        // A layer whose parent is moved too rides along: moving it as well would
-                        // add the drag twice.
+                        // A layer whose parent is moved too rides along, the grabbed one as well:
+                        // moving it too would add the drag twice.
                         let led = led_by_a_moved_ancestor(comp, &layers);
                         // Alt duplicates the layers and moves the copies along the axis.
                         let layers = if mods.alt { alt_duplicate(app, ui, layers) } else { layers };
+                        let grabbed = layers.first().map_or(lid, |l| l.0);
                         let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
                         let applied_path = move_path.then(|| (vec![[0.0; 3]; layers.len()], Arc::downgrade(&app.session.project)));
-                        Gesture::Move { layers, start: cpt, snap_src: None, on_arrow: true, applied_path }
+                        Gesture::Move { layers, start: cpt, snap_src: None, grabbed, on_arrow: true, applied_path }
                     })
                 } else if let Some(part) = gizmo3d::part_at(&gizmo_hits, press) {
                     // Then its scale handles and rotation rings, also over the box handles.
@@ -1738,12 +1740,14 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     // A layer whose parent (or grandparent…) is dragged too rides along with it:
                     // moving it as well would add the drag twice. It is still duplicated.
                     let led = led_by_a_moved_ancestor(comp, &layers);
+                    let pressed = layers.iter().position(|m| m.0 == l);
                     // Alt-drag duplicates the dragged layers and moves the copies; the copy and the
                     // drag are one undo step.
                     let layers = if mods.alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
+                    let grabbed = pressed.and_then(|at| layers.get(at)).map_or(l, |m| m.0);
                     let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
                     let applied_path = move_path.then(|| (vec![[0.0; 3]; layers.len()], Arc::downgrade(&app.session.project)));
-                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src, on_arrow: false, applied_path })
+                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src, grabbed, on_arrow: false, applied_path })
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
                     // selected); otherwise it starts from a clean selection.
@@ -1886,20 +1890,20 @@ fn axis_weights_id() -> egui::Id {
     egui::Id::unique("viewer-axis-weights")
 }
 
-/// What a drag of `layers` moves now, and what it snaps. X, Y or Z pressed during the drag keeps it
-/// on that axis of each layer, as dragging the gizmo arrow of that colour does (so with no
-/// snapping); let go, it is free again.
+/// What a drag of `layers` that began on layer `grabbed` moves now, and what it snaps. X, Y or Z pressed
+/// during the drag keeps it on that axis, as dragging that layer's gizmo arrow of that colour does (so
+/// with no snapping); let go, it is free again.
 fn axis_key_move(
     app: &EffectcraftApp,
     ui: &egui::Ui,
     ectx: &EvalCtx,
     start: [f64; 2],
-    layers: &[MoveLayer],
+    (grabbed, layers): (LayerId, &[MoveLayer]),
     snap_src: Option<[f64; 2]>,
     map: &ViewerMap,
 ) -> (Vec<MoveLayer>, Option<[f64; 2]>) {
     match held_axis(app, ui.ctx()) {
-        Some(axis) => (axis_key_layers(ui, ectx, start, layers, axis, map, gizmo3d::object_axes(app)), None),
+        Some(axis) => (axis_key_layers(ui, ectx, start, (grabbed, layers), axis, map, gizmo3d::object_axes(app)), None),
         None => {
             ui.data_mut(|d| d.remove::<AxisWeights>(axis_weights_id()));
             (layers.to_vec(), snap_src)
@@ -1908,13 +1912,18 @@ fn axis_key_move(
 }
 
 /// The layers of the drag that started at `start`, with the weights that keep each on its axis
-/// `axis` ([`axis_key_weights`]): its own with `object`, the world's otherwise. A layer whose
-/// arrow for `axis` the camera's near plane clips away (it is behind the camera) shows no
-/// direction to keep to: it keeps its free drag. The
-/// weights are worked out once when the key goes down, so the move stays steady while the layers
-/// travel; the Positions are set from the drag's start, so the layers stay on the axis whatever
-/// the weights.
-fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[MoveLayer], axis: usize, map: &ViewerMap, object: bool) -> Vec<MoveLayer> {
+/// `axis` ([`axis_key_weights`]): its own with `object`, the world's otherwise. The weights are worked
+/// out once when the key goes down, so the move stays steady while the layers travel; the Positions are
+/// set from the drag's start, so the layers stay on the axis whatever the weights.
+fn axis_key_layers(
+    ui: &egui::Ui,
+    ectx: &EvalCtx,
+    start: [f64; 2],
+    (grabbed, layers): (LayerId, &[MoveLayer]),
+    axis: usize,
+    map: &ViewerMap,
+    object: bool,
+) -> Vec<MoveLayer> {
     // the Axes switch can change while the key is held: the weights follow it
     let same = |w: &AxisWeights| {
         w.0 == axis && w.1 == start && w.2 == object && w.3.len() == layers.len() && w.3.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
@@ -1922,16 +1931,9 @@ fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[Mov
     if let Some(w) = ui.data(|d| d.get_temp::<AxisWeights>(axis_weights_id())).filter(same) {
         return w.3;
     }
-    let found: Option<Vec<MoveLayer>> = layers
-        .iter()
-        .map(|&(lid, p0, ax, ay)| {
-            let (ax, ay) = axis_key_weights(ectx, ectx.comp.layer(lid)?, axis, map, object).unwrap_or((ax, ay));
-            Some((lid, p0, ax, ay))
-        })
-        .collect();
     // A copy made by Alt in this frame isn't in the frame's comp yet: the drag stays free for
     // this frame and tries again in the next.
-    let Some(out) = found else { return layers.to_vec() };
+    let Some(out) = axis_key_weights(ectx, grabbed, layers, axis, map, object) else { return layers.to_vec() };
     ui.data_mut(|d| d.insert_temp(axis_weights_id(), (axis, start, object, out.clone())));
     out
 }
@@ -2001,10 +2003,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.ui.viewer.pan = [start_pan[0] + d.x, start_pan[1] + d.y];
                 }
             }
-            Gesture::Move { layers, start, snap_src, on_arrow, applied_path } => {
+            Gesture::Move { layers, start, snap_src, grabbed, on_arrow, applied_path } => {
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
                 let mut d = one_axis(raw, mods.shift);
-                let (moved, snap_to) = axis_key_move(app, ui, ectx, start, &layers, snap_src, &map);
+                let (moved, snap_to) = axis_key_move(app, ui, ectx, start, (grabbed, &layers), snap_src, &map);
                 if let Some(src) = snap_to {
                     let ids: Vec<LayerId> = moved.iter().map(|x| x.0).collect();
                     // Shift: only the coordinate along the axis snaps, so the layer stays on it (#3229).
@@ -2018,7 +2020,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 if let Some((applied, _)) = applied_path {
                     if let Some(applied) = offset_move_layers(app, &moved, d, &applied, &merge) {
                         let applied_path = Some((applied, Arc::downgrade(&app.session.project)));
-                        ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Move { layers, start, snap_src, on_arrow, applied_path }));
+                        ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Move { layers, start, snap_src, grabbed, on_arrow, applied_path }));
                     }
                 } else {
                     set_move_positions(app, &moved, d, &merge);
@@ -2649,7 +2651,9 @@ pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_qua
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
-use tools::{add_motion_key, axis_at, axis_key_weights, drag_axes, draw_rigs, pen_cursor, pen_cursor_icon, pen_press, select_motion_key};
+use tools::{
+    add_motion_key, axis_at, axis_follow, axis_key_weights, axis_lead, drag_axes, draw_rigs, pen_cursor, pen_cursor_icon, pen_press, select_motion_key,
+};
 #[cfg(test)]
 use tools::{axis_drag, constrain_45};
 pub(crate) use view::checker;

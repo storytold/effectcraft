@@ -1,13 +1,31 @@
 use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
-use super::gizmo3d::{ARROW_GRAB, segment_distance, size_for_distance};
-use super::{CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt};
+use super::gizmo3d::{ARROW_GRAB, own_axes, segment_distance, size_for_distance};
+use super::{
+    CameraState, Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, MoveLayer, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt,
+};
+use effectcraft_engine::geom::{Mat4, Vec3};
 
 /// The position change per comp pixel of drag (x, y) that moves a layer by `dir` when the
 /// pointer covers the axis' on-screen vector `s` (comp px); drag across the axis is ignored.
 pub(super) fn axis_drag(dir: [f64; 3], s: [f64; 2]) -> ([f64; 3], [f64; 3]) {
     let n = (s[0] * s[0] + s[1] * s[1]).max(1e-12);
     (dir.map(|v| v * s[0] / n), dir.map(|v| v * s[1] / n))
+}
+
+/// How the pointer goes along an axis: over `on_screen` (comp px) it goes `len` along the axis in the world.
+#[derive(Clone, Copy)]
+struct Travel {
+    len: f64,
+    on_screen: [f64; 2],
+}
+
+impl Travel {
+    /// The position change per comp pixel of drag (x, y) of a layer that `step` moves by one unit.
+    fn weights(self, step: Vec3) -> ([f64; 3], [f64; 3]) {
+        let d = step * self.len;
+        axis_drag([d.x, d.y, d.z], self.on_screen)
+    }
 }
 
 /// A gizmo arrow a press can take: its layer, its grabbed stretch on screen, its drag weights
@@ -37,44 +55,86 @@ pub(super) struct Arrow {
     pub(super) drag: ([f64; 3], [f64; 3]),
 }
 
+/// One axis of a 3D layer in the current view: how it shows and how a drag along it moves the layer.
+struct AxisLine {
+    /// Where the anchor point shows (comp px).
+    at: [f64; 2],
+    /// The arrow from there (comp px).
+    arrow: [f64; 2],
+    /// The axis' unit direction in the world; zero for an own axis the parents flatten.
+    world: Vec3,
+    /// The Position change that moves the layer by one unit along `world`; zero when its parents leave
+    /// it no way to move there.
+    step: Vec3,
+    /// The pointer's way along `world`.
+    travel: Travel,
+    /// How far in front of the camera the anchor point is (1 in an orthographic view).
+    depth: f64,
+}
+
+/// The X, Y and Z axes of 3D layer `l` with anchor point `a` through the current 3D view
+/// (`VIEW_CAM`) and `map`, 60 points long times `size`; `None` for one the camera's near plane clips
+/// away. The arrow drawn shrinks and grows with the layer's Scale; a drag is measured on the axis at its
+/// full length, so it follows the pointer however small the Scale. An axis that shows under 12 points
+/// even so points at the camera and is dragged along the stub drawn for it.
+fn axis_lines(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, size: f64) -> [Option<AxisLine>; 3] {
+    let zoom = map.zoom as f64;
+    let w = ectx.world_matrix(l);
+    let cam = cam_state(ectx);
+    let proj = cam.projection(map.comp[0] as f64, map.comp[1] as f64);
+    let from = w.apply(a.into());
+    let depth = if cam.ortho { 1.0 } else { cam.depth(from).max(1.0) };
+    let len = 60.0 / zoom * size;
+    let parents = ectx.parents_matrix(l);
+    let own = if object { own_axes(ectx, l) } else { None };
+    std::array::from_fn(|i| {
+        let unit = Vec3::from(std::array::from_fn::<f64, 3, _>(|k| if k == i { 1.0 } else { 0.0 }));
+        let (world, step) = if object {
+            // (the layer's own axis in its parent's space, taken to the length that is 1 in the world)
+            let own = own?[i];
+            let shown = parents.apply_vec(own);
+            let n = shown.length();
+            if n > 1e-9 { (shown * (1.0 / n), own * (1.0 / n)) } else { (Vec3::ZERO, Vec3::ZERO) }
+        } else {
+            (unit, parent_space_dir(&parents, unit))
+        };
+        let share = w.apply_vec(unit).length();
+        // A World arrow keeps half its length at least, well over a stub's, while the layer can move along it.
+        let share = if !object && step.length() > 0.0 { share.max(0.5) } else { share };
+        let along = |len: f64| project_segment(&proj, from, from + world * len).map(|[o, e]| (o, [e[0] - o[0], e[1] - o[1]]));
+        let shows = |s: [f64; 2]| (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom >= 12.0;
+        let (at, drawn) = along(len * share)?;
+        let k = 24.0 / zoom;
+        let stub = [k, -k];
+        let travel = match along(len) {
+            Some((_, full)) if shows(full) => Travel { len, on_screen: full },
+            _ if shows(drawn) => Travel { len: len * share, on_screen: drawn },
+            _ => Travel { len, on_screen: stub },
+        };
+        let arrow = if shows(drawn) { drawn } else { stub };
+        Some(AxisLine { at, arrow, world, step, travel, depth })
+    })
+}
+
 /// The axis gizmo of 3D layer `l` with anchor point `a`, 60 points long, through the current 3D
 /// view (`VIEW_CAM`) and `map`: the active pane's and the side panes' of a view layout alike.
 /// The axes are clipped at the camera's near plane (#572); an axis pointing at the camera (Z in
 /// the default front view) projects to a dot and gets a short diagonal stub instead, so it can
 /// still be grabbed. `object` (Axes: Object) points the arrows along the layer's own axes;
-/// otherwise (Axes: World) along the world's X, Y and Z, as long as the layer's own, so a scaled
-/// layer's gizmo keeps its size either way (full length where a Scale of 0 flattens the layer's own
-/// axis but the layer can still move along the world's). `size` scales the arrows ([`size_for_distance`]). An arrow
+/// otherwise (Axes: World) along the world's X, Y and Z. Either way they are as long as the layer's
+/// own axes, so a scaled layer's gizmo keeps its size, but a world arrow is never under half its full
+/// length while the layer can move along it. `size` scales the arrows ([`size_for_distance`]). An arrow
 /// along which the parent leaves the layer no way to move ([`parent_space_dir`]) drags nothing.
 pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, size: f64) -> Vec<Arrow> {
-    use effectcraft_engine::geom::vec3;
-    let zoom = map.zoom as f64;
-    let w = ectx.world_matrix(l);
-    let proj = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
-    let a3 = vec3(a[0], a[1], a[2]);
-    let wp = w.apply(a3);
-    let len = 60.0 / zoom * size;
-    let pinv = parent_world_inverse(ectx, l);
-    let in_parent = |dir| pinv.map_or_else(|| parent_space_dir(ectx, l, dir), |inv| inv.apply_vec(dir));
-    let [x, y, z] = AXIS_COLORS;
-    let axes = [(vec3(len, 0.0, 0.0), x, "x"), (vec3(0.0, len, 0.0), y, "y"), (vec3(0.0, 0.0, len), z, "z")];
-    axes.into_iter()
+    let lines = axis_lines(ectx, l, a, map, object, size);
+    lines
+        .into_iter()
+        .zip(AXIS_COLORS.into_iter().zip(["x", "y", "z"]))
         .enumerate()
-        .filter_map(|(i, (axis, color, name))| {
-            // The segment's ends and the arrow's direction in world space.
-            let own = w.apply_vec(axis);
-            let share = own.length() / len;
-            let share = if share < 1e-6 && in_parent(axis).length() > 0.0 { 1.0 } else { share };
-            let (pc, from, to, world_dir) = if object { (proj * w, a3, a3 + axis, own) } else { (proj, wp, wp + axis * share, axis * share) };
-            let [o, e] = project_segment(&pc, from, to)?;
-            let mut s = [e[0] - o[0], e[1] - o[1]];
-            if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
-                let k = 24.0 / zoom;
-                s = [k, -k];
-            }
-            let dir = in_parent(world_dir);
+        .filter_map(|(axis, (line, (color, name)))| {
+            let AxisLine { at: o, arrow: s, step, travel, .. } = line?;
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
-            Some(Arrow { axis: i, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
+            Some(Arrow { axis, name, color, tail, tip, drag: travel.weights(step) })
         })
         .collect()
 }
@@ -87,13 +147,15 @@ pub(super) fn parent_world_inverse(ctx: &EvalCtx, l: &Layer) -> Option<effectcra
     }
 }
 
-/// The parent-space vector that moves 3D layer `l` by `dir` in the world when its parent's world matrix
-/// `M` has no inverse (a Scale of 0 flattens it): the shortest `v` with `M v = dir`, zero when there is
-/// none, as along the flattened axis. (Least squares with a tiny damping, which keeps it solvable.)
-fn parent_space_dir(ctx: &EvalCtx, l: &Layer, dir: effectcraft_engine::geom::Vec3) -> effectcraft_engine::geom::Vec3 {
-    use effectcraft_engine::geom::{Mat4, Vec3};
-    let Some(parent) = l.parent.and_then(|p| ctx.comp.layer(p)) else { return dir };
-    let mut m = ctx.world_matrix(parent);
+/// The vector in the space `m` (a layer's [`EvalCtx::parents_matrix`]) takes to the world that moves the
+/// layer by `dir` there. Where `m` has no inverse (a parent's Scale of 0 flattens it) that is the shortest
+/// `v` with `m v = dir`, zero when there is none, as along the flattened axis. (Least squares with a tiny
+/// damping, which keeps it solvable.)
+fn parent_space_dir(m: &Mat4, dir: Vec3) -> Vec3 {
+    if let Some(inv) = m.inverse() {
+        return inv.apply_vec(dir);
+    }
+    let mut m = *m;
     for (k, row) in m.0.iter_mut().enumerate() {
         row[3] = if k == 3 { 1.0 } else { 0.0 };
     }
@@ -125,26 +187,86 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
 }
 
-/// The Position change per comp pixel of drag (x, y) that keeps `l` on axis `axis` (0 X, 1 Y, 2 Z)
-/// while that key is held during a drag, or while another selected layer's arrow of that axis is
-/// dragged. A 3D layer takes its move arrow's, so it moves as dragging that arrow does: along its
-/// own axis with `object` (Axes: Object), along the world's otherwise, sized as its gizmo is
-/// ([`size_for_distance`]); `None` when the camera's near plane clips that arrow away. A 2D layer
-/// has no depth: X and Y keep the drag's horizontal or vertical part and Z holds it still.
-pub(super) fn axis_key_weights(ectx: &EvalCtx, l: &Layer, axis: usize, map: &ViewerMap, object: bool) -> Option<([f64; 3], [f64; 3])> {
+/// The layer whose axis on screen the pointer follows in a drag along an axis, and what that makes of
+/// the pointer's way: every layer the drag moves takes the same signed travel ([`axis_follow`]).
+pub(super) struct AxisLead {
+    layer: LayerId,
+    world: Vec3,
+    travel: Travel,
+    depth: f64,
+}
+
+/// Axis `axis` (0 X, 1 Y, 2 Z) of 3D layer `l` at its anchor point, its own with `object` (Axes:
+/// Object), the world's otherwise, sized as its gizmo is ([`size_for_distance`]).
+fn axis_line(ectx: &EvalCtx, l: &Layer, axis: usize, map: &ViewerMap, object: bool) -> Option<AxisLine> {
+    let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
+    let size = size_for_distance(ectx, l, anchor, map);
+    axis_lines(ectx, l, anchor, map, object, size).into_iter().nth(axis).flatten()
+}
+
+/// `l` as the lead of a drag along `axis`. `None` for a 2D layer, which has no such axis, and when the
+/// camera's near plane clips its arrow away.
+pub(super) fn axis_lead(ectx: &EvalCtx, l: &Layer, axis: usize, map: &ViewerMap, object: bool) -> Option<AxisLead> {
+    let line = l.is_3d().then(|| axis_line(ectx, l, axis, map, object)).flatten()?;
+    Some(AxisLead { layer: l.id, world: line.world, travel: line.travel, depth: line.depth })
+}
+
+/// The Position change per comp pixel of drag (x, y) of 3D layer `l` in a drag along `axis` that
+/// `lead` leads. `l` goes the lead's travel along its own axis, or the world's: as far as the lead at the
+/// lead's depth, and farther or less far in proportion at another, so on screen it keeps up with the pointer
+/// too. A layer the lead is parented to (over any number of parents) carries it instead: it goes the way
+/// the lead's axis points. `None` when the camera's near plane clips the arrow of `l` away.
+pub(super) fn axis_follow(ectx: &EvalCtx, lead: &AxisLead, l: &Layer, axis: usize, map: &ViewerMap, object: bool) -> Option<([f64; 3], [f64; 3])> {
+    if is_above(ectx.comp, l.id, lead.layer) {
+        return Some(lead.travel.weights(parent_space_dir(&ectx.parents_matrix(l), lead.world)));
+    }
+    let line = axis_line(ectx, l, axis, map, object)?;
+    Some(lead.travel.weights(line.step * (line.depth / lead.depth)))
+}
+
+/// Whether layer `up` is a parent of `id`, or a parent's parent, and so on.
+fn is_above(comp: &Comp, up: LayerId, id: LayerId) -> bool {
+    let mut at = comp.layer(id).and_then(|l| l.parent);
+    // (bounded: a parent cycle in a broken file must not hang the viewer)
+    for _ in 0..comp.layers.len() {
+        match at {
+            Some(p) if p == up => return true,
+            Some(p) => at = comp.layer(p).and_then(|l| l.parent),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// `layers`, the layers a drag moves that began on layer `grabbed`, with the weights that keep each on
+/// axis `axis` (0 X, 1 Y, 2 Z) while that key is held. The 3D layers move as by the arrow of `grabbed`
+/// ([`axis_follow`]), which may itself ride on one of them; where that layer has no such arrow, by the
+/// first of `layers` that has. One whose own arrow the camera's near plane clips away shows no direction
+/// to keep to and keeps its free drag. A 2D layer has no depth: X and Y keep the drag's horizontal or
+/// vertical part and Z holds it still. `None` while a layer is not in the comp yet.
+pub(super) fn axis_key_weights(ectx: &EvalCtx, grabbed: LayerId, layers: &[MoveLayer], axis: usize, map: &ViewerMap, object: bool) -> Option<Vec<MoveLayer>> {
     const STILL: [f64; 3] = [0.0; 3];
-    if !l.is_3d() {
+    let grabbed = ectx.comp.layer(grabbed)?;
+    let moved: Vec<&Layer> = layers.iter().map(|m| ectx.comp.layer(m.0)).collect::<Option<_>>()?;
+    let leads = || std::iter::once(grabbed).chain(moved.iter().copied()).filter_map(|l| axis_lead(ectx, l, axis, map, object));
+    // (an own axis the parents flatten has no direction to lead in, unless there is no other)
+    let lead = leads().find(|l| l.world.length() > 0.0).or_else(|| leads().next());
+    let weights = |l: &Layer, free: ([f64; 3], [f64; 3])| {
+        if l.is_3d() {
+            return lead.as_ref().and_then(|lead| axis_follow(ectx, lead, l, axis, map, object)).unwrap_or(free);
+        }
         let (ax, ay) = drag_axes(ectx, l);
-        return Some(match axis {
+        match axis {
             0 => (ax, STILL),
             1 => (STILL, ay),
             _ => (STILL, STILL),
-        });
-    }
-    let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
-    let name = ["x", "y", "z"].get(axis)?;
-    let size = size_for_distance(ectx, l, anchor, map);
-    axis_arrows(ectx, l, anchor, map, object, size).into_iter().find(|g| g.name == *name).map(|g| g.drag)
+        }
+    };
+    let on_axis = |(l, &(id, p0, ax, ay)): (&Layer, &MoveLayer)| {
+        let (ax, ay) = weights(l, (ax, ay));
+        (id, p0, ax, ay)
+    };
+    Some(moved.iter().copied().zip(layers).map(on_axis).collect())
 }
 
 /// A selected light's Position or Point of Interest in the current view.

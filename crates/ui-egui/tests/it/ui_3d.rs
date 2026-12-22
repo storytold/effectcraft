@@ -898,3 +898,226 @@ fn a_world_axis_moves_a_layer_whose_own_axis_its_parent_flattens() {
         assert!(p1[0] > p0[0] + 10.0 && (p1[1] - p0[1]).abs() < 1e-3, "X (key: {by_key}) moves the child right: {p0:?} -> {p1:?}");
     }
 }
+
+/// Where the anchor point of `layer` shows on screen.
+fn anchor(h: &Harness<'_, EffectcraftApp>, layer: u64) -> egui::Pos2 {
+    centre(h, &format!("viewer.anchor.{layer}"))
+}
+
+/// Set `transform/{prop}` of `layer`.
+fn set(h: &mut Harness<'_, EffectcraftApp>, layer: u64, prop: &str, value: serde_json::Value) {
+    h.state_mut().session.execute("prop.set", json!({"layer": layer, "path": format!("transform/{prop}"), "value": value})).unwrap();
+}
+
+/// How far `layer` went from `p0`.
+fn moved_from(h: &mut Harness<'_, EffectcraftApp>, layer: u64, p0: &[f64]) -> [f64; 3] {
+    let p = transform(h, layer, "position");
+    std::array::from_fn(|k| p[k] - p0[k])
+}
+
+/// The Z arrows of layers left and right of the view's centre point at the vanishing point, so to
+/// opposite sides. Dragging one, or a layer with Z held, pushes both layers the same way and as far.
+/// Breaks if each layer turns the pointer's travel into its own along its own arrow on screen.
+#[test]
+fn the_z_axis_moves_layers_on_both_sides_of_the_centre_the_same_way() {
+    let (mut h, ids) = selected_3d_solids(&[[60.0, 180.0, 0.0], [580.0, 180.0, 0.0]], &[]);
+    let (left, right) = (ids[0], ids[1]);
+    let arrow = |h: &Harness<'_, EffectcraftApp>, l: u64| centre(h, &format!("viewer.gizmo.{l}.z")) - anchor(h, l);
+    let (a, b) = (arrow(&h, left), arrow(&h, right));
+    assert!(a.x > 12.0 && b.x < -12.0 && a.y.abs() < 1.0 && b.y.abs() < 1.0, "the Z arrows point at the centre: {a:?} {b:?}");
+    let (l0, r0) = (transform(&mut h, left, "position"), transform(&mut h, right, "position"));
+    for (by_key, way) in [(false, 1.0), (true, 1.0), (true, -1.0)] {
+        let from = if by_key { anchor(&h, left) + egui::vec2(-35.0, -25.0) } else { centre(&h, &format!("viewer.gizmo.{left}.z")) };
+        let to = from + egui::vec2(30.0 * way, 0.0);
+        let keys: &[_] = if by_key { &[(4, egui::Key::Z, true)] } else { &[] };
+        drag_with_keys(&mut h, from, to, keys);
+        let (l, r) = (moved_from(&mut h, left, &l0), moved_from(&mut h, right, &r0));
+        assert!(l[2] * f64::from(way) > 10.0 && l[..2] == [0.0; 2], "key {by_key}: along the arrow, {way}: {l:?}");
+        assert!((0..3).all(|k| (l[k] - r[k]).abs() < 1e-6), "key {by_key}: both layers move alike: {l:?} {r:?}");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+    }
+}
+
+/// A layer whose X Scale is so small that its X arrow is only a stub still follows the pointer along X
+/// with that key held, and not across it. Breaks if the drag is measured on the shrunken arrow.
+#[test]
+fn the_x_key_moves_a_layer_of_small_scale_with_the_pointer() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    set(&mut h, solid, "scale", json!([15.0, 100.0, 100.0]));
+    settle(&mut h);
+    let a0 = anchor(&h, solid);
+    let p0 = transform(&mut h, solid, "position");
+    let from = a0 + egui::vec2(-8.0, -60.0);
+    drag_with_keys(&mut h, from, from + egui::vec2(40.0, -25.0), &[(4, egui::Key::X, true)]);
+    settle(&mut h);
+    let went = anchor(&h, solid) - a0;
+    assert!((went.x - 40.0).abs() < 1.0 && went.y.abs() < 1e-3, "the pointer went 40 points along X, the layer {went:?}");
+
+    let from = anchor(&h, solid) + egui::vec2(-8.0, -60.0);
+    set(&mut h, solid, "position", json!(p0));
+    settle(&mut h);
+    drag_with_keys(&mut h, from - went, from - went + egui::vec2(0.0, -40.0), &[(4, egui::Key::X, true)]);
+    let d = moved_from(&mut h, solid, &p0);
+    assert!(d.iter().all(|v| v.abs() < 1e-6), "across X it stays: {d:?}");
+}
+
+/// Two selected layers, one of them scaled to 15%, move as far with an arrow of either.
+#[test]
+fn an_arrow_moves_a_layer_of_small_scale_as_far_as_the_others() {
+    let (mut h, ids) = selected_3d_solids(&[[120.0, 90.0, 0.0], [420.0, 250.0, 0.0]], &[]);
+    set(&mut h, ids[1], "scale", json!([15.0, 15.0, 15.0]));
+    settle(&mut h);
+    let (a0, b0) = (transform(&mut h, ids[0], "position"), transform(&mut h, ids[1], "position"));
+    for grabbed in [ids[0], ids[1]] {
+        let x = centre(&h, &format!("viewer.gizmo.{grabbed}.x"));
+        drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+        let (a, b) = (moved_from(&mut h, ids[0], &a0), moved_from(&mut h, ids[1], &b0));
+        assert!(a[0] > 10.0 && (0..3).all(|k| (a[k] - b[k]).abs() < 1e-6), "both move alike by the arrow of {grabbed}: {a:?} {b:?}");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+    }
+}
+
+/// A World arrow lies along the world's axis and follows the pointer however small the layer's own
+/// Scale is on that axis, not only at exactly 0.
+#[test]
+fn a_world_arrow_stays_on_its_axis_at_a_small_scale() {
+    for scale in [0.0, 1.0, 15.0] {
+        let (mut h, solid) = gizmo_harness(200, 200);
+        h.state_mut().session.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+        set(&mut h, solid, "scale", json!([scale, 100.0, 100.0]));
+        settle(&mut h);
+        let a0 = anchor(&h, solid);
+        let x = centre(&h, &format!("viewer.gizmo.{solid}.x"));
+        assert!(x.x - a0.x > 20.0 && (x.y - a0.y).abs() < 1.0, "X Scale {scale}: the arrow is level: {:?}", x - a0);
+        drag(&mut h, x, x + egui::vec2(40.0, 25.0));
+        settle(&mut h);
+        let went = anchor(&h, solid) - a0;
+        assert!((went.x - 40.0).abs() < 1.0 && went.y.abs() < 1e-3, "X Scale {scale}: the pointer went 40 points along X, the layer {went:?}");
+    }
+}
+
+/// A parent whose source has pixels twice as wide as the comp's hands that stretch on to no child, so
+/// under such a parent, turned 45°, the World X arrow and key still move the child along the world's X
+/// and as far as the pointer. Breaks if they go through the parent's own stretched world matrix.
+#[test]
+fn a_world_axis_moves_a_child_with_the_pointer_under_a_turned_parent_with_wide_pixels() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    let comp = s.state.active_comp.unwrap().0;
+    let wide =
+        s.execute("comp.new", json!({"name": "Wide", "width": 320, "height": 360, "duration": 2, "pixelAspect": 2.0})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("comp.open", json!({"comp": comp})).unwrap();
+    let parent = s.execute("layer.addItem", json!({"item": wide})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": parent, "switch": "threeD", "value": true})).unwrap();
+    set(&mut h, parent, "rotation", json!(45.0));
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setParent", json!({"layers": [solid], "parent": parent, "compensate": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    for by_key in [false, true] {
+        settle(&mut h);
+        let a0 = anchor(&h, solid);
+        let from = if by_key { a0 + egui::vec2(-50.0, -50.0) } else { centre(&h, &format!("viewer.gizmo.{solid}.x")) };
+        let keys: &[_] = if by_key { &[(4, egui::Key::X, true)] } else { &[] };
+        drag_with_keys(&mut h, from, from + egui::vec2(40.0, 0.0), keys);
+        settle(&mut h);
+        let went = anchor(&h, solid) - a0;
+        assert!((went.x - 40.0).abs() < 1.0 && went.y.abs() < 0.5, "key {by_key}: the pointer went 40 points along the world's X, the child {went:?}");
+    }
+}
+
+fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// With a 3D parent selected too, the arrow of its turned child is still what decides: the parent moves
+/// along that arrow, by as much as the pointer, and carries the child, whose own Position stays. A drag
+/// of the child with X held does the same. Breaks if the parent takes its own X axis instead.
+#[test]
+fn a_child_s_arrow_moves_its_selected_parent_along_that_arrow() {
+    let (mut h, ids) = selected_3d_solids(&[[120.0, 90.0, 0.0], [340.0, 180.0, 0.0]], &[]);
+    let (parent, child) = (ids[0], ids[1]);
+    set(&mut h, child, "rotation", json!(90.0));
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setParent", json!({"layers": [child], "parent": parent, "compensate": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [parent, child]})).unwrap();
+    for by_key in [false, true] {
+        settle(&mut h);
+        let (a0, c0) = (anchor(&h, child), transform(&mut h, child, "position"));
+        let x = centre(&h, &format!("viewer.gizmo.{child}.x"));
+        assert!(x.y - a0.y > 20.0, "the child's X arrow points down");
+        let from = if by_key { a0 + egui::vec2(-22.0, -30.0) } else { x };
+        let keys: &[_] = if by_key { &[(4, egui::Key::X, true)] } else { &[] };
+        drag_with_keys(&mut h, from, from + egui::vec2(25.0, 40.0), keys);
+        settle(&mut h);
+        let went = anchor(&h, child) - a0;
+        assert!(went.x.abs() < 0.5 && (went.y - 40.0).abs() < 1.0, "key {by_key}: the pointer went 40 points along the arrow, the child {went:?}");
+        assert_eq!(transform(&mut h, child, "position"), c0, "key {by_key}: the child rides along");
+    }
+}
+
+/// The arrow of a selected parent moves its selected child once, with the parent: the child's own
+/// Position stays. With Alt the copies do the same and the originals stay.
+#[test]
+fn a_selected_child_rides_along_with_its_parent_s_arrow() {
+    for mods in [egui::Modifiers::NONE, egui::Modifiers::ALT] {
+        let (mut h, ids) = selected_3d_solids(&[[120.0, 90.0, 0.0], [420.0, 250.0, 0.0]], &[]);
+        let (a, b) = (ids[0], ids[1]);
+        let s = &mut h.state_mut().session;
+        s.execute("layer.setParent", json!({"layers": [b], "parent": a, "compensate": true})).unwrap();
+        s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+        settle(&mut h);
+        let (a0, b0) = (transform(&mut h, a, "position"), transform(&mut h, b, "position"));
+        let x = centre(&h, &format!("viewer.gizmo.{a}.x"));
+        h.event(egui::Event::ModifiersChanged(mods));
+        drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+        let (mut a1, mut b1) = (a, b);
+        if mods.alt {
+            assert_eq!((transform(&mut h, a, "position"), transform(&mut h, b, "position")), (a0.clone(), b0.clone()), "the originals stay");
+            let comp = h.state().session.active_comp().unwrap();
+            let copies: Vec<_> = comp.layers.iter().filter(|l| ![a, b].contains(&l.id.0)).collect();
+            assert_eq!(copies.len(), 2, "both are copied");
+            b1 = copies.iter().find(|l| l.parent.is_some()).unwrap().id.0;
+            a1 = copies.iter().find(|l| l.parent.is_none()).unwrap().id.0;
+        }
+        let d = moved_from(&mut h, a1, &a0);
+        assert!(d[0] > 10.0 && d[1..] == [0.0; 2], "{mods:?}: the parent moves along X: {d:?}");
+        assert_eq!(transform(&mut h, b1, "position"), b0, "{mods:?}: the child keeps its Position");
+    }
+}
+
+/// The Axes switch turned to World while X is held takes the layer over to the world's X at once, from
+/// where the drag began.
+#[test]
+fn an_axis_key_held_through_the_axes_switch_follows_it() {
+    let (mut h, solid) = turned_gizmo_harness();
+    let p0 = transform(&mut h, solid, "position");
+    let from = anchor(&h, solid) + egui::vec2(-50.0, 0.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let at = |k: f32| from + egui::vec2(10.0, 6.0) * k;
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(at(2.0)));
+    h.step();
+    h.event(key_event(egui::Key::X, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(at(3.0)));
+    h.step();
+    let own = moved_from(&mut h, solid, &p0);
+    assert!(own[1].abs() > 5.0, "Object: along the layer's own X, turned 45°: {own:?}");
+    h.state_mut().session.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    h.event(egui::Event::PointerMoved(at(4.0)));
+    h.step();
+    h.event(button(at(4.0), false));
+    h.step();
+    h.event(key_event(egui::Key::X, false));
+    h.run_steps(3);
+    let d = moved_from(&mut h, solid, &p0);
+    assert!(d[0] > 10.0 && d[1..] == [0.0; 2], "World: along the world's X only: {d:?}");
+}
