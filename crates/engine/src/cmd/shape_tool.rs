@@ -7,7 +7,7 @@ use effectcraft_color::BlendMode;
 use effectcraft_geom::vec2;
 use effectcraft_keyframe::{Gradient, ShapePath, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Comp, ItemId, LayerId, LayerSource, Project, PropGroup};
+use effectcraft_project::{Comp, ItemId, LayerId, LayerSource, Project, PropGroup, Uid};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -250,6 +250,27 @@ pub fn selected_shape_target(s: &Session, comp: &Comp) -> Option<LayerId> {
     s.state.selected_layers.iter().copied().find(|l| comp.layer(*l).is_some_and(|l| matches!(l.source, LayerSource::Shape) && !l.switches.locked))
 }
 
+/// The unlocked selected layer whose masks are selected in the Timeline: its Masks group, a mask,
+/// or a property of one. The shape tools and the Pen then draw a mask on it, on a shape layer too
+/// (#4777).
+pub fn selected_mask_layer(s: &Session, comp: &Comp) -> Option<LayerId> {
+    s.state.selected_props.iter().rev().map(|(l, u)| (*l, *u)).find(|(l, u)| s.state.selected_layers.contains(l) && in_masks(comp, *l, *u)).map(|(l, _)| l)
+}
+
+fn in_masks(comp: &Comp, lid: LayerId, uid: Uid) -> bool {
+    comp.layer(lid).is_some_and(|l| !l.switches.locked && l.masks().is_some_and(|m| m.find_group(uid).is_some() || m.find(uid).is_some()))
+}
+
+/// The layer a shape tool draws a mask on, if it draws one: [`selected_mask_layer`], else the
+/// first selected layer when it is a footage, solid or other non-shape layer, or a shape layer
+/// with Tool Creates Mask on.
+pub fn mask_target(s: &Session, comp: &Comp) -> Option<LayerId> {
+    selected_mask_layer(s, comp).or_else(|| {
+        let l = comp.layer(*s.state.selected_layers.first()?)?;
+        (l.source.is_av() && (s.state.shape_tool.creates_mask || !matches!(l.source, LayerSource::Shape))).then_some(l.id)
+    })
+}
+
 /// The shape layer a shape tool or the Pen draws into: `layer` (which must be a shape layer),
 /// else the first selected unlocked shape layer, else none (a new shape layer).
 pub(crate) fn draw_target(s: &Session, comp: &Comp, p: &Value, cmd: &str) -> Result<Option<LayerId>> {
@@ -371,12 +392,17 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The Tools bar's options for the shape tools and the Pen: Tool Creates Shape / Tool Creates
 /// Mask (`createsMask`) and the Fill and Stroke new shapes get (the keys of [`paint_p`]);
-/// `reset` restores the defaults first. Reports the options.
+/// `reset` restores the defaults first. Tool Creates Shape also deselects masks, which would keep
+/// the tools drawing masks ([`selected_mask_layer`]). Reports the options.
 fn tool_options(s: &mut Session, p: &Value) -> Result<Value> {
     let base = if b_p(p, "reset") == Some(true) { ShapeTool::default() } else { s.state.shape_tool.clone() };
     let mut o = paint_p(p, &base, "shape.toolOptions")?;
     if let Some(m) = b_p(p, "createsMask") {
         o.creates_mask = m;
+        if !m && let Some(comp) = s.active_comp() {
+            let kept = s.state.selected_props.iter().copied().filter(|(l, u)| !in_masks(comp, *l, *u)).collect();
+            s.state.selected_props = kept;
+        }
     }
     s.state.shape_tool = o;
     Ok(serde_json::to_value(&s.state.shape_tool).unwrap_or(Value::Null))

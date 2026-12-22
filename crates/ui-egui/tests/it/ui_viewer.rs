@@ -926,6 +926,42 @@ fn tool_creates_mask_draws_a_mask_on_the_selected_shape_layer() {
     assert_eq!(layer.props.sub("contents").unwrap().groups().count(), 1, "no new shape");
 }
 
+/// #4777: with a mask selected in the Timeline the shape tools and the Pen draw masks on its
+/// layer, a shape layer too; Tool Creates Shape goes back to shapes.
+#[test]
+fn a_selected_mask_makes_the_tools_draw_masks_on_a_shape_layer() {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [100, 100], "position": [320, 180]})).unwrap()["layer"].as_u64().unwrap();
+    let mask = s.execute("layer.addMask", json!({"layer": l})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("prop.select", json!({"layer": l, "prop": mask, "selectKeys": false})).unwrap();
+    s.state.selected_vertices.clear();
+    let count = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layer(LayerId(l)).unwrap();
+        (comp.layers.len(), l.masks().unwrap().groups().count(), l.props.sub("contents").unwrap().groups().count())
+    };
+    let (layers, masks, shapes) = count(&h);
+    h.state_mut().ui.tool = Tool::Ellipse;
+    h.run_steps(2);
+    assert!(h.state().auto.find("header.fill").is_none(), "no Fill or Stroke for masks");
+    let (a, b) = (screen(&h, [100.0, 100.0]), screen(&h, [200.0, 200.0]));
+    drag(&mut h, a, b);
+    assert_eq!(count(&h), (layers, masks + 1, shapes), "the ellipse is a mask");
+    h.state_mut().session.state.selected_vertices.clear();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(2);
+    let at = screen(&h, [420.0, 300.0]);
+    click(&mut h, at);
+    assert_eq!(count(&h), (layers, masks + 2, shapes), "the Pen starts a mask");
+    h.state_mut().ui.tool = Tool::Ellipse;
+    h.run_steps(2);
+    let shape = rect(&h, "header.createsShape").center();
+    click(&mut h, shape);
+    drag(&mut h, a, b);
+    assert_eq!(count(&h), (layers, masks + 2, shapes + 1), "Tool Creates Shape draws shapes again");
+}
+
 // ---- the shape tools' drag ghost
 
 /// Run frames until the viewer's background frame has landed, so the comp is painted (and not

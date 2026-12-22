@@ -3,6 +3,7 @@ use super::{
     Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, LayerSource, Mat3, PaintKind, Pos2, Rect, Stroke, Tick, Tokens, Tool, ViewerMap, gv2, json, ov,
     pos2,
 };
+use effectcraft_engine::commands::shape_tool::mask_target;
 
 /// Visible layers eligible for viewer hit tests, locked or not, in front-to-back order.
 /// Solo scope matches the renderer: any soloed AV layer activates it at every time (as in After
@@ -167,13 +168,10 @@ fn shape_kind(tool: Tool) -> &'static str {
 /// [`create_shape`] both go through this, so the drag always shows what it will commit.
 pub(super) fn shape_drag(app: &EffectcraftApp, tool: Tool, start: [f64; 2], end: [f64; 2], mods: egui::Modifiers) -> Option<ShapeDrag> {
     let comp = app.session.active_comp()?;
-    let selected = app.session.state.selected_layers.first().copied();
-    let sel = selected.and_then(|id| comp.layer(id));
-    // A footage, solid or other non-shape layer selected, or a shape layer with Tool Creates
-    // Mask: a mask on that layer. Otherwise the engine's own target: the first selected unlocked
-    // shape layer, else a new one.
-    let target = match sel {
-        Some(l) if l.source.is_av() && (app.session.state.shape_tool.creates_mask || !matches!(l.source, LayerSource::Shape)) => (ShapeTarget::Mask, Some(l)),
+    // The engine's own targets: a mask on the layer that takes one, else into the first selected
+    // unlocked shape layer, else a new one.
+    let target = match mask_target(&app.session, comp).and_then(|id| comp.layer(id)) {
+        Some(l) => (ShapeTarget::Mask, Some(l)),
         _ => match effectcraft_engine::commands::shape_tool::selected_shape_target(&app.session, comp).and_then(|id| comp.layer(id)) {
             Some(l) => (ShapeTarget::IntoLayer, Some(l)),
             None => (ShapeTarget::NewLayer, None),
@@ -263,10 +261,10 @@ fn bounds_of(pts: &[Pos2]) -> Option<Rect> {
 pub(super) fn create_shape(app: &mut EffectcraftApp, tool: Tool, a: [f64; 2], b: [f64; 2], mods: egui::Modifiers) {
     let Some(d) = shape_drag(app, tool, a, b, mods) else { return };
     let (kind, (w, h), (cx, cy)) = (d.kind, (d.size[0], d.size[1]), (d.centre[0], d.centre[1]));
-    // A mask on the selected layer, as the ghost showed.
+    // A mask on the layer the ghost showed.
     if d.target == ShapeTarget::Mask {
         // In layer space: invert the layer transform.
-        let sel_layer = app.session.state.selected_layers.first().copied().and_then(|id| app.session.active_comp().and_then(|c| c.layer(id)).cloned());
+        let sel_layer = app.session.active_comp().and_then(|c| c.layer(mask_target(&app.session, c)?)).cloned();
         if let Some(l) = sel_layer
             && let Some(comp) = app.session.active_comp_arc()
         {

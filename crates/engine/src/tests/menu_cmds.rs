@@ -2496,6 +2496,46 @@ fn copy_paste_masks_between_layers() {
     assert_eq!(names(&s, b), ["Mask 1"]);
 }
 
+/// #4777: a path copied from a shape layer pastes into the selected mask, from its Path property
+/// and from a path item's own row.
+#[test]
+fn a_copied_shape_path_pastes_into_the_selected_mask() {
+    let mut s = comp_640x360();
+    let solid = solid(&mut s, "#ff0000");
+    let mask = s.execute("layer.addMask", json!({"layer": solid})).unwrap()["mask"].as_u64().unwrap();
+    let vertices = [[10.0, 20.0], [90.0, 20.0], [50.0, 80.0]];
+    let r = s.execute("shape.newPath", json!({"vertices": vertices, "closed": true, "space": "comp"})).unwrap();
+    let (drawn, item) = (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap());
+    let rect = s.execute("layer.newShape", json!({"kind": "rect", "size": [40, 30]})).unwrap()["layer"].as_u64().unwrap();
+    let group = |s: &Session, id: u64, uid: u64| layer(s, id).props.find_group(uid).unwrap().clone();
+    let path_of = |g: &effectcraft_project::PropGroup| g.get("path").unwrap().value.as_path().unwrap().clone();
+    let source = path_of(&group(&s, drawn, item));
+    let source_prop = group(&s, drawn, item).get("path").unwrap().uid;
+    let mask_path = group(&s, solid, mask).get("path").unwrap().uid;
+    let rect_item = layer(&s, rect).props.sub("contents").unwrap().groups().next().unwrap().sub("contents").unwrap().sub("rect").unwrap().uid;
+    let before = path_of(&group(&s, solid, mask));
+    let layers = s.active_comp().unwrap().layers.len();
+    for (from, uid, onto, corners) in [(drawn, source_prop, mask_path, 3), (drawn, item, mask, 3), (rect, rect_item, mask, 4)] {
+        s.execute("prop.select", json!({"layer": from, "prop": uid})).unwrap();
+        s.execute("edit.copy", json!({})).unwrap();
+        s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        s.execute("prop.select", json!({"layer": solid, "prop": onto})).unwrap();
+        s.execute("edit.paste", json!({})).unwrap();
+        let got = path_of(&group(&s, solid, mask));
+        assert_eq!(got.vertices.len(), corners, "{got:?}");
+        assert!(got.closed && (corners != 3 || got == source), "{got:?}");
+        assert!(s.state.selected_vertices.is_empty(), "the replaced path's points are not selected");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(path_of(&group(&s, solid, mask)), before, "one undo step");
+    }
+    assert_eq!(s.active_comp().unwrap().layers.len(), layers, "no new layer");
+    // A locked mask keeps its path.
+    s.execute("layer.mask.lock", json!({"layer": solid, "mask": mask, "value": true})).unwrap();
+    s.execute("prop.select", json!({"layer": solid, "prop": mask})).unwrap();
+    assert!(s.execute("edit.paste", json!({})).is_err());
+    assert_eq!(path_of(&group(&s, solid, mask)), before);
+}
+
 #[test]
 fn paste_masks_skips_locked_layers() {
     let mut s = comp_640x360();

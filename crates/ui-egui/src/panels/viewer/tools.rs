@@ -381,16 +381,15 @@ fn start_path(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, map: 
     use effectcraft_engine::project::LayerSource;
     let gid = egui::Id::unique("viewer-gesture");
     let c = snapped(app, ui, ectx, map, pos, mods);
-    let target = app
-        .session
-        .state
-        .selected_layers
-        .iter()
-        .copied()
-        .find(|id| ectx.comp.layer(*id).is_some_and(|l| !l.switches.locked && (l.masks().is_some() || matches!(l.source, LayerSource::Shape))));
+    let masks = effectcraft_engine::commands::shape_tool::selected_mask_layer(&app.session, ectx.comp);
+    let target = masks.or_else(|| {
+        let drawable =
+            |id: &LayerId| ectx.comp.layer(*id).is_some_and(|l| !l.switches.locked && (l.masks().is_some() || matches!(l.source, LayerSource::Shape)));
+        app.session.state.selected_layers.iter().copied().find(drawable)
+    });
     let layer = target.and_then(|id| ectx.comp.layer(id));
     let (lid, uid, inv) = match layer {
-        Some(l) if !matches!(l.source, LayerSource::Shape) || app.session.state.shape_tool.creates_mask => {
+        Some(l) if masks.is_some() || !matches!(l.source, LayerSource::Shape) || app.session.state.shape_tool.creates_mask => {
             let Some(inv) = l2c(ectx, l).0.inverse() else { return };
             let lp = inv.apply(gv2(c[0], c[1]));
             let Ok(v) = app.session.execute("mask.new", json!({"layer": l.id.0, "vertices": [[lp.x, lp.y]]})) else { return };

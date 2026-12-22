@@ -1,8 +1,8 @@
 //! Edit menu.
 
 use effectcraft_color::Label;
-use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte, Uid};
+use effectcraft_keyframe::{ShapePath, Value as KV};
+use effectcraft_project::{Comp, Expression, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -544,6 +544,58 @@ fn paste_properties(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+/// Paste one copied path into the paths selected in the Timeline, whatever it was copied from
+/// (#4777): a Mask Path or shape Path value into the selected Mask Paths and shape Paths, and a
+/// path item of a shape layer's Contents (Path, Rectangle, Ellipse or Polystar Path) into the
+/// selected masks. As with keyframes, the vertices keep their numbers (they aren't converted to
+/// the target layer's space). `None` when no such path is copied or selected.
+fn paste_into_path(s: &mut Session, p: &Value) -> Result<Option<Value>> {
+    if s.state.clip_is_keys || names_layers(p) || p.get("prop").is_some() || p.get("path").is_some() {
+        return Ok(None);
+    }
+    let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
+    let t = s.time();
+    let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
+    // (layer, the mask or shape path group, its path property, the new path)
+    let mut plan: Vec<(LayerId, Uid, Uid, ShapePath)> = vec![];
+    for (lid, uid) in &s.state.selected_props {
+        let Some(l) = comp.layer(*lid).filter(|l| !l.switches.locked) else { continue };
+        let owner = l.props.find_group(*uid).or_else(|| l.props.parent_of(*uid).filter(|g| g.get("path").is_some_and(|pr| pr.uid == *uid)));
+        let Some((owner, target)) = owner.and_then(|g| Some((g, g.get("path").filter(|pr| matches!(pr.value, KV::Path(_)))?))) else { continue };
+        let mask_locked = match owner.kind {
+            GroupKind::Mask { locked, .. } => Some(locked),
+            _ => None,
+        };
+        if mask_locked == Some(true) {
+            return Err(super::bad("edit.paste", "the mask is locked (Layer ▸ Mask ▸ Locked)"));
+        }
+        let path = match (s.state.value_clipboard.as_slice(), s.state.contents_clipboard.as_slice()) {
+            ([(_, KV::Path(path))], _) => Some(path.clone()),
+            (_, [item]) if mask_locked.is_some() => super::paths::item_path(&ctx, l, item),
+            _ => None,
+        };
+        if let Some(path) = path.filter(|_| !plan.iter().any(|(_, _, u, _)| *u == target.uid)) {
+            plan.push((*lid, owner.uid, target.uid, path));
+        }
+    }
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    s.edit("Paste", None, |proj, st| {
+        for (lid, owner, uid, path) in &plan {
+            let l = super::layer_mut(proj, cid, *lid)?;
+            let lt = l.layer_time(t);
+            if let Some(pr) = l.props.find_mut(*uid) {
+                pr.set_value_at(lt, KV::Path(path.clone()));
+            }
+            // The old path's points.
+            st.selected_vertices.retain(|v| !(v.layer == *lid && v.mask == *owner));
+        }
+        Ok(())
+    })?;
+    Ok(Some(json!({"values": plan.len()})))
+}
+
 /// The expression accessor for a property, e.g. `comp("Main").layer("Solid").transform("Position")`.
 pub(crate) fn link_expression(s: &Session, lid: LayerId, uid: effectcraft_project::Uid, relative: bool) -> Option<String> {
     let cid = s.active_comp_id()?;
@@ -697,6 +749,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     {
         let path = path.clone();
         return super::anim::paste_path(s, p, target, &path);
+    }
+    if let Some(pasted) = paste_into_path(s, p)? {
+        return Ok(pasted);
     }
     if !s.state.value_clipboard.is_empty() {
         return paste_properties(s, p);
@@ -1149,7 +1204,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
+            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, shape items into the selected shape layers, one path into the selected masks or paths, or property links / expressions)",
             has_clip,
             paste
         ),
