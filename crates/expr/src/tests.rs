@@ -2510,3 +2510,18 @@ fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
         assert!(pixel[0] > 0.99 && pixel[3] > 0.99, "postEffect={post}: {pixel:?}");
     }
 }
+
+/// A compound assignment takes its whole right side, as JavaScript does, however it is spread
+/// over lines and in either branch of a conditional.
+#[test]
+fn a_compound_assignment_takes_its_whole_right_side() {
+    let f = fx();
+    assert_close!(f.num("var x = 1;\nx += 10\n  * 2;\nx", 0.0), 21.0);
+    assert_close!(f.num("var x = 100;\nx -= 10\n   + 5;\nx", 0.0), 85.0);
+    assert_close!(f.num("var x = 1;\nx += thisComp.layer('A')\n  .transform.position[0]\nx", 0.0), 51.0);
+    assert_close!(f.num("var x = 1; time > 1 ? x += 5 : x -= 5; x", 0.0), -4.0);
+    assert_close!(f.num("var x = 1; time > 1 ? x += 5 : x -= 5; x", 2.0), 6.0);
+    assert_close!(f.num("var x = 1, i = 3; x += i++\ni = i * 10; x + i", 0.0), 44.0);
+    // Arrays, over lines too.
+    assert_eq!(f.pos("var p = [1, 2];\np += [10, 20]\n  * 2;\np", 0.0), [21.0, 42.0, 0.0]);
+}

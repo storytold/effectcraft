@@ -529,20 +529,47 @@ fn chain(items: &[Item], i: usize) -> Option<(Piece, usize)> {
     Some((fold(operands, ops), j))
 }
 
-/// End of the right-hand side of an assignment starting at `i`.
+/// End of the right-hand side of an assignment starting at `i`: a `;`, a `,`, the `:` of a
+/// conditional around it (`a ? x += 1 : y`) or a line on which a new statement starts.
 fn assignment_end(items: &[Item], i: usize) -> usize {
     let mut j = i;
-    while j < items.len() {
-        let it = &items[j];
-        if it.is(";") || it.is(",") {
+    let mut conditionals = 0usize;
+    while let Some(it) = items.get(j) {
+        let outer_colon = it.is(":") && conditionals == 0;
+        if it.is(";") || it.is(",") || outer_colon || (j > i && starts_new_line_statement(items, j)) {
             break;
         }
-        if j > i && it.nl() && !items.get(j - 1).is_some_and(|p| p.tok().is_some_and(|t| t.kind == Kind::Punct && !t.is(")") && !t.is("]"))) {
-            break;
+        if it.is("?") {
+            conditionals += 1;
+        } else if it.is(":") {
+            conditionals -= 1;
         }
         j += 1;
     }
     j
+}
+
+/// Does the item at `j` start a statement because it is on a new line (automatic semicolon
+/// insertion)? Only when a value ends before the line break and the item cannot continue it: an
+/// operator, a `.`, a `(` or a `[` does, as does the body of a function whose `{` has its own line.
+fn starts_new_line_statement(items: &[Item], j: usize) -> bool {
+    let (Some(it), Some(prev)) = (items.get(j), j.checked_sub(1)) else { return false };
+    if !it.nl() {
+        return false;
+    }
+    let member = prev.checked_sub(1).is_some_and(|k| items[k].is(".") || items[k].is("?.") || items[k].is("#"));
+    let value = items[prev].tok().is_none_or(|t| ends_value(t) || (member && t.kind == Kind::Ident));
+    value
+        && match it {
+            Item::Tok(t) => starts_statement(t),
+            Item::Group { open, .. } => open.is("{") && !ends_function_header(&items[..j]),
+        }
+}
+
+/// Do these items end with `function [*] [name] (args)`?
+fn ends_function_header(items: &[Item]) -> bool {
+    let Some((args, before)) = items.split_last() else { return false };
+    args.group() == Some("(") && before.iter().rev().take_while(|x| x.is("*") || x.tok().is_some_and(|t| t.kind == Kind::Ident)).any(is_function)
 }
 
 /// Rewrite a sequence of items. `stmts`: the sequence is a statement list (the whole expression
@@ -974,6 +1001,27 @@ mod tests {
         assert_eq!(n(&rewrite("typeof a + 'x'")), n("__add(typeof a,  'x')"));
         assert_eq!(n(&rewrite("i++ + 1")), n("__add(i++,  1)"));
         assert_eq!(n(&rewrite("2 ** 3 * 2")), n("__mul(2 ** 3,  2)"));
+    }
+
+    /// The right side of a compound assignment ends where JavaScript ends it, not at every line
+    /// break: a line that starts with an operator, a `.`, a `(` or a `[` continues it.
+    #[test]
+    fn a_compound_assignment_goes_on_over_a_line_break() {
+        assert_eq!(n(&rewrite("x += a\n  * 2;")), n("x = __add(x, (__mul(a,\n 2)));"));
+        assert_eq!(n(&rewrite("x -= a\n  + b\ny")), n("x = __sub(x, (__add(a,\n b)))\ny"));
+        assert_eq!(n(&rewrite("x += o\n  .f(5)\n  .v")), n("x = __add(x, (o\n.f(5)\n.v))"));
+        assert_eq!(n(&rewrite("x += c\n ? a\n : b\ny")), n("x = __add(x, (c\n? a\n: b))\ny"));
+        assert_eq!(n(&rewrite("x += typeof\n a")), n("x = __add(x, (typeof\n a))"));
+        assert_eq!(n(&rewrite("x += function f(a)\n{ return a }(4)")), n("x = __add(x, (function f(a)\n{ return a }(4)))"));
+        // A conditional's `:` ends it, but not that of one inside.
+        assert_eq!(n(&rewrite("c ? x += 5 : x -= 5")), n("c ? x = __add(x, (5)) : x = __sub(x, (5))"));
+        assert_eq!(n(&rewrite("c ? x += d ? 1 : 2 : y")), n("c ? x = __add(x, (d ? 1 : 2)) : y"));
+        // A new statement on the next line.
+        for next in ["y = 2", "++y", "if (a) y = 2", "else y = 2", "{ y = 2 }", "'s'", "!y"] {
+            assert_eq!(n(&rewrite(&format!("x += a\n{next}"))), n(&format!("x = __add(x, (a))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += i++\n{next}"))), n(&format!("x = __add(x, (i++))\n{next}")), "{next}");
+            assert_eq!(n(&rewrite(&format!("x += o.in\n{next}"))), n(&format!("x = __add(x, (o.in))\n{next}")), "{next}");
+        }
     }
 
     #[test]
