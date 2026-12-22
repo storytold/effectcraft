@@ -1430,6 +1430,55 @@ fn command_tools_accept_id_as_an_alias() {
     assert!(err, "neither key is an error");
 }
 
+/// A link re-pointed after a save was allowed doesn't take it out of the write roots (#2873). The
+/// session here has the confined services and no check of its commands, which is what a save meets
+/// when the link changed after that check.
+#[cfg(unix)]
+#[test]
+fn a_save_checks_the_write_roots_where_its_links_lead_when_it_writes() {
+    use crate::confine::{ConfinedServices, Confinement};
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!("ec-mcp-save-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (write, outside) = (base.join("out"), base.join("elsewhere"));
+    std::fs::create_dir_all(write.join("links")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let (inside, other) = (write.join("real.ecproj"), outside.join("other.ecproj"));
+    std::fs::write(&inside, b"before").unwrap();
+    std::fs::write(&other, b"before").unwrap();
+    symlink("../real.ecproj", write.join("links/inside.ecproj")).unwrap();
+    symlink(&other, write.join("links/file.ecproj")).unwrap();
+    symlink(&outside, write.join("links/folder")).unwrap();
+    let mut s = effectcraft_engine::Session::default();
+    s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), Confinement::new(&[], std::slice::from_ref(&write)).unwrap()));
+    let mut save = |link: &str| s.execute("file.saveAs", json!({"path": write.join("links").join(link).to_string_lossy()}));
+    for link in ["file.ecproj", "folder/other.ecproj", "folder/new.ecproj"] {
+        let e = save(link).expect_err(link).to_string();
+        assert!(e.contains("outside the automation roots"), "{link}: {e}");
+    }
+    assert_eq!(std::fs::read(&other).unwrap(), b"before", "the save left the write root");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "nothing was written outside");
+    // a link that stays inside is followed, through `..` too
+    save("inside.ecproj").unwrap();
+    assert_ne!(std::fs::read(&inside).unwrap(), b"before");
+    // The entry a project write replaces is what is judged, not where a link at that entry leads:
+    // a link outside the roots that leads inside them is refused, and one inside that leads
+    // outside is replaced, leaving its target alone.
+    let saved = std::fs::read(&inside).unwrap();
+    let (outward, inward) = (outside.join("to-inside.ecproj"), write.join("to-outside.ecproj"));
+    symlink(&inside, &outward).unwrap();
+    symlink(&other, &inward).unwrap();
+    let e = s.services.write_project(&outward.to_string_lossy(), b"after").expect_err("the entry is outside the write roots");
+    assert!(e.to_string().contains("outside the automation roots"), "{e}");
+    assert_eq!(std::fs::read(&inside).unwrap(), saved);
+    assert!(std::fs::symlink_metadata(&outward).unwrap().file_type().is_symlink(), "the link outside was replaced");
+    s.services.write_project(&inward.to_string_lossy(), b"after").unwrap();
+    assert_eq!(std::fs::read(&inward).unwrap(), b"after");
+    assert!(!std::fs::symlink_metadata(&inward).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&other).unwrap(), b"before");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// #500: `--automation-read-root` / `--automation-write-root` confine the files an agent reads
 /// and writes: inside the roots works, outside (or relative, `..`, through a symbolic link, by
 /// a batch step, by Save to the project's own file, from a script) is refused.
@@ -1498,6 +1547,17 @@ fn automation_roots_confine_file_access() {
         std::os::unix::fs::symlink(&outside, write.join("link")).unwrap();
         denied(&mut s, "save_project", json!({"path": p(&write.join("link"), "escaped.ecproj")}));
         assert!(!outside.join("escaped.ecproj").exists());
+        // A project save follows a link to its file (#2873), so a link inside the write root
+        // to a file outside it is refused as that file would be, and the file is as it was.
+        let free = std::fs::read(outside.join("free.ecproj")).unwrap();
+        std::os::unix::fs::symlink(outside.join("free.ecproj"), write.join("alias.ecproj")).unwrap();
+        denied(&mut s, "save_project", json!({"path": p(&write, "alias.ecproj")}));
+        assert_eq!(std::fs::read(outside.join("free.ecproj")).unwrap(), free, "the save wrote through the link");
+        // A link to a file that doesn't exist yet is refused too: the save would create it outside.
+        std::os::unix::fs::symlink(outside.join("ghost.ecproj"), write.join("ghost.ecproj")).unwrap();
+        denied(&mut s, "save_project", json!({"path": p(&write, "ghost.ecproj")}));
+        assert!(!outside.join("ghost.ecproj").exists(), "the save created the link's target outside the roots");
+        assert!(std::fs::symlink_metadata(write.join("ghost.ecproj")).unwrap().file_type().is_symlink());
     }
     // Scripts can read and write anything: refused.
     denied(&mut s, "run_script", json!({"code": "1 + 1"}));

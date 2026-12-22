@@ -51,8 +51,12 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
                 // The state before the group keeps the id it had as the current one.
                 s.history.register(&before, before_id);
                 s.history.undo.push((label.to_string(), before));
+                // Inside an `engine.batch` the stack holds the batch's pre-state, the anchor it
+                // folds its steps onto: trimming here could drop it and leave the batch as
+                // separate steps (#3991). `close_batch` trims once the batch closes. (`batch_depth`
+                // is untouched by the undo-stack swap above and restored with `saved_history`.)
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
-                if s.history.undo.len() > levels {
+                if s.history.batch_depth == 0 && s.history.undo.len() > levels {
                     let extra = s.history.undo.len() - levels;
                     s.history.undo.drain(..extra);
                 }

@@ -843,6 +843,382 @@ fn atomic_write_does_not_follow_a_link_at_the_old_temp_name() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+#[cfg(unix)]
+fn is_link(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// A save through a symlink replaces the project it points to and keeps that file's mode (#2873).
+#[cfg(unix)]
+#[test]
+fn a_project_save_through_a_symlink_replaces_the_file_it_points_to() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let d = tmp("save-through-link");
+    std::fs::create_dir_all(d.join("links")).unwrap();
+    let real = d.join("real.ecproj");
+    let mut s = session_with_comp();
+    s.execute("file.saveAs", json!({"path": real.to_str().unwrap()})).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // relative and in another folder, then a chain with an absolute link at the end
+    let relative = d.join("links/relative.ecproj");
+    symlink("../real.ecproj", &relative).unwrap();
+    let chained = d.join("links/chained.ecproj");
+    symlink(&relative, &chained).unwrap();
+    for (n, link) in [&relative, &chained].into_iter().enumerate() {
+        s.execute("comp.new", json!({"name": format!("Through link {n}")})).unwrap();
+        s.execute("file.saveAs", json!({"path": link.to_str().unwrap()})).unwrap();
+        assert!(is_link(&relative) && is_link(&chained), "{link:?} replaced a link");
+        assert!(std::fs::read_to_string(&real).unwrap().contains(&format!("Through link {n}")), "{link:?}");
+        assert_eq!(mode(&real), 0o600, "{link:?} reset the project's mode");
+        // the file watcher must take this save as ours, not as an edit by another process
+        assert!(s.project_stamp.is_some() && !s.project_stamp_unverified, "{link:?}: the save wasn't recognised as ours");
+    }
+    assert_eq!(std::fs::read_link(&relative).unwrap(), std::path::Path::new("../real.ecproj"));
+    assert_eq!(names(&d), ["links", "real.ecproj"], "no temporary file is left");
+    assert_eq!(names(&d.join("links")), ["chained.ecproj", "relative.ecproj"], "no temporary file is left");
+    // the format follows the file the link points to, not the link's extension
+    let (xml, json_file) = (d.join("real.ecprojx"), d.join("real-json.ecproj"));
+    s.execute("file.saveAs", json!({"path": xml.to_str().unwrap()})).unwrap();
+    s.execute("file.saveAs", json!({"path": json_file.to_str().unwrap()})).unwrap();
+    let (to_xml, to_json) = (d.join("to-xml.ecproj"), d.join("to-json.ecprojx"));
+    symlink(&xml, &to_xml).unwrap();
+    symlink(&json_file, &to_json).unwrap();
+    s.execute("file.saveAs", json!({"path": to_xml.to_str().unwrap()})).unwrap();
+    s.execute("file.saveAs", json!({"path": to_json.to_str().unwrap()})).unwrap();
+    assert!(std::fs::read_to_string(&xml).unwrap().trim_start().starts_with('<'), "the XML project stays XML");
+    assert!(std::fs::read_to_string(&json_file).unwrap().trim_start().starts_with('{'), "the JSON project stays JSON");
+    let _ = std::fs::remove_dir_all(d);
+    a_linked_project_keeps_its_footage_beside_the_file();
+    a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened();
+}
+
+/// Save writes the project back to the file it came from: a link at its path that now leads to
+/// another file is refused, with that file as it was, and Save As still writes there (#2873).
+#[cfg(unix)]
+fn a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened() {
+    use std::os::unix::fs::symlink;
+    let d = tmp("save-redirected");
+    std::fs::create_dir_all(d.join("links")).unwrap();
+    let (a, b, plain) = (d.join("a.ecproj"), d.join("b.ecproj"), d.join("plain.ecproj"));
+    for (path, name) in [(&a, "A"), (&b, "B"), (&plain, "Plain")] {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": name})).unwrap();
+        s.execute("file.saveAs", json!({"path": path})).unwrap();
+    }
+    let link = d.join("links/project.ecproj");
+    symlink("../a.ecproj", &link).unwrap();
+    let mut s = Session::default();
+    s.execute("file.open", json!({"path": link})).unwrap();
+    s.execute("comp.new", json!({"name": "Edit"})).unwrap();
+    // pointed at B after the open: Save would put A's project into B
+    std::fs::remove_file(&link).unwrap();
+    symlink("../b.ecproj", &link).unwrap();
+    let (a_before, b_before) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let e = s.execute("file.save", json!({})).expect_err("Save wrote into the file the link was pointed to").to_string();
+    assert!(e.contains("b.ecproj") && e.contains("a.ecproj"), "{e}");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before, "the file the link leads to now is as it was");
+    assert_eq!(std::fs::read(&a).unwrap(), a_before, "and so is the one it led to");
+    assert!(is_link(&link));
+    // a plain file that became a link since it was opened
+    let mut opened = Session::default();
+    opened.execute("file.open", json!({"path": plain})).unwrap();
+    opened.execute("comp.new", json!({"name": "Edit"})).unwrap();
+    std::fs::rename(&plain, d.join("moved.ecproj")).unwrap();
+    symlink("b.ecproj", &plain).unwrap();
+    assert!(opened.execute("file.save", json!({})).is_err(), "Save wrote through a link put at the project's path");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before);
+    // chosen with Save As, B is where the project goes, and then where Save writes it
+    s.execute("file.saveAs", json!({"path": link})).unwrap();
+    assert!(std::fs::read_to_string(&b).unwrap().contains("Edit") && is_link(&link));
+    s.execute("comp.new", json!({"name": "Again"})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    assert!(std::fs::read_to_string(&b).unwrap().contains("Again") && is_link(&link));
+    assert_eq!(std::fs::read(&a).unwrap(), a_before);
+    // A link pointed at B while A is being written: A holds the project, but the link no longer
+    // opens it, so the save is no success: an error naming A, and the project stays unsaved.
+    struct Repoints {
+        link: PathBuf,
+        to: PathBuf,
+    }
+    impl crate::Services for Repoints {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)?;
+            std::fs::remove_file(&self.link)?;
+            symlink(&self.to, &self.link)
+        }
+    }
+    let racing = d.join("links/racing.ecproj");
+    symlink("../a.ecproj", &racing).unwrap();
+    let b_before = std::fs::read(&b).unwrap();
+    let services = Repoints { link: racing.clone(), to: PathBuf::from("../b.ecproj") };
+    let mut t = Session { services: Arc::new(services), ..Default::default() };
+    t.execute("file.open", json!({"path": racing})).unwrap();
+    t.execute("comp.new", json!({"name": "Raced"})).unwrap();
+    let e = t.execute("file.save", json!({})).expect_err("Save reported success for a link that no longer opens the project").to_string();
+    assert!(e.contains("a.ecproj") && e.contains("no longer opens"), "{e}");
+    assert!(std::fs::read_to_string(&a).unwrap().contains("Raced"), "the project is in the file the link led to");
+    assert_eq!(std::fs::read(&b).unwrap(), b_before);
+    assert!(t.is_dirty(), "the project was marked saved");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The relative footage of a project reached through a link is beside the file the link leads to,
+/// for every way of reading it, so a save through the link doesn't point it anywhere else (#2873).
+#[cfg(unix)]
+fn a_linked_project_keeps_its_footage_beside_the_file() {
+    use effectcraft_project::{Footage, ItemKind};
+    use std::os::unix::fs::symlink;
+    let d = std::fs::canonicalize(tmp("linked-footage")).unwrap();
+    let (job, links) = (d.join("job"), d.join("deep/links"));
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::create_dir_all(&links).unwrap();
+    // the same names next to the links are not this project's files
+    for folder in [&job, &links] {
+        std::fs::write(folder.join("clip.png"), b"x").unwrap();
+        std::fs::write(folder.join("moved.png"), b"x").unwrap();
+    }
+    let mut s = Session::default();
+    let gone = d.join("gone/moved.png");
+    for (name, path) in [("clip", "clip.png"), ("moved", gone.to_str().unwrap())] {
+        let f = Footage { path: path.into(), width: 64, height: 48, has_video: true, ..Default::default() };
+        Arc::make_mut(&mut s.project).add_item(name, Default::default(), None, ItemKind::Footage(f));
+    }
+    let real = job.join("shot.ecproj");
+    s.execute("file.saveAs", json!({"path": real})).unwrap();
+    // a link reached through a linked folder: its `..` starts at the folder the link is really in
+    symlink("../../job/shot.ecproj", links.join("shot.ecproj")).unwrap();
+    symlink(&links, d.join("shortcut")).unwrap();
+    let link = d.join("shortcut/shot.ecproj");
+    let paths = |s: &Session| -> Vec<String> {
+        let mut v: Vec<String> =
+            s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.path.clone()) } else { None }).collect();
+        v.sort();
+        v
+    };
+    let clip = job.join("clip.png").to_str().unwrap().to_string();
+
+    let mut opened = Session::default();
+    opened.execute("file.open", json!({"path": link})).unwrap();
+    assert!(paths(&opened).contains(&clip), "open: {:?}", paths(&opened));
+    // footage that moved with the project is looked for in the file's folder, not the link's
+    opened.execute("footage.check", json!({"wait": true})).unwrap();
+    let beside = vec![clip.clone(), job.join("moved.png").to_str().unwrap().to_string()];
+    assert_eq!(paths(&opened), beside, "footage check");
+    opened.execute("file.save", json!({})).unwrap();
+    let mut direct = Session::default();
+    direct.execute("file.open", json!({"path": real})).unwrap();
+    assert_eq!(paths(&direct), beside, "saved through the link");
+
+    let mut imported = Session::default();
+    imported.execute("file.importProject", json!({"path": link})).unwrap();
+    assert!(paths(&imported).contains(&clip), "import: {:?}", paths(&imported));
+
+    let mut from_template = Session::default();
+    from_template.prefs.project.use_template = true;
+    from_template.prefs.project.template_path = link.to_str().unwrap().into();
+    from_template.execute("file.newProject", json!({})).unwrap();
+    assert!(paths(&from_template).contains(&clip), "template: {:?}", paths(&from_template));
+
+    // The folder footage moved with the project is looked for in is the one the project was opened
+    // from: a link pointed at another project since doesn't move the search there.
+    let (job2, other) = (d.join("job2"), d.join("other"));
+    std::fs::create_dir_all(&job2).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("moved2.png"), b"x").unwrap();
+    std::fs::copy(&real, other.join("shot.ecproj")).unwrap();
+    let gone2 = d.join("gone/moved2.png");
+    let mut second = Session::default();
+    let f = Footage { path: gone2.to_str().unwrap().into(), width: 64, height: 48, has_video: true, ..Default::default() };
+    Arc::make_mut(&mut second.project).add_item("moved2", Default::default(), None, ItemKind::Footage(f));
+    second.execute("file.saveAs", json!({"path": job2.join("shot.ecproj")})).unwrap();
+    let redirected = d.join("redirected.ecproj");
+    symlink(job2.join("shot.ecproj"), &redirected).unwrap();
+    let mut r = Session::default();
+    r.execute("file.open", json!({"path": redirected})).unwrap();
+    std::fs::remove_file(&redirected).unwrap();
+    symlink(other.join("shot.ecproj"), &redirected).unwrap();
+    r.execute("footage.check", json!({"wait": true})).unwrap();
+    assert_eq!(paths(&r), [gone2.to_str().unwrap()], "footage of another project's folder was adopted");
+
+    // The bytes and the folder their footage is taken from are of one file: a link that is pointed
+    // at another project and back while the file is read can't give one project's bytes and the
+    // other's footage folder.
+    struct Flips {
+        link: String,
+        other: PathBuf,
+        back: PathBuf,
+    }
+    impl crate::Services for Flips {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path != self.link {
+                return std::fs::read(path);
+            }
+            let point = |to: &PathBuf| -> std::io::Result<()> {
+                std::fs::remove_file(path)?;
+                symlink(to, path)
+            };
+            point(&self.other)?;
+            let bytes = std::fs::read(path);
+            point(&self.back)?;
+            bytes
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)
+        }
+    }
+    let mut b = Session::default();
+    let f = Footage { path: "b.png".into(), width: 64, height: 48, has_video: true, ..Default::default() };
+    Arc::make_mut(&mut b.project).add_item("from-b", Default::default(), None, ItemKind::Footage(f));
+    let (b_file, flip) = (d.join("b.ecproj"), d.join("flip.ecproj"));
+    b.execute("file.saveAs", json!({"path": b_file})).unwrap();
+    symlink(&real, &flip).unwrap();
+    let services = Flips { link: flip.to_str().unwrap().into(), other: b_file, back: real.clone() };
+    let mut flipped = Session { services: Arc::new(services), ..Default::default() };
+    flipped.execute("file.open", json!({"path": flip})).unwrap();
+    assert!(
+        flipped.project.items.values().any(|i| i.name == "clip") && !flipped.project.items.values().any(|i| i.name == "from-b"),
+        "the project read is not the file its footage folder came from"
+    );
+
+    // A link to a path that isn't Unicode has no folder footage paths can be taken from, and the
+    // link's folder is not a substitute: nothing is read.
+    // (a file system that refuses such a name, macOS's, has nothing to test)
+    let odd = d.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"caf\xe9.ecproj"));
+    if std::fs::copy(&real, &odd).is_ok() {
+        let odd_link = d.join("odd-link.ecproj");
+        symlink(&odd, &odd_link).unwrap();
+        let link = odd_link.to_str().unwrap();
+        let mut s = Session::default();
+        for (command, params) in [("file.open", json!({"path": link})), ("file.importProject", json!({"path": link}))] {
+            let e = s.execute(command, params).expect_err(command).to_string();
+            assert!(e.contains("isn't valid Unicode"), "{command}: {e}");
+        }
+        s.prefs.project.use_template = true;
+        s.prefs.project.template_path = link.into();
+        assert!(s.execute("file.newProject", json!({})).expect_err("template").to_string().contains("isn't valid Unicode"));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_save_through_a_dangling_symlink_or_a_loop_is_an_error_and_writes_nothing() {
+    use std::os::unix::fs::symlink;
+    let d = tmp("save-link-ends");
+    let mut s = session_with_comp();
+    let dangling = d.join("dangling.ecproj");
+    symlink("new.ecproj", &dangling).unwrap();
+    assert!(s.execute("file.saveAs", json!({"path": dangling.to_str().unwrap()})).is_err());
+    assert!(is_link(&dangling));
+    let (a, b) = (d.join("a.ecproj"), d.join("b.ecproj"));
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    assert!(s.execute("file.saveAs", json!({"path": a.to_str().unwrap()})).is_err());
+    assert!(is_link(&a) && is_link(&b));
+    assert_eq!(names(&d), ["a.ecproj", "b.ecproj", "dangling.ecproj"], "nothing is written");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_save_follows_a_chain_of_forty_symlinks_and_not_forty_one() {
+    // resolved, so the chain holds only the links made here (macOS's temporary folder is behind one)
+    let d = std::fs::canonicalize(tmp("save-link-chain")).unwrap();
+    let mut s = session_with_comp();
+    let real = d.join("real.ecproj");
+    s.execute("file.saveAs", json!({"path": real.to_str().unwrap()})).unwrap();
+    // link-1 points to the file, and each next one to the one before
+    let mut previous = real.clone();
+    // the operating system's limit: 40 on Linux, 32 on macOS and FreeBSD
+    let max = crate::config::MAX_LINKS;
+    assert_eq!(max, if cfg!(any(target_os = "macos", target_os = "freebsd")) { 32 } else { 40 });
+    for n in 1..=max + 1 {
+        let link = d.join(format!("link-{n}"));
+        std::os::unix::fs::symlink(&previous, &link).unwrap();
+        previous = link;
+    }
+    s.execute("comp.new", json!({"name": "Forty"})).unwrap();
+    s.execute("file.saveAs", json!({"path": d.join(format!("link-{max}")).to_str().unwrap()})).unwrap();
+    assert!(std::fs::read_to_string(&real).unwrap().contains("Forty"));
+    s.execute("comp.new", json!({"name": "Forty-one"})).unwrap();
+    assert!(s.execute("file.saveAs", json!({"path": d.join(format!("link-{}", max + 1)).to_str().unwrap()})).is_err());
+    assert!(!std::fs::read_to_string(&real).unwrap().contains("Forty-one"));
+    // a link to the folder adds one more link to the way to a chain of the full length
+    std::os::unix::fs::symlink(&d, d.join("folder")).unwrap();
+    let before = std::fs::read(&real).unwrap();
+    s.execute("comp.new", json!({"name": "Folder link"})).unwrap();
+    let through = d.join(format!("folder/link-{max}"));
+    assert!(s.execute("file.saveAs", json!({"path": through.to_str().unwrap()})).is_err());
+    assert_eq!(std::fs::read(&real).unwrap(), before, "nothing is written");
+    assert!(names(&d).iter().all(|n| !n.ends_with(".tmp")), "no temporary file is left");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Files EffectCraft keeps for itself don't follow links: a link at a settings file is replaced,
+/// and whatever it pointed to is left alone.
+#[cfg(unix)]
+#[test]
+fn settings_writes_do_not_follow_links() {
+    let d = tmp("settings-link");
+    let outside = d.join("outside.json");
+    std::fs::write(&outside, b"keep").unwrap();
+    std::fs::create_dir_all(d.join("config")).unwrap();
+    std::os::unix::fs::symlink(&outside, d.join("config").join(PREFS_FILE)).unwrap();
+    DirConfig::new(d.join("config")).write(PREFS_FILE, "{}").unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    assert!(!is_link(&d.join("config").join(PREFS_FILE)));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Rows: what the file is, its mode before the save (none: a new file), and the mode the
+/// temporary file has while it is written. The saved file keeps that mode, and a private file's
+/// data is never in a more open one.
+#[cfg(unix)]
+#[test]
+fn an_atomic_write_keeps_the_mode_and_never_writes_into_a_more_open_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp("atomic-modes");
+    // what a new file gets here, from the umask
+    std::fs::write(d.join("probe"), b"").unwrap();
+    let default = mode(&d.join("probe"));
+    let rows: [(&str, Option<u32>); 4] =
+        [("a private file", Some(0o600)), ("a shared file", Some(0o664)), ("a read-only file", Some(0o444)), ("a new file", None)];
+    for (what, before) in rows {
+        let f = d.join(format!("{}.ecproj", what.replace(' ', "-")));
+        if let Some(m) = before {
+            std::fs::write(&f, b"before").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+        let mut while_written = 0;
+        atomic_write_with(&f, b"after", |tmp, data| {
+            while_written = tmp.metadata()?.permissions().mode() & 0o777;
+            std::io::Write::write_all(tmp, data)
+        })
+        .unwrap();
+        let want = before.unwrap_or(default);
+        assert_eq!(while_written, want, "{what}: the temporary file while written");
+        assert_eq!(mode(&f), want, "{what}: the saved file");
+        assert_eq!(std::fs::read(&f).unwrap(), b"after", "{what}");
+    }
+    // A new file in another group than the old one (the owner is the same) keeps the owner's and
+    // everyone's bits but not the old group's: members of its group never read what only the old
+    // group could. The rows: mode before, and whether the new file is in the old file's group.
+    let rows = [(0o640, true, 0o640), (0o640, false, 0o600), (0o664, false, 0o604), (0o4755, false, 0o4705), (0o070, false, 0o000), (0o600, false, 0o600)];
+    for (before, same_group, want) in rows {
+        assert_eq!(crate::config::carried_mode(before, same_group), want, "{before:o}, same group: {same_group}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 struct AutosaveTestStore {
     config: DirConfig,
     fail_next: std::sync::atomic::AtomicBool,
@@ -1223,6 +1599,17 @@ fn open_recent_increment_and_revert() {
     s.execute("file.openRecent", json!({"index": 2})).unwrap();
     assert!(s.path.as_deref().unwrap().ends_with("A.ecproj"));
     assert!(s.prefs.recent_projects[0].ends_with("A.ecproj"));
+    // A name held by a link is taken, whatever the link leads to: Increment and Save writes
+    // through links, so it never picks one (a link to nothing, to a folder).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(d.join("nothing.ecproj"), d.join("A 4.ecproj")).unwrap();
+        std::os::unix::fs::symlink(&d, d.join("A 5.ecproj")).unwrap();
+        let r = s.execute("file.incrementAndSave", json!({})).unwrap();
+        assert!(r["path"].as_str().unwrap().ends_with("A 6.ecproj"), "{r}");
+        assert!(std::fs::symlink_metadata(d.join("A 4.ecproj")).unwrap().file_type().is_symlink());
+        assert!(!d.join("nothing.ecproj").exists());
+    }
     s.execute("file.clearRecent", json!({})).unwrap();
     assert!(!s.is_enabled("file.openRecent"));
     assert_eq!(std::path::PathBuf::from(autosave::increment_path("/x/Intro 9.ecproj", |_| false)), std::path::PathBuf::from("/x/Intro 10.ecproj"));
