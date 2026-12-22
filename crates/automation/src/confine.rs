@@ -129,6 +129,12 @@ const REFUSED: &[&str] = &[
     // Hands the footage file to the platform's default application.
     "edit.editOriginal",
     "file.autoSave",
+    // Download, install and remove models in the host's models folder, which is no grant of this
+    // client's (installing from a granted file is listed in `READS`).
+    "face.model.download",
+    "face.model.remove",
+    "roto.model.download",
+    "roto.model.remove",
     // The Plug-in Library downloads code, installs it to load at start-up and reads `file://` catalogs.
     "library.refresh",
     "library.install",
@@ -455,6 +461,10 @@ impl Confinement {
                     | "file.replaceFootage"
                     | "file.reloadFootage"
                     | "footage.reloadChanged"
+                    // Read the files the project names (footage, images) into what they write.
+                    | "essential.exportTemplate"
+                    | "file.exportLottie"
+                    | "file.collectFiles"
             )
         {
             return Err(needs_headless(id));
@@ -493,6 +503,10 @@ impl Confinement {
                 }
                 let named = keys_of(READS, inner).or_else(|| keys_of(WRITES, inner)).unwrap_or(&[]);
                 let mixed = keys_of(MIXED_WRITES, inner).unwrap_or(&[]);
+                // Which settings change is decided by a reference's value, so none may be one.
+                if inner == "prefs.set" && any_reference(&inner_params) {
+                    return Err(Error::BadArgs("`prefs.set` in a batch: its key and values can't be `$N` references while file access is confined".into()));
+                }
                 // A step's `$N` reference is resolved only as the batch runs: never for a file.
                 if named.iter().chain(mixed).filter_map(|k| inner_params.get(*k)).any(has_reference) {
                     return Err(Error::BadArgs(format!("`{inner}` in a batch: file paths can't be `$N` references while file access is confined")));
@@ -564,6 +578,28 @@ impl Confinement {
         absolute_strings(params, &named, &mut other);
         for s in other {
             self.check(&s, access)?;
+        }
+        // Without `path` the Media Browser lists the folder it last showed, which the agent did
+        // not give.
+        if matches!(id, "mediaBrowser.list" | "mediaBrowser.go") && !given {
+            return Err(Error::BadArgs(format!("`{id}`: give `path` while file access is confined")));
+        }
+        // A setting that names a folder or file (Project Templates, the disk cache) is a path the
+        // app uses later, relative or not: it must name a place inside the write roots.
+        if id == "prefs.set" {
+            let pairs: Vec<(&str, &Value)> = match (params.get("key").and_then(Value::as_str), params.get("value")) {
+                (Some(k), Some(v)) => vec![(k, v)],
+                _ => vec![],
+            }
+            .into_iter()
+            .chain(params.get("values").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
+            .collect();
+            for (key, value) in pairs {
+                let lower = key.to_ascii_lowercase();
+                if let Some(path) = value.as_str().filter(|p| !p.is_empty() && ["path", "folder", "dir"].iter().any(|w| lower.contains(w))) {
+                    self.check(path, Access::Write)?;
+                }
+            }
         }
         // An entry of a recent list by index is a path the agent didn't give.
         if (id == "file.importRecent" && !gave_a_file) || (matches!(id, "file.openRecent" | "anim.applyRecentPreset") && !given) {
@@ -1190,6 +1226,16 @@ fn keys_of(table: &[(&str, &'static [&'static str])], id: &str) -> Option<&'stat
     table.iter().find(|(c, _)| *c == id).map(|(_, k)| *k)
 }
 
+/// Whether `v` holds a `$N` reference anywhere, in an object's values too.
+fn any_reference(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.starts_with('$'),
+        Value::Array(a) => a.iter().any(any_reference),
+        Value::Object(m) => m.values().any(any_reference),
+        _ => false,
+    }
+}
+
 fn has_reference(v: &Value) -> bool {
     match v {
         Value::String(s) => s.starts_with('$'),
@@ -1537,6 +1583,40 @@ mod tests {
         assert!(c.check_command("templates.create", &create(p(&write, "new.ecproj"))).is_ok());
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": "[compName]_proxy"})).is_ok(), "a template name");
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": p(&outside, "proxy.mov")})).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn paths_a_command_leaves_out_or_reads_through_the_app_need_a_grant() {
+        let base = std::env::temp_dir().join(format!("ec-confine-derived-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, write) = (base.join("in"), base.join("out"));
+        for d in [&read, &write] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let p = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+        let ok = |id: &str, params: serde_json::Value| c.check_command(id, &params).is_ok();
+        // The Media Browser lists the folder it was shown last unless told one.
+        assert!(!ok("mediaBrowser.list", serde_json::json!({})));
+        assert!(ok("mediaBrowser.list", serde_json::json!({"path": p(&read, "")})));
+        // Settings that name a folder or file are checked even when relative.
+        assert!(!ok("prefs.set", serde_json::json!({"key": "project.templatePath", "value": "../x"})));
+        assert!(!ok("prefs.set", serde_json::json!({"values": {"disk.diskCacheFolder": "cache"}})));
+        assert!(ok("prefs.set", serde_json::json!({"key": "project.templatePath", "value": p(&write, "t")})));
+        // Models are the host's, not a grant's.
+        for id in ["face.model.download", "face.model.remove", "roto.model.download", "roto.model.remove"] {
+            assert!(!ok(id, serde_json::json!({"id": "m"})), "{id}");
+        }
+        // A batch can't choose a setting by a reference.
+        let steps = serde_json::json!({"steps": [{"command": "prefs.set", "params": {"key": "$0.key", "value": true}}]});
+        assert!(c.check_command("engine.batch", &steps).is_err());
+        // Over the bridge the app reads what these name, not this client's roots.
+        for id in ["essential.exportTemplate", "file.exportLottie", "file.collectFiles"] {
+            let params = serde_json::json!({"path": p(&write, "x"), "folder": p(&write, "x")});
+            assert!(c.check_command_for_target(id, &params, true).is_err(), "{id}");
+            assert!(c.check_command_for_target(id, &params, false).is_ok(), "{id} headless");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
