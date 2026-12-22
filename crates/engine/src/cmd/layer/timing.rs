@@ -472,7 +472,7 @@ fn expression_warnings((name, comp): (&str, &effectcraft_project::Comp), layer: 
 /// `layer` anyway) loses when the `added` layers replace `layer` there.
 fn reference_warning(comp: &effectcraft_project::Comp, layer: &Layer, added: usize, named: bool, calls: &[LayerArg]) -> Option<String> {
     let index = comp.layers.iter().position(|l| l.id == layer.id).map_or(0, |i| i.saturating_add(1));
-    if named || calls.contains(&LayerArg::Name(&layer.name)) || calls.contains(&LayerArg::Index(index)) {
+    if named || calls.contains(&LayerArg::Name(layer.name.clone())) || calls.contains(&LayerArg::Index(index)) {
         return Some(format!("has an expression that refers to “{}” (it will no longer find it)", layer.name));
     }
     if added != 1 && calls.iter().any(|a| matches!(a, LayerArg::Index(n) if *n > index)) {
@@ -494,7 +494,7 @@ fn inner_expression_warnings(nested: &effectcraft_project::Comp, after: &effectc
     for l in nested.layers.iter() {
         l.props.walk("", &mut |_, p| {
             let args = p.expr.as_ref().map(|e| layer_args(&e.text, None)).unwrap_or_default();
-            for (old, new) in renamed.iter().filter(|(old, _)| args.contains(&LayerArg::Name(old))) {
+            for (old, new) in renamed.iter().filter(|(old, _)| args.contains(&LayerArg::Name(old.to_string()))) {
                 out.push(format!("layer “{}” {} has an expression that refers to “{old}”, which is named “{new}” here", l.name, p.name));
             }
             // (A computed value can also come from the number of layers.)
@@ -512,23 +512,25 @@ fn name_of(proj: &effectcraft_project::Project, id: effectcraft_project::ItemId)
 }
 
 /// An expression of another comp and what it calls `layer(…)` of the comp being changed with.
-struct Outside<'a> {
+struct Outside {
     /// `layer “B” in “Inner” Opacity`.
     place: String,
-    calls: Vec<LayerArg<'a>>,
+    calls: Vec<LayerArg>,
 }
 
 /// The expressions of the project's other comps that can read a layer of comp `cid`
 /// (`comp("Main").layer("Pre")`): unpacking keeps those comps, pre-comps included. A call on a comp
 /// that only shows as it runs counts. Detection is by text, as in [`expression_warnings`].
-fn outside_expressions(proj: &effectcraft_project::Project, cid: effectcraft_project::ItemId) -> Vec<Outside<'_>> {
+fn outside_expressions(proj: &effectcraft_project::Project, cid: effectcraft_project::ItemId) -> Vec<Outside> {
     let mut out = vec![];
     for (id, comp) in proj.comps().filter(|(id, _)| **id != cid) {
         for l in comp.layers.iter() {
             l.props.walk("", &mut |_, p| {
                 let calls = p.expr.as_ref().map(|e| layer_calls(&e.text)).unwrap_or_default().into_iter();
-                let calls: Vec<_> =
-                    calls.filter(|(on, _)| matches!(on, On::Comp(name) if name.is_none_or(|n| n == name_of(proj, cid)))).map(|(_, arg)| arg).collect();
+                let calls: Vec<_> = calls
+                    .filter(|(on, _)| matches!(on, On::Comp(name) if name.as_deref().is_none_or(|n| n == name_of(proj, cid))))
+                    .map(|(_, arg)| arg)
+                    .collect();
                 if !calls.is_empty() {
                     out.push(Outside { place: format!("layer “{}” in “{}” {}", l.name, name_of(proj, *id), p.name), calls });
                 }
@@ -540,26 +542,26 @@ fn outside_expressions(proj: &effectcraft_project::Project, cid: effectcraft_pro
 
 /// What an expression's `layer(…)` names a layer by.
 #[derive(PartialEq)]
-enum LayerArg<'a> {
+enum LayerArg {
     Index(usize),
-    Name(&'a str),
+    Name(String),
     /// Anything worked out as it runs: `layer(index + 1)`, `layer("A" + n)`.
     Computed,
 }
 
 /// The composition an expression's `layer(…)` is called on.
 #[derive(PartialEq)]
-enum On<'a> {
+enum On {
     /// The expression's own: `layer(…)`, `thisComp.layer(…)`.
     Own,
     /// `comp("Name")`; without a name one that only shows as it runs (`comp(n)`, a variable).
-    Comp(Option<&'a str>),
+    Comp(Option<String>),
 }
 
 /// What expression `text` calls `layer(…)` with on its own comp, also when it says its name
 /// (`own`), or on one that only shows as it runs.
-fn layer_args<'a>(text: &'a str, own: Option<&str>) -> Vec<LayerArg<'a>> {
-    layer_calls(text).into_iter().filter(|(on, _)| !matches!(on, On::Comp(Some(name)) if own != Some(*name))).map(|(_, arg)| arg).collect()
+fn layer_args(text: &str, own: Option<&str>) -> Vec<LayerArg> {
+    layer_calls(text).into_iter().filter(|(on, _)| !matches!(on, On::Comp(Some(name)) if own != Some(name.as_str()))).map(|(_, arg)| arg).collect()
 }
 
 /// Whether `text` ends with the variable or function `word`, not with a longer name or a member.
@@ -567,35 +569,78 @@ fn ends_in_word(text: &str, word: &str) -> bool {
     text.strip_suffix(word).is_some_and(|b| !b.trim_end().ends_with('.') && !b.ends_with(|c: char| c.is_alphanumeric() || "_$".contains(c)))
 }
 
-/// Each `layer(…)` call of expression `text` (spaces allowed), with what it is called on.
-fn layer_calls(text: &str) -> Vec<(On<'_>, LayerArg<'_>)> {
-    text.match_indices("layer")
-        .filter_map(|(at, word)| {
-            let (before, after) = (text.get(..at).unwrap_or(""), text.get(at + word.len()..).unwrap_or(""));
-            // `thisComp["layer"](…)` is the same call.
-            let member = ['"', '\'']
-                .into_iter()
-                .find_map(|q| Some((before.strip_suffix(q)?.trim_end().strip_suffix('[')?, after.strip_prefix(q)?.trim_start().strip_prefix(']')?)));
-            let owner = member.map(|(owner, _)| owner).or_else(|| before.trim_end().strip_suffix('.')).map(str::trim_end);
-            let rest = member.map_or(after, |(_, rest)| rest).trim_start().strip_prefix('(')?.trim_start();
-            let on = match owner {
-                Some(owner) if ends_in_word(owner, "thisComp") => On::Own,
-                Some(owner) => On::Comp(called_comp(owner)),
-                // Another word's end (`player(…)`) is no such call.
-                None if before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') => return None,
-                None => On::Own,
-            };
-            let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');
-            if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                let name = rest.get(1..).unwrap_or("").split(quote).next().unwrap_or("");
-                let plain = !name.contains('\\') && ends(name.len() + 2);
-                return Some((on, if plain { LayerArg::Name(name) } else { LayerArg::Computed }));
+/// `text` without its comments, and where its quoted strings are in that. A template counts as
+/// code, since one can hold some.
+fn without_comments(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let (mut code, mut strings, mut rest) = (String::new(), vec![], text);
+    while let Some(c) = rest.chars().next() {
+        let comment = match rest.get(..2) {
+            Some("//") => Some(rest.find('\n').unwrap_or(rest.len())),
+            Some("/*") => Some(rest.get(2..).and_then(|r| r.find("*/")).map_or(rest.len(), |end| end + 4)),
+            _ => None,
+        };
+        let len = comment.unwrap_or_else(|| if matches!(c, '"' | '\'' | '`') { literal_len(rest, c) } else { c.len_utf8() });
+        if comment.is_some() {
+            code.push(' ');
+        } else {
+            if matches!(c, '"' | '\'') {
+                strings.push(code.len()..code.len() + len);
             }
-            let digits = rest.chars().take_while(char::is_ascii_digit).count();
-            let index = rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits));
-            Some((on, index.map_or(LayerArg::Computed, LayerArg::Index)))
-        })
-        .collect()
+            code.push_str(rest.get(..len).unwrap_or(""));
+        }
+        rest = rest.get(len..).unwrap_or("");
+    }
+    (code, strings)
+}
+
+/// How long the string or template is that `text` starts with, quotes included.
+fn literal_len(text: &str, quote: char) -> usize {
+    let mut escaped = false;
+    for (at, c) in text.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            c if c == quote => return at + 1,
+            '\n' if quote != '`' => return at,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Each `layer(…)` call of expression `text` (spaces and comments allowed, none in a string), with
+/// what it is called on.
+fn layer_calls(text: &str) -> Vec<(On, LayerArg)> {
+    let (code, strings) = without_comments(text);
+    let call = |at: usize| {
+        let end = at + "layer".len();
+        let (owner, rest) = match strings.iter().find(|r| r.contains(&at)) {
+            // `thisComp["layer"](…)` is the same call; anything else in a string is only text.
+            Some(r) if r.start + 1 == at && r.end == end + 1 => {
+                (Some(code.get(..r.start)?.trim_end().strip_suffix('[')?), code.get(r.end..)?.trim_start().strip_prefix(']')?)
+            }
+            Some(_) => return None,
+            None => (code.get(..at)?.trim_end().strip_suffix('.'), code.get(end..)?),
+        };
+        let rest = rest.trim_start().strip_prefix('(')?.trim_start();
+        let on = match owner.map(str::trim_end) {
+            Some(owner) if ends_in_word(owner, "thisComp") => On::Own,
+            Some(owner) => On::Comp(called_comp(owner).map(str::to_string)),
+            // Another word's end (`player(…)`) is no such call.
+            None if code.get(..at)?.ends_with(|c: char| c.is_alphanumeric() || c == '_') => return None,
+            None => On::Own,
+        };
+        let ends = |len: usize| rest.get(len..).unwrap_or("").trim_start().starts_with(')');
+        if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let name = rest.get(1..).unwrap_or("").split(quote).next().unwrap_or("");
+            let plain = !name.contains('\\') && ends(name.len() + 2);
+            return Some((on, if plain { LayerArg::Name(name.to_string()) } else { LayerArg::Computed }));
+        }
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let index = rest.get(..digits).and_then(|d| d.parse().ok()).filter(|_| ends(digits));
+        Some((on, index.map_or(LayerArg::Computed, LayerArg::Index)))
+    };
+    code.match_indices("layer").filter_map(|(at, _)| call(at)).collect()
 }
 
 /// The name in `comp("Name")` at the end of `owner`.

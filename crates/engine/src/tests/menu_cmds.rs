@@ -2971,7 +2971,12 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         s.execute("layer.unprecompose", json!({"layers": layers, "dryRun": true})).unwrap()["warnings"].as_array().unwrap().clone()
     };
     let by_name = "thisComp.layer(\"A\").transform.opacity";
-    for text in [by_name, "thisComp .layer (\"A\").transform.opacity", "thisComp[ 'layer' ](\"A\").transform.opacity"] {
+    for text in [
+        by_name,
+        "thisComp .layer (\"A\").transform.opacity",
+        "thisComp[ 'layer' ](\"A\").transform.opacity",
+        "thisComp // \"\n.layer /* ( */ ( \"A\" /* ) */ )",
+    ] {
         // Alone it keeps its names.
         let (mut s, pre) = scene(text);
         assert_eq!(warnings(&mut s, &[pre]), Vec::<serde_json::Value>::new());
@@ -3012,6 +3017,7 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
         ("comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
         ("comp('Main') .layer(1)", "refers to “Other”"),
         ("comp('Main')[\"layer\"](1)", "refers to “Other”"),
+        ("'it\\'s'; `don't ${comp(\"Main\").layer(\"Other\")}`; comp(\"Main\").layer(\"Other\")", "refers to “Other”"),
         ("comp(\"Main\").layer(2)", "the layers below “Other” are renumbered"),
         ("comp(\"Main\").layer(1 + 0)", "picks a layer by a computed value"),
         ("var c = comp(\"Main\"); c.layer(1)", "refers to “Other”"),
@@ -3047,8 +3053,17 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "thisComp.layer(4 - index).index"})).unwrap();
     let w = warnings(&mut s, &[one]);
     assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “A” Opacity picks a layer by a computed value"), "{w:?}");
-    let (mut s, pre, other) = with_other("comp(\"Plain\").layer(\"Other\").transform.opacity");
-    assert_eq!(warnings(&mut s, &[pre, other]), Vec::<serde_json::Value>::new(), "another composition's “Other”");
+    for text in [
+        // Another composition's “Other”.
+        "comp(\"Plain\").layer(\"Other\").transform.opacity",
+        // Only text.
+        "'comp(\"Main\").layer(\"Other\")'.length",
+        "100 // comp(\"Main\").layer(\"Other\")",
+        "/*/ comp(\"Main\").layer(\"Other\") */ 100",
+    ] {
+        let (mut s, pre, other) = with_other(text);
+        assert_eq!(warnings(&mut s, &[pre, other]), Vec::<serde_json::Value>::new(), "{text}");
+    }
     // The same name in the composition the pre-comp layer shows is another matter: it stays there.
     let (mut s, pre) = scene("comp(\"Inner\").layer(\"A\").transform.opacity + comp(\"Inner\").layer(1).transform.opacity");
     s.execute("edit.duplicate", json!({"layers": [pre]})).unwrap();
