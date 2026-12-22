@@ -2528,6 +2528,8 @@ fn a_compound_assignment_takes_its_whole_right_side() {
     assert_close!(f.num("var await = 2, x = 1; false ? async () => 0 : x += await\nx", 0.0), 3.0);
     let nested = "var r; async function g() { function f() { var await = 2, x = 1; x += await\nx; return x; } r = f(); } g(); r";
     assert_close!(f.num(nested, 0.0), 3.0);
+    assert_close!(f.num(&nested.replace("function f() {", "var o = { m()\n{").replace("return x; }", "return x; } }; var f = o.m;"), 0.0), 3.0);
+    assert_close!(f.num("var o = { async if() { var x = 1; x += await\nPromise.resolve(2); return x; } }; 7", 0.0), 7.0);
     for rhs in ["async function(){}\n+2", "async function*(){}\n+2", "()=>{}\n+2", "()=>{}\n(2)"] {
         assert_close!(f.num(&format!("var x = 1; x *= {rhs};7"), 0.0), 7.0);
     }

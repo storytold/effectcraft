@@ -327,7 +327,7 @@ fn build(toks: Vec<Tok>) -> Vec<Item> {
 /// The bracket tree of a script, with each `let` and `await` that is a name there marked as one.
 fn tree(toks: Vec<Tok>) -> Vec<Item> {
     let mut items = build(toks);
-    mark_names(&mut items, false);
+    mark_names(&mut items, false, Inside::Statements);
     items
 }
 
@@ -351,45 +351,85 @@ fn arrow_is_async(items: &[Item], i: usize) -> bool {
     i.checked_sub(2).is_some_and(|k| is_async_modifier(items, k))
 }
 
-/// Whether the function whose body is the `{ … }` at `i` is async; `None` when it is no function's.
-fn body_is_async(items: &[Item], i: usize) -> Option<bool> {
-    let word = |k: usize, words: &[&str]| items[k].tok().is_some_and(|t| t.is_kw(words));
-    let mut k = i.checked_sub(1)?;
-    if items[k].is("=>") {
-        return Some(arrow_is_async(items, k));
+/// What a bracket holds, as far as a name's meaning needs it.
+#[derive(Clone, Copy, PartialEq)]
+enum Inside {
+    /// `( … )` or `[ … ]`.
+    Brackets,
+    /// A block, a function's body or the whole script.
+    Statements,
+    /// An object literal or a class body: a `{ … }` after a `( … )` is a method's.
+    Members,
+}
+
+/// What the bracket at `i` holds, itself in an `inside`; `class_body` is where the next class's
+/// `{ … }` is.
+fn holds(items: &[Item], i: usize, inside: Inside, class_body: Option<usize>) -> Inside {
+    if items[i].group() != Some("{") {
+        return Inside::Brackets;
     }
-    if items[k].group() != Some("(") {
-        return None;
+    let object = match i.checked_sub(1).map(|k| (k, &items[k])) {
+        None => inside == Inside::Brackets,
+        Some((_, Item::Group { .. })) => false,
+        Some((k, Item::Tok(t))) => match t.kind {
+            Kind::Punct if t.is(":") => inside == Inside::Members || ends_a_conditional(items, k),
+            Kind::Punct => !matches!(t.text.as_str(), ";" | "=>" | "++" | "--"),
+            _ => t.is_kw(PREFIX_KW) || t.is_kw(&["return", "throw", "yield", "case", "in", "instanceof", "of", "extends"]),
+        },
+    };
+    if object || class_body == Some(i) { Inside::Members } else { Inside::Statements }
+}
+
+/// Is the `:` at `colon` a conditional's?
+fn ends_a_conditional(items: &[Item], colon: usize) -> bool {
+    let mut colons = 0usize;
+    for it in items[..colon].iter().rev() {
+        if it.is(";") {
+            return false;
+        } else if it.is(":") {
+            colons += 1;
+        } else if it.is("?") {
+            let Some(rest) = colons.checked_sub(1) else { return true };
+            colons = rest;
+        }
     }
-    k = k.checked_sub(1)?;
-    let for_await = word(k, &["await"]) && k.checked_sub(1).is_some_and(|f| word(f, &["for"]));
-    if for_await || word(k, HEADER_KW) {
+    false
+}
+
+/// Whether the function whose body is the `{ … }` at `i`, in an `inside`, is async; `None` when it
+/// is no function's.
+fn body_is_async(items: &[Item], i: usize, inside: Inside) -> Option<bool> {
+    let before = i.checked_sub(1)?;
+    if items[before].is("=>") {
+        return Some(arrow_is_async(items, before));
+    }
+    if items[before].group() != Some("(") {
         return None;
     }
     // Backwards from the `(`: a name or a key, `#` or `*`, `function`, `async`.
-    let mut at = Some(k);
-    if !word(k, &["function"]) && !items[k].is("*") {
-        at = k.checked_sub(1);
+    let is_function_at = |k: &usize| is_function(&items[*k]);
+    let mut at = before.checked_sub(1);
+    if at.is_some_and(|k| !items[k].is("*") && (inside == Inside::Members || !is_function(&items[k]))) {
+        at = at?.checked_sub(1);
     }
     while let Some(sign) = at.filter(|k| items[*k].is("#") || items[*k].is("*")) {
         at = sign.checked_sub(1);
     }
-    let function = at.is_some_and(|k| word(k, &["function"]));
-    if function {
-        at = at?.checked_sub(1);
+    let function = at.filter(is_function_at);
+    if function.is_none() && inside != Inside::Members {
+        return None;
     }
-    let is_async = at.is_some_and(|k| is_async_modifier(items, k));
-    // Known limit: `f()` and a block on the next line look like a method whose `{` is on the next
-    // line, so such a method counts as part of the function around it.
-    (function || is_async || !items[i].nl()).then_some(is_async)
+    let modifier = if function.is_some() { at?.checked_sub(1) } else { at };
+    Some(modifier.is_some_and(|k| is_async_modifier(items, k)))
 }
 
 /// Mark each `let` in `items` that declares nothing, and each `await` outside async functions, as a
 /// name. `in_async`: the function around `items` is async.
-fn mark_names(items: &mut [Item], in_async: bool) {
+fn mark_names(items: &mut [Item], in_async: bool, inside: Inside) {
     // The arrow functions item `i` is in the expression of (`async () => await f()`): whether each
     // is async, and its open `? :`.
     let mut arrows: Vec<(bool, usize)> = Vec::new();
+    let mut class_body = None;
     for i in 0..items.len() {
         if items[i].is(";") || items[i].is(",") || starts_new_line_statement(items, i) {
             arrows.clear();
@@ -404,14 +444,18 @@ fn mark_names(items: &mut [Item], in_async: bool) {
         {
             *conditionals += 1;
         }
+        if is_class(items, i) && !names_a_member(items, i) {
+            class_body = class_end(items, i).checked_sub(1);
+        }
         let within = arrows.last().map_or(in_async, |(is_async, _)| *is_async);
         if items[i].is("=>") {
             arrows.push((arrow_is_async(items, i), 0));
         }
-        let body = body_is_async(items, i).unwrap_or(within);
+        let held = holds(items, i, inside, class_body);
+        let body = body_is_async(items, i, inside).unwrap_or(within);
         let let_name = let_is_a_name(items, i);
         match &mut items[i] {
-            Item::Group { open, inner, .. } => mark_names(inner, if open.text == "{" { body } else { within }),
+            Item::Group { open, inner, .. } => mark_names(inner, if open.text == "{" { body } else { within }, held),
             Item::Tok(t) => t.is_name = (!within && t.text == "await") || (let_name && t.text == "let"),
         }
     }
@@ -558,23 +602,27 @@ fn is_class(items: &[Item], i: usize) -> bool {
         && items.get(i + 1).is_some_and(|x| x.group() == Some("{") || x.tok().is_some_and(|t| t.kind == Kind::Ident))
 }
 
-/// `class [name] [extends …] { body }` from the `class` keyword at `i`, as one atom. What it
-/// extends may have a body of its own (`class extends class {} {}`).
+/// `class [name] [extends …] { body }` from the `class` keyword at `i`, as one atom.
 fn class_atom(items: &[Item], i: usize) -> (Piece, usize) {
+    let end = class_end(items, i);
     let mut p = raw(&items[i]);
+    items[i + 1..end].iter().for_each(|it| push(&mut p, it));
+    (p, end)
+}
+
+/// Where the class whose `class` keyword is at `i` ends, after its body. What it extends may have a
+/// body of its own (`class extends class {} {}`).
+fn class_end(items: &[Item], i: usize) -> usize {
     let (mut j, mut bodies) = (i + 1, 1usize);
-    while bodies > 0
-        && let Some(it) = items.get(j)
-    {
+    while bodies > 0 && j < items.len() {
         if is_body(items, j) {
             bodies -= 1;
         } else if starts_body(items, j) {
             bodies += 1;
         }
-        push(&mut p, it);
         j += 1;
     }
-    (p, j)
+    j
 }
 
 /// Is the item at `j` a `{ … }` that can be a function's or class's body, and not the object a
@@ -1359,6 +1407,10 @@ mod tests {
             "class C { async #m() {",
             "class C { static async *#m() {",
             "o = { async [k]() {",
+            "o = { async if() {",
+            "f({ async m()\n{",
+            "async function g() { if (a)\n{",
+            "async function g() { o = c ? {} : 1; l: {",
         ] {
             assert_eq!(n(&rewrite(&format!("{head} x += await\nf() }}"))), n(&format!("{head} x = __add(x, (await\nf())) }}")), "{head}");
         }
@@ -1368,6 +1420,15 @@ mod tests {
             "async function g() { h = () => {",
             "async function g() { o = { m() {",
             "async function g() { o = { get m() {",
+            "async function g() { o = { m()\n{",
+            "async function g() { o = { while() {",
+            "async function g() { o = { k: { m()\n{",
+            "async function g() { o = c ? 1 : { m()\n{",
+            "async function g() { return { m()\n{",
+            "async function g() { f([{ m()\n{",
+            "async function g() { class C { m()\n{",
+            "async function g() { class C extends f({}) { static m()\n{",
+            "async function g() { o = { function() {",
             "o = { async() {",
             "o = { m: async => {",
             "function async() {",
