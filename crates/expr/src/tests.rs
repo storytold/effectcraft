@@ -375,6 +375,9 @@ fn array_maths_works_after_a_template_with_a_regex_after_a_block() {
         "(()=>{ function f() {} /[/*]/; })()",
         "(()=>{ class A {} /[/*]/; })()",
         "(()=>{ if(1){} /[/*]/; })()",
+        "(()=>{ var o = {class: 'a'}; if (1) {} /[//]/.test(''); })()",
+        "(()=>{ class A { function = 1 } if (1) {} /[//]/.test(''); })()",
+        "(()=>{ class A { static class = 2 } if (1) {} /[//]/.test(''); })()",
     ] {
         assert_close!(f.num(&format!("`${{{code}}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
         // Its own write of a locked name is found too.

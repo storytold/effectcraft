@@ -1846,6 +1846,13 @@ mod tests {
             "(() => { var o = {function: 1}; try {} catch (e) {} /[//]/; })()",
             "(() => { var o = {class: 1, function: 2}; { } /[//]/; })()",
             "(() => { var o = {\n class: 1,\n function : 2 }; if (a) {} else {} /[//]/; })()",
+            // So does a class's field, which `=`, `;`, `}` or a line break follows.
+            "(() => { class A { function = 1 } if (a) {} /[//]/; })()",
+            "(() => { class A { static class = 2 } if (a) {} /[//]/; })()",
+            "(() => { class A { function; class } try {} catch (e) {} /[//]/; })()",
+            "(() => { class A { function = 1; static class = 2; } { } /[//]/; })()",
+            "(() => { class A { function = 1\n class = 2\n static function = 3 } if (a) {} /[//]/; })()",
+            "(() => { class A { function\n } if (a) {} /[//]/; })()",
             "(() => { function f(a = {}) { if (a) {} /}/ } /[//]/; })()",
             "(() => { x\nfunction* f() {} /[//]/; })()",
             "(() => { async function f() {} /[//]/; })()",
