@@ -110,7 +110,7 @@ impl PuppetSource<'_> {
 
 /// The Puppet effect of `lid` the tools work on: the one selected, or holding a selected pin or
 /// property, else the layer's first.
-fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
+pub fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
     let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
     let selected =
         |g: &&PropGroup| s.state.selected_props.iter().any(|(l, u)| *l == lid && (g.uid == *u || g.find_group(*u).is_some() || g.find(*u).is_some()));

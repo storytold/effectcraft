@@ -10,7 +10,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn app() -> EffectcraftApp {
@@ -3037,8 +3037,11 @@ fn show_pins_hides_the_puppet_pins_and_hidden_pins_are_not_edited() {
     let all = drawn_pins(&h);
     let at = rect(&h, &format!("viewer.puppetPin.{}", all[0])).center();
     let toggle = rect(&h, "header.puppet.showPins").center();
+    let checked = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(egui::Role::CheckBox, "Show Pins").accesskit_node().toggled();
+    assert_eq!(checked(&h), Some(egui::accesskit::Toggled::True), "named, with its state, for a screen reader");
     click(&mut h, toggle);
     h.run_steps(2);
+    assert_eq!(checked(&h), Some(egui::accesskit::Toggled::False));
     assert!(drawn_pins(&h).is_empty(), "hidden");
     let revision = h.state().session.revision;
     click(&mut h, at);
@@ -3087,6 +3090,94 @@ fn every_puppet_effect_shows_its_pins_and_a_clicked_pin_picks_its_effect() {
     assert_eq!(pin_count(&h, id), before, "dragged, not placed");
     let added = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [20, 60]})).unwrap()["pin"].as_u64().unwrap();
     assert!(puppets(&h)[1].find_group(added).is_some(), "the next pin joins the clicked pin's effect");
+}
+
+/// Hiding the pins during a drag (`puppet.mesh` from a script or agent) ends it: the hidden pin
+/// neither follows the pointer nor is recorded on release.
+#[test]
+fn hiding_the_pins_ends_a_puppet_drag_or_recording() {
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::COMMAND] {
+        let (mut h, id, _) = puppet_harness();
+        h.state_mut().ui.tool = Tool::Puppet;
+        h.run_steps(2);
+        let pin = drawn_pins(&h)[0];
+        let time = h.state().session.time();
+        let keys = pin_keys(&h, id, pin);
+        let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for i in 1..=4 {
+            h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+            h.step();
+        }
+        h.state_mut().session.execute("puppet.mesh", json!({"showPins": false})).unwrap();
+        let held = puppet_pins(&mut h, id);
+        let end = at + vec2(60.0, 30.0);
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run_steps(2);
+        assert_eq!(puppet_pins(&mut h, id), held, "{modifiers:?}: the hidden pin stays");
+        assert_eq!(pin_keys(&h, id, pin), keys, "{modifiers:?}: nothing recorded");
+        assert_eq!(h.state().session.time(), time, "{modifiers:?}: a dropped recording leaves the current time");
+        assert!(h.state().ui.status.contains("Show Pins"), "{modifiers:?}: says why: {}", h.state().ui.status);
+    }
+}
+
+/// With several Puppet effects a press is judged by the mesh of the one it edits. Where only
+/// another effect's mesh reaches, off the art, there is nothing to pin: a drag is a marquee, as on
+/// any empty part of the comp (#2865).
+#[test]
+fn a_drag_from_another_puppet_effects_mesh_is_a_marquee() {
+    let (mut h, id, _) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    let right_pin = {
+        let mut pins = drawn_pins(&h);
+        pins.sort_by(|a, b| rect(&h, &format!("viewer.puppetPin.{a}")).min.x.total_cmp(&rect(&h, &format!("viewer.puppetPin.{b}")).min.x));
+        pins[2]
+    };
+    let s = &mut h.state_mut().session;
+    s.execute("effect.apply", json!({"layer": id, "effect": "ec.distort.puppet"})).unwrap();
+    let fx: Vec<u64> = {
+        let c = s.active_comp().unwrap();
+        c.layer(LayerId(id)).unwrap().effects().unwrap().groups().filter(|g| effectcraft_engine::effects::puppet::is_puppet(g)).map(|g| g.uid).collect()
+    };
+    // The second effect gets its own mesh, stretched right past the Box; the first is worked on.
+    s.state.selected_props = vec![(LayerId(id), fx[1])];
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 40]})).unwrap();
+    let far = s.execute("puppet.addPin", json!({"layer": id, "position": [70, 40]})).unwrap()["pin"].clone();
+    s.execute("puppet.movePin", json!({"layer": id, "pin": far, "position": [160, 40]})).unwrap();
+    s.state.selected_props = vec![(LayerId(id), fx[0])];
+    h.run_steps(5);
+    let before = pin_count(&h, id);
+    let stretched = rect(&h, &format!("viewer.puppetPin.{far}")).center();
+    let right = rect(&h, &format!("viewer.puppetPin.{right_pin}")).center();
+    let from = stretched - vec2(30.0, 5.0);
+    assert!(from.x > right.x + 20.0, "off the Box: {from:?}");
+    drag(&mut h, from, right + vec2(-10.0, 10.0));
+    assert_eq!(pin_count(&h, id), before);
+    assert_eq!(h.state().session.state.selected_props, [(LayerId(id), right_pin)], "the box selects the pin inside it");
+}
+
+/// A recording takes the selected pins from the project: one of an effect whose overlay is not
+/// drawn yet is recorded with the rest.
+#[test]
+fn a_puppet_recording_takes_every_selected_pin_of_the_layer() {
+    let (mut h, id, _) = puppet_harness();
+    let s = &mut h.state_mut().session;
+    s.execute("effect.apply", json!({"layer": id, "effect": "ec.distort.puppet"})).unwrap();
+    let c = s.active_comp().unwrap();
+    let fx = c.layer(LayerId(id)).unwrap().effects().unwrap().groups().filter(|g| effectcraft_engine::effects::puppet::is_puppet(g)).last().unwrap().uid;
+    s.state.selected_props = vec![(LayerId(id), fx)];
+    let other = s.execute("puppet.addPin", json!({"layer": id, "position": [40, 15]})).unwrap()["pin"].as_u64().unwrap();
+    let app = h.state();
+    let layer = app.session.active_comp().unwrap().layer(LayerId(id)).unwrap();
+    let first = drawn_pins(&h)[0];
+    let selected = [(LayerId(id), first), (LayerId(id), other), (LayerId(id), fx), (LayerId(id + 1000), other)];
+    assert_eq!(effectcraft_ui_egui::panels::puppet_tool::recorded_with(layer, first, &selected), [other], "pins of this layer only");
+    assert!(effectcraft_ui_egui::panels::puppet_tool::recorded_with(layer, first, &selected[1..]).is_empty(), "an unselected pin records alone");
 }
 
 /// A pin's Position property and its keys' times (seconds).

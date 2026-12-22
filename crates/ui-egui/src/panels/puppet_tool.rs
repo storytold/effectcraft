@@ -110,6 +110,17 @@ pub fn effects(layer: &Layer) -> impl Iterator<Item = &PropGroup> {
     layer.effects().into_iter().flat_map(|fx| fx.groups().filter(|g| puppet::is_puppet(g)))
 }
 
+/// The pins a recording of `pin` takes along when it is one of several `selected`: the other
+/// selected pins of its layer. Read from the project, since an effect's overlay may not have been
+/// evaluated yet, and its pins not drawn.
+pub fn recorded_with(layer: &Layer, pin: u64, selected: &[(LayerId, u64)]) -> Vec<u64> {
+    if !selected.contains(&(layer.id, pin)) {
+        return vec![];
+    }
+    let pins = effects(layer).flat_map(puppet::meshes).flat_map(puppet::pins).map(|g| g.uid);
+    pins.filter(|p| *p != pin && selected.contains(&(layer.id, *p))).collect()
+}
+
 /// The deformed meshes of `layer`'s Puppet effect `fx` at comp time `t`, evaluated once per project
 /// revision. A layer whose input pixels the layer cache keeps is evaluated here: after an edit
 /// elsewhere that is a cache lookup. One whose input is rendered every time (a precomp's whole

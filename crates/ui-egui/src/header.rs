@@ -853,7 +853,9 @@ fn puppet_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     // "Mesh:" starts 74 points past the box.
     let right = pins.max.x + 70.0;
     let label = widgets::label_painter(p, right).text(pos2(pins.max.x + 2.0, cy), Align2::LEFT_CENTER, tr("Show Pins"), Tokens::ui(12.0), t.text_dim);
-    if widgets::checkbox_labelled_within(ui, pins, label, right, o.show_pins, &t, egui::Id::unique("puppet-show-pins")).changed() {
+    let resp = widgets::checkbox_labelled_within(ui, pins, label, right, o.show_pins, &t, egui::Id::unique("puppet-show-pins"));
+    widgets::checkbox_semantics(&resp, tr("Show Pins"), o.show_pins != resp.changed());
+    if resp.changed() {
         let _ = app.session.execute("puppet.mesh", json!({"showPins": !o.show_pins}));
         // The hint for a press on hidden pins no longer holds.
         if app.ui.status == tr(crate::panels::puppet_tool::PINS_HIDDEN) {
