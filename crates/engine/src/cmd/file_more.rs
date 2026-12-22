@@ -1293,9 +1293,11 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let mut selected = selected.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
     // A single-file source comes back as a still; an inherited sequence kind, or asking for a
-    // sequence whose run has collapsed to this file, keeps it a one-frame sequence, so a later
-    // default replacement still brings numbered runs (#2073).
-    if (inherited && was_sequence || b_p(p, "sequence") == Some(true)) && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
+    // sequence whose run has collapsed to this numbered file, keeps it a one-frame sequence, so a
+    // later default replacement still brings numbered runs (#2073). A file with no frame number
+    // was never part of a run: asking for a sequence of it leaves a still.
+    let collapsed_run = b_p(p, "sequence") == Some(true) && effectcraft_project::sequence::frame_number(src.path()).is_some();
+    if (inherited && was_sequence || collapsed_run) && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
         f.kind = FootageKind::Sequence;
         f.sequence = vec![f.path.clone()];
         f.alphabetical = opts.alphabetical;
@@ -1423,12 +1425,13 @@ fn retarget_layers(proj: &mut Project, item: ItemId, src: impl Fn(&LayerSource) 
 }
 
 /// Give every layer using `item` the property groups of its new source, as `build::layer` makes
-/// them (#5202). A model layer has Geometry and model Material Options and no masks, effects or
-/// audio; a footage layer has masks, effects and the 2D Material Options instead. Groups already
-/// in the right shape keep their values, so replacing a model with a placeholder and back (which
-/// only changes the source) keeps the model's settings. A comp that gains a model layer switches
-/// to the Advanced 3D renderer, as adding a model layer does; the comps that switched come back
-/// for the toast.
+/// them (#5202). A model layer has Geometry and model Material Options and no masks, effects,
+/// audio or Time Remap, and is never an Environment layer; a footage layer has masks, effects and
+/// the 2D Material Options instead. Groups already in the right shape keep their values, so
+/// replacing a model with a placeholder and back (which only changes the source) keeps the
+/// model's settings. A comp with a layer that becomes a model layer switches to the Advanced 3D
+/// renderer, as adding a model layer does (a model replaced by another model leaves the renderer
+/// alone); the comps that switched come back for the toast.
 fn reshape_layers(
     proj: &mut Project,
     item: ItemId,
@@ -1455,10 +1458,13 @@ fn reshape_layers(
         let height = c.height as f64;
         let mut gains_model = false;
         for l in c.layers.iter_mut().filter(|l| l.source.item() == Some(item)) {
-            gains_model = model;
+            // Only a layer that changes shape counts: a model replaced by another model leaves
+            // the comp's renderer alone.
+            gains_model |= model && !(model_geometry(l) && model_materials(l));
             let mut ids = Ids(&mut next);
             if model {
-                l.props.children.retain(|c| !matches!(c.match_id(), "masks" | "effects" | "audio"));
+                // A model layer has no masks, effects, audio or Time Remap.
+                l.props.children.retain(|c| !matches!(c.match_id(), "masks" | "effects" | "audio" | "timeRemap"));
                 if !model_geometry(l) {
                     // A footage layer's default anchor is its source centre; a model's is its
                     // origin, so keeping the centre anchor would push the model off the comp.
@@ -1485,6 +1491,10 @@ fn reshape_layers(
                     l.props.children.insert(at, build::model_material_options(&mut ids, false).into());
                 }
                 l.switches.three_d = true;
+                // Renders skip an Environment layer, and `layer.environment` refuses model layers;
+                // a backdrop layer draws its image, not a model. Both are footage-only flags.
+                l.environment = false;
+                l.environment_background = false;
             } else if l.props.sub("masks").is_none() || model_geometry(l) || model_materials(l) {
                 // A layer that was a model; a footage layer keeps its own 3D switch. Its
                 // default origin anchor becomes the new source's centre.

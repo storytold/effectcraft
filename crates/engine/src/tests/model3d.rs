@@ -349,9 +349,14 @@ fn replace_footage_moves_layers_between_model_and_footage() {
     let uids = |l: &effectcraft_project::Layer| ["geometryOptions", "materialOptions"].map(|g| l.props.sub(g).map(|g| g.uid));
 
     // A still replaced with a model; its Classic 3D comp switches to the renderer that draws it.
+    // The still layer was an Environment layer with Time Remap, which no model layer can be.
+    s.execute("layer.environment", json!({"layers": [id], "on": true})).unwrap();
+    s.execute("layer.enableTimeRemap", json!({"layers": [id]})).unwrap();
+    assert!(layer(&s, id).environment && layer(&s, id).props.get("timeRemap").is_some());
     s.execute("file.replaceFootage", json!({"item": item, "path": fixture("quad.glb")})).unwrap();
     let l = layer(&s, id);
     assert!(is_model(&l), "{l:?}");
+    assert!(!l.environment && l.props.get("timeRemap").is_none(), "{l:?}");
     assert_eq!(s.active_comp().unwrap().renderer, Renderer::Advanced3D);
     // Fitted like a new model layer, at its origin rather than the still's centre anchor.
     assert_eq!(l.props.prop("transform/anchor").unwrap().value, KV::Vec3([0.0; 3]));
@@ -366,6 +371,13 @@ fn replace_footage_moves_layers_between_model_and_footage() {
     let l = layer(&s, id);
     assert!(is_model(&l), "{l:?}");
     assert_eq!(uids(&l), model_groups);
+
+    // A model replaced by another model changes no layer's shape, so a comp the user set back to
+    // Classic 3D stays as it is.
+    s.execute("comp.renderer", json!({"renderer": "classic3d"})).unwrap();
+    s.execute("file.replaceFootage", json!({"item": item, "path": fixture("quad.glb")})).unwrap();
+    assert_eq!(s.active_comp().unwrap().renderer, Renderer::Classic3D);
+    assert_eq!(uids(&layer(&s, id)), model_groups);
 
     // A model replaced with a still.
     s.execute("file.replaceFootage", json!({"item": item, "path": png})).unwrap();

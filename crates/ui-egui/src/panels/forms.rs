@@ -330,7 +330,13 @@ fn sequence_fields(runs: &[Vec<String>], sequence: bool, alphabetical: bool) -> 
     use effectcraft_engine::project::sequence::sequence_name;
     let first = runs.first().map(Vec::as_slice).unwrap_or_default();
     let ext = first.first().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_uppercase()).unwrap_or_default();
+    // In Force Alphabetical Order the files play one after another: the item is named after its
+    // first file and its numbering has no gaps to report.
     let what = |files: &[String]| {
+        if alphabetical {
+            let name = files.first().map(|f| effectcraft_engine::sequence::file_name(f)).unwrap_or_default();
+            return format!("{name}: {} files", files.len());
+        }
         let name = sequence_name(files).unwrap_or_default();
         match effectcraft_engine::sequence::missing_report(files) {
             Some(gaps) => format!("{name}: {} files, {gaps}", files.len()),
