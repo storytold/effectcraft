@@ -915,13 +915,15 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
         p.insert("background".into(), Value::Bool(true));
     }
     // Photoshop files ask how to import them first; numbered stills whether to import them as an
-    // image sequence. Not while the losses prompt of an After Effects project picked with them
-    // shows: one dialog at a time, so they import with the defaults.
+    // image sequence, and to replace footage with one (#5198). Not while the losses prompt of an
+    // After Effects project picked with them shows: one dialog at a time, so they import with the
+    // defaults.
     let picked = Value::Object(p.clone());
     let asking = crate::panels::aep_losses::asking(app);
     if !asking
         && (id == "file.import" && crate::panels::dialogs::open_form(app, id, &picked)
-            || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked))
+            || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked)
+            || id == "file.replaceFootage" && crate::panels::forms::open_replace_sequence(app, &picked))
     {
         return Ok(json!({"dialog": id}));
     }
