@@ -725,32 +725,52 @@ fn before(a: &(f64, usize, Px, usize), b: &(f64, usize, Px, usize)) -> bool {
     if (a.0 - b.0).abs() <= tol { a.1 < b.1 } else { a.0 > b.0 }
 }
 
+/// A motion-blur sub-sample of a plane at an output pixel centre where the plane shows: the layer
+/// point there, its depth and its texel.
+struct Shown<'a> {
+    geo: &'a Geo,
+    u: f64,
+    v: f64,
+    z: f64,
+    texel: Px,
+}
+
+/// The sub-samples in which a plane shows at an output pixel centre, in shutter order. Each weighs
+/// [`share`].
+fn shown<'a>(it: &'a Item, sx: f64, sy: f64) -> impl Iterator<Item = Shown<'a>> {
+    it.geos.iter().filter_map(move |geo| {
+        let (u, v, z) = unproject(geo, sx, sy)?;
+        let texel = it.texel(u, v);
+        (texel[3] > 1e-6).then_some(Shown { geo, u, v, z, texel })
+    })
+}
+
+/// The weight of a sub-sample: 1/n of the n requested, including those dropped for having no
+/// geometry.
+fn share(it: &Item) -> f32 {
+    1.0 / it.samples.max(it.geos.len()).max(1) as f32
+}
+
 /// Shaded premultiplied fragment of a plane at an output pixel centre, with its depth.
 fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item]) -> Option<(f64, Px)> {
-    // Each requested sub-sample weighs 1/n, including those dropped for having no geometry.
-    let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    for g in &it.geos {
-        let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
-        let t = it.texel(u, v);
-        if t[3] <= 1e-6 {
-            continue;
-        }
-        depth.get_or_insert(z);
-        let px = shade_texel(it, g, u, v, t, lights, casters);
+    for s in shown(it, sx, sy) {
+        depth.get_or_insert(s.z);
+        let px = shade_texel(it, s.geo, s.u, s.v, s.texel, lights, casters);
         for c in 0..4 {
             acc[c] += px[c];
         }
     }
-    let depth = depth?;
-    if n > 1 {
-        let k = 1.0 / n as f32;
-        for c in acc.iter_mut() {
-            *c *= k;
-        }
-    }
-    Some((depth, acc))
+    let k = share(it);
+    Some((depth?, acc.map(|c| c * k)))
+}
+
+/// The plane's normal in the space of the camera that sees it, facing the camera.
+fn facing_normal(g: &Geo) -> [f32; 3] {
+    let n = g.cam.view.apply_vec(g.normal);
+    let n = [n.x as f32, n.y as f32, n.z as f32];
+    if n[2] > 0.0 { n.map(|v| -v) } else { n }
 }
 
 fn shade_texel(it: &Item, g: &Geo, u: f64, v: f64, t: Px, lights: &[LightState], casters: &[&Item]) -> Px {
@@ -958,6 +978,10 @@ struct AuxFrag {
 /// sorted near → far at each pixel, a 2D layer its coverage on the plane of the comp. The
 /// front-most surface with ≥ 50 % opacity (else the strongest one) provides depth, IDs, normal
 /// and UV; Cryptomatte coverage is each surface's visible share (`α · Π(1 − α_front)`).
+///
+/// A motion-blurred layer has the opacity its trail is drawn with, so `Coverage` is the rendered
+/// alpha. Its depth, normal and UV are those of the first sub-sample that shows at the pixel, whose
+/// depth the trail is sorted by.
 pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxChannels {
     use effectcraft_raster::channels3d::{BACKGROUND_DEPTH, crypto_float, crypto_hash};
     let s = r.opts.scale;
@@ -998,17 +1022,12 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
     for g in groups.iter().rev() {
         if g[0].is_3d() {
             let items: Vec<Item> = g.iter().enumerate().flat_map(|(k, l)| prepare_all(r, ctx, l, k, out, true)).collect();
-            let meta: Vec<(f32, f32, u32, u32, [f32; 3], [f64; 2])> = items
+            let meta: Vec<(f32, f32, u32, u32, [f64; 2])> = items
                 .iter()
                 .map(|it| {
-                    let nrm = it.geos.first().map_or(vec3(0.0, 0.0, -1.0), |gm| cam.view.apply_vec(gm.normal));
-                    let mut nv = [nrm.x as f32, nrm.y as f32, nrm.z as f32];
-                    if nv[2] > 0.0 {
-                        nv = nv.map(|v| -v);
-                    }
                     let (sw, sh) = ctx.source_size(it.layer);
                     let size = if sw == 0 { [ctx.comp.width as f64, ctx.comp.height as f64] } else { [sw as f64, sh as f64] };
-                    (number(it.layer), source_id(it.layer), crypto_hash(&it.layer.name), crypto_hash(&source_name(it.layer)), nv, size)
+                    (number(it.layer), source_id(it.layer), crypto_hash(&it.layer.name), crypto_hash(&source_name(it.layer)), size)
                 })
                 .collect();
             frags.par_chunks_mut(wu).enumerate().for_each(|(y, row)| {
@@ -1021,12 +1040,13 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
                         if xi < it.bbox[0] || xi >= it.bbox[2] || yi < it.bbox[1] || yi >= it.bbox[3] {
                             continue;
                         }
-                        let Some(gm) = it.geos.first() else { continue };
-                        let Some((u, v, z)) = unproject(gm, x as f64 + 0.5, y as f64 + 0.5) else { continue };
-                        let a = it.texel(u, v)[3] * it.opacity;
+                        let mut trail = shown(it, x as f64 + 0.5, y as f64 + 0.5);
+                        let Some(first) = trail.next() else { continue };
+                        let a = trail.fold(first.texel[3], |a, s| a + s.texel[3]) * share(it) * it.opacity;
                         if a > 1e-4 {
-                            let uv = [(u / m.5[0]) as f32, (v / m.5[1]) as f32];
-                            local.push(AuxFrag { z: z as f32, a: a.min(1.0), obj: m.0, mat: m.1, n: m.4, uv, obj_hash: m.2, mat_hash: m.3 });
+                            let uv = [(first.u / m.4[0]) as f32, (first.v / m.4[1]) as f32];
+                            let n = facing_normal(first.geo);
+                            local.push(AuxFrag { z: first.z as f32, a: a.min(1.0), obj: m.0, mat: m.1, n, uv, obj_hash: m.2, mat_hash: m.3 });
                         }
                     }
                     local.sort_by(|p, q| p.z.total_cmp(&q.z));
