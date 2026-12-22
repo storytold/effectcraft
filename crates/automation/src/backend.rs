@@ -163,12 +163,12 @@ impl Backend {
     /// check is a snapshot: the app lists the folder again when it runs the command.
     pub fn confine(&mut self, confinement: Confinement) {
         if let Target::Headless(s) = &mut self.target {
-            s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
-            s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
             // Effects read the LUTs and OCIO files their parameters name when they render, not
             // when the command runs: the same roots decide which of them may be opened.
             let gate = confinement.clone();
             effectcraft_engine::effects::set_read_gate(Some(std::sync::Arc::new(move |path: &str| gate.check(path, crate::confine::Access::Read).is_ok())));
+            s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
+            s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
         }
         self.confinement = Some(confinement);
     }
