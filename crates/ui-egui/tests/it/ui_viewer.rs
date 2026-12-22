@@ -3384,6 +3384,8 @@ fn a_pin_drag_does_not_go_on_with_a_pin_added_after_an_undo() {
     }
     assert_ne!(position(&h, pin), before, "the drag had begun");
     assert!(h.state_mut().session.undo() && h.state_mut().session.undo());
+    // The history can be too short to hold what was undone.
+    h.state_mut().session.prefs.general.undo_levels = 1;
     assert_eq!(add(&mut h, 60.0), pin, "the new pin has the id of the undone one");
     let added = position(&h, pin);
     for i in 5..=8 {

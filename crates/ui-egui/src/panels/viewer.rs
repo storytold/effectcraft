@@ -327,11 +327,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     phase_press(app, ui, &ectx, &resp, &mut v);
     if !middle_pan(app, ui, &resp, &v) {
         phase_dragstart(app, ui, &ectx, &resp, &mut v);
-        let state = app.session.history.current_id;
         phase_drag(app, ui, &ectx, &resp, &mut v);
-        if app.session.history.current_id != state {
-            ui.data_mut(|d| d.insert_temp(v.gid, app.session.history.current_id));
-        }
         phase_stopped(app, ui, &ectx, &resp, &mut v);
         phase_clicked(app, &ectx, &resp, &mut v);
         phase_dblclick(app, &ectx, &resp, &mut v);
@@ -1365,16 +1361,6 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
 /// project, or another comp of this one, can have layers and pins with the same ids.
 type GestureOrigin = (u64, Option<effectcraft_project::ItemId>);
 
-/// Whether the history state the last step of the gesture in progress left (`History::current_id`)
-/// was undone: a pin added after that can have the id of the one that is dragged.
-fn gesture_state_undone(app: &EffectcraftApp, ui: &egui::Ui, gid: egui::Id) -> bool {
-    let history = &app.session.history;
-    let left: Option<u64> = ui.data(|d| d.get_temp(gid));
-    // Not on the working line alone tells nothing: the undo levels can have pushed it out.
-    let mut undone = history.redo.iter().chain(history.branches.iter().flat_map(|b| &b.steps));
-    left.is_some_and(|id| undone.any(|(_, state)| history.id_of(state) == id))
-}
-
 /// Forget the gesture in progress. The current times a recording ran along with go back, whether it
 /// was recorded, refused or dropped, but not in another project opened since.
 fn end_gesture(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id) {
@@ -1788,7 +1774,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             ui.data_mut(|d| {
                 d.insert_temp(gid, g);
                 d.insert_temp(gid, origin);
-                d.insert_temp(gid, app.session.history.current_id);
+                d.insert_temp(gid, app.session.history.moves);
             });
             pen::rearm(ui.ctx(), &app.session);
         }
@@ -1890,7 +1876,9 @@ fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::I
     let here: GestureOrigin = (app.session.script_ui.project_epoch, app.session.state.active_comp);
     // A recording and a marquee edit nothing before the release.
     let moves = matches!(gesture, Some(PuppetPin { .. } | PuppetRotate { .. } | PuppetScale { .. }));
-    let left = ui.data(|d| d.get_temp(gid)) != Some(here) || (moves && gesture_state_undone(app, ui, gid));
+    // After an undo (`History::moves`), a new pin can have the id of the one that is dragged.
+    let undone = moves && ui.data(|d| d.get_temp(gid)) != Some(app.session.history.moves);
+    let left = undone || ui.data(|d| d.get_temp(gid)) != Some(here);
     let hidden = !app.session.state.puppet.show_pins;
     if !left && !hidden {
         return false;

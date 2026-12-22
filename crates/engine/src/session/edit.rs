@@ -180,6 +180,7 @@ impl Session {
     fn swap_current_state(&mut self, left: &Arc<Project>, id: u64) {
         let left_id = std::mem::replace(&mut self.history.current_id, id);
         self.history.register(left, left_id);
+        self.history.moves += 1;
     }
 
     /// Undoes one step: the current project goes onto the redo stack, per-comp Resolution is kept
