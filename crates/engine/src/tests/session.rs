@@ -1154,6 +1154,65 @@ fn a_comp_made_after_undoing_another_starts_at_the_default_views() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The web app restores the editor state apart from its project, without the comp identities and
+/// the history: the views kept under an id that names no comp can't come back, so a comp made
+/// with that id starts at the default views, not at the views of the comp that had it.
+#[test]
+fn restored_editor_state_gives_a_comp_made_later_the_default_views() {
+    use effectcraft_render::three_d::Views3D;
+    let (mut s, _, dir, _) = comp_with_3d_layer("restore");
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(a).is_none());
+    let saved = serde_json::to_value(&s.state).unwrap();
+    assert!(saved["views3d"].get(a.0.to_string()).is_some(), "the snapshot holds the views of the comp that is gone");
+
+    s.restore_editor_state(serde_json::from_value(saved).unwrap());
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    assert_eq!(s.state.views3d.get(&a).cloned().unwrap_or_default(), Views3D::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What opening corrects among the view cameras is listed in the answer's `repaired` with the
+/// other corrections: a camera brought to the limits, and one that can't be drawn. A list of extra
+/// panes longer than the three a session can set is cut to three.
+#[test]
+fn opening_lists_the_view_cameras_it_corrects() {
+    use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
+    let (mut s, cid, dir, path) = comp_with_3d_layer("repaired");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let cams = [
+        (View3D::Custom2, ViewCam { zoom: 1e200, ortho: true, ..default_view_cam(View3D::Custom2, 640.0, 360.0) }),
+        (View3D::Custom3, ViewCam { zoom: 0.0, ..default_view_cam(View3D::Custom3, 640.0, 360.0) }),
+    ];
+    for (view, cam) in &cams {
+        let view = serde_json::to_value(view).unwrap();
+        file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = serde_json::to_value(cam).unwrap();
+    }
+    let panes = [View3D::Top, View3D::Front, View3D::Right, View3D::Left, View3D::Back];
+    file["views3d"][cid.0.to_string()]["panes"] = serde_json::to_value(panes).unwrap();
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut s2 = Session::default();
+    let answer = s2.execute("file.open", json!({"path": path})).unwrap();
+    let repaired: Vec<&str> = answer["repaired"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    for view in [View3D::Custom2, View3D::Custom3] {
+        let lines = repaired.iter().filter(|line| line.contains(view.label())).count();
+        assert_eq!(lines, 1, "{view:?} is listed once: {repaired:?}");
+    }
+    assert!(!repaired.iter().any(|line| line.contains(View3D::Custom1.label())), "the camera that was fine is not listed: {repaired:?}");
+    assert_eq!(s2.state.views3d[&cid].panes.len(), 3, "the extra panes are cut to three");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A comp whose id a newer comp took is still in the history, on a branch. A jump back to it
 /// shows the 3D views it had, and saves them, not the newer comp's; the newer comp gets its own
 /// back on the jump to it.

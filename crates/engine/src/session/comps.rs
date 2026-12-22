@@ -90,6 +90,17 @@ impl Session {
         commands::text_edit::sanitize(self);
     }
 
+    /// Put back editor state kept apart from its project (the web app's last-session snapshot
+    /// stores the two separately), over the project this session holds. The comp identities that
+    /// tell a reused id from a comp that returns are not kept with it, and the history that could
+    /// bring back a comp that is gone is not either, so the 3D views of ids that name no comp are
+    /// dropped: a comp made later with such an id starts at the default views.
+    pub fn restore_editor_state(&mut self, mut state: crate::EditorState) {
+        state.views3d.retain(|id, _| self.project.comp(*id).is_some());
+        self.state = state;
+        self.state.bind_views3d(&self.project);
+    }
+
     pub fn active_comp(&self) -> Option<&Comp> {
         self.project.comp(self.state.active_comp?)
     }
@@ -299,19 +310,31 @@ impl Session {
     /// cameras apply too, so a session's cameras come back as they were saved), as values past
     /// the limits are corrected on opening (#788). One that can't be drawn at all (a zoom of 0 or
     /// less, a number that isn't finite) is dropped, so that view opens at its default camera.
-    /// With no comp left the project stays on the comp [`Session::replace_project`] opened (its
-    /// first), as files from before the view was saved do.
-    pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) {
+    /// A list of extra panes is cut to the three a session can set. With no comp left the project
+    /// stays on the comp [`Session::replace_project`] opened (its first), as files from before the
+    /// view was saved do. Returns what it corrected or dropped among the view cameras, one line
+    /// each, for `file.open` to list with the other corrections (`repaired`).
+    pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) -> Vec<String> {
+        use effectcraft_render::three_d::Views3D;
+        let mut corrected = Vec::new();
         for (id, value) in &view.views3d {
             if self.project.comp(*id).is_some()
-                && let Ok(mut views) = serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone())
+                && let Ok(mut views) = serde_json::from_value::<Views3D>(value.clone())
             {
-                views.cams.retain(|_, cam| {
-                    let limited = cam.limited();
-                    if let Some(limited) = limited {
-                        *cam = limited;
+                let name = self.project.item(*id).map(|item| item.name.clone()).unwrap_or_default();
+                views.panes.truncate(Views3D::DEFAULT_PANES.len());
+                views.cams.retain(|v, cam| match cam.limited() {
+                    Some(limited) => {
+                        if limited != *cam {
+                            corrected.push(format!("{name}: the camera of 3D view {} was brought within the limits of a view camera", v.label()));
+                            *cam = limited;
+                        }
+                        true
                     }
-                    limited.is_some()
+                    None => {
+                        corrected.push(format!("{name}: the camera of 3D view {} can't be drawn, so that view opens at its default camera", v.label()));
+                        false
+                    }
                 });
                 self.state.views3d.insert(*id, views);
             }
@@ -331,9 +354,10 @@ impl Session {
                 open.push(id);
             }
         }
-        let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) else { return };
+        let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) else { return corrected };
         self.state.open_comps = open;
         self.open_comp(active);
+        corrected
     }
 
     /// The 3D view camera of a comp's viewer (None = the active camera).
