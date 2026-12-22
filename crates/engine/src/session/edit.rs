@@ -78,7 +78,7 @@ impl Session {
             }
         }
         // Roto Brush Input Keys follow the frames; edited instances propagate again.
-        for r in roto::sync(&before, &mut p) {
+        for r in roto::sync(&before, &mut p, &mut self.precomp_keys) {
             if !self.roto_pending.contains(&r) {
                 self.roto_pending.push(r);
             }

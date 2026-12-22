@@ -1,8 +1,9 @@
-//! Warp Stabilizer and 3D Camera Tracker analyses follow their input: the layer's frames, its
-//! masks, the effects above them and a precomp's contents (#3535). Edits that leave the input
-//! as it was (effects below, names, labels) keep them.
+//! Warp Stabilizer and 3D Camera Tracker analyses, and Roto Brush and Object Matte mattes, follow
+//! their input: the layer's frames, its masks, the effects above them and a precomp's contents
+//! (#3535, #3565). Edits that leave the input as it was (effects below, names, labels) keep them.
 
 use effectcraft_effects::camera_tracker::{TRACKS, TRACKS_KEY};
+use effectcraft_effects::roto::{FROZEN, INPUT_KEY};
 use effectcraft_effects::warp_stab::{ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{ItemId, LayerId, Project};
@@ -14,6 +15,7 @@ use crate::Session;
 const CLIP: LayerId = LayerId(3);
 const WARP: u64 = 26;
 const TRACKER: u64 = 54;
+const ROTO: u64 = 86;
 
 /// `analysed-0.24.ecproj`: the clip of `tracked-0.22.ecproj` with a mask and, in order, a Warp Stabilizer, a 3D Camera
 /// Tracker, a Gaussian Blur and a Roto Brush.
@@ -196,6 +198,105 @@ fn the_containing_comps_motion_blur_switch_is_part_of_a_blurred_precomps_input()
     let r = run(&mut s, "mask.new", json!({"comp": deeper, "layer": clip, "vertices": [[0, 0], [50, 0], [50, 40]], "closed": true}));
     run(&mut s, "layer.mask.motionBlur", json!({"comp": deeper, "layer": clip, "mask": r["mask"], "mode": "on"}));
     toggle(&mut s, [false, false]);
+}
+
+/// The Input Key and the frozen matte of instance `uid`, a Roto Brush or an Object Matte.
+fn matte(s: &Session, comp: ItemId, layer: LayerId, uid: u64) -> [String; 2] {
+    let g = s.project.comp(comp).unwrap().layer(layer).unwrap().props.find_group(uid).unwrap();
+    [INPUT_KEY, FROZEN].map(|id| crate::roto::str_of(g, id))
+}
+
+/// Freeze it, as far as the project goes: `key` and a stand-in for the matte.
+fn freeze(s: &mut Session, comp: ItemId, layer: LayerId, uid: u64, key: &str) {
+    let g = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(uid).unwrap();
+    g.get_mut(INPUT_KEY).unwrap().value = Value::Str(key.into());
+    g.get_mut(FROZEN).unwrap().value = Value::Str("saved matte".into());
+}
+
+fn input_key(s: &Session, layer: LayerId, uid: u64) -> String {
+    crate::roto::input_key(&s.project, COMP, s.project.comp(COMP).unwrap().layer(layer).unwrap(), uid)
+}
+
+/// An edit that no layer's input is made from.
+fn edit_elsewhere(s: &mut Session) {
+    run(s, "renderQueue.add", json!({"comp": COMP.0, "format": "png", "output": "frame.png"}));
+}
+
+#[test]
+fn a_frozen_matte_on_a_precomp_follows_what_is_in_it() {
+    let mut s = open(ANALYSED);
+    let r = run(&mut s, "layer.precompose", json!({"layers": [CLIP.0], "mode": "leave"}));
+    let inner = ItemId(r["comp"].as_u64().unwrap());
+    let clip = s.project.comp(inner).unwrap().layers[0].id;
+    let r = run(&mut s, "layer.precompose", json!({"comp": inner.0, "layers": [clip.0], "mode": "leave"}));
+    let deeper = ItemId(r["comp"].as_u64().unwrap());
+    let deep_clip = s.project.comp(deeper).unwrap().layers[0].id;
+    // Before #3565 a key didn't cover the contents. Such a key is kept as it is: the matte hashes it.
+    let today = input_key(&s, CLIP, ROTO);
+    let earlier = crate::analysis::frames_key::input_key(&s.project, COMP, s.project.comp(COMP).unwrap().layer(CLIP).unwrap(), ROTO);
+    assert_ne!(today, earlier);
+    for key in [today, earlier] {
+        freeze(&mut s, COMP, CLIP, ROTO, &key);
+        s = open(&s.project.to_json());
+        edit_elsewhere(&mut s);
+        let frozen = [key, "saved matte".to_string()];
+        assert_eq!(matte(&s, COMP, CLIP, ROTO), frozen, "reopened");
+        for (comp, layer) in [(inner, clip), (deeper, deep_clip)] {
+            run(&mut s, "prop.set", json!({"comp": comp.0, "layer": layer.0, "path": "transform/opacity", "value": 50}));
+            assert_eq!(matte(&s, COMP, CLIP, ROTO), [input_key(&s, CLIP, ROTO), String::new()]);
+            undo(&mut s);
+            assert_eq!(matte(&s, COMP, CLIP, ROTO), frozen);
+        }
+        // What only shows the comp or a layer in it changes no frame.
+        s.edit("label", None, |p, _| {
+            let c = p.comp_mut(inner).unwrap();
+            c.work_area.1 = c.work_area.0;
+            let l = c.layer_mut(clip).unwrap();
+            l.label = effectcraft_color::Label::Pink;
+            l.comment = "a note".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(matte(&s, COMP, CLIP, ROTO), frozen, "labels");
+    }
+}
+
+/// The key and the matte of an instance are part of the input of those below it, and of the layers
+/// that show its comp. An edit that drops them all leaves keys that hold from then on.
+#[test]
+fn the_keys_of_mattes_made_from_each_other_hold_after_an_edit_drops_them_all() {
+    let mut s = open(ANALYSED);
+    let r = run(&mut s, "layer.precompose", json!({"layers": [CLIP.0], "mode": "move"}));
+    let inner = ItemId(r["comp"].as_u64().unwrap());
+    let clip = s.project.comp(inner).unwrap().layers[0].id;
+    let shown = s.project.comp(COMP).unwrap().layers[0].id;
+    let object_matte = |s: &mut Session, comp: ItemId, layer: LayerId| {
+        run(s, "effect.apply", json!({"comp": comp.0, "layers": [layer.0], "effect": effectcraft_effects::object_matte::ID}));
+        s.project.comp(comp).unwrap().layer(layer).unwrap().effects().unwrap().groups().last().unwrap().uid
+    };
+    let below = object_matte(&mut s, inner, clip);
+    let outside = object_matte(&mut s, COMP, shown);
+    let all = [(inner, clip, ROTO), (inner, clip, below), (COMP, shown, outside)];
+    let mattes = |s: &Session| all.map(|(comp, layer, uid)| matte(s, comp, layer, uid));
+    // One after the other: freezing one changes the input of the next.
+    for (comp, layer, uid) in all {
+        edit_elsewhere(&mut s);
+        let key = matte(&s, comp, layer, uid)[0].clone();
+        freeze(&mut s, comp, layer, uid, &key);
+    }
+    edit_elsewhere(&mut s);
+    let frozen = mattes(&s);
+    assert!(frozen.iter().all(|m| m[1] == "saved matte"), "{frozen:?}");
+
+    // The blur is above all of them.
+    s.roto_pending.clear();
+    run(&mut s, "prop.set", json!({"comp": inner.0, "layer": clip.0, "path": "effects/#3/blurriness", "value": 4}));
+    let dropped = mattes(&s);
+    assert!(dropped.iter().zip(&frozen).all(|(now, was)| now[0] != was[0] && now[1].is_empty()), "{dropped:?}");
+    // The Roto Brush has no strokes to propagate.
+    assert_eq!(s.roto_pending, [all[1], all[2]]);
+    edit_elsewhere(&mut s);
+    assert_eq!(mattes(&s), dropped);
 }
 
 /// Every edit checks the analyses, and writing out what a large precomp draws takes milliseconds.

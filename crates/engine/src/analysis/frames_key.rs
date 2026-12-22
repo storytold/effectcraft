@@ -1,6 +1,6 @@
-//! What an analysis of a layer is made from. One writer keys the Warp Stabilizer and the 3D
-//! Camera Tracker ([`analysis_key`]: frames, masks, effects above, a precomp's contents) and Roto
-//! Brush / Object Matte ([`input_key`]: frames, masks, effects above).
+//! What an analysis of a layer is made from: its frames, masks, the effects above and a precomp's
+//! contents. One writer keys the Warp Stabilizer and the 3D Camera Tracker ([`analysis_key`]) and Roto
+//! Brush / Object Matte ([`whole_input_key`]).
 //!
 //! The key hashes a text this module writes field by field. The source item (footage and its
 //! settings, solid), the Time Remap property, the masks and effect groups (their properties,
@@ -123,19 +123,29 @@ pub(crate) fn has_media_overrides(p: &Project, layer: &Layer) -> bool {
     !media.is_empty()
 }
 
-/// A Roto Brush's (or Object Matte's) Input Key: the layer's frames, its masks and the effects
-/// above the instance `uid`.
+/// A Roto Brush's (or Object Matte's) Input Key: the layer's frames, its masks, the effects above the
+/// instance `uid`, and a precomp's contents (#3565).
+pub(crate) fn whole_input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, precomps: &mut Precomps) -> String {
+    key_with_contents(input_text(&signature(p, comp, layer), layer, uid), p, comp, layer, precomps)
+}
+
+/// A [`whole_input_key`] but for a precomp's contents: what Input Keys were before #3565.
+#[cfg(test)]
 pub(crate) fn input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
     input_key_of(signature(p, comp, layer), layer, uid)
 }
 
-/// An Input Key from a [`signature`].
+/// An [`input_key`] from a [`signature`].
 pub(crate) fn input_key_of(signature: String, layer: &Layer, uid: Uid) -> String {
+    hex(&input_text(&signature, layer, uid).0)
+}
+
+fn input_text(signature: &str, layer: &Layer, uid: Uid) -> Text {
     let mut t = Text::new();
     t.word(VERSION);
-    t.word(&signature);
+    t.word(signature);
     t.inputs_above(layer, uid, true);
-    hex(&t.0)
+    t
 }
 
 /// The first word of an [`analysis_key`]'s text: a later change to what it writes bumps it.
@@ -160,13 +170,27 @@ fn analysis_key_of(signature: String, p: &Project, comp: ItemId, layer: &Layer, 
     }
     // While it is off the renderer skips the whole effect stack: the effects above draw nothing.
     t.inputs_above(layer, uid, layer.switches.effects);
+    key_with_contents(t, p, comp, layer, precomps)
+}
+
+/// The key of text `t` and, for a precomp `layer`, its contents: its Essential Properties (they set
+/// values inside it) and what its comp draws.
+fn key_with_contents(mut t: Text, p: &Project, comp: ItemId, layer: &Layer, precomps: &mut Precomps) -> String {
     let LayerSource::Comp { item } = layer.source else { return hex(&t.0) };
-    // A precomp's contents: its Essential Properties (they set values inside it) and what its comp draws.
     if let Some(e) = layer.props.group(essential::GROUP) {
         t.word("essential");
         t.group(e, 0);
     }
     format!("{:016x}", precomps.hash_with(fnv(&t.0), p, comp, item))
+}
+
+/// Whether the edit from `before` to `after` left the contents of `layer` (in `after`) as they were:
+/// what a key saved without them can't tell. A layer new in `after` has nothing to differ from.
+pub(crate) fn same_contents(before: &Project, after: &Project, comp: ItemId, layer: &Layer, precomps: &mut Precomps) -> bool {
+    before
+        .comp(comp)
+        .and_then(|c| c.layer(layer.id))
+        .is_none_or(|old| key_with_contents(Text::new(), before, comp, old, precomps) == key_with_contents(Text::new(), after, comp, layer, precomps))
 }
 
 /// Whether `saved`, the key saved with the analysis of instance `uid` of `layer` in `after`, is
@@ -335,7 +359,8 @@ impl Text {
             match p.item(item).map(|i| &i.kind) {
                 Some(ItemKind::Footage(f)) => self.footage(f, Pipe::of(&p.settings)),
                 Some(ItemKind::Solid(s)) => self.solid(s),
-                // Its contents are in an [`analysis_key`], not here: Roto Brush keys are made from this.
+                // Its contents are not here but in the keys made from this ([`key_with_contents`]):
+                // earlier keys were saved without them.
                 // The Essential media overrides that swap footage into it are here, though:
                 // they are set on this layer (or a layer inside it), so changing one changes
                 // the frames a Roto Brush or Object Matte on this layer was made from, and a

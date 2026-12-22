@@ -25,13 +25,13 @@ use effectcraft_effects::object_matte as om;
 use effectcraft_effects::roto::{self as fx, FROZEN, FrozenCache, INPUT_KEY, TRACKED};
 use effectcraft_effects::{Params, flatten_params};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
+use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Uid};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::frames_key::{self, Era};
+use crate::analysis::frames_key::{self, Era, Precomps};
 use crate::analysis::job::{Job, Progress, Shared};
 use crate::tracking::lock;
 use crate::{Event, Services, Session, doc_path::StoredPaths};
@@ -227,10 +227,10 @@ fn set_str(g: &mut PropGroup, m: &str, v: String) {
     }
 }
 
-/// What the effect's input frames are made of: the layer's source and timing, its masks and the
-/// effects above the Roto Brush.
+/// What the effect's input frames are made of: the layer's source and timing, its masks, the
+/// effects above the Roto Brush and, for a precomp, what is in it.
 pub fn input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
-    frames_key::input_key(p, comp, layer, uid)
+    frames_key::whole_input_key(p, comp, layer, uid, &mut Precomps::default())
 }
 
 /// What a job starts from. Its result is dropped when any of it changed ([`changed_during_job`]).
@@ -288,12 +288,18 @@ pub(crate) fn freeze_refused(object_matte: bool, what: &str) -> Event {
     Event::Toast { message: format!("{}: the {what} changed while freezing", job_name(object_matte)), error: false }
 }
 
-/// Whether the saved Input Key is for `layer`'s frames in `p`. With `before`, the project
+/// Whether the saved Input Key is for `layer`'s input in `p`. With `before`, the project
 /// before the edit that produced `p`, an edit that changed the Essential media overrides
 /// in force does not keep a key from a representation that names none of them
 /// ([`frames_key::key_matches_after_edit`]); without it (an imported project, judged as it
 /// stands) such a key is kept while its frames match.
-fn saved_input_matches(before: Option<&Project>, p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
+///
+/// Keys saved before #3565 say nothing of a precomp's contents. Such a key is taken to be for the
+/// contents the layer had when it was opened, and kept until an edit changes them.
+fn saved_input_matches(before: Option<&Project>, p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str, precomps: &mut Precomps) -> bool {
+    if frames_key::whole_input_key(p, comp, layer, uid, precomps) == saved {
+        return true;
+    }
     // Legacy keys place point defaults on the layer (only worked out when one is tried).
     let size = std::cell::OnceCell::new();
     let size = || *size.get_or_init(|| p.comp(comp).map(|c| layer_size(p, c, layer)).unwrap_or_default());
@@ -302,7 +308,7 @@ fn saved_input_matches(before: Option<&Project>, p: &Project, comp: ItemId, laye
         Era::Legacy => frames_key::legacy::input_key_of(signature, layer, uid, size()),
     };
     match before {
-        Some(before) => frames_key::key_matches_after_edit(before, p, comp, layer, saved, key),
+        Some(before) => frames_key::key_matches_after_edit(before, p, comp, layer, saved, key) && frames_key::same_contents(before, p, comp, layer, precomps),
         None => frames_key::key_matches(p, comp, layer, saved, key),
     }
 }
@@ -310,21 +316,49 @@ fn saved_input_matches(before: Option<&Project>, p: &Project, comp: ItemId, laye
 /// Whether the imported freeze still matches the final effect stack after input sync.
 pub(crate) fn imported_freeze_matches(p: &Project, comp: ItemId, layer: LayerId, uid: Uid) -> bool {
     let Some(layer) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
-    layer.props.find_group(uid).is_some_and(|g| has_frozen_matte(g) && saved_input_matches(None, p, comp, layer, uid, &str_of(g, INPUT_KEY)))
+    let matches = |saved: &str| saved_input_matches(None, p, comp, layer, uid, saved, &mut Precomps::default());
+    layer.props.find_group(uid).is_some_and(|g| has_frozen_matte(g) && matches(&str_of(g, INPUT_KEY)))
 }
 
 fn has_frozen_matte(g: &PropGroup) -> bool {
     matches!(g.get(FROZEN).map(|p| &p.value), Some(Value::Str(frozen)) if !frozen.is_empty())
 }
 
+/// The layers with a Roto Brush or an Object Matte, and those instances from the top down. The layers
+/// in a comp come before the layers that show it: their keys and mattes are part of what it holds, and
+/// so of the Input Keys there.
+fn stacks(p: &Project) -> Vec<(ItemId, LayerId, Vec<Uid>)> {
+    let mut stacks = vec![];
+    for (&cid, comp) in p.comps() {
+        for layer in &comp.layers {
+            let Some(effects) = layer.effects() else { continue };
+            let uids: Vec<Uid> = effects.groups().filter(|g| is_roto(g) || is_object_matte(g)).map(|g| g.uid).collect();
+            if !uids.is_empty() {
+                stacks.push((cid, layer.id, uids));
+            }
+        }
+    }
+    // A comp holds more precomp layers, at any depth, than each comp nested in it.
+    stacks.sort_by_cached_key(|(cid, ..)| {
+        let mut precomps = 0;
+        p.comp_any_source(*cid, |s| {
+            precomps += usize::from(matches!(s, LayerSource::Comp { .. }));
+            false
+        });
+        precomps
+    });
+    stacks
+}
+
 /// Object Matte freezes whose inputs are valid in the source project before IDs are shifted.
 pub(crate) fn imported_object_matte_freezes(p: &Project) -> HashSet<EffectId> {
     let mut freezes = HashSet::new();
+    let mut precomps = Precomps::default();
     for (&cid, comp) in p.comps() {
         for l in &comp.layers {
             let Some(effects) = l.effects() else { continue };
             for g in effects.groups().filter(|g| is_object_matte(g) && has_frozen_matte(g)) {
-                if saved_input_matches(None, p, cid, l, g.uid, &str_of(g, INPUT_KEY)) {
+                if saved_input_matches(None, p, cid, l, g.uid, &str_of(g, INPUT_KEY), &mut precomps) {
                     freezes.insert((cid, l.id, g.uid));
                 }
             }
@@ -346,31 +380,21 @@ pub(crate) fn rekey_imported_object_mattes(
         .into_iter()
         .map(|(cid, lid, uid)| (ItemId(cid.0.saturating_add(offset)), LayerId(lid.0.saturating_add(offset)), uid.saturating_add(offset)))
         .collect();
-    // Settle upstream effects first: clearing a Roto Brush freeze changes the frames a lower
-    // Object Matte was frozen from. A remapped ID alone leaves those frames unchanged.
-    let mut stacks = Vec::new();
-    for (&cid, comp) in p.comps() {
-        for layer in &comp.layers {
-            let Some(effects) = layer.effects() else { continue };
-            let groups = effects.groups().filter(|g| is_roto(g) || is_object_matte(g)).map(|g| g.uid).collect::<Vec<_>>();
-            if !groups.is_empty() {
-                stacks.push((cid, layer.id, groups));
-            }
-        }
-    }
-
     let mut preserved = HashMap::new();
     let mut changed = HashSet::new();
     let mut files = HashMap::new();
+    let mut precomps = Precomps::default();
     let unverified_image_reads = if shifted.is_empty() { HashSet::new() } else { comps_with_unverified_image_reads(p) };
-    for (cid, lid, groups) in stacks {
+    // Settle upstream effects first: clearing a Roto Brush freeze changes the frames a lower
+    // Object Matte was frozen from. A remapped ID alone leaves those frames unchanged.
+    for (cid, lid, groups) in stacks(p) {
         let mut input_changed = false;
         for uid in groups {
             let Some(c) = p.comp(cid) else { continue };
             let Some(l) = c.layer(lid) else { continue };
             let Some(g) = l.props.find_group(uid) else { continue };
             let saved = str_of(g, INPUT_KEY);
-            let next = input_key(p, cid, l, uid);
+            let next = frames_key::whole_input_key(p, cid, l, uid, &mut precomps);
             let id = (cid, lid, uid);
             let candidate = shifted.contains(&id);
             let inputs = (candidate && !input_changed).then(|| FreezeInputs::collect(p, id, &unverified_image_reads));
@@ -382,7 +406,7 @@ pub(crate) fn rekey_imported_object_mattes(
                 om::rekey_frozen_input(&params, layer_size(p, c, l), c.frame_rate.as_f64(), &next, &media)
             });
             let inputs = inputs.map(|inputs| inputs.effects);
-            let matches = next == saved || saved_input_matches(None, p, cid, l, uid, &saved);
+            let matches = next == saved || saved_input_matches(None, p, cid, l, uid, &saved, &mut precomps);
             let clear = frozen.is_none() && ((is_object_matte(g) && has_frozen_matte(g)) || (!matches && !saved.is_empty()));
             // The renderer skips disabled effects, including when another layer reads this one.
             if clear && l.switches.effects && g.enabled && (has_frozen_matte(g) || !str_of(g, TRACKED).is_empty()) {
@@ -424,35 +448,30 @@ pub(crate) fn rekey_imported_object_mattes(
 /// After an edit: refresh Input Keys (Roto Brush and Object Matte); frozen mattes made from
 /// other frames are dropped. Returns the instances whose segmentation changed (to propagate
 /// again): new frames, strokes (Roto Brush) or prompt (Object Matte).
-pub(crate) fn sync(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
+pub(crate) fn sync(before: &Project, after: &mut Project, precomps: &mut Precomps) -> Vec<(ItemId, LayerId, Uid)> {
     let mut todo = vec![];
-    let mut set = vec![];
-    for (cid, it) in &after.items {
-        let ItemKind::Comp(c) = &it.kind else { continue };
-        for l in &c.layers {
-            let Some(fxg) = l.effects() else { continue };
-            for g in fxg.groups().filter(|g| is_roto(g) || is_object_matte(g)) {
-                let key = input_key(after, *cid, l, g.uid);
-                let old = before.comp(*cid).and_then(|bc| bc.layer(l.id)).and_then(|ol| ol.props.find_group(g.uid));
-                let saved_key = str_of(g, INPUT_KEY);
-                // Keep a matching old key: the frozen cache itself also hashes that key.
-                if !saved_input_matches(Some(before), after, *cid, l, g.uid, &saved_key) {
-                    set.push((*cid, l.id, g.uid, key));
-                    todo.push((*cid, l.id, g.uid));
-                } else if old.is_none_or(|o| segmentation_changed(o, g)) {
-                    todo.push((*cid, l.id, g.uid));
+    for (cid, lid, uids) in stacks(after) {
+        for uid in uids {
+            let Some(l) = after.comp(cid).and_then(|c| c.layer(lid)) else { continue };
+            let Some(g) = l.props.find_group(uid) else { continue };
+            let saved = str_of(g, INPUT_KEY);
+            // Keep a matching old key: the frozen cache itself also hashes that key.
+            if saved_input_matches(Some(before), after, cid, l, uid, &saved, precomps) {
+                let old = before.comp(cid).and_then(|bc| bc.layer(lid)).and_then(|ol| ol.props.find_group(uid));
+                if old.is_none_or(|o| segmentation_changed(o, g)) {
+                    todo.push((cid, lid, uid));
+                }
+                continue;
+            }
+            let key = frames_key::whole_input_key(after, cid, l, uid, precomps);
+            if let Some(g) = after.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
+                set_str(g, INPUT_KEY, key);
+                if !saved.is_empty() {
+                    set_str(g, FROZEN, String::new());
+                    set_str(g, TRACKED, String::new());
                 }
             }
-        }
-    }
-    for (cid, lid, uid, key) in set {
-        if let Some(g) = after.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
-            let had = !str_of(g, INPUT_KEY).is_empty();
-            set_str(g, INPUT_KEY, key);
-            if had {
-                set_str(g, FROZEN, String::new());
-                set_str(g, TRACKED, String::new());
-            }
+            todo.push((cid, lid, uid));
         }
     }
     todo.retain(|(c, l, u)| {
