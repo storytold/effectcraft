@@ -85,6 +85,35 @@ fn script_windows_are_drawn_and_clickable() {
     h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
 }
 
+/// #5151: a tabbed panel's headers are clear of the active tab's first control, whether or not the
+/// script sets the panel's margins, and the panel is tall enough for both.
+#[test]
+fn tab_headers_do_not_cover_the_tabs_controls() {
+    for margins in ["", "tabs.margins = 0;", "tabs.margins = [5, 5, 5, 5];"] {
+        let mut h = harness();
+        let code = format!(
+            r#"
+            var w = new Window("palette", "Settings");
+            var tabs = w.add("tabbedpanel", undefined, undefined, {{ name: "tabs" }});
+            {margins}
+            var one = tabs.add("tab", undefined, "General", {{ name: "general" }});
+            one.margins = 0;
+            one.add("checkbox", undefined, "Snap", {{ name: "snap" }});
+            tabs.add("tab", undefined, "Colors", {{ name: "colors" }});
+            w.show();
+            "#
+        );
+        let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "tabs.jsx"})).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        h.run_steps(3);
+        let win = h.state().session.script_ui.windows[0].id;
+        let at = |name: &str| rect(&h, &format!("scriptui.{win}.{name}"));
+        let (panel, header, control) = (at("tabs"), at("general"), at("snap"));
+        assert!(control.min.y >= header.max.y, "{margins:?}: {control:?} is under the header {header:?}");
+        assert!(panel.max.y >= control.max.y, "{margins:?}: {control:?} is outside the panel {panel:?}");
+    }
+}
+
 /// A ScriptUI panel open when the app quit opens again, docked, at the next launch (the
 /// frontends call `window.restoreScriptPanels` before building the app).
 #[test]
