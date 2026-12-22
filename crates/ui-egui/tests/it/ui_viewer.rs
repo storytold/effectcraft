@@ -3320,6 +3320,37 @@ fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
     }
 }
 
+/// A drag of a pin ends when another project is opened under it, also one with the same ids: the pins
+/// there stay where they are.
+#[test]
+fn a_pin_drag_does_not_go_on_in_another_project() {
+    let (mut h, id, bend) = puppet_harness();
+    h.state_mut().ui.tool = Tool::Puppet;
+    h.run_steps(2);
+    let pin = drawn_pins(&h).into_iter().find(|p| *p != bend).unwrap();
+    let at = rect(&h, &format!("viewer.puppetPin.{pin}")).center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    let copy = std::env::temp_dir().join(format!("effectcraft-puppet-drag-{}.ecproj", std::process::id()));
+    let s = &mut h.state_mut().session;
+    s.execute("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+    s.execute("file.open", json!({"path": copy.to_string_lossy()})).unwrap();
+    std::fs::remove_file(copy).unwrap();
+    let opened = pin_keys(&h, id, pin);
+    for i in 5..=8 {
+        h.event(Event::PointerMoved(at + vec2(i as f32 * 5.0, 0.0)));
+        h.step();
+    }
+    h.event(Event::PointerButton { pos: at + vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    assert_eq!(pin_keys(&h, id, pin), opened);
+}
+
 /// With several Puppet effects a press is judged by the mesh of the one it edits. Where only
 /// another effect's mesh reaches, off the art, there is nothing to pin: a drag is a marquee, as on
 /// any empty part of the comp (#2865).

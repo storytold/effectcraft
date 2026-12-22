@@ -763,9 +763,10 @@ fn record_pin(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_keys = pos.keys.iter().filter(|k| k.time >= t0 && k.time <= t1).map(|k| crate::KeyRef { layer: lid, prop: puid, time: k.time }).collect();
         Ok(st.selected_keys.len())
     })?;
-    // The current time returns to where recording began.
+    // The current time returns to where recording began, or to the last frame of a comp made shorter
+    // since.
     let edited = super::text_edit::active_editor_snapshot(s);
-    s.state.times.insert(cid, start);
+    s.state.times.insert(cid, start.min(fr.tick_of(end_frame)));
     super::text_edit::after_external_change(s, edited.as_ref());
     let end = fr.tick_of((f0 + nframes).min(end_frame));
     Ok(json!({"keys": n, "start": start.seconds(), "end": end.seconds(), "frames": nframes + 1}))

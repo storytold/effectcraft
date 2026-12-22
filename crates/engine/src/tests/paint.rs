@@ -699,6 +699,11 @@ fn puppet_pin_recording_makes_keys_at_the_frame_rate() {
     let r = s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": samples})).unwrap();
     assert_eq!(r["frames"], 9, "50 %: half the frames");
     assert!(s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": []})).is_err());
+
+    // A start past the end (the comp was made shorter during the recording): the current time stays
+    // inside the comp.
+    s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": samples, "start": 1e4})).unwrap();
+    assert_eq!(s.time(), s.active_comp().unwrap().last_frame_time());
 }
 
 /// #2866: a project saved before the Puppet effect kept a solver version opens with the first solve,
