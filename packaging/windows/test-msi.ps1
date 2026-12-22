@@ -17,6 +17,8 @@
        shortcut must stay away (#5221); upgrades to 0.0.4 with DESKTOPSHORTCUT=1 and to 0.0.5 with
        DESKTOPSHORTCUT=0 must follow the command line, then uninstalls.
   The installs before step 6 take the default desktop shortcut, which upgrades keep while it is there.
+  Every install has an all-users Start Menu shortcut; 0.0.1's is advertised, as in releases before effectcraft#5227,
+  and from the upgrade to 0.0.2 on it targets the installed effectcraft.exe. Uninstall removes it.
   Before installing, it also evaluates the compiled desktop shortcut condition for both scopes.
   The wizard itself needs a person (or the snapshot steps in the PR); this covers what msiexec /qn
   and upgrades do with the folder. Needs an elevated shell and WiX v5 (`wix`) on PATH.
@@ -32,6 +34,8 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $AppPaths = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\effectcraft.exe'
 # A per-machine install's desktop is the Public one.
 $DesktopLink = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'EffectCraft.lnk'
+# And its Start Menu is the all-users one.
+$StartMenuLink = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'EffectCraft.lnk'
 
 function Invoke-Native([string] $What, [scriptblock] $Block) {
   Write-Output "==> $What"
@@ -64,6 +68,25 @@ function Assert-DesktopShortcut([bool] $Present) {
   if ((Test-Path -LiteralPath $DesktopLink) -ne $Present) { throw "desktop shortcut present: $(-not $Present), expected $Present" }
   Write-Output "ok desktop shortcut present: $Present"
 }
+# Present: the shortcut must open the installed effectcraft.exe (an advertised one reads as the icon
+# file, effectcraft#5227). Absent: pass no folder. -Advertised: the legacy package's shortcut, which
+# names the product rather than a file, so only its presence is checked.
+function Assert-StartMenuShortcut([string] $Dir, [switch] $Advertised) {
+  if (-not $Dir) {
+    if (Test-Path -LiteralPath $StartMenuLink) { throw "uninstall left the Start Menu shortcut $StartMenuLink behind" }
+    Write-Output 'ok no Start Menu shortcut'
+    return
+  }
+  if (-not (Test-Path -LiteralPath $StartMenuLink)) { throw "no Start Menu shortcut at $StartMenuLink" }
+  if ($Advertised) {
+    Write-Output 'ok advertised Start Menu shortcut present'
+    return
+  }
+  $target = (New-Object -ComObject WScript.Shell).CreateShortcut($StartMenuLink).TargetPath
+  $want = Join-Path $Dir 'effectcraft.exe'
+  if ($target -ne $want) { throw "the Start Menu shortcut targets '$target', expected '$want'" }
+  Write-Output "ok Start Menu shortcut targets $want"
+}
 
 Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
 $Bin = Join-Path $Work 'bin'
@@ -82,7 +105,18 @@ $LegacyWxs = Join-Path $Work 'effectcraft-legacy.wxs'
 $pathValue = '(?m)^.*<RegistryValue [^>]*Name="(?:Path|InstallDir|InstallFolder)"[^>]*/>\r?\n'
 $text = Get-Content -Raw $Wxs
 if ($text -notmatch $pathValue) { throw "no App Paths Path value in $Wxs to leave out" }
-[IO.File]::WriteAllText($LegacyWxs, ($text -replace $pathValue, ''))
+$text = $text -replace $pathValue, ''
+# Those releases also had the advertised Start Menu shortcut inside effectcraft.exe's File, not the
+# plain one in its own component (effectcraft#5227), so the upgrade covers advertised to plain.
+$plainShortcut = '(?ms)^[ \t]*<Component Id="StartMenuShortcut"[^>]*>.*?</Component>\r?\n'
+if ($text -notmatch $plainShortcut) { throw "no StartMenuShortcut component in $Wxs to leave out" }
+$text = $text -replace $plainShortcut, ''
+$exeFile = '(?m)^([ \t]*)<File Id="EffectcraftExe"([^>]*?)\s*/>'
+if ($text -notmatch $exeFile) { throw "no self-closing EffectcraftExe File in $Wxs to put the advertised shortcut in" }
+$text = $text -replace $exeFile, ('$1<File Id="EffectcraftExe"$2>' + "`n" +
+  '$1  <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="EffectCraft" Description="EffectCraft motion graphics and visual effects" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="EffectcraftIcon.ico" IconIndex="0" />' + "`n" +
+  '$1</File>')
+[IO.File]::WriteAllText($LegacyWxs, $text)
 # The legacy source lives in the scratch folder, so its local include must travel with it.
 Copy-Item (Join-Path $PSScriptRoot 'install-policy.wxi') (Join-Path $Work 'install-policy.wxi')
 
@@ -210,15 +244,18 @@ if (Test-Path -LiteralPath $AppPaths) { throw 'EffectCraft is already installed 
 Invoke-Msiexec 'install the legacy package to a custom folder' @('/i', "`"$($Msi['0.0.1'])`"", "INSTALLFOLDER=`"$Custom`"")
 Assert-InstalledIn $Custom -NoPathValue
 Assert-DesktopShortcut $true
+Assert-StartMenuShortcut $Custom -Advertised
 if (Test-Path -LiteralPath $Default) { throw "a custom install also wrote $Default" }
 
 Invoke-Msiexec 'upgrade the legacy install without a folder' @('/i', "`"$($Msi['0.0.2'])`"")
 Assert-InstalledIn $Custom
+Assert-StartMenuShortcut $Custom
 if (Test-Path -LiteralPath $Default) { throw "the upgrade moved the install to $Default" }
 
 Invoke-Msiexec 'upgrade again without a folder' @('/i', "`"$($Msi['0.0.3'])`"")
 Assert-InstalledIn $Custom
 Assert-DesktopShortcut $true
+Assert-StartMenuShortcut $Custom
 # Read single values: Get-ItemProperty throws on some machines' malformed Uninstall entries.
 $arp = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' |
   ForEach-Object { if ($_.GetValue('DisplayName') -eq 'EffectCraft') { $_.GetValue('DisplayVersion') } })
@@ -242,10 +279,12 @@ Invoke-Msiexec 'uninstall the custom install' @('/x', "`"$($Msi['0.0.3'])`"")
 if (Test-Path -LiteralPath (Join-Path $Custom 'effectcraft.exe')) { throw 'uninstall left effectcraft.exe behind' }
 if (Test-Path -LiteralPath $AppPaths) { throw 'uninstall left the App Paths registration behind' }
 Assert-DesktopShortcut $false
+Assert-StartMenuShortcut ''
 
 Invoke-Msiexec 'install to the default folder without a desktop shortcut' @('/i', "`"$($Msi['0.0.3'])`"", 'DESKTOPSHORTCUT=0')
 Assert-InstalledIn $Default
 Assert-DesktopShortcut $false
+Assert-StartMenuShortcut $Default
 Invoke-Msiexec 'uninstall the default install' @('/x', "`"$($Msi['0.0.3'])`"")
 if (Test-Path -LiteralPath (Join-Path $Default 'effectcraft.exe')) { throw 'uninstall left effectcraft.exe behind' }
 
@@ -264,4 +303,5 @@ Invoke-Msiexec 'upgrade with DESKTOPSHORTCUT=0' @('/i', "`"$($Msi['0.0.5'])`"", 
 Assert-DesktopShortcut $false
 Invoke-Msiexec 'uninstall the upgraded default install' @('/x', "`"$($Msi['0.0.5'])`"")
 if (Test-Path -LiteralPath (Join-Path $Default 'effectcraft.exe')) { throw 'uninstall left effectcraft.exe behind' }
+Assert-StartMenuShortcut ''
 Write-Output 'MSI folder and desktop shortcut handling ok'
