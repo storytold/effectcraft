@@ -449,6 +449,17 @@ fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {
     assert_close!(f.num("var o = { in: 0 }, n = 0;\nfor (o.in of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
 }
 
+/// A regex or a division right where a statement, an arrow function or a class's name starts or
+/// ends keeps its meaning.
+#[test]
+fn a_slash_after_the_end_of_a_statement_or_a_function_keeps_its_meaning() {
+    let f = fx();
+    assert_close!(f.num("var n = 0;\nfor (var let of /a+b/.exec('ab') || []) n++;\nn", 0.0), 1.0);
+    assert_close!(f.num("`${(()=>{return\n{} /[//]/;})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_close!(f.num("var await = 10;\nfalse ? async x => x : await / (length = 5) / 2;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("function* g() {\n    class C { [yield /a+b/.test('ab')]() {} }\n}\ng().next().value ? 1 : 0", 0.0), 1.0);
+}
+
 /// A comment between a member named like a keyword and its `.` leaves it a member: the `/` after
 /// it divides and does not hide the rest of the source from the scan.
 #[test]

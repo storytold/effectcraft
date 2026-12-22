@@ -195,6 +195,19 @@ enum Paren {
     Params(bool, Within),
     /// Part of what a class extends (`class A extends f(b) {`); whether it is a declaration.
     Extends(bool),
+    /// The `[` of a class's computed name, which is still the code around the class.
+    ClassKey,
+}
+
+/// An open arrow function without braces.
+#[derive(Clone, Copy)]
+struct Arrow {
+    /// How many `(` or `[` and `{` were open, and what the code around it is within.
+    parens: usize,
+    braces: usize,
+    outer: Within,
+    /// Its open `? :`; the `:` of one around it ends it (`a ? x => x : b`).
+    conditionals: usize,
 }
 
 /// What a `{` opens.
@@ -242,6 +255,8 @@ struct Code {
     /// there is `a:` a label, a `{` a block and `function` or `class` a declaration.
     statement: bool,
     word_statement: bool,
+    /// Whether that name comes first in a statement or in a loop's header, where `let` is a keyword.
+    word_first: bool,
     /// The function (`Params`) or class (`Extends`) whose name comes now.
     declares: Option<Paren>,
     parens: Vec<Paren>,
@@ -255,9 +270,7 @@ struct Code {
     within: Within,
     /// Whether the `=>` read now is an `async` function's.
     arrow_async: bool,
-    /// The open arrow functions without braces: how many `(` or `[` and `{` were open, and what
-    /// the code around each is within.
-    arrows: Vec<(usize, usize, Within)>,
+    arrows: Vec<Arrow>,
 }
 
 impl Code {
@@ -276,10 +289,12 @@ impl Code {
         let is = |k: &str| word.iter().copied().eq(k.chars());
         // (Asked only where it counts: it looks back over a run of `+`.)
         let may_start = is_ident_part(ch) || ch == '{';
-        let value = may_start && self.last.is_some() && !is("let") && !self.regex_may_start(c);
+        let value = may_start && self.last.is_some() && !(is("let") && self.word_first) && !self.regex_may_start(c);
         // A value and then a name or a `{` on another line: a statement starts without a `;`.
         let new_line = self.last.is_some_and(|(_, at)| c.get(at + 1..i).is_some_and(|gap| gap.iter().any(|x| is_line_break(*x))));
-        let starts = self.statement || is("else") || is("do") || (new_line && value);
+        // (Nor may a line break follow these: `return⏎{}` is `return; {}`.)
+        let ends_line = value || is("return") || is("break") || is("continue") || is("yield");
+        let starts = self.statement || is("else") || is("do") || (new_line && ends_line);
         self.settle_word(c, ch, new_line, starts && may_start);
         let mut statement = false;
         match ch {
@@ -290,8 +305,10 @@ impl Code {
             ')' | ']' => {
                 self.closed = self.parens.pop().unwrap_or_default();
                 self.end_arrows(self.parens.len() + 1);
-                if matches!(self.closed, Paren::Extends(_)) {
-                    self.declares = Some(self.closed);
+                match self.closed {
+                    Paren::Extends(_) => self.declares = Some(self.closed),
+                    Paren::ClassKey => self.within = Within::default(),
+                    _ => {}
                 }
                 statement = matches!(self.closed, Paren::Loop(_) | Paren::Header);
             }
@@ -314,8 +331,14 @@ impl Code {
                 if let Some((_, open)) = self.case.as_mut().filter(|(parens, _)| *parens == self.parens.len()) {
                     *open += 1;
                 }
+                if let Some(arrow) = self.arrow_here() {
+                    arrow.conditionals += 1;
+                }
             }
-            ':' => statement = self.ends_case() || (self.word_statement && !word.is_empty()),
+            ':' => {
+                self.end_arrows_at_colon();
+                statement = self.ends_case() || (self.word_statement && !word.is_empty());
+            }
             _ => {}
         }
         if is_ident_part(ch) {
@@ -361,7 +384,7 @@ impl Code {
             self.end_arrows(self.parens.len());
         }
         if self.after_arrow(c) && ch != '{' {
-            self.arrows.push((self.parens.len(), self.braces.len(), self.within));
+            self.arrows.push(Arrow { parens: self.parens.len(), braces: self.braces.len(), outer: self.within, conditionals: 0 });
             self.within = Within { asyncs: self.arrow_async, generator: false };
         }
         let word = self.keyword(c);
@@ -403,8 +426,24 @@ impl Code {
         match self.declares.take() {
             Some(p) => p,
             None if ch == '(' && is("async") && !new_line => Paren::Async,
+            None if ch == '[' && self.at_class_key() => {
+                self.within = self.braces.last().map(|b| b.outer).unwrap_or_default();
+                Paren::ClassKey
+            }
             None => Paren::Other,
         }
+    }
+
+    /// Is a `[` here the start of a computed name in a class (and not an index in a field's value)?
+    fn at_class_key(&self) -> bool {
+        self.among_keys() == Some(Body::Class)
+            && (self.word_key
+                || self.last.is_some_and(|(p, _)| match p {
+                    '{' | ';' => true,
+                    '}' => self.block_closed,
+                    '*' => self.braces.last().is_some_and(|b| b.method.generator),
+                    _ => false,
+                }))
     }
 
     /// Note a `{`; `block` says whether it may be a block. Gives whether a statement follows it.
@@ -433,7 +472,7 @@ impl Code {
             self.block_closed = b.statement_follows;
             self.parens.truncate(b.parens);
             // (Those that started in it are over too.)
-            while self.arrows.last().is_some_and(|(_, braces, _)| *braces > self.braces.len()) {
+            while self.arrows.last().is_some_and(|a| a.braces > self.braces.len()) {
                 self.arrows.pop();
             }
             self.within = b.outer;
@@ -455,11 +494,28 @@ impl Code {
     /// The arrow functions without braces that started in at least `parens` open `(` or `[`, in the
     /// braces open now, end here.
     fn end_arrows(&mut self, parens: usize) {
-        while let Some((p, b, outer)) = self.arrows.last().copied()
-            && b >= self.braces.len()
-            && p >= parens
+        while let Some(a) = self.arrows.last().copied()
+            && a.braces >= self.braces.len()
+            && a.parens >= parens
         {
-            self.within = outer;
+            self.within = a.outer;
+            self.arrows.pop();
+        }
+    }
+
+    /// The arrow function without braces that the code here is directly in.
+    fn arrow_here(&mut self) -> Option<&mut Arrow> {
+        self.arrows.last_mut().filter(|a| a.parens == self.parens.len() && a.braces == self.braces.len())
+    }
+
+    /// A `:` closes a `?` of the arrow function it is in, or ends that function if it has none open.
+    fn end_arrows_at_colon(&mut self) {
+        while let Some(arrow) = self.arrow_here() {
+            if arrow.conditionals > 0 {
+                arrow.conditionals -= 1;
+                return;
+            }
+            self.within = arrow.outer;
             self.arrows.pop();
         }
     }
@@ -495,6 +551,7 @@ impl Code {
         self.before_ends_value = value;
         self.after_for = keyword && self.word_is(c, "for");
         self.word_statement = starts || (keyword && is_async && self.word_statement);
+        self.word_first = starts || self.last.is_none() || (last == '(' && self.in_loop_header());
         self.after_async = keyword && is_async;
         self.word = Some((i, member || self.word_key));
     }
@@ -2012,6 +2069,36 @@ mod tests {
         assert_eq!(written_names("async function f() { for await (length of [5]) {} }"), ["length"]);
         assert_eq!(written_names("async function f() { for await ([ease, o.x] of a) {} }"), ["ease"]);
         assert!(written_names("async function f() { await (length in o); }").is_empty(), "no loop");
+    }
+
+    /// A `/` right after the end of a statement or an arrow function, and in a class's computed name.
+    #[test]
+    fn a_regex_is_told_from_a_division_where_the_code_around_it_ends() {
+        // Each `/a+b/` is a regex, so its `+` is no arithmetic.
+        for code in [
+            "for (var let of /a+b/.exec('ab') || []) n++",
+            "for (let let_ of /a+b/.exec('ab') || []) n++",
+            "function f() { return\n{} /a+b/ }",
+            "l: for (;;) { break\n{} /a+b/ }",
+            "function* g() { yield\n{} /a+b/ }",
+            "function* g() { class C { [yield /a+b/.test('ab')]() {} } }",
+            "function* g() { class C { x = 1; *[yield /a+b/.test('ab')]() {} } }",
+            "function* g() { class C { m() {} [yield /a+b/.test('ab')] = 1 } }",
+            "async (x) => x ? await /a+b/ : await /a+b/",
+            "async (x) => (c ? y => y : 1, await /a+b/)",
+        ] {
+            assert_eq!(n(&rewrite(code)), n(code), "{code}");
+            assert_eq!(tokenize(&format!("`${{{code}\n}}`; a")).0.len(), 3, "{code}");
+        }
+        // And each `/ (…) /` divides twice.
+        for code in [
+            "var await = 10; false ? async x => x : await / (length = 5) / 2",
+            "var await = 10; c ? async x => x ? 1 : 2 : await / (length = 5) / 2",
+            "var let = 10, a = let / (length = 5) / 2",
+            "function f() { return {} / (length = 5) / 2 }",
+        ] {
+            assert_eq!(written_names(code).iter().filter(|x| *x == "length").count(), 1, "{code}");
+        }
     }
 
     /// The text of a template inside a `${…}` is text, not code: a `//`, a `/*` or a quote in it
