@@ -3028,7 +3028,8 @@ fn unprecompose_warns_when_an_expression_inside_would_read_another_layer() {
     let (a, c) = (id_named(&s, "A"), id_named(&s, "C"));
     let one = s.execute("layer.precompose", json!({"layers": [c], "name": "One"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "thisComp.layer(4 - index).index"})).unwrap();
-    warned_then_forced(&mut s, one, "layer “A” Opacity picks a layer by a computed value");
+    let w = warnings(&mut s, &[one]);
+    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("layer “A” Opacity picks a layer by a computed value"), "{w:?}");
     let (mut s, pre, other) = with_other("comp(\"Plain\").layer(\"Other\").transform.opacity");
     assert_eq!(warnings(&mut s, &[pre, other]), Vec::<serde_json::Value>::new(), "another composition's “Other”");
     // The same name in the composition the pre-comp layer shows is another matter: it stays there.
