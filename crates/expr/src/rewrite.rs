@@ -272,7 +272,8 @@ impl Code {
         let mut statement = ["else", "do"].iter().any(|k| is(k));
         // A value and then a name or a `{` on another line: a statement starts without a `;`.
         let new_line = self.last.is_some_and(|(_, at)| c.get(at + 1..i).is_some_and(|gap| gap.iter().any(|x| is_line_break(*x))));
-        if is("function") || is("class") {
+        // (Not an object's key: `{class: 1}`, which only a `:` follows.)
+        if (is("function") || is("class")) && ch != ':' {
             // After a value it is on a line of its own, as nothing else may stand there.
             let declares = self.word_statement || self.before_ends_value;
             self.declares = Some(if declares { Body::Declaration } else { Body::Expression });
@@ -1331,12 +1332,15 @@ pub fn written_names(src: &str) -> Vec<String> {
     if over_rewrite_limit(src) {
         return Vec::new();
     }
-    let (toks, _) = tokenize(&line_breaks_as_newlines(src));
+    let text = line_breaks_as_newlines(src);
+    let (toks, _) = tokenize(&text);
     if too_nested(&toks) {
         return Vec::new();
     }
+    // What the whole text holds, which a template's own text does not show (see `template_written`).
+    let outer = marks(&text.chars().collect::<Vec<_>>());
     let mut names = Names::default();
-    collect_written(&build(toks), &mut names);
+    collect_written(&build(toks), &mut names, &outer);
     names.list
 }
 
@@ -1383,7 +1387,7 @@ fn decode_ident(text: &str) -> String {
 
 /// One pass over `items`, so a long expression costs time in proportion to its length: each item
 /// is looked at once at its level, a group once more at most (a `for` header).
-fn collect_written(items: &[Item], names: &mut Names) {
+fn collect_written(items: &[Item], names: &mut Names, outer: &Marks) {
     // Inside a `var` statement, to its `;`, and whether the next item starts a declarator.
     let (mut decl, mut declarator) = (false, false);
     for (i, item) in items.iter().enumerate() {
@@ -1396,16 +1400,16 @@ fn collect_written(items: &[Item], names: &mut Names) {
                 (decl, declarator) = (true, true);
                 continue;
             }
-            Item::Tok(t) if t.kind == Kind::Template => template_written(t, names),
+            Item::Tok(t) if t.kind == Kind::Template => template_written(t, names, outer),
             Item::Tok(t) if t.kind == Kind::Ident && (declares || is_assigned(items, i)) => names.add(t),
             // `var [a, b]`, `[a, b] = …`, `({a} = …)`, `(a) = …`: every name in the pattern.
-            Item::Group { inner, .. } if declares || is_assigned(items, i) => all_names(inner, names),
+            Item::Group { inner, .. } if declares || is_assigned(items, i) => all_names(inner, names, outer),
             Item::Group { open, inner, .. } => {
                 let before = |n: usize, kw: &str| i.checked_sub(n).and_then(|k| items[k].tok()).is_some_and(|p| p.is_kw(&[kw]));
                 if open.is("(") && (before(1, "for") || (before(1, "await") && before(2, "for"))) {
-                    for_target(inner, names);
+                    for_target(inner, names, outer);
                 }
-                collect_written(inner, names);
+                collect_written(inner, names, outer);
             }
             _ => {}
         }
@@ -1416,12 +1420,12 @@ fn collect_written(items: &[Item], names: &mut Names) {
 }
 
 /// `for (a of …)`, `for ([a, b] in …)`: the names before the `of` or `in`.
-fn for_target(head: &[Item], names: &mut Names) {
+fn for_target(head: &[Item], names: &mut Names, outer: &Marks) {
     if head.iter().any(|it| it.is(";")) {
         return;
     }
     if let Some(k) = head.iter().position(|it| it.tok().is_some_and(|t| t.is_kw(&["of", "in"]))) {
-        all_names(&head[..k], names);
+        all_names(&head[..k], names, outer);
     }
 }
 
@@ -1434,12 +1438,23 @@ fn for_target(head: &[Item], names: &mut Names) {
 /// `skip_template` finds from the characters alone, taking a `/` for a regex or a division by what
 /// came before it) or an HTML-like comment (`<!--`, `-->`), and when the template ends before its
 /// token does.
-fn template_written(t: &Tok, names: &mut Names) {
+///
+/// `outer` is [`marks`] of the whole text. The template's own text does not show an `async`
+/// function or a generator around it, whose `await` and `yield` are keywords (`yield /}/` starts
+/// a regex, whose `}` ends no substitution): where the text has one, anywhere, they are keywords
+/// here too, which keeps the end uncertain, and every name listed, when a regex follows.
+fn template_written(t: &Tok, names: &mut Names, outer: &Marks) {
     if !t.text.contains("${") {
         return;
     }
     let c: Vec<char> = t.text.chars().collect();
-    let m = marks(&c);
+    let mut m = marks(&c);
+    if outer.async_at != usize::MAX {
+        m.async_at = 0;
+    }
+    if outer.generator_at != usize::MAX {
+        m.generator_at = 0;
+    }
     let mut i = 1;
     while i < c.len() {
         match c[i] {
@@ -1452,7 +1467,7 @@ fn template_written(t: &Tok, names: &mut Names) {
                 let start = i + 2;
                 match lex(&c, start, true, &m) {
                     (toks, _, Some(end)) if certain_end(&toks, &c[start..end]) => {
-                        collect_written(&build(toks), names);
+                        collect_written(&build(toks), names, outer);
                         i = end + 1;
                     }
                     _ => {
@@ -1541,13 +1556,13 @@ fn every_name(c: &[char], names: &mut Names) {
 /// `a[0]`, `` t`…` ``), which no target is followed by. The other names its defaults and computed
 /// keys read are listed too: never written, they cost the expression a `with` scope (see
 /// `Runtime::script`).
-fn all_names(items: &[Item], names: &mut Names) {
+fn all_names(items: &[Item], names: &mut Names, outer: &Marks) {
     for (i, item) in items.iter().enumerate() {
         match item {
-            Item::Tok(t) if t.kind == Kind::Template => template_written(t, names),
+            Item::Tok(t) if t.kind == Kind::Template => template_written(t, names, outer),
             Item::Tok(t) if !after_dot(items, i) && !used_as_value(items.get(i + 1)) => names.add(t),
             Item::Tok(_) => {}
-            Item::Group { inner, .. } => all_names(inner, names),
+            Item::Group { inner, .. } => all_names(inner, names, outer),
         }
     }
 }
@@ -1747,6 +1762,11 @@ mod tests {
             "a+++/[/*]/.source",
             "typeof\u{feff}/[/*]/",
             "(() => { if (a) {} /[/*]/; })()",
+            // An object's key named `class` or `function` declares nothing: the next `{` is a block.
+            "(() => { var o = {class: 1}; if (a) {} /[//]/; })()",
+            "(() => { var o = {function: 1}; try {} catch (e) {} /[//]/; })()",
+            "(() => { var o = {class: 1, function: 2}; { } /[//]/; })()",
+            "(() => { var o = {\n class: 1,\n function : 2 }; if (a) {} else {} /[//]/; })()",
             "(() => { if (a) {} /[//]/.test(s); })()",
             "(() => { if (a) {} /[`]/.test(s); })()",
             "(() => { if (a) { } else { } /}/.test(s); })()",
@@ -1879,6 +1899,27 @@ mod tests {
         assert_eq!(super::marks(&"a * b; (a) * (b); f(x) *(y)".chars().collect::<Vec<_>>()).generator_at, usize::MAX);
         assert_eq!(super::marks(&"a = `async`;".chars().collect::<Vec<_>>()).async_at, 5);
         assert_eq!(super::marks(&"asyncs + xasync + o.fasync".chars().collect::<Vec<_>>()).async_at, usize::MAX);
+    }
+
+    /// A template in a generator or an `async` function: its `yield` and `await` are keywords, which
+    /// the template's own text does not show, so a regex after one (whose `}` ends no substitution)
+    /// keeps the end uncertain, and a write after it is found.
+    #[test]
+    fn a_write_after_a_regex_in_a_generator_or_an_async_function_is_found() {
+        for src in [
+            "function* g() { `${yield /}/ ? (length = 5) : 0}`; }",
+            "var g = function* () { `${yield /}/ ? (length = 5) : 0}`; };",
+            "var o = { *g() { `${yield /}/ ? (length = 5) : 0}`; } };",
+            "async function f() { `${await /}/ ? (length = 5) : 0}`; }",
+            "var f = async () => `${await /}/ ? (length = 5) : 0}`;",
+            "var o = { async m() { `${await /}/.test(s) ? (length = 5) : 0}`; } };",
+            "async function f() { `${`${await /}/ ? (length = 5) : 0}`}`; }",
+            "async function f() { var [a = `${await /}/ ? (length = 5) : 0}`] = []; }",
+        ] {
+            assert!(written_names(src).contains(&"length".to_string()), "{src}");
+        }
+        // Without one around it, they are names, and a division after one is certain.
+        assert_eq!(written_names("`${Math.round(await / 2)} ${Math.round(yield / 2)}`"), Vec::<String>::new());
     }
 
     /// `for await (length of …)` writes its target like any other loop.

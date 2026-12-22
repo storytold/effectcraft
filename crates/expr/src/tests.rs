@@ -377,10 +377,36 @@ fn array_maths_works_after_a_template_with_a_regex_after_a_block() {
         "(()=>{ if(1){} /[/*]/; })()",
     ] {
         assert_close!(f.num(&format!("`${{{code}}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        // Its own write of a locked name is found too.
+        assert_close!(f.num(&format!("`${{{code}}}`; '*/'; length = 5; length === 5 ? 1 : 0"), 0.0), 1.0);
     }
     assert_close!(f.num("var of, n = 0; for (of of /a+b/.exec('ab') || []) n++; n", 0.0), 1.0);
     // An object or a function body is followed by a division.
     assert_close!(f.num("`${({}).x / 2}${({a: 1}).a / 2}${(function(){}).length / 2}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
+    // Each division gives its value (JavaScript's: 1 / 2 = 0.5, a function of two parameters / 2 = 1).
+    assert_close!(f.num("Number(`${({a: 1}).a / 2}${((a, b) => 0).length / 2}`)", 0.0), 0.51);
+}
+
+/// A write in a template, after a regex that `yield` or `await` takes for its operand, is the
+/// expression's own: the regex's `}` ends no substitution.
+#[test]
+fn a_write_after_a_regex_in_a_generator_or_an_async_function_is_the_expressions_own() {
+    let f = fx();
+    assert_close!(f.num("function* g(){ `${yield /}/ ? (length = 5) : 0}`; }\nvar it = g(); it.next(); it.next(true);\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("async function f(){ `${false ? await /}/ : (length = 5)}`; }\nf();\nlength === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// An object's key named `class` or `function` declares nothing: a regex after the next block is
+/// still a regex, and the array sum after the template is elementwise.
+#[test]
+fn array_maths_works_after_a_template_after_an_object_key_named_class_or_function() {
+    let f = fx();
+    for key in ["class", "function"] {
+        assert_close!(
+            f.num(&format!("`${{(() => {{ var o = {{{key}: 'a'}}; if (1) {{}} /[//]/.test('/'); }})()}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0),
+            4.0
+        );
+    }
 }
 
 /// A name written with an escape is no keyword, so a `/` after it in a template divides.
@@ -389,6 +415,7 @@ fn array_maths_works_after_a_template_with_an_escaped_name() {
     let f = fx();
     for name in ["o.\\u{61}typeof", "o.\\u0061typeof"] {
         assert_close!(f.num(&format!("var o = {{atypeof: 6}};\n`${{{name} / 2}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var o = {{atypeof: 6}};\nNumber(`${{{name} / 2}}`) + (length = 5, length === 5 ? 1 : 0)"), 0.0), 4.0);
     }
     assert_close!(f.num("var of = 6\nof/2; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
 }
