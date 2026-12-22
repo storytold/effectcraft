@@ -3250,10 +3250,10 @@ fn a_recording_ends_when_its_comp_is_closed() {
 
 /// A selected pin deleted during a recording (by a script or agent), or turned into one that records
 /// no motion, is left out: the dragged pin is still recorded. Without the dragged pin nothing is,
-/// and the current time goes back.
+/// nor when the release is missed and the middle button pans. The current time goes back each time.
 #[test]
 fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
-    for case in ["other deleted", "other starch", "dragged deleted"] {
+    for case in ["other deleted", "other starch", "dragged deleted", "release missed"] {
         let (mut h, id, bend) = puppet_harness();
         h.state_mut().ui.tool = Tool::Puppet;
         h.run_steps(2);
@@ -3278,17 +3278,29 @@ fn a_recording_goes_on_without_a_pin_deleted_meanwhile() {
             let kind = l.props.find_group(other).unwrap().get("kind").unwrap().uid;
             let starch = effectcraft_engine::effects::puppet::PinKind::Starch.index();
             s.execute("prop.set", json!({"layer": id, "prop": kind, "value": starch})).unwrap();
-        } else {
+        } else if case != "release missed" {
             let gone = if case == "other deleted" { other } else { lead };
             s.execute("puppet.removePin", json!({"layer": id, "pin": gone})).unwrap();
         }
         let end = at + vec2(45.0, 0.0);
         h.event(Event::PointerMoved(end));
         h.step();
+        if case == "release missed" {
+            let ctx = h.ctx.clone();
+            effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id})).unwrap();
+            h.step();
+        }
         h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers });
         h.run_steps(2);
-        if case == "dragged deleted" {
-            assert_eq!(h.state().session.time(), began, "{case}: status {}", h.state().ui.status);
+        if case == "release missed" {
+            h.event(Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
+            h.run_steps(3);
+            assert_ne!(h.state().session.time(), began, "the release was missed");
+            drag_with(&mut h, egui::PointerButton::Middle, end, end + vec2(40.0, 20.0));
+        }
+        assert_eq!(h.state().session.time(), began, "{case}: status {}", h.state().ui.status);
+        if matches!(case, "dragged deleted" | "release missed") {
             assert_eq!(pin_keys(&h, id, other).1.len(), 1, "{case}: nothing recorded");
         } else {
             assert!(pin_keys(&h, id, lead).1.len() > 1, "{case}: {:?}, status {}", pin_keys(&h, id, lead), h.state().ui.status);

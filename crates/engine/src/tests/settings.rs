@@ -575,6 +575,9 @@ fn noted_time_changes_go_back_without_touching_other_times() {
     std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().duration = at(2.0);
     s.restore_times(&moved);
     assert_eq!(s.time_of(outer), at(1.9));
+    // Given the last frame it now has, it keeps that.
+    s.restore_times(&[(outer, (at(1.0), at(3.0)))].into());
+    assert_eq!(s.time_of(outer), at(1.9));
 }
 
 #[test]

@@ -1352,6 +1352,15 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     v.text_owns = text_owns;
 }
 
+/// Forget the gesture in progress. The current times a recording ran along with go back, whether it
+/// was recorded, refused or dropped.
+fn end_gesture(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id) {
+    if let Some(Gesture::PuppetRecord { moved, .. }) = ui.data(|d| d.get_temp(gid)) {
+        app.session.restore_times(&moved);
+    }
+    ui.data_mut(|d| d.remove::<Gesture>(gid));
+}
+
 /// A middle-drag pans with any tool and doesn't enter the gesture phases, so nothing else can
 /// happen under it (#2854). A left-button gesture already running keeps going until it ends.
 fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v: &Vw<'_>) -> bool {
@@ -1360,7 +1369,7 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
         return false;
     }
     // No left button: a stored gesture is one whose release the viewer missed.
-    ui.data_mut(|d| d.remove::<Gesture>(v.gid));
+    end_gesture(app, ui, v.gid);
     crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Middle);
     // Movement from before the press (in its frame) is not part of the drag.
     let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { egui::Vec2::ZERO } else { i.pointer.delta() });
@@ -1849,10 +1858,7 @@ fn drop_puppet_gesture(app: &mut EffectcraftApp, ui: &mut egui::Ui, gid: egui::I
     if !left && !hidden {
         return false;
     }
-    if let Some(PuppetRecord { moved, .. }) = gesture {
-        app.session.restore_times(moved);
-    }
-    ui.data_mut(|d| d.remove::<Gesture>(gid));
+    end_gesture(app, ui, gid);
     app.ui.status = crate::i18n::tr(if hidden { super::puppet_tool::PINS_HIDDEN } else { super::puppet_tool::RECORDING_LEFT }).to_string();
     true
 }
@@ -2141,11 +2147,6 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     let gesture = v.gesture.clone();
     let comp = v.comp;
     if resp.drag_stopped() {
-        // The frame of the release has added its sample to a recording, and moved the time with it.
-        let gesture = match gesture {
-            Some(g @ Gesture::PuppetRecord { .. }) => ui.data(|d| d.get_temp(gid)).or(Some(g)),
-            other => other,
-        };
         if let (Some(g), Some(pos)) = (gesture, resp.interact_pointer_pos()) {
             match g {
                 Gesture::PinMarquee { start } => {
@@ -2165,14 +2166,12 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         }
                     }
                 }
-                Gesture::PuppetRecord { layer, pin, others, cti, moved, samples, .. } => {
+                Gesture::PuppetRecord { layer, pin, others, cti, samples, .. } => {
                     // One deleted or replaced meanwhile would make the engine refuse the whole recording.
                     let taken: Vec<_> = others.iter().chain([&pin]).map(|p| (layer, *p)).collect();
                     let others = comp.layer(layer).map(|l| super::puppet_tool::recorded_with(l, pin, &taken)).unwrap_or_default();
                     let pts: Vec<serde_json::Value> = samples.iter().map(|(t, p)| json!([t, p[0], p[1]])).collect();
                     let q = json!({"layer": layer.0, "pin": pin, "pins": others, "samples": pts, "start": cti.seconds()});
-                    // Whether it is recorded or refused, the time it ran along with goes back.
-                    app.session.restore_times(&moved);
                     match app.session.execute("puppet.recordPin", q) {
                         Ok(_) => {
                             for p in std::iter::once(pin).chain(others) {
@@ -2241,8 +2240,8 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                 _ => {}
             }
         }
+        end_gesture(app, ui, gid);
         ui.data_mut(|d| {
-            d.remove::<Gesture>(gid);
             let n: u64 = d.get_temp(egui::Id::unique("viewer-drag-n")).unwrap_or(0);
             d.insert_temp(egui::Id::unique("viewer-drag-n"), n + 1);
         });

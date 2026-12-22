@@ -184,9 +184,7 @@ impl Session {
     pub fn restore_times(&mut self, moved: &BTreeMap<ItemId, (Tick, Tick)>) {
         let edited = commands::text_edit::active_editor_snapshot(self);
         for (c, (was, left)) in moved {
-            if let Some(comp) = self.project.comp(*c)
-                && comp_frame_at(comp, self.time_of(*c)) == comp_frame_at(comp, *left)
-            {
+            if let Some(comp) = self.project.comp(*c).filter(|_| self.time_of(*c) == *left) {
                 let t = comp_frame_at(comp, *was);
                 self.state.times.insert(*c, t);
             }
