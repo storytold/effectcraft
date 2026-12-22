@@ -284,15 +284,18 @@ pub struct PropGroup {
 impl fmt::Debug for PropGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Roto Brush keys in 0.22–0.24 include the Debug text of mask and effect groups.
-        // Keep their original field order and omit the Polystar metadata when absent.
-        // Merge creation mode is UI metadata and must not affect Debug-based cache keys.
-        let Self { uid, match_id, name, kind, enabled, label, polystar_created_as_star, merge_created_as_add: _, children } = self;
-        let mut group = f.debug_struct("PropGroup");
-        group.field("uid", uid).field("match_id", match_id).field("name", name).field("kind", kind).field("enabled", enabled).field("label", label);
-        if let Some(star) = polystar_created_as_star {
-            group.field("polystar_created_as_star", star);
-        }
-        group.field("children", children).finish()
+        // Keep their original field order. The Polystar and Merge creation metadata is UI-only
+        // and must not affect Debug-based render and disk cache keys.
+        let Self { uid, match_id, name, kind, enabled, label, polystar_created_as_star: _, merge_created_as_add: _, children } = self;
+        f.debug_struct("PropGroup")
+            .field("uid", uid)
+            .field("match_id", match_id)
+            .field("name", name)
+            .field("kind", kind)
+            .field("enabled", enabled)
+            .field("label", label)
+            .field("children", children)
+            .finish()
     }
 }
 
