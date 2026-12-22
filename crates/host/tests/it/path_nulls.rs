@@ -117,7 +117,8 @@ fn a_grouped_shape_path_follows_its_nulls_without_moving() {
     assert!(near(after[1], before[1]) && near(after[2], before[2]));
 }
 
-/// Two sibling groups (named alike, or the second after the kind both are), the path in the second, which is moved; beside the path, in
+/// Two sibling groups (named alike, or the second after a sibling's kind) and an empty path item,
+/// the path in the second group, which is moved; beside the path, in
 /// its group, a different path of the same name. Returns the session, the layer and the path.
 fn twin_groups(first_name: &str, second_name: &str) -> (Session, u64, String) {
     let mut s = effectcraft_host::session();
@@ -125,6 +126,8 @@ fn twin_groups(first_name: &str, second_name: &str) -> (Session, u64, String) {
     let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
     let first = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
     let second = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    // A path item beside the groups, with no vertices: `content("maskPath")` finds it.
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path"})).unwrap();
     let decoy = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": second["uid"]})).unwrap();
     let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": second["uid"]})).unwrap();
     for (it, name) in [(&first, first_name), (&second, second_name), (&decoy, "Path"), (&item, "Path")] {
@@ -164,6 +167,7 @@ fn a_rig_reads_its_own_group_and_path_among_namesakes() {
     let (mut s, l, path) = twin_groups("Twin", "Twin");
     let before = drawn(&s, l);
     let nulls = ids(&s.execute("paths.nullsFollowPoints", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+    assert_eq!(nulls.len(), 3, "one null per vertex");
     let mine = &before[before.len() - 3..];
     for (n, v) in nulls.iter().zip(mine) {
         let at = following(&mut s, *n);
@@ -200,15 +204,20 @@ fn points_follow_nulls_survives_a_group_scaled_to_zero() {
     assert!(back.iter().zip(&before).all(|(a, b)| near(*a, *b)), "the path is at {back:?}, was {before:?}");
 }
 
-/// A group named `group` answers to `content("group")` only after its siblings, which are all
-/// groups: the rig still reads the one it was made from.
+/// A group named after a sibling's match id (`group`, or `maskPath` beside a path item) is not
+/// what `content(name)` finds: the rig still reads the one it was made from.
 #[test]
 fn a_rig_reads_a_group_named_after_its_kind() {
-    let (mut s, l, path) = twin_groups("Group 1", "group");
-    let before = drawn(&s, l);
-    let nulls = ids(&s.execute("paths.nullsFollowPoints", json!({"layer": l, "path": path})).unwrap()["nulls"]);
-    for (n, v) in nulls.iter().zip(&before[before.len() - 3..]) {
-        let at = following(&mut s, *n);
-        assert!(near(at, *v), "null {n} follows {at:?}, its vertex is drawn at {v:?}");
+    // `group` is every group's match id; `path`, which `maskPath` stands for, is a path item's,
+    // and the first group holds one.
+    for name in ["group", "maskPath"] {
+        let (mut s, l, path) = twin_groups("Group 1", name);
+        let before = drawn(&s, l);
+        let nulls = ids(&s.execute("paths.nullsFollowPoints", json!({"layer": l, "path": path})).unwrap()["nulls"]);
+        assert_eq!(nulls.len(), 3, "one null per vertex");
+        for (n, v) in nulls.iter().zip(&before[before.len() - 3..]) {
+            let at = following(&mut s, *n);
+            assert!(near(at, *v), "{name}: null {n} follows {at:?}, its vertex is drawn at {v:?}");
+        }
     }
 }
