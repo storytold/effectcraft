@@ -108,6 +108,15 @@ pub fn combo_text(m: egui::Modifiers, k: egui::Key) -> Option<String> {
     normalize(&s)
 }
 
+/// What the shortcut field records for a key press: a numeric-keypad key by its position
+/// (`Physical+NumpadAdd`), since its logical key is the main-row one; any other key as typed.
+fn record_text(m: egui::Modifiers, k: egui::Key, physical: Option<egui::Key>) -> Option<String> {
+    match physical {
+        Some(p) if p.name().starts_with("Numpad") => combo_text(m, p).map(|t| format!("Physical+{t}")),
+        _ => combo_text(m, k),
+    }
+}
+
 /// Split normalized shortcut text into (ctrl, cmd, alt, shift) and the key.
 fn split(sc: &str) -> ([bool; 4], String) {
     let (head, key) = match sc.strip_suffix("++") {
@@ -216,16 +225,16 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     if st.recording {
         let got = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => Some((*key, *physical_key, *modifiers)),
                 _ => None,
             })
         });
         // The shortcut field must not also type the key it just recorded (Alt+R came out as `rAlt+R`).
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })));
-        if let Some((k, m)) = got {
+        if let Some((k, physical, m)) = got {
             st.recording = false;
             if k != egui::Key::Escape
-                && let Some(txt) = combo_text(m, k)
+                && let Some(txt) = record_text(m, k, physical)
             {
                 st.pending = txt;
             }

@@ -4,8 +4,37 @@ use super::invoke::invoke;
 use super::{EffectcraftApp, PanelKind, Value, json};
 use crate::state::Tool;
 
-/// Shortcut text in this OS's notation (`⇧⌘K` on macOS, `Ctrl+Shift+K` elsewhere).
+/// How a numeric-keypad key is shown (`NumpadAdd` → `Numpad +`).
+fn numpad_label(key: &str) -> Option<String> {
+    let rest = key.strip_prefix("Numpad")?;
+    Some(format!(
+        "Numpad {}",
+        match rest {
+            "Add" => "+",
+            "Subtract" => "-",
+            "Multiply" => "*",
+            "Divide" => "/",
+            "Decimal" => ".",
+            "Comma" => ",",
+            "Equal" => "=",
+            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => d,
+            "Enter" => "Enter",
+            _ => return None,
+        }
+    ))
+}
+
+/// Shortcut text in this OS's notation (`⇧⌘K` on macOS, `Ctrl+Shift+K` elsewhere). A
+/// numeric-keypad key bound by position reads as the key (`Physical+Alt+NumpadAdd` →
+/// `Alt+Numpad +`): on the keypad there is no other key it could be.
 pub fn shortcut_text(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("Physical+")
+        && let Some(key) = rest.rsplit('+').next()
+        && let Some(label) = numpad_label(key)
+    {
+        let text = shortcut_text(rest);
+        return format!("{}{label}", text.strip_suffix(key).unwrap_or(&text));
+    }
     if cfg!(target_os = "macos") {
         let mut out = String::new();
         let parts: Vec<&str> = match s.strip_suffix("++") {
@@ -422,7 +451,9 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
                         || matches!(
                             key,
                             egui::Key::PageUp | egui::Key::PageDown | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown
-                        ) =>
+                        )
+                        // Held numpad + / − keeps rotating, scaling or fading the layers.
+                        || matches!(physical_key, Some(egui::Key::NumpadAdd | egui::Key::NumpadSubtract)) =>
                 {
                     if cfg!(target_arch = "wasm32") && *key == egui::Key::V && modifiers.command && !modifiers.alt && !modifiers.shift {
                         web_paste_press = Some(out.len());

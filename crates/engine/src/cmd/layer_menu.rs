@@ -179,6 +179,50 @@ fn transform_member(prop: &str) -> Option<&'static str> {
     })
 }
 
+/// The numeric-keypad steps: Rotation by `delta` degrees, Opacity by `delta` percent (kept in
+/// 0–100), Scale by `delta` percent on each axis away from zero (a flipped axis grows too, and an
+/// axis shrinks no further than 0; Z only on 3D layers). The value changes at the current time,
+/// so an animated property gets a keyframe there. Locked layers are left out.
+fn step_transform(s: &mut Session, p: &Value, cmd: &str, member: &'static str, delta: f64) -> Result<Value> {
+    let (cid, ids) = layers_p(s, p)?;
+    let mut ids = super::unlocked(s, cid, ids, cmd)?;
+    // A layer named twice (`["#1", "@7"]` for the same one) steps once.
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    let t = s.time();
+    let label = match member {
+        "rotation" => "Rotation",
+        "scale" => "Scale",
+        _ => "Opacity",
+    };
+    let changed = s.edit(label, merge_p(p), |proj, _| {
+        let mut changed = vec![];
+        for lid in &ids {
+            let l = layer_mut(proj, cid, *lid)?;
+            let lt = l.layer_time(t);
+            let three = l.is_3d();
+            let Some(pr) = l.transform_mut().and_then(|tr| tr.get_mut(member)) else { continue };
+            let next = match (member, pr.value_at(lt)) {
+                ("scale", KV::Vec3(v)) => {
+                    let step = |c: f64| if c < 0.0 { (c - delta).min(0.0) } else { (c + delta).max(0.0) };
+                    KV::Vec3([step(v[0]), step(v[1]), if three { step(v[2]) } else { v[2] }])
+                }
+                ("opacity", KV::Scalar(v)) => KV::Scalar((v + delta).clamp(0.0, 100.0)),
+                ("rotation", KV::Scalar(v)) => KV::Scalar(v + delta),
+                _ => continue,
+            };
+            // Only layers whose property changed: Opacity already at 100 doesn't, a new key does.
+            let before = pr.clone();
+            pr.set_value_at(lt, next);
+            if *pr != before {
+                changed.push(lid.0);
+            }
+        }
+        Ok(changed)
+    })?;
+    Ok(json!({"changed": changed}))
+}
+
 fn set_transform(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let prop = str_p(p, "prop").ok_or_else(|| bad("layer.setTransform", "missing `prop`"))?;
@@ -1376,6 +1420,61 @@ pub fn specs() -> Vec<CommandSpec> {
             "{layers?, prop: anchor|position|scale|orientation|rotation|opacity, value}",
             has_layers,
             set_transform
+        ),
+        // Numeric keypad + / −: Rotation, with Alt Scale, with Cmd+Alt Opacity; Shift steps ten.
+        cmd!("layer.rotateClockwise", "Rotate Layers 1° Clockwise", [], Some("Physical+NumpadAdd"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.rotateClockwise", "rotation", 1.0)
+        }),
+        cmd!(
+            "layer.rotateCounterclockwise",
+            "Rotate Layers 1° Counterclockwise",
+            [],
+            Some("Physical+NumpadSubtract"),
+            "{layers?, merge?}",
+            has_layers,
+            |s, p| { step_transform(s, p, "layer.rotateCounterclockwise", "rotation", -1.0) }
+        ),
+        cmd!("layer.rotateClockwise10", "Rotate Layers 10° Clockwise", [], Some("Physical+Shift+NumpadAdd"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.rotateClockwise10", "rotation", 10.0)
+        }),
+        cmd!(
+            "layer.rotateCounterclockwise10",
+            "Rotate Layers 10° Counterclockwise",
+            [],
+            Some("Physical+Shift+NumpadSubtract"),
+            "{layers?, merge?}",
+            has_layers,
+            |s, p| step_transform(s, p, "layer.rotateCounterclockwise10", "rotation", -10.0)
+        ),
+        cmd!("layer.scaleUp", "Scale Layers Up 1%", [], Some("Physical+Alt+NumpadAdd"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.scaleUp", "scale", 1.0)
+        }),
+        cmd!("layer.scaleDown", "Scale Layers Down 1%", [], Some("Physical+Alt+NumpadSubtract"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.scaleDown", "scale", -1.0)
+        }),
+        cmd!("layer.scaleUp10", "Scale Layers Up 10%", [], Some("Physical+Alt+Shift+NumpadAdd"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.scaleUp10", "scale", 10.0)
+        }),
+        cmd!("layer.scaleDown10", "Scale Layers Down 10%", [], Some("Physical+Alt+Shift+NumpadSubtract"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.scaleDown10", "scale", -10.0)
+        }),
+        cmd!("layer.opacityUp", "Increase Layer Opacity 1%", [], Some("Physical+Cmd+Alt+NumpadAdd"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.opacityUp", "opacity", 1.0)
+        }),
+        cmd!("layer.opacityDown", "Decrease Layer Opacity 1%", [], Some("Physical+Cmd+Alt+NumpadSubtract"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.opacityDown", "opacity", -1.0)
+        }),
+        cmd!("layer.opacityUp10", "Increase Layer Opacity 10%", [], Some("Physical+Cmd+Alt+Shift+NumpadAdd"), "{layers?, merge?}", has_layers, |s, p| {
+            step_transform(s, p, "layer.opacityUp10", "opacity", 10.0)
+        }),
+        cmd!(
+            "layer.opacityDown10",
+            "Decrease Layer Opacity 10%",
+            [],
+            Some("Physical+Cmd+Alt+Shift+NumpadSubtract"),
+            "{layers?, merge?}",
+            has_layers,
+            |s, p| step_transform(s, p, "layer.opacityDown10", "opacity", -10.0)
         ),
         cmd!(
             "layer.centerAnchor",
