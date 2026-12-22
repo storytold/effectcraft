@@ -1,8 +1,9 @@
-//! Layer ▸ Un-precompose from the menu: when expanding the pre-comp layer would change the picture
-//! or drop something (the command's dry run lists why), the reasons are shown first and the user
-//! chooses to cancel or to unpack anyway (`force`). Cancel changes nothing; a pre-comp layer
-//! without reasons is unpacked at once, and one that cannot be unpacked at all (locked, not a
-//! pre-comp) reports its error without the prompt. Agents running `layer.unprecompose` with
+//! Layer ▸ Un-precompose from the menu: when expanding a selected pre-comp layer would change the
+//! picture or drop something (the command's dry run lists why), the reasons are shown first and the
+//! user chooses to cancel or to unpack anyway (`force`), once for all selected layers. Cancel
+//! changes nothing; pre-comp layers without reasons are unpacked at once. Selected layers that
+//! cannot be unpacked at all (locked, not a pre-comp) are left alone and named in the status line;
+//! with nothing else selected that is the command's error, without the prompt. Agents running `layer.unprecompose` with
 //! `engine.execute` are never asked: they pass `force` or get the error listing the reasons.
 //!
 //! Automation ids: `dialog.unprecompose.force`, `dialog.unprecompose.cancel`.
@@ -20,11 +21,16 @@ const COMMAND: &str = "layer.unprecompose";
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub command: Option<(Value, Vec<String>)>,
+    /// The project the reasons are about: when it has changed by the time of the answer, they are
+    /// worked out again.
+    project: Option<std::sync::Arc<effectcraft_engine::project::Project>>,
+    /// Whether it unpacks more than one pre-comp layer.
+    pub several: bool,
 }
 
 /// Whether command `id` with `params` needs the prompt first. When it does, the prompt opens
 /// holding the command and the caller must not run it. `Err` when the dry run fails (a locked
-/// layer, a layer that is not a pre-comp, several layers), with the message.
+/// layer, a layer that is not a pre-comp, and no other), with the message.
 pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool, String> {
     if id != COMMAND || params.get("force") == Some(&Value::Bool(true)) || params.get("dryRun") == Some(&Value::Bool(true)) {
         return Ok(false);
@@ -32,21 +38,38 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     let mut dry = params.as_object().cloned().unwrap_or_default();
     dry.insert("dryRun".into(), Value::Bool(true));
     let r = app.session.execute(COMMAND, Value::Object(dry)).map_err(|e| e.to_string())?;
-    let warnings: Vec<String> = r["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let warnings = texts(&r["warnings"]);
     if warnings.is_empty() {
         return Ok(false);
     }
-    // The layer the warnings are about, whatever is selected by the time the prompt is answered.
+    // Only the layers the warnings are about, whatever is selected or unlocked by the time the
+    // prompt is answered. The others are named now.
+    report_skipped(app, id, &r);
     let mut pinned = params.as_object().cloned().unwrap_or_default();
-    if !pinned.contains_key("layer") && !pinned.contains_key("layers") {
-        pinned.insert("layers".into(), json!(app.session.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>()));
-    }
+    pinned.remove("layer");
+    // (`"@id"`: a layer deleted meanwhile is an error, never another one in its place.)
+    let ids = r["precomps"].as_array().into_iter().flatten().map(|id| json!(format!("@{id}")));
+    pinned.insert("layers".into(), ids.collect());
     if let Some(comp) = app.session.active_comp_id().filter(|_| !pinned.contains_key("comp")) {
         pinned.insert("comp".into(), json!(comp.0));
     }
-    app.dialog_state.unprecompose.command = Some((Value::Object(pinned), warnings));
+    let several = r["precomps"].as_array().is_some_and(|l| l.len() > 1);
+    let project = Some(app.session.project.clone());
+    app.dialog_state.unprecompose = Pending { command: Some((Value::Object(pinned), warnings)), project, several };
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
+}
+
+/// Name the selected layers the command left alone in the status line, from its `result`.
+pub(crate) fn report_skipped(app: &mut EffectcraftApp, id: &str, result: &Value) {
+    let skipped = texts(&result["skipped"]);
+    if id == COMMAND && !skipped.is_empty() {
+        app.ui.status = skipped.join("; ");
+    }
+}
+
+fn texts(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
@@ -54,9 +77,20 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         app.dialog = None;
         return;
     };
+    let (heading, dropped) = if app.dialog_state.unprecompose.several {
+        (
+            tr("Unpacking these pre-comp layers changes the picture or drops something:"),
+            tr("What the pre-comp layers themselves carry is dropped. You can undo this."),
+        )
+    } else {
+        (
+            tr("Unpacking this pre-comp layer changes the picture or drops something:"),
+            tr("What the pre-comp layer itself carries is dropped. You can undo this."),
+        )
+    };
     let mut answer: Option<bool> = None;
     super::dialogs::modal_vertical(ctx, "Un-precompose", vec2(520.0, 300.0), t, |ui| {
-        ui.label(egui::RichText::new(tr("Unpacking this pre-comp layer changes the picture or drops something:")).color(t.tab_text_active));
+        ui.label(egui::RichText::new(heading).color(t.tab_text_active));
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
             for w in &warnings {
@@ -64,7 +98,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             }
         });
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(tr("What the pre-comp layer itself carries is dropped. You can undo this.")).color(t.text_dim).size(11.0));
+        ui.label(egui::RichText::new(dropped).color(t.text_dim).size(11.0));
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = tr("Unpack Anyway");
@@ -91,8 +125,15 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 /// The prompt's answer: Cancel (`false`) drops the unpack, Unpack Anyway runs it with `force`.
 fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, go: bool) {
     app.dialog = None;
+    let asked_about = app.dialog_state.unprecompose.project.take();
     let Some((params, _)) = app.dialog_state.unprecompose.command.take() else { return };
     if go {
+        // The answer is about the project as it was. After an edit the prompt opens again with the
+        // reasons there are now.
+        let same = asked_about.is_some_and(|p| std::sync::Arc::ptr_eq(&p, &app.session.project));
+        if !same && guard(app, COMMAND, &params) == Ok(true) {
+            return;
+        }
         // An error is already in the status bar.
         let _ = crate::menus::run_engine(app, ctx, COMMAND, forced(&params));
     }
@@ -177,5 +218,72 @@ mod tests {
         assert_eq!(guard(&mut app, COMMAND, &json!({"layers": [pre], "force": true})), Ok(false));
         assert_eq!(guard(&mut app, COMMAND, &json!({"layers": [pre], "dryRun": true})), Ok(false));
         assert_eq!(guard(&mut app, "layer.precompose", &json!({})), Ok(false));
+    }
+
+    /// Several selected pre-comp layers (#3519): one question for all, whose reasons name their
+    /// layers, and a selected layer that is no pre-comp is named in the status line.
+    #[test]
+    fn several_precomp_layers_are_asked_about_once_and_others_are_named() {
+        let (ctx, mut app) = fresh();
+        let one = scene(&mut app);
+        app.session.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
+        let two = app.session.state.selected_layers[0].0;
+        let plain = app.session.execute("layer.newSolid", json!({"color": "#0000ff", "name": "Plain"})).unwrap()["layer"].as_u64().unwrap();
+        app.session.execute("prop.set", json!({"layer": two, "path": "transform/opacity", "value": 50})).unwrap();
+        app.session.execute("layer.select", json!({"layers": [one, two, plain]})).unwrap();
+        let r = crate::menus::invoke(&mut app, &ctx, COMMAND, json!({})).unwrap();
+        assert_eq!(r, json!({"dialog": "unprecompose"}));
+        assert!(app.dialog_state.unprecompose.several);
+        let (_, warnings) = app.dialog_state.unprecompose.command.clone().unwrap();
+        assert!(warnings.len() == 1 && warnings[0].starts_with('“') && warnings[0].contains("Opacity"), "{warnings:?}");
+        assert_eq!(app.ui.status, "“Plain” is not a pre-comp layer");
+        finish(&mut app, &ctx, true);
+        assert_eq!(layer_count(&app.session), 5, "two solids each, and Plain");
+    }
+
+    /// The answer covers the layers the prompt listed: one that was locked then and is unlocked
+    /// before the answer is not unpacked.
+    #[test]
+    fn a_layer_unlocked_while_the_prompt_is_open_is_left_alone() {
+        let (ctx, mut app) = fresh();
+        let one = scene(&mut app);
+        app.session.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
+        let two = app.session.state.selected_layers[0].0;
+        app.session.execute("prop.set", json!({"layer": one, "path": "transform/opacity", "value": 50})).unwrap();
+        app.session.execute("layer.setSwitch", json!({"layers": [two], "switch": "lock", "value": true})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"layers": [one, two]})).unwrap();
+        assert!(app.ui.status.contains("locked"), "{}", app.ui.status);
+        app.session.execute("layer.setSwitch", json!({"layers": [two], "switch": "lock", "value": false})).unwrap();
+        finish(&mut app, &ctx, true);
+        assert_eq!((app.dialog, layer_count(&app.session)), (Some(Dialog::Unprecompose), 2), "the project changed: asked again");
+        finish(&mut app, &ctx, true);
+        assert_eq!(layer_count(&app.session), 3, "two solids and the other pre-comp layer");
+    }
+
+    /// The answer covers the project the prompt was about: after an edit it asks again, with a
+    /// reason that came up. A listed layer that is deleted meanwhile is an error, not another layer.
+    #[test]
+    fn a_reason_that_comes_up_while_the_prompt_is_open_is_asked_about() {
+        let (ctx, mut app) = fresh();
+        let one = scene(&mut app);
+        app.session.execute("edit.duplicate", json!({"layers": [one]})).unwrap();
+        let two = app.session.state.selected_layers[0].0;
+        let opacity =
+            |app: &mut EffectcraftApp, l: u64| app.session.execute("prop.set", json!({"layer": l, "path": "transform/opacity", "value": 50})).unwrap();
+        opacity(&mut app, one);
+        crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"layers": [one, two]})).unwrap();
+        opacity(&mut app, two);
+        finish(&mut app, &ctx, true);
+        assert_eq!((app.dialog, layer_count(&app.session)), (Some(Dialog::Unprecompose), 2), "asked again, nothing changed");
+        // Cancel lets go of the project the prompt was about.
+        let answers = (app.dialog, app.dialog_state.unprecompose.command.clone());
+        finish(&mut app, &ctx, false);
+        assert!(app.dialog.is_none() && app.dialog_state.unprecompose.project.is_none());
+        (app.dialog, app.dialog_state.unprecompose.command) = answers;
+        assert_eq!(app.dialog_state.unprecompose.command.as_ref().unwrap().1.len(), 2);
+        app.session.execute("edit.clear", json!({"layers": [two]})).unwrap();
+        finish(&mut app, &ctx, true);
+        assert!(app.dialog.is_none() && app.ui.status.contains("no layer"), "{}", app.ui.status);
+        assert_eq!(layer_count(&app.session), 1);
     }
 }
