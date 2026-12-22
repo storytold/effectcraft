@@ -324,8 +324,18 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         let bar = rect(h, id);
         click_at(h, pos2(bar.center().x, bar.min.y + 2.0));
         assert_eq!(scrolled(h, id).0, 0.0, "{id}: at the top");
-        // The last control of Tracker, to see that the rows move and not only the bar's value.
-        let last = (id == "tracker.scroll").then_some("tracker.apply");
+        // An option panel's last control, to see that the rows move and not only the bar's value.
+        // (Metadata's are in `metadata_scrolls_to_the_end_of_a_long_comment`.)
+        let last = match panel {
+            PanelKind::Tracker => Some("tracker.apply"),
+            PanelKind::Paint => Some("paint.overlayDifference"),
+            PanelKind::Brushes => Some("brushes.flowPressure"),
+            PanelKind::Wiggler => Some("wiggler.apply"),
+            PanelKind::MotionSketch => Some("motionSketch.start"),
+            PanelKind::MaskInterpolation => Some("maskInterp.apply"),
+            PanelKind::ContentAwareFill => Some("contentFill.generate"),
+            _ => None,
+        };
         let last_at_top = last.map(|key| rect(h, key).min.y);
         drag(h, pos2(bar.center().x, bar.min.y + 6.0), pos2(bar.center().x, bar.max.y + 40.0));
         let end = scrolled(h, id).0;
