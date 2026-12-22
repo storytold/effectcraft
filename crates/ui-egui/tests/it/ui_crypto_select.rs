@@ -261,6 +261,32 @@ fn a_corner_handle_still_scales_with_the_effect_selected() {
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
 
+/// A rotation ring of the layer's 3D gizmo keeps its press too, over the layer where the picker would
+/// take it: the drag turns the layer and picks nothing.
+#[test]
+fn a_gizmo_ring_over_the_layer_still_turns_it_with_the_effect_selected() {
+    let (mut s, ids) = session("ring");
+    s.execute("layer.setSwitch", json!({"layer": ids.plate, "switch": "threeD", "value": true})).unwrap();
+    s.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+    let mut h = harness(s);
+    h.state_mut().ui.viewer.show_layer_controls = true;
+    h.run_steps(2);
+    let a = on_plate(&h, 50.0, 40.0);
+    assert_eq!(hover(&mut h, a).as_deref(), Some("c1_1"), "inside the layer it picks");
+    let at = |id: String| {
+        let [x, y, w, hh] = h.state().auto.find(&id).unwrap_or_else(|| panic!("{id} is registered")).rect;
+        egui::pos2(x + w / 2.0, y + hh / 2.0)
+    };
+    let (ring, pivot) = (at(format!("viewer.gizmo.{}.ring.z", ids.plate)), at(format!("viewer.anchor.{}", ids.plate)));
+    // A quarter turn clockwise round the anchor point.
+    let q = ring - pivot;
+    drag(&mut h, ring, vec2(-q.y, q.x) - q);
+    let turned = h.state_mut().session.execute("prop.get", json!({"layer": ids.plate, "path": "transform/rotation"})).unwrap()["value"].as_f64().unwrap();
+    assert!(turned.abs() > 20.0, "the ring turned the layer: {turned}");
+    assert_eq!(selection(&h, &ids), "", "nothing was picked");
+    let _ = std::fs::remove_dir_all(&ids.dir);
+}
+
 /// From the effect selected to the eyedropper and back: its button selects the Selection
 /// property (the effect itself no longer), so after Esc a click on the layer picks nothing and
 /// no Cryptomatte IDs are kept read.

@@ -1175,3 +1175,39 @@ fn an_axis_key_held_through_the_axes_switch_follows_it() {
     let d = moved_from(&mut h, solid, &p0);
     assert!(d[0] > 10.0 && d[1..] == [0.0; 2], "World: along the world's X only: {d:?}");
 }
+
+/// Where a World arrow would cover a scale handle on the layer's own axis (a quarter turn puts own X on
+/// the world's Y, whose arrow a 300% Y Scale makes long), the handle sits past the arrow and scales.
+#[test]
+fn a_scale_handle_under_a_long_world_arrow_is_past_its_tip() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().ui.viewer.zoom = Some(1.0);
+    let s = &mut h.state_mut().session;
+    s.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    s.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    set(&mut h, solid, "rotation", json!(90.0));
+    let scale = [100.0, 300.0, 100.0];
+    set(&mut h, solid, "scale", json!(scale));
+    settle(&mut h);
+    let (a, tip) = (anchor(&h, solid), centre(&h, &format!("viewer.gizmo.{solid}.y")));
+    assert!(tip.y - a.y > 100.0, "the world Y arrow reaches past where the handle would sit: {:?}", tip - a);
+    let handle = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    assert!((handle.x - a.x).abs() < 6.0 && handle.y > tip.y, "past the world Y arrow's tip {tip:?}: {handle:?}");
+    let p0 = transform(&mut h, solid, "position");
+    drag(&mut h, handle, handle + egui::vec2(0.0, 20.0));
+    let s1 = transform(&mut h, solid, "scale");
+    assert!(s1[0] > scale[0] + 5.0 && s1[1..] == scale[1..], "only X scaled: {s1:?}");
+    assert_eq!(transform(&mut h, solid, "position"), p0, "not moved");
+}
+
+/// Shift with an axis key: the layer stays on the key's axis (own X, turned 45°), where Shift alone
+/// would keep it on the screen's.
+#[test]
+fn shift_leaves_an_axis_key_an_axis_key() {
+    let (mut h, solid) = turned_gizmo_harness();
+    let p0 = transform(&mut h, solid, "position");
+    let from = anchor(&h, solid) + egui::vec2(-50.0, 0.0);
+    drag_with_keys_and(&mut h, from, from + egui::vec2(40.0, 5.0), &[(4, egui::Key::X, true)], egui::Modifiers::SHIFT);
+    let d = moved_from(&mut h, solid, &p0);
+    assert!(d[0] > 5.0 && (d[0] - d[1]).abs() < 1e-3 * d[0] && d[2] == 0.0, "along the layer's own X: {d:?}");
+}

@@ -655,24 +655,50 @@ fn a_scale_handle_s_id_is_off_a_guide_that_crosses_it() {
 /// window has no room for them (down to its smallest width) one button's menu offers the same choices.
 #[test]
 fn the_gizmo_switches_fold_into_a_menu_where_the_tools_bar_is_narrow() {
-    let (mut h, _) = harness("move");
+    let (mut h, solid) = harness("move");
     let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| {
         h.state().auto.find(id).map(|e| egui::Rect::from_min_size(egui::pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])))
     };
     let switches = ["viewer.gizmoMode.move", "viewer.gizmoMode.rotate", "viewer.gizmoMode.scale", "viewer.axisSpace.object", "viewer.axisSpace.world"];
     let others = ["header.snapping", "header.snappingOptions", "header.workspaces", "header.appearance", "header.web", "header.github", "header.discord"];
-    for width in [960.0, 1024.0, 1100.0, 1200.0, 1240.0, 1280.0, 1400.0, 1600.0] {
-        h.set_size(vec2(width, 800.0));
-        h.run_steps(4);
-        let mut shown: Vec<(&str, egui::Rect)> = switches.iter().chain(&["viewer.gizmoMenu"]).filter_map(|id| Some((*id, rect(&h, id)?))).collect();
+    let paint = ["header.fillOptions", "header.fill", "header.strokeOptions", "header.stroke", "header.strokeWidth"];
+    let no_overlap = |h: &Harness<'_, EffectcraftApp>, width: f32, others: &[&'static str]| {
+        let mut shown: Vec<(&str, egui::Rect)> = switches.iter().chain(&["viewer.gizmoMenu"]).filter_map(|id| Some((*id, rect(h, id)?))).collect();
         assert!(!shown.is_empty(), "{width}: the choices are offered");
-        shown.extend(others.iter().map(|id| (*id, rect(&h, id).unwrap_or_else(|| panic!("{width}: {id} is registered")))));
+        shown.extend(others.iter().map(|id| (*id, rect(h, id).unwrap_or_else(|| panic!("{width}: {id} is registered")))));
         for (i, (a, ra)) in shown.iter().enumerate() {
             for (b, rb) in &shown[i + 1..] {
                 assert!(!ra.shrink(0.5).intersects(rb.shrink(0.5)), "{width}: {a} {ra:?} is on {b} {rb:?}");
             }
         }
+    };
+    for width in [960.0, 1024.0, 1100.0, 1200.0, 1240.0, 1280.0, 1400.0, 1600.0] {
+        h.set_size(vec2(width, 800.0));
+        h.run_steps(4);
+        no_overlap(&h, width, &others);
     }
+    // A selected 3D shape layer adds Fill, Stroke and its width, here with the most digits, to the bar.
+    let s = &mut h.state_mut().session;
+    let shape =
+        s.execute("shape.newPath", json!({"vertices": [[10.0, 10.0], [90.0, 10.0], [50.0, 80.0]], "space": "comp"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": shape, "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [shape]})).unwrap();
+    s.execute("shape.fillStroke", json!({"layers": [shape], "strokeWidth": 1000.0})).unwrap();
+    let with_paint = [&others[..], &paint[..]].concat();
+    let mut open_at = vec![];
+    for step in 0..=40 {
+        let width = 1200.0 + 10.0 * step as f32;
+        h.set_size(vec2(width, 800.0));
+        h.run_steps(3);
+        if has(&h, switches[0]) {
+            no_overlap(&h, width, &with_paint);
+            open_at.push(width);
+        }
+    }
+    assert!(open_at.first().is_some_and(|w| *w > 1200.0), "the widths cross the one where the switches open: {open_at:?}");
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    h.set_size(vec2(1600.0, 800.0));
+    h.run_steps(4);
     assert!(switches.iter().all(|id| has(&h, id)), "a wide window shows the switches");
 
     h.set_size(vec2(1024.0, 800.0));
