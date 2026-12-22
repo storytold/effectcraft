@@ -99,8 +99,12 @@ fn dragging_a_locked_layer_marker_shows_neither_grabbing_nor_no_drop() {
         h.event(Event::PointerMoved(at + vec2(10.0 * k as f32, 0.0)));
         h.step();
     }
-    let held = h.output().platform_output.cursor_icon;
-    assert_ne!(held, CursorIcon::Grabbing, "a locked marker is not moved, so it is not shown as held");
-    assert_ne!(held, CursorIcon::NoDrop, "the ignored drag is shown by the default cursor");
+    // the marker did receive the drag (the state the marker code keeps while one is in progress)
+    let drag = h.ctx.data(|d| d.get_temp::<(Option<u64>, usize, bool)>(egui::Id::unique("marker-drag")));
+    assert_eq!(drag, Some((Some(layer), 0, false)), "the drag of the locked marker started");
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Default, "the ignored drag is shown by the default cursor");
     press(&mut h, at + vec2(60.0, 0.0), false);
+    h.run_steps(3);
+    let drag = h.ctx.data(|d| d.get_temp::<(Option<u64>, usize, bool)>(egui::Id::unique("marker-drag")));
+    assert_eq!(drag, None, "releasing the marker ends the drag");
 }
