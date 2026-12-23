@@ -9,7 +9,21 @@ var __ecGlobal = this;
 // The scripting host keeps wrappers stable for each project item and comp/layer id.
 // Clear them when loading a different document, whose IDs may be reused.
 var __itemCache = Object.create(null), __layerCache = Object.create(null);
+// Counts the documents, so an object a script kept from a closed one does not find another item
+// under its ID. The root folder (0) is in every document.
+var __document = 0;
+function __bindId(o, key, id) {
+  var document = __document;
+  Object.defineProperty(o, key, {
+    get: function () {
+      if (id !== 0 && document !== __document) throw __err("the object belongs to a project that is closed");
+      return id;
+    },
+    enumerable: true,
+  });
+}
 function __clearIdentityCache() {
+  __document++;
   __itemCache = Object.create(null);
   __layerCache = Object.create(null);
 }
@@ -472,7 +486,7 @@ function __callable(o) {
   delete f.length;
   Object.setPrototypeOf(f, Object.getPrototypeOf(o));
   var keys = Object.keys(o);
-  for (const elem of keys) f[elem] = o[elem];
+  for (const elem of keys) Object.defineProperty(f, elem, Object.getOwnPropertyDescriptor(o, elem));
   var self = new Proxy(f, {
     get: __attr.get,
     apply: function (t, thisArg, args) { return self.property(args[0]); },
@@ -1126,7 +1140,7 @@ Property.prototype.property = function () { return null; };
 
 // Layer / composition markers (`layer.marker`, `comp.markerProperty`): keyframes are markers.
 function MarkerProperty(comp, layer) {
-  this.__compId = comp;
+  __bindId(this, "__compId", comp);
   this.__layerRef = layer;
   this.__kind = "Property";
 }
@@ -1208,8 +1222,8 @@ function __layer(compId, id) {
 function Layer() {}
 Layer.prototype = {
   __init: function (comp, id, kind) {
-    this.__comp = comp;
-    this.__id = id;
+    __bindId(this, "__comp", comp);
+    __bindId(this, "__id", id);
     this.__kind = kind;
     return __callable(this);
   },
@@ -1467,7 +1481,7 @@ Object.defineProperty(LightLayer.prototype, "lightType", {
 // ------------------------------------------------------------------ collections
 
 function LayerCollection(comp) {
-  this.__comp = comp;
+  __bindId(this, "__comp", comp);
   return new Proxy(this, __coll);
 }
 LayerCollection.prototype = {
@@ -1543,7 +1557,7 @@ LayerCollection.prototype = {
 };
 
 function ItemCollection(folder) {
-  this.__folder = folder;
+  __bindId(this, "__folder", folder);
   return new Proxy(this, __coll);
 }
 ItemCollection.prototype = {
@@ -1654,7 +1668,7 @@ AVItem.prototype = Object.create(Item.prototype);
 AVItem.prototype.__settings = function () { throw __err("can't change this item's settings from a script"); };
 
 function CompItem(id) {
-  this.__id = id;
+  __bindId(this, "__id", id);
   this.__kind = "CompItem";
 }
 CompItem.prototype = Object.create(AVItem.prototype);
@@ -1781,7 +1795,7 @@ CompItem.prototype.constructor = CompItem;
 })();
 
 function FootageItem(id) {
-  this.__id = id;
+  __bindId(this, "__id", id);
   this.__kind = "FootageItem";
 }
 FootageItem.prototype = Object.create(AVItem.prototype);
@@ -1839,7 +1853,7 @@ FootageItem.prototype.replaceWithSolid = function (color, name, w, h) {
 FootageItem.prototype.openInViewer = function () { return null; };
 
 function FolderItem(id) {
-  this.__id = id;
+  __bindId(this, "__id", id);
   this.__kind = "FolderItem";
 }
 FolderItem.prototype = Object.create(Item.prototype);
@@ -1893,7 +1907,7 @@ OutputModule.prototype = {
 
 var __rqStatus = { "Unqueued": 3014, "Queued": 3015, "Needs Output": 3013, "Rendering": 3016, "Done": 3019, "User Stopped": 3017, "Failed": 3018 };
 
-function RenderQueueItem(id) { this.__id = id; }
+function RenderQueueItem(id) { __bindId(this, "__id", id); }
 RenderQueueItem.prototype = {
   constructor: RenderQueueItem,
   __info: function () {
