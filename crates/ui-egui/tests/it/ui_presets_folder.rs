@@ -45,6 +45,7 @@ fn presets_menu_copies_the_configured_folder_without_editing_the_project() {
             .with_context_setup(effectcraft_ui_egui::framework::install_headless)
             .build_eframe(|_| {
                 let mut app = EffectcraftApp::new(Session::default());
+                app.use_manual_clock();
                 app.session.prefs.general.language = language.into();
                 app.ui.start_screen = false;
                 app.show_panel(PanelKind::EffectsPresets);
@@ -62,6 +63,20 @@ fn presets_menu_copies_the_configured_folder_without_editing_the_project() {
         assert_eq!(click(&mut h, "effects.copyPresetsFolderPath"), [expected.as_str()]);
         h.run_steps(2);
         assert!(h.state().auto.find("effects.copyPresetsFolderPath").is_none());
+        // Copying again just before expiry should give the same message five more seconds.
+        let message = h.state().ui.status.clone();
+        assert!(!message.is_empty());
+        h.state_mut().clock_mut().advance(4.0);
+        click(&mut h, "effects.menu");
+        h.run_steps(3);
+        assert_eq!(click(&mut h, "effects.copyPresetsFolderPath"), [expected.as_str()]);
+        h.step();
+        h.state_mut().clock_mut().advance(2.0);
+        h.step();
+        assert_eq!(h.state().ui.status, message);
+        h.state_mut().clock_mut().advance(4.0);
+        h.step();
+        assert!(h.state().ui.status.is_empty());
         assert_eq!(serde_json::to_value(&h.state().session.project).unwrap(), before);
         assert_eq!(h.state().session.revision, revision);
     }

@@ -134,12 +134,12 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             let missing = matches!(path.try_exists(), Ok(false));
             let path = path.to_str().ok_or("The presets folder path is not valid UTF-8")?;
             ctx.copy_text(path.to_string());
-            app.ui.status = if missing {
+            let message = if missing {
                 crate::i18n::tr("Path copied. Use Animation ▸ Save Animation Preset to create the missing folder.")
             } else {
                 crate::i18n::tr("Presets folder path copied.")
-            }
-            .to_string();
+            };
+            app.say(ctx, message.to_string());
             json!({"path": path})
         }
         "app.checkForUpdates" | "help.checkForUpdates" => {
