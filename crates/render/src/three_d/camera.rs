@@ -503,10 +503,14 @@ pub struct ViewCam {
     pub ortho: bool,
 }
 
-/// The largest coordinate, screen-down component and perspective zoom of a [`ViewCam`] that is
-/// kept as it is: far past any real view (comps are at most some 1e5 pixels across), yet small
-/// enough that the view matrix, the projection and a layer plane's homography stay finite.
+/// The largest perspective zoom of a [`ViewCam`] that is kept as it is.
 pub const MAX_VIEW_CAM: f64 = 1e6;
+
+/// The largest coordinate and screen-down component of a [`ViewCam`] that is kept as it is. In a
+/// perspective view Look At backs the eye away by zoom · radius · 2.2 / the comp's shorter side,
+/// some 1.4e9 for a 30,000 × 1 comp at its default zoom, so the limit is past that; it is still
+/// small enough that the view matrix and the projection stay finite.
+pub const MAX_VIEW_COORD: f64 = 1e10;
 
 /// The largest orthographic scale of a [`ViewCam`] that is kept as it is: twice the scale at which
 /// Look At frames the smallest layer (1 px) of the largest comp (30,000 px: 30,000 / 2.2, about
@@ -523,7 +527,7 @@ impl ViewCam {
         CameraState { view: basis_view(eye, poi - eye, Vec3::from(self.down)), eye, zoom: self.zoom, ortho: self.ortho, dof: None }
     }
 
-    /// This camera brought within [`MAX_VIEW_CAM`] and, for an orthographic one, [`MAX_ORTHO_SCALE`]
+    /// This camera brought within [`MAX_VIEW_COORD`], [`MAX_VIEW_CAM`] and, for an orthographic one, [`MAX_ORTHO_SCALE`]
     /// (a number past a limit becomes the limit), so that it can be drawn; `None` when it can't be
     /// brought there: a number that isn't finite, or a zoom of 0 or less. Every place that writes
     /// a view camera uses this, so the camera a session shows is the one a saved project reopens
@@ -533,7 +537,7 @@ impl ViewCam {
         if !numbers.iter().flatten().chain([&self.zoom]).all(|x| x.is_finite()) || self.zoom <= 0.0 {
             return None;
         }
-        let coord = |v: [f64; 3]| v.map(|x| x.clamp(-MAX_VIEW_CAM, MAX_VIEW_CAM));
+        let coord = |v: [f64; 3]| v.map(|x| x.clamp(-MAX_VIEW_COORD, MAX_VIEW_COORD));
         let zoom = self.zoom.min(if self.ortho { MAX_ORTHO_SCALE } else { MAX_VIEW_CAM });
         Some(ViewCam { eye: coord(self.eye), poi: coord(self.poi), down: coord(self.down), zoom, ortho: self.ortho })
     }
