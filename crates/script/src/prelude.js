@@ -1149,12 +1149,33 @@ MarkerProperty.prototype = {
   get canVaryOverTime() { return true; },
   get isTimeVarying() { return this.numKeys > 0; },
   get parentProperty() { return this.__layerRef || null; },
+  // `i`: the marker's index or its comment.
   __at: function (i) {
     var l = this.__list();
+    if (typeof i === "string") {
+      for (var j = 0; j < l.length; j++) if (l[j].comment === i) return l[j];
+      throw __err("there is no marker with the comment \"" + i + "\"");
+    }
     if (i < 1 || i > l.length) throw __err("marker index " + i + " is out of range 1.." + l.length);
     return l[i - 1];
   },
   keyTime: function (i) { return this.__at(i).time; },
+  // The 1-based index of the marker on the frame at `t`, 0 for none.
+  __indexAt: function (t) {
+    var l = __get("markers", this.__p({ time: t }));
+    for (var i = 0; i < l.length; i++) if (l[i].onFrame) return i + 1;
+    return 0;
+  },
+  // null where there is no marker, like `value`.
+  valueAtTime: function (t) {
+    var i = this.__indexAt(__num(t, "time"));
+    return i ? this.keyValue(i) : null;
+  },
+  addKey: function (t) {
+    t = Math.max(0, __num(t, "time"));
+    if (!this.__indexAt(t)) this.setValueAtTime(t, new MarkerValue(""));
+    return this.__indexAt(t);
+  },
   keyValue: function (i) {
     var m = this.__at(i);
     var v = new MarkerValue(m.comment, m.chapter, m.url, m.frameTarget, m.cuePointName);
@@ -1172,17 +1193,19 @@ MarkerProperty.prototype = {
     return best;
   },
   setValueAtTime: function (t, mv) {
-    t = __num(t, "time");
+    t = Math.max(0, __num(t, "time"));
+    this.__set(t, mv, this.__indexAt(t));
+  },
+  // `at`: the 1-based index of the marker to replace, 0 to add one.
+  __set: function (t, mv, at) {
     if (!(mv instanceof MarkerValue)) throw __err("value must be a MarkerValue");
     var p = this.__p({ time: t, duration: mv.duration || 0, comment: mv.comment, chapter: mv.chapter, url: mv.url, frameTarget: mv.frameTarget, protected: !!mv.protectedRegion, label: mv.label || 0 });
     p.cuePoint = (mv.cuePointName || mv.__params.length) ? { name: mv.cuePointName, navigation: !mv.eventCuePoint, params: mv.__params } : null;
-    var l = this.__list(), at = -1;
-    for (var i = 0; i < l.length; i++) if (Math.abs(l[i].time - t) < 1e-6) at = i;
-    if (at >= 0) p.index = at;
+    if (at) p.index = at - 1;
     else p["new"] = true;
     __call("markers.set", p);
   },
-  setValueAtKey: function (i, mv) { this.setValueAtTime(this.keyTime(i), mv); },
+  setValueAtKey: function (i, mv) { this.__set(this.keyTime(i), mv, i); },
   removeKey: function (i) { this.__at(i); __call("markers.delete", this.__p({ index: i - 1 })); },
   toString: function () { return "[object Property]"; },
 };

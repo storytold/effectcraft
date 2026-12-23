@@ -658,12 +658,15 @@ fn markers(s: &Session, a: &J) -> R {
         }
         None => (&c.markers, None),
     };
+    // With `time`: which markers are on its frame, rounded as `markers.set` rounds.
+    let frame = f(a, "time").map(|t| c.frame_rate.snap_nearest(Tick::from_seconds_f64(t)));
     let out: Vec<J> = list
         .iter()
         .map(|m| {
             let t = to_comp.map(|l| l.comp_time(m.time)).unwrap_or(m.time);
             json!({
-                "time": t.seconds(), "duration": m.duration.seconds(), "comment": m.comment, "chapter": m.chapter, "url": m.url,
+                "time": t.seconds(), "onFrame": frame == Some(c.frame_rate.snap_nearest(t)),
+                "duration": m.duration.seconds(), "comment": m.comment, "chapter": m.chapter, "url": m.url,
                 "frameTarget": m.frame_target, "label": label_index(m.label), "protectedRegion": m.protected,
                 "cuePointName": m.cue_point.as_ref().map(|c| c.name.clone()).unwrap_or_default(),
                 "eventCuePoint": m.cue_point.as_ref().is_some_and(|c| !c.navigation),
