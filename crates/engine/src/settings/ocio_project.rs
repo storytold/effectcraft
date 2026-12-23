@@ -453,6 +453,11 @@ fn seed_from(readable: Readable, active: &Active, mut next: ProjectSettings, st:
     None
 }
 
+/// The message for a config path the stored-path rules don't follow.
+pub(crate) fn refusal(path: &str, why: crate::doc_path::NotFollowed) -> String {
+    format!("the OCIO config {path} is not opened: {why}")
+}
+
 /// A project's stored config path as the document saved at `doc` names it (a project file or a
 /// template): a relative path is taken from the document's folder and stored as the absolute
 /// path, so Save As elsewhere keeps the same file, and a path the stored-path rules don't follow
@@ -465,7 +470,7 @@ pub fn resolve_stored(st: &mut ProjectSettings, doc: Option<&str>) -> Option<(St
             st.ocio_config = Some(p.to_string_lossy().into_owned());
             None
         }
-        Err(why) => Some((stored.clone(), crate::doc_path::refusal(&stored, why))),
+        Err(why) => Some((stored.clone(), refusal(&stored, why))),
     }
 }
 
@@ -474,7 +479,8 @@ impl crate::Session {
     /// session's services can see the file.
     pub fn ocio_readable(&self) -> impl Fn(&str) -> Result<Option<Config>, Unread> + use<> {
         let services = self.services.clone();
-        let refused = self.ocio_refused.clone();
+        // The refusal is of the project's path: the `OCIO` variable may name the same file.
+        let refused = self.ocio_refused.clone().filter(|_| some_path(self.ocio_env.as_deref()).is_none());
         move |p: &str| {
             if let Some((_, why)) = refused.as_ref().filter(|(r, _)| r == p) {
                 return Err(Unread::Unreadable(why.clone()));

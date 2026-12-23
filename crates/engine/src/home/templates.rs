@@ -825,7 +825,15 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cid = main_comp(&proj);
     let poster = cid.and_then(|c| proj.comp(c)).map(|c| c.poster_time).unwrap_or(Tick::ZERO);
+    // The template's OCIO config path is followed as one in a project file is: a relative one is
+    // taken from the folder the project is created in.
+    let document = project_path.and_then(|p| crate::doc_path::document_of(p).ok());
+    let ocio_refused = crate::ocio_project::resolve_stored(&mut proj.settings, document.as_deref());
     s.replace_project(proj, None);
+    s.ocio_refused = ocio_refused;
+    if let Some(n) = s.ocio_notice() {
+        s.ocio_notify(&n);
+    }
     s.update_sentinel();
     if let Some(c) = cid {
         s.open_comp(c);

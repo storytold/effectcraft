@@ -348,6 +348,75 @@ fn a_linked_projects_relative_config_is_beside_the_file_it_leads_to() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A config on another computer's share, stored in a local project, which opening it refuses to
+/// follow: the share path (that loads when it is chosen), a local config, and the project.
+#[cfg(unix)]
+fn refused_share(name: &str) -> (PathBuf, String, String, String) {
+    let d = std::fs::canonicalize(tmp(name)).unwrap();
+    let local = write_config(&d, "local.ocio", ColorSpace::AcesCg);
+    // `//tmp/…` is a share path to the stored-path rules and the same file to Unix.
+    let share = format!("/{}", write_config(&d, "share.ocio", ColorSpace::Aces2065));
+    let file = d.join("p.ecproj").to_string_lossy().into_owned();
+    let mut s = session();
+    s.execute("file.projectSettings", json!({"ocioConfig": share})).unwrap();
+    s.execute("file.saveAs", json!({"path": file})).unwrap();
+    (d, share, local, file)
+}
+
+/// Refusing the path a project stores says nothing about the same path as the default config, as
+/// the `OCIO` variable's, or chosen by the user.
+#[cfg(unix)]
+#[test]
+fn a_refused_stored_path_is_refused_only_as_the_projects_own() {
+    let (d, share, local, file) = refused_share("refused-only");
+    let open = |mut s: Session| {
+        let r = s.execute("file.open", json!({"path": file})).unwrap();
+        (s, r["ocio"]["loaded"].clone())
+    };
+    let (mut s, loaded) = open(Session::default());
+    assert_eq!(loaded, false, "the project's own");
+    // Chosen again after another one. A failed command leaves it refused.
+    s.execute("file.projectSettings", json!({"ocioConfig": local})).unwrap();
+    s.execute("file.projectSettings", json!({"ocioConfig": share, "hdr": "nonsense"})).unwrap_err();
+    assert!(s.ocio_refused.is_some());
+    let r = s.execute("file.projectSettings", json!({"ocioConfig": share})).unwrap();
+    assert_eq!(r["ocio"]["loaded"], true, "chosen: {r}");
+    // The default for new projects.
+    let (mut s, _) = open(Session::default());
+    s.execute("prefs.set", json!({"key": "project.defaultOcioConfig", "value": share})).unwrap();
+    let r = s.execute("file.newProject", json!({})).unwrap();
+    assert_eq!((&r["ocioNotice"], s.project.settings.working_space), (&Value::Null, Some(ColorSpace::Aces2065)), "default: {r}");
+    // The environment variable's.
+    let (_, loaded) = open(Session { ocio_env: Some(share), ..Default::default() });
+    assert_eq!(loaded, true, "variable");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// File ▸ New from a saved template follows its OCIO config path as opening a project does.
+#[cfg(unix)]
+#[test]
+fn a_project_created_from_a_template_follows_its_config_path_as_open_does() {
+    let (d, share, local, _) = refused_share("template-create");
+    let config: std::sync::Arc<dyn crate::config::ConfigStore> = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let new = || Session { config: Some(config.clone()), ..Default::default() };
+    let mut s = new();
+    s.execute("comp.new", json!({"width": 32, "height": 18, "duration": 1})).unwrap();
+    for (name, path) in [("share", share.as_str()), ("relative", "local.ocio")] {
+        s.execute("file.projectSettings", json!({"ocioConfig": local})).unwrap();
+        std::sync::Arc::make_mut(&mut s.project).settings.ocio_config = Some(path.into());
+        s.execute("templates.saveAs", json!({"name": name})).unwrap();
+    }
+    let mut n = new();
+    n.execute("templates.create", json!({"id": "user/share.ectemplate"})).unwrap();
+    assert_eq!(n.ocio_status()["loaded"], false, "another computer's share is refused");
+    assert!(toasts(&mut n).iter().any(|t| t.contains("OCIO config")), "and said");
+    // Taken from the folder the project is created in.
+    let mut n = new();
+    n.execute("templates.create", json!({"id": "user/relative.ectemplate", "projectPath": d.join("new.ecproj").to_string_lossy()})).unwrap();
+    assert_eq!((n.project.settings.ocio_config.as_deref(), &n.ocio_status()["loaded"]), (Some(local.as_str()), &json!(true)));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Services that can't see one file (an agent's confinement, a missing share).
 struct Hiding(String);
 impl crate::Services for Hiding {

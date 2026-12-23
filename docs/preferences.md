@@ -364,7 +364,7 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   leads to, every link on the way, and the file it led to when the project was opened or last
   saved.
 - A project opened, imported or used as the New Project template through a symbolic link takes its
-  relative footage paths, and looks for footage moved with it, from the folder of the file the link
+  relative footage paths and OCIO config path, and looks for footage moved with it, from the folder of the file the link
   points to, not the link's folder, so a save through the link keeps them pointing at the same
   files.
 - The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).

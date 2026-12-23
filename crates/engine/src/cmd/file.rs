@@ -20,8 +20,8 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
         let (bytes, document, _) = read_document(s, &tpl, &format!("cannot read the new project template {tpl}"))?;
         let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("the new project template is not a project file".into()))?;
         let mut proj = Project::from_json(&text)?;
-        crate::doc_path::resolve_footage(&mut proj, Some(&document));
         let ocio_refused = crate::ocio_project::resolve_stored(&mut proj.settings, Some(&document));
+        crate::doc_path::resolve_footage(&mut proj, Some(&document));
         s.replace_project(proj, None);
         s.ocio_refused = ocio_refused;
         s.stored_paths.add(&s.project, Some(&document));
@@ -33,6 +33,8 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
         return Ok(json!({"template": tpl, "ocio": ocio, "ocioNotice": notice.map(|n| n.text)}));
     }
     let mut proj = Project::default();
+    // The closed project's refusal says nothing about the default config.
+    s.ocio_refused = None;
     let notices = s.seed_new_project_color(&mut proj.settings);
     s.replace_project(proj, None);
     s.update_sentinel();
@@ -866,7 +868,7 @@ fn ocio_config_setting(
                 }
                 Some(d) => Some(
                     crate::doc_path::resolve(t.trim(), Some(d))
-                        .map_err(|why| bad(cmd, format!("ocioConfig: {}", crate::doc_path::refusal(t.trim(), why))))?
+                        .map_err(|why| bad(cmd, format!("ocioConfig: {}", ocio_project::refusal(t.trim(), why))))?
                         .to_string_lossy()
                         .into_owned(),
                 ),
@@ -959,11 +961,19 @@ fn ocio_config_setting(
 fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let env = s.ocio_env.clone();
     let doc = s.document();
+    // The path refused when the project opened, now chosen here in place of another one: followed
+    // as given, like any path the user chooses.
+    let refused = s.ocio_refused.clone();
+    let chosen = str_p(p, "ocioConfig").map(str::trim);
+    if chosen != crate::ocio_project::some_path(s.project.settings.ocio_config.as_deref()) && refused.as_ref().is_some_and(|(r, _)| Some(r.as_str()) == chosen)
+    {
+        s.ocio_refused = None;
+    }
     let readable = s.ocio_readable();
     let mut notes: Vec<crate::ocio_project::Notice> = vec![];
     // The active config as the settings were checked against it, for the status (not read twice).
     let mut loaded = None;
-    s.edit("Project Settings", None, |proj, _| {
+    let edited = s.edit("Project Settings", None, |proj, _| {
         if let Some(b) = str_p(p, "bitDepth") {
             proj.settings.bit_depth = match b {
                 "8" | "8bpc" | "8 bpc" => effectcraft_project::BitDepth::Bpc8,
@@ -1063,7 +1073,11 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
             };
         }
         Ok(())
-    })?;
+    });
+    if let Err(e) = edited {
+        s.ocio_refused = refused;
+        return Err(e);
+    }
     for n in &notes {
         s.ocio_notify(n);
     }

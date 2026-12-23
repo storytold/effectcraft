@@ -556,8 +556,9 @@ and for unmanaged projects, Rec. 2100 PQ and HLG as BT.2020, the ACES spaces wit
 <a id="project-ocio-config"></a>**Project OCIO config** (`crates/engine/src/settings/ocio_project.rs`). Project Settings ▸ Color ▸
 OCIO Config (`file.projectSettings {ocioConfig}`, saved as `ocio_config`, left out of files without
 one) names the `.ocio` file of an OCIO-managed project; none is the built-in ACES config. A relative path
-is taken from the project file's folder, as footage paths are (`doc_path`): when it is chosen, and
-when a project or New Project template that stores one is opened. It is then kept as the absolute
+is taken from the project file's folder, as footage paths are (`doc_path`; for a project opened through a
+symbolic link, the folder of the file it leads to): when it is chosen, when a project or New Project
+template that stores one is opened, and when a project is created from a template at a given path. It is then kept as the absolute
 path, so Save As to another folder still names the same file. An unsaved project has no folder, so
 a relative path is refused there until the project is saved (an absolute one works); a relative
 Default OCIO Config is never stored on a new project (with `OCIO` set, the variable's config still applies), with a notice. Sending the stored value back unchanged (the Project Settings form sends every field) keeps it as it is. A stored path the stored-path rules refuse

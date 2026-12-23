@@ -66,18 +66,6 @@ pub(crate) fn document_at(path: &str, target: Option<PathBuf>) -> std::io::Resul
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the symbolic link at {path} points to a path that isn't valid Unicode")))
 }
 
-impl crate::Session {
-    /// The document of the open project ([`document_of`]): the file its path led to when it was
-    /// opened or last saved, wherever a link there leads now.
-    pub(crate) fn document(&self) -> Option<String> {
-        self.path.as_deref().and_then(|path| match self.project_document.as_ref() {
-            Some((at, document)) if at == path => Some(document.clone()),
-            // no record for this path: where it leads now
-            _ => document_of(path).ok(),
-        })
-    }
-}
-
 /// The file to open for `stored`, a footage path or `file:` URL stored in the project saved at
 /// `project` (`None` for a project without a file), or why it is not followed. A relative
 /// `project` is taken from the working directory, where it was opened from.
@@ -95,6 +83,18 @@ pub fn resolve(stored: &str, project: Option<&str>) -> Result<PathBuf, NotFollow
         }
         why => NotFollowed::Refused(why),
     })
+}
+
+impl crate::Session {
+    /// The document of the open project ([`document_of`]): the file its path led to when it was
+    /// opened or last saved, wherever a link there leads now.
+    pub(crate) fn document(&self) -> Option<String> {
+        self.path.as_deref().and_then(|path| match self.project_document.as_ref() {
+            Some((at, document)) if at == path => Some(document.clone()),
+            // no record for this path: where it leads now
+            _ => document_of(path).ok(),
+        })
+    }
 }
 
 /// Whether `p` is a Windows drive or share path, which a project cannot make absolute outside Windows.
