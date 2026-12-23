@@ -7,7 +7,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
-use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, str_p, time_p};
+use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, resolve_effect_path, str_p, time_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
 fn has_key_clip(s: &Session) -> std::result::Result<(), String> {
@@ -86,15 +86,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp));
+    let t = time_p(s, p, Some(comp))?;
     let (_, mut targets) = layers_p(s, p)?;
     if targets.is_empty() {
         targets = clip.iter().map(|c| c.layer).collect();
         targets.dedup();
     }
-    let explicit = p.get("prop").and_then(Value::as_u64).or_else(|| {
+    let explicit = uint_p(p, "prop")?.or_else(|| {
         let path = str_p(p, "path")?;
-        comp.layer(*targets.first()?)?.props.prop(path).map(|pr| pr.uid)
+        let l = comp.layer(*targets.first()?)?;
+        l.props.prop(&resolve_effect_path(l, path)).map(|pr| pr.uid)
     });
     // Keys copied from several layers, pasted onto as many layers: the first copied layer's keys
     // go to the first target and so on (else every target gets every copied property).
@@ -119,9 +120,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     .or_else(|| {
                         s.state.selected_props.iter().filter(|(sl, _)| sl == lid).filter_map(|(_, u)| l.props.find(*u)).find(|pr| compatible(pr, sample))
                     })
-                    .or_else(|| l.props.prop(&c.path))
+                    .or_else(|| l.props.prop(&resolve_effect_path(l, &c.path)))
             } else {
-                l.props.prop(&c.path)
+                // Effect properties (Puppet pins...) are found through the effect's uid: the dots in a match id
+                // like `ec.distort.puppet` would otherwise cut the path apart.
+                l.props.prop(&resolve_effect_path(l, &c.path))
             };
             if let Some(pr) = target.filter(|pr| compatible(pr, sample) && !pr.static_only) {
                 plan.push((*lid, pr.uid, ci));
@@ -172,11 +175,12 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
     let (cid, targets) = layers_p(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let motion = |pr: &Property| pr.spatial && !pr.static_only && matches!(pr.value, KValue::Vec2(_) | KValue::Vec3(_));
+    let prop = uint_p(p, "prop")?;
     let explicit = targets.first().and_then(|lid| {
         let l = comp.layer(*lid)?;
-        let pr = match p.get("prop").and_then(Value::as_u64) {
+        let pr = match prop {
             Some(u) => l.props.find(u),
-            None => l.props.prop(str_p(p, "path")?),
+            None => l.props.prop(&resolve_effect_path(l, str_p(p, "path")?)),
         }?;
         Some((*lid, pr))
     });
@@ -198,7 +202,7 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
 /// vertices are pasted as they are (layer-space numbers, not converted to the target's space).
 pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, LayerId, Uid), path: &ShapePath) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp));
+    let t = time_p(s, p, Some(comp))?;
     let target = comp.layer(lid).ok_or(EngineError::NoComp)?;
     if target.switches.locked {
         return Err(bad("keys.paste", "the target layer is locked"));
@@ -257,9 +261,10 @@ pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, L
 /// Select every keyframe of the selected properties, or of the given / selected layers.
 fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, mut layers) = layers_p(s, p)?;
+    let visible = super::visible_p(p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let mut sel = vec![];
-    if let Some(visible) = super::visible_p(p) {
+    if let Some(visible) = visible {
         // Ctrl+Alt+A in the Timeline: every key it shows (its revealed properties).
         for (lid, uid) in visible {
             if let Some(pr) = comp.layer(lid).and_then(|l| l.props.find(uid)) {
@@ -317,7 +322,7 @@ fn select_related(s: &mut Session, which: &str) -> Result<Value> {
 
 /// Move the selected keys by whole frames (Alt+→ / Alt+←, Shift for 10 frames).
 fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
-    let frames = p.get("frames").and_then(Value::as_i64).ok_or_else(|| bad("keys.nudge", "missing `frames`"))?;
+    let frames = int_p(p, "frames")?.ok_or_else(|| bad("keys.nudge", "missing `frames`"))?;
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let d = Tick(comp.frame_duration().0.saturating_mul(frames));
     super::prop::shift_keys(s, "Nudge Keyframes", merge_p(p), d)
@@ -380,7 +385,7 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         Some("out") => true,
         _ => return Err(bad("keys.setEase", "`side` must be in or out")),
     };
-    let dim = p.get("dim").and_then(Value::as_u64).map(|d| d as usize);
+    let dim = uint_fit::<usize>(p, "dim")?;
     let speed = f_p(p, "speed");
     let influence = f_p(p, "influence").map(|v| (v / 100.0).clamp(0.001, 1.0));
     s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
@@ -465,13 +470,17 @@ fn interp_name(i: Interp) -> &'static str {
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let refs: Vec<KeyRef> = match p.get("keys") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|k| {
-                let l = super::resolve_layer(comp, k.get("layer")?)?;
-                Some(KeyRef { layer: l, prop: k.get("prop")?.as_u64()?, time: Tick::from_seconds_f64(k.get("time")?.as_f64()?) })
-            })
-            .collect(),
+        Some(Value::Array(a)) => {
+            let mut refs = Vec::with_capacity(a.len());
+            for k in a {
+                let layer = k.get("layer").ok_or_else(|| bad("keys.info", format!("{k}: missing `layer`")))?;
+                let layer = super::resolve_layer(comp, layer).ok_or_else(|| bad("keys.info", format!("{k}: no layer {layer}")))?;
+                let prop = uint_of(k.get("prop"), "prop")?.ok_or_else(|| bad("keys.info", format!("{k}: missing `prop` (a uid)")))?;
+                let time = k.get("time").and_then(Value::as_f64).ok_or_else(|| bad("keys.info", format!("{k}: `time` must be a number of seconds")))?;
+                refs.push(KeyRef { layer, prop, time: Tick::from_seconds_f64(time) });
+            }
+            refs
+        }
         _ => s.state.selected_keys.clone(),
     };
     let mut out = vec![];

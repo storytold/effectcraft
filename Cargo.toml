@@ -11,6 +11,7 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/effectcraft"
 
 [workspace.dependencies]
+craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa" }
 craft-preview-policy = { git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa" }
 craft-timeline = { git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa", default-features = false }

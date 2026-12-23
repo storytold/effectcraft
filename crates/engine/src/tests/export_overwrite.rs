@@ -128,6 +128,20 @@ never_replaces!(save_animation_preset, "anim.savePreset", "ecpreset", select_opa
 never_replaces!(export_guides, "view.exportGuides", "json", add_guide);
 never_replaces!(export_shortcuts, "shortcuts.export", "json", nothing);
 
+/// An export to a symbolic link replaces the link, as it replaces any file at its path, and the
+/// footage the link pointed to is as it was. Only project saves follow a link (#2873).
+#[cfg(unix)]
+#[test]
+fn an_export_to_a_link_to_footage_replaces_the_link_not_the_footage() {
+    let mut f = reading("export-through-link", "png");
+    let footage = f.read("clip.png");
+    std::os::unix::fs::symlink("clip.png", f.path("alias.png")).unwrap();
+    f.s.execute("comp.saveFrameAs", json!({"path": f.text("alias.png")})).unwrap();
+    assert_eq!(f.read("clip.png"), footage, "the export wrote through the link into the footage");
+    assert!(!std::fs::symlink_metadata(f.path("alias.png")).unwrap().file_type().is_symlink(), "the link is still there");
+    assert_ne!(f.read("alias.png"), SOURCE, "the export wrote its own file");
+}
+
 // ---------------------------------------------------------------- Collect Files
 
 /// A project reading the footage `in/<file>`, with an empty `out/(Footage)` where Collect Files
@@ -191,6 +205,55 @@ fn collect_files_does_not_write_over_the_project_file() {
     assert!(e.contains("Project.ecproj") && e.contains("project"), "{e}");
     assert_eq!(f.read("Project.ecproj"), project, "the project file is as it was");
     assert!(!f.path("(Footage)").exists(), "no folder was made, nothing was copied");
+}
+
+/// Opened through a symbolic link, the project is the file the link points to: that is what a save
+/// replaces (#2873), so an export may not, and neither may it replace the link or a link on the
+/// way there.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_through_a_link_is_not_exported_over() {
+    let mut f = collecting("project-link", "a.mov");
+    std::fs::create_dir_all(f.path("links")).unwrap();
+    std::os::unix::fs::symlink("../Project.ecproj", f.path("links/Project.ecproj")).unwrap();
+    f.s.execute("file.save", json!({})).unwrap();
+    f.s.execute("file.open", json!({"path": f.text("links/Project.ecproj")})).unwrap();
+    let project = f.read("Project.ecproj");
+    let folder = f.dir.to_string_lossy().into_owned();
+    for (command, params) in [
+        ("file.saveCopy", json!({"path": f.text("Project.ecproj")})),
+        ("file.saveCopy", json!({"path": f.text("links/Project.ecproj")})),
+        ("file.collectFiles", json!({"folder": folder})),
+    ] {
+        let e = f.s.execute(command, params.clone()).expect_err(&format!("{command} {params} wrote over the project")).to_string();
+        assert!(e.contains("Project.ecproj") && e.contains("project"), "{e}");
+    }
+    assert_eq!(f.read("Project.ecproj"), project, "the project file is as it was");
+    assert!(std::fs::symlink_metadata(f.path("links/Project.ecproj")).unwrap().file_type().is_symlink());
+    // Through a chain, a link in the middle is part of the way a save takes: an export that
+    // replaced it with a plain file would leave the project file out of every later save.
+    std::fs::create_dir_all(f.path("hops")).unwrap();
+    std::os::unix::fs::symlink("../Project.ecproj", f.path("hops/Hop.ecproj")).unwrap();
+    std::os::unix::fs::symlink("../hops/Hop.ecproj", f.path("links/Chain.ecproj")).unwrap();
+    f.s.execute("file.open", json!({"path": f.text("links/Chain.ecproj")})).unwrap();
+    for (command, params) in [("file.saveCopy", json!({"path": f.text("hops/Hop.ecproj")})), ("file.saveCopyAsXml", json!({"path": f.text("hops/Hop.ecproj")}))]
+    {
+        let e = f.s.execute(command, params.clone()).expect_err(&format!("{command} {params} replaced a link of the chain")).to_string();
+        assert!(e.contains("Hop.ecproj") && e.contains("project"), "{e}");
+    }
+    assert!(std::fs::symlink_metadata(f.path("hops/Hop.ecproj")).unwrap().file_type().is_symlink(), "the link in the middle is still there");
+    assert_eq!(f.read("Project.ecproj"), project, "the project file is as it was");
+    // A link pointed elsewhere since the project was opened: the file it led to then still holds
+    // the project as it was saved, and an export may not replace it either.
+    f.s.execute("file.open", json!({"path": f.text("links/Project.ecproj")})).unwrap();
+    std::fs::write(f.path("Elsewhere.ecproj"), b"another project").unwrap();
+    std::fs::remove_file(f.path("links/Project.ecproj")).unwrap();
+    std::os::unix::fs::symlink("../Elsewhere.ecproj", f.path("links/Project.ecproj")).unwrap();
+    for (command, params) in [("file.saveCopy", json!({"path": f.text("Project.ecproj")})), ("file.saveCopyAsXml", json!({"path": f.text("Project.ecproj")}))] {
+        let e = f.s.execute(command, params.clone()).expect_err(&format!("{command} {params} wrote over the saved project")).to_string();
+        assert!(e.contains("Project.ecproj") && e.contains("project"), "{e}");
+    }
+    assert_eq!(f.read("Project.ecproj"), project, "the project file is as it was");
 }
 
 #[test]

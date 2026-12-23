@@ -9,6 +9,7 @@ use effectcraft_engine::track::camtrack::{CameraSolve, ShotType, SolveMethod, So
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 const W: f64 = 640.0;
@@ -259,4 +260,80 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     let end = h.state().ui.viewer.pan;
     assert!((end[0] - after[0] - 80.0).abs() < 1.0 && (end[1] - after[1] - 40.0).abs() < 1.0, "{after:?} → {end:?}");
     assert!(h.state().session.state.camera_points.is_empty(), "a Spacebar pan selects no points");
+}
+
+/// The Tracker panel's four buttons are drawn in the interface language (Georgian here) and an enabled
+/// one (Track Motion) is named for assistive tech in it too; a disabled one has no accessibility node.
+/// Their automation labels stay the English captions, so scripts find them in every locale.
+#[test]
+fn tracker_buttons_are_translated() {
+    let (a, plate, _) = app();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| a);
+    h.state_mut().session.prefs.general.language = "ka".into();
+    h.state_mut().session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    h.state_mut().show_panel(PanelKind::Tracker);
+    h.run_steps(4);
+    let label = |id: &str| h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).label.clone();
+    assert_eq!(label("tracker.trackCamera"), "Track Camera");
+    assert_eq!(label("tracker.warpStabilizer"), "Warp Stabilizer");
+    assert_eq!(label("tracker.trackMotion"), "Track Motion");
+    assert_eq!(label("tracker.stabilizeMotion"), "Stabilize Motion");
+    // Enabled buttons carry the translated accessible name.
+    assert!(h.query_by_label("მოძრაობის ტრეკინგი").is_some(), "Track Motion's accessible name is Georgian");
+    assert!(h.query_by_label("Track Motion").is_none());
+}
+
+/// A caption wider than its button is cut to the button (with "…"); a short one is left whole.
+#[test]
+fn button_caption_is_fitted_to_its_width() {
+    let (a, _, _) = app();
+    let h = Harness::builder()
+        .with_size(egui::vec2(400.0, 200.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| a);
+    let p = h.ctx.layer_painter(egui::LayerId::background());
+    let font = effectcraft_ui_egui::theme::Tokens::medium(12.0);
+    let fit = |s: &str, w: f32| {
+        effectcraft_ui_egui::widgets::text_fit(&p, egui::Pos2::ZERO, egui::Align2::LEFT_TOP, s, font.clone(), w, egui::Color32::WHITE).width()
+    };
+    let long = "მოძრაობის სტაბილიზაციის დეფორმაციის სტაბილიზატორი";
+    assert!(fit(long, 60.0) <= 60.0 + 0.5, "a long Georgian caption stays inside 60 pt");
+    assert!(fit("OK", 60.0) < 30.0, "a short caption is not cut");
+}
+
+/// The shared text button draws a caption narrower than itself whole, even with next to no margin,
+/// and ends a wider one in "…".
+#[test]
+fn text_button_cuts_only_captions_wider_than_itself() {
+    const CAPTION: &str = "Stabilize Motion";
+    let drawn = |spare: f32| {
+        let t = effectcraft_ui_egui::theme::Tokens::for_kind(Default::default());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(400.0, 200.0))
+            .with_context_setup(move |ctx| {
+                effectcraft_ui_egui::framework::install_headless(ctx);
+                // The button draws in the "medium" family, which has no fonts until then.
+                effectcraft_ui_egui::theme::install(ctx, &t, "en");
+            })
+            .build_ui(move |ui| {
+                let font = effectcraft_ui_egui::theme::Tokens::medium(12.0);
+                let w = ui.painter().layout_no_wrap(CAPTION.to_string(), font, t.text).size().x + spare;
+                let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(w, 20.0));
+                effectcraft_ui_egui::widgets::text_button(ui, rect, CAPTION, false, &t, egui::Id::unique("caption"));
+            });
+        h.run_steps(2);
+        let painted = h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(s) if s.galley.text() == CAPTION => Some(s.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect::<String>()),
+            _ => None,
+        });
+        painted.expect("the button paints its caption")
+    };
+    assert_eq!(drawn(2.0), CAPTION);
+    let cut = drawn(-20.0);
+    assert!(cut.ends_with('…') && cut != CAPTION, "{cut:?}");
 }

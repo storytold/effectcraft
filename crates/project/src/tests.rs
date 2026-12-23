@@ -818,3 +818,13 @@ fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
     );
     assert_eq!(b.keyframe_spans(&a, true, false), None);
 }
+
+#[test]
+fn creation_metadata_stays_out_of_debug_cache_keys() {
+    use crate::PropGroup;
+    let plain = PropGroup::new(1, "contents/star", "Polystar");
+    let mut tagged = plain.clone();
+    tagged.polystar_created_as_star = Some(true);
+    tagged.merge_created_as_add = Some(true);
+    assert_eq!(format!("{plain:?}"), format!("{tagged:?}"));
+}

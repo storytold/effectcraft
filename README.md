@@ -15,6 +15,10 @@
 <h1 align="center">EffectCraft</h1>
 
 <p align="center">
+  English · <a href="README.ja.md">日本語</a>
+</p>
+
+<p align="center">
   <b>Motion graphics and visual effects; an open-source, professional motion graphics and visual effects studio, built in pure Rust.</b>
 </p>
 
@@ -285,6 +289,13 @@ send us right now.
 **New to EffectCraft?** Download it from the [EffectCraft page on getartcraft.com](https://getartcraft.com/apps/effectcraft). That's the easiest way to install it.
 
 **Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/effectcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/effectcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask effectcraft    # the app
+brew install effectcraft-cli       # the command-line tool
+```
 
 ### Windows
 

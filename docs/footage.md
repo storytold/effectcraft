@@ -53,7 +53,8 @@ entry with its frame range and number of files, for example `shot_[0001-0250].pn
 several and each imports as its own sequence. With **Collapse sequences** off, pick any one
 numbered file of the run and turn on the file-type sequence option, such as **PNG Sequence**.
 The options below the list show the run it found (and any missing frames). **Import Folder**
-imports the picked folder, or the one shown. **System Dialog…** opens the system's file dialog
+imports the picked folder, or the one shown, each run as its own sequence (**Force alphabetical
+order** doesn't apply to it). **System Dialog…** opens the system's file dialog
 for this import; Settings ▸ Import ▸ Use System File Dialog for Import does so every time, and
 the *Import Image Sequence* dialog then asks after the pick. The options:
 
@@ -98,7 +99,8 @@ merges that project into the open one, inside a folder named after the file, as 
 imports an `.aep`. Every item, layer and property id moves past the open project's, so precomps,
 parents, track mattes, Layer Control values, Essential Graphics and tracker targets keep pointing
 at the right things. It is one undo step. Footage paths relative to the imported project resolve
-next to it.
+next to it (next to the file it points to, when it is a symbolic link; a link to a path that isn't
+valid Unicode is refused, not read with the footage taken from the link's folder).
 
 Agents: `file.importProject {"path": "/projects/titles.ecproj"}` returns the comps, the root comps,
 `primaryComp` (the only root comp, if there is one) and any missing media.
@@ -254,7 +256,8 @@ including files overwritten at the same path and byte size.
 - **File ▸ Replace Footage ▸ File…** (Ctrl+H) points the item at another file. A still stays a
   still, and a sequence item keeps bringing the new numbered file's run; pass
   `sequence: true` to bring a numbered still's whole run (`file.replaceFootage {"path": …,
-  "sequence": true}`), or `sequence: false` for one frame.
+  "sequence": true}`), or `sequence: false` for one frame. A file with no frame number stays a
+  still whatever `sequence` says.
 - **Replace with Precomposition (used N times)**, right-clicking a footage item or solid in the
   Project panel, puts the item in a new composition of its size,
   pixel aspect and frame rate, in the same folder, and switches every layer in every composition
@@ -269,10 +272,11 @@ including files overwritten at the same path and byte size.
   Footage also searches for companions when you locate a missing item. Both operations take
   one undo step. Use `footage.missing` to see what is still missing.
 - **A project moved with its footage** finds it again on open: the footage check that runs after
-  File ▸ Open tries each missing file at the same place under the project's new folder, without
-  marking the project modified. When locating moved files, EffectCraft leaves an MPEG-2 item
-  missing if the candidate cannot use its saved picture timing. Use File ▸ Replace Footage
-  on that item to accept different timing.
+  File ▸ Open tries each missing file at the same place under the project's new folder (for a
+  symbolic link, the folder of the file it points to), without marking the project modified.
+  When locating moved files, EffectCraft leaves an MPEG-2 item missing if the candidate cannot
+  use its saved picture timing. Use File ▸ Replace Footage on that item to accept different
+  timing.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation, except a
   colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is

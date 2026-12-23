@@ -106,8 +106,10 @@ pub struct Renderer<'a> {
     opacity_mul: f32,
     /// Collapsed precomp: nested 3D layers join the parent's 3D space.
     pub(crate) collapse3d: Option<Collapse3d<'a>>,
-    /// Switches inherited from the precomp layers this comp is rendered through (see
-    /// [`RenderOpts::nested_switches`]): the worst quality and whether motion blur is allowed.
+    /// Switches inherited from where this comp is rendered (see
+    /// [`RenderOpts::nested_switches`]; `None` at the top level or with that option off): the
+    /// worst quality of the precomp layers above, and the containing comp's effective Enable
+    /// Motion Blur switch, which this comp follows instead of its own.
     pub(crate) inherited: Option<(Quality, bool)>,
     /// Classic 3D depth of field is left to an accelerator ([`three_d::Plane3d::dof`]).
     pub(crate) defer_dof: bool,

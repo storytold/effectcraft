@@ -870,8 +870,10 @@ fn cached_footage(ctx: &EvalCtx, item: effectcraft_project::ItemId) -> bool {
 }
 
 /// Does the layer have an animated mask that motion blur may draw at other times (Layer ▸ Mask ▸
-/// Motion Blur On, or Same As Layer with the layer blurred)?
-fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
+/// Motion Blur On, or Same As Layer with the layer blurred)? Not gated by the comp's own Enable
+/// Motion Blur switch: a nested comp may follow the switch of the comp it is rendered in
+/// (`Renderer::comp_motion_blur`), which this key does not see, so it stays conservative.
+fn mask_motion_blur(layer: &Layer, blur: bool) -> bool {
     use effectcraft_project::{GroupKind, MaskMotionBlur};
     fn animated(g: &PropGroup) -> bool {
         g.children.iter().any(|c| match c {
@@ -879,15 +881,12 @@ fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
             Node::Group(sub) => animated(sub),
         })
     }
-    ctx.comp.enable_motion_blur
-        && layer.masks().is_some_and(|m| {
-            m.groups().any(|g| match g.kind {
-                GroupKind::Mask { motion_blur, .. } => {
-                    (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g)
-                }
-                _ => false,
-            })
+    layer.masks().is_some_and(|m| {
+        m.groups().any(|g| match g.kind {
+            GroupKind::Mask { motion_blur, .. } => (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g),
+            _ => false,
         })
+    })
 }
 
 pub(crate) fn has_expression(g: &PropGroup) -> bool {
@@ -1053,7 +1052,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     }
     // Mask motion blur draws animated masks at the shutter's other times too: their values at
     // this time don't tell two frames apart (a hold before a move).
-    if mask_motion_blur(ctx, layer, blur) {
+    if mask_motion_blur(layer, blur) {
         layer.layer_time(ctx.time).0.hash(&mut h);
     }
     if time_dependent(layer, effects != EffectScope::Footprint) {

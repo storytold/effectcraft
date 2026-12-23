@@ -21,7 +21,7 @@ use rayon::prelude::*;
 
 use crate::distort::spec;
 use crate::generate::value_noise_linear_z;
-use crate::util::{SRC_NAMES, Src, fit_layer, layer_cover_pad, layer_rect, lerp4, map_xy, pick, premul, remap, smoothstep, src_at, unpremul};
+use crate::util::{SRC_NAMES, Src, fit_layer, layer_cover_pad, layer_rect, lerp4, map_xy, pick, premul, remap, rgb3, smoothstep, src_at, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, pt, slider};
 
 fn pct(max: f64) -> ParamUi {
@@ -224,9 +224,18 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if outside(x, y) {
             return px;
         }
-        let (c, a) = unpremul(map.get(x as i64, y as i64));
-        // "Off" turns displacement in that direction off.
-        let d = |s: Src, m: f64| if s == Src::Off { 0.0 } else { (pick(s, c, a) as f64 - 0.5) * 2.0 * m };
+        let map_px = map.get(x as i64, y as i64);
+        let (c, a) = unpremul(map_px);
+        let rgb = if a > 0.0 { rgb3(map_px) } else { [0.0; 3] };
+        let d = |s: Src, m: f64| {
+            if s == Src::Off {
+                return 0.0;
+            }
+            // Keep the intensity gradient of a blurred transparent stroke (#5225). `pick` gets
+            // premultiplied colour here on purpose; only Hue and Saturation need straight colour.
+            let color = if matches!(s, Src::Hue | Src::Saturation) { c } else { rgb };
+            (pick(s, color, a) as f64 - 0.5) * 2.0 * m
+        };
         let (dx, dy) = (d(hs, mh), d(vs, mv));
         if dx == 0.0 && dy == 0.0 {
             return px;
@@ -1012,6 +1021,27 @@ mod tests {
 
     fn max_diff(a: &Image, b: &Image) -> f32 {
         a.data.iter().zip(&b.data).map(|(p, q)| (0..4).map(|i| (p[i] - q[i]).abs()).fold(0.0, f32::max)).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn displacement_map_preserves_opaque_channel_offsets() {
+        let img = test_img(32, 32);
+        let out = run(
+            "ec.distort.displacementmap",
+            &[
+                ("useForHorizontal", Value::Enum(0)),
+                ("useForVertical", Value::Enum(1)),
+                ("maxHorizontal", num(4.0)),
+                ("maxVertical", num(4.0)),
+                ("expandOutput", Value::Bool(false)),
+            ],
+            img.clone(),
+        );
+        // The opaque map's red and green ramps reach 0.25, 0.5 and 0.75 at 8, 16 and 24.
+        // With a four-pixel maximum these sample two pixels back, in place and two ahead.
+        assert_eq!(out.img.get(8, 24), img.get(6, 26));
+        assert_eq!(out.img.get(16, 16), img.get(16, 16));
+        assert_eq!(out.img.get(24, 8), img.get(26, 6));
     }
 
     #[test]
