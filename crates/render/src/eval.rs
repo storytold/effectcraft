@@ -235,7 +235,17 @@ impl<'a> EvalCtx<'a> {
 
     /// Layer space → comp (world) space, including parents.
     pub fn world_matrix(&self, layer: &Layer) -> Mat4 {
-        let mut m = self.local_matrix_par(layer, self.par_ratio(layer));
+        self.through_parents(layer, self.local_matrix_par(layer, self.par_ratio(layer)))
+    }
+
+    /// The space `layer`'s own transform is in → comp (world) space: its parents' transforms,
+    /// without the source pixel aspect of any of them, as children don't inherit it.
+    pub fn parents_matrix(&self, layer: &Layer) -> Mat4 {
+        self.through_parents(layer, Mat4::IDENTITY)
+    }
+
+    /// `m` (to `layer`'s parent space) and then the transforms of its parents.
+    fn through_parents(&self, layer: &Layer, mut m: Mat4) -> Mat4 {
         let mut cur = layer.parent;
         let mut guard = 0;
         while let Some(pid) = cur {

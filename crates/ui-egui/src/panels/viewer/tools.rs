@@ -1,5 +1,6 @@
 use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
+use super::gizmo3d::{ARROW_GRAB, segment_distance};
 use super::pen::PenAction;
 use super::{
     CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, VertexHit, ViewerMap, gv2, json, ov, three_d, vec2, vt,
@@ -14,16 +15,17 @@ pub(super) fn axis_drag(dir: [f64; 3], s: [f64; 2]) -> ([f64; 3], [f64; 3]) {
 
 /// The gizmo arrow under screen point `p`.
 pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])], p: Pos2) -> Option<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])> {
-    let dist = |[a, b]: [Pos2; 2]| {
-        let ab = b - a;
-        let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
-        p.distance(a + ab * t)
-    };
-    hits.iter().filter(|h| dist(h.1) < 6.0).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
+    let dist = |s: [Pos2; 2]| segment_distance(p, s);
+    hits.iter().filter(|h| dist(h.1) < ARROW_GRAB).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
 }
+
+/// The colors of a 3D layer's axis gizmo: X, Y, Z.
+pub(super) const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(0xe0, 0x50, 0x50), Color32::from_rgb(0x60, 0xd0, 0x60), Color32::from_rgb(0x50, 0x8c, 0xf0)];
 
 /// One arrow of a 3D layer's axis gizmo.
 pub(super) struct Arrow {
+    /// 0 X, 1 Y, 2 Z.
+    pub(super) axis: usize,
     /// `x`, `y` or `z`.
     pub(super) name: &'static str,
     pub(super) color: Color32,
@@ -47,13 +49,11 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
     let a3 = vec3(a[0], a[1], a[2]);
     let len = 60.0 / zoom;
     let pinv = parent_world_inverse(ectx, l).unwrap_or_default();
-    let axes = [
-        (vec3(len, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
-        (vec3(0.0, len, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
-        (vec3(0.0, 0.0, len), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
-    ];
+    let [x, y, z] = AXIS_COLORS;
+    let axes = [(vec3(len, 0.0, 0.0), x, "x"), (vec3(0.0, len, 0.0), y, "y"), (vec3(0.0, 0.0, len), z, "z")];
     axes.into_iter()
-        .filter_map(|(axis, color, name)| {
+        .enumerate()
+        .filter_map(|(i, (axis, color, name))| {
             let [o, e] = project_segment(&pc, a3, a3 + axis)?;
             let mut s = [e[0] - o[0], e[1] - o[1]];
             if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
@@ -62,7 +62,7 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
             }
             let dir = pinv.apply_vec(w.apply_vec(axis));
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
-            Some(Arrow { name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
+            Some(Arrow { axis: i, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
         })
         .collect()
 }
