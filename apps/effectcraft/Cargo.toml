@@ -22,6 +22,8 @@ craft-control = { workspace = true, features = ["agents"] }
 # The `--control` channel's handshake (#2122), the agents channel's.
 craft-automation = { workspace = true }
 egui = { workspace = true }
+# Native file dialogs (src/file_dialogs.rs). One version on every platform.
+rfd = { workspace = true }
 # `links`: links (Help menu, Discord, Settings) open in the system browser.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
 serde = { workspace = true }
@@ -37,9 +39,6 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 # MIT; safe process handles and target-only memory observation for the crash helper.
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-rfd = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Native GNOME/Wayland controls without a bundled title font.
@@ -57,8 +56,6 @@ winresource = "0.1"
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# rfd 0.18 passes the starting directory and suggested filename to AppKit separately.
-rfd-macos = { package = "rfd", version = "0.18", default-features = false }
 # Keep the control channel responsive when the window is covered (App Nap / occlusion throttling).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString", "NSObject"] }
 # The native menu bar (NSMenu). MIT OR Apache-2.0; macOS only, never in the web build.
