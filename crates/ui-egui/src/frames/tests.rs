@@ -235,7 +235,7 @@ fn retirement_reaches_existing_workers_and_keeps_cpu_frames_and_completion_live(
     let next = key(1, 1, 0);
     frames.inflight.lock().unwrap().insert(next);
     frames.queue.lock().unwrap().running.insert(next);
-    worker.finish_key(next, false, false, img(), None, None, web_time::Instant::now());
+    worker.finish_key(next, false, false, &effectcraft_engine::render::NoFootage, img(), None, None, web_time::Instant::now());
     assert!(frames.is_cached(&next), "CPU retry can still publish");
     assert_eq!(frames.inflight(), 0);
     assert!(frames.queue.lock().unwrap().running.is_empty());
@@ -733,6 +733,65 @@ fn idle_source() -> RenderSource {
     }
 }
 
+/// The caches are purged for a project that stays open too (Edit ▸ Purge, a reload of its footage):
+/// the frames asked for of that one are still wanted.
+#[test]
+fn closing_the_project_drops_the_frames_still_queued_and_a_purge_keeps_them() {
+    let mut app = crate::EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.frames.set_remote(Some(Arc::new(Idle)));
+    app.frames.request(&app.render_source(), key(1, 0, 0), ItemId(1), Tick::ZERO, RenderOpts::default());
+    for (command, queued) in [("edit.purge", 1), ("file.closeProject", 0)] {
+        app.session.execute(command, serde_json::json!({})).unwrap();
+        app.handle_events(&egui::Context::default());
+        assert_eq!((app.frames.queue.lock().unwrap().jobs.len(), app.frames.inflight()), (queued, queued), "{command}");
+    }
+}
+
+/// The frame lacks what was not read of its footage when the project closed, so it must not wait on
+/// the disk either for the project to be opened again.
+#[test]
+fn a_frame_whose_project_closes_while_it_renders_is_not_kept() {
+    use effectcraft_engine::project::{Footage, FootageKind};
+    use effectcraft_engine::render::{Image, reads::ReadLog};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    /// A still whose read waits for the test. It is no file, so a frame made of it may go to disk.
+    struct Gate(Mutex<(Sender<()>, Receiver<()>)>);
+    impl FootageSource for Gate {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            let gate = self.0.lock().unwrap();
+            gate.0.send(()).unwrap();
+            gate.1.recv().unwrap();
+            Some(Arc::new(Image::new(8, 8)))
+        }
+        fn recording(&self, _: &ReadLog, f: &mut dyn FnMut()) {
+            f()
+        }
+    }
+    let ((entered, entered_rx), (go, go_rx)) = (channel(), channel());
+    let mut session = effectcraft_engine::Session { footage: Arc::new(Gate(Mutex::new((entered, go_rx)))), ..Default::default() };
+    session.execute("comp.new", serde_json::json!({"width": 8, "height": 8, "duration": 1})).unwrap();
+    let clip = Footage { kind: FootageKind::Still, width: 8, height: 8, has_video: true, ..Default::default() };
+    let item = Arc::make_mut(&mut session.project).add_item("clip.png", Default::default(), None, ItemKind::Footage(clip));
+    session.execute("layer.addItem", serde_json::json!({"item": item.0})).unwrap();
+    let comp = session.active_comp_id().unwrap();
+    let mut app = crate::EffectcraftApp::new(session);
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path(), 1 << 30).unwrap();
+    disk.set_read_us_per_mb(0);
+    // (nobody but this test renders the frame)
+    app.frames.set_remote(Some(Arc::new(Idle)));
+    let key = FrameKey { comp: comp.0, content: app.frames.content_of(&app.session.project, app.session.revision, comp), ..key(app.session.revision, 0, 0) };
+    app.frames.request(&RenderSource { disk: Some(disk.clone()), ..app.render_source() }, key, comp, Tick::ZERO, RenderOpts::default());
+    let worker = app.frames.worker();
+    let render = std::thread::spawn(move || worker.run_next(None));
+    entered_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    app.session.execute("file.closeProject", serde_json::json!({})).unwrap();
+    go.send(()).unwrap();
+    assert!(render.join().unwrap(), "the frame was queued");
+    disk.flush();
+    assert_eq!((app.frames.is_cached(&key), disk.stats().entries), (false, 0));
+}
+
 /// #595: prefetch renders the frames the preview reaches first, whatever order they were
 /// asked for in (a frame evicted and asked for again waited behind every frame further
 /// ahead); queued frames the preview no longer reaches are dropped and not left in flight.
@@ -1005,6 +1064,22 @@ fn a_viewer_request_promotes_a_running_remote_frame() {
     assert!(f.is_cached(&k));
 }
 
+#[test]
+fn a_remote_frame_that_lands_after_its_project_closed_is_not_kept() {
+    let holding = Arc::new(Holding::default());
+    let mut app = crate::EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.frames.set_remote(Some(holding.clone()));
+    for (k, command, kept) in [(key(1, 0, 0), "edit.purge", true), (key(1, 1, 0), "file.closeProject", false)] {
+        app.frames.request(&app.render_source(), k, ItemId(1), Tick::ZERO, RenderOpts::default());
+        assert_eq!(app.frames.dispatch_remote(), 1);
+        app.session.execute(command, serde_json::json!({})).unwrap();
+        app.handle_events(&egui::Context::default());
+        let (_, done) = holding.jobs.lock().unwrap().pop().unwrap();
+        done(Ok(RemoteFrame { width: 1, height: 1, pixels: RemotePixels::Rgba8(vec![0, 0, 0, 255]), ms: 1.0 }));
+        assert_eq!((app.frames.is_cached(&k), app.frames.inflight()), (kept, 0), "{command}");
+    }
+}
+
 /// #4185: a background render called off when its comp became inactive can't be reused (it may
 /// have read only part of its footage). A viewer request for it queues a replacement that runs
 /// once the called-off render finishes, without a second request in flight.
@@ -1264,7 +1339,7 @@ fn a_published_frame_drops_its_replacement() {
     f.request_urgent(&src, k, a, Tick::ZERO, RenderOpts::default());
     assert!(f.urgent_pending(), "the viewer waits for the replacement");
     // The called-off render publishes the frame after all.
-    f.worker().finish_key(k, false, false, img(), None, None, web_time::Instant::now());
+    f.worker().finish_key(k, false, false, &effectcraft_engine::render::NoFootage, img(), None, None, web_time::Instant::now());
     assert!(!f.queue.lock().unwrap().requeue.contains_key(&k), "the replacement is satisfied");
     assert!(!f.urgent_pending());
     assert_eq!(f.inflight(), 0, "the key is forgotten");
@@ -4670,7 +4745,7 @@ fn a_side_panes_running_frame_someone_else_asks_for_lands_as_theirs() {
     }
     f.release_pane(0);
     f.request_urgent(&idle_source(), shared, ItemId(1), Tick::ZERO, RenderOpts::default());
-    f.worker().finish_key(shared, false, true, img(), None, None, web_time::Instant::now());
+    f.worker().finish_key(shared, false, true, &effectcraft_engine::render::NoFootage, img(), None, None, web_time::Instant::now());
     assert!(f.is_cached(&shared), "the viewer's frame stays");
     assert!(f.queue.lock().unwrap().claimed.is_empty(), "released with the job");
 }
@@ -4687,7 +4762,8 @@ fn a_finishing_side_pane_job_holds_the_queue_until_its_frame_is_stored() {
     f.queue.lock().unwrap().running.insert(shared);
     let worker = f.worker();
     let cache = f.cache.lock().unwrap();
-    let job = std::thread::spawn(move || worker.finish_key(shared, false, true, img(), None, None, web_time::Instant::now()));
+    let job =
+        std::thread::spawn(move || worker.finish_key(shared, false, true, &effectcraft_engine::render::NoFootage, img(), None, None, web_time::Instant::now()));
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while f.queue.try_lock().is_ok() {
         assert!(std::time::Instant::now() < until, "the job stored its frame without the queue");

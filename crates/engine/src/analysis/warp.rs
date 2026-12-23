@@ -272,7 +272,7 @@ impl Session {
         let n = times.len();
         let work = WarpWork {
             project: self.project.clone(),
-            footage: self.footage.clone(),
+            footage: self.footage_while_open(),
             expr: self.expr.clone(),
             cache: self.layer_cache.clone(),
             comp,

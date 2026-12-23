@@ -80,6 +80,12 @@ impl<P: Progress, R, K> Job<P, R, K> {
         }
     }
 
+    /// The worker thread, for a test that outlives the job.
+    #[cfg(test)]
+    pub(crate) fn worker(&mut self) -> std::thread::JoinHandle<()> {
+        self.thread.take().expect("a job that runs on a thread")
+    }
+
     /// Take the job out of `slot`, wait for its thread, and return it with its final progress.
     pub(crate) fn finish(slot: &mut Option<Self>) -> Option<(Self, P)> {
         let mut job = slot.take()?;

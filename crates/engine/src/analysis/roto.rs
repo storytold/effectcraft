@@ -601,9 +601,11 @@ impl<'a> FrameSource<'a> {
         Some(img)
     }
 
+    /// Frame `f` (`None` too when the footage was called off meanwhile: it may lack it, and the
+    /// segmentation made of it would be kept for the saved project).
     fn render(&self, f: i64, r: &Renderer) -> Option<Arc<Image>> {
         let t = comp_time_of(self.comp, self.layer, f);
-        let buf = r.layer_input(&self.ctx0.at(t), self.layer, self.index)?;
+        let buf = r.layer_input(&self.ctx0.at(t), self.layer, self.index).filter(|_| !r.footage.called_off())?;
         let buf = if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
             let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
             let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
@@ -949,7 +951,7 @@ impl Session {
         let n = frames.len();
         let work = Work {
             project: self.project.clone(),
-            footage: self.footage.clone(),
+            footage: self.footage_while_open(),
             services: self.services.clone(),
             stored_paths: self.stored_paths.clone(),
             expr: self.expr.clone(),

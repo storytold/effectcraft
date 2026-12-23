@@ -323,7 +323,7 @@ impl<'a> Renderer<'a> {
         // (a buffer made without a picture it needs is shown, never kept: see
         // `ReadFiles::is_partial`)
         let (Some(c), Some(k)) = (self.cache_to_keep().filter(|_| !files.is_partial()), key) else { return (buf, files.clone()) };
-        let (kept, kept_files) = c.insert(k, buf, files.clone());
+        let (kept, kept_files) = c.insert_while(k, buf, files.clone(), &|| !self.footage.called_off());
         if !Arc::ptr_eq(&kept_files, files)
             && let Some(log) = self.reads
         {
