@@ -155,6 +155,54 @@ fn space_tap_id() -> egui::Id {
     egui::Id::unique("spacebar-tap")
 }
 
+/// Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is the Hand
+/// tool (After Effects), and a drag with it must not start or stop playback. True when the event is
+/// only the tap's press, or a release that is no tap.
+fn space_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+    if key != egui::Key::Space || (pressed && mods.any()) {
+        return false;
+    }
+    if !pressed {
+        return !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false);
+    }
+    if app.dialog.is_none() {
+        ctx.data_mut(|d| d.insert_temp(space_tap_id(), true));
+    }
+    true
+}
+
+/// The temp-data id of the flag set by a plain Z press with held-key navigation and taken on its
+/// release, so a tap picks the Zoom tool while Z held for a viewer drag dollies the 3D view.
+fn z_tap_id() -> egui::Id {
+    egui::Id::unique("z-tap")
+}
+
+/// Plain Z works like Spacebar with held-key navigation (Settings ▸ 3D ▸ Navigation) in a comp
+/// with 3D layers, outside text editing (`navigate::z_taps`): held for a viewer drag it dollies
+/// the view, and a tap picks the Zoom tool on its release. True when the event is only the tap's
+/// press, or a release that is no tap; otherwise Z runs as it goes down, as before, and a release
+/// is no shortcut.
+fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+    if key != egui::Key::Z {
+        return false;
+    }
+    if !pressed {
+        return !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false);
+    }
+    // Every press starts afresh: a tap armed by an earlier press whose release never arrived (lost
+    // to a window-focus change or swallowed by a menu) is over, so this press's release can't
+    // complete it and run the shortcut a second time.
+    ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    if mods.any() || !crate::panels::viewer::navigate::z_taps(app) {
+        // Cmd+Z and the like, a 2D comp or the default setting: no tap. Z runs as it goes down.
+        return false;
+    }
+    if app.dialog.is_none() {
+        ctx.data_mut(|d| d.insert_temp(z_tap_id(), true));
+    }
+    true
+}
+
 /// The modifiers held when this frame's input began: the state the last pass ended with, if it
 /// ran this (egui keeps only the state after the frame's events). Records this pass's state.
 pub(super) fn modifiers_at_start(ctx: &egui::Context) -> Option<egui::Modifiers> {
@@ -432,6 +480,11 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
                 egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
                     out.push((egui::Key::Space, egui::Modifiers::NONE, false, None, None));
                 }
+                // (With its physical key: a Z tap runs its shortcut on the release, also one bound to
+                // the key's position.)
+                egui::Event::Key { key: egui::Key::Z, physical_key, pressed: false, .. } => {
+                    out.push((egui::Key::Z, egui::Modifiers::NONE, false, *physical_key, None));
+                }
                 egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None, None)),
                 // On Windows, Shift+Delete is the old Cut key and arrives as Cut too. The Project
                 // panel has no clipboard: there a Cut with only Shift held is Shift+Delete (Delete
@@ -597,16 +650,27 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     if ctx.input(|i| i.pointer.any_down()) || crate::framework::widget_has_keyboard(ctx) {
         ctx.data_mut(|d| d.remove::<bool>(space_tap_id()));
     }
+    // A drag while Z is held navigates: its release won't pick the Zoom tool (a click doesn't
+    // count, a tap being a press and release with no drag between).
+    if ctx.input(|i| i.pointer.is_decidedly_dragging()) {
+        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    }
     // A script's modal dialog (not `app.dialog`) blocks the app: no workspace shortcut runs behind
     // it, and its keys stay in egui's input for it. Space ran Play Current Preview behind it while
     // the Mini-Flowchart's pill had the focus (`widget_has_keyboard` leaves the pill out).
     if crate::panels::scriptui_view::modal_window_open(app) {
-        ctx.data_mut(|d| d.remove::<bool>(space_tap_id()));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(space_tap_id());
+            d.remove::<bool>(z_tap_id());
+        });
         return;
     }
     // While a menu or popup list is open, keys go to it, not to the app (Space must not start a
     // preview behind the menu, #279).
     if crate::framework::widget_has_keyboard(ctx) || crate::widgets::any_menu_open(ctx) {
+        // A Z tap armed before is over: its release may go to the menu or the text field, and a Z
+        // press and release they take must not complete it afterwards.
+        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
         return;
     }
     // Text editing in the viewer takes the clipboard events itself.
@@ -622,18 +686,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     }
     let binds = bindings(&app.session);
     for (key, mods, pressed, physical_key, paste_offer) in events {
-        // Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is
-        // the Hand tool (After Effects), and a drag with it must not start or stop playback.
-        if key == egui::Key::Space && (!pressed || !mods.any()) {
-            if pressed {
-                if app.dialog.is_none() {
-                    ctx.data_mut(|d| d.insert_temp(space_tap_id(), true));
-                }
-                continue;
-            }
-            if !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false) {
-                continue;
-            }
+        if space_tap_swallows(app, ctx, key, mods, pressed) || z_tap_swallows(app, ctx, key, mods, pressed) {
+            continue;
         }
         if key == egui::Key::Escape && app.dialog.is_some() {
             cancel_dialog(app, ctx);

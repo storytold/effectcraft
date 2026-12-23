@@ -73,6 +73,7 @@ mod ui_media_browser_copy_path;
 mod ui_menus;
 mod ui_mini_flowchart;
 mod ui_multiview;
+mod ui_navigation;
 mod ui_new_primitive;
 mod ui_numpad_layer_number;
 mod ui_object_matte;
