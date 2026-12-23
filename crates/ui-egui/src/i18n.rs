@@ -70,12 +70,28 @@ pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
     }
 }
 
+/// Hindi cannot be shown on this platform (`is_web`): the web build never draws it, and native
+/// needs a loaded catalog.
+pub(crate) fn hindi_unavailable(is_web: bool) -> bool {
+    is_web || !has_hindi_catalog()
+}
+
+/// What Settings ▸ General ▸ Language's closed control (and its accessible value) says for the
+/// `stored` choice whose own label is `label`: a stored Hindi choice that cannot be shown says so
+/// instead of naming a language the interface is not in.
+pub(crate) fn language_choice_text<'a>(stored: &str, label: &'a str, is_web: bool) -> &'a str {
+    if stored == "hi" && hindi_unavailable(is_web) { HINDI_UNAVAILABLE } else { label }
+}
+
+/// The closed Language control's text for a stored Hindi choice with no catalog to show it.
+const HINDI_UNAVAILABLE: &str = "Hindi unavailable · using English";
+
 /// Resolve the interface language for `stored` preference on a specific platform (`is_web`).
 pub(crate) fn resolve_language(stored: &str, is_web: bool) -> &'static str {
     if stored == "ar" && (is_web || !has_arabic_catalog()) {
         return "en";
     }
-    if stored == "hi" && (is_web || !has_hindi_catalog()) {
+    if stored == "hi" && hindi_unavailable(is_web) {
         return "en";
     }
     if stored == "system" {
@@ -9349,6 +9365,29 @@ mod tests {
         app.session.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
         // On web, stored "hi" preference must fall back to "en".
         assert_eq!(resolve_language(&app.session.prefs.general.language, true), "en");
+    }
+
+    /// The closed Language control keeps a stored `hi` choice but says so when the interface is
+    /// in English instead: on the web, and on native without a catalog.
+    #[test]
+    fn stored_hindi_choice_says_when_it_is_unavailable() {
+        let unavailable = "Hindi unavailable · using English";
+        assert_eq!(language_choice_text("hi", "हिन्दी", false), unavailable, "native, no catalog");
+        assert_eq!(language_choice_text("hi", "हिन्दी", true), unavailable, "web");
+        assert_eq!(language_choice_text("de", "Deutsch", false), "Deutsch", "other languages keep their label");
+        assert_eq!(language_choice_text("system", "Match System", true), "Match System");
+
+        static HI_TEST_CATALOG: &[(&str, &str, &str)] = &[("file.new", "New", "नया")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HINDI_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_HINDI_CATALOG.with(|c| c.replace(Some(HI_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert_eq!(language_choice_text("hi", "हिन्दी", false), "हिन्दी", "native with a catalog");
+        assert_eq!(language_choice_text("hi", "हिन्दी", true), unavailable, "web with a catalog");
     }
 
     /// Match System on a Hindi locale: `supported` names `hi` whatever is loaded, and the catalog
