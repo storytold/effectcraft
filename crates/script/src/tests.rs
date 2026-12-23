@@ -1866,11 +1866,12 @@ fn escape_and_unescape_code_text_as_javascript_does() {
         for (var i = 0; i < 600; i++) all += String.fromCharCode(i);
         [
           escape("50% caf\u00e9\n@*_+-./~"), escape("\u4e2d\ud83d\ude00"), escape(null),
-          unescape("%u4E2D%20%e9%u004"), unescape("%zz%"),
-          unescape(escape(all)) === all
+          unescape("%u4E2D%20%e9%u004"), unescape("%zz%"), unescape("%U0041"),
+          unescape(escape(all)) === all,
+          [escape, unescape].map(function (f) { try { return f(Symbol("x")); } catch (e) { return e instanceof TypeError; } })
         ]"#,
     );
-    assert_eq!(o.result, json!(["50%25%20caf%E9%0A@*_+-./%7E", "%u4E2D%uD83D%uDE00", "null", "中 é%u004", "%zz%", true]));
+    assert_eq!(o.result, json!(["50%25%20caf%E9%0A@*_+-./%7E", "%u4E2D%uD83D%uDE00", "null", "中 é%u004", "%zz%", "%U0041", true, [true, true]]));
 }
 
 #[test]
