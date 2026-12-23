@@ -659,6 +659,7 @@ fn unparenting_from_a_2d_parent_without_a_size_keeps_a_2d_layer_hidden() {
         parent(&mut s, c, None, true);
         assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 1e-6, "{scale:?}");
         assert!(world(&s, c, Tick::ZERO).0.iter().flatten().all(|v| v.is_finite()));
+        assert_eq!(command(&mut s, "prop.get", json!({"layer":c,"path":"transform/rotation"}))["value"], json!(20.0), "{scale:?}");
     }
 }
 
@@ -749,6 +750,12 @@ fn separate(s: &mut Session, layer: u64) {
     paced(s, layer, "transform/positionY", &[(0.0, json!(12.0)), (1.0, json!(36.0))], 60.0);
 }
 
+fn mute(s: &mut Session, layer: u64, path: &str, time: f64) {
+    let uid = command(s, "prop.get", json!({"layer":layer,"path":path}))["uid"].clone();
+    command(s, "keys.select", json!({"keys":[{"layer":layer,"prop":uid,"time":time}]}));
+    command(s, "keys.setMuted", json!({}));
+}
+
 fn along_its_path(s: &mut Session, layer: u64) {
     command(s, "layer.autoOrient", json!({"layers":[layer],"mode":"alongPath"}));
 }
@@ -824,13 +831,25 @@ fn parenting_scales_speeds_by_the_path_without_its_muted_keys() {
     let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 100.0]))]), (false, &[]));
     paced(&mut s, c, "transform/position", &[(0.0, json!([0.0, 0.0])), (0.5, json!([0.0, 40.0])), (1.0, json!([40.0, 0.0]))], 10.0);
     straight(&mut s, c, &[0.0, 0.5, 1.0]);
-    let uid = command(&mut s, "prop.get", json!({"layer":c,"path":"transform/position"}))["uid"].clone();
-    command(&mut s, "keys.select", json!({"keys":[{"layer":c,"prop":uid,"time":0.5}]}));
-    command(&mut s, "keys.setMuted", json!({}));
+    mute(&mut s, c, "transform/position", 0.5);
     parent(&mut s, c, Some(p), true);
     let position = s.active_comp().unwrap().layer(LayerId(c)).unwrap().props.prop("transform/position").unwrap();
     let speeds = [&position.keys[0].out_ease, &position.keys[2].in_ease].map(|side| side[0].speed);
     assert!(speeds.iter().all(|speed| (speed - 20.0).abs() < 1e-9), "{speeds:?}");
+}
+
+/// The motion doesn't show the value of a muted key, which is still there to be unmuted.
+#[test]
+fn parenting_keeps_the_value_of_a_muted_key_of_a_separate_axis() {
+    let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 50.0]))]), (false, &[]));
+    command(&mut s, "prop.separateDimensions", json!({"layer":c}));
+    paced(&mut s, c, "transform/positionX", &[(0.0, json!(10.0)), (0.5, json!(50.0)), (1.0, json!(10.0))], 10.0);
+    mute(&mut s, c, "transform/positionX", 0.5);
+    parent(&mut s, c, Some(p), true);
+    parent(&mut s, c, None, true);
+    let keys = &s.active_comp().unwrap().layer(LayerId(c)).unwrap().props.prop("transform/positionX").unwrap().keys;
+    let values: Vec<f64> = keys.iter().map(|key| key.value.as_f64()).collect();
+    assert!(values.iter().zip([10.0, 50.0, 10.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{values:?}");
 }
 
 /// Under a parent turned by 90° each axis follows the other one, which can be eased another way.
@@ -859,11 +878,13 @@ fn parenting_keeps_the_number_of_turns_of_a_layer() {
 /// Width and height change places for a layer turned by 90°.
 #[test]
 fn parenting_a_layer_turned_by_a_right_angle_keeps_its_proportions() {
-    let (mut s, p, c) = mixed((false, &[("scale", json!([50.0, 80.0]))]), (false, &[("rotation", json!(90.0))]));
-    let before = cpu(&s, Tick::ZERO);
-    finite_visible(&before);
-    parent(&mut s, c, Some(p), true);
-    assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 2e-5);
+    for (three, narrow) in [(false, ("scale", json!([50.0, 80.0]))), (true, ("rotationY", json!(60.0)))] {
+        let (mut s, p, c) = mixed((three, &[narrow]), (false, &[("rotation", json!(90.0))]));
+        let before = cpu(&s, Tick::ZERO);
+        finite_visible(&before);
+        parent(&mut s, c, Some(p), true);
+        assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 2e-5, "3D parent: {three}");
+    }
 }
 
 /// A parent of other proportions skews a layer turned against it, which no Rotation and Scale can

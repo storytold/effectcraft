@@ -163,7 +163,10 @@ fn map_separate_position(m: Mat4, tr: &mut PropGroup) {
         let own = m.0[i][i];
         let alone = (0..3).all(|j| j == i || m.0[i][j].abs() <= 1e-9 * own.abs());
         for key in &mut pr.keys {
-            key.value = mapped(i, at(key.time));
+            let mut p = at(key.time);
+            // A muted key has a value of its own, which the axis doesn't take.
+            p[i] = key.value.as_f64();
+            key.value = mapped(i, p);
             for ease in key.in_ease.iter_mut().chain(&mut key.out_ease).filter(|_| alone) {
                 multiply_speed(ease, own);
             }
