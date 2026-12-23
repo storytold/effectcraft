@@ -304,8 +304,8 @@ Options:
 
 /// Print `text` (to stderr for an error). A Windows release build has no console of its own
 /// (`windows_subsystem = "windows"`): there the text goes to the redirected stream or the console
-/// the app was started from, and only with neither (started from Explorer) to a message box, so
-/// a script never waits for a click.
+/// the app was started from. With neither, the message box waits for a click. This can happen
+/// both for an Explorer launch and for an unattended process without standard handles.
 fn tell(text: &str, error: bool) {
     use std::io::Write as _;
     #[cfg(all(target_os = "windows", not(debug_assertions)))]

@@ -18,15 +18,8 @@ fn config_dir(name: &str) -> PathBuf {
     d
 }
 
-/// Runs the app, which must exit at once with `effectcraft: <message>` and a failure status. A
-/// regression fails instead of leaving a window open: the process is killed after 5 s.
-fn rejects(name: &str, args: &[&str], env: &[(&str, &str)], message: &str) {
-    let config = config_dir(name);
-    let mut cmd = Command::new(binary());
-    cmd.args(args).env_remove("EFFECTCRAFT_CONTROL_PORT").env_remove("RUST_LOG").env("EFFECTCRAFT_CONFIG_DIR", &config);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
+/// Fail a regression that opens a window instead of leaving the test waiting for a click.
+fn run_to_exit(cmd: &mut Command) -> std::process::Output {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let timed_out = loop {
@@ -40,7 +33,20 @@ fn rejects(name: &str, args: &[&str], env: &[(&str, &str)], message: &str) {
         std::thread::sleep(Duration::from_millis(10));
     };
     let out = child.wait_with_output().unwrap();
-    assert!(!timed_out, "{args:?}: the app started or did not exit promptly");
+    assert!(!timed_out, "{cmd:?}: the app started or did not exit promptly");
+    out
+}
+
+/// Runs the app, which must exit at once with `effectcraft: <message>` and a failure status. A
+/// regression fails instead of leaving a window open: the process is killed after 5 s.
+fn rejects(name: &str, args: &[&str], env: &[(&str, &str)], message: &str) {
+    let config = config_dir(name);
+    let mut cmd = Command::new(binary());
+    cmd.args(args).env_remove("EFFECTCRAFT_CONTROL_PORT").env_remove("RUST_LOG").env("EFFECTCRAFT_CONFIG_DIR", &config);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = run_to_exit(&mut cmd);
     assert_eq!(out.status.code(), Some(1), "{args:?}");
     assert!(out.stdout.is_empty(), "{args:?}: {:?}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("effectcraft: {message}\n"), "{args:?}");
@@ -70,7 +76,7 @@ fn a_bad_control_port_stops_the_launch() {
 
 #[test]
 fn version_still_prints_with_a_bad_port_variable() {
-    let out = Command::new(binary()).arg("--version").env("EFFECTCRAFT_CONTROL_PORT", "abc").output().unwrap();
+    let out = run_to_exit(Command::new(binary()).arg("--version").env("EFFECTCRAFT_CONTROL_PORT", "abc"));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("effectcraft {}\n", env!("CARGO_PKG_VERSION")));
 }
@@ -78,7 +84,7 @@ fn version_still_prints_with_a_bad_port_variable() {
 #[test]
 fn help_prints_the_usage_and_exits() {
     let config = config_dir("help");
-    let out = Command::new(binary()).arg("--help").env("EFFECTCRAFT_CONFIG_DIR", &config).env("EFFECTCRAFT_CONTROL_PORT", "abc").output().unwrap();
+    let out = run_to_exit(Command::new(binary()).arg("--help").env("EFFECTCRAFT_CONFIG_DIR", &config).env("EFFECTCRAFT_CONTROL_PORT", "abc"));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let usage = String::from_utf8(out.stdout).unwrap();
     for option in ["--control", "--demo", "--empty", "--home", "--version"] {
