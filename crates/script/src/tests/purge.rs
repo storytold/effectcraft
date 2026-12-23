@@ -55,3 +55,10 @@ fn purge_refuses_an_unknown_target() {
     let o = run_code(&mut session(), "app.purge('everything')", "test.jsx");
     assert!(o.error.unwrap().message.contains("Bad purge target everything"));
 }
+
+/// The numbers are After Effects', as in docsforadobe/Types-for-Adobe.
+#[test]
+fn purge_targets_have_after_effects_numbers() {
+    let code = "[PurgeTarget.ALL_CACHES, PurgeTarget.UNDO_CACHES, PurgeTarget.SNAPSHOT_CACHES, PurgeTarget.IMAGE_CACHES, PurgeTarget.ALL_MEMORY_CACHES]";
+    assert_eq!(ok(&mut session(), code).result, json!([1412, 1413, 1414, 1415, 1416]));
+}
