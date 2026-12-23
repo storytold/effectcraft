@@ -340,6 +340,11 @@ impl Doc<'_> {
         let mut hidden = !l.switches.video || l.switches.guide;
         o.content = LayerContent::Null;
         match &l.source {
+            // Whatever its source, an adjustment layer shows no picture of its own.
+            source if l.switches.adjustment && source.is_av() => {
+                self.ex.warn(format!("{name}: adjustment layers are not part of Lottie (exported as a null)"));
+                hidden = true;
+            }
             LayerSource::Shape => {
                 let items = l.props.sub("contents").map(|c| shapes::export_items(&mut self.ex, c, &name)).unwrap_or_default();
                 o.content = LayerContent::Shape(items);
@@ -354,15 +359,15 @@ impl Doc<'_> {
             LayerSource::Solid { item } => {
                 let sol = self.project.item(*item).and_then(|i| if let ItemKind::Solid(s) = &i.kind { Some(s.clone()) } else { None });
                 match sol {
-                    Some(s) if !l.switches.adjustment => {
+                    Some(s) => {
                         o.content = LayerContent::Solid(SolidLayer {
                             color: Some(craft_lottie::to_hex(s.color)),
                             width: Some(f64::from(s.width)),
                             height: Some(f64::from(s.height)),
                         });
                     }
-                    _ => {
-                        self.ex.warn(format!("{name}: adjustment layers are not part of Lottie (exported as a null)"));
+                    None => {
+                        self.ex.warn(format!("{name}: its solid is missing (exported as a null)"));
                         hidden = true;
                     }
                 }
