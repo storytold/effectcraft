@@ -82,7 +82,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // The stamp belongs to the bytes just read, not to whatever the file holds now.
     s.project_stamp = stamp;
     // and the file they came from, for a Save after a link at `path` was pointed elsewhere
-    s.project_document = Some((path.to_string(), document.clone()));
+    s.project_document = Some((path.to_string(), document.clone(), crate::doc_path::real_folder(&document)));
     s.stored_paths.add(&s.project, Some(&document));
     s.restore_view(&effectcraft_project::saved_view(&text));
     s.note_project_path(path);
@@ -124,7 +124,7 @@ pub(crate) fn file_text(s: &Session, path: &str) -> Result<String> {
 
 /// Write the project to `path`. `in_place` is Save, which writes the project back where it came
 /// from: when `path` is the one it was opened from or last saved to, and its links now lead to
-/// another file than then, the save is refused and nothing is written. Save As, Increment and
+/// another file than then (the links of its folders too), the save is refused and nothing is written. Save As, Increment and
 /// Save write the path they were given wherever it leads. When a link is pointed elsewhere while
 /// the project is written, the save is an error that names the file it went to, and the project
 /// stays unsaved.
@@ -134,9 +134,20 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
     let cannot = |e: &dyn std::fmt::Display| EngineError::Other(format!("cannot write {path}: {e}"));
     let target = crate::config::follow_links(std::path::Path::new(path)).map_err(|e| cannot(&e))?;
     let document = crate::doc_path::document_at(path, Some(target.clone())).map_err(|e| cannot(&e))?;
-    if in_place && let Some((_, was)) = s.project_document.as_ref().filter(|(at, was)| at == path && *was != document) {
+    if in_place && let Some((_, was, _)) = s.project_document.as_ref().filter(|(at, was, _)| at == path && *was != document) {
         return Err(cannot(&format!(
             "it now leads to {document}, not to {was}, the file this project was opened from or last saved to; use Save As to write it there"
+        )));
+    }
+    let folder = crate::doc_path::real_folder(&document);
+    if in_place
+        && let Some((at, _, Some(was))) = s.project_document.as_ref()
+        && let Some(now) = folder.as_ref().filter(|now| at == path && *now != was)
+    {
+        return Err(cannot(&format!(
+            "its folder now leads to {}, not to {}, where this project was opened from or last saved to; use Save As to write it there",
+            now.display(),
+            was.display()
         )));
     }
     let target = target.to_str().ok_or_else(|| cannot(&"the symbolic link points to a path that isn't valid Unicode"))?;
@@ -154,7 +165,7 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
         )));
     }
     s.path = Some(path.to_string());
-    s.project_document = Some((path.to_string(), document));
+    s.project_document = Some((path.to_string(), document, folder));
     // Only trust the stamp if the file still holds exactly what we wrote. If another process
     // wrote it between our write and this check, leave the stamp unset: the watcher must treat
     // that newer file as an external edit, not as our already-loaded save.

@@ -66,6 +66,19 @@ pub(crate) fn document_at(path: &str, target: Option<PathBuf>) -> std::io::Resul
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the symbolic link at {path} points to a path that isn't valid Unicode")))
 }
 
+/// The folder `document` is really in, with every link on the way resolved. `None` when it can't be
+/// told (no such folder, or no file system: the web app).
+pub(crate) fn real_folder(document: &str) -> Option<PathBuf> {
+    std::path::absolute(document).ok()?.parent()?.canonicalize().ok()
+}
+
+/// `document` as written while its folder still leads to `folder`, where it was when the project was
+/// opened or last saved, or the file in `folder` once a link on the way was pointed elsewhere.
+pub(crate) fn document_in(document: &str, folder: Option<&Path>) -> String {
+    let moved = folder.filter(|was| real_folder(document).as_deref() != Some(*was));
+    moved.zip(Path::new(document).file_name()).and_then(|(was, name)| was.join(name).to_str().map(str::to_string)).unwrap_or_else(|| document.to_string())
+}
+
 /// The file to open for `stored`, a footage path or `file:` URL stored in the project saved at
 /// `project` (`None` for a project without a file), or why it is not followed. A relative
 /// `project` is taken from the working directory, where it was opened from.

@@ -51,9 +51,9 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     let stored = s.stored_paths.clone();
     // for a linked project, the folder of the file it led to when the project was opened or last
     // saved, as for its relative footage: a link pointed elsewhere since must not move the search
-    // for moved footage into another project's folder
+    // for moved footage into another project's folder, and neither must a linked folder
     let document = s.path.as_deref().and_then(|path| match s.project_document.as_ref() {
-        Some((at, document)) if at == path => Some(document.clone()),
+        Some((at, document, folder)) if at == path => Some(crate::doc_path::document_in(document, folder.as_deref())),
         // no record for this path: where it leads now
         _ => crate::doc_path::document_of(path).ok(),
     });

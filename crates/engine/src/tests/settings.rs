@@ -971,6 +971,61 @@ fn a_save_refuses_a_link_pointed_elsewhere_since_the_project_was_opened() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A linked folder pointed at another one since the project was opened: its path reads the same but
+/// is another project's file. Save refuses it, footage that moved is not looked for there, and Save
+/// As still writes there (#5470).
+#[cfg(unix)]
+#[test]
+fn a_folder_link_pointed_elsewhere_does_not_lead_a_save_or_the_footage_search_there() {
+    use effectcraft_project::{Footage, ItemKind};
+    use std::os::unix::fs::symlink;
+    let d = std::fs::canonicalize(tmp("folder-link")).unwrap();
+    let (a, b, link) = (d.join("a"), d.join("b"), d.join("link"));
+    let point = |to: &str| {
+        let _ = std::fs::remove_file(&link);
+        symlink(to, &link).unwrap();
+    };
+    for folder in [&a, &b] {
+        std::fs::create_dir_all(folder).unwrap();
+        let mut s = Session::default();
+        let f = Footage { path: d.join("gone/clip.png").to_str().unwrap().into(), width: 64, height: 48, has_video: true, ..Default::default() };
+        Arc::make_mut(&mut s.project).add_item("clip", Default::default(), None, ItemKind::Footage(f));
+        s.execute("file.saveAs", json!({"path": folder.join("p.ecproj")})).unwrap();
+    }
+    let footage = |s: &Session| s.project.items.values().find_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.path.clone()) } else { None }).unwrap();
+    let path = link.join("p.ecproj");
+
+    point("a");
+    let mut s = Session::default();
+    s.execute("file.open", json!({"path": path})).unwrap();
+    s.execute("comp.new", json!({"name": "Edit"})).unwrap();
+    std::fs::write(b.join("clip.png"), b"x").unwrap();
+    point("b");
+    let before = (std::fs::read(a.join("p.ecproj")).unwrap(), std::fs::read(b.join("p.ecproj")).unwrap());
+    s.execute("footage.check", json!({"wait": true})).unwrap();
+    assert!(footage(&s).ends_with("gone/clip.png"), "the other project's footage was adopted: {}", footage(&s));
+    let e = s.execute("file.save", json!({})).expect_err("Save wrote into the folder the link was pointed to").to_string();
+    assert!(e.contains(a.to_str().unwrap()) && e.contains(b.to_str().unwrap()), "{e}");
+    assert_eq!((std::fs::read(a.join("p.ecproj")).unwrap(), std::fs::read(b.join("p.ecproj")).unwrap()), before);
+    assert!(s.is_dirty(), "the project was marked saved");
+
+    // back where it was, Save works, and moved footage is found under the path as it was opened
+    std::fs::write(a.join("clip.png"), b"x").unwrap();
+    point("a");
+    s.execute("footage.check", json!({"wait": true})).unwrap();
+    assert_eq!(footage(&s), link.join("clip.png").to_str().unwrap());
+    s.execute("file.save", json!({})).unwrap();
+    assert!(std::fs::read_to_string(a.join("p.ecproj")).unwrap().contains("Edit"));
+
+    // chosen with Save As, the new folder is where the project goes, and then where Save writes it
+    point("b");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("comp.new", json!({"name": "Again"})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    assert!(std::fs::read_to_string(b.join("p.ecproj")).unwrap().contains("Again"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// The relative footage of a project reached through a link is beside the file the link leads to,
 /// for every way of reading it, so a save through the link doesn't point it anywhere else (#2873).
 #[cfg(unix)]
