@@ -81,6 +81,10 @@ fn a_wrong_interpretation_is_an_error() {
     for change in [
         "clip.alphaMode = 1",
         "clip.alphaMode = 'IGNORE'",
+        "clip.alphaMode = 'toString'",
+        "clip.alphaMode = NaN",
+        "clip.fieldSeparationType = 'toString'",
+        "clip.fieldSeparationType = '5612'",
         "clip.premulColor = [0, 0]",
         "clip.premulColor = [0, 0, NaN]",
         "clip.premulColor = [0, 0, 2]",

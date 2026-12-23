@@ -1814,7 +1814,7 @@ FootageSource.prototype = {
   __interpret: function (p) { p.items = [this.__item.__id]; __call("file.interpretFootage", p); },
   get alphaMode() { return this.__info().alphaMode || 5412; },
   set alphaMode(v) {
-    var mode = { 5412: "straight", 5413: "ignore", 5414: "premultiplied" }[v];
+    var mode = typeof v === "number" && ["straight", "ignore", "premultiplied"][v - 5412];
     if (!mode) throw __err("alphaMode must be an AlphaMode value");
     this.__interpret({ alpha: mode });
   },
@@ -1829,7 +1829,7 @@ FootageSource.prototype = {
   guessAlphaMode: function () { this.__interpret({ guessAlpha: true }); },
   get fieldSeparationType() { return this.__info().fieldSeparationType || 5613; },
   set fieldSeparationType(v) {
-    var order = { 5612: "upper", 5613: "off", 5614: "lower" }[v];
+    var order = typeof v === "number" && ["upper", "off", "lower"][v - 5612];
     if (!order) throw __err("fieldSeparationType must be a FieldSeparationType value");
     if (this.isStill) throw __err("fieldSeparationType can not be set for a still");
     this.__interpret({ fields: order });
