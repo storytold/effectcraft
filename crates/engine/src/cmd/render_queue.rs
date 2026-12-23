@@ -42,21 +42,24 @@ fn rendering(s: &Session) -> std::result::Result<(), String> {
 }
 
 impl Session {
-    /// An ID for a new render queue item. The ID of a removed item is not given again: a script or
-    /// an automation client may still hold it.
+    /// An ID for a new render queue item. The ID of a removed item is not given again while the
+    /// project is open: a script or an automation client may still hold it.
     pub(super) fn new_queue_id(&mut self) -> u64 {
-        let mut id = self.highest_queue_id(&self.project) + 1;
-        while self.project.render_queue.iter().any(|i| i.id == id) {
-            id += 1;
-        }
-        self.last_queue_id = id;
-        id
+        let highest = self.project.render_queue.iter().map(|i| i.id).max().unwrap_or(0);
+        self.last_queue_id = self.last_queue_id.max(highest) + 1;
+        self.last_queue_id
     }
 
-    /// The highest ID that a queue item had in this session or has in `p`. A damaged file's huge
-    /// ID does not count: after it there would be none left to give.
-    pub(crate) fn highest_queue_id(&self, p: &effectcraft_project::Project) -> u64 {
-        p.render_queue.iter().map(|i| i.id).filter(|id| *id < 1 << 52).max().unwrap_or(0).max(self.last_queue_id)
+    /// Count on from the IDs of `p`, which is about to be opened. IDs start again with each
+    /// project, so a replay that starts there gives the same ones. A damaged file's huge ID, after
+    /// which there would be none left to give, is replaced.
+    pub(crate) fn start_queue_ids(&mut self, p: &mut effectcraft_project::Project) {
+        let huge = |id: u64| id >= 1 << 52;
+        self.last_queue_id = p.render_queue.iter().map(|i| i.id).filter(|id| !huge(*id)).max().unwrap_or(0);
+        for item in p.render_queue.iter_mut().filter(|i| huge(i.id)) {
+            self.last_queue_id += 1;
+            item.id = self.last_queue_id;
+        }
     }
 }
 

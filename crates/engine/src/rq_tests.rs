@@ -444,20 +444,51 @@ fn the_id_of_a_removed_item_of_a_loaded_project_stays_taken() {
     assert_eq!(s.execute("renderQueue.add", json!({})).unwrap()["item"], 8);
 }
 
-#[test]
-fn a_huge_queue_id_in_a_file_leaves_ids_to_give() {
-    for huge in [u64::MAX, u64::MAX - 1, 1 << 52] {
-        let mut s = demo();
+/// Opens the demo project with queue items that have `ids`.
+fn demo_with_queue(ids: &[u64]) -> Session {
+    let mut s = demo();
+    for _ in ids {
         s.execute("renderQueue.add", json!({})).unwrap();
-        let mut project = (*s.project).clone();
-        project.render_queue[0].id = huge;
-        let project = effectcraft_project::Project::from_json(&project.to_json()).unwrap();
-        let mut s = Session::default();
-        s.replace_project(project, None);
-        s.state.active_comp = s.project.items.values().find(|i| i.as_comp().is_some()).map(|i| i.id);
-        let mut add = || s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
-        assert_eq!([add(), add(), add()], [1, 2, 3], "after {huge}");
-        s.execute("file.openDemoProject", json!({})).unwrap();
-        assert_eq!(s.execute("renderQueue.add", json!({})).unwrap()["item"], 4, "in the next project");
     }
+    let mut project = (*s.project).clone();
+    for (item, id) in project.render_queue.iter_mut().zip(ids) {
+        item.id = *id;
+    }
+    let project = effectcraft_project::Project::from_json(&project.to_json()).unwrap();
+    s.replace_project(project, None);
+    s.state.active_comp = s.project.items.values().find(|i| i.as_comp().is_some()).map(|i| i.id);
+    s
+}
+
+fn queue_ids(s: &Session) -> Vec<u64> {
+    s.project.render_queue.iter().map(|i| i.id).collect()
+}
+
+#[test]
+fn a_huge_queue_id_in_a_file_is_replaced() {
+    for (ids, want) in
+        [(vec![u64::MAX], vec![1]), (vec![1 << 52, 5, u64::MAX - 1], vec![6, 5, 7]), (vec![(1 << 52) - 1, 1 << 52], vec![(1 << 52) - 1, 1 << 52])]
+    {
+        let mut s = demo_with_queue(&ids);
+        assert_eq!(queue_ids(&s), want);
+        let last = *want.iter().max().unwrap();
+        s.execute("renderQueue.remove", json!({"item": last})).unwrap();
+        let mut add = || s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
+        assert_eq!([add(), add()], [last + 1, last + 2], "after {ids:?}");
+    }
+}
+
+/// An exported journal starts at the last project that was opened, and names queue items by ID.
+#[test]
+fn a_replay_gives_queue_items_the_same_ids() {
+    let mut s = demo();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    let first = s.execute("renderQueue.add", json!({})).unwrap()["item"].clone();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    s.execute("renderQueue.remove", json!({"item": first})).unwrap();
+    let mut again = Session::new();
+    let report = crate::replay::run(&mut again, &crate::replay::export(&s, None), &Default::default());
+    assert!(report.ok, "{report:?}");
+    assert_eq!((queue_ids(&s), queue_ids(&again)), (vec![2], vec![2]));
 }

@@ -38,6 +38,7 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     let saved = std::mem::take(&mut s.history.undo);
     let before = s.project.clone();
     let before_id = s.history.current_id;
+    let last_queue_id = s.last_queue_id;
     let before_state = s.state.clone();
     let event_mark = s.events.len();
     let r = f(s);
@@ -69,6 +70,7 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
             // instead of reviving it.
             let edited = super::text_edit::active_editor_snapshot(s);
             s.project = before;
+            s.last_queue_id = last_queue_id;
             s.state = before_state;
             s.history = saved_history;
             s.history.merge_key = None;
