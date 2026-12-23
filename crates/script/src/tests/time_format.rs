@@ -1,0 +1,36 @@
+//! `timeToCurrentFormat()` and `currentFormatToTime()`: times in the project's display style.
+
+use serde_json::json;
+
+use super::{ok, session};
+use crate::run_code;
+
+#[test]
+fn times_are_written_and_read_in_the_projects_display_style() {
+    let mut s = session();
+    let both = "[timeToCurrentFormat(2.5, 30), timeToCurrentFormat(2.5, 30, true), \
+                currentFormatToTime(timeToCurrentFormat(2.5, 30), 30), currentFormatToTime(timeToCurrentFormat(2.5, 30, true), 30, true)]";
+    assert_eq!(ok(&mut s, both).result, json!(["0:00:02:15", "0:00:02:15", 2.5, 2.5]));
+    // Frames, numbered from 1: a time counts from there, a duration does not.
+    ok(&mut s, "app.project.timeDisplayType = TimeDisplayType.FRAMES; app.project.framesCountType = FramesCountType.FC_START_1;");
+    assert_eq!(ok(&mut s, both).result, json!(["00076", "00075", 2.5, 2.5]));
+    s.execute_checked("file.projectSettings", json!({"timeDisplay": "feet35"})).unwrap();
+    assert_eq!(ok(&mut s, both).result, json!(["0004+12", "0004+11", 2.5, 2.5]));
+    assert_eq!(ok(&mut s, "const timeToCurrentFormat = 1; timeToCurrentFormat").result, json!(1), "the names stay free");
+}
+
+#[test]
+fn a_wrong_frame_rate_or_time_is_an_error() {
+    let mut s = session();
+    for (code, message) in [
+        ("timeToCurrentFormat(1)", "frameRate must be a number"),
+        ("timeToCurrentFormat(1, 0)", "frameRate must be from 1 to 999"),
+        ("timeToCurrentFormat(1, Infinity)", "frameRate must be from 1 to 999"),
+        ("timeToCurrentFormat(Infinity, 30)", "time must be a number"),
+        ("currentFormatToTime('later', 30)", ""),
+        ("currentFormatToTime('99999999999999999999', 30)", ""),
+    ] {
+        let error = run_code(&mut s, code, "test.jsx").error.unwrap_or_else(|| panic!("{code} gave a value"));
+        assert!(error.message.contains(message), "{code}: {}", error.message);
+    }
+}

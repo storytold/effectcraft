@@ -4,12 +4,12 @@
 
 use effectcraft_engine::Session;
 use effectcraft_engine::color::Label;
-use effectcraft_engine::commands::key_comp_time;
+use effectcraft_engine::commands::{key_comp_time, time};
 use effectcraft_keyframe::{Interp, Kerning, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
-use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup, TimeDisplayStyle};
 use effectcraft_render::EvalCtx;
-use effectcraft_time::Tick;
+use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value as J, json};
 
 use crate::matchnames;
@@ -55,6 +55,8 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
             Ok(effectcraft_engine::command_specs().get(i.wrapping_sub(1)).map(|c| json!(c.id)).unwrap_or(J::Null))
         }
         "exprError" => expr_error(s, a),
+        "timeText" => time_text(s, a),
+        "timeFromText" => time_from_text(s, a),
         "labels" => Ok(json!(Label::ALL.iter().map(|l| l.name()).collect::<Vec<_>>())),
         "effects" => Ok(json!(
             effectcraft_engine::effects::all()
@@ -64,6 +66,29 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         )),
         _ => Err(format!("unknown query `{kind}`")),
     }
+}
+
+/// A comp with only a frame rate, for the engine's time display functions.
+fn comp_at_rate(a: &J) -> Result<Comp, String> {
+    let rate = f(a, "rate").filter(|r| (1.0..=999.0).contains(r)).ok_or("frameRate must be from 1 to 999")?;
+    Ok(Comp::new(1, 1, FrameRate::from_f64(rate), Tick::ZERO))
+}
+
+fn time_text(s: &Session, a: &J) -> R {
+    let comp = comp_at_rate(a)?;
+    let t = Tick::from_seconds_f64(f(a, "time").ok_or("time must be a number")?);
+    Ok(json!(if a["duration"] == true { time::display_duration(s, &comp, t) } else { time::display_time(s, &comp, t) }))
+}
+
+fn time_from_text(s: &Session, a: &J) -> R {
+    let comp = comp_at_rate(a)?;
+    let text = a["text"].as_str().unwrap_or_default().trim();
+    let mut frame = time::parse_display_time(s, &comp, text, 0)?;
+    // A duration is a count of frames: Start Numbering Frames At does not move it.
+    if a["duration"] == true && s.project.settings.time_display != TimeDisplayStyle::Timecode && !text.starts_with(['+', '-']) {
+        frame += s.project.settings.frame_start;
+    }
+    Ok(json!(comp.frame_rate.tick_of(frame).seconds()))
 }
 
 fn project(s: &Session) -> J {
