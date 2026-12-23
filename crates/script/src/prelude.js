@@ -54,6 +54,35 @@ if (typeof String.prototype.substr !== "function") {
   });
 }
 
+// ------------------------------------------------------------------ toSource, uneval
+
+// The code that makes `v` again (ExtendScript's `uneval`, `toSource`). An object that contains
+// itself is written as `{}` there, a method or a getter is left out.
+function __source(v, within) {
+  if (v === undefined) return "undefined";
+  if (typeof v === "string") return JSON.stringify(v).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  if (v === null || typeof v === "number" || typeof v === "boolean") return Object.is(v, -0) ? "-0" : String(v);
+  // An object of the project can't be made again from code. A layer or a group is a function here.
+  if (v.__kind) return "{}";
+  if (typeof v === "function") return "(" + Function.prototype.toString.call(v) + ")";
+  if (v instanceof RegExp) return String(v);
+  if (v instanceof Date) return "(new Date(" + v.getTime() + "))";
+  if (v instanceof String || v instanceof Number || v instanceof Boolean) return "(new " + v.constructor.name + "(" + __source(v.valueOf()) + "))";
+  if (v instanceof File || v instanceof Folder) return "(new " + v.constructor.name + "(" + __source(v.fsName) + "))";
+  if (within.indexOf(v) >= 0) return "{}";
+  within = within.concat([v]);
+  if (v instanceof Array) return "[" + Array.from(v, function (e) { return __source(e, within); }).join(", ") + "]";
+  return "{" + Object.keys(v).map(function (k) {
+    return (/^[A-Za-z_$][\w$]*$/.test(k) && k !== "__proto__" ? k : JSON.stringify(k)) + ":" + __source(v[k], within);
+  }).join(", ") + "}";
+}
+// Assigned, not declared, so a script can still have a `const` of that name.
+__ecGlobal.uneval = function (v) {
+  var s = __source(v, []);
+  return s.charAt(0) === "{" ? "(" + s + ")" : s;
+};
+Object.defineProperty(Object.prototype, "toSource", { value: function () { return __ecGlobal.uneval(this); }, writable: true, configurable: true });
+
 // ------------------------------------------------------------------ enums
 
 function __enum(name, keys, base) {
