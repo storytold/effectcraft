@@ -1368,6 +1368,9 @@ pub(super) fn sequence_overlap(duration: Tick, first: Tick, second: Tick) -> Tic
 /// no time between them, they share the layer and meet at a frame. Without a fade (a gap makes them
 /// negative), its Opacity stays.
 fn set_fades(l: &mut Layer, fade_in: Tick, fade_out: Tick, rate: FrameRate) {
+    if fade_in <= Tick::ZERO && fade_out <= Tick::ZERO {
+        return;
+    }
     let (start, end) = (l.in_point, l.out_point);
     let (mut full_from, mut full_to) = (start + fade_in, end - fade_out);
     if full_from >= full_to {
@@ -1381,9 +1384,6 @@ fn set_fades(l: &mut Layer, fade_in: Tick, fade_out: Tick, rate: FrameRate) {
     }
     if full_to < end {
         keys.extend([(full_to, 100.0), (end, 0.0)]);
-    }
-    if keys.is_empty() {
-        return;
     }
     let mut keys: Vec<Keyframe> = keys.into_iter().map(|(t, v)| Keyframe::new(l.layer_time(t), KV::Scalar(v))).collect();
     keys.sort_by_key(|k| k.time);
