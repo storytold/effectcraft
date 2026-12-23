@@ -642,3 +642,49 @@ fn the_linear_preset_sets_linear_interpolation_and_edited_speeds_give_bezier() {
     let k = &prop(&s, l, "transform/opacity").keys[1];
     assert_eq!((k.in_interp, k.out_interp), (Interp::Bezier, Interp::Bezier));
 }
+
+/// #946: both graph handles update the editable curve without applying it until Apply.
+#[test]
+fn drag_ease_graph_handles() {
+    let mut s = session(&Arc::new(MemoryConfig::default()));
+    let layer = setup(&mut s);
+    animate(&mut s, layer, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100))]);
+    s.execute("prop.select", json!({"layer": layer, "path": "transform/opacity"})).unwrap();
+    let win = open_panel(&mut s);
+    let history = s.history.undo.len();
+    let graph = control(&mut s, win, "curveGraph");
+    let mouse = |s: &mut Session, kind: &str, x: f64, y: f64| {
+        // Applying changes the status text, which can resize the panel.
+        let bounds = &control(s, win, "curveGraph")["bounds"];
+        let w = bounds[2].as_f64().unwrap() - 20.0;
+        let h = bounds[3].as_f64().unwrap() - 20.0;
+        let buttons = u8::from(kind != "mouseup");
+        let event = json!({"window":win,"widget":"curveGraph","type":kind,"buttons":buttons,"x":10.0+w*x,"y":10.0+h*(1.35-y)/1.7});
+        s.execute("scriptui.mouse", event).unwrap();
+    };
+    // The initial Linear preset has handles at (1/3, 1/3) and (2/3, 2/3).
+    mouse(&mut s, "mousedown", 1.0 / 3.0, 1.0 / 3.0);
+    mouse(&mut s, "mousemove", 0.25, 0.5);
+    assert_eq!(control(&mut s, win, "outInfluence")["text"], "25");
+    assert_eq!(control(&mut s, win, "outSpeed")["text"], "2");
+    assert_ne!(control(&mut s, win, "curveGraph")["draw"], graph["draw"]);
+    mouse(&mut s, "mouseup", 0.25, 0.5);
+    mouse(&mut s, "mousedown", 2.0 / 3.0, 2.0 / 3.0);
+    mouse(&mut s, "mousemove", 0.6, 1.0);
+    mouse(&mut s, "mouseup", 0.6, 1.0);
+    assert_eq!(control(&mut s, win, "inInfluence")["text"], "40");
+    assert_eq!(control(&mut s, win, "inSpeed")["text"], "0");
+    assert_eq!(s.history.undo.len(), history);
+    click(&mut s, win, "apply");
+    let keys = prop(&s, layer, "transform/opacity").keys;
+    assert!(close(keys[0].out_ease[0].influence, 0.25, 1e-6));
+    assert!(close(keys[1].in_ease[0].influence, 0.4, 1e-6));
+    assert_eq!(s.history.undo.len(), history + 1);
+    // Drag beyond the start: clamp influence and speed, then release outside.
+    mouse(&mut s, "mousedown", 0.25, 0.5);
+    mouse(&mut s, "mousemove", -1.0, 3.0);
+    mouse(&mut s, "mouseup", -1.0, 3.0);
+    mouse(&mut s, "mousemove", 0.5, 0.5);
+    assert_eq!(control(&mut s, win, "outInfluence")["text"], "0.1");
+    assert_eq!(control(&mut s, win, "outSpeed")["text"], "100");
+}
