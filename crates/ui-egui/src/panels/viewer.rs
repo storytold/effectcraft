@@ -1406,8 +1406,15 @@ fn puppet_click_layer(app: &EffectcraftApp, ectx: &EvalCtx, layers: &[(&Layer, s
 /// Drag a path point (and the other selected ones), selecting it first (Shift: adding it).
 fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
-    let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
+    let comp = app.session.active_comp()?;
+    let hit = effectcraft_engine::VertexRef { layer: h.layer, mask: h.mask, index: h.index };
     let selected = app.session.state.selected_vertices.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index);
+    // Refuse before changing selection. A plain press on a new point replaces the old selection.
+    if ov::on_locked_mask(comp, &hit) || ((selected || mods.shift) && app.session.state.selected_vertices.iter().any(|v| ov::on_locked_mask(comp, v))) {
+        app.ui.status = crate::i18n::tr(pen::LOCKED_POINTS).to_string();
+        return None;
+    }
+    let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
     if !selected {
         let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift}));
     }
@@ -1419,19 +1426,6 @@ fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, p
 fn pull_tangents(h: &VertexHit, press: Pos2) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
     Some(Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press })
-}
-
-fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
-    let comp = app.session.active_comp()?;
-    let selected = app.session.state.selected_vertices.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index);
-    // A press that keeps the current selection (it is on a selected point, or Shift adds to it) is
-    // refused while that selection holds a locked point. This is checked before `begin_vertex_drag`
-    // changes the selection, so a refused press leaves the selection as it was.
-    if (selected || mods.shift) && app.session.state.selected_vertices.iter().any(|v| ov::on_locked_mask(comp, v)) {
-        app.ui.status = crate::i18n::tr(pen::LOCKED_POINTS).to_string();
-        return None;
-    }
-    begin_vertex_drag(app, map, h, press, mods)
 }
 
 fn hand_drag(
@@ -1449,7 +1443,7 @@ fn hand_drag(
             .active_comp()
             .is_some_and(|comp| !ov::on_locked_mask(comp, &effectcraft_engine::VertexRef { layer: hit.layer, mask: hit.mask, index: hit.index }))
     {
-        return pen_vertex_drag(app, map, &hit, press, mods);
+        return begin_vertex_drag(app, map, &hit, press, mods);
     }
     Some(Gesture::Pan { start_pan: app.ui.viewer.pan })
 }
@@ -1524,7 +1518,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 None
             }
             Tool::Pen => match ui.data(|d| d.get_temp::<pen::PenAction>(pen::action_id())) {
-                Some(pen::PenAction::SelectMoveVertex { hit, .. }) => pen_vertex_drag(app, &map, &hit, press, mods),
+                Some(pen::PenAction::SelectMoveVertex { hit, .. }) => begin_vertex_drag(app, &map, &hit, press, mods),
                 Some(pen::PenAction::ConvertVertex(hit)) => pull_tangents(&hit, press),
                 Some(pen::PenAction::DragTangent { hit, one_side }) => tangent_drag(&hit, one_side),
                 // The press's own Shift (`add`, stored at press) decides whether the drag adds to the selection,
