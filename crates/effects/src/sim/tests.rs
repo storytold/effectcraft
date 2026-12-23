@@ -226,6 +226,7 @@ fn engine_resume_equals_from_scratch() {
             radius: [0.05; 3],
             anim,
             speed: 0.5,
+            inherit: 0.0,
             gravity: [0.0, 0.5, 0.0],
             resistance: 0.2,
             axis: [0.0, -1.0, 0.0],
@@ -1000,6 +1001,45 @@ fn stepped_particles_are_born_at_their_producer_positions() {
     }
 }
 
+/// Inherit Velocity: particles are born with that share of the producer's own velocity. At 100
+/// they go along with it, at 0 they stay where they were born and below 0 they go the other way.
+#[test]
+fn particles_inherit_the_velocity_of_a_moving_producer() {
+    let host = MovingProducer { index: 0, start_x: 20.0 };
+    for id in ["ec.sim.ccparticleworld", "ec.sim.ccparticlesystems2"] {
+        // How far the oldest particle is behind the youngest, at the producer.
+        let trail = |inherit: f64| {
+            let mut p = sys_params(id, 1.0);
+            for (key, value) in [
+                ("longevity", 5.0),
+                ("producer/radiusX", 0.0),
+                ("producer/radiusY", 0.0),
+                ("producer/radiusZ", 0.0),
+                ("physics/gravity", 0.0),
+                ("physics/velocity", 0.0),
+                ("physics/resistance", 0.0),
+                ("physics/inheritVelocity", inherit),
+            ] {
+                if p.values.contains_key(key) {
+                    p.values.insert(key.into(), num(value));
+                }
+            }
+            p.values.insert("physics/animation".into(), Value::Enum(1));
+            let env = EffectEnv { host: Some(&host), effect_index: 0, ..Default::default() };
+            let ctx = EffectCtx { params: &p, time: 1.0, layer_size: [100.0, 100.0], seed: 301, adjustment: false, env };
+            let mut parts = particle_state(id, &ctx).unwrap();
+            parts.sort_by_key(|q| q.id);
+            // Ids 0 and 1 may be born in the very first step, before the producer has moved.
+            parts[parts.len() - 1].p[0] - parts[2].p[0]
+        };
+        let still = trail(0.0);
+        assert!(still > 0.0, "{id}: the producer leaves a trail");
+        assert!(trail(100.0).abs() < still * 0.05, "{id}: at 100 they keep up: {} of {still}", trail(100.0));
+        assert!(trail(50.0) > still * 0.4 && trail(50.0) < still * 0.6, "{id}: at 50 they fall behind half as fast");
+        assert!(trail(-100.0) > still * 1.5, "{id}: below 0 they go the other way");
+    }
+}
+
 /// A producer's current position stays out of the simulation key even in production-shaped
 /// parameters, where it has both a canonical id and a positional alias.
 #[test]
@@ -1075,6 +1115,7 @@ fn stuck_particles_stay_put_under_sideways_and_upward_forces() {
             radius: [0.0; 3],
             anim: 0,
             speed: 0.0,
+            inherit: 0.0,
             gravity,
             resistance: 0.0,
             axis: [0.0, -1.0, 0.0],
