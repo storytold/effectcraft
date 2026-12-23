@@ -648,6 +648,10 @@ impl Services for WebServices {
     fn is_dir(&self, _path: &str) -> bool {
         false
     }
+    /// The file picker can't fill in a path field, and a config is parsed from the file system.
+    fn reads_ocio_configs(&self) -> bool {
+        false
+    }
     /// The table's keys are the paths themselves.
     fn full_path(&self, path: &str) -> Option<String> {
         Some(path.to_string())

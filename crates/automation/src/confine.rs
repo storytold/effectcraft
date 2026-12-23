@@ -1107,6 +1107,9 @@ impl Services for ConfinedServices {
     fn full_path(&self, path: &str) -> Option<String> {
         self.inner.full_path(path)
     }
+    fn reads_ocio_configs(&self) -> bool {
+        self.inner.reads_ocio_configs()
+    }
     fn read_restricted(&self) -> bool {
         true
     }

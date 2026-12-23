@@ -580,6 +580,59 @@ fn an_agents_project_in_the_window_reads_configs_inside_its_folders_only() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The disk, for a host that can't read OCIO configs (the browser).
+struct NoConfigs;
+impl crate::Services for NoConfigs {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        crate::FsServices.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        crate::FsServices.write_file(path, data)
+    }
+    fn reads_ocio_configs(&self) -> bool {
+        false
+    }
+}
+
+/// Where configs can't be read (the browser), choosing one is an error that says so, and a project
+/// that stores one opens on the built-in config and is saved with the path as it was.
+#[test]
+fn a_host_that_reads_no_configs_refuses_one_and_keeps_a_stored_path() {
+    let d = tmp("no-configs");
+    let cfg = write_config(&d, "studio.ocio", ColorSpace::Aces2065);
+    let project = d.join("p.ecproj").to_string_lossy().into_owned();
+    let mut desktop = session();
+    std::sync::Arc::make_mut(&mut desktop.project).settings.ocio_config = Some("studio.ocio".into());
+    std::sync::Arc::make_mut(&mut desktop.project).settings.color_engine = ColorEngine::Ocio;
+    std::fs::write(&project, desktop.project.to_json()).unwrap();
+
+    let mut s = Session { services: std::sync::Arc::new(NoConfigs), ..Default::default() };
+    let before = s.project.settings.clone();
+    for path in [cfg.as_str(), "studio.ocio"] {
+        let e = s.execute("file.projectSettings", json!({"ocioConfig": path})).unwrap_err().to_string();
+        assert!(e.contains(ocio_project::UNSUPPORTED), "{e}");
+    }
+    assert_eq!(s.project.settings, before);
+
+    let r = s.execute("file.open", json!({"path": project})).unwrap();
+    assert_eq!(r["ocio"]["loaded"], false, "{r}");
+    assert!(r["ocio"]["error"].as_str().is_some_and(|e| e.contains(ocio_project::UNSUPPORTED)), "{r}");
+    // The form sends the stored value back with every other field.
+    s.execute("file.projectSettings", json!({"ocioConfig": "studio.ocio", "linearize": true})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    let saved = effectcraft_project::Project::from_json(&std::fs::read_to_string(&project).unwrap()).unwrap();
+    assert_eq!(saved.settings.ocio_config.as_deref(), Some("studio.ocio"), "saved as the desktop wrote it");
+    s.execute("file.projectSettings", json!({"ocioConfig": "", "colorEngine": "adobe"})).unwrap();
+    assert_eq!(s.project.settings.ocio_config, None);
+
+    // A default config for new projects is not used either, and says why.
+    s.prefs.project.default_ocio_config = cfg;
+    let r = s.execute("file.newProject", json!({})).unwrap();
+    assert!(r["ocioNotice"].as_str().is_some_and(|n| n.contains(ocio_project::UNSUPPORTED)), "{r}");
+    assert_eq!(s.project.settings, before);
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A confined session's file service, in memory: every file it holds is inside its folder, and
 /// it refuses to read the ones in `denied`.
 struct Served {

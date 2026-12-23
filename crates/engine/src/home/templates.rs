@@ -828,7 +828,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     // The template's OCIO config path is followed as one in a project file is: a relative one is
     // taken from the folder the project is created in.
     let document = project_path.and_then(|p| crate::doc_path::document_of(p).ok());
-    let ocio_refused = crate::ocio_project::resolve_stored(&mut proj.settings, document.as_deref());
+    let ocio_refused = s.resolve_stored_ocio(&mut proj.settings, document.as_deref());
     s.replace_project(proj, None);
     s.ocio_refused = ocio_refused;
     if let Some(n) = s.ocio_notice() {

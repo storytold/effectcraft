@@ -126,6 +126,11 @@ pub trait Services: Send + Sync {
     fn full_path(&self, path: &str) -> Option<String> {
         std::path::absolute(path).ok().map(|p| p.to_string_lossy().into_owned())
     }
+    /// Whether an `.ocio` config and the LUT files it names can be read here. The browser can't yet:
+    /// choosing one is refused, and a project that stores one keeps it but uses the built-in config.
+    fn reads_ocio_configs(&self) -> bool {
+        true
+    }
     /// Reading is limited to some folders (an agent's automation roots): an OCIO config's LUTs
     /// are then found and read through these services only, each checked with
     /// [`Services::may_read`] first.

@@ -572,7 +572,9 @@ files through its file services only, never from the filesystem directly; when t
 one, choosing or keeping that config in Project Settings is an error and the settings stay as they
 were. In the open window the same limits (the agent folders) hold for an agent's requests and for a
 project one opened, until the person opens it again. (The OCIO effects'
-own config and LUT parameters are not covered by this.) The active
+own config and LUT parameters are not covered by this.) The browser can't read configs yet
+(`Services::reads_ocio_configs`): choosing one is an error, a project that stores one uses the built-in
+config and keeps the path as saved, and Project Settings offers only to clear it. The active
 config is, in order: the `OCIO` environment variable (read once by the host into
 `Session::ocio_env`), the project's config, the built-in one. The variable overrides the project's
 choice without changing it, and the choice can't be changed while it is set, as Nuke's user guide

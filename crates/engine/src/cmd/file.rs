@@ -20,7 +20,7 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
         let (bytes, document, _) = read_document(s, &tpl, &format!("cannot read the new project template {tpl}"))?;
         let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("the new project template is not a project file".into()))?;
         let mut proj = Project::from_json(&text)?;
-        let ocio_refused = crate::ocio_project::resolve_stored(&mut proj.settings, Some(&document));
+        let ocio_refused = s.resolve_stored_ocio(&mut proj.settings, Some(&document));
         crate::doc_path::resolve_footage(&mut proj, Some(&document));
         s.replace_project(proj, None);
         s.ocio_refused = ocio_refused;
@@ -96,7 +96,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // relative to the project (#652).
     let refused = crate::doc_path::resolve_footage(&mut proj, Some(&document));
     // A relative OCIO config path is the project folder's, as footage paths are.
-    let ocio_refused = crate::ocio_project::resolve_stored(&mut proj.settings, Some(&document));
+    let ocio_refused = s.resolve_stored_ocio(&mut proj.settings, Some(&document));
     s.replace_project(proj, Some(path.to_string()));
     s.ocio_refused = ocio_refused;
     // The stamp belongs to the bytes just read, not to whatever the file holds now.
@@ -969,6 +969,13 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
     {
         s.ocio_refused = None;
     }
+    // Clearing the config, or sending the stored one back, is fine where configs can't be read.
+    if !s.services.reads_ocio_configs()
+        && let Some(new) = crate::ocio_project::some_path(chosen)
+        && Some(new) != crate::ocio_project::some_path(s.project.settings.ocio_config.as_deref())
+    {
+        return Err(bad("file.projectSettings", format!("ocioConfig: {}", crate::ocio_project::UNSUPPORTED)));
+    }
     let readable = s.ocio_readable();
     let mut notes: Vec<crate::ocio_project::Notice> = vec![];
     // The active config as the settings were checked against it, for the status (not read twice).
@@ -1165,7 +1172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Project Settings...",
             ["File"],
             Some("Cmd+Alt+Shift+K"),
-            "{bitDepth?: 8|16|32, colorEngine?: adobe|ocio, ocioConfig?: path to an .ocio file | null (the built-in config; choosing one selects the OCIO engine and the working space of its scene_linear role; refused while the OCIO environment variable overrides it; the result's `ocio` reports the active config, its source env|project|studioDefault|builtIn, and its displays, views and looks, not applied yet), workingSpace?: none|srgb|rec709|rec2020|p3|acescg|aces2065, workingGamma?: 2.2|2.4 (with no working space), linearize?, blendLinear?, hdr?: clip|compand|toneMap, outputSpace?: srgb|rec709|rec2020|p3|rec2100pq|rec2100hlg, renderer?: gpu|software, timeDisplay?: timecode|frames|feet35|feet16, frameStart?: 0|1 (Frame Count: Start at 0 / Start at 1)}",
+            "{bitDepth?: 8|16|32, colorEngine?: adobe|ocio, ocioConfig?: path to an .ocio file (desktop only for now, not in the browser) | null (the built-in config; choosing one selects the OCIO engine and the working space of its scene_linear role; refused while the OCIO environment variable overrides it; the result's `ocio` reports the active config, its source env|project|studioDefault|builtIn, and its displays, views and looks, not applied yet), workingSpace?: none|srgb|rec709|rec2020|p3|acescg|aces2065, workingGamma?: 2.2|2.4 (with no working space), linearize?, blendLinear?, hdr?: clip|compand|toneMap, outputSpace?: srgb|rec709|rec2020|p3|rec2100pq|rec2100hlg, renderer?: gpu|software, timeDisplay?: timecode|frames|feet35|feet16, frameStart?: 0|1 (Frame Count: Start at 0 / Start at 1)}",
             always,
             project_settings
         ),

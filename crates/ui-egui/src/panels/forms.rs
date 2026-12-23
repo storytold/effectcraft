@@ -37,11 +37,12 @@ pub enum FieldKind {
         next_editor: u64,
     },
     /// A file path with a Browse… button (the host's open dialog, these extensions), and a Clear
-    /// button when `clear`.
+    /// button when `clear`. Without `browse` there is no Browse… button (the host can't pick one).
     Path {
         value: String,
         exts: Vec<String>,
         clear: bool,
+        browse: bool,
     },
     /// A file to write, with a Browse… button (the host's save dialog).
     SavePath(String),
@@ -100,7 +101,7 @@ impl Field {
         Field {
             key: key.into(),
             label: label.into(),
-            kind: FieldKind::Path { value: value.into(), exts: exts.iter().map(|e| e.to_string()).collect(), clear: false },
+            kind: FieldKind::Path { value: value.into(), exts: exts.iter().map(|e| e.to_string()).collect(), clear: false, browse: true },
             show_if: None,
         }
     }
@@ -109,6 +110,14 @@ impl Field {
         let mut f = Field::path(key, label, value, exts);
         if let FieldKind::Path { clear, .. } = &mut f.kind {
             *clear = true;
+        }
+        f
+    }
+    /// [`Field::clearable_path`] without Browse…: a stored path this host can only show or clear.
+    pub fn stored_path(key: &str, label: &str, value: &str) -> Field {
+        let mut f = Field::clearable_path(key, label, value, &[]);
+        if let FieldKind::Path { browse, .. } = &mut f.kind {
+            *browse = false;
         }
         f
     }
@@ -575,8 +584,14 @@ fn project_settings_form(s: &effectcraft_engine::Session) -> (String, Vec<Field>
         ),
     ];
     // Color ▸ OCIO Config: locked while the OCIO environment variable chooses it.
-    if ocio.source != effectcraft_engine::ocio_project::Source::Env {
-        fields.push(Field::clearable_path("ocioConfig", "OCIO config", st.ocio_config.as_deref().unwrap_or(""), &["ocio"]));
+    let stored = st.ocio_config.as_deref().unwrap_or("");
+    if !s.services.reads_ocio_configs() {
+        // The browser: a config a desktop project stores can be cleared, none can be chosen.
+        if !stored.is_empty() {
+            fields.push(Field::stored_path("ocioConfig", "OCIO config", stored));
+        }
+    } else if ocio.source != effectcraft_engine::ocio_project::Source::Env {
+        fields.push(Field::clearable_path("ocioConfig", "OCIO config", stored, &["ocio"]));
     }
     fields.push(Field::note("ocioConfigStatus", &ocio_config_note(s)));
     fields.extend([
@@ -661,6 +676,10 @@ fn ocio_config_note(s: &effectcraft_engine::Session) -> String {
         out.push_str(&tr_args("It can't set the working space: {}.", &[&e]));
     }
     if path.is_empty() {
+        if !s.services.reads_ocio_configs() {
+            out.push(' ');
+            out.push_str(tr("OCIO config files can be chosen in the desktop app only for now."));
+        }
         return out;
     }
     out.push(' ');
@@ -1171,14 +1190,16 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     r.rect
                 }
                 FieldKind::StringList { items, next_editor } => string_list(ui, &fl.key, items, next_editor, regs),
-                FieldKind::Path { value, clear, .. } => {
+                FieldKind::Path { value, clear, browse: can_browse, .. } => {
                     ui.horizontal(|ui| {
                         let width = if *clear { 110.0 } else { 150.0 };
                         let r = ui.add(egui::TextEdit::singleline(value).desired_width(width)).labelled_by(label.id).rect;
-                        let b = ui.button(tr("Browse…"));
-                        regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
-                        if b.clicked() {
-                            *browse = Some(i);
+                        if *can_browse {
+                            let b = ui.button(tr("Browse…"));
+                            regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
+                            if b.clicked() {
+                                *browse = Some(i);
+                            }
                         }
                         if *clear {
                             // Empties the field; the command applies it on OK.
@@ -1506,6 +1527,32 @@ mod tests {
             _ => None,
         });
         assert!(note.is_some_and(|n| n.contains("/studio/config.ocio") && n.contains("environment variable")));
+    }
+
+    /// The browser, which can't read a config: no row to choose one, and a stored one can only be
+    /// cleared.
+    #[test]
+    fn a_host_that_reads_no_configs_offers_only_clearing_a_stored_one() {
+        struct NoConfigs;
+        impl effectcraft_engine::Services for NoConfigs {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+            fn reads_ocio_configs(&self) -> bool {
+                false
+            }
+        }
+        crate::i18n::set_current("en");
+        let mut s = effectcraft_engine::Session { services: std::sync::Arc::new(NoConfigs), ..Default::default() };
+        let (_, fields) = project_settings_form(&s);
+        assert!(fields.iter().all(|f| f.key != "ocioConfig"));
+        assert!(fields.iter().any(|f| matches!(&f.kind, FieldKind::Note(t) if f.key == "ocioConfigStatus" && t.contains("desktop app"))));
+        std::sync::Arc::make_mut(&mut s.project).settings.ocio_config = Some("/studio/a.ocio".into());
+        let (_, fields) = project_settings_form(&s);
+        assert!(fields.iter().any(|f| f.key == "ocioConfig" && matches!(f.kind, FieldKind::Path { clear: true, browse: false, .. })));
     }
 
     /// An `OCIO` variable set to blanks is unset: the form shows the config row, and submitting it

@@ -453,6 +453,9 @@ fn seed_from(readable: Readable, active: &Active, mut next: ProjectSettings, st:
     None
 }
 
+/// Why no config file is read where the services can't ([`crate::Services::reads_ocio_configs`]).
+pub const UNSUPPORTED: &str = "OCIO config files can't be read in the browser yet; the desktop app reads them";
+
 /// The message for a config path the stored-path rules don't follow.
 pub(crate) fn refusal(path: &str, why: crate::doc_path::NotFollowed) -> String {
     format!("the OCIO config {path} is not opened: {why}")
@@ -475,6 +478,13 @@ pub fn resolve_stored(st: &mut ProjectSettings, doc: Option<&str>) -> Option<(St
 }
 
 impl crate::Session {
+    /// [`resolve_stored`] for a project this session opens. Where configs can't be read, the path is
+    /// kept as the file has it: resolving it against the browser's file names would save a changed
+    /// path into the project.
+    pub(crate) fn resolve_stored_ocio(&self, st: &mut ProjectSettings, doc: Option<&str>) -> Option<(String, String)> {
+        if self.services.reads_ocio_configs() { resolve_stored(st, doc) } else { None }
+    }
+
     /// [`Readable`] for this session: the path wasn't refused when the project opened, and the
     /// session's services can see the file. A project an agent opened in the window keeps to the
     /// agent folders, as its footage does, until the person opens it again.
@@ -487,6 +497,9 @@ impl crate::Session {
         // The refusal is of the project's path: the `OCIO` variable may name the same file.
         let refused = self.ocio_refused.clone().filter(|_| some_path(self.ocio_env.as_deref()).is_none());
         move |p: &str| {
+            if !services.reads_ocio_configs() {
+                return Err(Unread::Unreadable(UNSUPPORTED.into()));
+            }
             if let Some((_, why)) = refused.as_ref().filter(|(r, _)| r == p) {
                 return Err(Unread::Unreadable(why.clone()));
             }
@@ -555,6 +568,11 @@ impl crate::Session {
     /// [`seed_new_project`] for this session's environment and settings. The limits of a project
     /// an agent opened end with it: they don't reach the person's next one.
     pub fn seed_new_project_color(&self, st: &mut ProjectSettings) -> Vec<Notice> {
+        if !self.services.reads_ocio_configs() {
+            let set = some_path(Some(&self.prefs.project.default_ocio_config)).is_some();
+            let text = format!("The default OCIO config isn't used for new projects: {UNSUPPORTED}.");
+            return set.then_some(Notice { text, once: false }).into_iter().collect();
+        }
         let readable = self.ocio_readable_through(self.selected_services());
         let ctx = Ctx { env: self.ocio_env.as_deref(), studio: Some(&self.prefs.project.default_ocio_config), readable: &readable };
         seed_new_project(ctx, st)
