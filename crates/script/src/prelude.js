@@ -64,16 +64,26 @@ function __source(v, within) {
   if (v === null || typeof v === "number" || typeof v === "boolean") return Object.is(v, -0) ? "-0" : String(v);
   // An object of the project can't be made again from code. A layer or a group is a function here.
   if (v.__kind) return "{}";
-  if (typeof v === "function") return "(" + Function.prototype.toString.call(v) + ")";
+  if (typeof v === "function") {
+    // A built-in function or a method (`{ save() {} }`) has no text that stands on its own.
+    var code = "(" + Function.prototype.toString.call(v) + ")";
+    try { new Function("return " + code); } catch (e) { return "undefined"; }
+    return code;
+  }
   if (v instanceof RegExp) return String(v);
   if (v instanceof Date) return "(new Date(" + v.getTime() + "))";
-  if (v instanceof String || v instanceof Number || v instanceof Boolean) return "(new " + v.constructor.name + "(" + __source(v.valueOf()) + "))";
-  if (v instanceof File || v instanceof Folder) return "(new " + v.constructor.name + "(" + __source(v.fsName) + "))";
+  if (v instanceof String || v instanceof Number || v instanceof Boolean) return "(new " + Object.prototype.toString.call(v).slice(8, -1) + "(" + __source(v.valueOf()) + "))";
+  if (v instanceof File || v instanceof Folder) return "(new " + (v instanceof File ? "File" : "Folder") + "(" + __source(v.fsName) + "))";
   if (within.indexOf(v) >= 0) return "{}";
   within = within.concat([v]);
-  if (v instanceof Array) return "[" + Array.from(v, function (e) { return __source(e, within); }).join(", ") + "]";
+  if (v instanceof Array) {
+    // An empty slot stays empty; the last one needs a comma of its own.
+    var items = Array.from(v, function (e, i) { return i in v ? __source(e, within) : ""; });
+    return "[" + items.join(", ") + (items.length && !(items.length - 1 in v) ? "," : "") + "]";
+  }
   return "{" + Object.keys(v).map(function (k) {
-    return (/^[A-Za-z_$][\w$]*$/.test(k) && k !== "__proto__" ? k : JSON.stringify(k)) + ":" + __source(v[k], within);
+    var key = /^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k);
+    return (k === "__proto__" ? '["__proto__"]' : key) + ":" + __source(v[k], within);
   }).join(", ") + "}";
 }
 // Assigned, not declared, so a script can still have a `const` of that name.

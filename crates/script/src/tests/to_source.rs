@@ -19,7 +19,8 @@ fn to_source_gives_the_code_that_makes_a_value_again() {
           settings.toSource(), JSON.stringify(eval(settings.toSource())) === JSON.stringify(settings),
           [1, [undefined]].toSource(), "a".toSource(), uneval("a"), (5).toSource(), uneval(-0), uneval(null), uneval(undefined),
           new Date(5).toSource(), /a+/gi.toSource(), (function (a) { return a; }).toSource(), self.toSource(),
-          eval(new File("/tmp/a.txt").toSource()).fsName === new File("/tmp/a.txt").fsName, uneval({ layer: layer }), keys
+          eval(new File("/tmp/a.txt").toSource()).fsName === new File("/tmp/a.txt").fsName, uneval({ layer: layer }), keys,
+          Object.keys(eval(uneval(JSON.parse('{"__proto__":17,"ok":1}'))))
         ]"#,
     );
     assert_eq!(
@@ -40,9 +41,28 @@ fn to_source_gives_the_code_that_makes_a_value_again() {
             "({n:1, self:{}})",
             true,
             "({layer:{}})",
-            ["a"]
+            ["a"],
+            ["__proto__", "ok"]
         ])
     );
+}
+
+#[test]
+fn to_source_can_always_be_read_back() {
+    let o = ok(
+        &mut session(),
+        r#"
+        class MyText extends String {}
+        class MyFile extends File {}
+        var sparse = [1, , 3, ,], back = eval(uneval(sparse));
+        [
+          uneval({ name: "x", save() {}, max: Math.max, bound: function () {}.bind(1), twice: (n) => n * 2 }),
+          eval(uneval({ twice: (n) => n * 2 })).twice(4), uneval(new MyText("a")), eval(uneval(new MyFile("/tmp/a"))) instanceof File,
+          back.length, 1 in back, 3 in back, uneval([])
+        ]"#,
+    );
+    let object = r#"({name:"x", save:undefined, max:undefined, bound:undefined, twice:((n) => n * 2)})"#;
+    assert_eq!(o.result, json!([object, 8, r#"(new String("a"))"#, true, 4, false, false, "[]"]));
 }
 
 #[test]
