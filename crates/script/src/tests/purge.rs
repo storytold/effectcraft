@@ -32,6 +32,15 @@ fn an_open_undo_group_stays_one_step_after_a_purge() {
 }
 
 #[test]
+fn a_purge_in_a_group_does_not_bring_back_a_closed_project() {
+    let mut s = session();
+    ok(&mut s, "app.beginUndoGroup('G'); app.project.items.addFolder('Old'); app.newProject(); app.purge(PurgeTarget.UNDO_CACHES); app.endUndoGroup();");
+    assert_eq!(s.history.undo.len(), 0);
+    s.undo();
+    assert_eq!(ok(&mut s, "app.project.numItems").result, json!(0));
+}
+
+#[test]
 fn only_all_caches_empties_the_disk_cache() {
     let dir = std::env::temp_dir().join(format!("effectcraft-script-purge-target-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

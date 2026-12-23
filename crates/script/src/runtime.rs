@@ -324,7 +324,10 @@ pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: 
 /// when the group ends, and what the group did so far must stay one step.
 fn keep_group_after_purge(a: &mut Active) {
     let levels = a.session.prefs.general.undo_levels.max(1) as usize;
-    if let Some((name, snap, prior, _)) = a.groups.first_mut() {
+    // A New / Open Project or a save changes the generation: the group's start may be another project's.
+    if let Some((name, snap, prior, saved)) = a.groups.first_mut()
+        && *saved == a.session.saved_baseline_generation
+    {
         *prior = a.session.history.clone();
         if !a.session.history.same_state(&a.session.project, snap) {
             a.session.history.record(name, snap.clone(), levels);
