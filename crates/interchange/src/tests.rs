@@ -774,7 +774,8 @@ fn layers_that_are_not_soloed_are_disabled_clips() {
         let (q, r) = import_doc(&out.bytes, "Main.xml", &mut probe);
         let main = r.comps.iter().copied().find(|c| q.item(*c).unwrap().name == "Main").unwrap();
         let on = |name: &str| {
-            q.comp(main).unwrap().layers.iter().filter(|l| l.name == name).any(|l| if name == "tone (audio)" { l.switches.audio } else { l.switches.video })
+            let switches = &layer(q.comp(main).unwrap(), name).switches;
+            if name == "tone (audio)" { switches.audio } else { switches.video }
         };
         ["clip a", "Inner", "tone (audio)"].map(on)
     };
