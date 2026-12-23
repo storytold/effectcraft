@@ -17,7 +17,7 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
     let tpl = s.prefs.project.template_path.trim().to_string();
     if s.prefs.project.use_template && !tpl.is_empty() {
         // the bytes and the document they came from, observed together (a link may change)
-        let (bytes, document, _) = read_document(s, &tpl, &format!("cannot read the new project template {tpl}"))?;
+        let (bytes, document, ..) = read_document(s, &tpl, &format!("cannot read the new project template {tpl}"))?;
         let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("the new project template is not a project file".into()))?;
         let mut proj = Project::from_json(&text)?;
         crate::doc_path::resolve_footage(&mut proj, Some(&document));
@@ -40,8 +40,12 @@ fn demo(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"comp": s.state.active_comp.map(|c| c.0)}))
 }
 
+/// What [`read_document`] read: the bytes, the document, its real folder and its stamp.
+type ReadDocument = (Vec<u8>, String, Option<std::path::PathBuf>, Option<(u64, u128)>);
+
 /// The bytes of the project file at `path`, the document its relative footage is taken from
-/// ([`crate::doc_path::document_of`]) and the file's stamp, as one observation. If another process
+/// ([`crate::doc_path::document_of`]), the real folder that is in
+/// ([`crate::doc_path::real_folder`]) and the file's stamp, as one observation. If another process
 /// writes the project while we read, this retries instead of recording that later stamp as the
 /// identity of the bytes we loaded — otherwise the watcher would miss the external edit. The link
 /// at `path` is resolved once per attempt and the bytes and the stamp are those of the file it led
@@ -49,15 +53,16 @@ fn demo(s: &mut Session, _: &Value) -> Result<Value> {
 /// can't give the bytes of one file and the footage folder of another. `cannot_read` starts the
 /// error when the file can't be read. File ▸ Open, the New Project template and Import Project all
 /// read this way.
-pub(crate) fn read_document(s: &Session, path: &str, cannot_read: &str) -> Result<(Vec<u8>, String, Option<(u64, u128)>)> {
+pub(crate) fn read_document(s: &Session, path: &str, cannot_read: &str) -> Result<ReadDocument> {
     let mut attempts = 0;
     loop {
         let document = crate::doc_path::document_of(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+        let folder = crate::doc_path::real_folder(&document);
         let before = s.services.stamp(&document);
         let bytes = s.services.read_file(&document).map_err(|e| EngineError::Other(format!("{cannot_read}: {e}")))?;
         let after = s.services.stamp(&document);
-        if before == after {
-            return Ok((bytes, document, after));
+        if before == after && folder == crate::doc_path::real_folder(&document) {
+            return Ok((bytes, document, folder, after));
         }
         attempts += 1;
         if attempts == 3 {
@@ -68,7 +73,7 @@ pub(crate) fn read_document(s: &Session, path: &str, cannot_read: &str) -> Resul
 
 pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.open", "missing `path`"))?;
-    let (bytes, document, stamp) = read_document(s, path, &format!("cannot read {path}"))?;
+    let (bytes, document, folder, stamp) = read_document(s, path, &format!("cannot read {path}"))?;
     let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("not a text project file".into()))?;
     // XML copies (File ▸ Save a Copy As XML…) open like the JSON project.
     let text = if crate::xml_project::is_xml(&text) { crate::xml_project::from_xml(&text).map_err(EngineError::Other)? } else { text };
@@ -82,7 +87,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // The stamp belongs to the bytes just read, not to whatever the file holds now.
     s.project_stamp = stamp;
     // and the file they came from, for a Save after a link at `path` was pointed elsewhere
-    s.project_document = Some((path.to_string(), document.clone(), crate::doc_path::real_folder(&document)));
+    s.project_document = Some((path.to_string(), document.clone(), folder));
     s.stored_paths.add(&s.project, Some(&document));
     s.restore_view(&effectcraft_project::saved_view(&text));
     s.note_project_path(path);

@@ -1026,6 +1026,94 @@ fn a_folder_link_pointed_elsewhere_does_not_lead_a_save_or_the_footage_search_th
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A folder link pointed elsewhere while the project is being read, or while its footage is being
+/// checked: Save writes the folder the project was read from, and the search stays there (#5470).
+#[cfg(unix)]
+#[test]
+fn a_folder_link_pointed_elsewhere_during_an_open_or_a_check_mixes_no_projects() {
+    use effectcraft_project::{Footage, ItemKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        Read,
+        Check,
+    }
+    struct Moves {
+        link: PathBuf,
+        to: PathBuf,
+        at: At,
+        armed: AtomicBool,
+        read: AtomicBool,
+    }
+    impl Moves {
+        fn point(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                std::fs::remove_file(&self.link).unwrap();
+                std::os::unix::fs::symlink(&self.to, &self.link).unwrap();
+            }
+        }
+    }
+    impl crate::Services for Moves {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.read.store(true, Ordering::SeqCst);
+            std::fs::read(path)
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            let stamp = crate::FsServices.stamp(path);
+            if self.at == At::Read && self.read.load(Ordering::SeqCst) {
+                self.point();
+            }
+            stamp
+        }
+        fn exists(&self, path: &str) -> bool {
+            if self.at == At::Check && path.ends_with("gone/clip.png") {
+                self.point();
+            }
+            std::path::Path::new(path).exists()
+        }
+    }
+    let d = std::fs::canonicalize(tmp("folder-link-race")).unwrap();
+    let (a, b) = (d.join("a"), d.join("b"));
+    for (folder, comp) in [(&a, "Only in A"), (&b, "Only in B")] {
+        std::fs::create_dir_all(folder).unwrap();
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": comp})).unwrap();
+        let f = Footage { path: d.join("gone/clip.png").to_str().unwrap().into(), width: 64, height: 48, has_video: true, ..Default::default() };
+        Arc::make_mut(&mut s.project).add_item("clip", Default::default(), None, ItemKind::Footage(f));
+        s.execute("file.saveAs", json!({"path": folder.join("p.ecproj")})).unwrap();
+        std::fs::write(folder.join("clip.png"), b"x").unwrap();
+    }
+    let open = |name: &str, at: At| {
+        let link = d.join(name);
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let services = Arc::new(Moves { link: link.clone(), to: b.clone(), at, armed: AtomicBool::new(at == At::Read), read: AtomicBool::new(false) });
+        let mut s = Session { services: services.clone(), ..Default::default() };
+        s.execute("file.open", json!({"path": link.join("p.ecproj")})).unwrap();
+        (s, services)
+    };
+
+    let (mut s, _) = open("read", At::Read);
+    s.execute("file.save", json!({})).unwrap();
+    for (folder, comp) in [(&a, "Only in A"), (&b, "Only in B")] {
+        assert!(std::fs::read_to_string(folder.join("p.ecproj")).unwrap().contains(comp), "{comp}: replaced by the other project");
+    }
+
+    let (mut s, services) = open("check", At::Check);
+    services.armed.store(true, Ordering::SeqCst);
+    s.execute("footage.check", json!({"wait": true})).unwrap();
+    assert!(!services.armed.load(Ordering::SeqCst), "the link was not moved during the check");
+    let found = s.project.items.values().find_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.path.clone()) } else { None }).unwrap();
+    assert_eq!(found, a.join("clip.png").to_str().unwrap());
+
+    // a folder whose name isn't valid Unicode has no path to search: not the one the link leads to
+    let odd = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/folder\xff");
+    assert_eq!(crate::doc_path::document_in(d.join("check/p.ecproj").to_str().unwrap(), Some(std::path::Path::new(odd))), None);
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// The relative footage of a project reached through a link is beside the file the link leads to,
 /// for every way of reading it, so a save through the link doesn't point it anywhere else (#2873).
 #[cfg(unix)]

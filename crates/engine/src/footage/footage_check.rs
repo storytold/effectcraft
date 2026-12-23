@@ -53,11 +53,15 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     // saved, as for its relative footage: a link pointed elsewhere since must not move the search
     // for moved footage into another project's folder, and neither must a linked folder
     let document = s.path.as_deref().and_then(|path| match s.project_document.as_ref() {
-        Some((at, document, folder)) if at == path => Some(crate::doc_path::document_in(document, folder.as_deref())),
+        Some((at, document, folder)) if at == path => Some((document.clone(), folder.clone())),
         // no record for this path: where it leads now
-        _ => crate::doc_path::document_of(path).ok(),
+        _ => crate::doc_path::document_of(path).ok().map(|document| (document, None)),
     });
-    let project_dir = document.as_deref().and_then(crate::commands::relink_moved::project_dir);
+    // looked up for each item: the link can be pointed elsewhere while the check runs
+    let project_dir = move || {
+        let (document, folder) = document.as_ref()?;
+        crate::commands::relink_moved::project_dir(&crate::doc_path::document_in(document, folder.as_deref())?)
+    };
     let n = jobs.len();
     s.spawn_task("footageCheck", format!("Checking footage ({n} items)"), wait, move |ctl| {
         let mut found: Vec<(super::availability::Source, Found)> = Vec::with_capacity(jobs.len());
@@ -89,8 +93,9 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             // Moved with the project: the same place under the project's folder.
             if !present
                 && !j.proxy
-                && let Some(dir) = &project_dir
-                && let Some(nf) = crate::commands::relink_moved::find_moved(inventory.as_ref(), services.as_ref(), importer.as_deref(), dir, f)
+                && let Some(dir) = project_dir()
+                && let Some(nf) = crate::commands::relink_moved::find_moved(inventory.as_ref(), services.as_ref(), importer.as_deref(), &dir, f)
+                && project_dir().is_some_and(|now| now == dir)
             {
                 found.push((j, Found::Moved(nf)));
                 continue;
