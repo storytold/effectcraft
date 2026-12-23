@@ -2348,12 +2348,14 @@ pub fn read_layer_entry(data: &[u8]) -> Option<(Buf, EntryFiles)> {
     Some((decode_layer(body)?, files))
 }
 
-/// The disk key of a segmentation: its chain key and scale.
+/// A segmentation depends on the pixels produced by upstream effects. Their
+/// algorithms can change without changing the chain key derived from the project.
 fn seg_key(key: u64, scale: f64) -> u128 {
     let mut h = Hash128::default();
     h.write(b"segmentation-v2");
     h.write_u64(key);
     h.write_u64(scale.to_bits());
+    h.write(RENDER_VERSION.as_bytes());
     h.finish()
 }
 
@@ -3128,6 +3130,43 @@ mod tests {
         dc.flush();
         assert!(!dc.contains(Kind::Frame, 4));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn previous_renderer_segmentations_are_not_reused() {
+        use effectcraft_effects::roto::FrameSeg;
+
+        let dir = tmpdir("previous-renderer-seg");
+        let old = FrameSeg { w: 2, h: 2, matte: vec![1, 0, 1, 0], refine: vec![0; 4], ..Default::default() };
+        let current = FrameSeg { matte: vec![0, 1, 0, 1], ..old.clone() };
+        // Before renderer revisions were included, these were the entire key.
+        let mut hash = Hash128::default();
+        hash.write(b"segmentation-v2");
+        hash.write_u64(42);
+        hash.write_u64(1.0f64.to_bits());
+        let legacy = hash.finish();
+        hash.write(b"effectcraft-render-11");
+        let previous = hash.finish();
+        {
+            let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+            for key in [legacy, previous] {
+                assert!(cache.enqueue_format(Kind::Matte, key, FORMAT_RGBA8, Payload::Lz4(old.to_bytes()), None));
+            }
+            cache.flush();
+        }
+        {
+            let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+            for key in [legacy, previous] {
+                let payload = cache.read(Kind::Matte, key).unwrap();
+                assert_eq!(FrameSeg::from_bytes(&decompress_checked(&payload, None).unwrap()), Some(old.clone()));
+            }
+            assert!(cache.get_seg(42, 1.0).is_none(), "a new renderer must recompute the derived matte");
+            cache.put_seg(42, 1.0, &current);
+            cache.flush();
+        }
+        let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+        assert_eq!(cache.get_seg(42, 1.0), Some(current));
+        assert!(cache.get_seg(42, 0.5).is_none());
     }
 
     /// Segmentations round-trip by (chain key, scale), survive a reopen (rescan), are bounded by
