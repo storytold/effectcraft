@@ -23,6 +23,11 @@ fn times_are_written_and_read_in_the_projects_display_style() {
             "[-2.5, 0, 2.5].map(function (t) { return [currentFormatToTime(timeToCurrentFormat(t, 30), 30), currentFormatToTime(timeToCurrentFormat(t, 30, true), 30, true)]; })",
         );
         assert_eq!(back.result, json!([[-2.5, -2.5], [0, 0], [2.5, 2.5]]), "{style}");
+        let long = ok(&mut s, "[-1000000, 1000000].map(function (t) { return currentFormatToTime(timeToCurrentFormat(t, 120), 120); })");
+        assert_eq!(long.result, json!([-1000000, 1000000]), "{style}");
+        for text in ["--0:00:02:15", "+-5", "- -5", "-+0004+11"] {
+            assert!(run_code(&mut s, &format!("currentFormatToTime('{text}', 30)"), "test.jsx").error.is_some(), "{style}: {text}");
+        }
     }
     assert_eq!(ok(&mut s, "const timeToCurrentFormat = 1; timeToCurrentFormat").result, json!(1), "the names stay free");
 }
@@ -30,6 +35,9 @@ fn times_are_written_and_read_in_the_projects_display_style() {
 #[test]
 fn a_wrong_frame_rate_or_time_is_an_error() {
     let mut s = session();
+    s.execute_checked("file.projectSettings", json!({"timeDisplay": "frames"})).unwrap();
+    assert!(run_code(&mut s, "currentFormatToTime('999999999999999999', 30)", "test.jsx").error.is_some(), "a frame count out of range");
+    s.execute_checked("file.projectSettings", json!({"timeDisplay": "timecode"})).unwrap();
     for (code, message) in [
         ("timeToCurrentFormat(1)", "frameRate must be a number"),
         ("timeToCurrentFormat(1, 0)", "frameRate must be from 1 to 999"),

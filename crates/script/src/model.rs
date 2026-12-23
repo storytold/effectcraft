@@ -85,12 +85,21 @@ fn time_from_text(s: &Session, a: &J) -> R {
     let text = a["text"].as_str().unwrap_or_default().trim();
     // Typed in the Timeline, a sign means a step from the current time. Here it belongs to the time.
     let (sign, text) = text.strip_prefix('-').map_or((1, text.strip_prefix('+').unwrap_or(text)), |t| (-1, t));
+    if text.trim_start().starts_with(['+', '-']) {
+        return Err("a time has at most one sign".into());
+    }
     let settings = &s.project.settings;
     let start = if settings.time_display == TimeDisplayStyle::Timecode { 0 } else { settings.frame_start };
-    let shown = sign * (time::parse_display_time(s, &comp, text, 0)? + start);
+    // A plain frame count can have more digits than the timecode parser takes.
+    let count = (settings.time_display == TimeDisplayStyle::Frames).then(|| text.trim().parse::<i64>().ok()).flatten();
+    let shown = sign * count.map_or_else(|| time::parse_display_time(s, &comp, text, 0).map(|n| n.saturating_add(start)), Ok)?;
     // Start Numbering Frames At does not move a duration.
-    let frame = if a["duration"] == true { shown } else { shown - start };
-    Ok(json!(comp.frame_rate.tick_of(frame).seconds()))
+    let frame = if a["duration"] == true { shown } else { shown.saturating_sub(start) };
+    let t = comp.frame_rate.tick_of(frame);
+    if !(Tick::MIN..=Tick::MAX).contains(&t) {
+        return Err("time too large".into());
+    }
+    Ok(json!(t.seconds()))
 }
 
 fn project(s: &Session) -> J {
