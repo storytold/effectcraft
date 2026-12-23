@@ -784,13 +784,19 @@ fn right_click(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
 /// #998: the number itself has the same Edit Value command as its property name.
 #[test]
 fn right_clicking_position_and_scale_values_opens_the_property_menu() {
-    for (name, dim) in [("position", 0), ("scale", 1)] {
+    for (name, dim, editing) in [("position", 0, false), ("scale", 1, false), ("position", 0, true), ("scale", 1, true)] {
         let (mut h, _) = harness();
         let (layer, _, _) = open_transform(&mut h, "Plate");
         let l = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(layer)).unwrap();
         let uid = l.transform().unwrap().get(name).unwrap().uid;
         let history = h.state().session.history.undo.len();
-        let at = center(&h, &format!("timeline.prop.{uid}.value.{dim}"));
+        let field = format!("timeline.prop.{uid}.value.{dim}");
+        if editing {
+            let at = center(&h, &field);
+            click(&mut h, at, 1);
+            assert!(h.ctx.egui_wants_keyboard_input());
+        }
+        let at = center(&h, &field);
         right_click(&mut h, at);
         let item = center(&h, &format!("timeline.prop.{uid}.menu.editValue"));
         click(&mut h, item, 1);

@@ -5379,9 +5379,10 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     if !dims.is_empty() {
         // Reuse the hot fields' responses so clicks and scrubs keep their original targets.
         for (d, rect) in dims.iter().enumerate() {
-            if let Some(resp) = ui.ctx().read_response(value_id(*uid, d))
-                && resp.rect == *rect
-            {
+            let id = value_id(*uid, d);
+            // A hot number becomes a TextEdit with its own id while typing.
+            let field = ui.ctx().read_response(id).filter(|r| r.rect == *rect);
+            if let Some(resp) = field.or_else(|| ui.ctx().read_response(id.with("text"))) {
                 prop_context_menu(app, ui.ctx(), &resp, g.tl.cid, layer, prop, actions);
             }
         }
