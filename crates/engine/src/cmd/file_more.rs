@@ -883,7 +883,7 @@ impl Interpretation {
             Some(f) => Some(effectcraft_project::FieldOrder::parse(f).ok_or_else(|| bad(cmd, "fields: off|upper|lower"))?),
             None => None,
         };
-        // Color ▸ Assign Profile: a colour space id, or "auto"/"none" for the file's own (sRGB).
+        // Color ▸ Assign Profile: a colour space id, or "auto"/"none" for the file's own (sRGB if untagged).
         it.profile = match str_p(p, "colorProfile") {
             Some("auto" | "none" | "") => Some(None),
             Some(c) => match effectcraft_project::ColorSpace::parse(c) {
@@ -980,7 +980,9 @@ impl Interpretation {
         if let Some(c) = self.profile {
             // The form sends the profile on every OK: only a different one makes it assigned.
             // (`toneMapHdr`, when given, decides below.)
-            if f.color_profile != c {
+            // Embedded / sRGB clears an assignment, but a detected profile is already the
+            // file's own. Losing its mark would also change how we decode linear EXR pixels.
+            if f.color_profile != c && !(c.is_none() && f.color_profile_detected) {
                 f.tone_map_hdr = f.tone_map_hdr_with(c);
                 f.color_profile = c;
                 f.color_profile_detected = false;
