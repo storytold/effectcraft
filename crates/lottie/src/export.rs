@@ -340,8 +340,9 @@ impl Doc<'_> {
         let mut hidden = !l.switches.video || l.switches.guide;
         o.content = LayerContent::Null;
         match &l.source {
-            // Whatever its source, an adjustment layer shows no picture of its own.
-            source if l.switches.adjustment && source.is_av() => {
+            // Whatever its source, an adjustment layer shows no picture of its own. As a track
+            // matte its pixels are used.
+            source if l.switches.adjustment && !is_matte && source.is_av() => {
                 self.ex.warn(format!("{name}: adjustment layers are not part of Lottie (exported as a null)"));
                 hidden = true;
             }
@@ -361,7 +362,8 @@ impl Doc<'_> {
                 match sol {
                     Some(s) => {
                         o.content = LayerContent::Solid(SolidLayer {
-                            color: Some(craft_lottie::to_hex(s.color)),
+                            // the renderer's adjustment solids are white
+                            color: Some(craft_lottie::to_hex(if l.switches.adjustment { [1.0; 3] } else { s.color })),
                             width: Some(f64::from(s.width)),
                             height: Some(f64::from(s.height)),
                         });
