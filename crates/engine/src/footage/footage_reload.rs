@@ -223,7 +223,14 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
         nf.duration = probed.duration;
         // Interpret Footage ▸ Conform to frame rate stays; the file's own rate is refreshed.
         match f.native_rate {
-            Some(_) => nf.native_rate = Some(probed.native_rate.unwrap_or(probed.frame_rate)),
+            Some(_) => {
+                nf.native_rate = Some(probed.native_rate.unwrap_or(probed.frame_rate));
+                // As in Interpret Footage, a conformed clip keeps its frames, not its seconds.
+                if f.kind == FootageKind::Video && probed.frame_rate != f.frame_rate {
+                    let frames = (probed.duration.seconds() * probed.frame_rate.as_f64()).round() as i64;
+                    nf.duration = f.frame_rate.tick_of(frames);
+                }
+            }
             None => nf.frame_rate = probed.frame_rate,
         }
     }
