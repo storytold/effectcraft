@@ -93,3 +93,39 @@ fn a_marker_needs_a_finite_time() {
         assert_eq!(o.result, json!(["time must be a finite number", 2]), "{change}");
     }
 }
+
+#[test]
+fn a_layer_marker_before_0_is_found_and_stays_there() {
+    let o = ok(
+        &mut session(),
+        &format!(
+            r#"{MARKERS} var m = mark(layer.marker);
+            layer.startTime = -6;
+            var added = m.addKey(-2), before = m.keyTime(1);
+            m.setValueAtKey(1, new MarkerValue("by index"));
+            var all = [added, before, m.keyTime(1), m.keyValue(1).comment];
+            m.setValueAtTime(-2, new MarkerValue("by time"));
+            all.push(m.keyTime(1), m.keyValue(1).comment, m.numKeys);
+            // Nothing is at -1, and the marker at 0 is where a new one would go.
+            all.push(m.addKey(-1), m.keyValue(2).comment, m.numKeys);
+            all"#
+        ),
+    );
+    assert_eq!(o.result, json!([1, -2, -2, "by index", -2, "by time", 2, 2, "end", 2]));
+}
+
+#[test]
+fn of_two_markers_on_a_frame_the_one_at_the_time_is_meant() {
+    let o = ok(
+        &mut session(),
+        &format!(
+            r#"{MARKERS} var m = comp.markerProperty;
+            m.setValueAtTime(1, new MarkerValue("a")); m.setValueAtTime(1.04, new MarkerValue("b"));
+            comp.frameRate = 10;
+            var second = m.keyTime(2);
+            m.setValueAtTime(second, new MarkerValue("changed"));
+            [m.numKeys, second === m.keyTime(1), m.addKey(second), m.valueAtTime(second).comment, m.keyValue(1).comment, m.keyValue(2).comment]"#
+        ),
+    );
+    assert_eq!(o.result, json!([2, false, 2, "changed", "a", "changed"]));
+}

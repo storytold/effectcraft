@@ -1160,18 +1160,19 @@ MarkerProperty.prototype = {
     return l[i - 1];
   },
   keyTime: function (i) { return this.__at(i).time; },
-  // A time to put a marker at.
   __time: function (t) {
     t = __num(t, "time");
     if (!isFinite(t)) throw __err("time must be a finite number");
-    return Math.max(0, t);
+    return t;
   },
-  // The 1-based index of the marker on the frame at `t`, 0 for none.
+  // The 1-based index of the marker at `t`, or else of the first one on its frame; 0 for none.
   __indexAt: function (t) {
     var l = __get("markers", this.__p({ time: t }));
-    for (var i = 0; i < l.length; i++) if (l[i].onFrame) return i + 1;
-    return 0;
+    var i = l.findIndex(function (m) { return m.time === t; });
+    return (i < 0 ? l.findIndex(function (m) { return m.onFrame; }) : i) + 1;
   },
+  // The marker that a value for `t` replaces. A new one can't be before 0, so it would be there.
+  __target: function (t) { return this.__indexAt(t) || (t < 0 ? this.__indexAt(0) : 0); },
   // null where there is no marker, like `value`.
   valueAtTime: function (t) {
     var i = this.__indexAt(__num(t, "time"));
@@ -1179,8 +1180,8 @@ MarkerProperty.prototype = {
   },
   addKey: function (t) {
     t = this.__time(t);
-    if (!this.__indexAt(t)) this.setValueAtTime(t, new MarkerValue(""));
-    return this.__indexAt(t);
+    if (!this.__target(t)) this.setValueAtTime(t, new MarkerValue(""));
+    return this.__target(t);
   },
   keyValue: function (i) {
     var m = this.__at(i);
@@ -1201,7 +1202,7 @@ MarkerProperty.prototype = {
   setValueAtTime: function (t, mv) {
     t = this.__time(t);
     var p = this.__fields(t, mv);
-    this.__write(p, this.__indexAt(t));
+    this.__write(p, this.__target(t));
   },
   __fields: function (t, mv) {
     if (!(mv instanceof MarkerValue)) throw __err("value must be a MarkerValue");
@@ -1212,14 +1213,17 @@ MarkerProperty.prototype = {
   // `at`: the 1-based index of the marker to replace, 0 to add one. Look it up after `__fields`: a
   // getter or `toJSON()` of the script's can change the list.
   __write: function (p, at) {
-    if (at) p.index = at - 1;
-    else p["new"] = true;
+    if (at) {
+      p.index = at - 1;
+      // It stays where it is: the command would move a layer marker from before 0 to 0.
+      delete p.time;
+    } else p["new"] = true;
     __call("markers.set", p);
   },
   setValueAtKey: function (i, mv) {
     i = __num(i, "marker index");
     var t = this.__at(i).time, p = this.__fields(t, mv), now = this.__list()[i - 1];
-    this.__write(p, now && now.time === t ? i : this.__indexAt(t));
+    this.__write(p, now && now.time === t ? i : this.__target(t));
   },
   removeKey: function (i) { i = __num(i, "marker index"); this.__at(i); __call("markers.delete", this.__p({ index: i - 1 })); },
   toString: function () { return "[object Property]"; },
