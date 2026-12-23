@@ -239,14 +239,14 @@ pub(crate) struct Fractal {
 
 /// Sub Influence (percent, up to After Effects' 10000) as each octave's weight relative to the
 /// one before. Shared with the GPU.
-pub fn sub_influence(percent: f64) -> f32 {
+fn sub_influence(percent: f64) -> f32 {
     (percent as f32 / 100.0).clamp(0.0, 100.0)
 }
 
 /// The first octave's weight for `influence` ([`sub_influence`]) over `octaves`, so that the
 /// strongest octave weighs 1: the first one up to 100 %, the last one above, where weights that
 /// grew from 1 would reach 100^19 (#3485). Shared with the GPU.
-pub fn first_octave_weight(influence: f32, octaves: usize) -> f32 {
+fn first_octave_weight(influence: f32, octaves: usize) -> f32 {
     influence.max(1.0).powi(1 - octaves.max(1) as i32)
 }
 
@@ -344,7 +344,10 @@ impl Fractal {
             let of = o as f32;
             let org = self.octave_origin(of, depth);
             let (dx, dy) = (x - org[0], y - org[1]);
-            let (mut u, mut v) = ((dx * cr + dy * sr) / self.size[0], (-dx * sr + dy * cr) / self.size[1]);
+            // Fine octaves amplify one-ulp differences in division. For the
+            // expanded range share the same rounded reciprocals with Metal.
+            let scale = |x: f32, size: f32| if self.influence > 1.0 { x * size.recip() } else { x / size };
+            let (mut u, mut v) = (scale(dx * cr + dy * sr, self.size[0]), scale(-dx * sr + dy * cr, self.size[1]));
             if self.sub_rotation != 0.0 {
                 let (s, c) = (self.sub_rotation * of).sin_cos();
                 (u, v) = (u * c + v * s, -u * s + v * c);

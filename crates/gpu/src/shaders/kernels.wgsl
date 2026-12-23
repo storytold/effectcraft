@@ -726,7 +726,7 @@ fn straight(px: vec4<f32>) -> vec3<f32> {
 //                    f[3] = (len2, scatter, blend); u[0] = (_, radial, seed)
 // 10 Fractal Noise   f[0] = (contrast, brightness, scale x, frac); f[1] = (ox, oy, sr, cr);
 //                    f[2] = (evo, blend, opacity, scale y); f[3] = (sub influence, 1 / sub scaling,
-//                    OCTAVE_SCALE_MAX, first octave weight);
+//                    OCTAVE_SCALE_MAX);
 //                    u[0] = (_, kind, n_oct, seed); u[1] = (invert, overflow, normal blend)
 @compute @workgroup_size(16, 16)
 fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -969,7 +969,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
             let u = (dx * cr + dy * sr) / scale;
             let v = (-dx * sr + dy * cr) / scale_y;
             var sum = 0.0;
-            var amp = P.f[3].w;
+            var amp = 1.0;
             var norm = 0.0;
             var f = 1.0;
             for (var o = 0u; o < n_oct; o++) {
