@@ -44,7 +44,11 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     // them as orphans. Nothing trims until the stack is back. A panic in `f` becomes its error,
     // so the depth can't stay raised.
     s.history.batch_depth += 1;
+    // The undo states `saved` holds are not in the history while `f` runs: the 3D views set
+    // aside for comps only they have must stay until it is back.
+    s.state.views3d_batches += 1;
     let r = crate::guard::guarded(label, || f(s));
+    s.state.views3d_batches = s.state.views3d_batches.saturating_sub(1);
     s.history.batch_depth = s.history.batch_depth.saturating_sub(1);
     let changed = !s.history.undo.is_empty();
     let interim_revision = s.ime_revision;
@@ -63,6 +67,10 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
                     let levels = s.prefs.general.undo_levels.max(1) as usize;
                     s.history.trim(levels, &s.project);
                 }
+                // The interim states the batch made are not in the history: a comp only they
+                // had can't come back.
+                let current = s.project.clone();
+                s.state.release_views3d(&s.history, &current);
             }
             Ok(())
         }
