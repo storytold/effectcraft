@@ -275,6 +275,19 @@ fn inactive_time_remap(layer: &Layer) -> Option<&'static ae_order::AeSlot> {
     }
 }
 
+/// Use the canonical slot name for Time Remap in both its enabled and disabled states.
+fn prop_match_name<'a>(layer: &Layer, prop: &'a Property) -> &'a str {
+    let name = prop.match_id.as_str();
+    if name == "timeRemap"
+        && let Some(slot) = ae_order::ae_slots(&layer.source).and_then(|slots| slots.get(1))
+        && slot.match_id == name
+        && layer.props.get(slot.match_id).is_some_and(|p| p.uid == prop.uid)
+    {
+        return slot.match_name;
+    }
+    name
+}
+
 /// Child data for a top-level slot with no node in the layer's property tree.
 fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize, is_group: bool) -> Resp {
     Resp::List(vec![
@@ -546,7 +559,7 @@ impl<'a> Resolver<'a> {
                     Resp::List(values),
                     Resp::Bool(p.has_expression()),
                     Resp::Num(index.unwrap_or(1) as f64),
-                    Resp::Str(p.match_id.clone()),
+                    Resp::Str(prop_match_name(l, p).into()),
                 ])
             }
             Req::Value { comp, layer, path, t, pre } => {

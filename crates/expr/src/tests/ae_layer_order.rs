@@ -92,6 +92,7 @@ fn a_disabled_time_remap_is_a_property() {
     assert_close!(f.num("thisComp.layer('A')('ADBE Time Remapping').numKeys", 0.0), 0.0);
     assert_close!(f.num("thisComp.layer('A')('ADBE Time Remapping').propertyIndex", 0.0), 2.0);
     assert_close!(yes(&f, "thisComp.layer('A')(2).propertyGroup(1).name === 'A'"), 1.0);
+    assert_close!(yes(&f, "thisComp.layer('A')(2).matchName === 'ADBE Time Remapping'"), 1.0);
 }
 
 #[test]
@@ -103,4 +104,6 @@ fn an_enabled_time_remap_is_number_two() {
     f.layer_mut(f.a).props.children.insert(0, Property::new(uid, "timeRemap", "Time Remap", Value::Scalar(0.0)).into());
     assert_close!(f.num("thisComp.layer('A')('Time Remap').propertyIndex", 0.0), 2.0);
     assert_close!(f.num("thisComp.layer('A')(2).propertyIndex", 0.0), 2.0);
+    assert_close!(f.num("thisComp.layer('A')('timeRemap').propertyIndex", 0.0), 2.0);
+    assert_close!(yes(&f, "thisComp.layer('A')(2).matchName === 'ADBE Time Remapping'"), 1.0);
 }
