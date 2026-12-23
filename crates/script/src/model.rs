@@ -7,7 +7,7 @@ use effectcraft_engine::color::Label;
 use effectcraft_engine::commands::key_comp_time;
 use effectcraft_keyframe::{Interp, Kerning, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
-use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
+use effectcraft_project::{AlphaMode, Comp, FieldOrder, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
 use effectcraft_render::EvalCtx;
 use effectcraft_time::Tick;
 use serde_json::{Value as J, json};
@@ -196,6 +196,19 @@ fn item(s: &Session, a: &J) -> R {
             o["footageMissing"] = json!(fo.missing);
             o["isStill"] = json!(fo.kind == effectcraft_project::FootageKind::Still);
             o["loop"] = json!(fo.loop_count);
+            // The values of `AlphaMode` and `FieldSeparationType`.
+            o["alphaMode"] = json!(match fo.alpha {
+                AlphaMode::Straight => 5412,
+                AlphaMode::Ignore => 5413,
+                AlphaMode::Premultiplied => 5414,
+            });
+            o["invertAlpha"] = json!(fo.invert_alpha);
+            o["premulColor"] = json!(fo.premul_color);
+            o["fieldSeparationType"] = json!(match fo.fields {
+                FieldOrder::UpperFirst => 5612,
+                FieldOrder::Off => 5613,
+                FieldOrder::LowerFirst => 5614,
+            });
             // Interpret Footage ▸ Conform to frame rate: 0 when the file's own rate is used (#813).
             o["conformFrameRate"] = json!(if fo.native_rate.is_some() { fo.frame_rate.as_f64() } else { 0.0 });
             o["nativeFrameRate"] = json!(fo.native_rate.unwrap_or(fo.frame_rate).as_f64());

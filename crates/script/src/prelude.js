@@ -104,6 +104,10 @@ var TimeDisplayType = __enum("TimeDisplayType", ["FRAMES", "TIMECODE"], 2012);
 // After Effects' values (FC_START_0 = 2612), as in docsforadobe/Types-for-Adobe.
 var FramesCountType = __enum("FramesCountType", ["FC_START_0", "FC_START_1", "FC_TIMECODE_CONVERSION"], 2612);
 var LogType = __enum("LogType", ["ERRORS_ONLY", "ERRORS_AND_SETTINGS", "ERRORS_AND_PER_FRAME_INFO"], 3212);
+// Assigned, not declared: a script can then have its own `const` with the name.
+// After Effects' values, as in docsforadobe/Types-for-Adobe.
+__ecGlobal.AlphaMode = __enum("AlphaMode", ["STRAIGHT", "IGNORE", "PREMULTIPLIED"], 5412);
+__ecGlobal.FieldSeparationType = __enum("FieldSeparationType", ["UPPER_FIELD_FIRST", "OFF", "LOWER_FIELD_FIRST"], 5612);
 var KeyframeLabel = __enum("KeyframeLabel", ["NONE"], 0);
 
 var __blendNames = {};
@@ -1806,6 +1810,30 @@ FootageSource.prototype = {
     __call("file.interpretFootage", { items: [this.__item.__id], loop: v });
   },
   get hasAlpha() { return false; },
+  // Interpret Footage ▸ Alpha and Fields. A solid has the defaults, and setting them does nothing.
+  __interpret: function (p) { p.items = [this.__item.__id]; __call("file.interpretFootage", p); },
+  get alphaMode() { return this.__info().alphaMode || 5412; },
+  set alphaMode(v) {
+    var mode = { 5412: "straight", 5413: "ignore", 5414: "premultiplied" }[v];
+    if (!mode) throw __err("alphaMode must be an AlphaMode value");
+    this.__interpret({ alpha: mode });
+  },
+  get invertAlpha() { return !!this.__info().invertAlpha; },
+  set invertAlpha(v) { this.__interpret({ invertAlpha: !!v }); },
+  get premulColor() { return this.__info().premulColor || [0, 0, 0]; },
+  set premulColor(v) {
+    var ok = Array.isArray(v) && v.length === 3 && v.every(function (n) { return typeof n === "number" && n >= 0 && n <= 1; });
+    if (!ok) throw __err("premulColor must be three numbers from 0 to 1");
+    this.__interpret({ matteColor: v });
+  },
+  guessAlphaMode: function () { this.__interpret({ guessAlpha: true }); },
+  get fieldSeparationType() { return this.__info().fieldSeparationType || 5613; },
+  set fieldSeparationType(v) {
+    var order = { 5612: "upper", 5613: "off", 5614: "lower" }[v];
+    if (!order) throw __err("fieldSeparationType must be a FieldSeparationType value");
+    if (this.isStill) throw __err("fieldSeparationType can not be set for a still");
+    this.__interpret({ fields: order });
+  },
   get nativeFrameRate() { return this.__info().nativeFrameRate || 0; },
   get displayFrameRate() { return this.__info().frameRate; },
   // Interpret Footage ▸ Conform to frame rate; 0 uses the file's own rate.
