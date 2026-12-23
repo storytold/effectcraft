@@ -96,6 +96,27 @@ fn a_project_whose_id_counter_is_exhausted_is_refused_and_the_session_carries_on
 }
 
 #[test]
+fn allocating_edits_are_refused_at_the_project_id_limit() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "duration": 2})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID;
+    let before = s.project.clone();
+    let revision = s.revision;
+    let undo = s.history.undo.len();
+
+    let error = s.execute("layer.newSolid", json!({"color": "#00ff00"})).expect_err("would exhaust project IDs");
+    assert!(error.to_string().contains("project ID limit"), "{error}");
+    assert!(std::sync::Arc::ptr_eq(&s.project, &before));
+    assert_eq!(s.revision, revision);
+    assert_eq!(s.history.undo.len(), undo);
+
+    s.execute("prop.set", json!({"layer": layer, "path": "transform/opacity", "value": 50})).unwrap();
+    assert_eq!(s.project.next_id, limits::MAX_NEXT_ID, "an edit that needs no new ids is still allowed");
+    assert!(s.project.to_file_json().is_ok(), "the project is still writable");
+}
+
+#[test]
 fn a_project_whose_counter_passed_the_limit_is_not_written_to_a_file() {
     // Loading accepts a counter up to the limit, so the save must refuse one past it: the file
     // would not open again.
@@ -109,8 +130,8 @@ fn a_project_whose_counter_passed_the_limit_is_not_written_to_a_file() {
     assert_eq!(s.project.next_id, limits::MAX_NEXT_ID);
     std::fs::remove_file(&path).unwrap();
 
-    s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 8, "height": 8})).unwrap();
-    assert!(s.project.next_id > limits::MAX_NEXT_ID);
+    // Seed an already invalid in-memory state to exercise the independent save guard.
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID + 1;
     let e = s.execute("file.saveAs", json!({"path": path})).unwrap_err();
     assert!(e.to_string().contains("can't be saved"), "{e}");
     assert!(!std::path::Path::new(&path).exists(), "no file is written");

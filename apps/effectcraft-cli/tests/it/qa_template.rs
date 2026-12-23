@@ -720,6 +720,23 @@ fn media_template(case: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn template_without_values_checks_the_render_instance_before_extracting_media() {
+    let dir = media_template("instance-id-limit");
+    let path = dir.join("t.ecproj");
+    let mut project = effectcraft_engine::project::Project::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    // The import fits a new project exactly, leaving no ids for the render composition.
+    project.next_id = effectcraft_engine::project::limits::MAX_NEXT_ID - 1;
+    std::fs::write(path, project.to_file_json().unwrap()).unwrap();
+    ok(&dir, &["exec", "essential.exportTemplate", r#"{"comp":"Lower Third","path":"limit.ectemplate"}"#, "t.ecproj"]);
+    let info = ok(&dir, &["exec", "essential.templateInfo", r#"{"path":"limit.ectemplate"}"#, "--empty"]);
+    assert!(!info["media"].as_array().unwrap().is_empty());
+    let (code, reply) = cli(&dir, &["render-frame", "--template", "limit.ectemplate", "--out", "out.png"]);
+    assert_ne!(code, 0, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("project ID limit"), "{reply}");
+    assert!(!dir.join("limit Media").exists(), "refused before extracting embedded media");
+}
+
 /// Renders the template's frame with `values` and checks that the control shows `other.png`.
 fn assert_renders_the_replacement(dir: &PathBuf, values: &str) {
     std::fs::write(dir.join("values.json"), values).unwrap();

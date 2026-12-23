@@ -64,6 +64,11 @@ impl Session {
         effectcraft_project::essential::sync_project(&before, &mut p);
         // Every template instance has an identity, so a caller can tell when its instance is gone.
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        // A loaded project can be at the save limit. Reject an edit that would consume
+        // more ids before publishing the new project or any derived analysis work.
+        if p.next_id > before.next_id && p.next_id > effectcraft_project::limits::MAX_NEXT_ID {
+            return Err(EngineError::Other("This edit would exceed the project ID limit.".into()));
+        }
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {

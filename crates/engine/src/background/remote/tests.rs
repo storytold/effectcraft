@@ -154,8 +154,8 @@ fn replica_follows_edits_through_diffs_and_renders_the_same_frames() {
 
 #[test]
 fn replica_loads_a_project_whose_counter_passed_the_file_limit() {
-    // Opened at the limit, then one more id allocated: the page's project is past what a file may
-    // hold, but the worker must still take it (a resync would send it again and be refused again).
+    // An older session can be past what a file may hold, but the worker must still take it
+    // (a resync would send it again and be refused again).
     let mut s = Session::default();
     s.execute("file.openDemoProject", json!({})).unwrap();
     Arc::make_mut(&mut s.project).next_id = effectcraft_project::limits::MAX_NEXT_ID + 1;
@@ -164,8 +164,9 @@ fn replica_loads_a_project_whose_counter_passed_the_file_limit() {
     let first = m.sync(s.revision, &s.project).unwrap();
     assert!(w.handle(round(&first)).is_empty(), "no Resync");
     assert_eq!(**w.project().unwrap(), *s.project);
-    // A later edit travels as a patch and applies on top of it.
-    s.execute("layer.newSolid", json!({"color": "#ff8800", "name": "Orange"})).unwrap();
+    // A later edit that uses no ids still travels as a patch and applies on top of it.
+    let layer = s.active_comp().unwrap().layers[0].id;
+    s.execute("layer.rename", json!({"layer": layer.0, "name": "Renamed"})).unwrap();
     let msg = m.sync(s.revision, &s.project).unwrap();
     assert!(matches!(msg, FrameMsg::Patch { .. }));
     assert!(w.handle(round(&msg)).is_empty(), "no Resync");
