@@ -760,6 +760,39 @@ fn stroked_stencil_and_silhouette_layers_match_the_cpu() {
     }
 }
 
+/// Layers brighter than 1 and darker than 0 stencil and silhouette on the GPU as on the CPU, opaque
+/// and translucent.
+#[test]
+fn hdr_luma_stencils_match_the_cpu() {
+    let Some(g) = gpu() else { return };
+    // In bypass mode the white solid becomes 2 or -1 before opacity is applied.
+    for (param, v, brightness) in [("master/exposure", 1.0, 2.0_f32), ("master/offset", -2.0, -1.0)] {
+        for opacity in [100.0, 40.0] {
+            let coverage = (brightness * (opacity / 100.0) as f32).clamp(0.0, 1.0);
+            for mode in [BlendMode::StencilLuma, BlendMode::SilhouetteLuma] {
+                let mut s = Scene::new(BitDepth::Bpc32);
+                let bg = s.solid([0.5, 0.4, 0.3], 97, 61);
+                s.push(bg);
+                let mut l = s.solid([1.0; 3], 40, 30);
+                s.effect(&mut l, "ec.color.exposure", &[(param, Value::Scalar(v)), ("bypassLinearLight", Value::Bool(true))]);
+                set(&mut l, "transform/opacity", Value::Scalar(opacity));
+                l.blend_mode = mode;
+                s.push(l);
+                let label = format!("HDR {mode:?} {param} at {opacity}%");
+                let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+                let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+                r.accel = Some(g);
+                let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+                check(&label, Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+
+                let keep = if mode == BlendMode::StencilLuma { coverage } else { 1.0 - coverage };
+                let alpha = img.get(48, 30)[3];
+                assert!((alpha - keep).abs() < tolerance(BitDepth::Bpc32), "{label}: center alpha {alpha}, expected {keep}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_blended_stroke_and_its_translated_layer_cover_together_on_the_gpu() {
     let Some(g) = gpu() else { return };

@@ -391,7 +391,8 @@ pub fn blend_pixel(mode: BlendMode, dst: [f32; 4], src: [f32; 4], noise: f32) ->
         BlendMode::StencilAlpha => return dst.map(|v| v * sa),
         BlendMode::SilhouetteAlpha => return dst.map(|v| v * (1.0 - sa)),
         BlendMode::StencilLuma | BlendMode::SilhouetteLuma => {
-            let l = luminance(src[0], src[1], src[2]);
+            // Coverage: a layer brighter than 1 (HDR) keeps the destination whole, no more.
+            let l = luminance(src[0], src[1], src[2]).clamp(0.0, 1.0);
             let k = if mode == BlendMode::StencilLuma { l } else { 1.0 - l };
             return dst.map(|v| v * k);
         }
@@ -487,6 +488,34 @@ mod tests {
         let d = [0.5, 0.5, 0.5, 1.0];
         assert_eq!(blend_pixel(BlendMode::StencilAlpha, d, [0.0, 0.0, 0.0, 0.0], 0.0), [0.0; 4]);
         assert_eq!(blend_pixel(BlendMode::SilhouetteAlpha, d, [0.0, 0.0, 0.0, 0.0], 0.0), d);
+    }
+
+    /// An opaque layer brighter than 1 or darker than 0 (HDR) covers as white or black does: the
+    /// destination's alpha stays within 0..1.
+    #[test]
+    fn luma_stencils_cover_within_range_for_hdr_layers() {
+        let d = [0.5, 0.4, 0.3, 1.0];
+        for (level, white) in [(3.0, 1.0), (-2.0, 0.0)] {
+            for mode in [BlendMode::StencilLuma, BlendMode::SilhouetteLuma] {
+                let out = blend_pixel(mode, d, [level, level, level, 1.0], 0.0);
+                let want = blend_pixel(mode, d, [white, white, white, 1.0], 0.0);
+                assert!(out.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{mode:?} {level}: {out:?}, not {want:?}");
+            }
+        }
+    }
+
+    /// The limit comes after alpha and opacity (`src` includes both), as in luma track mattes: a
+    /// translucent bright layer still covers by the luminance it draws.
+    #[test]
+    fn luma_stencils_limit_coverage_after_alpha() {
+        let d = [0.5, 0.4, 0.3, 1.0];
+        // Half-transparent layers of brightness 1.5, 4 and -2.
+        for (drawn, kept) in [(0.75, 0.75), (2.0, 1.0), (-1.0, 0.0)] {
+            for (mode, k) in [(BlendMode::StencilLuma, kept), (BlendMode::SilhouetteLuma, 1.0 - kept)] {
+                let out = blend_pixel(mode, d, [drawn, drawn, drawn, 0.5], 0.0);
+                assert!(out.iter().zip(&d).all(|(o, v)| (o - v * k).abs() < 1e-6), "{mode:?} {drawn}: {out:?}, not {k} of {d:?}");
+            }
+        }
     }
 
     #[test]
