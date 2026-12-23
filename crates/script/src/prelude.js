@@ -1867,11 +1867,12 @@ FolderItem.prototype.constructor = FolderItem;
 
 // Whether `o` is an object that is still there: a deleted layer, item, property or render queue
 // item is not.
-function isValid(o) {
+// Assigned, not declared, so a script can still have a `const` of that name.
+__ecGlobal.isValid = function (o) {
   if (o === undefined || o === null) return false;
   if (typeof o.__info !== "function") return true;
   try { return !!o.__info(); } catch (e) { return false; }
-}
+};
 
 // ------------------------------------------------------------------ render queue
 

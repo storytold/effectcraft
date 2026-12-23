@@ -49,3 +49,8 @@ fn is_valid_tells_what_was_deleted() {
         ])
     );
 }
+
+#[test]
+fn a_script_can_have_its_own_is_valid() {
+    assert_eq!(ok(&mut session(), "const isValid = 1; isValid").result, json!(1));
+}
