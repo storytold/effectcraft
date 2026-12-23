@@ -522,7 +522,12 @@ fn set_selected(s: &mut Session, p: &Value) -> Result<Value> {
             let mut q = twin_params(p, olid, ouid);
             if let Some(component) = component {
                 let Ok(at) = write_key_time(s, cid, olid, &q, "prop.set", true) else { continue };
-                let Some(mut position) = components_at(s, cid, olid, ouid, at) else { continue };
+                let Some(layer) = s.project.comp(cid).and_then(|comp| comp.layer(olid)) else { continue };
+                let Some(pr) = layer.props.find(ouid) else { continue };
+                let target = at.unwrap_or_else(|| layer.layer_time(s.time_of(cid)));
+                // A muted key still owns its other components. Only sample the curve between keys.
+                let mut position =
+                    key_at(&pr.keys, target).and_then(|i| pr.keys.get(i)).map_or_else(|| pr.value_at(target).components(), |key| key.value.components());
                 let Some(value) = position.get_mut(component) else { continue };
                 let input = |values: &[f64]| values.first().copied();
                 let next = match delta.as_deref().and_then(input) {
