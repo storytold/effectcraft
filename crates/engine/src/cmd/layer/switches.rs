@@ -6,6 +6,11 @@ use super::{
 pub(super) fn set_switch(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let name = str_p(p, "switch").ok_or_else(|| bad("layer.setSwitch", "missing `switch`"))?.to_string();
+    // Changing the layer's dimensionality can rewrite its authored transform.
+    let ids = match name.as_str() {
+        "threeD" | "3d" | "3D" => unlocked(s, cid, ids, "layer.setSwitch")?,
+        _ => ids,
+    };
     let v = b_p(p, "value");
     let label = format!("Layer Switch ({name})");
     if b_p(p, "others") == Some(true) {
@@ -47,6 +52,7 @@ fn set_switch_others(s: &mut Session, cid: ItemId, ids: &[LayerId], name: &str, 
             // camera or light off), as the Timeline's eye cell shows; track mattes keep theirs off
             // by design.
             "video" | "eye" => !mattes.contains(&l.id),
+            "threeD" | "3d" | "3D" if l.switches.locked => false,
             _ => l.source.is_av() && !mattes.contains(&l.id),
         };
         let mut alone = true;
