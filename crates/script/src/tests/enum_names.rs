@@ -16,7 +16,7 @@ fn get_enum_as_string_names_a_value() {
         "#,
     );
     assert_eq!(o.result, json!(["BlendingMode.SCREEN", "BlendingMode.NORMAL", "PropertyType.PROPERTY"]));
-    for value in ["1", "undefined", "'ADD'"] {
+    for value in ["1", "undefined", "'ADD'", "null", "false", "''", "[]", "String(BlendingMode.NORMAL)"] {
         let error = run_code(&mut session(), &format!("getEnumAsString({value})"), "test.jsx").error.unwrap_or_else(|| panic!("{value} has a name"));
         assert!(error.message.contains("is not an enum value"), "{value}: {}", error.message);
     }

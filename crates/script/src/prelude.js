@@ -56,16 +56,16 @@ if (typeof String.prototype.substr !== "function") {
 
 // ------------------------------------------------------------------ enums
 
-var __enums = [];
 function __enum(name, keys, base) {
   var e = {};
   for (var i = 0; i < keys.length; i++) e[keys[i]] = base + i;
   e.__name = name;
   e.__keys = keys;
   e.__base = base;
-  __enums.push(e);
+  __enum.all.push(e);
   return e;
 }
+__enum.all = [];
 function __enumKey(e, v) {
   var i = v - e.__base;
   return i >= 0 && i < e.__keys.length ? e.__keys[i] : null;
@@ -139,9 +139,9 @@ __justKey[ParagraphJustification.FULL_JUSTIFY_LASTLINE_FULL] = "justifyAll";
 // Assigned, not declared: a script can then have its own `const` with the name.
 __ecGlobal.generateRandomNumber = function () { return Math.random(); };
 __ecGlobal.getEnumAsString = function (value) {
-  for (var i = 0; i < __enums.length; i++) {
-    var key = __enumKey(__enums[i], value);
-    if (key) return __enums[i].__name + "." + key;
+  for (const e of __enum.all) {
+    var key = typeof value === "number" && __enumKey(e, value);
+    if (key) return e.__name + "." + key;
   }
   throw __err("getEnumAsString: " + value + " is not an enum value");
 };
