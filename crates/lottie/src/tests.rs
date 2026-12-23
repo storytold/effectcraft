@@ -1129,6 +1129,8 @@ fn layers_that_are_not_soloed_are_exported_hidden() {
     let matte = layers[0].id;
     layers[1].track_matte = Some(TrackMatte { layer: matte, kind: MatteKind::Alpha });
     assert_eq!(export(&p), (vec!["cut".to_string()], vec!["matte".to_string()]));
+    let file = export_comp(&p, cid, &ExportOptions::default(), &no_read).unwrap().json;
+    assert_eq!((&file["layers"][1]["tt"], &file["layers"][1]["tp"]), (&json!(1), &file["layers"][0]["ind"]));
     solo(&mut p, &["matte"]);
     assert_eq!(shown(&p), ["matte"]);
     assert_eq!(export(&p).1, none);
