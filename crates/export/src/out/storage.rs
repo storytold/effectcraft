@@ -36,6 +36,9 @@ struct CleanupDir {
     handle: File,
     #[cfg(not(any(unix, target_arch = "wasm32")))]
     identity: same_file::Handle,
+    // Why Windows will not remove the directory with `identity`, if it won't.
+    #[cfg(windows)]
+    kept: Option<io::Error>,
 }
 
 fn parent(path: &Path) -> &Path {
@@ -62,7 +65,17 @@ impl CleanupDir {
             reserved.verify()?;
             Ok(reserved)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // Where the folder's permissions refuse this, the export still works
+            // and the directory is reported when it is left behind.
+            let (identity, kept) = match open_delete_on_close(&path) {
+                Ok(dir) => (same_file::Handle::from_file(dir)?, None),
+                Err(e) => (same_file::Handle::from_path(&path)?, Some(e)),
+            };
+            Ok(Self { path, identity, kept })
+        }
+        #[cfg(not(any(unix, windows)))]
         Ok(Self { identity: same_file::Handle::from_path(&path)?, path })
     }
 
@@ -226,35 +239,29 @@ impl CleanupDir {
     }
 }
 
+/// Opens the new directory `path` so that Windows removes it when the handle
+/// closes, if it is empty then. The removal belongs to the handle: it follows the
+/// directory through a rename and never touches another one that takes its name.
+/// This has to be asked for here, as `ReOpenFile` refuses every directory (#5362).
 #[cfg(windows)]
-impl CleanupDir {
-    fn retire_windows(&self, before_remove: impl FnOnce()) -> io::Result<()> {
-        use std::os::windows::io::AsHandle;
-        use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
+fn open_delete_on_close(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use winx::file::{AccessMode, Flags, ShareMode};
 
-        self.verify()?;
-        if fs::read_dir(&self.path)?.next().transpose()?.is_some() {
-            return Ok(());
-        }
-        before_remove();
-        // ReOpenFile acts on the retained directory even if another entry
-        // has taken its name. Never fall back to deleting by path.
-        let _delete_on_close = reopen_file(
-            self.identity.as_file().as_handle(),
-            AccessMode::DELETE,
-            ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE | ShareMode::FILE_SHARE_DELETE,
-            Flags::FILE_FLAG_BACKUP_SEMANTICS | Flags::FILE_FLAG_DELETE_ON_CLOSE,
-        )?;
-        Ok(())
-    }
+    OpenOptions::new()
+        .access_mode((AccessMode::DELETE | AccessMode::FILE_READ_ATTRIBUTES).bits())
+        .share_mode((ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE | ShareMode::FILE_SHARE_DELETE).bits())
+        .custom_flags((Flags::FILE_FLAG_BACKUP_SEMANTICS | Flags::FILE_FLAG_OPEN_REPARSE_POINT | Flags::FILE_FLAG_DELETE_ON_CLOSE).bits())
+        .open(path)
 }
 
 impl Drop for CleanupDir {
     fn drop(&mut self) {
         #[cfg(unix)]
         let result = self.retire(|| {}, || {});
+        // Closing `identity` removes the directory if it is empty.
         #[cfg(windows)]
-        let result = self.retire_windows(|| {});
+        let result = self.verify().and(self.kept.take().map_or(Ok(()), Err));
         #[cfg(any(unix, windows))]
         if let Err(e) = result {
             log::warn!("Could not retire {}: {e}", self.path.display());
@@ -1956,25 +1963,20 @@ mod cleanup_tests {
 
     #[cfg(windows)]
     #[test]
-    fn final_cleanup_on_windows_targets_the_original_handle_after_verification() {
+    fn final_cleanup_on_windows_removes_the_original_directory_and_not_its_successor() {
         let dir = tempfile::tempdir().unwrap();
         let reservation = CleanupDir::create(dir.path()).unwrap();
         let original = dir.path().join("original");
         let name = reservation.path.clone();
-        let mut swapped = false;
-        reservation
-            .retire_windows(|| {
-                match fs::rename(&name, &original) {
-                    Ok(()) => {
-                        swapped = true;
-                        fs::create_dir(&name).unwrap();
-                    }
-                    // Some filesystems deny a rename while a directory is open.
-                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {}
-                    Err(e) => panic!("{e}"),
-                }
-            })
-            .unwrap();
+        let swapped = match fs::rename(&name, &original) {
+            Ok(()) => {
+                fs::create_dir(&name).unwrap();
+                true
+            }
+            // Some filesystems deny a rename while a directory is open.
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => false,
+            Err(e) => panic!("{e}"),
+        };
         drop(reservation);
         assert!(!original.exists());
         assert_eq!(name.is_dir(), swapped);
