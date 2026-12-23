@@ -33,3 +33,37 @@ fn project_settings_fits_the_form_width() {
     }
     assert!(ok.top() > renderer.bottom(), "the buttons sit under the fields");
 }
+
+/// #4404: a dialog's bottom row fills its width, which rounds past the scroll area's at some
+/// interface scales. The horizontal bar that showed then took the height that hid it again, so
+/// the dialog changed its layout on every frame.
+#[test]
+fn settings_dialogs_keep_still_at_fractional_interface_scales() {
+    for (command, ok, scale, window) in [
+        ("layer.newCamera", "dialog.camera.ok", 110, vec2(1000.0, 700.0)),
+        ("layer.newLight", "dialog.light.ok", 110, vec2(1000.0, 700.0)),
+        ("layer.newCamera", "dialog.camera.ok", 90, vec2(1000.0, 470.0)),
+    ] {
+        let mut session = Session::default();
+        session.prefs.disk.disk_cache_enabled = false;
+        session.prefs.appearance.ui_scale = scale;
+        session.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 4, "fps": 24})).unwrap();
+        let mut h = Harness::builder()
+            .with_size(window * (scale as f32 / 100.0))
+            .with_step_dt(1.0 / 60.0)
+            // This checks layout only. The dialogs' number fields have no AccessKit names.
+            .with_accessibility_check(false)
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(session));
+        h.run_steps(3);
+        let ctx = h.ctx.clone();
+        menus::invoke(h.state_mut(), &ctx, command, json!({})).unwrap();
+        // Long enough for a scroll bar's fade.
+        h.run_steps(30);
+        let still = rect(&h, ok);
+        for frame in 0..10 {
+            h.step();
+            assert_eq!(rect(&h, ok), still, "{command} at {scale}% in {window:?}: OK moved on frame {frame}");
+        }
+    }
+}
