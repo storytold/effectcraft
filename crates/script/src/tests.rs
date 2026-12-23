@@ -16,6 +16,7 @@ mod auto_kern_type;
 mod callable;
 mod ease_presets;
 mod evalfile;
+mod guides;
 mod include;
 mod panels;
 mod paragraph_justification;
