@@ -39,7 +39,8 @@ pub struct History {
     /// Open `engine.batch` calls. While a batch runs its steps record without trimming: the
     /// state before the batch is the anchor the batch folds its steps onto, and the undo limit
     /// must not trim it away first (a batch larger than the limit would otherwise stay separate
-    /// steps). The batch trims once, when it closes.
+    /// steps). The batch trims once, when it closes. A grouped command raises it too, while the
+    /// steps it records go to a stack of their own.
     pub batch_depth: u32,
     /// Id of the current state, which the history does not store (it is the session's project).
     /// It becomes the id of the step the current state turns into, and the state moved to takes
