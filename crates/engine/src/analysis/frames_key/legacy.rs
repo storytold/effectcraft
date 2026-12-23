@@ -32,7 +32,7 @@ pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String
             // still match after an override swapped in other footage, picture-clock or indexed.
             Some(ItemKind::Footage(_)) if tone_mapped(*item) => return Vec::new(),
             Some(ItemKind::Comp(_))
-                if super::nested_render_change(p, layer)
+                if !super::nested_render_inputs(p, layer).is_empty()
                     || super::has_media_overrides(p, layer)
                     || p.comp_any_source(*item, |s| s.item().is_some_and(|i| tone_mapped(i) || picture_clock(i))) =>
             {
@@ -582,11 +582,12 @@ mod tests {
         let size = [320.0, 180.0];
         let effect = "ec.time.pixelmotionblur";
         let mut g = instance(effect, size);
-        for value in [720.0, 1440.0] {
+        for (mode, value, reusable) in [(0, 1440.0, true), (1, 720.0, true), (1, 1440.0, false)] {
+            g.prop_mut("shutterControl").unwrap().value = Value::Enum(mode);
             g.prop_mut("shutterAngle").unwrap().value = Value::Scalar(value);
             let mut old = g.clone();
             old.prop_mut("shutterAngle").unwrap().ui = ParamUi::Slider { min: 0.0, max: 720.0, slider_min: 0.0, slider_max: 360.0, decimals: 1 };
-            assert_eq!(effect_text(&g, size) == format!("{old:?}"), value <= 720.0, "{effect} at {value}");
+            assert_eq!(effect_text(&g, size) == format!("{old:?}"), reusable, "{effect} at {value} in mode {mode}");
         }
     }
 
