@@ -34,11 +34,12 @@ fn import_lottie(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = fp.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     let stem = fp.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Lottie".into());
     let services = s.services.clone();
-    // Embedded images are written next to the Lottie file (`<name>_<asset id>.<ext>`).
+    // Embedded images are written next to the Lottie file (`<name>_<asset id>.<ext>`), and not
+    // with `write_file`: on the web that also offers each image as a download.
     let mut store = |img: &ImportedImage| -> Option<String> {
         let safe: String = img.id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let file = std::path::Path::new(&dir).join(format!("{stem}_{safe}.{}", img.ext)).to_string_lossy().to_string();
-        services.write_file(&file, &img.bytes).ok().map(|_| file)
+        services.store_file(&file, &img.bytes).ok().map(|_| file)
     };
     let res = s.edit("Import Lottie", None, |proj, st| {
         let r = effectcraft_lottie::import(proj, &bytes, &stem, &dir, &mut store).map_err(|e| EngineError::Other(e.to_string()))?;

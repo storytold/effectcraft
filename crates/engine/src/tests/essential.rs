@@ -491,6 +491,46 @@ fn template_import_checks_the_combined_id_counter() {
     assert!(dir.join("Card Media").join("4").join("clip.png").is_file(), "the accepted import extracts the media");
 }
 
+/// Extracted media and rollback restores go through `Services::store_file`: on the web,
+/// `write_file` also offers the file as a download.
+#[test]
+fn template_import_stores_media_without_write_file() {
+    struct NoDownloads;
+    impl crate::Services for NoDownloads {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+        fn write_file(&self, path: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other(format!("{path} would be offered as a download")))
+        }
+        fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)
+        }
+    }
+    let dir = out_dir("ectemplate-store");
+    let (mut s, card, _solid, _ids) = card();
+    let path = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    s.execute("essential.exportTemplate", json!({"comp": card.0, "path": path})).unwrap();
+    let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&path).unwrap());
+    entries.push(("media/1/a.png".to_string(), b"new".to_vec()));
+    entries.push(("media/2/b.png".to_string(), b"data".to_vec()));
+    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+
+    let mut t = Session { services: std::sync::Arc::new(NoDownloads), ..Default::default() };
+    let a = dir.join("Card Media").join("1").join("a.png");
+    let b = dir.join("Card Media").join("2").join("b.png");
+    t.execute("essential.importTemplate", json!({"path": path})).unwrap();
+    assert_eq!(std::fs::read(&a).unwrap(), b"new");
+
+    // A folder where the second file goes fails the import after the first was overwritten.
+    std::fs::write(&a, b"old").unwrap();
+    std::fs::remove_file(&b).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let e = t.execute("essential.importTemplate", json!({"path": path})).unwrap_err().to_string();
+    assert!(!e.contains("rollback incomplete"), "{e}");
+    assert_eq!(std::fs::read(&a).unwrap(), b"old");
+}
+
 #[test]
 fn template_export_refuses_a_counter_past_the_limit() {
     use effectcraft_project::limits::MAX_NEXT_ID;

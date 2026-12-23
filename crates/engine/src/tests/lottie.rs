@@ -64,3 +64,29 @@ fn migration_tiny_lottie_rate_keeps_comp_and_layer_finite() {
     assert_eq!(c.duration, effectcraft_time::Tick::from_seconds_f64(1000.0));
     assert_eq!(c.layers[0].out_point, c.duration);
 }
+
+/// Embedded images go through `Services::store_file`: on the web, `write_file` also offers
+/// the file as a download.
+#[test]
+fn lottie_import_stores_embedded_images_without_write_file() {
+    struct NoDownloads;
+    impl crate::Services for NoDownloads {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+        fn write_file(&self, path: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other(format!("{path} would be offered as a download")))
+        }
+        fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)
+        }
+    }
+    let path = tmp("embedded.json");
+    let doc = json!({"v":"5.7.4","w":64,"h":64,"fr":30,"ip":0,"op":30,
+        "assets":[{"id":"pic","w":8,"h":8,"u":"","p":"data:image/png;base64,AQIDBA==","e":1}],
+        "layers":[{"ty":1,"ind":1,"sw":64,"sh":64,"sc":"#ffffff","ip":0,"op":30,"ks":{}}]});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut s = Session { services: std::sync::Arc::new(NoDownloads), ..Default::default() };
+    s.execute("file.importLottie", json!({"path": path})).unwrap();
+    assert_eq!(std::fs::read(tmp("embedded_pic.png")).unwrap(), [1, 2, 3, 4]);
+}

@@ -967,7 +967,8 @@ fn write_media(s: &Session, base: &std::path::Path, out: &std::path::Path, data:
         folders.extend(missing.into_iter().rev().filter(|d| d.is_dir()));
     }
     no_links(base, out)?;
-    s.services.write_file(&out.to_string_lossy(), data)
+    // Not `write_file`: on the web that also offers each file as a download.
+    s.services.store_file(&out.to_string_lossy(), data)
 }
 
 /// What a failed template import undoes (#2121): the files it created, the original bytes of
@@ -989,7 +990,7 @@ impl MediaUndo {
             }
         }
         for (f, b) in self.overwritten.iter().rev() {
-            if let Err(e) = s.services.write_file(&f.to_string_lossy(), b) {
+            if let Err(e) = s.services.store_file(&f.to_string_lossy(), b) {
                 failed.push(format!("could not restore {}: {e}", f.display()));
             }
         }
@@ -1095,7 +1096,7 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         if let Err(e) = write_media(s, &media_dir, &out, v, &mut undo.folders) {
             // The file that failed may be partly written.
             if let Some(b) = &original {
-                let _ = s.services.write_file(&out.to_string_lossy(), b);
+                let _ = s.services.store_file(&out.to_string_lossy(), b);
             } else if before.is_none() {
                 let _ = std::fs::remove_file(&out);
             }
