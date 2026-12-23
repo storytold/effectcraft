@@ -124,3 +124,20 @@ fn a_top_level_group_is_found_by_its_display_name() {
     let (effects, styles) = (json!(["ADBE Effect Parade", 5]), json!(["ADBE Layer Styles", 7]));
     assert_eq!(o.result, json!([effects, styles, effects, 1, null, "ADBE Position", null]));
 }
+
+/// An unused layer slot is a fallback for names the layer does not otherwise resolve.
+#[test]
+fn a_display_slot_does_not_shadow_a_nested_property() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("M", 200, 200, 1, 2, 30);
+        var l = c.layers.addSolid([1, 1, 1], "S", 200, 200, 1);
+        var control = l.Effects.addProperty("ADBE Slider Control");
+        control.name = "Data";
+        [l.property("Data").matchName, l.property("ADBE Data Group").propertyIndex]
+        "#,
+    );
+    assert_eq!(o.result, json!(["ADBE Slider Control", 12]));
+}
