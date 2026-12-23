@@ -1137,6 +1137,28 @@ fn layers_that_are_not_soloed_are_exported_hidden() {
 }
 
 #[test]
+fn a_visible_matte_stays_visible_when_its_only_user_exports_as_a_hidden_null() {
+    for kind in [FootageKind::Video, FootageKind::Still] {
+        let (mut p, cid) = setup();
+        let source = solid_layer(&mut p, cid, [1.0, 0.0, 0.0], 200, 120);
+        let matte = TrackMatte { layer: source.id, kind: MatteKind::Alpha };
+        push(&mut p, cid, source);
+        let footage = Footage { path: "/virtual/missing.png".into(), kind, width: 8, height: 8, has_video: true, ..Default::default() };
+        let item = p.add_item("clip", Label::Lavender, None, ItemKind::Footage(footage));
+        let c = comp(&p, cid);
+        let mut clip = build::layer(&mut p, &c, "clip", LayerSource::Footage { item }, (8, 8), None);
+        clip.track_matte = Some(matte);
+        push(&mut p, cid, clip);
+
+        let file = export_comp(&p, cid, &ExportOptions::default(), &no_read).unwrap().json;
+        let layers = &file["layers"];
+        assert_eq!(layers[1]["hd"], true);
+        assert!(layers[0]["td"].is_null() && layers[0]["hd"] != true, "{layers}");
+        assert!(layers[1]["tt"].is_null() && layers[1]["tp"].is_null(), "{layers}");
+    }
+}
+
+#[test]
 fn dotlottie_export_rejects_an_unrepresentable_entry_name() {
     let (p, cid) = setup();
     let res = export_comp(&p, cid, &ExportOptions::default(), &no_read).unwrap();

@@ -319,22 +319,29 @@ impl Doc<'_> {
 
     fn layers(&mut self, comp: &Comp) -> Vec<LottieLayer> {
         let solo = comp.any_solo();
-        // A hidden layer doesn't use its matte: one that only hidden layers use, and that is shown
-        // itself, is exported as the picture it is (Lottie never shows a matte).
-        let of = |shown_only: bool| -> BTreeSet<_> {
-            comp.layers.iter().filter(|l| !shown_only || !hides(l, solo)).filter_map(|l| l.track_matte.map(|m| m.layer)).collect()
-        };
-        let (all, used) = (of(false), of(true));
-        let mattes: BTreeSet<_> = comp.layers.iter().filter(|l| used.contains(&l.id) || (all.contains(&l.id) && hides(l, solo))).map(|l| l.id).collect();
-        let mut out = vec![];
-        for (idx, l) in comp.layers.iter().enumerate() {
-            out.push(self.layer(comp, idx, l, &mattes, solo));
+        // Conversion can hide a layer (for example, when a still cannot be read). Decide which
+        // mattes are in use only once we know what was actually exported.
+        let mut out: Vec<_> = comp.layers.iter().enumerate().map(|(idx, l)| self.layer(comp, idx, l, solo)).collect();
+        let mut all = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        for (l, o) in comp.layers.iter().zip(&out) {
+            if let Some(tm) = l.track_matte {
+                all.insert(tm.layer);
+                if o.hidden != Some(true) {
+                    used.insert(tm.layer);
+                }
+            }
+        }
+        // Lottie never shows a matte. A visible source used only by hidden layers stays a picture.
+        let mattes: BTreeSet<_> =
+            comp.layers.iter().zip(&out).filter(|(l, o)| used.contains(&l.id) || (all.contains(&l.id) && o.hidden == Some(true))).map(|(l, _)| l.id).collect();
+        for (idx, (l, o)) in comp.layers.iter().zip(&mut out).enumerate() {
+            self.track_matte(comp, idx, l, o, &mattes);
         }
         out
     }
 
-    fn layer(&mut self, comp: &Comp, idx: usize, l: &Layer, mattes: &BTreeSet<LayerId>, solo: bool) -> LottieLayer {
-        let is_matte = mattes.contains(&l.id);
+    fn layer(&mut self, comp: &Comp, idx: usize, l: &Layer, solo: bool) -> LottieLayer {
         let name = l.name.clone();
         let mut o = LottieLayer { index: Some(idx as i64 + 1), name: Some(name.clone()), ..Default::default() };
         let three = l.is_3d();
@@ -439,6 +446,22 @@ impl Doc<'_> {
         if !ef.is_empty() {
             o.effects = Some(ef);
         }
+        o.hidden = hidden.then_some(true);
+        if !l.markers.is_empty() {
+            self.ex.warn(format!("{name}: layer markers are not part of Lottie (composition markers are exported)"));
+        }
+        if l.props.sub(effectcraft_project::styles::GROUP).is_some_and(|g| g.groups().any(|s| s.enabled && s.match_id != effectcraft_project::styles::BLENDING))
+        {
+            self.ex.warn(format!("{name}: layer styles are not exported"));
+        }
+        if l.preserve_transparency {
+            self.ex.warn(format!("{name}: Preserve Underlying Transparency is not part of Lottie"));
+        }
+        o
+    }
+
+    fn track_matte(&mut self, comp: &Comp, idx: usize, l: &Layer, o: &mut LottieLayer, mattes: &BTreeSet<LayerId>) {
+        let name = &l.name;
         if let Some(tm) = l.track_matte
             && let Some(mi) = comp.index_of(tm.layer)
         {
@@ -452,25 +475,12 @@ impl Doc<'_> {
                 }
             }
         }
-        if is_matte {
+        if mattes.contains(&l.id) {
             o.is_matte = Some(1);
-            if !hidden {
+            if o.hidden.take() != Some(true) {
                 self.ex.warn(format!("{name}: visible track matte layer (Lottie always hides matte layers)"));
             }
-        } else if hidden {
-            o.hidden = Some(true);
         }
-        if !l.markers.is_empty() {
-            self.ex.warn(format!("{name}: layer markers are not part of Lottie (composition markers are exported)"));
-        }
-        if l.props.sub(effectcraft_project::styles::GROUP).is_some_and(|g| g.groups().any(|s| s.enabled && s.match_id != effectcraft_project::styles::BLENDING))
-        {
-            self.ex.warn(format!("{name}: layer styles are not exported"));
-        }
-        if l.preserve_transparency {
-            self.ex.warn(format!("{name}: Preserve Underlying Transparency is not part of Lottie"));
-        }
-        o
     }
 }
 
