@@ -1434,6 +1434,22 @@ fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, pre
     begin_vertex_drag(app, map, h, press, mods)
 }
 
+fn hand_drag(
+    app: &mut EffectcraftApp,
+    map: &ViewerMap,
+    press: Pos2,
+    mods: egui::Modifiers,
+    vertex_at_press: impl FnOnce() -> Option<VertexHit>,
+) -> Option<Gesture> {
+    // Space with Convert Vertex moves the path point under the press.
+    if app.ui.tool == Tool::PenConvert
+        && let Some(hit) = vertex_at_press()
+    {
+        return pen_vertex_drag(app, map, &hit, press, mods);
+    }
+    Some(Gesture::Pan { start_pan: app.ui.viewer.pan })
+}
+
 fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
@@ -1479,7 +1495,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let tool = if space_pan { Tool::Hand } else { app.ui.tool };
         let light_handle = tools::light_handle_at(&v.light_handles, press);
         let g = match tool {
-            Tool::Hand => Some(Gesture::Pan { start_pan: app.ui.viewer.pan }),
+            Tool::Hand => hand_drag(app, &map, press, mods, || vertex_at(press, false)),
             // Region of Interest armed: the drag draws it.
             _ if app.ui.viewer.roi_draw => Some(Gesture::Overlay(ov::Drag::Roi { start: map.to_comp(press), keep: [None, None] })),
             // A region of interest handle: resize it from the opposite corner / edge.

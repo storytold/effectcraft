@@ -1325,6 +1325,59 @@ fn shift_drag_keeps_a_mask_vertex_to_one_axis() {
     assert!(free[0] > shifted[0] && free[1] > shifted[1], "without Shift both axes move: {shifted:?} -> {free:?}");
 }
 
+#[test]
+fn convert_vertex_space_drag_moves_the_mask_point_instead_of_panning() {
+    let mut h = harness();
+    let plate = layer_id(&h, "Plate");
+    let mask = {
+        let s = &mut h.state_mut().session;
+        s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+        s.execute(
+            "mask.new",
+            json!({
+                "layer": plate, "vertices": [[100, 60], [500, 60], [500, 300], [100, 300]], "closed": true
+            }),
+        )
+        .unwrap()["mask"]
+            .as_u64()
+            .unwrap()
+    };
+    h.state_mut().ui.tool = Tool::PenConvert;
+    h.run_steps(2);
+    let before = mask_path(&h, "Plate");
+    let pan = h.state().ui.viewer.pan;
+    let from = rect(&h, &format!("viewer.mask.{mask}.vertex.0")).center();
+    let to = from + vec2(32.0, 16.0);
+    let button = egui::PointerButton::Primary;
+
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.input_mut().events.push(Event::PointerButton { pos: from, button, pressed: true, modifiers: Default::default() });
+    h.step();
+    space(&mut h, true, false);
+    for i in 1..=4 {
+        h.input_mut().events.push(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+        h.step();
+    }
+    h.input_mut().events.push(Event::PointerButton { pos: to, button, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    space(&mut h, false, false);
+
+    let after = mask_path(&h, "Plate");
+    assert!(after.vertices[0][0] > before.vertices[0][0] && after.vertices[0][1] > before.vertices[0][1], "the pressed point moved");
+    assert_eq!(after.vertices[1..], before.vertices[1..]);
+    assert_eq!(after.in_tangents, before.in_tangents);
+    assert_eq!(after.out_tangents, before.out_tangents);
+    assert_eq!(h.state().ui.viewer.pan, pan);
+    assert!(!h.state().playback.playing);
+
+    let background = screen(&h, [590.0, 330.0]);
+    space(&mut h, true, false);
+    drag(&mut h, background, background - vec2(32.0, 16.0));
+    space(&mut h, false, false);
+    assert_ne!(h.state().ui.viewer.pan, pan, "Space still pans away from a vertex");
+    assert_eq!(mask_path(&h, "Plate"), after);
+}
+
 /// #3229: a mask vertex Shift-dragged along x past another layer's corner a few pixels off the
 /// axis lines up with the corner's x and stays on the axis (it used to jump onto the corner).
 #[test]
