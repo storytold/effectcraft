@@ -139,6 +139,40 @@ fn null_video_switch() {
 }
 
 #[test]
+fn parenting_does_not_inherit_a_2d_parents_source_pixel_aspect() {
+    let mut s = comp_640x360();
+    let child = solid(&mut s, "#00ff00");
+    let parent = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 100, "height": 80, "pixelAspect": 2.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": parent, "path": "transform/position", "value": [420.0, 120.0]})).unwrap();
+    s.execute("prop.set", json!({"layer": parent, "path": "transform/rotation", "value": 30.0})).unwrap();
+    s.execute("prop.set", json!({"layer": child, "path": "transform/rotation", "value": 17.0})).unwrap();
+
+    let outline = |s: &Session| {
+        let cid = s.active_comp_id().unwrap();
+        let comp = s.active_comp().unwrap();
+        let layer = comp.layer(LayerId(child)).unwrap();
+        let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, Tick::ZERO);
+        let matrix = ctx.layer_to_comp(layer).0;
+        [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]].map(|[x, y]| matrix.apply(effectcraft_geom::vec2(x, y)))
+    };
+    let before = outline(&s);
+    let assert_outline = |s: &Session| {
+        for (want, actual) in before.into_iter().zip(outline(s)) {
+            assert!((want - actual).length() < 1e-6, "{actual:?} differs from {want:?}");
+        }
+    };
+
+    s.execute("layer.setParent", json!({"layers": [child], "parent": parent})).unwrap();
+    assert_outline(&s);
+    s.execute("layer.setParent", json!({"layers": [child], "parent": null})).unwrap();
+    assert_outline(&s);
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.clear", json!({"layers": [parent]})).unwrap();
+    assert!(layer(&s, child).parent.is_none());
+    assert_outline(&s);
+}
+
+#[test]
 fn transform_dialog_values_and_center_anchor() {
     let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
