@@ -1322,6 +1322,52 @@ fn presets_match_essential_controls_across_imports() {
     assert_eq!(result["skipped"], json!([]));
 }
 
+/// An Essential control name can look just like a saved match id.
+#[test]
+fn presets_distinguish_essential_ids_from_names_and_resolve_competing_entries() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Template"})).unwrap();
+    let mut controls = vec![];
+    for _ in 0..2 {
+        let solid = s.execute("layer.newSolid", json!({"width": 8, "height": 8})).unwrap()["layer"].clone();
+        let result = s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity", "name": "eg3"})).unwrap();
+        controls.push(result["controls"][0].as_u64().unwrap());
+    }
+    s.execute("comp.new", json!({"name": "Main"})).unwrap();
+    let target = s.execute("layer.addItem", json!({"item": "Template"})).unwrap()["layer"].clone();
+    let path = format!("essential/eg{}", controls[1]);
+    let entry = |path: &str, v| json!({"path": path, "value": KV::Scalar(v), "keys": [], "essentialControl": {"name": "eg3", "index": 1}});
+    let apply = |s: &mut Session, entries| {
+        s.execute("anim.applyPreset", json!({"preset": {"effectcraftAnimationPreset": 4, "properties": entries}, "layers": [target]})).unwrap()
+    };
+    let read = |s: &mut Session| s.execute("prop.get", json!({"layer": target, "path": path})).unwrap()["value"].clone();
+    apply(&mut s, vec![entry("essential/eg3", 22.0)]);
+    assert_eq!(read(&mut s), json!(22.0));
+    let other = entry("essential/eg5000", 36.0);
+    let exact = entry(&path, 54.0);
+    for entries in [vec![other.clone(), exact.clone()], vec![exact, other]] {
+        let result = apply(&mut s, entries);
+        assert_eq!(result["applied"], 1);
+        assert_eq!(result["skipped"], json!(["essential/eg5000"]));
+        assert_eq!(read(&mut s), json!(54.0));
+    }
+}
+
+#[test]
+fn presets_do_not_retarget_media_item_ids_by_control_name() {
+    let mut s = Session::default();
+    let item = s.execute("file.importPlaceholder", json!({})).unwrap()["item"].clone();
+    s.execute("comp.new", json!({"name": "Slot"})).unwrap();
+    let clip = s.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].clone();
+    s.execute("essential.addMedia", json!({"layer": clip, "name": "Footage"})).unwrap();
+    s.execute("comp.new", json!({"name": "Main"})).unwrap();
+    let target = s.execute("layer.addItem", json!({"item": "Slot"})).unwrap()["layer"].clone();
+    let entry = json!({"path": "essential/eg5000", "value": KV::Scalar(777.0), "keys": [], "essentialControl": {"name": "Footage", "index": 0}});
+    let preset = json!({"effectcraftAnimationPreset": 4, "properties": [entry]});
+    let result = s.execute("anim.applyPreset", json!({"preset": preset, "layers": [target]}));
+    assert!(result.unwrap_err().to_string().contains("nothing in this preset fits"));
+}
+
 /// #410: `effect.warning` reports what an OCIO effect can't render as asked (Effect Controls
 /// shows it under the effect's name): a transform of its custom config that passes colours
 /// through, a colour space the config lacks or a config it can't read; nothing for the

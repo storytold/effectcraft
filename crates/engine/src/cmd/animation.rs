@@ -92,28 +92,50 @@ fn earliest_key<'a>(groups: impl IntoIterator<Item = &'a PropGroup>) -> Option<T
 
 /// A fresh template import allocates new control ids. Keep the ordinary path for
 /// older readers and record the control's position among namesakes in display order.
-fn essential_namesakes(layer: &Layer, name: &str) -> Vec<Uid> {
-    let mut ids = Vec::new();
+fn essential_namesakes<'a>(layer: &'a Layer, name: &str) -> Vec<&'a Property> {
+    let mut properties = Vec::new();
     if let Some(group) = effectcraft_project::essential::group(layer) {
         group.walk("", &mut |_, p| {
             if p.name == name {
-                ids.push(p.uid);
+                properties.push(p);
             }
         });
     }
-    ids
+    properties
 }
 
-fn preset_path(layer: &Layer, path: &str, control: Option<&Value>) -> Option<String> {
-    let Some(control) = control.filter(|_| path.starts_with("essential/")) else {
-        return Some(resolve_effect_path(layer, path));
-    };
-    let name = control["name"].as_str()?;
-    if layer.props.prop(path).is_some_and(|p| p.name == name) {
-        return Some(path.to_owned());
+/// Resolve the Essential controls once per target layer. An exact id takes priority
+/// over a name fallback, and among equal matches the first entry wins.
+fn preset_paths<'a>(layer: &Layer, entries: impl Iterator<Item = (&'a str, Option<&'a Value>)>) -> Vec<Option<String>> {
+    let mut winners = BTreeMap::new();
+    let mut paths = vec![];
+    for (i, (path, control)) in entries.enumerate() {
+        let Some(control) = control.filter(|_| path.starts_with("essential/")) else {
+            paths.push(Some(path.to_owned()));
+            continue;
+        };
+        paths.push(None);
+        let Some(name) = control["name"].as_str() else { continue };
+        let candidates = essential_namesakes(layer, name);
+        // Property paths also accept display names, which can shadow a real match id.
+        let id = path.rsplit('/').next();
+        let exact = candidates.iter().find(|p| Some(p.match_id.as_str()) == id);
+        let index = control["index"].as_u64().and_then(|n| usize::try_from(n).ok());
+        let Some(pr) = exact.or_else(|| index.and_then(|n| candidates.get(n))) else { continue };
+        // A media replacement holds an item id local to the source project.
+        if matches!(pr.ui, ParamUi::Hidden) {
+            continue;
+        }
+        if let Some(&(previous, was_exact)) = winners.get(&pr.uid) {
+            if was_exact || exact.is_none() {
+                continue;
+            }
+            paths[previous] = None;
+        }
+        winners.insert(pr.uid, (i, exact.is_some()));
+        paths[i] = Some(format!("@{}", pr.uid));
     }
-    let index = usize::try_from(control["index"].as_u64()?).ok()?;
-    essential_namesakes(layer, name).get(index).map(|uid| format!("@{uid}"))
+    paths
 }
 
 fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -137,7 +159,11 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let (Some(pr), Some(mp)) = (l.props.find(uid), match_path_of(&l.props, uid)) else { continue };
         let version = cineon_gamma_version(&s.project, l, uid, Some(t), NESTING);
-        let index = if mp.starts_with("essential/") { essential_namesakes(l, &pr.name).iter().position(|id| *id == uid) } else { None };
+        let index = if mp.starts_with("essential/") && !matches!(pr.ui, ParamUi::Hidden) {
+            essential_namesakes(l, &pr.name).iter().position(|p| p.uid == uid)
+        } else {
+            None
+        };
         props.push((index, mp, pr.clone(), version));
     }
     if props.is_empty() && effects.is_empty() && animators.is_empty() {
@@ -268,17 +294,22 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let paths: Vec<_> = ids
+        .iter()
+        .map(|lid| comp.layer(*lid).map(|l| preset_paths(l, props.iter().map(|(path, _, _, control)| (path.as_str(), *control)))).unwrap_or_default())
+        .collect();
     // Per layer and property: the version of the Cineon Converter Gammas the property drives
     // through Essential Properties.
     let exposed: Vec<Vec<Option<f64>>> = ids
         .iter()
-        .map(|lid| {
-            let l = s.project.comp(cid).and_then(|c| c.layer(*lid));
-            props
+        .zip(&paths)
+        .map(|(lid, paths)| {
+            paths
                 .iter()
-                .map(|(path, _, _, control)| {
-                    let l = l?;
-                    let pr = l.props.prop(&preset_path(l, path, *control)?)?;
+                .map(|path| {
+                    let l = comp.layer(*lid)?;
+                    let pr = l.props.prop(&resolve_effect_path(l, path.as_deref()?))?;
                     cineon_gamma_version(&s.project, l, pr.uid, Some(s.time()), NESTING).and_then(|(v, direct)| (!direct).then_some(v))
                 })
                 .collect()
@@ -287,7 +318,6 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let saved_3d = props.iter().any(|(path, src, _, _)| path == "text/perChar3d" && src.value.as_bool());
     let t = s.time();
     // Effect bounds per layer size the point defaults of parameters added since the preset was saved.
-    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let sizes: BTreeMap<LayerId, [f64; 2]> =
         ids.iter().filter_map(|lid| comp.layer(*lid).map(|l| (*lid, effectcraft_render::effect_bounds(&s.project, comp, l).0))).collect();
     let mut applied = 0;
@@ -324,7 +354,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     applied += 1;
                 }
             }
-            for (pi, (path, src, version, control)) in props.iter().enumerate() {
+            for (pi, (path, src, version, _)) in props.iter().enumerate() {
                 // A Gamma of a Cineon Converter whose Version is keyframed is converted to that
                 // Version, and skipped when the keys hold more than one version or an expression
                 // sets the Version. A preset that holds the Version too sets it.
@@ -359,11 +389,11 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     _ => src,
                 };
-                let Some(resolved) = preset_path(l, path, *control) else {
+                let Some(resolved) = paths[li][pi].as_deref() else {
                     skipped.push(path.clone());
                     continue;
                 };
-                match l.props.prop_mut(&resolved) {
+                match l.props.prop_mut(&resolve_effect_path(l, resolved)) {
                     // A property that can't be animated takes the preset's first value alone.
                     Some(pr) if pr.static_only && std::mem::discriminant(&pr.value) == std::mem::discriminant(&src.value) => {
                         let first = src.keys.first().map(|k| &k.value).filter(|v| std::mem::discriminant(*v) == std::mem::discriminant(&src.value));
