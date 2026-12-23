@@ -81,7 +81,10 @@ pub(crate) fn probe(path: &str, bytes: &[u8]) -> Result<Option<Footage>> {
 /// The record of `psd` (the file at `path`) that `footage`'s layer `l` is; `note` says when only
 /// its place in the file is left to tell.
 fn psd_record(path: &str, psd: &effectcraft_psd::Psd, l: &effectcraft_project::SourceLayer, note: &mut Option<String>) -> usize {
-    let found = psd.find_layer(l.index as usize, &l.name);
+    let found = match &l.embedded {
+        Some(uuid) => psd.find_placed_layer(l.index as usize, &l.name, uuid),
+        None => psd.find_layer(l.index as usize, &l.name),
+    };
     if let Some(named) = found.unclear {
         let file = std::path::Path::new(path).file_name().map_or(path.into(), |n| n.to_string_lossy());
         let named = if named == 0 { "no layer".to_string() } else { format!("{named} layers") };
@@ -113,7 +116,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp, n
             };
             // A perspective quad or a warp: baked as placed.
             if l.placed
-                && let Some(so) = psd.layers.get(psd_record(path, &psd, l, note)).and_then(|pl| pl.smart_object.as_ref())
+                && let Some(so) = psd.layers.get(psd_record(path, &psd, l, note)).and_then(|pl| pl.smart_object.as_ref()).filter(|so| so.uuid == uuid)
             {
                 let bb = so.placed_bounds(px.width as f64, px.height as f64);
                 let k = footage.width as f64 / (bb[2] - bb[0]).max(1e-9);
@@ -266,6 +269,55 @@ mod tests {
         assert!(is_red(pixel(&item(0, "Red"))), "the layer moved");
         assert!(is_blue(pixel(&item(0, "Blue"))), "an item made since, with the index the first one has");
         assert!(is_blue(pixel(&item(1, "Blue"))));
+    }
+
+    /// The picture of a placed smart object is found by the file it shows, and so is its shape:
+    /// here the layer was renamed, and another one has its old name and place.
+    #[test]
+    fn a_placed_smart_object_keeps_its_shape_when_another_one_gets_its_name() {
+        use effectcraft_psd::Rect;
+        use effectcraft_psd::write::{WDoc, WLayer, smart_object_block, write};
+        use effectcraft_render::FootageSource;
+        let solid = |name: &str, rgba| WLayer::solid(name, Rect::new(0, 0, 20, 10), rgba);
+        let file = |rgba| {
+            let mut doc = WDoc::new(20, 10);
+            doc.layers = vec![solid("Fill", rgba)];
+            write(&doc)
+        };
+        let object = |name: &str, uuid: &str, quad| solid(name, [0.5; 4]).with_block(smart_object_block(uuid, quad, [20.0, 10.0]));
+        let narrow_right = [[0.0, 0.0], [20.0, 4.0], [20.0, 6.0], [0.0, 10.0]];
+        let narrow_left = [[0.0, 4.0], [20.0, 0.0], [20.0, 10.0], [0.0, 6.0]];
+        let mut doc = WDoc::new(20, 10);
+        doc.layers = vec![object("Logo", "red", narrow_right)];
+        doc.linked = [("red", [1.0, 0.0, 0.0, 1.0]), ("blue", [0.0, 0.0, 1.0, 1.0])].map(|(id, rgba)| (id.into(), "a.psd".into(), *b"8BPS", file(rgba))).into();
+        let (path, bytes) = ("layers.psd", write(&doc));
+        let item = |uuid: &str| {
+            let layer =
+                effectcraft_project::SourceLayer { name: "Logo".into(), layer_size: true, embedded: Some(uuid.into()), placed: true, ..Default::default() };
+            Footage { layer: Some(layer), ..probe(path, &bytes).unwrap().unwrap() }
+        };
+        let pool = crate::MediaPool::new();
+        // In the corners at the top: left, then right.
+        let corners = |uuid| {
+            let picture = pool.frame_at(&item(uuid), effectcraft_time::Tick::ZERO).unwrap();
+            [picture.get(1, 1), picture.get(18, 1)]
+        };
+        pool.add_bytes(path, bytes.clone().into());
+        let before = corners("red");
+        assert!(is_red(before[0]) && before[1][3] == 0.0, "{before:?}");
+
+        doc.layers = vec![object("Logo", "blue", narrow_left), object("Old logo", "red", narrow_right)];
+        pool.add_bytes(path, write(&doc).into());
+        assert_eq!(corners("red"), before);
+        let other = corners("blue");
+        assert!(is_blue(other[1]) && other[0][3] == 0.0, "an item made since, with the same name and index: {other:?}");
+
+        // Two layers place the file now, under other names: it isn't given the shape of a third one.
+        doc.layers = vec![object("Logo", "blue", narrow_left), object("Left", "red", narrow_right), object("Right", "red", narrow_left)];
+        pool.add_bytes(path, write(&doc).into());
+        assert!(corners("red").into_iter().all(is_red));
+        assert_eq!(corners("blue"), other);
+        assert!(pool.notice(&item("red")).is_some() && pool.notice(&item("blue")).is_none());
     }
 
     /// From the disk cache of another session it would be shown without the notice.

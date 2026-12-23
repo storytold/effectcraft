@@ -46,9 +46,9 @@ fn colour_bars(w: u32, h: u32) -> Image {
 struct Key {
     path: Arc<str>,
     frame: i64,
-    /// A layered still's layer name: in a PSD file edited since, items with one layer index
-    /// can show different layers ([`effectcraft_psd::Psd::find_layer`]).
-    layer: Option<Arc<str>>,
+    /// A layered still's layer name, and a smart object's file: in a PSD file edited since, items
+    /// with one layer index can show different layers ([`effectcraft_psd::Psd::find_layer`]).
+    layer: Option<(Arc<str>, Option<Arc<str>>)>,
     /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–4: sRGB, as
     /// stored, a 2.4 power curve, or an HLG or PQ picture's signal with either curve for other
     /// float footage), a placed PDF / Illustrator page's framing (bit 5,
@@ -326,11 +326,11 @@ impl VectorSelection {
     }
 }
 
-/// A layer of a layered still: its file, index and name.
-type LayerKey = (Arc<str>, u32, String);
+/// A layer of a layered still: its file, index, name and smart object file.
+type LayerKey = (Arc<str>, u32, String, Option<String>);
 
 fn layer_key(f: &Footage) -> Option<LayerKey> {
-    f.layer.as_ref().map(|l| (f.path.as_str().into(), l.index, l.name.clone()))
+    f.layer.as_ref().map(|l| (f.path.as_str().into(), l.index, l.name.clone(), l.embedded.clone()))
 }
 
 #[derive(Default)]
@@ -1807,8 +1807,8 @@ impl Inner {
             FootageKind::Still if footage.layer.is_some() || footage.page != 0 => {
                 let l = footage.layer.as_ref().map_or(0, |l| 1 + l.index as i64 * 2 + l.layer_size as i64 + if l.embedded.is_some() { 1 << 40 } else { 0 })
                     + ((footage.page as i64) << 42);
-                let name = footage.layer.as_ref().map(|l| l.name.as_str().into());
-                Loc { key: Key { layer: name, ..key(&footage.path, l) }, media_t: None, float }
+                let layer = footage.layer.as_ref().map(|l| (l.name.as_str().into(), l.embedded.as_deref().map(Into::into)));
+                Loc { key: Key { layer, ..key(&footage.path, l) }, media_t: None, float }
             }
             FootageKind::Still | FootageKind::Sequence | FootageKind::Model | FootageKind::Data => Loc { key: key(&footage.path, 0), media_t: None, float },
             FootageKind::Video | FootageKind::Audio => {

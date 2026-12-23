@@ -289,8 +289,25 @@ impl Psd {
     pub fn find_layer(&self, index: usize, name: &str) -> FoundLayer {
         // Items are made of layers: a group becomes a composition, and is often named like the
         // layer in it; the divider that closes it is no layer at all.
-        let at = self.layers.get(index).filter(|l| l.section == Section::Layer);
-        let layers = || self.layers.iter().filter(|l| l.section == Section::Layer);
+        self.find_among(index, name, |l| l.section == Section::Layer)
+    }
+
+    /// [`Self::find_layer`] for an item that shows the smart object file `uuid`: a layer that
+    /// places another file can't be the one, and the only layer that places this one is, whatever
+    /// it is called now.
+    pub fn find_placed_layer(&self, index: usize, name: &str, uuid: &str) -> FoundLayer {
+        let places_it = |l: &Layer| l.smart_object.as_ref().is_some_and(|so| so.uuid == uuid);
+        let mut layers = self.layers.iter().filter(|l| places_it(l));
+        match (layers.next(), layers.next()) {
+            (Some(only), None) => FoundLayer { index: only.index, unclear: None },
+            (None, _) => self.find_layer(index, name),
+            _ => self.find_among(index, name, places_it),
+        }
+    }
+
+    fn find_among(&self, index: usize, name: &str, can_be: impl Fn(&Layer) -> bool) -> FoundLayer {
+        let at = self.layers.get(index).filter(|l| can_be(l));
+        let layers = || self.layers.iter().filter(|l| can_be(l));
         // (what has the whole name comes before what the name can be the start of)
         let whole = layers().any(|l| l.name == name);
         let has_name = |l: &Layer| if whole { l.name == name } else { is_cut_name(&l.name, name) };

@@ -146,6 +146,25 @@ fn a_stored_layer_is_found_by_its_name_or_said_to_be_unclear() {
     assert_eq!(find(0, "</Layer group>"), (0, Some(0)), "a group's divider is no layer");
 }
 
+/// An item made of a smart object also stores which file it shows. That says more than a name.
+#[test]
+fn a_smart_object_is_found_by_the_file_it_shows() {
+    let object = |name: &str, uuid: &str| {
+        let quad = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        WLayer::solid(name, Rect::new(0, 0, 4, 4), [1.0; 4]).with_block(smart_object_block(uuid, quad, [4.0, 4.0]))
+    };
+    let find = |layers: &[(&str, &str)], index| {
+        let mut d = WDoc::new(16, 16);
+        d.layers = layers.iter().map(|(name, uuid)| object(name, uuid)).collect();
+        let f = Psd::parse(write(&d)).unwrap().find_placed_layer(index, "Logo", "its file");
+        (f.index, f.unclear)
+    };
+    assert_eq!(find(&[("Logo", "another"), ("Old logo", "its file")], 0), (1, None), "renamed, and another one has its name");
+    assert_eq!(find(&[("Logo", "another"), ("Left", "its file"), ("Logo", "its file")], 0), (2, None), "one of two that show the file");
+    assert_eq!(find(&[("Logo", "another"), ("Left", "its file"), ("Right", "its file")], 1), (1, Some(0)));
+    assert_eq!(find(&[("Sky", "another"), ("Logo", "another")], 0), (1, None), "none shows the file any more");
+}
+
 /// An item can have its layer's name spelled another way than the file reads here: a placeholder
 /// for none, cut to the length of a field, or a legacy name in another encoding. In a file nobody
 /// edited its index is right, and nothing is unclear.
