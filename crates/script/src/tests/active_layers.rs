@@ -72,11 +72,15 @@ fn a_nested_comp_without_sound_is_not_audio_active() {
         &mut session(),
         &format!(
             r#"{LAYERS} var silent = c.layers.add(app.project.items.addComp("Silent", 100, 100, 1, 2, 25)), before = silent.audioActive;
+            // As in the mixer, Solo on a silent nested comp still mutes the others.
+            silent.solo = true;
+            var soloed = [silent.audioActive].concat(audio());
+            silent.solo = false;
             silent.Effects.addProperty("Tone");
-            [before, silent.active, silent.audioActive]"#
+            [before, soloed, silent.active, silent.audioActive]"#
         ),
     );
-    assert_eq!(o.result, json!([false, true, true]));
+    assert_eq!(o.result, json!([false, [false, false, false, false, false], true, true]));
 }
 
 #[test]

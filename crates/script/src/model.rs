@@ -405,7 +405,7 @@ fn layer_active(s: &Session, a: &J) -> R {
     let audible = |l: &Layer| effectcraft_render::audio::audible(&s.project, l);
     let hidden = l.source.is_av() && c.any_solo() && !l.switches.solo;
     let muted = !l.switches.solo && c.layers.iter().any(|x| x.switches.solo && audible(x));
-    // The mixer plays every nested comp, silent or not.
+    // The mixer plays every nested comp: a silent one is not heard, but soloed it still mutes the others.
     let silent = matches!(l.source, LayerSource::Comp { item } if !effectcraft_render::audio::generates(l) && !effectcraft_render::audio::comp_has_audio(&s.project, item));
     let inside = l.is_active_at(t);
     Ok(json!({"video": inside && l.switches.video && !hidden, "audio": inside && audible(l) && !silent && !muted}))
