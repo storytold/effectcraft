@@ -981,3 +981,24 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     assert!((c - vec3(50.0, 25.0, 10.0)).length() < 1e-12);
     assert!(super::camera::bounds_center(&[]).is_none());
 }
+
+/// A motion-blurred 3D layer that leaves the frame during the shutter: each sub-sample keeps its
+/// share of the requested count, so the one sub-sample that sees a pixel doesn't take the weight
+/// of the sub-samples that fell outside the frame.
+#[test]
+fn a_blurred_plane_leaving_the_frame_keeps_each_samples_share() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid3(&mut p, &comp, [1.0; 3], 10, 10, [100.0, 50.0, 0.0]);
+    l.switches.motion_blur = true;
+    // Over the shutter at frame ¼ (frames 0 to ½) the solid sweeps x 100 → 1600: the first
+    // sub-sample is at x 100, the second at the right edge, the rest beyond it.
+    l.props.prop_mut("transform/position").unwrap().keys = vec![
+        effectcraft_keyframe::Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
+        effectcraft_keyframe::Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([3100.0, 50.0, 0.0])),
+    ];
+    push(&mut p, cid, l);
+    let samples = comp.motion_blur_samples as f32;
+    let img = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() }).comp_frame(cid, Tick::from_seconds_f64(0.25 / 30.0));
+    let a = img.get(100, 50)[3];
+    assert!(a > 0.0 && a < 2.0 / samples, "one of {samples} sub-samples covers the pixel: alpha {a}");
+}

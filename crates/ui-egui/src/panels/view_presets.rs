@@ -1,14 +1,14 @@
-//! 3D view presets in the interface: the viewer's 3D View menu (the built-in views, the user's
+//! 3D view presets in the interface: the viewer's 3D View menu (the comp's views, the user's
 //! presets, Save Current View as Preset…, Update Preset), the name dialog of Save Current View as
 //! Preset, and Settings ▸ 3D ▸ View Presets, where a preset is renamed or deleted. Everything runs
 //! the `view.*Preset` commands.
 //!
-//! Automation ids: `viewer.view3dItem.{n}` (the built-in views, in `View3D::ALL` order),
+//! Automation ids: `viewer.view3dItem.{n}` (the comp's views, in `view_choices` order),
 //! `viewer.view3dItem.preset{id}`, `.savePreset`, `.updatePreset`;
 //! `dialog.savePreset.name` / `.ok` / `.cancel`; `settings.3d.viewPresets.{id}.name` / `.delete`.
 
-use effectcraft_engine::project::ItemId;
-use effectcraft_engine::render::three_d::View3D;
+use effectcraft_engine::project::{Comp, ItemId};
+use effectcraft_engine::render::three_d::{View3D, ViewChoice, Views3D, view_choices};
 use egui::{Color32, Rect, RichText, vec2};
 use serde_json::json;
 
@@ -34,22 +34,25 @@ pub(crate) fn view_name(app: &EffectcraftApp, cid: Option<ItemId>, v: View3D) ->
 /// One row of the 3D View menu.
 #[derive(Clone)]
 enum Row {
-    Builtin(usize, View3D),
+    /// A row of [`view_choices`]: Active Camera, a camera layer or a built-in view.
+    Choice(usize, ViewChoice),
     Preset(u32, String),
     Save,
     Update(String),
     Separator,
 }
 
-/// The viewer's 3D View menu, open above `anchor`: the built-in views, the user's presets, then
-/// Save Current View as Preset… and, while the shown preset was moved, Update Preset.
-pub(crate) fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, cid: Option<ItemId>, cur: View3D) {
+/// The viewer's 3D View menu, open above `anchor`: Active Camera, the comp's camera layers and
+/// the other views, the user's presets, then Save Current View as Preset… and, while the shown
+/// preset was moved, Update Preset.
+pub(crate) fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, views: &Views3D, comp: &Comp) {
     let pid = egui::Id::unique(id);
     if !widgets::popup_is_open(ui, pid) {
         return;
     }
-    let changed = cid.and_then(|c| app.session.state.views3d.get(&c)).is_some_and(|vs| vs.is_changed(cur));
-    let mut rows: Vec<Row> = View3D::ALL.iter().enumerate().map(|(i, v)| Row::Builtin(i, *v)).collect();
+    let cur = views.current;
+    let changed = views.is_changed(cur);
+    let mut rows: Vec<Row> = view_choices(comp).into_iter().enumerate().map(|(i, c)| Row::Choice(i, c)).collect();
     let presets: Vec<Row> = app.session.prefs.view_presets.iter().map(|p| Row::Preset(p.id, p.name.clone())).collect();
     if !presets.is_empty() {
         rows.push(Row::Separator);
@@ -61,18 +64,18 @@ pub(crate) fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, a
         rows.push(Row::Update(view_name(app, None, cur)));
     }
     let seps = rows.iter().filter(|r| matches!(r, Row::Separator)).count();
-    let h = rows.iter().map(|r| if matches!(r, Row::Separator) { 9.0 } else { 21.0 }).sum::<f32>() + 14.0;
-    let chosen = widgets::popup_list(ui, pid, anchor.left_top() - vec2(0.0, h + 4.0), anchor, rows.len() - seps, seps, |ui| {
+    let chosen = widgets::popup_list_above(ui, pid, anchor, rows.len() - seps, seps, |ui| {
         ui.set_min_width(170.0);
         let mut chosen = None;
         for row in &rows {
-            // Built-in names are looked up in the catalog; a preset's name is the user's own text.
+            // Built-in names are looked up in the catalog; a camera's and a preset's name are the
+            // user's own text.
             let (text, auto, on) = match row {
                 Row::Separator => {
                     ui.separator();
                     continue;
                 }
-                Row::Builtin(i, v) => (super::viewer::view3d_label(*v).to_string(), i.to_string(), *v == cur),
+                Row::Choice(i, c) => (super::viewer::choice_label(c), i.to_string(), views.is_chosen(comp, views.active(), c)),
                 Row::Preset(id, name) => (name.clone(), format!("preset{id}"), cur == View3D::Preset(*id)),
                 Row::Save => (tr("Save Current View as Preset…").to_string(), "savePreset".to_string(), false),
                 Row::Update(name) => (tr_args("Update Preset “{}”", &[name]), "updatePreset".to_string(), false),
@@ -87,7 +90,13 @@ pub(crate) fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, a
     });
     let result = match chosen {
         None | Some(Row::Separator) => return,
-        Some(Row::Builtin(_, v)) => app.session.execute("view.set3DView", json!({"view": v.id()})),
+        Some(Row::Choice(_, c)) => {
+            let mut params = json!({"view": c.view.id()});
+            if let Some((layer, _)) = &c.camera {
+                params["layer"] = json!(layer.0);
+            }
+            app.session.execute("view.set3DView", params)
+        }
         Some(Row::Preset(id, _)) => app.session.execute("view.applyPreset", json!({"id": id})),
         Some(Row::Update(_)) => app.session.execute("view.updatePreset", json!({})),
         Some(Row::Save) => {

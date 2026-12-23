@@ -193,6 +193,24 @@ fn saving_the_active_camera_view_stores_what_the_camera_sees() {
     assert!((c.zoom - seen["zoom"].as_f64().unwrap()).abs() < 1e-6 && c.ortho == seen["ortho"].as_bool().unwrap());
 }
 
+/// With a camera picked by name for the view, that camera is what the view shows, so it is what
+/// gets saved, not the comp's topmost camera.
+#[test]
+fn saving_a_view_through_a_picked_camera_stores_that_camera() {
+    let mut s = session(640, 360);
+    let new_camera =
+        |s: &mut Session, x: f64| s.execute("layer.newCamera", json!({"position": [x, 50.0, -600.0], "poi": [320.0, 180.0, 0.0]})).unwrap()["layer"].clone();
+    let picked = new_camera(&mut s, 100.0);
+    new_camera(&mut s, 500.0);
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": picked})).unwrap();
+    let seen = s.execute("view.get3D", json!({})).unwrap()["camera"].clone();
+    assert!((seen["eye"][0].as_f64().unwrap() - 100.0).abs() < 1e-6, "the view looks through the picked camera: {seen}");
+    let id = save(&mut s, "Picked");
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    let c = shown(&s);
+    assert!((c.eye.x - 100.0).abs() < 1e-6, "eye {:?} vs {seen}", c.eye);
+}
+
 /// A preset saved from a camera rolled a quarter turn shows the picture rolled, and the pan tool
 /// still moves that picture the way the pointer goes: a horizontal drag moves it sideways on
 /// screen, Pan Under Cursor and the plain pan alike.

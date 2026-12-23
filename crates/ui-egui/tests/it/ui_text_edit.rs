@@ -8,6 +8,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn app() -> EffectcraftApp {
@@ -432,6 +433,296 @@ fn type_tool_drag_makes_paragraph_text_with_box_handles() {
     assert!(h.state().session.state.text_edit.is_some(), "still editing after resizing");
 }
 
+/// #4323: with the Type tool active, right-clicking text opens the text menu, not the layer menu.
+/// Convert to Point Text takes a paragraph box away and Convert to Paragraph Text puts the text in
+/// a box again, both without moving the text; the Horizontal / Vertical radios set the direction.
+#[test]
+fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion() {
+    use egui::accesskit::Role;
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    // Paragraph text, as a drag with the Type tool makes it.
+    let lid = s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "box": [20, 150, 600, 120]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let at = comp.min + egui::vec2(330.0, 180.0) * (comp.width() / 640.0);
+    let right_click = |h: &mut Harness<'_, EffectcraftApp>| {
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerMoved(at));
+            h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+    };
+    let doc = |h: &Harness<'_, EffectcraftApp>| layer_doc(&h.state().session, LayerId(lid)).unwrap();
+    // The first line's start relative to the anchor point: where the text sits on the comp, as the position does not change.
+    let first_line = |h: &Harness<'_, EffectcraftApp>| {
+        let line = effectcraft_engine::text::layout_doc(&doc(h)).line_boxes[0];
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(lid)).unwrap();
+        let anchor = layer.props.prop("transform/anchor").unwrap().value_at(layer.layer_time(h.state().session.time())).as_vec3();
+        (line[0] - anchor[0], line[1] - anchor[1])
+    };
+
+    // Away from the Timeline, so the reveal below has to bring it up.
+    h.state_mut().ui.focused = PanelKind::Project;
+    right_click(&mut h);
+    for label in [
+        "Edit Text...",
+        "Paste Text Formatting Only",
+        "Create Shapes from Text",
+        "Create Masks from Text",
+        "Animate Text",
+        "Add Text Selector",
+        "Remove All Text Animators",
+        "Convert to Point Text",
+        "Show Text Panels",
+        "Reveal Source Text In Timeline",
+    ] {
+        // The entries from the menu bar's tree start with their check-mark gutter, so match on the text.
+        assert!(h.query_by_label_contains(label).is_some(), "the text menu offers {label}");
+    }
+    assert!(h.query_by_label_contains("Copy Frame to Clipboard").is_none(), "not the layer menu");
+    assert!(h.query_by_role_and_label(Role::RadioButton, "Horizontal").is_some(), "Horizontal and Vertical are radios");
+
+    // Reveal Source Text In Timeline twirls the layer open on its Source Text and brings the
+    // Timeline up, and a second choice keeps it shown.
+    h.get_by_label("Reveal Source Text In Timeline").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.focused, PanelKind::Timeline, "the Timeline comes up");
+    right_click(&mut h);
+    h.get_by_label("Reveal Source Text In Timeline").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.timeline.layer_reveal.get(&lid), Some(&vec!["sourceText".to_string()]), "the Timeline reveals Source Text");
+    right_click(&mut h);
+
+    // A keyed Anchor Point: the conversion moves every key by the same change, so the animation keeps its shape.
+    let anchor_keys = |h: &Harness<'_, EffectcraftApp>| -> Vec<[f64; 3]> {
+        let comp = h.state().session.active_comp().unwrap();
+        comp.layer(LayerId(lid)).unwrap().props.prop("transform/anchor").unwrap().keys.iter().map(|k| k.value.as_vec3()).collect()
+    };
+    h.state_mut().session.execute("prop.toggleAnimation", json!({"layer": lid, "path": "transform/anchor", "value": true})).unwrap();
+    let a0 = anchor_keys(&h)[0];
+    h.state_mut()
+        .session
+        .execute("prop.set", json!({"layer": lid, "path": "transform/anchor", "value": [a0[0] + 40.0, a0[1] + 10.0, 0.0], "time": 1.0}))
+        .unwrap();
+    let keys_before = anchor_keys(&h);
+    assert_eq!(keys_before.len(), 2, "the anchor has two keys");
+
+    // The box goes, the text stays where it was.
+    let before = first_line(&h);
+    h.get_by_label("Convert to Point Text").click();
+    h.run_steps(3);
+    let after = first_line(&h);
+    let keys_after = anchor_keys(&h);
+    assert_eq!(keys_after.len(), 2, "no key was added or lost");
+    let shift = [keys_after[0][0] - keys_before[0][0], keys_after[0][1] - keys_before[0][1]];
+    assert!(shift[0].abs() > 0.5 || shift[1].abs() > 0.5, "the first key moved: {keys_before:?} -> {keys_after:?}");
+    assert!(
+        (keys_after[1][0] - keys_before[1][0] - shift[0]).abs() < 1e-6 && (keys_after[1][1] - keys_before[1][1] - shift[1]).abs() < 1e-6,
+        "every anchor key moves by the same change: {keys_before:?} -> {keys_after:?}"
+    );
+    assert!(doc(&h).box_size.is_none(), "the text is point text now");
+    assert!((after.0 - before.0).abs() < 2.0 && (after.1 - before.1).abs() < 2.0, "the first line stays put: {before:?} -> {after:?}");
+
+    // ... and a box comes back around the lines without wrapping them or moving them.
+    right_click(&mut h);
+    h.get_by_label("Convert to Paragraph Text").click();
+    h.run_steps(3);
+    let again = first_line(&h);
+    assert!(doc(&h).box_size.is_some(), "the text is paragraph text again");
+    assert_eq!(effectcraft_engine::text::layout_doc(&doc(&h)).lines, 1, "the box is wide enough for the line");
+    assert!((again.0 - before.0).abs() < 2.0 && (again.1 - before.1).abs() < 2.0, "the first line stays put: {before:?} -> {again:?}");
+
+    right_click(&mut h);
+    h.get_by_role_and_label(Role::RadioButton, "Vertical").click();
+    h.run_steps(3);
+    assert!(doc(&h).vertical, "the Vertical radio sets vertical text");
+}
+
+/// #4323: the text menu's label follows the first selected text layer, but its conversion is
+/// enabled when any of them converts: an empty point text layer first does not block boxing the
+/// point text next to it, and stays point text itself.
+#[test]
+fn type_tool_menu_converts_when_any_selected_layer_can() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let empty = s.execute("layer.newText", json!({"text": ""})).unwrap()["layer"].as_u64().unwrap();
+    let full =
+        s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [empty, full]})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    // On the point text's first word: it is selected already, so the selection stays as it is.
+    let comp = rect(&h, "viewer.comp");
+    let at = comp.min + egui::vec2(180.0, 175.0) * (comp.width() / 640.0);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerMoved(at));
+        h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    h.get_by_label("Convert to Paragraph Text").click();
+    h.run_steps(3);
+    let doc = |h: &Harness<'_, EffectcraftApp>, id: u64| layer_doc(&h.state().session, LayerId(id)).unwrap();
+    assert!(doc(&h, full).box_size.is_some(), "the point text with text becomes paragraph text");
+    assert!(doc(&h, empty).box_size.is_none(), "the empty one stays point text");
+}
+
+fn secondary_click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerMoved(at));
+        h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+/// #4323: converting paragraph text to point text with a keyed Anchor Point and several selected
+/// keys (the current time on a later one) moves every key by the same change, once, and a key off
+/// the frame grid stays where it is instead of getting a second key beside it.
+#[test]
+fn type_tool_convert_to_point_moves_each_selected_anchor_key_once_off_grid_too() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "box": [20, 150, 600, 120]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": lid, "path": "transform/anchor", "value": true})).unwrap();
+    let a0 = s.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.prop("transform/anchor").unwrap().keys[0].value.as_vec3();
+    for (t, d) in [(1.0, 10.0), (1.5, 20.0)] {
+        s.execute("prop.addKey", json!({"layer": lid, "path": "transform/anchor", "time": t, "value": [a0[0] + d, a0[1] + d / 2.0, a0[2]]})).unwrap();
+    }
+    // The last key sits a few ticks off the frame grid, as Quick Offset leaves keys.
+    let cid = s.active_comp_id().unwrap();
+    let off_grid = {
+        let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(lid)).unwrap();
+        let key = layer.props.prop_mut("transform/anchor").unwrap().keys.last_mut().unwrap();
+        key.time.0 += 1000;
+        key.time
+    };
+    s.execute("keys.selectAll", json!({"layers": [lid]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    assert!(s.state.selected_keys.len() > 1, "several keys are selected");
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    secondary_click(&mut h, comp.min + egui::vec2(330.0, 180.0) * (comp.width() / 640.0));
+    let keys = |h: &Harness<'_, EffectcraftApp>| -> Vec<(effectcraft_engine::time::Tick, [f64; 3])> {
+        let comp = h.state().session.active_comp().unwrap();
+        comp.layer(LayerId(lid)).unwrap().props.prop("transform/anchor").unwrap().keys.iter().map(|k| (k.time, k.value.as_vec3())).collect()
+    };
+    let before = keys(&h);
+    h.get_by_label("Convert to Point Text").click();
+    h.run_steps(3);
+    let after = keys(&h);
+    assert_eq!(after.len(), 3, "no key was added: {after:?}");
+    assert_eq!(after.iter().map(|k| k.0).collect::<Vec<_>>(), before.iter().map(|k| k.0).collect::<Vec<_>>(), "the keys stay at their times");
+    assert_eq!(after[2].0, off_grid);
+    let shift = |i: usize| [after[i].1[0] - before[i].1[0], after[i].1[1] - before[i].1[1]];
+    let first = shift(0);
+    assert!(first[0].abs() > 0.5 || first[1].abs() > 0.5, "the keys moved: {before:?} -> {after:?}");
+    for i in 1..3 {
+        assert!(
+            (shift(i)[0] - first[0]).abs() < 1e-6 && (shift(i)[1] - first[1]).abs() < 1e-6,
+            "every key moves by the same change, once: {before:?} -> {after:?}"
+        );
+    }
+}
+
+/// #4323: Source Text keyed means the conversion (which edits the value at the current time only)
+/// would leave its other keys' boxes behind while the Anchor Point moves, so the entry is off.
+#[test]
+fn type_tool_convert_to_point_is_off_for_keyed_source_text() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "box": [20, 150, 600, 120]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": lid, "path": "text/sourceText", "value": true})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    s.execute("layer.setText", json!({"layer": lid, "size": 40})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    secondary_click(&mut h, comp.min + egui::vec2(330.0, 180.0) * (comp.width() / 640.0));
+    let node = h.get_by_label("Convert to Point Text");
+    assert!(node.accesskit_node().is_disabled(), "converting keyed Source Text is not offered");
+    node.click();
+    h.run_steps(3);
+    assert!(layer_doc(&h.state().session, LayerId(lid)).unwrap().box_size.is_some(), "the text keeps its box");
+}
+
+/// #4323: with a paragraph layer whose Source Text is keyed selected next to one that is not, the
+/// conversion converts the second and says the first stays paragraph text.
+#[test]
+fn type_tool_convert_to_point_reports_the_keyed_source_text_layers_it_skips() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let keyed = s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "box": [20, 150, 600, 120]})).unwrap()["layer"].as_u64().unwrap();
+    let plain = s.execute("layer.newText", json!({"text": "gamma", "size": 40, "box": [20, 10, 600, 60]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": keyed, "path": "text/sourceText", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [keyed, plain]})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    secondary_click(&mut h, comp.min + egui::vec2(330.0, 180.0) * (comp.width() / 640.0));
+    h.state_mut().ui.status.clear();
+    h.get_by_label("Convert to Point Text").click();
+    h.run_steps(3);
+    assert!(layer_doc(&h.state().session, LayerId(plain)).unwrap().box_size.is_none(), "the plain layer converts");
+    assert!(layer_doc(&h.state().session, LayerId(keyed)).unwrap().box_size.is_some(), "the keyed one stays paragraph text");
+    assert!(h.state().ui.status.contains("paragraph text"), "the skipped layer is reported: {:?}", h.state().ui.status);
+}
+
+/// #4323: with text layers A and B selected (A first), right-clicking B makes B the menu's layer:
+/// its conversion label, and Edit Text... edits B.
+#[test]
+fn type_tool_menu_follows_the_right_clicked_layer() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let a = s.execute("layer.newText", json!({"text": "top", "size": 40, "box": [20, 10, 600, 60]})).unwrap()["layer"].as_u64().unwrap();
+    let b =
+        s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    secondary_click(&mut h, comp.min + egui::vec2(180.0, 175.0) * (comp.width() / 640.0));
+    assert!(h.query_by_label_contains("Convert to Paragraph Text").is_some(), "the label follows B, the point text, not A");
+    h.get_by_label_contains("Edit Text...").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.state.text_edit.as_ref().map(|e| e.layer.0), Some(b), "Edit Text... edits the right-clicked layer");
+}
+
+/// #4323: Reveal Source Text In Timeline ends an open text edit, as a click in the Timeline does,
+/// and refuses layer ids that are not integers instead of doing nothing.
+#[test]
+fn reveal_source_text_ends_the_text_edit_and_checks_layer_ids() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "alpha beta"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("text.edit", json!({"layer": lid})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let err = effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.sourceText", json!({"layers": ["Text"]})).unwrap_err();
+    assert!(err.contains("integer"), "{err}");
+    assert!(!h.state().ui.timeline.layer_reveal.contains_key(&lid), "a refused reveal shows nothing");
+    assert!(h.state().session.state.text_edit.is_some(), "a refused reveal leaves the edit alone");
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.sourceText", json!({"layers": [lid]})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().session.state.text_edit.is_none(), "the Timeline takes over from the text edit");
+    assert_eq!(h.state().ui.focused, PanelKind::Timeline);
+}
+
+/// #866: Layer ▸ New ▸ Text (menu or its shortcut) puts an insertion point in the comp, as After
+/// Effects does, so typed keys reach Source Text (and the layer name follows) instead of running
+/// shortcuts while the layer keeps the placeholder "Text".
 #[test]
 fn layer_new_text_starts_typing_into_source_text() {
     let mut s = Session::default();
@@ -549,6 +840,109 @@ fn type_tool_selected_text_preference_skips_ineligible_layers_and_falls_back_to_
         click(&mut h, p, Modifiers::NONE);
         assert_eq!(edited(&h).0, topmost, "{exclusion} selected text must not override the eligible hit");
     }
+}
+
+/// "ABCDEF" run down a vertical mask path at comp x = 320, away from where its line sits without
+/// the path (comp x 0 to 150, around y = 100): the harness with the Type tool, the layer, and the
+/// screen centre of each drawn character.
+fn text_on_a_path() -> (Harness<'static, EffectcraftApp>, u64, Vec<Pos2>) {
+    use effectcraft_engine::render::EvalCtx;
+    use effectcraft_engine::text::kurbo::Shape;
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "ABCDEF", "size": 40, "position": [0, 100], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    s.execute("mask.new", json!({"layer": lid, "vertices": [[320, -80], [320, 240]], "closed": false})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/path", "value": 1})).unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    let ctx = EvalCtx::new(&s.project, cid, comp, effectcraft_engine::time::Tick::ZERO);
+    let glyphs = effectcraft_engine::render::text::glyph_paths(&ctx, comp.layer(LayerId(lid)).unwrap());
+    let centres: Vec<[f64; 2]> = glyphs.iter().map(|g| g.0.bounding_box().center()).map(|c| [c.x, c.y + 100.0]).collect();
+    assert!(centres.len() == 6 && centres.iter().all(|c| (c[0] - 320.0).abs() < 40.0), "the characters run down the path: {centres:?}");
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let k = comp.width() / 640.0;
+    let at = centres.iter().map(|c| comp.min + egui::vec2(c[0] as f32, c[1] as f32) * k).collect();
+    (h, lid, at)
+}
+
+#[test]
+fn dragging_over_text_on_a_path_selects_the_characters_under_the_pointer() {
+    let (mut h, lid, at) = text_on_a_path();
+    h.state_mut().session.execute("text.edit", json!({"layer": lid})).unwrap();
+    h.run_steps(2);
+    let (from, to) = (at[1] + (at[0] - at[1]) * 0.3, at[4] + (at[5] - at[4]) * 0.3);
+    drag(&mut h, from, to);
+    assert_eq!(edited(&h), (lid, "ABCDEF".to_owned(), 1, 5), "B to E selected");
+    assert_eq!(layer_ids(&h).len(), 1);
+}
+
+#[test]
+fn type_tool_click_on_text_on_a_path_puts_the_caret_at_the_clicked_character() {
+    let (mut h, lid, at) = text_on_a_path();
+    click(&mut h, at[2] + (at[1] - at[2]) * 0.3, Modifiers::NONE);
+    assert_eq!(layer_ids(&h).len(), 1, "no new layer");
+    assert_eq!(edited(&h), (lid, "ABCDEF".to_owned(), 2, 2), "the caret before C");
+    type_text(&mut h, "x");
+    assert_eq!(edited(&h).1, "ABxCDEF");
+}
+
+#[test]
+fn type_tool_click_where_text_on_a_path_would_sit_straight_makes_a_new_layer() {
+    let (mut h, lid, _) = text_on_a_path();
+    let comp = rect(&h, "viewer.comp");
+    click(&mut h, comp.min + egui::vec2(60.0, 90.0) * (comp.width() / 640.0), Modifiers::NONE);
+    assert_eq!(layer_ids(&h).len(), 2);
+    assert_ne!(edited(&h).0, lid);
+}
+
+#[test]
+fn type_tool_pointer_turns_with_text_on_a_path_only() {
+    let (mut h, _, at) = text_on_a_path();
+    let hover = |h: &mut Harness<'_, EffectcraftApp>, p: Pos2| {
+        h.input_mut().events.push(Event::PointerMoved(p));
+        h.run_steps(2);
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(hover(&mut h, at[2]), egui::CursorIcon::None, "the app draws an I-beam turned with the path");
+    let comp = rect(&h, "viewer.comp");
+    assert_eq!(hover(&mut h, comp.min + egui::vec2(560.0, 300.0) * (comp.width() / 640.0)), egui::CursorIcon::Text, "empty canvas");
+    let mut a = app();
+    a.session.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap();
+    a.ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    let mut h = harness(a);
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    assert_eq!(hover(&mut h, comp.min + egui::vec2(180.0, 180.0) * (comp.width() / 640.0)), egui::CursorIcon::Text, "straight text");
+}
+
+#[test]
+fn the_published_edit_region_of_text_round_a_loop_is_centred_on_the_text() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid =
+        s.execute("layer.newText", json!({"text": "ABCDEFGHIJKL", "size": 30, "position": [0, 0], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    let ring: Vec<[f64; 2]> =
+        (0..72).map(|i| f64::from(i) * std::f64::consts::TAU / 72.0).map(|a| [320.0 + 130.0 * a.cos(), 180.0 + 130.0 * a.sin()]).collect();
+    s.execute("mask.new", json!({"layer": lid, "vertices": ring, "closed": true})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/path", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/forceAlignment", "value": true})).unwrap();
+    s.execute("text.edit", json!({"layer": lid, "caret": 0})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let centre = rect(&h, "viewer.textEdit").center();
+    let comp = rect(&h, "viewer.comp");
+    let ring_centre = comp.min + egui::vec2(320.0, 180.0) * (comp.width() / 640.0);
+    assert!(centre.distance(ring_centre) > 60.0 * comp.width() / 640.0, "the centre sits on the ring of text, not inside it: {centre:?}");
+    click(&mut h, centre, Modifiers::NONE);
+    assert_eq!(layer_ids(&h).len(), 1, "no new layer");
+    assert_eq!(edited(&h).0, lid, "the click lands on the edited text");
 }
 
 /// Opens a fresh Type-tool edit holding `text` and returns the harness with the new layer id,

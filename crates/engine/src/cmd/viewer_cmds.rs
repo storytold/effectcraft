@@ -8,7 +8,7 @@ use effectcraft_render::RenderOpts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, merge_p, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, merge_p, str_p, uint_fit};
 use crate::viewer::{Channel, CustomRgb, SimProfile, Simulation, SnapFeatures, Snapshot};
 use crate::{EngineError, Result, Session, VertexRef, cmd, query};
 
@@ -102,6 +102,10 @@ impl Default for ViewOptions {
 pub struct LockedViewer {
     pub comp: effectcraft_project::ItemId,
     pub view: effectcraft_render::three_d::View3D,
+    /// The camera layer picked in the main view when the viewer was split, for the Active Camera
+    /// view: the locked viewer looks through it instead of the comp's active camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<effectcraft_project::LayerId>,
 }
 
 fn snapping(s: &mut Session, p: &Value) -> Result<Value> {
@@ -205,7 +209,7 @@ fn fast_previews(s: &mut Session, p: &Value) -> Result<Value> {
 fn guide_index(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::ItemId, usize)> {
     let cid = comp_id(s, p)?;
     let n = s.project.comp(cid).ok_or(EngineError::NoComp)?.guides.len();
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "missing `index`"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(cmd, "missing `index`"))?;
     if i >= n {
         return Err(bad(cmd, format!("no guide {i} (the comp has {n})")));
     }
@@ -297,7 +301,7 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
         let g = build::shape_group(&mut ids, "Shape 1", items);
         proj.next_id = next;
         let group = super::shape_tool::add_to_contents(proj, cid, lid, g, [0.0, 0.0], "shape.newPath")?;
-        st.selected_layers = vec![lid];
+        super::layer::set_layers(st, vec![lid]);
         st.selected_vertices = vec![VertexRef { layer: lid, mask: path_uid, index: n - 1 }];
         Ok((lid, group, path_uid))
     })?;
@@ -464,9 +468,21 @@ fn split_locked(s: &mut Session, p: &Value) -> Result<Value> {
     if let effectcraft_render::three_d::View3D::Preset(id) = view {
         super::view_presets::ensure_base(s, cid, id).map_err(|e| bad("view.splitLockedViewer", e))?;
     }
-    s.state.locked_viewer = Some(LockedViewer { comp: cid, view });
+    // Split from a main view that looks through a picked camera, the locked viewer keeps that camera.
+    let camera = if view == effectcraft_render::three_d::View3D::ActiveCamera { s.view_camera_layer(cid) } else { None };
+    let locked = LockedViewer { comp: cid, view, camera };
+    s.state.locked_viewer = Some(locked);
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
-    Ok(json!({"comp": cid.0, "view": view.id()}))
+    Ok(locked_json(&locked))
+}
+
+/// The locked viewer's JSON: `camera` appears only when a camera is picked, as in the struct.
+fn locked_json(l: &LockedViewer) -> Value {
+    let mut out = json!({"comp": l.comp.0, "view": l.view.id()});
+    if let Some(c) = l.camera {
+        out["camera"] = json!(c.0);
+    }
+    out
 }
 
 fn close_locked(s: &mut Session, _: &Value) -> Result<Value> {
@@ -489,7 +505,7 @@ fn display_color_state(s: &mut Session, _: &Value) -> Result<Value> {
         "display": s.prefs.previews.display_profile,
         "workingSpace": s.project.settings.working_space.map(|w| w.id()),
         "active": crate::viewer::DisplayColor::of(s).is_some(),
-        "lockedViewer": s.state.locked_viewer.map(|l| json!({"comp": l.comp.0, "view": l.view.id()})),
+        "lockedViewer": s.state.locked_viewer.as_ref().map(locked_json),
     }))
 }
 

@@ -1,7 +1,7 @@
 use effectcraft_project::TrackMatte;
 
 use super::{
-    EngineError, ItemKind, Label, Layer, LayerId, LayerSource, Result, Session, Tick, Value, b_p, bad, build, f_p, json, layer_mut, layers_p, merge_p,
+    EngineError, ItemKind, Label, Layer, LayerId, LayerSource, Result, Session, Tick, Value, b_p, bad, build, f_p, int_p, json, layer_mut, layers_p, merge_p,
     resolve_layer, str_p, unlocked, with,
 };
 
@@ -113,7 +113,7 @@ pub(super) fn slip(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let fr = comp.frame_rate;
-    let delta = match (p.get("frames").and_then(Value::as_i64), f_p(p, "delta")) {
+    let delta = match (int_p(p, "frames")?, f_p(p, "delta")) {
         (Some(f), _) => fr.tick_of(f),
         (None, Some(d)) => fr.snap_nearest(Tick::from_seconds_f64(d)),
         _ => return Err(bad("layer.slip", "delta (seconds) or frames required")),
@@ -163,7 +163,7 @@ pub(super) fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = unlocked(s, cid, ids, "layer.arrange")?;
     let how = str_p(p, "to").unwrap_or("front").to_string();
-    let index = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let index = crate::cmd::uint_fit::<usize>(p, "index")?;
     // `above`: put the layers right above that one (the timeline's drag to reorder).
     let above = match p.get("above") {
         Some(v) => {
@@ -272,7 +272,7 @@ pub(super) fn precompose(s: &mut Session, p: &Value) -> Result<Value> {
             let l = layer_mut(proj, cid, lid)?;
             l.source = LayerSource::Comp { item: iid };
             l.name = name.clone();
-            st.selected_layers = vec![lid];
+            super::set_layers(st, vec![lid]);
             Ok((iid, lid))
         })?;
         if b_p(p, "open").unwrap_or(false) {
@@ -321,7 +321,7 @@ pub(super) fn precompose(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let lid = l.id;
         c.layers.insert(at.min(c.layers.len()), l);
-        st.selected_layers = vec![lid];
+        super::set_layers(st, vec![lid]);
         Ok((iid, lid))
     })?;
     if b_p(p, "open").unwrap_or(false) {
@@ -638,7 +638,7 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Comp markers are kept in time order (`thisComp.marker.key(n)`, next/previous marker).
         target.markers.sort_by_key(|m| m.time);
-        st.selected_layers = made.clone();
+        super::set_layers(st, made.clone());
         Ok(made)
     })?;
     Ok(json!({"layers": new.iter().map(|l| l.0).collect::<Vec<_>>(), "warnings": warnings}))

@@ -156,7 +156,8 @@ pub(crate) fn fit_bases_to_comps(s: &mut Session) {
     }
 }
 
-/// What the Active Camera view of comp `cid` shows at its current time.
+/// What the Active Camera view of comp `cid` shows at its current time: the camera layer picked by
+/// name for the active position, else the comp's active camera.
 fn active_view_cam(s: &Session, cid: ItemId) -> Result<ViewCam> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let ctx = EvalCtx {
@@ -170,7 +171,9 @@ fn active_view_cam(s: &Session, cid: ItemId) -> Result<ViewCam> {
         media_overrides: &[],
         reads: None,
     };
-    Ok(camera::view_cam_of(&camera::active_camera(&ctx)))
+    let picked = s.state.views3d.get(&cid).and_then(|v| v.picked_camera(comp, v.active()));
+    let cam = picked.map_or_else(|| camera::active_camera(&ctx), |l| camera::layer_camera(&ctx, l));
+    Ok(camera::view_cam_of(&cam))
 }
 
 /// Give comp `cid` the saved angle of preset `id`, dropping a move of its view there: what picking

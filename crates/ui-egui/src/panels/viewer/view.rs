@@ -66,7 +66,7 @@ pub(super) fn aux_views(
         reads: None,
     };
     let selected = app.session.state.selected_layers.clone();
-    let mut picked: Option<(usize, View3D)> = None;
+    let mut picked: Option<(usize, View3D, Option<effectcraft_engine::project::LayerId>)> = None;
     let mut shown = vec![(active, main)];
     let mut corners = vec![];
     for (pos, r) in panes.into_iter().filter(|(pos, _)| *pos != active) {
@@ -79,16 +79,25 @@ pub(super) fn aux_views(
         let (map, _) = multiview::fit_map(inner, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
         let cr = Rect::from_min_size(map.origin, vec2(cw * map.zoom, ch * map.zoom));
         let scale = pane_scale(map.zoom * ppp);
-        // The Active Camera pane renders through the comp's own camera; the others through their
-        // view camera.
+        // The Active Camera pane looks through the camera layer picked for it, else the comp's own
+        // camera; the others through their view camera. A picked layer goes to the renderer
+        // (`RenderOpts::camera`), which evaluates it at each frame's own time; `cam` is its state
+        // now, for the overlays.
         let through_active = v == View3D::ActiveCamera;
-        let cam = if through_active { three_d::active_camera(&ectx) } else { views.cam(v, comp.width as f64, comp.height as f64).state() };
+        let through = views.through_camera(comp, t, pos);
+        let cam = match through {
+            Some(l) => three_d::camera::layer_camera(&ectx, l),
+            None if through_active => three_d::active_camera(&ectx),
+            None => views.cam(v, comp.width as f64, comp.height as f64).state(),
+        };
+        let picked_camera = if through_active { views.picked_camera(comp, pos).map(|l| l.id) } else { None };
         // Rendered in the background, as a passive viewer's frame is: the pane draws its last
         // picture until the frame it asked for lands.
         let id = egui::Id::unique(("viewer-aux", pos));
         let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
         let drawn = pic.drawn.as_ref().map(|(k, _)| *k).filter(|k| k.comp == cid.0);
-        let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, (comp.has_3d() && !through_active).then_some(cam), pos, drawn);
+        let lens = crate::app::viewer_frames::PaneLens { view: (comp.has_3d() && !through_active).then_some(cam), camera: picked_camera };
+        let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, lens, pos, drawn);
         let mut changed = false;
         if let Some((k, img)) = got
             && pane_step(k, drawn, pic.failed) == PaneStep::Convert
@@ -136,10 +145,10 @@ pub(super) fn aux_views(
             }
         }
         if comp.has_3d() {
-            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through_active, Some(v.id().as_ref()), None);
-            multiview::draw_selection(app, &pp, &map, &ectx, pos, (!through_active).then_some(cam));
+            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through.map(|l| l.id), Some(v.id().as_ref()), None);
+            multiview::draw_selection(app, &pp, &map, &ectx, pos, (!through_active || picked_camera.is_some()).then_some(cam));
         }
-        let label = label_of(app, v);
+        let label = if comp.has_3d() { super::pane_view_label(app, Some(cid), &views, comp, pos) } else { crate::i18n::tr("Active Camera").to_string() };
         p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &label, Tokens::ui(11.0), Color32::from_white_alpha(200));
         app.auto.add(&format!("viewer.view.{}", v.id()), r, &label);
         // In a comp with 3D layers the pane takes a press, which `multiview::pre_activate` then
@@ -153,17 +162,21 @@ pub(super) fn aux_views(
             // The rulers' strips (empty here): a press there is a ruler's once the pane is
             // active, so it does not activate the pane.
             corners.extend([Rect::from_min_max(r.min, pos2(r.max.x, inner.min.y)), Rect::from_min_max(pos2(r.min.x, inner.min.y), pos2(inner.min.x, r.max.y))]);
-            if let Some(chosen) = pane_selector(app, ui, cid, pos, r, v) {
-                picked = Some((pos, chosen));
+            if let Some((chosen, camera)) = pane_selector(app, ui, comp, &views, pos, r) {
+                picked = Some((pos, chosen, camera));
             }
         }
         shown.push((pos, r));
     }
     multiview::publish(&ctx, cid, active, shown, corners);
-    if let Some((pos, v)) = picked
-        && let Err(e) = app.session.execute("view.setPaneView", json!({"position": pos, "view": v.id(), "comp": cid.0}))
-    {
-        app.ui.status = e.to_string();
+    if let Some((pos, v, camera)) = picked {
+        let mut params = json!({"position": pos, "view": v.id(), "comp": cid.0});
+        if let Some(id) = camera {
+            params["layer"] = json!(id.0);
+        }
+        if let Err(e) = app.session.execute("view.setPaneView", params) {
+            app.ui.status = e.to_string();
+        }
     }
     main
 }
@@ -188,11 +201,12 @@ pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: effe
     }
     let tex = match (&app.viewer_native, &app.viewer_tex) {
         (Some((id, k, _)), _) if on_screen == Some(*id) && *k == key => app.viewer_native.take().map(|(id, _, f)| PaneTex::Gpu { id, _frame: f }),
-        (_, Some((h, k, _))) if on_screen == Some(h.id()) && *k == key => app.viewer_tex.take().map(|(h, _, _)| PaneTex::Cpu(h)),
+        (_, Some(t)) if on_screen == Some(t.handle.id()) && t.key == key => app.viewer_tex.take().map(|t| PaneTex::Cpu(t.handle)),
         _ => None,
     };
     let Some(tex) = tex else { return };
     app.viewer_shown = None;
+    app.viewer_shown_render_time = None;
     app.viewer_image = None;
     let id = egui::Id::unique(("viewer-aux", old));
     let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -340,21 +354,23 @@ fn selector_rect(pane: Rect) -> Rect {
 }
 
 /// The view selector in the top-left corner of the inactive pane at layout position `pos`, a
-/// popup of every 3D view like the toolbar's 3D View menu. Its automation ids number the panes
-/// from 1 (`viewer.view.{pos + 1}.type`). Returns the view chosen this frame.
+/// popup of every 3D view like the toolbar's 3D View menu: Active Camera, the comp's camera layers
+/// by name, then the other views. Its automation ids number the panes from 1
+/// (`viewer.view.{pos + 1}.type`). Returns the view chosen this frame, with the camera layer for a
+/// camera row.
 fn pane_selector(
     app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
-    cid: effectcraft_engine::project::ItemId,
+    comp: &effectcraft_engine::project::Comp,
+    views: &three_d::Views3D,
     pos: usize,
     area: Rect,
-    current: View3D,
-) -> Option<View3D> {
+) -> Option<(View3D, Option<effectcraft_engine::project::LayerId>)> {
     let t = app.tokens;
     let r = selector_rect(area);
     let pane = pos + 1;
     let pid = selector_id(pos);
-    let shown = crate::panels::view_presets::view_name(app, Some(cid), current);
+    let shown = super::pane_view_label(app, app.session.active_comp_id(), views, comp, pos);
     let response = widgets::dropdown(ui, r, &shown, &t, pid);
     if response.clicked() {
         let open = widgets::popup_is_open(ui, pid);
@@ -364,19 +380,21 @@ fn pane_selector(
     if !widgets::popup_is_open(ui, pid) {
         return None;
     }
-    let chosen = widgets::popup_list(ui, pid, r.left_bottom() + vec2(0.0, 2.0), r, View3D::ALL.len(), 0, |ui| {
+    let choices = three_d::view_choices(comp);
+    let chosen = widgets::popup_list(ui, pid, r.left_bottom() + vec2(0.0, 2.0), r, choices.len(), 0, |ui| {
         ui.set_min_width(124.0);
         let mut chosen = None;
-        for (k, v) in View3D::ALL.iter().enumerate() {
-            let item = ui.selectable_label(*v == current, super::view3d_label(*v));
-            app.auto.add(&format!("viewer.view.{pane}.typeItem.{k}"), item.rect, v.label());
+        for (k, c) in choices.iter().enumerate() {
+            let item = ui.selectable_label(views.is_chosen(comp, pos, c), super::choice_label(c));
+            let english = c.camera.as_ref().map_or_else(|| c.view.label(), |(_, name)| name.as_str());
+            app.auto.add(&format!("viewer.view.{pane}.typeItem.{k}"), item.rect, english);
             if item.clicked() {
-                chosen = Some(*v);
+                chosen = Some(c);
             }
         }
         chosen
     });
-    chosen.filter(|v| *v != current)
+    chosen.filter(|c| !views.is_chosen(comp, pos, c)).map(|c| (c.view, c.camera.as_ref().map(|(id, _)| *id)))
 }
 
 /// View ▸ Split with New Locked Viewer: the locked viewer on the left of the Composition panel
@@ -400,9 +418,12 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     let t = app.session.time_of(lv.comp);
     let cam = (lv.view != View3D::ActiveCamera && comp.has_3d())
         .then(|| app.session.state.views3d.get(&lv.comp).cloned().unwrap_or_default().cam(lv.view, comp.width as f64, comp.height as f64).state());
+    // The camera layer the viewer was split with, while it is still a camera layer of the comp.
+    let camera = lv.camera.and_then(|id| comp.layer(id)).filter(|l| l.is_camera() && lv.view == View3D::ActiveCamera && comp.has_3d());
+    let camera_id = camera.map(|l| l.id);
     let dc = effectcraft_engine::viewer::DisplayColor::of(&app.session);
     // The display conversion's inputs, keyed as in the main viewer's texture caches.
-    let dc_key = format!("{cam:?}{}", crate::panels::viewer_tools::display_key(app, dc.is_some()));
+    let dc_key = format!("{cam:?}{camera_id:?}{}", crate::panels::viewer_tools::display_key(app, dc.is_some()));
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -414,7 +435,7 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     let tex = match cached {
         Some((k, tex)) if k == key => tex,
         _ => {
-            let opts = effectcraft_engine::render::RenderOpts { scale, view: cam, ..Default::default() };
+            let opts = effectcraft_engine::render::RenderOpts { scale, view: cam, camera: camera_id, ..Default::default() };
             let img = app.session.render(lv.comp, t, opts);
             let mut ci = crate::frames::to_color_image(&img);
             if let Some(dc) = dc {
@@ -431,8 +452,13 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     p.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
     p.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     p.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
-    let view = if comp.has_3d() { crate::panels::view_presets::view_name(app, Some(lv.comp), lv.view) } else { crate::i18n::tr("Active Camera").to_string() };
-    let label = crate::i18n::tr_args("Locked: {} — {}", &[&name, &view]);
+    // A camera is named by its layer, as written (not translated).
+    let view_label = match camera {
+        Some(l) => l.name.clone(),
+        None if comp.has_3d() => crate::panels::view_presets::view_name(app, Some(lv.comp), lv.view),
+        None => crate::i18n::tr("Active Camera").to_string(),
+    };
+    let label = crate::i18n::tr_args("Locked: {} — {}", &[&name, &view_label]);
     p.text(r.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP, &label, Tokens::ui(11.0), Color32::from_white_alpha(210));
     app.auto.add("viewer.locked", r, &label);
     // Close the locked viewer.

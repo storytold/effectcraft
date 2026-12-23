@@ -1285,7 +1285,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 if cmd.starts_with("prefs.") {
                     app.dialog_state.prefs_snapshot = Some(app.session.prefs.clone());
                 }
-                if app.dialog != Some(Dialog::Settings) && app.dialog != Some(Dialog::Info) {
+                if app.dialog != Some(Dialog::Settings) && !super::forms::opens_over_settings(app.dialog) {
                     app.dialog = Some(Dialog::Settings);
                 }
             }

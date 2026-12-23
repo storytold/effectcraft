@@ -10,7 +10,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use effectcraft_geom::{Mat4, Vec2, Vec3, vec2, vec3};
-use effectcraft_project::{AutoOrient, Layer};
+use effectcraft_project::{AutoOrient, Comp, Layer, LayerId};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::EvalCtx;
@@ -617,14 +618,44 @@ pub struct Views3D {
     /// before the preset's view is moved, and what Reset 3D View goes back to.
     #[serde(default)]
     pub bases: BTreeMap<View3D, ViewCam>,
+    /// Camera layers picked by name in a 3D View menu, by layout position: a position whose view
+    /// is Active Camera looks through its camera layer instead of the comp's topmost active
+    /// camera. Positions not present use the active camera.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cameras: BTreeMap<usize, LayerId>,
     /// The layout position `current` belongs to (states saved without it: [`Views3D::HOME`]).
     #[serde(default = "Views3D::home")]
     pub active: u8,
 }
 
+/// One row of a 3D View menu: a view, and for the rows of the comp's camera layers that layer
+/// (with its name).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewChoice {
+    pub view: View3D,
+    pub camera: Option<(LayerId, String)>,
+}
+
+/// The rows of a 3D View menu for `comp`: Active Camera, then every camera layer of the comp by
+/// name (top of the stack first), then the other views. The order is this app's choice.
+pub fn view_choices(comp: &Comp) -> Vec<ViewChoice> {
+    let mut rows = vec![ViewChoice { view: View3D::ActiveCamera, camera: None }];
+    rows.extend(comp.layers.iter().filter(|l| l.is_camera()).map(|l| ViewChoice { view: View3D::ActiveCamera, camera: Some((l.id, l.name.clone())) }));
+    rows.extend(View3D::ALL.into_iter().filter(|v| *v != View3D::ActiveCamera).map(|view| ViewChoice { view, camera: None }));
+    rows
+}
+
 impl Default for Views3D {
     fn default() -> Self {
-        Views3D { current: View3D::default(), last: View3D::default(), cams: BTreeMap::new(), panes: Vec::new(), bases: BTreeMap::new(), active: Self::home() }
+        Views3D {
+            current: View3D::default(),
+            last: View3D::default(),
+            cams: BTreeMap::new(),
+            panes: Vec::new(),
+            bases: BTreeMap::new(),
+            active: Self::home(),
+            cameras: BTreeMap::new(),
+        }
     }
 }
 
@@ -699,6 +730,46 @@ impl Views3D {
     /// A preset whose view was moved since it was saved or picked.
     pub fn is_changed(&self, v: View3D) -> bool {
         matches!(v, View3D::Preset(_)) && matches!((self.cams.get(&v), self.bases.get(&v)), (Some(c), Some(b)) if c != b)
+    }
+    /// Pick the camera layer position `pos` looks through in its Active Camera view (`None` = the
+    /// comp's active camera).
+    pub fn pick_camera(&mut self, pos: usize, camera: Option<LayerId>) {
+        match camera {
+            Some(id) => self.cameras.insert(pos, id),
+            None => self.cameras.remove(&pos),
+        };
+    }
+    /// The camera layer position `pos` looks through while its view is Active Camera: the one
+    /// picked by name when it is still a camera layer of `comp`, else the comp's active camera at
+    /// `t`. `None` in the other views, and in a comp without a camera layer.
+    pub fn through_camera<'a>(&self, comp: &'a Comp, t: Tick, pos: usize) -> Option<&'a Layer> {
+        if self.view_at(pos) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pos).or_else(|| comp.active_camera(t))
+    }
+    /// The camera layer picked by name for `pos`, if it is still a camera layer of `comp`.
+    pub fn picked_camera<'a>(&self, comp: &'a Comp, pos: usize) -> Option<&'a Layer> {
+        self.cameras.get(&pos).and_then(|id| comp.layer(*id)).filter(|l| l.is_camera())
+    }
+    /// Whether `choice` is the view position `pos` shows now.
+    pub fn is_chosen(&self, comp: &Comp, pos: usize, choice: &ViewChoice) -> bool {
+        if self.view_at(pos) != choice.view {
+            return false;
+        }
+        let picked = self.picked_camera(comp, pos).map(|l| l.id);
+        choice.view != View3D::ActiveCamera || picked == choice.camera.as_ref().map(|(id, _)| *id)
+    }
+    /// The name of the camera layer position `pos` looks through when it was picked by name.
+    pub fn picked_camera_name<'a>(&self, comp: &'a Comp, pos: usize) -> Option<&'a str> {
+        if self.view_at(pos) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pos).map(|l| l.name.as_str())
+    }
+    /// The name of position `pos`'s view: the picked camera layer's name, else the view's English name.
+    pub fn pane_label(&self, comp: &Comp, pos: usize) -> String {
+        self.picked_camera_name(comp, pos).unwrap_or_else(|| self.view_at(pos).label()).to_string()
     }
     /// Camera override for rendering: None for the active camera view.
     pub fn override_camera(&self, w: f64, h: f64) -> Option<CameraState> {
