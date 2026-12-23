@@ -678,7 +678,11 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
     // below then finds every frame cached. Without one (or if it fails) nothing changes: the
     // classic engine runs frame by frame.
     if w.task == RotoTask::Propagate && !w.object_matte && chain.has_tracker() {
-        let mut get = |g: i64| src.get(g);
+        let mut last_requested_frame = None;
+        let mut get = |frame: i64| {
+            last_requested_frame = Some(frame);
+            src.get(frame)
+        };
         let mut report = |p: fx::TrackProgress| {
             let mut s = lock(&shared.state);
             (s.preparing, s.done) = match p {
@@ -708,7 +712,10 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
         s.preparing = None;
         match result {
             Ok(summary) => s.tracked = summary,
-            Err(e) => s.tracker_note = Some(format!("tracker unavailable, classic engine used: {e}")),
+            Err(error) => {
+                let frame = last_requested_frame.map(|frame| format!(" after requesting layer frame {frame}")).unwrap_or_default();
+                s.tracker_note = Some(format!("Tracker failed{frame}. Falling back to classic propagation. {error}"));
+            }
         }
     } else if w.task == RotoTask::Propagate && !w.object_matte {
         // With the classic engine, Propagate leaves no saved tracking behind.
@@ -897,6 +904,19 @@ impl Session {
     /// Start propagating (or freezing) Roto Brush `effect` on `layer`. `wait`: block until done
     /// (wasm32 always does). Returns the number of frames.
     pub fn start_roto(&mut self, comp: ItemId, layer: LayerId, effect: Uid, task: RotoTask, dir: Direction, wait: bool) -> Result<usize, String> {
+        self.start_roto_with_progress(comp, layer, effect, task, dir, wait).map(|(frames, _)| frames)
+    }
+
+    /// Also returns the final progress if the job already finished.
+    pub(crate) fn start_roto_with_progress(
+        &mut self,
+        comp: ItemId,
+        layer: LayerId,
+        effect: Uid,
+        task: RotoTask,
+        dir: Direction,
+        wait: bool,
+    ) -> Result<(usize, Option<RotoProgress>), String> {
         // The model must be in use before the job starts: otherwise it would run on the classic
         // engine without saying so.
         // A Freeze whose frames all have saved tracking reads them without the model.
@@ -910,7 +930,7 @@ impl Session {
             self.stop_roto();
             Job::finish(&mut self.roto_job);
         }
-        self.poll_roto_job();
+        let _ = self.poll_roto_job();
         self.roto_pending.retain(|x| *x != (comp, layer, effect));
         let c = self.project.comp(comp).ok_or("no composition")?;
         let l = c.layer(layer).ok_or("no layer")?;
@@ -973,7 +993,7 @@ impl Session {
                 RotoTask::Freeze => crate::offload::WorkerJob::RotoFreeze { comp, layer, effect },
                 RotoTask::Propagate => crate::offload::WorkerJob::RotoPropagate { comp, layer, effect, direction: dir },
             })?;
-            return Ok(n);
+            return Ok((n, None));
         }
         let job = RotoJob::new(comp, layer, RotoInfo { effect, task, started, object_matte });
         {
@@ -985,8 +1005,7 @@ impl Session {
         }
         self.roto_job = Some(job.start("roto", wait, |sh| async move { run_work(work, &sh).await })?);
         self.events.push(Event::ProjectChanged { revision: self.revision });
-        self.poll_roto_job();
-        Ok(n)
+        Ok((n, self.poll_roto_job()))
     }
 
     /// Save the tracker's frames in the instance, unless its strokes or saved Input Key changed
@@ -1007,21 +1026,21 @@ impl Session {
     }
 
     /// Finish a done job: Freeze writes the frozen mattes (one undo step).
-    fn poll_roto_job(&mut self) -> bool {
+    fn poll_roto_job(&mut self) -> Option<RotoProgress> {
         if !self.roto_job.as_ref().is_some_and(RotoJob::is_finished) {
-            return false;
+            return None;
         }
-        let Some((job, st)) = Job::finish(&mut self.roto_job) else { return false };
+        let (job, st) = Job::finish(&mut self.roto_job)?;
         let name = job_name(job.object_matte);
         if let Some(e) = &st.error {
             self.events.push(Event::Toast { message: format!("{name}: {e}"), error: true });
             self.bump();
-            return true;
+            return Some(st);
         }
         if st.cancelled {
             self.events.push(Event::Toast { message: format!("{name}: stopped"), error: false });
             self.bump();
-            return true;
+            return Some(st);
         }
         match job.task {
             RotoTask::Propagate => {
@@ -1041,11 +1060,11 @@ impl Session {
                 self.bump();
             }
             RotoTask::Freeze => {
-                let Some(fc) = lock(&job.shared.out.frozen).take() else { return true };
+                let Some(fc) = lock(&job.shared.out.frozen).take() else { return Some(st) };
                 let (cid, lid, uid) = (job.comp, job.layer, job.effect);
                 if let Some(what) = result_refused(&self.project, cid, lid, uid, &job.started) {
                     self.events.push(freeze_refused(job.object_matte, what));
-                    return true;
+                    return Some(st);
                 }
                 let r = self.edit("Freeze", None, |p, _| {
                     let gone = format!("the {name} effect was removed");
@@ -1060,7 +1079,7 @@ impl Session {
                 self.events.push(Event::Toast { message: msg, error: false });
             }
         }
-        true
+        Some(st)
     }
 
     /// Frontends call this every frame: finishes jobs and (with `auto`) propagates edited
@@ -1068,7 +1087,7 @@ impl Session {
     pub fn poll_roto(&mut self, auto: bool) -> bool {
         self.poll_models();
         self.poll_library();
-        let changed = self.poll_roto_job();
+        let changed = self.poll_roto_job().is_some();
         // Edited instances stay pending while the model they will segment with is still loading.
         let loading = self.roto_model_loading();
         if auto && self.roto_job.is_none() && self.offloaded_roto().is_none() && self.state.roto.auto_propagate && !loading {

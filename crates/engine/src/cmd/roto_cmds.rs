@@ -302,8 +302,11 @@ fn propagate(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let wait = b_p(p, "wait").unwrap_or(false);
-    let n = s.start_roto(cid, lid, uid, RotoTask::Propagate, dir, wait).map_err(|e| bad(cmd, e))?;
+    let (n, completed) = s.start_roto_with_progress(cid, lid, uid, RotoTask::Propagate, dir, wait).map_err(|e| bad(cmd, e))?;
     let mut out = json!({"layer": lid.0, "effect": uid, "frames": n, "running": s.is_roto_running(), "progress": s.roto_progress()});
+    if let Some(completed) = completed {
+        out["summary"] = json!(completed);
+    }
     if wait {
         out["status"] = status(s, &json!({"layer": lid.0, "effect": uid, "comp": cid.0}))?;
     }
