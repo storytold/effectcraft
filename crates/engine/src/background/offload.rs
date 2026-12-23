@@ -237,6 +237,10 @@ pub enum WorkerReply {
     Segs {
         segs: Vec<SegData>,
     },
+    /// Final `roto.propagate` command summary, including any fallback to classic propagation.
+    RotoSummary {
+        summary: serde_json::Value,
+    },
     /// A Content-Aware Fill finished: its plan and the PNG files written (already in the
     /// host's storage).
     Fill {
@@ -429,7 +433,7 @@ pub(crate) fn run_or_queue(f: impl Future<Output = ()> + 'static) {
 }
 
 /// Await the analyses [`run_or_queue`] queued, then let the session apply their results.
-async fn drain(s: &mut Session) {
+async fn drain(s: &mut Session) -> Option<crate::roto::RotoProgress> {
     loop {
         let next = QUEUED.with(|q| q.borrow_mut().as_mut().and_then(|v| (!v.is_empty()).then(|| v.remove(0))));
         match next {
@@ -441,7 +445,10 @@ async fn drain(s: &mut Session) {
     s.poll_mask_track();
     s.poll_warp(false);
     s.poll_camera(false);
+    // The poll consumes the finished job and clears its progress.
+    let summary = s.roto_progress();
     s.poll_roto(false);
+    summary
 }
 
 // ---------------------------------------------------------------- worker side
@@ -610,10 +617,9 @@ async fn propagate(s: &mut Session, comp: ItemId, layer: LayerId, effect: Uid, d
         }
     });
     s.events.clear();
-    with_hook(hook, async {
-        let r = s.start_roto(comp, layer, effect, crate::roto::RotoTask::Propagate, dir, true);
-        drain(s).await;
-        r
+    let summary = with_hook(hook, async {
+        let (_, completed) = s.start_roto_with_progress(comp, layer, effect, crate::roto::RotoTask::Propagate, dir, true)?;
+        completed.or(drain(s).await).ok_or_else(|| "Roto Brush propagation summary unavailable".to_string())
     })
     .await?;
     let segs = segs_to_send(&keys, &mut sent.borrow_mut());
@@ -626,6 +632,7 @@ async fn propagate(s: &mut Session, comp: ItemId, layer: LayerId, effect: Uid, d
     }) {
         return Err(e);
     }
+    post(WorkerReply::RotoSummary { summary: serde_json::json!(summary) });
     Ok(())
 }
 
@@ -650,7 +657,7 @@ async fn analysis(
     with_hook(hook, async {
         let r = run(s);
         // The analysis was queued: await it, then the session writes its result.
-        drain(s).await;
+        let _ = drain(s).await;
         r
     })
     .await?;
@@ -729,6 +736,8 @@ pub struct OffloadedJob {
     pub uid: Uid,
     pub inbox: Arc<Inbox>,
     pub progress: OffloadProgress,
+    /// The control waiter keeps this job's summary after the session drops the job.
+    pub roto_summary: Arc<std::sync::OnceLock<serde_json::Value>>,
     /// Segmentations received (Roto Brush propagation).
     pub segs: u64,
     started: web_time::Instant,
@@ -786,6 +795,7 @@ impl Session {
             uid,
             inbox,
             progress: OffloadProgress::default(),
+            roto_summary: Arc::default(),
             segs: 0,
             started: web_time::Instant::now(),
             base,
@@ -830,6 +840,9 @@ impl Session {
                     WorkerReply::Group { comp, layer, group, message } => results.push((j.id, j.kind, comp, layer, group, message, j.base.clone())),
                     WorkerReply::Fill { plan, files } => fills.push((plan, files)),
                     WorkerReply::WarpPlan { key, summary } => effectcraft_effects::warp_stab::store_summary(key, *summary),
+                    WorkerReply::RotoSummary { summary } => {
+                        let _ = j.roto_summary.set(summary);
+                    }
                     WorkerReply::Segs { segs } => {
                         for sd in &segs {
                             sd.store();
