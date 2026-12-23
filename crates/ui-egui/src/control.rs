@@ -125,6 +125,8 @@ pub struct JobWaiter {
     pub log_cursor: usize,
     /// The exact native render, not the reusable `jobs.list` identifier.
     pub render: Option<Arc<effectcraft_engine::render_queue::JobShared>>,
+    /// A successful computation does not imply that the session accepted its result.
+    pub freeze_refusal: Option<Arc<std::sync::OnceLock<String>>>,
 }
 
 /// Commands that block with `wait` (and its default).
@@ -158,7 +160,12 @@ fn execute_engine(app: &mut EffectcraftApp, id: &str, params: Value) -> Result<O
     } else {
         None
     };
-    Ok(JobWaiter { command: id.to_string(), params, result, jobs, log_cursor, render }.into_outcome())
+    let freeze_refusal = if matches!(id, "roto.freeze" | "objectMatte.freeze") {
+        app.session.offloaded(effectcraft_engine::offload::JobKind::RotoFreeze).map(|job| job.freeze_refusal.clone())
+    } else {
+        None
+    };
+    Ok(JobWaiter { command: id.to_string(), params, result, jobs, log_cursor, render, freeze_refusal }.into_outcome())
 }
 
 fn script_outcome(result: Value) -> Outcome {
@@ -215,6 +222,9 @@ impl JobWaiter {
             .find_map(|(_, e)| e.as_ref());
         if let Some(e) = error {
             return json!({"ok": false, "error": e});
+        }
+        if let Some(reason) = self.freeze_refusal.as_ref().and_then(|refusal| refusal.get()) {
+            return json!({"ok": false, "error": reason});
         }
         let mut r = self.result;
         if r.get("running").is_some() {
@@ -1146,6 +1156,7 @@ mod tests {
             result: serde_json::json!({"rendering": true, "items": []}),
             jobs: vec![],
             log_cursor: 0,
+            freeze_refusal: None,
             render: Some(std::sync::Arc::new(effectcraft_engine::render_queue::JobShared::default())),
         };
         let super::Outcome::AwaitJobs(waiter) = waiter.into_outcome() else {
