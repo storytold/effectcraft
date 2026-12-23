@@ -28,9 +28,20 @@ fn a_script_adds_moves_and_removes_guides() {
 
 #[test]
 fn a_wrong_guide_is_an_error_and_changes_nothing() {
-    for change in
-        ["c.addGuide(1, Infinity)", "c.addGuide(1)", "c.setGuide(10, 1)", "c.setGuide(NaN, 0)", "c.removeGuide(1)", "c.removeGuide(-1)", "c.removeGuide()"]
-    {
+    for change in [
+        "c.addGuide(1, Infinity)",
+        "c.addGuide(1)",
+        "c.setGuide(10, 1)",
+        "c.setGuide(NaN, 0)",
+        "c.removeGuide(1)",
+        "c.removeGuide(-1)",
+        "c.removeGuide()",
+        "c.setGuide(10, null)",
+        "c.setGuide(null, 0)",
+        "c.removeGuide('')",
+        "c.removeGuide(' ')",
+        "c.addGuide(1, null)",
+    ] {
         let o = ok(
             &mut session(),
             &format!(
