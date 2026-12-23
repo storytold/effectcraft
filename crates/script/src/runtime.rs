@@ -159,10 +159,14 @@ fn native_exec(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         object.insert("wait".into(), json!(false));
     }
     let r = with_active(|a| {
-        Ok(match &keys {
+        let r = match &keys {
             Some(k) => exec_on_keys(&mut a.session, &id, params, k),
             None => exec(&mut a.session, &id, params),
-        })
+        };
+        if id == "edit.purgeUndo" && r.is_ok() {
+            keep_group_after_purge(a);
+        }
+        Ok(r)
     });
     match r {
         Ok(Ok(v)) => {
@@ -313,6 +317,18 @@ pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: 
         // A New / Open Project changes the save generation; never resurrect the old history.
         h.restore_before_group(prior);
         h.record(name, snap.clone(), s.prefs.general.undo_levels.max(1) as usize);
+    }
+}
+
+/// The undo history was purged while a group is open: what came before the group must not come back
+/// when the group ends, and what the group did so far must stay one step.
+fn keep_group_after_purge(a: &mut Active) {
+    let levels = a.session.prefs.general.undo_levels.max(1) as usize;
+    if let Some((name, snap, prior, _)) = a.groups.first_mut() {
+        *prior = a.session.history.clone();
+        if !a.session.history.same_state(&a.session.project, snap) {
+            a.session.history.record(name, snap.clone(), levels);
+        }
     }
 }
 

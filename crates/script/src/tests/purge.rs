@@ -11,13 +11,24 @@ fn purge_undo_caches_empties_the_undo_history() {
     ok(&mut s, "app.project.items.addFolder('A');");
     ok(&mut s, "app.purge(PurgeTarget.UNDO_CACHES);");
     assert!(s.history.undo.is_empty());
-    // An open undo group stays one step.
-    ok(
-        &mut s,
-        "app.beginUndoGroup('G'); app.project.items.addFolder('B'); app.purge(PurgeTarget.UNDO_CACHES); app.project.items.addFolder('C'); app.endUndoGroup();",
-    );
-    ok(&mut s, "app.executeCommand(16);");
-    assert_eq!(ok(&mut s, "app.project.numItems").result, json!(1));
+}
+
+#[test]
+fn an_open_undo_group_stays_one_step_after_a_purge() {
+    for (group, steps) in [
+        ("app.project.items.addFolder('B'); PURGE; app.project.items.addFolder('C');", 1),
+        ("app.project.items.addFolder('B'); PURGE;", 1),
+        ("PURGE; app.project.items.addFolder('B');", 1),
+        ("PURGE;", 0),
+    ] {
+        let mut s = session();
+        ok(&mut s, "app.project.items.addFolder('A');");
+        let group = group.replace("PURGE", "app.purge(PurgeTarget.UNDO_CACHES)");
+        ok(&mut s, &format!("app.beginUndoGroup('G'); {group} app.endUndoGroup();"));
+        assert_eq!(s.history.undo.len(), steps, "{group}");
+        s.undo();
+        assert_eq!(ok(&mut s, "app.project.numItems").result, json!(1), "{group}");
+    }
 }
 
 #[test]
