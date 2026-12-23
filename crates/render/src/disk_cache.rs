@@ -3136,7 +3136,7 @@ mod tests {
     fn previous_renderer_segmentations_are_not_reused() {
         use effectcraft_effects::roto::FrameSeg;
 
-        let dir = tmpdir("previous-renderer-seg");
+        let dir = tempfile::tempdir().unwrap();
         let old = FrameSeg { w: 2, h: 2, matte: vec![1, 0, 1, 0], refine: vec![0; 4], ..Default::default() };
         let current = FrameSeg { matte: vec![0, 1, 0, 1], ..old.clone() };
         // Before renderer revisions were included, these were the entire key.
@@ -3148,14 +3148,15 @@ mod tests {
         hash.write(b"effectcraft-render-11");
         let previous = hash.finish();
         {
-            let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+            let cache = DiskCache::open(dir.path(), 1 << 30).unwrap();
             for key in [legacy, previous] {
                 assert!(cache.enqueue_format(Kind::Matte, key, FORMAT_RGBA8, Payload::Lz4(old.to_bytes()), None));
             }
             cache.flush();
         }
         {
-            let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+            let cache = DiskCache::open(dir.path(), 1 << 30).unwrap();
+            cache.flush();
             for key in [legacy, previous] {
                 let payload = cache.read(Kind::Matte, key).unwrap();
                 assert_eq!(FrameSeg::from_bytes(&decompress_checked(&payload, None).unwrap()), Some(old.clone()));
@@ -3164,7 +3165,8 @@ mod tests {
             cache.put_seg(42, 1.0, &current);
             cache.flush();
         }
-        let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+        let cache = DiskCache::open(dir.path(), 1 << 30).unwrap();
+        cache.flush();
         assert_eq!(cache.get_seg(42, 1.0), Some(current));
         assert!(cache.get_seg(42, 0.5).is_none());
     }
