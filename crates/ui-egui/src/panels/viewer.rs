@@ -1500,6 +1500,42 @@ fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
 }
 
+/// A Selection-tool press at `cpt` (comp space, where the button went down) on layer `l`: move
+/// it and the other selected, unlocked layers (Alt: duplicate them and move the copies).
+fn begin_layer_move(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, comp: &Comp, l: LayerId, cpt: [f64; 2], alt: bool) -> Option<Gesture> {
+    let move_path = app.session.prefs.composition.move_entire_motion_path;
+    let layers: Vec<MoveLayer> = app
+        .session
+        .state
+        .selected_layers
+        .iter()
+        .filter_map(|id| comp.layer(*id))
+        .filter(|l| !l.switches.locked)
+        .filter_map(|l| {
+            let p0 = ectx.v3(l, l.transform()?, "position", [0.0; 3]);
+            let (ax, ay) = drag_axes(ectx, l);
+            Some((l.id, p0, ax, ay))
+        })
+        .collect();
+    // Snap the grabbed layer's feature nearest the pointer (AE's snap handle).
+    let snap_src = comp.layer(l).map(|layer| effectcraft_engine::viewer::layer_features(ectx, layer)).and_then(|f| {
+        f.into_iter().min_by(|a, b| {
+            let da = (a[0] - cpt[0]).powi(2) + (a[1] - cpt[1]).powi(2);
+            let db = (b[0] - cpt[0]).powi(2) + (b[1] - cpt[1]).powi(2);
+            da.total_cmp(&db)
+        })
+    });
+    // A layer whose parent (or grandparent…) is dragged too rides along with it:
+    // moving it as well would add the drag twice. It is still duplicated.
+    let led = led_by_a_moved_ancestor(comp, &layers);
+    // Alt-drag duplicates the dragged layers and moves the copies; the copy and the
+    // drag are one undo step.
+    let layers = if alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
+    let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
+    let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
+    (!layers.is_empty()).then_some(Gesture::Move { layers, start: cpt, snap_src, applied_path })
+}
+
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let comp_rect = v.comp_rect;
     let zoom = v.zoom;
@@ -1708,37 +1744,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 } else if let Some(stroke) = begin_liquify(app, ectx, cpt) {
                     Some(stroke)
                 } else if let Some(l) = pick(app, ectx, cpt, mods.shift) {
-                    let layers: Vec<MoveLayer> = app
-                        .session
-                        .state
-                        .selected_layers
-                        .iter()
-                        .filter_map(|id| comp.layer(*id))
-                        .filter(|l| !l.switches.locked)
-                        .filter_map(|l| {
-                            let p0 = ectx.v3(l, l.transform()?, "position", [0.0; 3]);
-                            let (ax, ay) = drag_axes(ectx, l);
-                            Some((l.id, p0, ax, ay))
-                        })
-                        .collect();
-                    // Snap the grabbed layer's feature nearest the pointer (AE's snap handle).
-                    let snap_src = comp.layer(l).map(|layer| effectcraft_engine::viewer::layer_features(ectx, layer)).and_then(|f| {
-                        let c = map.to_comp(press);
-                        f.into_iter().min_by(|a, b| {
-                            let da = (a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2);
-                            let db = (b[0] - c[0]).powi(2) + (b[1] - c[1]).powi(2);
-                            da.total_cmp(&db)
-                        })
-                    });
-                    // A layer whose parent (or grandparent…) is dragged too rides along with it:
-                    // moving it as well would add the drag twice. It is still duplicated.
-                    let led = led_by_a_moved_ancestor(comp, &layers);
-                    // Alt-drag duplicates the dragged layers and moves the copies; the copy and the
-                    // drag are one undo step.
-                    let layers = if mods.alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
-                    let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
-                    let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
-                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src, applied_path })
+                    begin_layer_move(app, ui, ectx, comp, l, cpt, mods.alt)
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
                     // selected); otherwise it starts from a clean selection.
