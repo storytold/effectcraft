@@ -455,6 +455,8 @@ impl TimelineState {
 pub enum ScrollTo {
     /// D: the current time, centred in the time graph.
     Time,
+    /// A jump (I, O, J, K and the like): the current time, only if it is out of view.
+    JumpedTime,
     /// X: the topmost selected layer, at the top of the layers.
     Layer,
     /// A revealed property, at the top of the rows.
