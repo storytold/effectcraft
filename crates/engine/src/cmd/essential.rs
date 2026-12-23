@@ -1031,6 +1031,44 @@ pub fn template_media_files(path: &str, bytes: &[u8]) -> std::result::Result<usi
     Ok(count_media(&template_media_dir(path), &entries))
 }
 
+fn merge_template(project: &mut Project, sub: Project, name: &str) -> Vec<u64> {
+    let folder = project.add_item(name, effectcraft_color::Label::Yellow, None, ItemKind::Folder);
+    let mut ids = Vec::with_capacity(sub.items.len());
+    for (id, mut item) in sub.items {
+        if item.parent.is_none() {
+            item.parent = Some(folder);
+        }
+        ids.push(id.0);
+        project.items.insert(id, item);
+    }
+    project.next_id = project.next_id.max(sub.next_id);
+    project.fix_next_id();
+    ids
+}
+
+/// Count the ids allocated by Essential Properties synchronization and by the optional
+/// precomp layer as well as the imported items, before extracting any media.
+fn template_import_next_id(project: &Project, sub: &Project, name: &str, source: ItemId, target: Option<ItemId>) -> u64 {
+    let mut candidate = project.clone();
+    merge_template(&mut candidate, sub.clone(), name);
+    essential::sync_project(project, &mut candidate);
+    if let Some((target, comp)) = target.and_then(|id| candidate.comp_arc(id).map(|c| (id, c)))
+        && let Some(item) = candidate.item(source)
+        && let Some(source_comp) = item.as_comp()
+    {
+        let name = item.name.clone();
+        let size = (source_comp.width, source_comp.height);
+        let duration = source_comp.duration;
+        let before_layer = candidate.clone();
+        let layer = effectcraft_project::build::layer(&mut candidate, &comp, &name, LayerSource::Comp { item: source }, size, Some(duration));
+        if let Some(comp) = candidate.comp_mut(target) {
+            comp.layers.insert(0, layer);
+        }
+        essential::sync_project(&before_layer, &mut candidate);
+    }
+    candidate.next_id
+}
+
 fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.importTemplate";
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ectemplate)"))?.to_string();
@@ -1043,8 +1081,16 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     // open project that has no room left). The manifest's `comp` shifts too, and it is not
     // checked by loading.
     let max = effectcraft_project::limits::MAX_NEXT_ID;
-    if sub.next_id.checked_add(s.project.next_id).is_none_or(|n| n > max) || tcomp.0.checked_add(s.project.next_id).is_none_or(|n| n > max) {
-        return Err(bad(C, format!("{path} can't be imported: the open project has no room left for its ids (they would go out of range)")));
+    let base = s.project.next_id;
+    let no_room = || bad(C, format!("{path} can't be imported: the open project has no room left for its ids (they would go out of range)"));
+    let new_comp = ItemId(tcomp.0.checked_add(base).filter(|n| *n <= max).ok_or_else(no_room)?);
+    if sub.next_id.checked_add(base).is_none_or(|n| n > max) {
+        return Err(no_room());
+    }
+    let target = if b_p(p, "addToComp") == Some(false) { None } else { comp_id(s, p).ok() };
+    essential::offset_ids(&mut sub, base);
+    if template_import_next_id(&s.project, &sub, &name, new_comp, target) > max {
+        return Err(no_room());
     }
     // Media next to the template: `<dir>/<stem> Media/<item>/<file>`. Every destination is
     // checked before anything is written, and a failed write undoes this import's files (#1227).
@@ -1130,25 +1176,14 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let target = if b_p(p, "addToComp") == Some(false) { None } else { comp_id(s, p).ok() };
-    let base = s.project.next_id;
-    essential::offset_ids(&mut sub, base);
-    let new_comp = ItemId(tcomp.0 + base);
-    let ids = s.edit("Import Template", None, |proj, st| {
-        let folder = proj.add_item(&name, effectcraft_color::Label::Yellow, None, ItemKind::Folder);
-        let mut ids = vec![];
-        for (id, mut it) in std::mem::take(&mut sub.items) {
-            if it.parent.is_none() {
-                it.parent = Some(folder);
-            }
-            ids.push(id.0);
-            proj.items.insert(id, it);
-        }
-        proj.next_id = proj.next_id.max(sub.next_id);
-        proj.fix_next_id();
+    let ids = match s.edit("Import Template", None, |proj, st| {
+        let ids = merge_template(proj, sub, &name);
         st.project_selection = vec![new_comp];
         Ok(ids)
-    })?;
+    }) {
+        Ok(ids) => ids,
+        Err(error) => return Err(bad(C, format!("{error}{}", undo.run(s)))),
+    };
     let mut layer = Value::Null;
     let mut instance = Value::Null;
     if let Some(cid) = target

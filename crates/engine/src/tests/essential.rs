@@ -484,9 +484,16 @@ fn template_import_checks_the_combined_id_counter() {
     assert!(e.to_string().contains("out of range") && e.to_string().contains("open project"), "{e}");
     assert_eq!((t.project.next_id, t.project.items.len()), (over, items));
     assert!(!dir.join("Card Media").exists(), "nothing was written");
-    // Exactly at the bound: imported.
+    // The template fits exactly, but the requested precomp layer would exceed the bound.
     std::sync::Arc::make_mut(&mut t.project).next_id = over - 1;
-    t.execute("essential.importTemplate", json!({"path": path})).unwrap();
+    let before = t.project.clone();
+    let e = t.execute("essential.importTemplate", json!({"path": path})).unwrap_err();
+    assert!(e.to_string().contains("no room left"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&t.project, &before));
+    assert!(!dir.join("Card Media").exists(), "nothing was written");
+
+    t.execute("essential.importTemplate", json!({"path": path, "addToComp": false})).unwrap();
+    assert_eq!(t.project.next_id, MAX_NEXT_ID);
     assert!(t.project.items.len() > items);
     assert!(dir.join("Card Media").join("4").join("clip.png").is_file(), "the accepted import extracts the media");
 }
