@@ -466,7 +466,9 @@ pub async fn run_request_async(s: &mut Session, req: WorkerRequest, post: &Post)
     }
     JOB_ACCEL.with(|a| *a.borrow_mut() = accel);
     QUEUED.with(|q| *q.borrow_mut() = Some(vec![]));
-    match Project::from_json(&req.project) {
+    // The app's own copy of the open project, not a file: it may have allocated past the file-open
+    // id limit since it was opened.
+    match Project::from_json_transfer(&req.project) {
         Ok(p) => {
             s.replace_project(p, None);
             if let Err(e) = run_job(s, req.job, post.clone()).await {

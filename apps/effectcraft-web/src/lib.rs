@@ -18,12 +18,13 @@
 //! | cpal audio output | Web Audio: an AudioWorklet fed from the preview mixdown (`audio`) |
 //! | TCP control channel / MCP | `window.effectcraft` JavaScript API (`api`) |
 //!
-//! Storage, startup and download packaging are unit-tested natively.
+//! Storage, startup, download packaging and media handoff are unit-tested natively.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod downloads;
+pub mod media_handoff;
 pub mod startup;
 pub mod store;
 

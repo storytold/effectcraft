@@ -288,8 +288,14 @@ impl Session {
             let mut keys = Vec::new();
             for (key, f) in read {
                 files.entry(key).or_insert_with(|| {
+                    // A gone movie needs relinking even if the pool has a cached
+                    // timing problem. Keep policy refusals distinct from absence.
+                    if f.mpeg_picture_clock && !f.missing && self.services.allows(&f.path) && !self.stored_paths.exists(self.services.as_ref(), &f.path) {
+                        return Some(missing_text(&f.path, key.proxy));
+                    }
                     // A footage flagged missing is not read either, whatever the disk says now.
                     self.read_problem(key, f)
+                        .or_else(|| f.mpeg_picture_clock.then(|| self.footage.clock_problem(f)).flatten())
                         .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
                         .or_else(|| f.missing.then(|| missing_text(&f.path, key.proxy)))
                 });

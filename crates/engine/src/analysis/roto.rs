@@ -288,20 +288,29 @@ pub(crate) fn freeze_refused(object_matte: bool, what: &str) -> Event {
     Event::Toast { message: format!("{}: the {what} changed while freezing", job_name(object_matte)), error: false }
 }
 
-fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
+/// Whether the saved Input Key is for `layer`'s frames in `p`. With `before`, the project
+/// before the edit that produced `p`, an edit that changed the Essential media overrides
+/// in force does not keep a key from a representation that names none of them
+/// ([`frames_key::key_matches_after_edit`]); without it (an imported project, judged as it
+/// stands) such a key is kept while its frames match.
+fn saved_input_matches(before: Option<&Project>, p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
     // Legacy keys place point defaults on the layer (only worked out when one is tried).
     let size = std::cell::OnceCell::new();
     let size = || *size.get_or_init(|| p.comp(comp).map(|c| layer_size(p, c, layer)).unwrap_or_default());
-    frames_key::key_matches(p, comp, layer, saved, |signature, era| match era {
+    let key = |signature, era| match era {
         Era::Current => frames_key::input_key_of(signature, layer, uid),
         Era::Legacy => frames_key::legacy::input_key_of(signature, layer, uid, size()),
-    })
+    };
+    match before {
+        Some(before) => frames_key::key_matches_after_edit(before, p, comp, layer, saved, key),
+        None => frames_key::key_matches(p, comp, layer, saved, key),
+    }
 }
 
 /// Whether the imported freeze still matches the final effect stack after input sync.
 pub(crate) fn imported_freeze_matches(p: &Project, comp: ItemId, layer: LayerId, uid: Uid) -> bool {
     let Some(layer) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
-    layer.props.find_group(uid).is_some_and(|g| has_frozen_matte(g) && saved_input_matches(p, comp, layer, uid, &str_of(g, INPUT_KEY)))
+    layer.props.find_group(uid).is_some_and(|g| has_frozen_matte(g) && saved_input_matches(None, p, comp, layer, uid, &str_of(g, INPUT_KEY)))
 }
 
 fn has_frozen_matte(g: &PropGroup) -> bool {
@@ -315,7 +324,7 @@ pub(crate) fn imported_object_matte_freezes(p: &Project) -> HashSet<EffectId> {
         for l in &comp.layers {
             let Some(effects) = l.effects() else { continue };
             for g in effects.groups().filter(|g| is_object_matte(g) && has_frozen_matte(g)) {
-                if saved_input_matches(p, cid, l, g.uid, &str_of(g, INPUT_KEY)) {
+                if saved_input_matches(None, p, cid, l, g.uid, &str_of(g, INPUT_KEY)) {
                     freezes.insert((cid, l.id, g.uid));
                 }
             }
@@ -373,7 +382,7 @@ pub(crate) fn rekey_imported_object_mattes(
                 om::rekey_frozen_input(&params, layer_size(p, c, l), c.frame_rate.as_f64(), &next, &media)
             });
             let inputs = inputs.map(|inputs| inputs.effects);
-            let matches = next == saved || saved_input_matches(p, cid, l, uid, &saved);
+            let matches = next == saved || saved_input_matches(None, p, cid, l, uid, &saved);
             let clear = frozen.is_none() && ((is_object_matte(g) && has_frozen_matte(g)) || (!matches && !saved.is_empty()));
             // The renderer skips disabled effects, including when another layer reads this one.
             if clear && l.switches.effects && g.enabled && (has_frozen_matte(g) || !str_of(g, TRACKED).is_empty()) {
@@ -427,7 +436,7 @@ pub(crate) fn sync(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerI
                 let old = before.comp(*cid).and_then(|bc| bc.layer(l.id)).and_then(|ol| ol.props.find_group(g.uid));
                 let saved_key = str_of(g, INPUT_KEY);
                 // Keep a matching old key: the frozen cache itself also hashes that key.
-                if !saved_input_matches(after, *cid, l, g.uid, &saved_key) {
+                if !saved_input_matches(Some(before), after, *cid, l, g.uid, &saved_key) {
                     set.push((*cid, l.id, g.uid, key));
                     todo.push((*cid, l.id, g.uid));
                 } else if old.is_none_or(|o| segmentation_changed(o, g)) {

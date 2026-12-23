@@ -302,8 +302,11 @@ impl Deliveries {
         self.retained
     }
 
+    /// Whether Render Downloads must show. An offered batch counts: the browser may have
+    /// silently blocked its automatic click, and the window's Retry is the only way back.
+    /// Offered bytes still stay out of [`Self::pending_bytes`], so they cannot fill the limit.
     pub(crate) fn needs_window(&self) -> bool {
-        self.batches.iter().any(|batch| !batch.offered())
+        !self.batches.is_empty()
     }
 
     // Automatic offers are single-part batches in creation order.
@@ -610,7 +613,7 @@ mod tests {
             let _ = d.add("clip", Arc::from([byte; 2]));
             let (id, part) = d.seal().unwrap();
             d.offer(id, part, true, |_, _| Ok(())).unwrap();
-            assert!(!d.needs_window());
+            assert!(d.needs_window(), "an offered download keeps its Retry window");
             assert_eq!(d.retained_bytes(), 2);
         }
         let last = d.batches()[0].id;
@@ -633,6 +636,26 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_automatic_download_keeps_its_retry_window() {
+        // The browser can silently block the automatic click while `offer` reports success.
+        // The single offered batch must still show Render Downloads, or Retry is unreachable.
+        let mut d = Deliveries::new(1024);
+        assert!(!d.needs_window());
+        let _ = d.add("/clip.mp4", Arc::from([42]));
+        let (id, index) = d.seal().unwrap();
+        d.offer(id, index, true, |_, _| Ok(())).unwrap();
+        assert_eq!(d.batches()[0].parts[index].state, PartState::Offered);
+        assert!(d.needs_window(), "offered-only batch must keep the Retry window reachable");
+        // Offered bytes stay out of the pending limit, but are still retained for Retry.
+        assert_eq!(d.pending_bytes(), 0);
+        assert_eq!(d.retained_bytes(), 1);
+        assert!(d.fits(PENDING_BYTES));
+        d.dismiss(id);
+        assert!(!d.needs_window());
+        assert_eq!(d.retained_bytes(), 0);
+    }
+
+    #[test]
     fn an_automatic_download_can_be_retried_even_if_the_browser_reported_success() {
         let mut d = Deliveries::new(1024);
         assert!(d.add("/clip.mp4", Arc::from([42])).is_none());
@@ -647,5 +670,6 @@ mod tests {
         .unwrap();
         assert_eq!(d.retained_bytes(), 0);
         assert!(d.batches().is_empty());
+        assert!(!d.needs_window());
     }
 }

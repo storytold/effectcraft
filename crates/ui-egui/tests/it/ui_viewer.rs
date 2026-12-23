@@ -538,6 +538,59 @@ fn bottom_bar_in_after_effects_order() {
 }
 
 #[test]
+fn bottom_bar_popups_open_above_their_buttons() {
+    for (button_id, item_prefix) in [("viewer.channel", "viewer.channelItem."), ("viewer.grid", "viewer.gridItem.")] {
+        let mut h = harness();
+        let button = rect(&h, button_id);
+        click(&mut h, button.center());
+        h.run_steps(3);
+        let items: Vec<_> = h.state().auto.elements.iter().filter(|e| e.id.starts_with(item_prefix)).map(|e| (e.id.clone(), e.rect)).collect();
+        assert!(!items.is_empty(), "{button_id} popup should be open");
+        let lowest = items.iter().map(|(_, r)| r[1] + r[3]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(lowest <= button.min.y, "{button_id} popup bottom ({lowest}) overlaps its button top ({})", button.min.y);
+    }
+}
+
+/// A window so short that less room is left above the bottom bar than the old 120-point minimum
+/// list height: the Channel, Grid and 3D View popups (the last with a long list of cameras) stay
+/// inside the window and off their buttons, scrolling instead of growing.
+#[test]
+fn bottom_bar_popups_stay_on_screen_and_off_their_buttons_in_a_short_window() {
+    fn short_harness() -> Harness<'static, EffectcraftApp> {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "View", "width": 640, "height": 360, "duration": 4})).unwrap();
+        let solid = s.execute("layer.newSolid", json!({"color": "#406080", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+        for i in 0..24 {
+            s.execute("layer.newCamera", json!({"name": format!("Camera {i}"), "position": [320, 180, -800], "poi": [320, 180, 0]})).unwrap();
+        }
+        let mut h = Harness::builder()
+            .with_size(vec2(1600.0, SHORT_HEIGHT))
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
+        h.run_steps(3);
+        h
+    }
+    const SHORT_HEIGHT: f32 = 200.0;
+    for (button_id, popup_id, item_prefix) in [
+        ("viewer.channel", "vw-channel-pop", "viewer.channelItem."),
+        ("viewer.grid", "vw-grid-pop", "viewer.gridItem."),
+        ("viewer.view3d", "vw-cam-pop", "viewer.view3dItem."),
+    ] {
+        let mut h = short_harness();
+        let button = rect(&h, button_id);
+        assert!(button.min.y < 128.0, "{button_id}: the window must leave under 128 points above the bar ({})", button.min.y);
+        click(&mut h, button.center());
+        h.run_steps(3);
+        assert!(h.state().auto.elements.iter().any(|e| e.id.starts_with(item_prefix)), "{button_id} popup should be open");
+        let area = h.ctx.memory(|m| m.area_rect(egui::Id::unique(popup_id).with("area"))).unwrap_or_else(|| panic!("{button_id} popup area"));
+        let screen = h.ctx.content_rect();
+        assert!(area.top() >= screen.top(), "{button_id} popup top ({}) is above the window", area.top());
+        assert!(area.bottom() <= button.min.y, "{button_id} popup bottom ({}) covers its button (top {})", area.bottom(), button.min.y);
+    }
+}
+
+#[test]
 fn region_of_interest_is_drawn_in_the_viewer() {
     let mut h = harness();
     let at = rect(&h, "viewer.roi").center();

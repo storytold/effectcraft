@@ -145,8 +145,9 @@ Commands (CLI, MCP, control channel):
 - `threeD.defaultRenderer`: Default 3D Renderer
 - `labels.N.name` / `labels.N.color`: the 16 label names and colours, used by the Label menu,
   the timeline, project panel, render queue and viewer handles
-- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) and Motion
-  Blur switches limit the layers of the nested comp (viewer, Render Queue, `render`)
+- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) switch limits
+  the layers of the nested comp, and a nested comp follows the Enable Motion Blur switch of the
+  comp it is rendered in instead of its own (viewer, Render Queue, `render`)
 - `general.preserveConstantVertexCount`: adding or deleting mask / shape path vertices at one
   keyframe does the same on every other keyframe (added vertices split the matching segment)
 - `general.syncTimeRelatedItems`: moving the current time moves it in the comps nested in this
@@ -269,6 +270,9 @@ Commands (CLI, MCP, control channel):
 - `video.enableOutput`, `video.device`, `video.outputDuringPlayback`, `video.mirrorOnMonitor`,
   `video.disableWhenBackground`: Video Preview, a second window (or full screen on the display
   it is on) showing the composition frame, Mercury Transmit-style
+- `video.windowPosition`: where the Video Preview window last was (`[x, y]`, its outer top-left
+  in points; empty until it is first shown), saved when it moves so it reopens, and goes full
+  screen, on the same monitor
 - `threeD.showReferenceAxes`: world X/Y/Z axes in the viewer corner of comps with 3D layers
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
@@ -341,6 +345,27 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   Untitled projects go to the custom folder, or to `EffectCraft Auto-Save` in the config directory.
 - Every project and auto-save write is atomic: a temporary file is written and flushed, then
   renamed over the target, so a crash mid-write leaves the previous file intact.
+- On Linux and macOS a save keeps the file's mode. When a save replaces an existing file, the
+  temporary file is readable by its owner only until it has that file's mode, so a private project
+  is never written into a more open file; if the file system refuses the mode, the save goes on
+  with the owner-only file. The new file also gets the old file's group when that is allowed; when it
+  isn't, the old group's access bits are not copied, so another group never reads what only the old
+  group could. A new file gets the usual default mode.
+- A project save through a symbolic link replaces the file the link points to, with the temporary
+  file next to that file, and the link stays. A link to a file that doesn't exist is an error, and
+  nothing is written. A chain is followed up to the operating system's own limit (40 links on
+  Linux, 32 on macOS and FreeBSD); a longer chain is an error. Settings, auto-saves and caches
+  don't follow links. File ▸ Save refuses to write, and writes nothing, when the project's path
+  now leads to another file than the one it was opened from or last saved to (a link pointed
+  elsewhere, or put where the file was); File ▸ Save As to that path writes the file it now leads
+  to. A link pointed elsewhere while the project is being written is an error that names the file
+  the project went to, and the project stays unsaved. An export, Save a Copy or Collect Files is refused onto the project's path, the file it
+  leads to, every link on the way, and the file it led to when the project was opened or last
+  saved.
+- A project opened, imported or used as the New Project template through a symbolic link takes its
+  relative footage paths, and looks for footage moved with it, from the folder of the file the link
+  points to, not the link's folder, so a save through the link keeps them pointing at the same
+  files.
 - The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
   A save by another process reloads the project into the running session once it has no unsaved
   changes or active render; otherwise the status line asks for File ▸ Revert. Auto-save keeps

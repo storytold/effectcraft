@@ -74,6 +74,11 @@ effectcraft-ui-egui = { workspace = true, features = ["test-support"] }
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 egui_kittest = { workspace = true, features = ["eframe", "wgpu"] }
 pollster = "1"
+# `ui_display_webgl.rs` uses `naga::front::wgsl` and `naga::back::glsl` via `eframe::wgpu::naga`,
+# but nothing declares those features. On Linux another workspace member unifies `glsl-out` on
+# (GLES); on macOS (Metal, no GLES) it is configured out and the test fails to compile (#5152).
+# Declaring it test-only makes the features explicit on every platform; version matches wgpu's naga.
+naga = { version = "30", features = ["wgsl-in", "glsl-out"] }
 effectcraft-segment = { workspace = true }
 effectcraft-host = { workspace = true }
 effectcraft-media = { workspace = true }

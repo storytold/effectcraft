@@ -16,11 +16,12 @@ impl std::ops::Deref for Shared {
     }
 }
 
+static TURN: Mutex<()> = Mutex::new(());
+
 /// The shared device, or `None` (the test skips). With `EFFECTCRAFT_REQUIRE_GPU=1` a missing adapter or
 /// device fails the test; an adapter SAM 2 refuses ([`refusal`]: CI's lavapipe is a software one) still skips,
 /// since SAM 2 runs on the CPU there.
 pub(crate) fn gpu() -> Option<Shared> {
-    static TURN: Mutex<()> = Mutex::new(());
     let guard = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     match Gpu::shared() {
         Ok(g) => Some(Shared(guard, g)),
@@ -803,4 +804,42 @@ fn the_gpu_decoder_matches_the_cpu_decoder() {
             assert_eq!(chosen.as_slice(), &all[plane * side..(plane + 1) * side], "{what}: mask {i} is plane {plane}");
         }
     }
+}
+
+/// DirectX 12 compiles the kernels with FXC, which rejects WGSL that every other backend takes; SAM 2 then runs on the CPU.
+/// The other tests see it only where wgpu chose DirectX 12, so this one asks for it, on Windows' software adapter (WARP):
+/// the compiler is the same, and every Windows has it.
+#[cfg(windows)]
+#[test]
+fn every_kernel_builds_on_directx_12() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    let options = wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() };
+    let adapter = pollster::block_on(wgpu::Instance::new(desc).request_adapter(&options)).expect("Windows has a software DirectX 12 adapter");
+    let info = adapter.get_info();
+    assert_eq!(info.backend, wgpu::Backend::Dx12);
+    let limits = wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() };
+    let (device, _queue) = pollster::block_on(adapter.request_device(&limits)).unwrap();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+    // the name after each `@compute … fn`
+    let kernels: Vec<&str> = SHADER.split("@compute").skip(1).filter_map(|s| s.split_once("fn ")?.1.split('(').next()).collect();
+    assert!(kernels.contains(&"matmul"), "{kernels:?}");
+    let failed: Vec<String> = kernels
+        .iter()
+        .filter_map(|entry| {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let _ = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            pollster::block_on(scope.pop()).map(|e| format!("{entry}: {e}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{} of {} kernels do not build on {} ({:?}): {failed:#?}", failed.len(), kernels.len(), info.name, info.backend);
 }
