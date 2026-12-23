@@ -251,6 +251,14 @@ pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: It
     !media.is_empty() && key(signature(after, comp, layer), Era::Current) == saved
 }
 
+/// The old renderer clamped imported values at 100. Animation can also
+/// cross the old limit between keys, making a saved analysis unsafe to reuse.
+fn changed_sub_influence(g: &PropGroup) -> bool {
+    g.enabled
+        && matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.noise.fractal" | "ec.noise.turbulent"))
+        && g.prop("subSettings/subInfluence").is_some_and(|p| !p.keys.is_empty() || p.expr.is_some() || matches!(p.value, Value::Scalar(v) if v > 100.0))
+}
+
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
 /// no value can end its field early.
 struct Text(String);
@@ -868,6 +876,9 @@ impl Text {
         self.str("group", match_id);
         self.str("name", name);
         self.group_kind(kind);
+        if changed_sub_influence(g) {
+            self.word("extendedSubInfluence");
+        }
         self.field("enabled", enabled);
         for c in children {
             match c {
