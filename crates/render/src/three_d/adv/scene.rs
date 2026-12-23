@@ -1069,8 +1069,8 @@ pub(crate) fn build(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)
     build_at(r, ctx, None, run, out)
 }
 
-/// Whether a layer's motion is blurred (the renderer's gate: Motion Blur switch, comp setting,
-/// render option and the precomp layers above).
+/// Whether a layer's motion is blurred (the renderer's gate: Motion Blur switch, the comp's
+/// switch in effect and the render option; see `Renderer::mb_on`).
 pub(crate) fn motion_blurred(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> bool {
     r.mb_on(ctx, layer)
 }

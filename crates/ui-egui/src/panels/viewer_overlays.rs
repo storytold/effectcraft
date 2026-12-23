@@ -65,6 +65,7 @@ pub(crate) struct PathInfo {
     pub m: Mat3,
     pub sp: ShapePath,
     pub is_mask: bool,
+    pub locked: bool,
     /// Mask feather points' radius handles on screen (feather point index, handle position).
     pub feather: Vec<(usize, Pos2)>,
 }
@@ -91,12 +92,6 @@ pub(crate) fn segment(sp: &ShapePath, i: usize) -> Option<[[f64; 2]; 4]> {
     Some([a, [a[0] + to[0], a[1] + to[1]], [d[0] + ti[0], d[1] + ti[1]], d])
 }
 
-/// The path segment under a screen point: (layer, path uid, segment, t), `t` being the point of the
-/// segment nearest `pos`, from 0 to 1.
-pub(crate) fn segment_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
-    segment_where(paths, map, pos, tol, |_| true)
-}
-
 /// Where a vertex can be added to a path at `pos`: [`segment_at`], but not within `reach` points of
 /// either end of the segment, where the press is on the vertex that is there.
 pub(crate) fn insert_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, reach: f32) -> Option<(LayerId, u64, usize, f64)> {
@@ -111,10 +106,10 @@ pub(crate) fn insert_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32
 }
 
 /// The mask (not a shape path) whose outline passes within `tol` points of `pos`, and the comp point
-/// of the outline nearest `pos`: a press there selects that mask and a drag moves it. Every mask of
-/// the layer counts, the nearest outline wins.
+/// of the outline nearest `pos`: a press there selects that mask and a drag moves it. Every unlocked
+/// mask of the layer counts, the nearest outline wins.
 pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(&'a PathInfo, [f64; 2])> {
-    let (layer, uid, i, t) = segment_where(paths, map, pos, tol, |p| p.is_mask)?;
+    let (layer, uid, i, t) = segment_at(paths.iter().filter(|p| p.is_mask && !p.locked), map, pos, tol)?;
     let p = paths.iter().find(|p| p.is_mask && p.layer == layer && p.uid == uid)?;
     let c = segment(&p.sp, i)?;
     let q = cubic(c[0], c[1], c[2], c[3], t);
@@ -122,9 +117,11 @@ pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2
     Some((p, [at.x, at.y]))
 }
 
-fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep: impl Fn(&PathInfo) -> bool) -> Option<(LayerId, u64, usize, f64)> {
+/// The path segment under a screen point: (layer, path uid, segment, t), `t` being the point of the
+/// segment nearest `pos`, from 0 to 1. The nearest segment wins.
+pub(crate) fn segment_at<'a>(paths: impl IntoIterator<Item = &'a PathInfo>, map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
     let mut best: Option<(f32, (LayerId, u64, usize, f64))> = None;
-    for p in paths.iter().filter(|p| keep(p)) {
+    for p in paths {
         for i in 0..p.sp.vertices.len() {
             let Some(c) = segment(&p.sp, i) else { continue };
             let Some((d, t)) = nearest_on_segment(c, &p.m, map, pos) else { continue };
@@ -202,13 +199,9 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
     best
 }
 
-/// The open path whose last vertex lies within `tol` points of `pos`: the Pen resumes it there.
-pub(crate) fn open_end_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64)> {
-    paths.iter().find_map(|p| {
-        let v = p.sp.vertices.last().filter(|_| !p.sp.closed)?;
-        let q = p.m.apply(gv2(v[0], v[1]));
-        (map.to_screen([q.x, q.y]).distance(pos) < tol).then_some((p.layer, p.uid))
-    })
+/// Whether vertex `index` of path `uid` is the last vertex of an open path: the Pen resumes it there.
+pub(crate) fn is_open_end(paths: &[PathInfo], layer: LayerId, uid: u64, index: usize) -> bool {
+    paths.iter().any(|p| p.layer == layer && p.uid == uid && !p.sp.closed && p.sp.vertices.len() == index + 1)
 }
 
 /// A mask or shape path of a layer by group uid, evaluated at the context time.
@@ -218,8 +211,17 @@ pub(crate) fn path_of(ectx: &EvalCtx, layer: LayerId, uid: u64) -> Option<PathIn
     let sp = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned())?;
     let (m, _) = super::viewer::l2c(ectx, l);
     let is_mask = matches!(g.kind, GroupKind::Mask { .. });
+    let locked = is_locked_mask(g);
     let m = if is_mask { m } else { m * effectcraft_engine::render::shapes::item_matrix(ectx, l, uid).unwrap_or(Mat3::IDENTITY) };
-    Some(PathInfo { layer, uid, m, sp, is_mask, feather: Vec::new() })
+    Some(PathInfo { layer, uid, m, sp, is_mask, locked, feather: Vec::new() })
+}
+
+pub(crate) fn is_locked_mask(g: &effectcraft_engine::project::PropGroup) -> bool {
+    matches!(g.kind, GroupKind::Mask { locked: true, .. })
+}
+
+pub(crate) fn on_locked_mask(comp: &Comp, v: &VertexRef) -> bool {
+    comp.layer(v.layer).and_then(|l| l.props.find_group(v.mask)).is_some_and(is_locked_mask)
 }
 
 /// The path on screen: `sp` through `m` and the viewer map, flattened, with the closing point
@@ -275,6 +277,36 @@ pub(crate) fn flatten(sp: &ShapePath, m: &Mat3, map: &ViewerMap) -> Vec<Pos2> {
     pts
 }
 
+fn previewed_mask(app: &EffectcraftApp, comp: effectcraft_engine::project::ItemId) -> Option<(u64, u64)> {
+    super::forms::previewed(app)?;
+    let base = &app.dialog_state.form.base;
+    let id = |k: &str| base.get(k).and_then(serde_json::Value::as_u64);
+    (id("comp")? == comp.0).then_some((id("layer")?, id("mask")?))
+}
+
+pub(crate) fn draw_form_preview(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx) {
+    let Some((layer, mask)) = previewed_mask(app, ectx.comp_id) else { return };
+    let Some(shown) = super::forms::previewed(app).cloned() else { return };
+    let Some(l) = shown.comp(ectx.comp_id).and_then(|c| c.layer(LayerId(layer))) else { return };
+    let Some(g) = l.masks().and_then(|m| m.find_group(mask)) else { return };
+    let GroupKind::Mask { color, .. } = g.kind else { return };
+    let Some(sp) = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned()) else { return };
+    let (m, _) = super::viewer::l2c(ectx, l);
+    let col = Color32::from_rgb(color[0], color[1], color[2]);
+    let line = flatten(&sp, &m, map);
+    let area = line.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_center_size(*p, vec2(1.0, 1.0))));
+    // flatten drops an outline whose box is beyond f32::MAX; then nothing is drawn, so nothing is registered.
+    let drawn = !line.is_empty();
+    painter.add(egui::Shape::line(line, Stroke::new(2.0, col)));
+    for v in &sp.vertices {
+        let c = m.apply(gv2(v[0], v[1]));
+        painter.circle_filled(map.to_screen([c.x, c.y]), 3.0, col);
+    }
+    if drawn {
+        app.auto.add("viewer.maskShapePreview", area, "Mask Shape preview");
+    }
+}
+
 /// Draw the masks and (on shape layers) shape paths of a selected layer with their vertices;
 /// selected vertices show their tangent handles. Collects vertex hits and paths.
 #[allow(clippy::too_many_arguments)]
@@ -293,23 +325,24 @@ pub(crate) fn draw_paths(
     paths: &mut Vec<PathInfo>,
 ) {
     let (m, _) = super::viewer::l2c(ectx, l);
-    let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool)> = vec![];
+    let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool, bool)> = vec![];
+    let previewed = previewed_mask(app, ectx.comp_id).filter(|(layer, _)| *layer == l.id.0).map(|(_, mask)| mask);
     if let Some(masks) = l.masks() {
-        for g in masks.groups() {
+        for g in masks.groups().filter(|g| Some(g.uid) != previewed) {
             let GroupKind::Mask { color, locked, .. } = g.kind else { continue };
             if locked && app.session.state.hide_locked_masks {
                 continue;
             }
             let Some(sp) = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned()) else { continue };
-            list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true));
+            list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true, locked));
         }
     }
     for (uid, sp) in effectcraft_engine::viewer::shape_paths(ectx, l) {
         let im = effectcraft_engine::render::shapes::item_matrix(ectx, l, uid).unwrap_or(Mat3::IDENTITY);
         let name = l.props.find_group(uid).map(|g| g.name.clone()).unwrap_or_default();
-        list.push((uid, name, sp, m * im, label_col, false));
+        list.push((uid, name, sp, m * im, label_col, false, false));
     }
-    for (uid, name, sp, pm, mc, is_mask) in list {
+    for (uid, name, sp, pm, mc, is_mask, locked) in list {
         painter.add(egui::Shape::line(flatten(&sp, &pm, map), Stroke::new(1.0, mc)));
         let scr = |p: [f64; 2]| {
             let c = pm.apply(gv2(p[0], p[1]));
@@ -342,7 +375,7 @@ pub(crate) fn draw_paths(
         for (i, h) in &feather {
             app.auto.add(&format!("viewer.mask.{uid}.feather.{i}"), Rect::from_center_size(*h, vec2(8.0, 8.0)), &name);
         }
-        paths.push(PathInfo { layer: l.id, uid, m: pm, sp, is_mask, feather });
+        paths.push(PathInfo { layer: l.id, uid, m: pm, sp, is_mask, locked, feather });
     }
 }
 
@@ -407,6 +440,11 @@ pub(crate) struct KeyHit {
 }
 
 impl KeyHit {
+    /// Separated X / Y Position have no spatial interpolation to convert.
+    pub(crate) fn converts(&self) -> bool {
+        self.axes.is_none()
+    }
+
     /// The keys this dot stands for: Position's, or the X and Y Position keys at its time.
     pub(crate) fn key_refs(&self) -> Vec<KeyRef> {
         match self.axes {
@@ -1181,7 +1219,18 @@ mod tests {
     fn info(vertices: Vec<[f64; 2]>, closed: bool) -> PathInfo {
         let n = vertices.len();
         let sp = ShapePath { vertices, in_tangents: vec![[0.0; 2]; n], out_tangents: vec![[0.0; 2]; n], closed, feather: Vec::new() };
-        PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, feather: Vec::new() }
+        PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, locked: false, feather: Vec::new() }
+    }
+
+    /// A locked mask's outline is no target: a press there neither selects nor moves it.
+    #[test]
+    fn a_locked_mask_has_no_outline_to_press() {
+        let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
+        let mut mask = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], true);
+        let on_the_edge = egui::pos2(30.0, 10.0);
+        assert!(mask_edge_at(std::slice::from_ref(&mask), &map, on_the_edge, 6.0).is_some());
+        mask.locked = true;
+        assert!(mask_edge_at(std::slice::from_ref(&mask), &map, on_the_edge, 6.0).is_none());
     }
 
     /// A piece of a 3D layer's outline that bends one way and then the other has its middle on its
@@ -1264,7 +1313,7 @@ mod tests {
             closed: false,
             feather: vec![],
         };
-        let paths = [PathInfo { layer: LayerId(1), uid: 1, m: Mat3::IDENTITY, sp: sp.clone(), is_mask: true, feather: vec![] }];
+        let paths = [PathInfo { layer: LayerId(1), uid: 1, m: Mat3::IDENTITY, sp: sp.clone(), is_mask: true, locked: false, feather: vec![] }];
         let map = ViewerMap { origin: Pos2::ZERO, zoom: 32.0, comp: [640.0, 400.0], area: Rect::EVERYTHING };
         let c = segment(&sp, 0).unwrap();
         for step in [0.5, 10.5, 20.5, 30.5, 40.5, 47.5] {
@@ -1291,7 +1340,7 @@ mod tests {
         };
         let m = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0001, 0.0, 1.0]]);
         assert!(!m.is_affine());
-        let paths = [PathInfo { layer: LayerId(1), uid: 1, m, sp: sp.clone(), is_mask: true, feather: vec![] }];
+        let paths = [PathInfo { layer: LayerId(1), uid: 1, m, sp: sp.clone(), is_mask: true, locked: false, feather: vec![] }];
         let map = ViewerMap { origin: Pos2::ZERO, zoom: 32.0, comp: [640.0, 400.0], area: Rect::EVERYTHING };
         let c = segment(&sp, 0).unwrap();
         for step in [0.5, 10.5, 20.5, 30.5, 40.5, 47.5] {
@@ -1373,11 +1422,11 @@ mod tests {
     /// #912: clicking the last vertex of an open path with the Pen resumes that path.
     #[test]
     fn pen_resumes_an_open_path_at_its_last_vertex() {
-        let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
         let open = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], false);
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(52.0, 49.0), 8.0), Some((LayerId(3), 7)));
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(10.0, 10.0), 8.0), None, "first vertex");
+        assert!(is_open_end(std::slice::from_ref(&open), LayerId(3), 7, 2));
+        assert!(!is_open_end(std::slice::from_ref(&open), LayerId(3), 7, 0), "first vertex");
+        assert!(!is_open_end(std::slice::from_ref(&open), LayerId(3), 8, 2), "another path");
         let closed = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], true);
-        assert_eq!(open_end_at(&[closed], &map, egui::pos2(50.0, 50.0), 8.0), None, "closed path");
+        assert!(!is_open_end(&[closed], LayerId(3), 7, 2), "closed path");
     }
 }
