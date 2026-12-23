@@ -914,20 +914,28 @@ fn frame_target(b: &Buf, width: f64) -> Option<(u32, u32, f64)> {
 fn grow_frame(ctx: &EffectCtx, b: &mut Buf, (w, h): (u32, u32), target: Option<(u32, u32, f64)>) {
     let Some((_, _, k)) = target else { return };
     if ctx.adjustment {
-        b.img = per_eye_to(&b.img, layout(ctx), (w, h), |eye, _, (w, h)| if k > 1.0 { effectcraft_raster::resample(eye, w, h) } else { enlarge(eye, w, h) });
+        b.img = per_eye_to(&b.img, layout(ctx), (w, h), |eye, _, (w, h)| resize(eye, w, h));
     } else {
         b.scale *= k;
         b.offset = [b.offset[0] * k, b.offset[1] * k];
     }
 }
 
-/// `img` at `w` × `h` pixels, up to its edges, which [`effectcraft_raster::resample`] would fade.
-fn enlarge(img: &Image, w: u32, h: u32) -> Image {
+/// `img` at `w` × `h` pixels, opaque up to its edges, which [`effectcraft_raster::resample`] fades.
+fn resize(img: &Image, w: u32, h: u32) -> Image {
     let (sx, sy) = (f64::from(img.width) / f64::from(w), f64::from(img.height) / f64::from(h));
+    // Each pixel is the mean of as many samples as it covers pixels of `img`, at least one.
+    let (nx, ny) = (sx.ceil() as u32, sy.ceil() as u32);
     let mut out = Image::new(w, h);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            *px = img.sample_bilinear_clamped((x as f64 + 0.5) * sx, (y as f64 + 0.5) * sy);
+            let mut sum = [0.0; 4];
+            for (i, j) in (0..ny).flat_map(|j| (0..nx).map(move |i| (i, j))) {
+                let (u, v) = (x as f64 + (f64::from(i) + 0.5) / f64::from(nx), y as f64 + (f64::from(j) + 0.5) / f64::from(ny));
+                let sample = img.sample_bilinear_clamped(u * sx, v * sy);
+                sum = std::array::from_fn(|c| sum[c] + sample[c]);
+            }
+            *px = sum.map(|c| c / (nx * ny) as f32);
         }
     });
     out
@@ -2097,6 +2105,17 @@ mod tests {
         assert!((mono.img.get(5, 15)[0] - 0.2).abs() > 0.01);
     }
 
+    /// What the effect `id` makes of `img`, a stereo picture on an adjustment layer.
+    fn on_an_adjustment_layer(id: &str, layout: u32, width: f64, img: Image) -> Image {
+        let spec = crate::find(id).unwrap();
+        let size = [f64::from(img.width), f64::from(img.height)];
+        let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+        params.values.insert("frameLayout".into(), Value::Enum(layout));
+        params.values.insert("outputFrameWidth".into(), num(width));
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: true, env: EffectEnv::default() };
+        crate::apply(spec, &ctx, Buf { img, offset: [0.0; 2], scale: 1.0 }).img
+    }
+
     /// #5434: an adjustment layer's frame goes back to the comp's size, one eye at a time.
     #[test]
     fn stereo_eyes_stay_apart_on_an_adjustment_layer_at_another_frame_width() {
@@ -2108,12 +2127,7 @@ mod tests {
             for (x, y) in (0..32).flat_map(|y| (0..64).map(move |x| (x, y))) {
                 img.set(x, y, if left_eye(x, y) { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] });
             }
-            let spec = crate::find(id).unwrap();
-            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [64.0, 32.0]))).collect() };
-            params.values.insert("frameLayout".into(), Value::Enum(layout));
-            params.values.insert("outputFrameWidth".into(), num(width));
-            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [64.0, 32.0], seed: 1, adjustment: true, env: EffectEnv::default() };
-            let out = crate::apply(spec, &ctx, Buf { img, offset: [0.0; 2], scale: 1.0 }).img;
+            let out = on_an_adjustment_layer(id, layout, width, img);
             assert_eq!((out.width, out.height), (64, 32));
             for (x, y) in (0..32).flat_map(|y| (0..64).map(move |x| (x, y))) {
                 let [r, _, b, _] = out.get(x, y);
@@ -2121,6 +2135,25 @@ mod tests {
                 assert!(other == 0.0, "{id} at {width}: {other} of the other eye at {x}, {y}");
             }
         }
+    }
+
+    #[test]
+    fn an_opaque_stereo_picture_stays_opaque_on_an_adjustment_layer_at_a_larger_frame_width() {
+        // Of three rows, one eye gets two. Its frame at this width has seven.
+        let mut img = Image::new(64, 3);
+        img.data.fill([1.0; 4]);
+        let out = on_an_adjustment_layer("ec.vr.converter", 1, 300.0, img);
+        assert!(out.data.iter().all(|px| (px[3] - 1.0).abs() < 1e-6), "{:?}", out.data.iter().map(|px| px[3]).fold(1.0, f32::min));
+    }
+
+    #[test]
+    fn a_frame_made_smaller_is_averaged() {
+        let mut img = Image::new(6, 3);
+        for (x, y) in (0..3).flat_map(|y| (0..6).map(move |x| (x, y))) {
+            img.set(x, y, [f32::from(x % 2 == 0), 0.0, 0.0, 1.0]);
+        }
+        let out = resize(&img, 2, 1);
+        assert!((out.get(0, 0)[0] - 2.0 / 3.0).abs() < 1e-6 && (out.get(1, 0)[0] - 1.0 / 3.0).abs() < 1e-6, "{:?}", out.data);
     }
 
     #[test]
