@@ -168,6 +168,29 @@ fn dragging_over_keyframe_diamonds_sets_them_all() {
     assert_eq!(keys(&h), [2, 2, 1, 1], "starting on a keyframe removes them");
     drag(&mut h, last, last, 1);
     assert_eq!(keys(&h), [2, 2, 1, 2], "a click changes one property");
+
+    let press_first = |h: &mut Harness<'_, EffectcraftApp>| {
+        h.event(Event::PointerMoved(first));
+        h.step();
+        h.event(Event::PointerButton { pos: first, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+    };
+    let release = Event::PointerButton { pos: last, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    h.state_mut().session.execute("time.set", json!({"time": 2.0})).unwrap();
+    press_first(&mut h);
+    // A native frame can carry both the last movement and the button release.
+    h.input_mut().events.extend([Event::PointerMoved(last), release.clone()]);
+    h.run_steps(2);
+    let after_release = keys(&h);
+
+    h.state_mut().session.execute("time.set", json!({"time": 3.0})).unwrap();
+    press_first(&mut h);
+    h.state_mut().session.execute("time.set", json!({"time": 3.5})).unwrap();
+    h.event(Event::PointerMoved(last));
+    h.step();
+    h.event(release);
+    h.run_steps(2);
+    assert_eq!((after_release, keys(&h)), (vec![3, 3, 2, 3], vec![4, 3, 2, 3]), "the release crosses rows, but a playhead move ends the gesture");
 }
 
 /// #284: pressing a stopwatch and dragging over the stopwatches below gives every property the

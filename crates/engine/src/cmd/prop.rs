@@ -745,7 +745,11 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn toggle_key(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.toggleKey")?;
-    let want = b_p(p, "value");
+    let want = match p.get("value") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(bad("prop.toggleKey", "`value` must be a boolean")),
+    };
     with_prop(s, "Add/Remove Keyframe", merge_p(p), cid, lid, uid, |pr, lt| {
         if pr.static_only {
             return Err(bad("prop.toggleKey", "this property can't be animated"));

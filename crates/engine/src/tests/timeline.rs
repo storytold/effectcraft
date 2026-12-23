@@ -1678,6 +1678,14 @@ fn toggle_transform_key_covers_selected_layers_separated_position_and_3d_rotatio
     assert!(s.execute("keys.toggleTransform", json!({"prop": "skew"})).is_err());
 }
 
+#[test]
+fn toggle_key_rejects_a_non_boolean_target_without_toggling() {
+    let (mut s, layer) = setup();
+    let path = "transform/scale";
+    assert!(s.execute("prop.toggleKey", json!({"layer": layer, "path": path, "value": "false"})).is_err());
+    assert!(prop(&s, layer, path).keys.is_empty());
+}
+
 /// #355, #491: with several layers selected, the stopwatch, the keyframe button and value edits
 /// (`selected: true`, as the panels send them) apply to every selected layer in one undo step; a
 /// scrub (`offset`) moves each layer by the same amount, a typed value sets them all.
