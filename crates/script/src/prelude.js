@@ -157,6 +157,16 @@ var $ = {
   evalFile: function (file, timeout) { return __evalFile(__str(file)); },
 };
 
+// The text of `{ en: "Yes", de: "Ja" }` in the language of `$.locale` (English when it has none), or
+// the default in a "$$$/path=default" string, with %1, %2… replaced by the other arguments.
+// Assigned, not declared, so a script can still have its own `const localize`.
+__ecGlobal.localize = function (what) {
+  var args = arguments, text = what;
+  if (what !== null && typeof what === "object") text = what[$.locale] ?? what[$.locale.split("_")[0]] ?? what.en;
+  text = __str(text).replace(/^\$\$\$\/[^=]*=/, "");
+  return text.replace(/%(\d+)/g, function (all, n) { return n > 0 && n < args.length ? __str(args[n]) : all; });
+};
+
 // ------------------------------------------------------------------ BridgeTalk
 
 // Which application a script runs in, for scripts and frameworks that ask during initialisation.
