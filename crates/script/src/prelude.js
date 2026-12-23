@@ -94,6 +94,8 @@ var LayerSamplingQuality = __enum("LayerSamplingQuality", ["BILINEAR", "BICUBIC"
 var FrameBlendingType = __enum("FrameBlendingType", ["NO_FRAME_BLEND", "FRAME_MIX", "PIXEL_MOTION"], 4012);
 var AutoOrientType = __enum("AutoOrientType", ["NO_AUTO_ORIENT", "ALONG_PATH", "CAMERA_OR_POINT_OF_INTEREST", "CHARACTERS_TOWARD_CAMERA"], 4212);
 var MaskMode = __enum("MaskMode", ["NONE", "ADD", "SUBTRACT", "INTERSECT", "LIGHTEN", "DARKEN", "DIFFERENCE"], 6812);
+var MaskMotionBlur = __enum("MaskMotionBlur", ["SAME_AS_LAYER", "ON", "OFF"], 7012);
+var MaskFeatherFalloff = __enum("MaskFeatherFalloff", ["FFO_LINEAR", "FFO_SMOOTH"], 7212);
 var RQItemStatus = __enum("RQItemStatus", ["WILL_CONTINUE", "NEEDS_OUTPUT", "UNQUEUED", "QUEUED", "RENDERING", "USER_STOPPED", "ERR_STOPPED", "DONE"], 3012);
 var CloseOptions = __enum("CloseOptions", ["DO_NOT_SAVE_CHANGES", "PROMPT_TO_SAVE_CHANGES", "SAVE_CHANGES"], 1212);
 var ImportAsType = __enum("ImportAsType", ["COMP_CROPPED_LAYERS", "FOOTAGE", "COMP", "PROJECT"], 3812);
@@ -875,7 +877,28 @@ MaskPropertyGroup.prototype.constructor = MaskPropertyGroup;
     get: function () { return !!this.__info().locked; },
     set: function (v) { var p = mask(this); p.value = !!v; __call("layer.mask.lock", p); },
   });
-  Object.defineProperty(MaskPropertyGroup.prototype, "color", { get: function () { return this.__info().color; } });
+  Object.defineProperty(MaskPropertyGroup.prototype, "color", {
+    get: function () { return this.__info().color; },
+    set: function (v) { var p = mask(this); p.field = "color"; p.value = v; __call("layer.mask.set", p); },
+  });
+  Object.defineProperty(MaskPropertyGroup.prototype, "rotoBezier", {
+    get: function () { return this.__info().rotoBezier; },
+    set: function (v) { var p = mask(this); p.value = !!v; __call("path.rotoBezier", p); },
+  });
+  // `names`: the engine's name of each value. The command takes it in lower camel case.
+  function choice(name, command, type, names) {
+    Object.defineProperty(MaskPropertyGroup.prototype, name, {
+      get: function () { return type[names[this.__info()[name]]]; },
+      set: function (v) {
+        var p = mask(this);
+        for (var k in names) if (type[names[k]] === v) p.mode = k.charAt(0).toLowerCase() + k.slice(1);
+        if (!p.mode) throw __err("Bad " + type.__name + " value " + v);
+        __call(command, p);
+      },
+    });
+  }
+  choice("maskMotionBlur", "layer.mask.motionBlur", MaskMotionBlur, { SameAsLayer: "SAME_AS_LAYER", On: "ON", Off: "OFF" });
+  choice("maskFeatherFalloff", "layer.mask.featherFalloff", MaskFeatherFalloff, { Smooth: "FFO_SMOOTH", Linear: "FFO_LINEAR" });
   MaskPropertyGroup.prototype.remove = function () { __call("layer.mask.remove", mask(this)); };
 })();
 
