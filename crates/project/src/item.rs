@@ -217,7 +217,7 @@ impl Project {
             .collect()
     }
 
-    /// Allocate an id (items, layers and property uids share one counter).
+    /// Allocate an id (items, layers, property uids and render queue items share one counter).
     pub fn alloc(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -346,6 +346,9 @@ impl Project {
                     }
                 }
             }
+        }
+        for it in &self.render_queue {
+            m = m.max(it.id.saturating_add(1));
         }
         self.next_id = m;
     }

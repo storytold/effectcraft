@@ -197,7 +197,7 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
     }
     it.post_render = PostRenderAction::SetProxy;
     let id = s.edit("Create Proxy", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        it.id = proj.alloc();
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)

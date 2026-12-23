@@ -394,3 +394,38 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }
+
+/// What still names a removed item must not reach the next one.
+#[test]
+fn a_new_item_does_not_get_the_id_of_a_removed_one() {
+    let mut s = demo();
+    let comp = s.active_comp_id().unwrap();
+    s.state.project_selection = vec![comp];
+    let mut ids = vec![];
+    for (command, params) in [
+        ("renderQueue.add", json!({})),
+        ("renderQueue.duplicate", json!({"index": 1})),
+        ("render.preRender", json!({})),
+        ("comp.saveFrameAs", json!({"queue": true, "path": "[compName]_frame.png"})),
+        ("file.createProxy", json!({"kind": "still", "comp": comp})),
+        ("renderQueue.add", json!({})),
+    ] {
+        let id = s.execute(command, params).unwrap()["item"].clone();
+        assert!(!ids.contains(&id), "{command} gave {id} again");
+        if command != "renderQueue.add" || !ids.is_empty() {
+            s.execute("renderQueue.remove", json!({"item": id})).unwrap();
+            assert!(s.execute("renderQueue.remove", json!({"item": id})).is_err());
+        }
+        ids.push(id);
+    }
+}
+
+#[test]
+fn a_loaded_queue_keeps_its_ids_taken() {
+    let mut s = demo();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    let mut project = (*s.project).clone();
+    project.render_queue[0].id = 1_000_000;
+    let mut project = effectcraft_project::Project::from_json(&project.to_json()).unwrap();
+    assert_eq!(project.alloc(), 1_000_001);
+}
