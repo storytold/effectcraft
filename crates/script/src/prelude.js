@@ -19,7 +19,8 @@ function __project() {
   return epoch;
 }
 // An object a script kept from a closed project must not find another item under its ID. The root
-// folder (0) is in every project.
+// folder (0) is in every project. Read the ID after converting arguments: a `toString()` of the
+// script's can replace the project.
 function __bindId(o, key, id) {
   var project = __project();
   Object.defineProperty(o, key, {
@@ -951,9 +952,8 @@ Property.prototype.property = function () { return null; };
   };
   P.addToMotionGraphicsTemplateAs = function (comp, name) {
     if (!this.canAddToMotionGraphicsTemplate(comp)) return false;
-    var p = this.__ref();
-    if (name !== undefined && name !== null) p.name = String(name);
-    __call("essential.addProperty", p);
+    var p = name !== undefined && name !== null ? { name: String(name) } : {};
+    __call("essential.addProperty", this.__ref(p));
     return true;
   };
   P.addToMotionGraphicsTemplate = function (comp) { return this.addToMotionGraphicsTemplateAs(comp); };
@@ -1496,7 +1496,7 @@ LayerCollection.prototype = {
   __dur: function (layer, duration) {
     if (duration !== undefined && duration !== null) {
       var i = layer.__info();
-      __call("layer.timing", { comp: this.__comp, layers: [layer.__id], out: i.inPoint + __num(duration, "duration") });
+      __call("layer.timing", { out: i.inPoint + __num(duration, "duration"), comp: this.__comp, layers: [layer.__id] });
     }
     return layer;
   },
@@ -1506,11 +1506,12 @@ LayerCollection.prototype = {
     return this.__dur(l, duration);
   },
   addSolid: function (color, name, width, height, pixelAspect, duration) {
-    var p = { comp: this.__comp, color: [color[0], color[1], color[2]] };
+    var p = { color: [color[0], color[1], color[2]] };
     if (name !== undefined) p.name = String(name);
     if (width !== undefined) p.width = Math.round(__num(width, "width"));
     if (height !== undefined) p.height = Math.round(__num(height, "height"));
     if (pixelAspect !== undefined) p.pixelAspect = __num(pixelAspect, "pixelAspect");
+    p.comp = this.__comp;
     return this.__dur(this.__new(__call("layer.newSolid", p)), duration);
   },
   addNull: function (duration) { return this.__dur(this.__new(__call("layer.newNull", { comp: this.__comp })), duration); },
@@ -1533,19 +1534,21 @@ LayerCollection.prototype = {
   },
   addShape: function () { return this.__new(__call("layer.newShape", { comp: this.__comp, kind: "none" })); },
   addCamera: function (name, center) {
-    var p = { comp: this.__comp, name: String(name) };
+    var p = { name: String(name) };
     if (center) p.poi = [center[0], center[1], 0];
+    p.comp = this.__comp;
     return this.__new(__call("layer.newCamera", p));
   },
   addLight: function (name, center) {
-    var p = { comp: this.__comp, name: String(name), kind: "Point" };
+    var p = { name: String(name), kind: "Point" };
     if (center) p.poi = [center[0], center[1], 0];
+    p.comp = this.__comp;
     return this.__new(__call("layer.newLight", p));
   },
   precompose: function (indices, name, moveAllAttributes) {
     var ids = this.__ids(), sel = [];
     for (const elem of indices) sel.push(ids[elem - 1]);
-    var r = __call("layer.precompose", { comp: this.__comp, layers: sel, name: String(name), mode: moveAllAttributes === false ? "leave" : "move" });
+    var r = __call("layer.precompose", { name: String(name), mode: moveAllAttributes === false ? "leave" : "move", comp: this.__comp, layers: sel });
     return __item(r.comp);
   },
   byName: function (name) {
@@ -1619,12 +1622,12 @@ Item.prototype = {
   toString: function () { return "[object " + this.__kind + "]"; },
   get id() { return this.__id; },
   get name() { return this.__info().name; },
-  set name(v) { __call("project.rename", { item: this.__id, name: String(v) }); },
+  set name(v) { __call("project.rename", { name: String(v), item: this.__id }); },
   get typeName() { return this.__info().typeName; },
   get comment() { return this.__info().comment; },
-  set comment(v) { __call("project.setComment", { items: [this.__id], comment: String(v) }); },
+  set comment(v) { __call("project.setComment", { comment: String(v), items: [this.__id] }); },
   get label() { return this.__info().label; },
-  set label(v) { __call("project.setLabel", { items: [this.__id], label: __num(v, "label") }); },
+  set label(v) { __call("project.setLabel", { label: __num(v, "label"), items: [this.__id] }); },
   get parentFolder() { return __item(this.__info().parent); },
   set parentFolder(f) { __call("project.move", { items: [this.__id], folder: f?.__id ? f.__id : null }); },
   get selected() { return this.__info().selected; },
@@ -1703,14 +1706,14 @@ CompItem.prototype.constructor = CompItem;
     }
     return null;
   });
-  def("time", function () { return this.__info().time; }, function (v) { __call("time.set", { comp: this.__id, time: __num(v, "time") }); });
+  def("time", function () { return this.__info().time; }, function (v) { __call("time.set", { time: __num(v, "time"), comp: this.__id }); });
   def("workAreaStart", function () { return this.__info().workAreaStart; }, function (v) {
     var i = this.__info();
-    __call("comp.workArea", { comp: this.__id, start: __num(v), end: __num(v) + i.workAreaDuration });
+    __call("comp.workArea", { start: __num(v), end: __num(v) + i.workAreaDuration, comp: this.__id });
   });
   def("workAreaDuration", function () { return this.__info().workAreaDuration; }, function (v) {
     var i = this.__info();
-    __call("comp.workArea", { comp: this.__id, start: i.workAreaStart, end: i.workAreaStart + __num(v) });
+    __call("comp.workArea", { start: i.workAreaStart, end: i.workAreaStart + __num(v), comp: this.__id });
   });
   def("bgColor", function () { return this.__info().bgColor; }, function (v) { this.__settings({ background: [v[0], v[1], v[2]] }); });
   def("displayStartTime", function () { return this.__info().displayStartTime; }, function (v) { this.__settings({ startTime: __num(v) }); });
@@ -1762,7 +1765,7 @@ CompItem.prototype.constructor = CompItem;
     return out;
   };
   def("motionGraphicsTemplateName", function () { return this.__eg().name; }, function (v) {
-    __call("essential.setName", { comp: this.__id, name: String(v) });
+    __call("essential.setName", { name: String(v), comp: this.__id });
   });
   def("motionGraphicsTemplateControllerCount", function () { return this.__controllers().length; });
   P.getMotionGraphicsTemplateControllerName = function (i) {
@@ -1775,7 +1778,7 @@ CompItem.prototype.constructor = CompItem;
     var c = this.__controllers();
     i = __num(i, "index");
     if (i < 1 || i > c.length) throw __err("controller index " + i + " is out of range 1.." + c.length);
-    __call("essential.rename", { comp: this.__id, control: c[i - 1].id, name: String(name) });
+    __call("essential.rename", { control: c[i - 1].id, name: String(name), comp: this.__id });
     return String(name);
   };
   // After Effects' CompItem.saveFrameToPng(time, file): Composition ▸ Save Frame As ▸ File at
@@ -1784,7 +1787,7 @@ CompItem.prototype.constructor = CompItem;
     var f = __str(file);
     if (!f) throw __err("saveFrameToPng: missing file");
     __file("checkWrite", f);
-    __call("comp.saveFrameAs", { comp: this.__id, path: f, time: __num(time, "time") });
+    __call("comp.saveFrameAs", { path: f, time: __num(time, "time"), comp: this.__id });
   };
   P.openInEssentialGraphics = function () { __call("comp.openInEssentialGraphics", { comp: this.__id }); };
   P.exportAsMotionGraphicsTemplate = function (overwrite, path) {
@@ -1844,16 +1847,16 @@ Object.defineProperty(FootageItem.prototype, "mainSource", {
   },
 });
 // replace() swaps in one file, even a numbered still (replaceWithSequence brings a run), as in After Effects.
-FootageItem.prototype.replace = function (f) { __call("file.replaceFootage", { item: this.__id, path: __str(f), sequence: false }); };
+FootageItem.prototype.replace = function (f) { __call("file.replaceFootage", { path: __str(f), sequence: false, item: this.__id }); };
 FootageItem.prototype.replaceWithSequence = function (f, forceAlphabetical) {
-  __call("file.replaceFootage", { item: this.__id, path: __str(f), sequence: true, alphabetical: !!forceAlphabetical });
+  __call("file.replaceFootage", { path: __str(f), sequence: true, alphabetical: !!forceAlphabetical, item: this.__id });
 };
 // Proxies (footage and comps). A numbered still brings its sequence, so the two setters agree.
-AVItem.prototype.setProxy = function (f) { __call("file.setProxy", { item: this.__id, path: __str(f) }); };
-AVItem.prototype.setProxyWithSequence = function (f) { __call("file.setProxy", { item: this.__id, path: __str(f) }); };
+AVItem.prototype.setProxy = function (f) { __call("file.setProxy", { path: __str(f), item: this.__id }); };
+AVItem.prototype.setProxyWithSequence = function (f) { __call("file.setProxy", { path: __str(f), item: this.__id }); };
 AVItem.prototype.setProxyToNone = function () { __call("file.setProxyNone", { item: this.__id }); };
 FootageItem.prototype.replaceWithSolid = function (color, name, w, h) {
-  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h });
+  __call("file.replaceWithSolid", { color: [color[0], color[1], color[2]], width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h, item: this.__id });
   if (name !== undefined) this.name = name;
 };
 FootageItem.prototype.openInViewer = function () { return null; };
@@ -1940,9 +1943,9 @@ RenderQueueItem.prototype = {
     return new OutputModule(this, i);
   },
   get timeSpanStart() { var s = this.__info().settings; return s.start !== undefined ? s.start : 0; },
-  set timeSpanStart(v) { __call("renderQueue.setRenderSettings", { item: this.__id, timeSpan: "custom", start: __num(v), end: __num(v) + this.timeSpanDuration }); },
+  set timeSpanStart(v) { __call("renderQueue.setRenderSettings", { timeSpan: "custom", start: __num(v), end: __num(v) + this.timeSpanDuration, item: this.__id }); },
   get timeSpanDuration() { var s = this.__info().settings; return s.end !== undefined && s.start !== undefined ? s.end - s.start : this.comp.duration; },
-  set timeSpanDuration(v) { var s = this.timeSpanStart; __call("renderQueue.setRenderSettings", { item: this.__id, timeSpan: "custom", start: s, end: s + __num(v) }); },
+  set timeSpanDuration(v) { var s = this.timeSpanStart; __call("renderQueue.setRenderSettings", { timeSpan: "custom", start: s, end: s + __num(v), item: this.__id }); },
   get elapsedSeconds() { return this.__info().render_time || 0; },
   get startTime() { var s = this.__info().started; return s ? new Date(s * 1000) : null; },
   get logType() { return LogType.ERRORS_ONLY; },

@@ -77,3 +77,34 @@ fn a_panel_keeps_no_object_of_a_project_closed_from_the_menu() {
     assert_eq!(r["output"], "the object belongs to a project that is closed");
     assert!(s.project.items.values().any(|i| i.name == "Next"));
 }
+
+#[test]
+fn an_argument_that_replaces_the_project_changes_nothing_in_the_new_one() {
+    for change in [
+        "old.name = trap",
+        "old.comment = trap",
+        "old.label = trap",
+        "old.time = trap",
+        "old.workAreaStart = trap",
+        "old.layers.addSolid([1, 1, 1], trap, 10, 10, 1)",
+        "old.layers.addCamera(trap, [0, 0])",
+        "old.layers.addLight(trap, [0, 0])",
+    ] {
+        let o = ok(
+            &mut session(),
+            &format!(
+                r#"
+                var old = app.project.items.addComp("Old", 100, 100, 1, 2, 25), next, message = "";
+                function replace() {{ app.newProject(); next = app.project.items.addComp("Next", 100, 100, 1, 2, 25); return "1"; }}
+                var trap = {{ toString: replace, valueOf: replace }};
+                function state() {{ return [next.name, next.comment, next.label, next.time, next.workAreaStart, next.numLayers].join(); }}
+                replace(); var fresh = state();
+                old = next;
+                try {{ {change}; }} catch (e) {{ message = e.message; }}
+                [message, state() === fresh]
+                "#
+            ),
+        );
+        assert_eq!(o.result, json!(["the object belongs to a project that is closed", true]), "{change}");
+    }
+}
