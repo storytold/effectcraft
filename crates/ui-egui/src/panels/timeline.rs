@@ -5264,7 +5264,7 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     prop_context_menu(app, &ctx, &name_resp, cid, layer, prop, &mut *actions);
 }
 
-/// `prop`'s context menu ([`prop_menu`]) on `resp`, its name or its stopwatch. Its Add or
+/// `prop`'s context menu ([`prop_menu`]) on the name, stopwatch or a value field. Its Add or
 /// Remove Expression does what an Alt-click on the stopwatch does to the editor.
 fn prop_context_menu(
     app: &mut EffectcraftApp,
@@ -5377,6 +5377,14 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         value_editor(app, ui, &ve, &value, &mut *actions)
     };
     if !dims.is_empty() {
+        // Reuse the hot fields' responses so clicks and scrubs keep their original targets.
+        for (d, rect) in dims.iter().enumerate() {
+            if let Some(resp) = ui.ctx().read_response(value_id(*uid, d))
+                && resp.rect == *rect
+            {
+                prop_context_menu(app, ui.ctx(), &resp, g.tl.cid, layer, prop, actions);
+            }
+        }
         dim_hits.push((*uid, dims));
     }
     // The property pick whip (Parent & Link column, AE CC 2018 and later): dropped on

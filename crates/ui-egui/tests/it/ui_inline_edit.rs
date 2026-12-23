@@ -781,6 +781,28 @@ fn right_click(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
     h.run_steps(3);
 }
 
+/// #998: the number itself has the same Edit Value command as its property name.
+#[test]
+fn right_clicking_position_and_scale_values_opens_the_property_menu() {
+    for (name, dim) in [("position", 0), ("scale", 1)] {
+        let (mut h, _) = harness();
+        let (layer, _, _) = open_transform(&mut h, "Plate");
+        let l = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(layer)).unwrap();
+        let uid = l.transform().unwrap().get(name).unwrap().uid;
+        let history = h.state().session.history.undo.len();
+        let at = center(&h, &format!("timeline.prop.{uid}.value.{dim}"));
+        right_click(&mut h, at);
+        let item = center(&h, &format!("timeline.prop.{uid}.menu.editValue"));
+        click(&mut h, item, 1);
+        assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::Form));
+        assert!(h.state().auto.find("form.field.value[0]").is_some());
+        assert!(h.state().auto.find("form.field.value[1]").is_some());
+        key(&mut h, Key::Escape);
+        assert!(h.state().dialog.is_none());
+        assert_eq!(h.state().session.history.undo.len(), history);
+    }
+}
+
 /// Right-click Opacity's `target` (its stopwatch or name) in the Timeline, pick Add Expression
 /// and type `text` without another click: the new expression's editor has the keyboard.
 fn add_expression_from_menu(target: &str, text: &str) {
