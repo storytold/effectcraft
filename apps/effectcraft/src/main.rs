@@ -944,6 +944,59 @@ mod tests {
         }
     }
 
+    /// An agent's request in the open window, under the folder checks the desktop app installs:
+    /// the project it opens reads an OCIO config and its LUTs inside the agent folders only. The
+    /// person opening the same project reads them all.
+    #[test]
+    fn an_agents_project_in_the_window_reads_ocio_files_inside_its_folders_only() {
+        use effectcraft_ui_egui::{EffectcraftApp, control::ControlRequest};
+        use serde_json::{Value, json};
+        const CONFIG: &str = "ocio_profile_version: 2\nname: synthetic\nroles:\n  scene_linear: Work\n  aces_interchange: Work\n  default: Work\ncolorspaces:\n  - !<ColorSpace>\n    name: Work\n";
+        let top = tempfile::tempdir().unwrap();
+        let top = top.path().canonicalize().unwrap();
+        let (root, outside) = (top.join("agent"), top.join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for dir in [&root, &outside] {
+            std::fs::write(dir.join("grade.spi1d"), "Version 1\nFrom 0.0 1.0\nLength 2\nComponents 1\n{\n0.0\n1.0\n}\n").unwrap();
+        }
+        let with_lut = |lut: std::path::PathBuf| {
+            let lut = lut.to_string_lossy().replace('\\', "/");
+            format!("{CONFIG}looks:\n  - !<Look>\n    name: Graded\n    process_space: Work\n    transform: !<FileTransform> {{src: \"{lut}\"}}\n")
+        };
+        std::fs::write(outside.join("studio.ocio"), CONFIG).unwrap();
+        std::fs::write(root.join("lut-outside.ocio"), with_lut(outside.join("grade.spi1d"))).unwrap();
+        std::fs::write(root.join("inside.ocio"), with_lut(root.join("grade.spi1d"))).unwrap();
+
+        let mut folders = craft_control::agents::AgentFolders::default();
+        folders.read = Some(root.clone());
+        let scope = std::sync::Arc::new(super::agent_scope(&folders).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default()).with_control(rx);
+        let (ctx, frame) = (egui::Context::default(), eframe::Frame::_new_kittest());
+        for (config, allowed) in [(outside.join("studio.ocio"), false), (root.join("lut-outside.ocio"), false), (root.join("inside.ocio"), true)] {
+            let project = root.join("shot.ecproj").to_string_lossy().into_owned();
+            // The person saves the project with this config, then the agent opens it.
+            app.session.execute("file.newProject", json!({})).unwrap();
+            app.session.execute("file.projectSettings", json!({"ocioConfig": config.to_string_lossy()})).unwrap();
+            app.session.execute("file.saveAs", json!({"path": project})).unwrap();
+            let params = json!({"command": "file.open", "params": {"path": project}});
+            let mut open = |request: ControlRequest, reply: std::sync::mpsc::Receiver<Value>| {
+                tx.send(request).unwrap();
+                app.tick(&ctx, &frame);
+                let v = reply.try_recv().unwrap();
+                assert_eq!(v["ok"], true, "{v}");
+                (v["result"]["ocio"]["loaded"].clone(), app.session.ocio_status()["loaded"].clone())
+            };
+            let (reply_tx, reply) = std::sync::mpsc::channel();
+            let agent = open(ControlRequest::for_agent("engine.execute".into(), params.clone(), reply_tx, scope.clone(), None), reply);
+            // In the reply, and afterwards while the agent's project stays open.
+            assert_eq!(agent, (json!(allowed), json!(allowed)), "the agent's project with {}", config.display());
+            let (request, reply) = ControlRequest::new("engine.execute", params);
+            assert_eq!(open(request, reply), (json!(true), json!(true)), "the person's project with {}", config.display());
+        }
+    }
+
     fn parse_env(args: &[&str], env_port: Result<String, VarError>) -> Result<Option<Args>, String> {
         parse_args(args.iter().map(|a| a.to_string()), env_port)
     }
