@@ -146,7 +146,7 @@ pub(crate) fn fractal_extra(ctx: &EffectCtx) -> bool {
     // Above 100 %, the finest octave dominates. Use the CPU's per-octave
     // frequencies: multiplying by reciprocal scale in pointwise drifts
     // enough at high Complexity to sample a different lattice position.
-    pr.f("subSettings/subInfluence") > 100.0
+    effectcraft_effects::sub_influence(pr.f("subSettings/subInfluence")) > 1.0
         || pr.e("noiseType") != 2
         || pr.e("fractalType") > 2
         || pr.e("blendingMode") > 1
@@ -169,7 +169,7 @@ pub(crate) fn fractal(e: &mut Enc, ctx: &EffectCtx, b: GBuf, turbulent: bool) ->
     p.u[0] = [fr.kind, fr.noise_type, fr.octaves.len() as u32, fr.seed];
     p.u[1] = [fr.sub_rotation as u32, fr.cycle.is_some() as u32, fr.invert as u32, fr.overflow];
     p.u[2][0] = mode;
-    let extended = ctx.params.f("subSettings/subInfluence") > 100.0;
+    let extended = effectcraft_effects::sub_influence(ctx.params.f("subSettings/subInfluence")) > 1.0;
     p.u[2][1] = extended as u32;
     let size = if extended { fr.size.map(f32::recip) } else { fr.size };
     p.f[0] = [fr.rot.0, fr.rot.1, size[0], size[1]];

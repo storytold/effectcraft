@@ -239,7 +239,7 @@ pub(crate) struct Fractal {
 
 /// Sub Influence (percent, up to After Effects' 10000) as each octave's weight relative to the
 /// one before. Shared with the GPU.
-fn sub_influence(percent: f64) -> f32 {
+pub fn sub_influence(percent: f64) -> f32 {
     (percent as f32 / 100.0).clamp(0.0, 100.0)
 }
 
@@ -248,6 +248,13 @@ fn sub_influence(percent: f64) -> f32 {
 /// grew from 1 would reach 100^19 (#3485). Shared with the GPU.
 fn first_octave_weight(influence: f32, octaves: usize) -> f32 {
     influence.max(1.0).powi(1 - octaves.max(1) as i32)
+}
+
+/// In extended Max mode a fractional last octave competes with the last
+/// complete one. Normalize by the stronger of those two weights, so adding
+/// an infinitesimal octave leaves the previous maximum unchanged.
+fn max_weight(influence: f32, frac: f32, amp: f32, weight: f32) -> f32 {
+    if influence > 1.0 && frac > 0.0 { amp * weight / frac.max(influence.recip()) } else { amp }
 }
 
 #[inline]
@@ -370,7 +377,7 @@ impl Fractal {
             }
             let n = shape(self.kind, self.layer(u, v, of, z, seed));
             if self.kind == 7 {
-                best = best.max(n * amp);
+                best = best.max(n * max_weight(self.influence, frac, amp, w));
             }
             sum += n * amp * w;
             norm += amp * w;
@@ -431,7 +438,8 @@ pub fn fractal_gpu(ctx: &EffectCtx, offset: [f64; 2], scale: f64, turbulent: boo
         let (s, c) = (fr.sub_rotation * of).sin_cos();
         let evo = fr.evolution * (1.0 + fr.turbulence * of);
         let dk = if fr.kind == 6 { 0.5 + of * 0.35 } else { 1.0 };
-        octaves.push([org[0], org[1], s, c, f, amp, w, evo, of * 7.31, dk]);
+        let amplitude = if fr.kind == 7 { max_weight(fr.influence, frac, amp, w) } else { amp };
+        octaves.push([org[0], org[1], s, c, f, amplitude, w, evo, of * 7.31, dk]);
         norm += amp * w;
         amp *= fr.influence;
         (f, depth) = next_octave(f, depth, fr.sub_scaling);
@@ -740,6 +748,18 @@ mod tests {
         let at = |v: f64| run(id, &[("subSettings/subScaling", num(v))]);
         assert_ne!(at(100.0), at(200.0), "{id}: 200 renders as 100");
         assert_ne!(at(200.0), at(10000.0), "{id}: 10000 renders as 200");
+    }
+
+    #[test]
+    fn max_noise_keeps_the_previous_octave_at_integer_complexity() {
+        let at = |complexity| {
+            let vals = [("fractalType", Value::Enum(7)), ("complexity", num(complexity)), ("subSettings/subInfluence", num(10000.0))];
+            run("ec.noise.fractal", &vals)
+        };
+        let integer = at(2.0);
+        let just_above = at(2.000001);
+        assert!(integer.data.iter().zip(&just_above.data).all(|(a, b)| (a[0] - b[0]).abs() < 0.001));
+        assert_ne!(integer, at(2.1));
     }
 
     /// #3485: above 100 % Sub Influence keeps adding weight to the finer octaves, up to After
