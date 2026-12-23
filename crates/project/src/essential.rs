@@ -684,15 +684,7 @@ fn build_group(project: &Project, comp: ItemId, eg: &EssentialGraphics, old: Opt
             }
         }
     }
-    PropGroup {
-        uid,
-        match_id: GROUP.into(),
-        name: "Essential Properties".into(),
-        kind: GroupKind::Essential { overridden: keep, bases },
-        enabled: true,
-        label: None,
-        children,
-    }
+    PropGroup { kind: GroupKind::Essential { overridden: keep, bases }, children, ..PropGroup::new(uid, GROUP, "Essential Properties") }
 }
 
 fn find_prop<'a>(nodes: &'a [Node], m: &str) -> Option<&'a Property> {

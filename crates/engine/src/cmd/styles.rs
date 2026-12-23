@@ -183,7 +183,7 @@ fn global_light(s: &mut Session, p: &Value) -> Result<Value> {
         let c = s.project.comp(cid).ok_or(EngineError::NoComp)?;
         return Ok(json!({"angle": c.global_light.angle.value.as_f64(), "altitude": c.global_light.altitude.value.as_f64()}));
     }
-    let t = time_p(s, p, s.project.comp(cid));
+    let t = time_p(s, p, s.project.comp(cid))?;
     s.edit("Global Light", super::merge_p(p), |proj, _| {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         st::set_global_light(c, angle, altitude, t);

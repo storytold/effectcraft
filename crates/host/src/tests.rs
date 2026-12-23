@@ -692,6 +692,8 @@ fn staged_timeline_movie_fits_its_exact_size_and_fails_one_byte_under() {
     item.output.audio = AudioOutput::Off;
     let path = "/staging/shot.mov";
     let job = effectcraft_engine::ExportJob {
+        strict_footage: false,
+        stop: None,
         project: &s.project,
         footage: &effectcraft_engine::render::NoFootage,
         expr: None,
@@ -727,6 +729,8 @@ fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
     let mut item = RenderQueueItem::new(0, ItemId(1));
     item.output = OutputModule::for_format(OutputFormat::ProRes);
     let job = effectcraft_engine::ExportJob {
+        strict_footage: false,
+        stop: None,
         project: &project,
         footage: &effectcraft_engine::render::NoFootage,
         expr: None,

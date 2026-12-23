@@ -21,6 +21,20 @@ pub enum FloatCurve {
     Signal { gamma24: bool },
 }
 
+/// How a queued layer uses a file. A proxy selected for a continuously
+/// rasterized vector is only decoded if drawing the original fails.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RenderRead {
+    Ordinary,
+    /// Only a known matching scale can reuse a drawing limit. A document parse
+    /// error matters at any scale when the ordinary fallback already failed.
+    Continuous {
+        scale: Option<f64>,
+        fallback_failed: bool,
+    },
+    Fallback,
+}
+
 /// Supplies decoded footage frames (implemented by the media layer).
 pub trait FootageSource: Send + Sync {
     /// The frame of `item` at source time `t`, straight from the file (any size).
@@ -70,6 +84,11 @@ pub trait FootageSource: Send + Sync {
     /// a sample boundary uses the earliest representable tick that selects that sample.
     fn audio(&self, _item: ItemId, _footage: &Footage, _t: Tick, _frames: usize, _rate: u32) -> Option<Vec<f32>> {
         None
+    }
+    /// [`FootageSource::audio`], failing where the source can't be read instead of answering
+    /// silence. Sources that can't fail keep the default.
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        Ok(self.audio(item, footage, t, frames, rate))
     }
     /// Auxiliary 3D channels of `item` at source time `t` (multi-layer OpenEXR: depth, IDs,
     /// Cryptomatte, any named channel), with `scale` relative to the file's pixels. `None` when
@@ -166,12 +185,22 @@ pub trait FootageSource: Send + Sync {
         reads.mark_incomplete();
         f()
     }
+    /// Check the stored movie clock before strict export, including when only sound
+    /// is needed. Unlike the passive status query this may open a source.
+    fn clock_problem(&self, _footage: &Footage) -> Option<String> {
+        None
+    }
     /// Why `footage` shows no picture although its file is there: a read of it failed because
     /// no decoder handles its codec, profile, chroma format or bit depth, or the stream is damaged
     /// (e.g. "H.264 (High 4:2:2) isn't supported by the built-in decoder: ..."). `None` while it
     /// decodes, and for sources that don't track failures. Stays set until the file is forgotten.
     fn problem(&self, _footage: &Footage) -> Option<String> {
         None
+    }
+    /// A failure relevant to this layer's draw. An ordinary frame can be a
+    /// fallback for failed continuous rasterization, so the two can disagree.
+    fn render_problem(&self, footage: &Footage, _usage: RenderRead) -> Option<String> {
+        self.problem(footage)
     }
     /// Missing files and [`Self::problem`] of what `item` shows: its proxy's while Use Proxy shows the proxy
     /// instead (the reason then says it is the proxy's), else the footage item's own. A
@@ -250,6 +279,9 @@ impl FootageSource for CancellableFootage<'_> {
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
         self.inner.audio(item, footage, t, frames, rate)
     }
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        self.inner.try_audio(item, footage, t, frames, rate)
+    }
     // (decoding channels is a read like a frame's: called off with the render, between batches)
     fn aux(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<effectcraft_raster::AuxChannels>> {
         self.read(|| self.inner.aux(item, footage, t))
@@ -312,8 +344,14 @@ impl FootageSource for CancellableFootage<'_> {
     fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
         self.inner.recording(reads, f)
     }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        self.inner.clock_problem(footage)
+    }
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
+    }
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.inner.render_problem(footage, usage)
     }
     fn item_problem(&self, item: &effectcraft_project::Item) -> Option<String> {
         self.inner.item_problem(item)

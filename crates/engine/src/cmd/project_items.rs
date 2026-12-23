@@ -4,13 +4,13 @@
 use effectcraft_project::{ItemId, Project};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, str_p};
+use super::{CommandSpec, always, b_p, bad, given_items, str_p, whole_u64};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// `item` (id or name) → id.
 pub(super) fn item_ref(s: &Session, v: &Value, cmd: &str) -> Result<ItemId> {
     match v {
-        Value::Number(n) => n.as_u64().map(ItemId).filter(|i| s.project.item(*i).is_some()),
+        Value::Number(_) => whole_u64(v).map(ItemId).filter(|i| s.project.item(*i).is_some()),
         Value::String(name) => s.project.find_by_name(name).map(|i| i.id),
         _ => None,
     }
@@ -19,11 +19,11 @@ pub(super) fn item_ref(s: &Session, v: &Value, cmd: &str) -> Result<ItemId> {
 
 /// `items` (array) / `item`, else the Project panel selection.
 fn items_p(s: &Session, p: &Value, cmd: &str) -> Result<Vec<ItemId>> {
-    if let Some(Value::Array(a)) = p.get("items") {
-        return a.iter().map(|v| item_ref(s, v, cmd)).collect();
-    }
-    if let Some(v) = p.get("item") {
-        return Ok(vec![item_ref(s, v, cmd)?]);
+    match given_items(p) {
+        Some(("items", Value::Array(a))) => return a.iter().map(|v| item_ref(s, v, cmd)).collect(),
+        Some(("items", v)) => return Err(bad(cmd, format!("`items` is a list of item ids or names, not {v}"))),
+        Some((_, v)) => return Ok(vec![item_ref(s, v, cmd)?]),
+        None => {}
     }
     if s.state.project_selection.is_empty() {
         return Err(bad(cmd, "no `items` given and nothing selected in the Project panel"));
@@ -51,7 +51,8 @@ pub fn is_within(project: &Project, folder: ItemId, item: ItemId) -> bool {
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = match p.get("items") {
         Some(Value::Array(a)) => a.iter().map(|v| item_ref(s, v, "project.select")).collect::<Result<Vec<_>>>()?,
-        _ => vec![],
+        None | Some(Value::Null) => vec![],
+        Some(v) => return Err(bad("project.select", format!("`items` is a list of item ids or names, not {v}"))),
     };
     if b_p(p, "add").unwrap_or(false) {
         for i in ids {
@@ -67,8 +68,10 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.rename";
-    let id =
-        item_ref(s, p.get("item").unwrap_or(&Value::Null), c).or_else(|_| s.state.project_selection.first().copied().ok_or_else(|| bad(c, "no `item`")))?;
+    let id = match p.get("item").filter(|v| !v.is_null()) {
+        Some(v) => item_ref(s, v, c)?,
+        None => *s.state.project_selection.first().ok_or_else(|| bad(c, "no `item`"))?,
+    };
     let name = str_p(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing `name`"))?.to_string();
     s.edit("Rename", None, |proj, _| {
         proj.item_mut(id).ok_or_else(|| bad(c, "item vanished"))?.name = name;
@@ -111,7 +114,7 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.setLabel";
     let ids = items_p(s, p, c)?;
     let lab = match p.get("label") {
-        Some(Value::Number(n)) => effectcraft_color::Label::ALL.get(n.as_u64().unwrap_or(0) as usize).copied(),
+        Some(v @ Value::Number(_)) => super::whole_u64(v).and_then(|i| effectcraft_color::Label::ALL.get(usize::try_from(i).ok()?).copied()),
         Some(Value::String(name)) => s.prefs.label_from_name(name),
         _ => None,
     }
@@ -173,7 +176,7 @@ fn usage(s: &mut Session, p: &Value) -> Result<Value> {
 /// that use it (its ▾ menu opens one), ordered by name.
 fn used_in(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.usedIn";
-    let id = match p.get("item") {
+    let id = match p.get("item").filter(|v| !v.is_null()) {
         Some(v) => item_ref(s, v, c)?,
         None => *s.state.project_selection.first().ok_or_else(|| bad(c, "no `item` given and nothing selected in the Project panel"))?,
     };

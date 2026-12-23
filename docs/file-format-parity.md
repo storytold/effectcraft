@@ -1,6 +1,6 @@
 # File format parity
 
-> **Last reviewed:** 2026-10-19 · **Last updated:** 2026-11-05 · **Change:** ProRes alpha final-run conformance; previously `.aep` / `.aepx` import and `.aep` export (`crates/aep`: `container`, `import`, `export`) · **Target:** Adobe After Effects 2026
+> **Last reviewed:** 2026-10-19 · **Last updated:** 2026-12-20 · **Change:** Shared render log permissions and recovery · **Target:** Adobe After Effects 2026
 
 Every format After Effects reads or writes, with EffectCraft's support. After Effects' list comes
 from its installed bundle (26.5.0.89: `Info.plist` `CFBundleDocumentTypes`, `Plug-ins/Format`,
@@ -148,6 +148,33 @@ defaults for the CLI, scripts or MCP. Replacement consent and staging ordinary o
 belong to the exporter. The source check runs before export; filesystem changes between that
 check and a write still require exporter-side revalidation.
 
+### Shared render logs
+
+On Unix, EffectCraft requests mode `0660` for a new render log, so it asks for no
+world access. The output folder’s creation rules determine the actual permissions.
+Without a default access control list
+(ACL), a umask of `002` lets the group update the log and `077` keeps it private.
+On Linux a default ACL takes precedence over the umask. Check the folder’s default
+ACL for group and named account access before rendering sensitive material.
+
+EffectCraft prepares new Unix logs in an owner-only staging directory until
+publication. A renderer updating an ordinary log in place needs read and write
+access to the file and permission to create a backup in its folder. That update
+preserves the file’s owner, group, mode and ACL.
+
+If the log already has another hard link, EffectCraft replaces the requested
+directory entry. The other names still refer to the old log. On Unix, only the
+mode bits are copied. Check the replacement’s owner, group and ACL before relying
+on its access settings. If a new link is detected at the last check before an
+in-place write, the update is skipped.
+
+A media render can succeed even when the log update fails. If a hard link appears
+during a failed write, EffectCraft refuses to restore through the shared file.
+Both names may show partial contents. The renderer account or an administrator
+should check the warning for the private backup. If the folder moved, look for
+the reported filename in the moved folder. Verify the backup, then restore it
+as a separate file to avoid overwriting other links.
+
 ## Estimate
 
 **≈ 130–230 h**: `.aep` / `.aepx` 80–160 h (import and export of the common scope are in `crates/aep`; the rest is in [aep-import.md](aep-import.md)), wiring TGA / DPX /
@@ -158,6 +185,7 @@ HDR / MXF / AVI / DNx import and DPX output 10–20 h, FBX animation and skinnin
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-20 | minor | Shared render log permissions and recovery (#5191) |
 | 2026-11-05 | minor | ProRes encoder pin and export regression for final alpha runs; native macOS decode validated, Resolve still unverified (#293) |
 | 2026-10-30 | minor | Render-queue source-protection behavior and limits consolidated here from the standalone page |
 | 2026-10-12 | minor | #324 and #514 marked closed; open `.aep` PRs #251 and #860 noted |

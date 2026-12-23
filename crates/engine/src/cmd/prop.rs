@@ -5,14 +5,16 @@ use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, MaskMode, Node, Pro
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p};
+use super::{
+    CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p, uint_of, uint_p,
+};
 use crate::{EngineError, KeyRef, Result, Session, VertexRef, cmd, query};
 
 /// Resolve `{layer, path}` (or `{layer, prop: uid}`) to (comp, layer, prop uid).
 pub(crate) fn prop_ref(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
     let (cid, lid) = layer_p(s, p, cmd)?;
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
-    if let Some(u) = p.get("prop").and_then(Value::as_u64) {
+    if let Some(u) = uint_p(p, "prop")? {
         return layer.props.find(u).map(|pr| (cid, lid, pr.uid)).ok_or_else(|| {
             if layer.props.find_group(u).is_some() {
                 bad(cmd, format!("@{u} is a property group; use layer.tree (MCP: get_layer) to inspect its children, then select a leaf property"))
@@ -1015,7 +1017,7 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn select_prop(s: &mut Session, p: &Value) -> Result<Value> {
     let (_, lid) = layer_p(s, p, "prop.select")?;
-    let uid = match p.get("prop").and_then(Value::as_u64) {
+    let uid = match uint_p(p, "prop")? {
         Some(u) => u,
         None => prop_ref(s, p, "prop.select")?.2,
     };
@@ -1052,7 +1054,7 @@ fn select_prop(s: &mut Session, p: &Value) -> Result<Value> {
 fn deselect_prop(s: &mut Session, params: &Value) -> Result<Value> {
     // Groups (masks, effects) are selected by uid too, so resolve the uid as prop.select does.
     let (_, lid) = layer_p(s, params, "prop.deselect")?;
-    let uid = match params.get("prop").and_then(Value::as_u64) {
+    let uid = match uint_p(params, "prop")? {
         Some(u) => u,
         None => prop_ref(s, params, "prop.deselect")?.2,
     };
@@ -1095,7 +1097,7 @@ fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBas
         let l = super::resolve_layer(comp, lv).ok_or_else(|| bad(cmd, format!("no layer {lv}")))?;
         let ly = comp.layer(l).ok_or(EngineError::NoComp)?;
         let pr = match (k.get("prop"), k.get("path").and_then(Value::as_str)) {
-            (Some(Value::Number(n)), _) => n.as_u64().and_then(|u| ly.props.find(u)),
+            (Some(v @ Value::Number(_)), _) => uint_of(Some(v), "prop")?.and_then(|u| ly.props.find(u)),
             (Some(Value::String(path)), _) => ly.props.prop(path),
             (None, Some(path)) => ly.props.prop(path),
             _ => return Err(bad(cmd, format!("{k}: give `prop` (uid) or `path`"))),
@@ -1108,7 +1110,9 @@ fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBas
                 if k.get("time").is_some() {
                     return Err(bad(cmd, format!("{k}: give `time` or `index`, not both")));
                 }
-                let i = index.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, format!("{k}: `index` must be a 0-based key number")))?;
+                let i = uint_of(Some(index), "index")?
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| bad(cmd, format!("{k}: `index` must be a 0-based key number")))?;
                 pr.keys.get(i).map(|key| key.time).ok_or_else(|| bad(cmd, format!("{k}: `{}` has no key {i}", pr.name)))?
             }
             None => {

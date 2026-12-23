@@ -118,6 +118,12 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
+    /// Stop when neither the continuous vector nor its fallback produced a frame, or a
+    /// required movie (footage or proxy) could not be opened or decoded.
+    pub strict_footage: bool,
+    /// Render Queue stop requests can arrive after the last progress callback,
+    /// while a strict export is replacing existing files.
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
     pub log: RenderLog,
     /// What the log calls the job (e.g. "#2 Main Comp").
@@ -153,6 +159,10 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
+    /// files still being encoded (`None`: no limit). Going past it fails the job with no
+    /// media delivery. Diagnostic logs, non-strict jobs and file-system jobs are exempt.
+    pub strict_sink_budget: Option<u64>,
     /// Memory the job's [`Sink`] files may grow to, shared with any other job given the same
     /// budget (`None`: no limit). A write past it fails the job and nothing over budget is
     /// delivered. If rendering already failed, a diagnostic that does not fit is omitted
@@ -255,6 +265,20 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
     let mut r = export_with(&cx, progress, t0).await;
+    if let Err(error) = check_vector_draw(&cx.vector_failure) {
+        // A parent composition or effect may have cached a partial frame.
+        if let Some(caches) = &job.options.caches {
+            caches.cpu.clear();
+            caches.gpu.clear();
+        }
+        r = r.and(Err(error));
+    }
+    if r.is_ok()
+        && job.options.strict_footage
+        && let Err(e) = cx.publish_replacements()
+    {
+        r = Err(e);
+    }
     outputs.0 = None;
     drop(render);
     let wall = t0.elapsed().as_secs_f64();
@@ -267,8 +291,8 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary_of_unfinished(how));
         unfinished = Some(t);
     }
-    // A cancelled or failed export leaves none of the files it opened: a file at the output
-    // path means a finished render. Removed before the log is written, which is not a render.
+    // Remove partial outputs before writing the separate diagnostic log.
+    // A staged replacement leaves the previous deliverable in place.
     let cancelled = matches!(r, Err(ExportError::Cancelled));
     r = r.map_err(|e| match cleanup_outputs(&cx) {
         None => e,
@@ -327,7 +351,7 @@ impl Drop for RemoveOutputs<'_, '_> {
 async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t0: Instant) -> Result<Report> {
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let total = cx.settings.frame_count(comp);
-    let mut st = State { t0, total, done: 0, progress };
+    let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;
     let (w, h) = output_size(comp, cx.settings, cx.output);
     let mut report = match cx.output.format {
@@ -347,7 +371,15 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     Ok(report)
 }
 
+fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
+    match failure.get() {
+        Some(why) => Err(ExportError::Unsupported(why.clone())),
+        None => Ok(()),
+    }
+}
+
 pub(crate) struct State<'p> {
+    vector_failure: &'p std::sync::OnceLock<String>,
     t0: Instant,
     total: u64,
     done: u64,
@@ -360,6 +392,7 @@ impl State<'_> {
     }
     /// Count `n` more frames; `Err(Cancelled)` when the callback says stop.
     pub(crate) fn advance(&mut self, n: u64) -> Result<()> {
+        check_vector_draw(self.vector_failure)?;
         self.done += n;
         let p = self.snapshot();
         if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }
@@ -404,15 +437,25 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
+                // Do not open a file for a failed draw.
+                check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
+                let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
+                if cx.sink.is_some() && cx.options.strict_footage {
+                    // Charge parallel encoders as they grow, before holding a complete frame.
+                    let mut file = cx.create(&path)?;
+                    write_still(cx, &mut file, &img, comp, output)?;
+                    if let out::Out::Mem { path, cur, .. } = &mut file {
+                        *path = cx.place(path, cur.get_ref().len() as u64);
+                    }
+                    return file.finish();
+                }
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
-                write_still(cx, &mut buf, &img, comp, StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality })?;
+                write_still(cx, &mut buf, &img, comp, output)?;
                 let data = buf.into_inner();
                 let path = cx.place(&path, data.len() as u64);
-                let mut f = cx.create(&path)?;
-                std::io::Write::write_all(&mut f, &data).map_err(io)?;
-                f.finish()
+                cx.write_frame(&path, &data)
             })
             .await;
         for r in written {
