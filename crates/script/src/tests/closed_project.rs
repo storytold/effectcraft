@@ -38,3 +38,42 @@ fn objects_of_a_closed_project_do_not_reach_the_new_one() {
     );
     assert_eq!(o.result, json!([[], -1, "Next", 100, 1, 0, true, true]));
 }
+
+#[test]
+fn every_way_to_replace_the_project_retires_its_objects() {
+    for replace in ["app.newProject()", "app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES)", "app.executeCommand('file.closeProject')"] {
+        let o = ok(
+            &mut session(),
+            &format!(
+                r#"
+                var old = app.project.items.addComp("Old", 100, 100, 1, 1, 25);
+                {replace};
+                var next = app.project.items.addComp("Next", 100, 100, 1, 1, 25), message = "";
+                try {{ old.name = "Changed"; }} catch (e) {{ message = e.message; }}
+                [message, next.name, app.project.item(1) === next]
+                "#
+            ),
+        );
+        assert_eq!(o.result, json!(["the object belongs to a project that is closed", "Next", true]), "{replace}");
+    }
+}
+
+#[test]
+fn a_panel_keeps_no_object_of_a_project_closed_from_the_menu() {
+    let mut s = session();
+    ok(
+        &mut s,
+        r#"
+        var old = app.project.items.addComp("Old", 100, 100, 1, 1, 25), w = new Window("palette", "P");
+        w.add("button", undefined, "Rename", { name: "rename" }).onClick = function () {
+          try { old.name = "Changed"; } catch (e) { writeLn(e.message); }
+        };
+        w.show();
+        "#,
+    );
+    s.execute("file.newProject", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "Next"})).unwrap();
+    let r = s.execute("scriptui.click", json!({"widget": "rename"})).unwrap();
+    assert_eq!(r["output"], "the object belongs to a project that is closed");
+    assert!(s.project.items.values().any(|i| i.name == "Next"));
+}

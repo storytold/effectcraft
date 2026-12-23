@@ -6,30 +6,32 @@
 
 var __ecGlobal = this;
 
-// The scripting host keeps wrappers stable for each project item and comp/layer id.
-// Clear them when loading a different document, whose IDs may be reused.
-var __itemCache = Object.create(null), __layerCache = Object.create(null);
-// Counts the documents, so an object a script kept from a closed one does not find another item
-// under its ID. The root folder (0) is in every document.
-var __document = 0;
+// The scripting host keeps wrappers stable for each project item and comp/layer id, until another
+// project replaces the open one: IDs start again there.
+var __itemCache = Object.create(null), __layerCache = Object.create(null), __cacheEpoch = -1;
+function __project() {
+  var epoch = __epoch();
+  if (epoch !== __cacheEpoch) {
+    __itemCache = Object.create(null);
+    __layerCache = Object.create(null);
+    __cacheEpoch = epoch;
+  }
+  return epoch;
+}
+// An object a script kept from a closed project must not find another item under its ID. The root
+// folder (0) is in every project.
 function __bindId(o, key, id) {
-  var document = __document;
+  var project = __project();
   Object.defineProperty(o, key, {
     get: function () {
-      if (id !== 0 && document !== __document) throw __err("the object belongs to a project that is closed");
+      if (id !== 0 && project !== __project()) throw __err("the object belongs to a project that is closed");
       return id;
     },
     enumerable: true,
   });
 }
-function __clearIdentityCache() {
-  __document++;
-  __itemCache = Object.create(null);
-  __layerCache = Object.create(null);
-}
 function __call(id, p) {
   var r = __exec(id, JSON.stringify(p || {}));
-  if (id === "file.newProject" || id === "file.open" || id === "file.revert") __clearIdentityCache();
   return r === undefined || r === "" ? null : JSON.parse(r);
 }
 function __get(kind, a) {
@@ -1206,6 +1208,7 @@ MarkerProperty.prototype = {
 function __layer(compId, id) {
   if (id === null || id === undefined) return null;
   var key = compId + ":" + id;
+  __project();
   if (Object.prototype.hasOwnProperty.call(__layerCache, key)) return __layerCache[key];
   var i = __get("layer", { comp: compId, layer: id }), layer;
   switch (i.kind) {
@@ -1593,6 +1596,7 @@ ItemCollection.prototype = {
 
 function __item(id) {
   if (id === null || id === undefined) return null;
+  __project();
   if (Object.prototype.hasOwnProperty.call(__itemCache, id)) return __itemCache[id];
   var item;
   if (id === 0) {
