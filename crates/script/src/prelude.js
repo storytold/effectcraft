@@ -726,6 +726,7 @@ function __absentGroup(layer, info) {
     canAddProperty: function () { return false; },
     addProperty: function (n) { throw __err("Can not add \"" + n + "\" to \"" + info.name + "\""); },
     toString: function () { return "[object PropertyGroup]"; },
+    __info: function () { return layer.__info(); },
   };
   // Callable like any group: `layer.property(7)(1)` is `.property(1)`, null.
   var f = function (k) { return g.property(k); };
@@ -1139,6 +1140,7 @@ MarkerProperty.prototype = {
     return o;
   },
   __list: function () { return __get("markers", this.__p()); },
+  __info: function () { return this.__list(); },
   get name() { return "Marker"; },
   get matchName() { return "ADBE Marker"; },
   get propertyValueType() { return PropertyValueType.MARKER; },

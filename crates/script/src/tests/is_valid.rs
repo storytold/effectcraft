@@ -14,19 +14,21 @@ fn is_valid_tells_what_was_deleted() {
         var layer = c.layers.addSolid([1, 1, 1], "S", 200, 200, 1);
         var effect = layer.Effects.addProperty("ADBE Slider Control"), slider = effect(1);
         var transform = layer.transform, mask = layer.Masks.addProperty("ADBE Mask Atom");
+        var styles = layer.property("ADBE Layer Styles"), marker = layer.marker, compMarker = c.markerProperty;
         var folder = app.project.items.addFolder("F");
         var queued = app.project.renderQueue.items.add(c), module = queued.outputModule(1);
         function all() { return [c, layer, layer.source, effect, slider, mask, folder, queued, module].map(isValid).join(" "); }
         var out = [all()];
+        out.push([transform, styles, marker, compMarker].map(isValid).join(" "));
         effect.remove();
         mask.remove();
         folder.remove();
         queued.remove();
         out.push(all());
         layer.remove();
-        out.push(isValid(layer), isValid(transform), isValid(c));
+        out.push([layer, transform, styles, marker, c, compMarker].map(isValid).join(" "));
         c.remove();
-        out.push(isValid(c));
+        out.push([c, compMarker].map(isValid).join(" "));
         out.concat([isValid(app), isValid(app.project), isValid(app.project.rootFolder), isValid(new Shape()), isValid(null), isValid(undefined)])
         "#,
     );
@@ -34,11 +36,10 @@ fn is_valid_tells_what_was_deleted() {
         o.result,
         json!([
             "true true true true true true true true true",
+            "true true true true",
             "true true true false false false false false false",
-            false,
-            false,
-            true,
-            false,
+            "false false false false true true",
+            "false false",
             true,
             true,
             true,
