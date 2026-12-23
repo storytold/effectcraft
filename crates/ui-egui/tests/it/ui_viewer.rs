@@ -967,14 +967,18 @@ fn a_mask_drawn_on_a_rotated_layer_is_the_shape_that_was_dragged() {
     }
 }
 
-/// A rectangle dragged on a layer turned by a right angle is one that `mask.setRoundness` takes.
+/// Rounding a viewer rectangle preserves its comp-space orientation and outline bounds.
 #[test]
-fn a_mask_drawn_on_a_layer_turned_by_a_right_angle_can_be_rounded() {
-    for angle in [90, 180, 270] {
+fn a_mask_drawn_on_a_rotated_layer_can_be_rounded() {
+    use effectcraft_engine::render::EvalCtx;
+    for angle in [35, 90, 180, 270] {
         let mut h = harness();
         let s = &mut h.state_mut().session;
         let l = s.execute("layer.newSolid", json!({"name": "Turned", "color": "#208040", "width": 300, "height": 300})).unwrap()["layer"].as_u64().unwrap();
         s.execute("prop.set", json!({"layer": l, "path": "transform/rotation", "value": angle})).unwrap();
+        if angle == 35 {
+            s.execute("prop.set", json!({"layer": l, "path": "transform/scale", "value": [100, 60]})).unwrap();
+        }
         h.state_mut().ui.tool = Tool::Rectangle;
         h.run_steps(2);
         let (a, b) = (screen(&h, [260.0, 140.0]), screen(&h, [380.0, 220.0]));
@@ -982,8 +986,31 @@ fn a_mask_drawn_on_a_layer_turned_by_a_right_angle_can_be_rounded() {
 
         let s = &mut h.state_mut().session;
         let mask = s.active_comp().unwrap().layer(LayerId(l)).unwrap().masks().unwrap().groups().next().expect("a mask").uid;
-        let r = s.execute("mask.setRoundness", json!({"layer": l, "mask": mask, "roundness": 10}));
-        assert!(r.is_ok(), "{angle}°: {r:?}");
+        for radius in [10.0, 20.0] {
+            s.execute("mask.setRoundness", json!({"layer": l, "mask": mask, "roundness": radius})).unwrap_or_else(|e| panic!("{angle}°: {e}"));
+            let comp = s.active_comp().unwrap();
+            let layer = comp.layer(LayerId(l)).unwrap();
+            let matrix = EvalCtx::new(&s.project, s.active_comp_id().unwrap(), comp, s.time()).layer_to_comp(layer).0;
+            let path = layer.masks().unwrap().groups().next().unwrap().get("path").unwrap().value.as_path().unwrap();
+            let points: Vec<_> = path.vertices.iter().map(|v| matrix.apply(effectcraft_engine::geom::vec2(v[0], v[1]))).collect();
+            assert_eq!(points.len(), 8);
+            // The synthetic drag round-trips through screen pixels.
+            for (axis, low, high) in [(0, 260.0, 380.0), (1, 140.0, 220.0)] {
+                let coordinate = |p: &effectcraft_engine::geom::Vec2| if axis == 0 { p.x } else { p.y };
+                let actual_low = points.iter().map(coordinate).fold(f64::INFINITY, f64::min);
+                let actual_high = points.iter().map(coordinate).fold(f64::NEG_INFINITY, f64::max);
+                assert!((actual_low - low).abs() < 1.5 && (actual_high - high).abs() < 1.5, "{points:?}");
+                assert_eq!(points.iter().filter(|p| (coordinate(p) - actual_low).abs() < 1e-7).count(), 2, "{points:?}");
+                assert_eq!(points.iter().filter(|p| (coordinate(p) - actual_high).abs() < 1e-7).count(), 2, "{points:?}");
+                for p in &points {
+                    let v = coordinate(p);
+                    assert!(
+                        [actual_low, actual_low + radius, actual_high - radius, actual_high].iter().any(|want| (v - want).abs() < 1e-7),
+                        "unexpected corner offset at {angle}° for radius {radius}: {points:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

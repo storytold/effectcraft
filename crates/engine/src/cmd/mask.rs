@@ -3,6 +3,7 @@
 //!
 //! Coordinates are in layer space. Edits of an animated Mask Path set a key at the current time.
 
+use effectcraft_geom::{Mat3, vec2};
 use effectcraft_keyframe::{ShapePath, Value as KV};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Layer, MaskMode, PropGroup, Uid};
@@ -232,13 +233,10 @@ fn set_closed(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(c))
 }
 
-/// Rebuild a rectangular mask or shape path with corner radius `radius` (layer pixels; 0 gives
-/// square corners). The rectangle is the path's bounding box. Only a plain rectangle (four
-/// corner vertices, straight sides) or a rounded one (eight vertices, straight sides alternating
-/// with circular corners) is reshaped; anything else (an ellipse, a star) is refused. The new path
-/// keeps the old one's start vertex and direction, so the feather points and the other keys of an
-/// animated path still line up; a change between square and rounded corners changes the vertex
-/// count, which is refused when the path is keyed or has feather points.
+/// Change the radius of a rectangle in its drawing space. The usual layer-space path is
+/// preferred. A viewer rectangle drawn on a rotated layer can instead be aligned in comp
+/// space, where it is rounded in comp pixels and transformed back. The new path keeps the old
+/// start vertex and direction. Keyed paths and paths with feather points keep their vertex count.
 fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "mask.setRoundness";
     let radius = p.get("roundness").and_then(Value::as_f64).filter(|r| r.is_finite() && *r >= 0.0);
@@ -246,15 +244,27 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, c)?;
     let key = p.get("mask").cloned().ok_or_else(|| bad(c, "missing `mask` (uid, @uid, index or name)"))?;
     let t = s.time();
+    let layer_to_comp = s.project.comp(cid).and_then(|comp| {
+        let layer = comp.layer(lid)?;
+        (!layer.is_3d()).then(|| effectcraft_render::EvalCtx::new(&s.project, cid, comp, t).layer_to_comp(layer).0)
+    });
     s.edit(c, merge_p(p), |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let lt = l.layer_time(t);
         let g = path_group(&mut l.props, &key).ok_or_else(|| bad(c, format!("no such mask or shape path {key}")))?;
         let roto = super::paths::is_roto(g);
+        let is_mask = matches!(g.kind, effectcraft_project::GroupKind::Mask { .. });
         let pr = g.get_mut("path").ok_or_else(|| bad(c, "mask has no path"))?;
         let KV::Path(mut sp) = pr.value_at(lt) else { return Err(bad(c, "not a path")) };
         sp.fit_tangents();
-        let (lo, hi) = rect_box(&sp).ok_or_else(|| bad(c, "the path is not a closed rectangle or rounded rectangle"))?;
+        let mut to_layer = None;
+        let bounds = rect_box(&sp).or_else(|| {
+            let to_comp = layer_to_comp.filter(|_| is_mask)?;
+            to_layer = Some(to_comp.inverse()?);
+            transform_path(&mut sp, to_comp);
+            rect_box(&sp)
+        });
+        let (lo, hi) = bounds.ok_or_else(|| bad(c, "the path is not a closed rectangle or rounded rectangle"))?;
         let size = [hi[0] - lo[0], hi[1] - lo[1]];
         let bez = effectcraft_path::rect(size, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], radius);
         let mut new = effectcraft_path::from_kurbo(&bez).into_iter().next().ok_or_else(|| bad(c, "could not rebuild the path"))?;
@@ -262,6 +272,9 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
             refuse_count_change(c, pr, &sp, "changing between square and rounded corners")?;
         }
         align_like(&mut new, &sp);
+        if let Some(inverse) = to_layer {
+            transform_path(&mut new, inverse);
+        }
         new.feather = std::mem::take(&mut sp.feather);
         if roto {
             super::paths::roto_smooth(&mut new);
@@ -282,6 +295,17 @@ pub(crate) fn refuse_count_change(c: &str, pr: &effectcraft_project::Property, o
         return Err(bad(c, format!("the path has feather points: {change} would change its vertex count")));
     }
     Ok(())
+}
+
+fn transform_path(path: &mut ShapePath, transform: Mat3) {
+    for vertex in &mut path.vertices {
+        let p = transform.apply(vec2(vertex[0], vertex[1]));
+        *vertex = [p.x, p.y];
+    }
+    for tangent in path.in_tangents.iter_mut().chain(&mut path.out_tangents) {
+        let v = transform.apply_vec(vec2(tangent[0], tangent[1]));
+        *tangent = [v.x, v.y];
+    }
 }
 
 /// The bounding box of `sp` when it is a closed plain rectangle (four corner vertices, straight
