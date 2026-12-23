@@ -6,24 +6,25 @@ use super::{
 pub(super) fn set_switch(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let name = str_p(p, "switch").ok_or_else(|| bad("layer.setSwitch", "missing `switch`"))?.to_string();
-    // Changing the layer's dimensionality can rewrite its authored transform.
-    let ids = match name.as_str() {
-        "threeD" | "3d" | "3D" => unlocked(s, cid, ids, "layer.setSwitch")?,
-        _ => ids,
-    };
     let v = b_p(p, "value");
     let label = format!("Layer Switch ({name})");
     if b_p(p, "others") == Some(true) {
         return set_switch_others(s, cid, &ids, &name, v, &label);
     }
+    // Toggle relative to the first layer so a multi-selection ends up consistent.
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let first = comp.layers.iter().find(|l| ids.contains(&l.id)).map(|l| switch_value(l, &name)).unwrap_or(Some(false));
+    let Some(first) = first else { return Err(bad("layer.setSwitch", format!("unknown switch `{name}`"))) };
+    let target = v.unwrap_or(!first);
+    // Turning 3D off discards authored transform components, so it respects the layer lock.
+    let flattens_locked_layer = !target
+        && matches!(name.as_str(), "threeD" | "3d" | "3D")
+        && ids.iter().any(|id| comp.layer(*id).is_some_and(|l| l.switches.locked && l.switches.three_d));
+    let ids = if flattens_locked_layer { unlocked(s, cid, ids, "layer.setSwitch")? } else { ids };
     // `merge`: a switch dragged over several layers in the Timeline is one undo step.
     let r = s.edit(&label, merge_p(p), |proj, _| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut last = false;
-        // Toggle relative to the first layer so a multi-selection ends up consistent.
-        let first = comp.layers.iter().find(|l| ids.contains(&l.id)).map(|l| switch_value(l, &name)).unwrap_or(Some(false));
-        let Some(first) = first else { return Err(bad("layer.setSwitch", format!("unknown switch `{name}`"))) };
-        let target = v.unwrap_or(!first);
         for l in comp.layers.iter_mut_where(|l| ids.contains(&l.id)) {
             set_switch_value(l, &name, target);
             last = target;
@@ -52,7 +53,6 @@ fn set_switch_others(s: &mut Session, cid: ItemId, ids: &[LayerId], name: &str, 
             // camera or light off), as the Timeline's eye cell shows; track mattes keep theirs off
             // by design.
             "video" | "eye" => !mattes.contains(&l.id),
-            "threeD" | "3d" | "3D" if l.switches.locked => false,
             _ => l.source.is_av() && !mattes.contains(&l.id),
         };
         let mut alone = true;
@@ -63,6 +63,9 @@ fn set_switch_others(s: &mut Session, cid: ItemId, ids: &[LayerId], name: &str, 
         let others = value.unwrap_or(alone == active);
         for l in comp.layers.iter_mut_where(|l| applies(l)) {
             let v = if ids.contains(&l.id) { active } else { others };
+            if !v && l.switches.locked && l.switches.three_d && matches!(name, "threeD" | "3d" | "3D") {
+                continue;
+            }
             set_switch_value(l, name, v);
         }
         Ok(others)

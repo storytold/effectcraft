@@ -1449,10 +1449,19 @@ fn a_locked_layer_keeps_its_3d_transform_when_the_switch_is_changed() {
     unchanged(&s);
 
     let revision = s.revision;
-    let err = s.execute("layer.setSwitch", json!({"layer": locked, "switch": "3d", "value": false})).unwrap_err();
-    assert!(err.to_string().contains("is locked"), "{err}");
-    assert_eq!(s.revision, revision);
-    unchanged(&s);
+    for params in [json!({"layer": locked, "switch": "3d", "value": false}), json!({"layer": locked, "switch": "threeD"})] {
+        let err = s.execute("layer.setSwitch", params).unwrap_err();
+        assert!(err.to_string().contains("is locked"), "{err}");
+        assert_eq!(s.revision, revision);
+        unchanged(&s);
+    }
+
+    let flat = s.execute("layer.newSolid", json!({"name": "Locked 2D"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": flat, "switch": "lock", "value": true})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": flat, "switch": "threeD", "value": false})).unwrap();
+    assert!(!layer(&s, flat).is_3d());
+    s.execute("layer.setSwitch", json!({"layer": flat, "switch": "threeD", "value": true})).unwrap();
+    assert!(layer(&s, flat).is_3d());
 }
 
 #[test]
