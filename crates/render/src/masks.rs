@@ -4,7 +4,7 @@ use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, vec2};
 use effectcraft_keyframe::Value;
 use effectcraft_path::{FillRule, Join};
-use effectcraft_project::{FeatherFalloff, GroupKind, Layer, MaskMode, MaskMotionBlur};
+use effectcraft_project::{FeatherFalloff, GroupKind, Layer, MaskMode, MaskMotionBlur, effect_masks};
 use effectcraft_raster::{Mask, box_blur};
 use rayon::prelude::*;
 
@@ -25,7 +25,7 @@ pub struct MaskBlur {
 /// Coverage of one mask in buffer pixels (before mode/opacity/invert). With mask motion blur
 /// (Layer ▸ Mask ▸ Motion Blur: On, or Same As Layer with the layer's switch on) an animated
 /// path is averaged over the comp's shutter.
-fn coverage(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: &Buf, blur: MaskBlur) -> Option<Mask> {
+fn coverage(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: &Grid, blur: MaskBlur) -> Option<Mask> {
     let mb = blur.allowed
         && match g.kind {
             GroupKind::Mask { motion_blur, .. } => match motion_blur {
@@ -189,14 +189,45 @@ fn crop(grid: &Mask, ax: Axis, ay: Axis, w: u32, h: u32) -> Mask {
     out
 }
 
-fn coverage_at(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: &Buf) -> Option<Mask> {
+/// The pixels a mask is rasterised on: `size` pixels, where a layer point `p` lies at
+/// `place(p) * scale + offset`.
+struct Grid {
+    size: (u32, u32),
+    offset: [f64; 2],
+    scale: f64,
+    /// Layer space to the buffer's space, at a context time (motion blur samples several).
+    comp_space: bool,
+    /// Where the buffer's space starts, in the coordinates `comp_space` names.
+    origin: [f64; 2],
+}
+
+impl Grid {
+    /// A buffer in layer space.
+    fn of(buf: &Buf) -> Grid {
+        Grid { size: (buf.img.width, buf.img.height), offset: buf.offset, scale: buf.scale, comp_space: false, origin: [0.0; 2] }
+    }
+
+    /// Layer point -> pixel, and the scale a feather (layer pixels) takes on the way.
+    fn matrix(&self, ctx: &EvalCtx, layer: &Layer) -> (Mat3, f64) {
+        let place = if self.comp_space { ctx.layer_to_comp(layer).0 } else { Mat3::IDENTITY };
+        let m = Mat3::translate(vec2(self.offset[0], self.offset[1]))
+            * Mat3::scale(vec2(self.scale, self.scale))
+            * Mat3::translate(vec2(-self.origin[0], -self.origin[1]))
+            * place;
+        let [[a, b, _], [c, d, _], _] = place.0;
+        let k = if self.comp_space { (a * d - b * c).abs().sqrt() } else { 1.0 };
+        (m, self.scale * k)
+    }
+}
+
+fn coverage_at(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: &Grid) -> Option<Mask> {
     let Value::Path(sp) = ctx.group_value(layer, g, "path")? else { return None };
-    let m = Mat3::translate(vec2(buf.offset[0], buf.offset[1])) * Mat3::scale(vec2(buf.scale, buf.scale));
+    let (m, scale) = buf.matrix(ctx, layer);
     let exp = ctx.f(layer, g, "expansion", 0.0);
     let linear = matches!(g.kind, GroupKind::Mask { feather_falloff: FeatherFalloff::Linear, .. });
     let feather = ctx.v2(layer, g, "feather", [0.0; 2]);
-    let feather = [feather[0] * buf.scale, feather[1] * buf.scale];
-    Some(feathered(&sp, &m, (buf.img.width, buf.img.height), exp, feather, linear, MAX_GRID_PX))
+    let feather = [feather[0] * scale, feather[1] * scale];
+    Some(feathered(&sp, &m, buf.size, exp, feather, linear, MAX_GRID_PX))
 }
 
 /// The padded grid for a `w x h` buffer: the axes as given, or coarsened together (by 2, 4, …)
@@ -295,21 +326,98 @@ pub fn shapes(ctx: &EvalCtx, layer: &Layer) -> Vec<effectcraft_effects::MaskShap
     out
 }
 
-/// Apply the layer's masks to its buffer.
+/// Apply the layer's masks to its buffer: all but those that belong to an effect
+/// ([`effect_masks::released`]).
 /// Returns whether any mask was applied.
 pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> bool {
     let Some(masks) = layer.masks() else { return false };
+    let released = effect_masks::released(layer);
+    let list: Vec<_> = masks.groups().filter(|g| !released.contains(&g.uid)).collect();
+    let Some(acc) = combined(ctx, layer, &list, &Grid::of(buf), blur) else { return false };
+    buf.img.mul_mask(&acc);
+    true
+}
+
+/// Where an effect stack's buffers lie: in comp space or layer space, measured from `origin`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StackSpace {
+    pub(crate) comp_space: bool,
+    pub(crate) origin: [f64; 2],
+}
+
+/// An effect limited to the masks it references: `result` where they cover, the effect's `input`
+/// elsewhere, a mix of both under a feather or a Mask Opacity. The effect's whole `result` when
+/// no reference makes a mask (None, or a mask in mode None).
+pub(crate) fn limit_effect(
+    ctx: &EvalCtx,
+    layer: &Layer,
+    effect: &effectcraft_project::PropGroup,
+    space: StackSpace,
+    input: Buf,
+    result: Buf,
+    blur: MaskBlur,
+) -> Buf {
+    let list = effect_masks::referenced(layer, effect);
+    if list.is_empty() {
+        return result;
+    }
+    // An effect may move, grow or crop its buffer: both are laid on the pixels of either.
+    let (mut input, mut result) = (input, result);
+    if !same_pixels(&mut input, &mut result) {
+        return result;
+    }
+    let grid =
+        Grid { size: (result.img.width, result.img.height), offset: result.offset, scale: result.scale, comp_space: space.comp_space, origin: space.origin };
+    let Some(acc) = combined(ctx, layer, &list, &grid, blur) else { return result };
+    input.img.data.par_iter_mut().zip(result.img.data.par_iter()).zip(acc.par_iter()).for_each(|((a, b), &k)| {
+        for (a, b) in a.iter_mut().zip(b) {
+            *a += (b - *a) * k;
+        }
+    });
+    input
+}
+
+/// The most pixels [`same_pixels`] lays two buffers on.
+const MAX_UNION_PX: f64 = (1u32 << 28) as f64;
+
+/// Grow two buffers of one space until both hold the same pixels. `false`, with both as they
+/// were, when they can't: another scale, or an effect moved its result absurdly far.
+fn same_pixels(a: &mut Buf, b: &mut Buf) -> bool {
+    if (a.scale - b.scale).abs() > 1e-9 {
+        return false;
+    }
+    // How far each reaches left/up and right/down of the space's origin, in pixels.
+    let reach = |b: &Buf| {
+        let (x, y) = (b.offset[0].round(), b.offset[1].round());
+        [x, y, f64::from(b.img.width) - x, f64::from(b.img.height) - y]
+    };
+    let (ra, rb) = (reach(a), reach(b));
+    let all: [f64; 4] = std::array::from_fn(|i| ra[i].max(rb[i]));
+    let (w, h) = (all[0] + all[2], all[1] + all[3]);
+    let pixels = w * h;
+    if pixels.is_nan() || pixels > MAX_UNION_PX || w > f64::from(u32::MAX) || h > f64::from(u32::MAX) {
+        return false;
+    }
+    a.pad_sides(std::array::from_fn(|i| (all[i] - ra[i]) as u32));
+    b.pad_sides(std::array::from_fn(|i| (all[i] - rb[i]) as u32));
+    (a.img.width, a.img.height) == (b.img.width, b.img.height)
+}
+
+/// The coverage of `list` on `buf`, the masks combined by their modes in the order given; `None`
+/// when none of them makes a mask.
+fn combined(ctx: &EvalCtx, layer: &Layer, list: &[&effectcraft_project::PropGroup], buf: &Grid, blur: MaskBlur) -> Option<Vec<f32>> {
     // An open mask (a path the Pen is still drawing) makes no transparency: the layer shows
     // whole until the path is closed (After Effects; effects still use it as a path).
     let closed = |g: &effectcraft_project::PropGroup| matches!(ctx.group_value(layer, g, "path"), Some(Value::Path(sp)) if sp.closed);
-    let list: Vec<_> = masks.groups().filter(|g| g.enabled && matches!(g.kind, GroupKind::Mask { mode, .. } if mode != MaskMode::None) && closed(g)).collect();
+    let list: Vec<_> =
+        list.iter().copied().filter(|g| g.enabled && matches!(g.kind, GroupKind::Mask { mode, .. } if mode != MaskMode::None) && closed(g)).collect();
     if list.is_empty() {
-        return false;
+        return None;
     }
     // Masks may extend past the source: the buffer keeps its size (pixels outside the layer stay
     // empty), but a feathered mask is blurred on a padded grid, so the feather of an edge outside
     // the buffer still reaches into it (`coverage_at`).
-    let n = (buf.img.width * buf.img.height) as usize;
+    let n = (buf.size.0 as usize).saturating_mul(buf.size.1 as usize);
     let first_sub = matches!(list[0].kind, GroupKind::Mask { mode: MaskMode::Subtract, .. });
     let mut acc = vec![if first_sub { 1.0f32 } else { 0.0 }; n];
     // The first mask has nothing to combine with. Intersect and Darken would multiply or
@@ -341,8 +449,7 @@ pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> boo
             };
         });
     }
-    buf.img.mul_mask(&acc);
-    true
+    Some(acc)
 }
 
 #[cfg(test)]

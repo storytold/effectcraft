@@ -718,3 +718,17 @@ fn mesh_handles_moved_on_their_own_survive_the_round_trip() {
     }
     assert!(found);
 }
+
+#[test]
+fn mask_references_are_reported() {
+    let mut p = import_bytes(&fixture!("356-fx-tint-default.aep"));
+    let c = p.items.values().find(|i| matches!(i.kind, ItemKind::Comp(_))).map(|i| i.id).expect("comp");
+    let mut next = p.next_id;
+    with_layer(&mut p, c, 0, |l| {
+        let tint = l.props.sub_mut("effects").and_then(|e| e.children.iter_mut().find_map(Node::as_group_mut)).expect("tint");
+        effectcraft_project::effect_masks::add(tint, &mut effectcraft_project::build::Ids(&mut next), 0);
+    });
+    p.next_id = next;
+    let r = export_all(&p);
+    assert_eq!(r.report.count(LossCategory::Effects), 1, "{:?}", r.report.losses);
+}

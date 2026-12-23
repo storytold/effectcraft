@@ -632,6 +632,9 @@ fn report_unmapped(g: &PropGroup, (effect, spec): (&str, &EffectMap), size: (f64
         Extra::Curves => &["channel", "rgb", "red", "green", "blue", "alpha"],
         Extra::MeshWarp => &["mesh"],
     };
+    if effectcraft_project::effect_masks::references(g).next().is_some() {
+        col.lose(LossCategory::Effects, format!("{here}: the mask references are not written: the effect covers the whole layer and its masks cut the layer"));
+    }
     let mut stack: Vec<(&PropGroup, String)> = vec![(g, String::new())];
     let mut steps = 0usize;
     while let Some((grp, prefix)) = stack.pop() {

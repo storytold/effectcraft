@@ -1,7 +1,7 @@
 //! Effect menu and Effect Controls gestures.
 
 use effectcraft_project::build::Ids;
-use effectcraft_project::{GroupKind, Layer, LayerId, PropGroup, Uid};
+use effectcraft_project::{GroupKind, Layer, LayerId, PropGroup, Uid, effect_masks};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -926,6 +926,54 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// `effect.addMaskReference`: limit the effect to one more mask of its layer (None without
+/// `mask`, to be picked from the reference's menu).
+fn add_mask_reference(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "effect.addMaskReference";
+    let (cid, lid, uid) = find_fx(s, p, c)?;
+    let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
+    if layer.switches.locked {
+        return Err(bad(c, "the layer is locked"));
+    }
+    let draws = |g: &PropGroup| matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::takes_masks(effect));
+    if !layer.props.find_group(uid).is_some_and(draws) {
+        return Err(bad(c, "a mask can't limit an effect that draws nothing (audio effects and expression controls)"));
+    }
+    let place = match p.get("mask").filter(|v| !v.is_null()) {
+        None => 0,
+        Some(key) => layer.masks().and_then(|m| super::mask::mask_index(m, key)).ok_or_else(|| bad(c, format!("no such mask {key}")))? + 1,
+    };
+    let reference = s.edit("Add Mask Reference", None, |proj, _| {
+        let mut next = proj.next_id;
+        let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad(c, "gone"))?;
+        let u = effect_masks::add(g, &mut Ids(&mut next), place);
+        proj.next_id = next;
+        Ok(u)
+    })?;
+    Ok(json!(reference))
+}
+
+/// `effect.removeMaskReference`: the last mask reference, or number `index`.
+fn remove_mask_reference(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "effect.removeMaskReference";
+    let (cid, lid, uid) = find_fx(s, p, c)?;
+    let at = match uint_fit::<usize>(p, "index")? {
+        Some(n) => Some(n.checked_sub(1).ok_or_else(|| bad(c, "`index` counts from 1"))?),
+        None => None,
+    };
+    s.edit("Remove Mask Reference", None, |proj, st| {
+        let l = layer_mut(proj, cid, lid)?;
+        if l.switches.locked {
+            return Err(bad(c, "the layer is locked"));
+        }
+        super::prop_groups::remove_and_deselect(st, l, |l| {
+            let g = l.props.find_group_mut(uid).ok_or_else(|| bad(c, "gone"))?;
+            if effect_masks::remove(g, at) { Ok(()) } else { Err(bad(c, "the effect has no such mask reference")) }
+        })
+    })?;
+    Ok(Value::Null)
+}
+
 fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = find_fx(s, p, "effect.reorder")?;
     let to = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad("effect.reorder", "missing `index` (1-based)"))?;
@@ -1350,6 +1398,24 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("effect.toggle", "Toggle Effect", [], None, "{layer?, effect, value?}", has_layers, toggle),
         cmd!("effect.setLabel", "Effect Label", [], None, "{layer?, effect, label: name|index 0-16 (None clears)}", has_layers, set_label),
         cmd!("effect.reorder", "Reorder Effect", [], None, "{layer?, effect, index}", has_layers, reorder),
+        cmd!(
+            "effect.addMaskReference",
+            "Add Mask Reference",
+            [],
+            None,
+            "{layer?, effect, mask?: uid|index|name (default: None)} — limits the effect to the mask, which no longer cuts the layer",
+            has_layers,
+            add_mask_reference
+        ),
+        cmd!(
+            "effect.removeMaskReference",
+            "Remove Mask Reference",
+            [],
+            None,
+            "{layer?, effect, index? (default: the last)}",
+            has_layers,
+            remove_mask_reference
+        ),
         cmd!("effect.duplicate", "Duplicate Effect", [], None, "{layer?, effect}", has_layers, duplicate),
         cmd!("effect.copy", "Copy Effects", [], None, "{layer?, effect? | effects?: [uid|name|index]} (default: the selected effects)", has_layers, copy),
         cmd!("effect.paste", "Paste Effects", [], None, "{layers?} — adds the copied effects to the layers", has_layers, paste),

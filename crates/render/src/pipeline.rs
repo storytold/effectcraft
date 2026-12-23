@@ -15,7 +15,7 @@ use super::{
     vec2,
 };
 use effectcraft_keyframe::{Keyframe, Value};
-use effectcraft_project::LayerId;
+use effectcraft_project::{LayerId, effect_masks};
 
 /// Coordinate space and stack range shared by CPU and accelerated effect evaluation.
 #[derive(Clone, Copy)]
@@ -1078,6 +1078,9 @@ impl<'a> Renderer<'a> {
             .filter(|(_, _, s)| !effectcraft_effects::audio_fx::is_audio_effect(s.id))
             .collect();
         let accel = self.active_accel();
+        // Effects with mask references mix their result with their input, on the CPU.
+        let limited = |g: &effectcraft_project::PropGroup| !effect_masks::referenced(layer, g).is_empty();
+        let space = masks::StackSpace { comp_space: adjustment || ctx.effects_in_comp(layer), origin };
         let mut k = 0;
         while k < stack.len() {
             let (i, g, spec) = stack[k];
@@ -1085,8 +1088,9 @@ impl<'a> Renderer<'a> {
             if let Some(a) = accel
                 && spec.gpu
                 && a.supports_effect(spec.id)
+                && !limited(g)
             {
-                let run: Vec<_> = stack[k..].iter().take_while(|(_, _, s)| s.gpu && a.supports_effect(s.id)).collect();
+                let run: Vec<_> = stack[k..].iter().take_while(|(_, g, s)| s.gpu && a.supports_effect(s.id) && !limited(g)).collect();
                 let params: Vec<Params> = run.iter().map(|(_, g, _)| self.effect_params(ctx, layer, g)).collect();
                 let hosts: Vec<_> = run.iter().map(|(i, _, _)| FxHost { index: *i, ..host }).collect();
                 let steps: Vec<FxStep> = run
@@ -1122,7 +1126,11 @@ impl<'a> Renderer<'a> {
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
             let t0 = web_time::Instant::now();
             target.cpu(&mut |buf| {
+                let input = limited(g).then(|| buf.clone());
                 let mut buf = effectcraft_effects::apply(spec, &ectx, buf);
+                if let Some(input) = input {
+                    buf = masks::limit_effect(ctx, layer, g, space, input, buf, self.mask_blur(ctx, layer));
+                }
                 // 8/16 bpc effects write integer pixels.
                 self.pipe.quantize(&mut buf.img);
                 buf

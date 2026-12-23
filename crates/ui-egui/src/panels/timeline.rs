@@ -9,7 +9,7 @@
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
 use effectcraft_engine::project::{
-    Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MatteKind, Node, ParamUi, Project, PropGroup, Property,
+    Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MatteKind, Node, ParamUi, Project, PropGroup, Property, effect_masks,
 };
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
@@ -56,6 +56,25 @@ const WAVE_BIT: u64 = 1 << 60;
 /// Synthetic group uid for the Geometry Options row of a 3D text or shape layer in a Classic 3D
 /// comp, which only offers "Change Renderer…" (never a real property uid).
 const GEOM_BIT: u64 = 1 << 59;
+
+/// Synthetic group uid for an effect's Compositing Options row, which shows also while the effect
+/// has no mask reference and so no such group (never a real property uid).
+const COMPOSITING_BIT: u64 = 1 << 58;
+
+/// The Compositing Options row at the end of a video effect, and its mask references when open.
+fn compositing_rows(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open: &std::collections::BTreeSet<u64>) {
+    let GroupKind::Effect { effect } = &g.kind else { return };
+    if !effectcraft_engine::effects::takes_masks(effect) {
+        return;
+    }
+    let uid = COMPOSITING_BIT | g.uid;
+    let has_children = effect_masks::references(g).next().is_some();
+    let open = has_children && open.contains(&uid);
+    rows.push(Row { layer: l.id, depth, kind: RowKind::Group { uid, name: "Compositing Options".into(), open, has_children, fx: None, eye: None } });
+    if open {
+        rows.extend(effect_masks::references(g).map(|p| Row { layer: l.id, depth: depth + 1, kind: RowKind::Prop { uid: p.uid } }));
+    }
+}
 
 /// Classic 3D comps don't extrude: a 3D text or shape layer's Geometry Options row offers to
 /// change the renderer instead, as in After Effects.
@@ -1757,6 +1776,8 @@ fn push_group(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open:
             Node::Group(sg) if g.match_id == "group" && sg.match_id == "contents" => {
                 push_group(rows, l, sg, depth, open);
             }
+            // (shown last, by `compositing_rows`)
+            Node::Group(sg) if sg.match_id == effect_masks::GROUP => {}
             Node::Group(sg) => {
                 let o = open.contains(&sg.uid);
                 let fx = matches!(sg.kind, GroupKind::Effect { .. }).then_some(sg.enabled);
@@ -1774,6 +1795,7 @@ fn push_group(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open:
             _ => {}
         }
     }
+    compositing_rows(rows, l, g, depth, open);
 }
 
 fn layer_icon(l: &Layer, project: &effectcraft_engine::project::Project) -> Icon {
@@ -4679,7 +4701,17 @@ fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
             app.auto.add(&format!("timeline.group.{uid}.missing"), mark, crate::i18n::tr("Effect not installed"));
             at.x = mark.max.x + 4.0;
         }
-        lp.text(at, Align2::LEFT_CENTER, shown, Tokens::ui(12.0), t.text);
+        let text = lp.text(at, Align2::LEFT_CENTER, shown, Tokens::ui(12.0), t.text);
+        // An effect limited to masks shows it also while closed.
+        if layer.props.find_group(*uid).is_some_and(|g| !effect_masks::referenced(layer, g).is_empty()) {
+            let mark = Rect::from_center_size(pos2(text.max.x + 12.0, cy), vec2(14.0, 14.0));
+            icons::paint(&lp, mark, Icon::MaskVis, t.text_dim);
+            let tip = tr("Limited to masks");
+            let resp = ui.interact(mark.intersect(lp.clip_rect()), egui::Id::unique(("tl-fx-masked", uid)), Sense::hover());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tip));
+            app.auto.add(&format!("timeline.group.{uid}.masked"), mark, tip);
+            resp.on_hover_text(tip);
+        }
     }
 }
 
@@ -4710,6 +4742,7 @@ fn group_popups(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &Ro
         }
     }
     dash_buttons(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
+    mask_reference_buttons(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
 }
 
 /// Mask mode and inverted, inline.
@@ -4768,7 +4801,7 @@ fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         gr.clone().on_hover_text(crate::i18n::tr("Effect not installed"));
     }
     shape_path_menu(&mut app.auto, &gr, layer, group, &mut *actions);
-    if gr.clicked() && uid & (WAVE_BIT | GEOM_BIT) == 0 {
+    if gr.clicked() && uid & (WAVE_BIT | GEOM_BIT | COMPOSITING_BIT) == 0 {
         // Shift or Cmd/Ctrl adds the group to the selection, or takes a selected one out, as
         // property rows and Effect Controls headers do (#2552: several effects and styles for
         // one animation preset).
@@ -6538,6 +6571,9 @@ fn walk_groups(g: &PropGroup, out: &mut Vec<u64>) {
     if g.match_id == "audio" {
         out.push(WAVE_BIT | g.uid);
     }
+    if matches!(g.kind, GroupKind::Effect { .. }) {
+        out.push(COMPOSITING_BIT | g.uid);
+    }
     for sg in g.groups() {
         out.push(sg.uid);
         walk_groups(sg, out);
@@ -6547,6 +6583,53 @@ fn walk_groups(g: &PropGroup, out: &mut Vec<u64>) {
 /// The group `uid` anywhere under `g`.
 fn find_group(g: &PropGroup, uid: u64) -> Option<&PropGroup> {
     g.groups().find_map(|sg| if sg.uid == uid { Some(sg) } else { find_group(sg, uid) })
+}
+
+/// An effect's Compositing Options "+" / "−" buttons (add or remove a mask reference).
+fn mask_reference_buttons(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    layer: &Layer,
+    uid: u64,
+    at: Pos2,
+    actions: &mut Vec<(String, serde_json::Value)>,
+) {
+    if uid & (WAVE_BIT | GEOM_BIT | COMPOSITING_BIT) != COMPOSITING_BIT {
+        return;
+    }
+    let Some(effect) = layer.props.find_group(uid & !COMPOSITING_BIT) else { return };
+    let t = app.tokens;
+    let any = effect_masks::references(effect).next().is_some();
+    for (i, (sym, key, id, tip, on)) in [
+        ("+", "addMask", "effect.addMaskReference", "Add Mask Reference", true),
+        ("\u{2212}", "removeMask", "effect.removeMaskReference", "Remove Mask Reference", any),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let on = on && !layer.switches.locked;
+        let r = Rect::from_center_size(pos2(at.x + 12.0 + i as f32 * 20.0, at.y), vec2(16.0, 16.0));
+        let resp = ui.interact(r, egui::Id::unique(("tl-maskref", effect.uid, i)), if on { Sense::click() } else { Sense::hover() }).on_hover_text(tr(tip));
+        crate::a11y::button(&resp, tr(tip), on);
+        widgets::focus_outline(ui, &resp, &t);
+        p.rect_stroke(r.shrink(1.0), 2.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
+        let color = if !on {
+            t.text_faint
+        } else if resp.hovered() {
+            t.text
+        } else {
+            t.text_dim
+        };
+        p.text(r.center(), Align2::CENTER_CENTER, sym, Tokens::ui(12.0), color);
+        app.auto.add(&format!("timeline.group.{}.{key}", effect.uid), r, tip);
+        if on && resp.clicked() {
+            actions.push((id.into(), json!({"layer": layer.id.0, "effect": effect.uid})));
+            if i == 0 {
+                app.ui.timeline.open_groups.insert(uid);
+            }
+        }
+    }
 }
 
 /// A stroke's Dashes "+" / "−" buttons (add or remove a Dash/Gap pair).
@@ -7150,6 +7233,7 @@ fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &V
             let revolutions = widgets::hot_number_width(ui, id, revolutions as f64, 0, "x", t.hot_text, typing);
             revolutions + if degrees < 0.0 { 0.0 } else { text_width("+".into()) } + number(scalar, degrees, 1, "°") - 4.0
         }
+        Value::Scalar(_) if matches!(prop.ui, ParamUi::Mask) => PROPERTY_POPUP_W,
         Value::Scalar(value) => {
             let decimals = match &prop.ui {
                 ParamUi::Slider { decimals, .. } => (*decimals as usize).max(1),
@@ -7208,6 +7292,7 @@ fn vector_link(layer: &Layer, prop: &Property) -> (bool, bool, bool, bool) {
 /// multi-dimension value's fields, one per dimension (none for other values).
 fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, value: &Value, actions: &mut Vec<(String, serde_json::Value)>) -> Vec<Rect> {
     match value {
+        Value::Scalar(v) if matches!(ve.prop.ui, ParamUi::Mask) => mask_editor(app, ui, ve, actions, *v),
         Value::Scalar(_) => scalar_editor(app, ui, ve, actions, value),
         Value::Vec2(_) | Value::Vec3(_) => return vector_editor(app, ui, ve, actions, value),
         Value::Color(_) => color_editor(app, ui, ve, actions, value),
@@ -7431,6 +7516,25 @@ fn enum_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, 
         }
     } else {
         p.text(pos2(x, at.y), Align2::LEFT_CENTER, fmt_num(*i as f64, 0), Tokens::ui(12.0), t.for_value(prop.has_expression()).hot_text);
+    }
+}
+
+/// A menu of the layer's masks, as in Effect Controls.
+fn mask_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: f64) {
+    let (at, uid) = (ve.at, ve.uid);
+    let t = app.tokens;
+    let mut options = vec![tr("None").to_string()];
+    options.extend(ve.layer.masks().into_iter().flat_map(|m| m.groups().map(|g| g.name.clone())));
+    let cur = value.round().max(0.0) as usize;
+    let shown = options.get(cur).cloned().unwrap_or_else(|| tr("None").to_string());
+    let r = Rect::from_min_size(pos2(at.x, at.y - 9.0), vec2(PROPERTY_POPUP_W, 18.0));
+    let pop = egui::Id::unique(("tl-mask-pop", uid));
+    if widgets::dropdown(ui, r, &shown, &t, egui::Id::unique(("tl-mask", uid))).clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    app.auto.add(&format!("timeline.prop.{uid}.value"), r, &ve.prop.name);
+    if let Some(i) = widgets::popup_menu(ui, pop, r.left_bottom(), &options, Some(cur)) {
+        ve.set_step(actions, json!(i as f64));
     }
 }
 

@@ -17,7 +17,7 @@ fn pts(v: Option<&Value>) -> Vec<[f64; 2]> {
 }
 
 /// Index of a mask group by uid, `"@uid"` (that uid and nothing else), 1-based index or name.
-fn mask_index(masks: &PropGroup, key: &Value) -> Option<usize> {
+pub(super) fn mask_index(masks: &PropGroup, key: &Value) -> Option<usize> {
     if let Some(r) = super::id_ref(key) {
         return masks.children.iter().position(|c| Some(c.uid()) == r.uid());
     }

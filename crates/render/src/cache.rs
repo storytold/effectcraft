@@ -989,6 +989,11 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
         ctx.comp.shutter_phase.to_bits().hash(&mut h);
         ctx.comp.motion_blur_samples.hash(&mut h);
     }
+    // Masks that belong to effects don't cut the source, whichever of the effects this key covers.
+    for uid in effectcraft_project::effect_masks::released(layer) {
+        0x7265_6c65_6173_6564_u64.hash(&mut h);
+        uid.hash(&mut h);
+    }
     for c in &layer.props.children {
         // Transform is applied later; Layer Styles are keyed separately (see [`styles_key`]).
         if let Node::Group(g) = c
