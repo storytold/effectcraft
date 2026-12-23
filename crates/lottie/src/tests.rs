@@ -1097,15 +1097,6 @@ fn only_image_bytes_are_embedded() {
     assert!(res.warnings.iter().any(|w| w.contains("not a PNG")), "{:?}", res.warnings);
 }
 
-#[test]
-fn dotlottie_export_rejects_an_unrepresentable_entry_name() {
-    let (p, cid) = setup();
-    let res = export_comp(&p, cid, &ExportOptions::default(), &no_read).unwrap();
-    let err = crate::try_to_dotlottie(&res, &"a".repeat(usize::from(u16::MAX))).unwrap_err();
-    assert!(matches!(err, LottieError::Invalid(message) if message.contains("dotLottie ZIP")));
-    assert_eq!(crate::try_to_dotlottie(&res, "Main").unwrap(), crate::to_dotlottie(&res, "Main"));
-}
-
 /// With a layer soloed, the composition shows only the soloed layers, and so does the export.
 #[test]
 fn layers_that_are_not_soloed_are_exported_hidden() {
@@ -1124,4 +1115,13 @@ fn layers_that_are_not_soloed_are_exported_hidden() {
         l.switches.solo = false;
     }
     assert_eq!(hidden(&p), 0);
+}
+
+#[test]
+fn dotlottie_export_rejects_an_unrepresentable_entry_name() {
+    let (p, cid) = setup();
+    let res = export_comp(&p, cid, &ExportOptions::default(), &no_read).unwrap();
+    let err = crate::try_to_dotlottie(&res, &"a".repeat(usize::from(u16::MAX))).unwrap_err();
+    assert!(matches!(err, LottieError::Invalid(message) if message.contains("dotLottie ZIP")));
+    assert_eq!(crate::try_to_dotlottie(&res, "Main").unwrap(), crate::to_dotlottie(&res, "Main"));
 }
