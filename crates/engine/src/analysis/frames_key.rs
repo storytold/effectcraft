@@ -254,9 +254,63 @@ pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: It
 /// The old renderer clamped imported values at 720. Animation can also
 /// cross the old limit between keys, making a saved analysis unsafe to reuse.
 fn changed_shutter_angle(g: &PropGroup) -> bool {
-    g.enabled
-        && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.time.pixelmotionblur")
-        && g.prop("shutterAngle").is_some_and(|p| !p.keys.is_empty() || p.expr.is_some() || matches!(p.value, Value::Scalar(v) if v > 720.0))
+    changed_effect_input(g, None)
+}
+
+/// An Essential control can drive the property while the stored value on
+/// the child layer stays inside the old range.
+fn changed_effect_input(g: &PropGroup, instance: Option<(Uid, &Property)>) -> bool {
+    if !g.enabled || !matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.time.pixelmotionblur") {
+        return false;
+    }
+    let Some(stored) = g.prop("shutterAngle") else { return false };
+    let value = match instance {
+        Some((uid, value)) if uid == stored.uid => value,
+        Some(_) => return false,
+        None => stored,
+    };
+    !value.keys.is_empty() || value.expr.is_some() || matches!(value.value, Value::Scalar(v) if v > 720.0)
+}
+
+/// Keep the precomp's ordinary contents out of matte keys. Only mark a
+/// change in renderer semantics, including a value driven by an instance.
+/// Inspect every instance's overrides but descend into each comp just once.
+fn nested_render_change(p: &Project, layer: &Layer) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![layer];
+    while let Some(owner) = stack.pop() {
+        let LayerSource::Comp { item } = owner.source else { continue };
+        let Some(comp) = p.comp(item) else { continue };
+        if let (Some(controls), Some(group)) = (&comp.essential, essential::group(owner)) {
+            let overridden = essential::overridden(owner);
+            let mut changed = false;
+            group.walk("", &mut |_, prop| {
+                if changed || !overridden.contains(&prop.uid) {
+                    return;
+                }
+                let Some(control) = essential::control_of(&prop.match_id).and_then(|id| controls.resolve(id)) else { return };
+                changed =
+                    control.kind.targets().into_iter().any(|(id, uid)| {
+                        comp.layer(id).and_then(Layer::effects).is_some_and(|fx| fx.groups().any(|g| changed_effect_input(g, Some((uid, prop)))))
+                    });
+            });
+            if changed {
+                return true;
+            }
+        }
+        if !seen.insert(item) {
+            continue;
+        }
+        for child in &comp.layers {
+            if child.effects().is_some_and(|fx| fx.groups().any(changed_shutter_angle)) {
+                return true;
+            }
+            if matches!(child.source, LayerSource::Comp { .. }) {
+                stack.push(child);
+            }
+        }
+    }
+    false
 }
 
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
@@ -335,6 +389,9 @@ impl Text {
                     self.field("h", c.height);
                     self.rate("rate", c.frame_rate);
                     self.tick("duration", c.duration);
+                    if nested_render_change(p, layer) {
+                        self.word("extendedShutterAngle");
+                    }
                     if !previous {
                         // A descendant on the MPEG picture clock draws other pictures than the
                         // indexed ones, however alike this comp's size, rate and duration stay:
@@ -1055,6 +1112,36 @@ fn interp(i: Interp) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_shutter_changes_invalidate_old_matte_keys() {
+        use crate::Session;
+        use serde_json::json;
+
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name":"Inner","width":16,"height":16})).unwrap();
+        let inner = s.active_comp_id().unwrap();
+        let clip = s.execute("layer.newSolid", json!({"color":"#808080","width":16,"height":16})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("effect.apply", json!({"layers":[clip],"effect":"ec.time.pixelmotionblur"})).unwrap();
+        s.execute("prop.set", json!({"layer":clip,"path":"effects/#1/shutterControl","value":1})).unwrap();
+        let path = "effects/#1/shutterAngle";
+        s.execute("prop.set", json!({"layer":clip,"path":path,"value":720.0})).unwrap();
+        let control = s.execute("essential.addProperty", json!({"layer":clip,"path":path})).unwrap()["controls"][0].as_u64().unwrap();
+        s.execute("comp.new", json!({"name":"Outer","width":16,"height":16})).unwrap();
+        let outer = s.active_comp_id().unwrap();
+        let id = s.execute("layer.addItem", json!({"item":inner.0})).unwrap()["layer"].as_u64().unwrap();
+        let key = |s: &Session| input_key(&s.project, outer, s.project.comp(outer).unwrap().layer(LayerId(id)).unwrap(), 1);
+        // Older input keys omitted nested effects, so the signature at the
+        // old limit is also what they saved for an imported angle beyond it.
+        let old = key(&s);
+        s.execute("essential.set", json!({"layer":id,"control":control,"value":1440.0})).unwrap();
+        let overridden = key(&s);
+        s.execute("essential.revert", json!({"layer":id,"control":control})).unwrap();
+        assert_eq!(key(&s), old);
+        s.execute("prop.set", json!({"comp":inner.0,"layer":clip,"path":path,"value":1440.0})).unwrap();
+        let direct = key(&s);
+        assert!(old != direct && old != overridden, "old={old}, direct={direct}, override={overridden}");
+    }
 
     /// A Roto Brush / Object Matte on a precomp layer: the current signature records the
     /// precomp's size, rate and duration, so a nested clip changing to the MPEG picture

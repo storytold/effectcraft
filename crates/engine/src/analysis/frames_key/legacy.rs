@@ -32,7 +32,9 @@ pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String
             // still match after an override swapped in other footage, picture-clock or indexed.
             Some(ItemKind::Footage(_)) if tone_mapped(*item) => return Vec::new(),
             Some(ItemKind::Comp(_))
-                if super::has_media_overrides(p, layer) || p.comp_any_source(*item, |s| s.item().is_some_and(|i| tone_mapped(i) || picture_clock(i))) =>
+                if super::nested_render_change(p, layer)
+                    || super::has_media_overrides(p, layer)
+                    || p.comp_any_source(*item, |s| s.item().is_some_and(|i| tone_mapped(i) || picture_clock(i))) =>
             {
                 return Vec::new();
             }
