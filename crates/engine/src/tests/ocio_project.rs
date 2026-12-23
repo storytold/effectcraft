@@ -308,6 +308,46 @@ fn relative_paths_are_the_project_folders_and_survive_save_as_elsewhere() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A project (or template) reached through a link: a relative config is beside the file the link
+/// leads to, as its footage is, also when another config of that name is beside the link.
+#[cfg(unix)]
+#[test]
+fn a_linked_projects_relative_config_is_beside_the_file_it_leads_to() {
+    let d = std::fs::canonicalize(tmp("linked")).unwrap();
+    let (real, links) = (d.join("real"), d.join("links"));
+    for dir in [&real, &links] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let cfg = write_config(&real, "studio.ocio", ColorSpace::AcesCg);
+    write_config(&links, "studio.ocio", ColorSpace::Aces2065);
+    let (file, link) = (real.join("p.ecproj"), links.join("p.ecproj"));
+    let mut s = session();
+    s.execute("file.saveAs", json!({"path": file.to_string_lossy()})).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+
+    // Chosen in Project Settings.
+    let mut s = session();
+    s.execute("file.open", json!({"path": link.to_string_lossy()})).unwrap();
+    s.execute("file.projectSettings", json!({"ocioConfig": "studio.ocio"})).unwrap();
+    assert_eq!(s.project.settings.ocio_config.as_deref(), Some(cfg.as_str()), "chosen");
+    s.execute("file.save", json!({})).unwrap();
+
+    // Read from the file.
+    let text = std::fs::read_to_string(&file).unwrap().replace(&serde_json::to_string(&cfg).unwrap(), "\"studio.ocio\"");
+    assert!(text.contains("\"studio.ocio\""));
+    std::fs::write(&file, text).unwrap();
+    let mut o = session();
+    let r = o.execute("file.open", json!({"path": link.to_string_lossy()})).unwrap();
+    assert_eq!((o.project.settings.ocio_config.as_deref(), &r["ocio"]["loaded"]), (Some(cfg.as_str()), &json!(true)), "opened: {r}");
+
+    // Read from a template.
+    let mut n = session();
+    n.execute("prefs.set", json!({"values": {"project.useTemplate": true, "project.templatePath": link.to_string_lossy()}})).unwrap();
+    n.execute("file.newProject", json!({})).unwrap();
+    assert_eq!(n.project.settings.ocio_config.as_deref(), Some(cfg.as_str()), "template");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Services that can't see one file (an agent's confinement, a missing share).
 struct Hiding(String);
 impl crate::Services for Hiding {

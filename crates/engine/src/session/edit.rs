@@ -370,6 +370,8 @@ impl Session {
         // the stamp observed with those bytes. New/demo projects have no file stamp.
         self.project_stamp = None;
         self.project_stamp_unverified = false;
+        // (file.open records the file it read, as with the stamp)
+        self.project_document = None;
         self.bump();
         self.mark_saved();
         // (channel selection can't be animated, as in After Effects: a document that animated it

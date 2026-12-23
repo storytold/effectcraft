@@ -59,7 +59,11 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     let copies = app.session.copies;
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
-        app.ui.status = e.clone();
+        let message = e.clone();
+        app.ui.status = message.clone();
+        if id == "layer.applyTextPreset" {
+            app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
+        }
     }
     // A Cut that copied and then refused still replaces the system clipboard: SVG left on it would
     // win over what was just copied at the next Paste.
@@ -69,6 +73,18 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     }
     if let Ok(result) = &r {
         app.report_import_errors(id, result);
+        if matches!(id, "paths.pointsFollowNulls" | "layer.create")
+            && let Some(warning) = result["warnings"][0].as_str()
+        {
+            app.say(ctx, crate::i18n::tr(warning).to_string());
+        }
+        if id == "layer.applyTextPreset"
+            && let Some(message) = result.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).next()
+        {
+            let message = message.to_string();
+            app.ui.status = message.clone();
+            app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
+        }
     }
     // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).
     leave_home_if_opened(app, before, r.is_ok());
@@ -595,36 +611,45 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             json!({"revealed": true})
         }
         "timeline.revealProps" => {
-            let props = p.get("props").and_then(Value::as_array).cloned().unwrap_or_default();
-            let uids = |k: &str| -> Vec<u64> { props.iter().filter_map(|x| x.get(k).and_then(Value::as_u64)).collect() };
-            let (found, with_props) = (uids("prop"), uids("layer"));
-            // The layers it looked at (`layers`), else those it found something on. Layers that
-            // have nothing to show close; the others' reveals stay.
-            let targets: Vec<u64> = match p.get("layers").and_then(Value::as_array) {
-                Some(l) => l.iter().filter_map(Value::as_u64).collect(),
-                None => with_props.clone(),
+            use std::collections::{BTreeMap, BTreeSet};
+
+            let modified = p.get("kind").and_then(Value::as_str) == Some("modified");
+            let mut by_layer = BTreeMap::<u64, BTreeSet<u64>>::new();
+            let mut found = vec![];
+            for entry in p.get("props").and_then(Value::as_array).into_iter().flatten() {
+                let prop = entry.get("prop").and_then(Value::as_u64);
+                found.extend(prop);
+                if let Some(layer) = entry.get("layer").and_then(Value::as_u64) {
+                    by_layer.entry(layer).or_default().extend(prop);
+                }
+            }
+            // Layers with no matches close. Layers outside the command's targets keep their picks.
+            let targets: BTreeSet<u64> = match p.get("layers").and_then(Value::as_array) {
+                Some(layers) => layers.iter().filter_map(Value::as_u64).collect(),
+                None => by_layer.keys().copied().collect(),
             };
-            // The targets' earlier picks go (U after UU shows the keyframed ones only).
+            let (shown, hidden): (Vec<u64>, Vec<u64>) = targets.iter().copied().partition(|id| by_layer.contains_key(id));
+            for id in &hidden {
+                by_layer.entry(*id).or_default();
+            }
             let comp = app.session.active_comp_arc();
-            let theirs = |u: u64| {
-                comp.as_ref().is_some_and(|c| {
-                    targets
-                        .iter()
-                        .filter_map(|l| c.layer(effectcraft_engine::project::LayerId(*l)))
-                        .any(|l| l.props.find(u).is_some() || l.props.find_group(u).is_some())
-                })
-            };
             let tl = &mut app.ui.timeline;
-            tl.reveal_props.retain(|u| !theirs(*u));
+            let mut shape_contents = false;
+            for (id, picked) in by_layer {
+                let Some(layer) = comp.as_ref().and_then(|c| c.layer(effectcraft_engine::project::LayerId(id))) else { continue };
+                let previous = targets.contains(&id).then_some(&mut tl.reveal_props);
+                let groups = crate::panels::timeline::reveal_group_paths(layer, modified, &[], previous, |node| picked.contains(&node.uid()));
+                shape_contents |= layer.props.sub("contents").is_some_and(|g| groups.contains(&g.uid));
+                tl.open_groups.extend(groups);
+            }
             tl.reveal_props.extend(found.iter().copied());
-            let (shown, hidden): (Vec<u64>, Vec<u64>) = targets.into_iter().partition(|l| with_props.contains(l));
             tl.apply_reveal(&hidden, vec![]);
             if !shown.is_empty() {
-                tl.apply_reveal(&shown, vec!["props".into()]);
-            }
-            // Properties inside effects (puppet pins…) show under their effect, twirled open.
-            for (layer, prop) in props.iter().filter_map(|x| Some((x.get("layer")?.as_u64()?, x.get("prop")?.as_u64()?))) {
-                crate::panels::timeline::open_effect_paths(app, layer, &[prop]);
+                let mut kinds = vec!["props".into()];
+                if shape_contents {
+                    kinds.push("shapeContents".into());
+                }
+                tl.apply_reveal(&shown, kinds);
             }
             json!({"revealed": found.len()})
         }
@@ -915,13 +940,15 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
         p.insert("background".into(), Value::Bool(true));
     }
     // Photoshop files ask how to import them first; numbered stills whether to import them as an
-    // image sequence. Not while the losses prompt of an After Effects project picked with them
-    // shows: one dialog at a time, so they import with the defaults.
+    // image sequence, and to replace footage with one (#5198). Not while the losses prompt of an
+    // After Effects project picked with them shows: one dialog at a time, so they import with the
+    // defaults.
     let picked = Value::Object(p.clone());
     let asking = crate::panels::aep_losses::asking(app);
     if !asking
         && (id == "file.import" && crate::panels::dialogs::open_form(app, id, &picked)
-            || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked))
+            || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked)
+            || id == "file.replaceFootage" && crate::panels::forms::open_replace_sequence(app, &picked))
     {
         return Ok(json!({"dialog": id}));
     }

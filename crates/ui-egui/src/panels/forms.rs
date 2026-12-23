@@ -290,17 +290,63 @@ pub fn open_import_sequence(app: &mut EffectcraftApp, p: &Value) -> bool {
     if runs.is_empty() {
         return false;
     }
-    let fields = sequence_fields(app, &runs);
+    let mut fields = sequence_fields(&runs, false, false);
+    fields.insert(3, Field::num("frameRate", "Frame rate (fps)", app.session.prefs.import.sequence_fps));
     form(app, "Import Image Sequence", "file.import", p.clone(), fields);
     true
 }
 
-/// The Import Image Sequence dialog's fields for `runs` (each a sequence's files).
-fn sequence_fields(app: &EffectcraftApp, runs: &[Vec<String>]) -> Vec<Field> {
+/// File ▸ Replace Footage ▸ File… with a numbered still asks whether to bring its image sequence,
+/// as Import does (#5198). The checkbox starts as the item is (#2073): ticked for a sequence,
+/// with its Force Alphabetical Order, unticked for anything else. There is no frame rate field:
+/// a sequence comes in at Settings ▸ Import ▸ Sequence Footage, as a sequence replacement
+/// already did. `p`: the replacement's
+/// parameters. Returns whether the dialog opened.
+pub fn open_replace_sequence(app: &mut EffectcraftApp, p: &Value) -> bool {
+    use effectcraft_engine::project::{FootageKind, ItemKind};
+    if has(p, &["sequence", "alphabetical"]) {
+        return false;
+    }
+    // The item the command replaces: `items`/`item`, else the selected footage. It is captured
+    // in the form's parameters, so a selection change while the dialog is open cannot redirect
+    // the replacement.
+    let s = &app.session;
+    let target_id = effectcraft_engine::commands::interpretation_targets(s, p, false).first().copied();
+    let target = target_id.and_then(|i| s.project.item(i)).map(|it| &it.kind);
+    let (sequence, alphabetical) = match target {
+        Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence => (true, f.alphabetical),
+        _ => (false, false),
+    };
+    // The note describes what the starting checkbox state would bring.
+    let runs = effectcraft_engine::sequence::sequences(app.session.services.as_ref(), &import_paths(p), alphabetical);
+    if runs.is_empty() {
+        return false;
+    }
+    let fields = sequence_fields(&runs, sequence, alphabetical);
+    let mut params = p.clone();
+    if let (Some(id), Some(obj)) = (target_id, params.as_object_mut())
+        && !obj.contains_key("item")
+        && !obj.contains_key("items")
+    {
+        obj.insert("item".into(), json!(id.0));
+    }
+    form(app, "Replace Footage", "file.replaceFootage", params, fields);
+    true
+}
+
+/// The image sequence dialogs' fields for `runs` (each a sequence's files), with the
+/// `<format> Sequence` and Force Alphabetical Order checkboxes starting as given.
+fn sequence_fields(runs: &[Vec<String>], sequence: bool, alphabetical: bool) -> Vec<Field> {
     use effectcraft_engine::project::sequence::sequence_name;
     let first = runs.first().map(Vec::as_slice).unwrap_or_default();
     let ext = first.first().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_uppercase()).unwrap_or_default();
+    // In Force Alphabetical Order the files play one after another: the item is named after its
+    // first file and its numbering has no gaps to report.
     let what = |files: &[String]| {
+        if alphabetical {
+            let name = files.first().map(|f| effectcraft_engine::sequence::file_name(f)).unwrap_or_default();
+            return format!("{name}: {} files", files.len());
+        }
         let name = sequence_name(files).unwrap_or_default();
         match effectcraft_engine::sequence::missing_report(files) {
             Some(gaps) => format!("{name}: {} files, {gaps}", files.len()),
@@ -313,9 +359,8 @@ fn sequence_fields(app: &EffectcraftApp, runs: &[Vec<String>]) -> Vec<Field> {
     };
     vec![
         Field::note("note", &note),
-        Field::bool("sequence", &format!("{ext} Sequence"), false),
-        Field::bool("alphabetical", "Force alphabetical order", false),
-        Field::num("frameRate", "Frame rate (fps)", app.session.prefs.import.sequence_fps),
+        Field::bool("sequence", &format!("{ext} Sequence"), sequence),
+        Field::bool("alphabetical", "Force alphabetical order", alphabetical),
         Field::note("after", "Change the frame rate, alpha and start frame later with File ▸ Interpret Footage."),
     ]
 }

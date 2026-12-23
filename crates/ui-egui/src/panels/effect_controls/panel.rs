@@ -35,8 +35,12 @@ pub(crate) fn handle_arrow_key(app: &mut EffectcraftApp, ctx: &egui::Context, ke
             // Clamped at the ends, where the key still doesn't nudge the layer.
             let to = if key == ArrowUp { top.saturating_sub(1) } else { bottom.saturating_add(1).min(headers.len().saturating_sub(1)) };
             if let Some(&uid) = headers.get(to) {
-                // A selection, as a click on the header makes it: no undo step.
-                app.session.state.selected_props = vec![(layer_id, uid)];
+                // A selection, as a click on the header makes it: no undo step, and the mask
+                // points and keyframes picked before it go, so Delete acts on this effect (#5240).
+                let st = &mut app.session.state;
+                st.selected_props = vec![(layer_id, uid)];
+                st.selected_vertices.clear();
+                st.selected_keys.clear();
                 reveal_effect(ctx, uid);
             }
         }
@@ -426,13 +430,24 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 let range = fx.iter().enumerate().filter(|(i, _)| (from.min(fi)..=from.max(fi)).contains(i));
                 let mut picked: Vec<_> = range.filter(|(i, _)| *i != from).map(|(_, f)| (layer.id, f.uid)).collect();
                 picked.extend(fx.get(from).map(|f| (layer.id, f.uid)));
-                app.session.state.selected_props = picked;
+                // The range replaces the whole selection, as a plain click does: the mask points
+                // and keyframes picked before it go too, so Delete removes these effects (#5240).
+                let st = &mut app.session.state;
+                st.selected_props = picked;
+                st.selected_vertices.clear();
+                st.selected_keys.clear();
             } else if command && hresp.clicked() {
+                // In or out of the effect selection, which keeps its order; the mask points and
+                // keyframes picked before go either way, as on a plain click or a Shift-click, so
+                // Delete removes the selected effects (#5240).
+                let st = &mut app.session.state;
                 if selected {
-                    app.session.state.selected_props.retain(|(l, u)| !(*l == layer.id && *u == g.uid));
+                    st.selected_props.retain(|(l, u)| !(*l == layer.id && *u == g.uid));
                 } else {
-                    app.session.state.selected_props.push((layer.id, g.uid));
+                    st.selected_props.push((layer.id, g.uid));
                 }
+                st.selected_vertices.clear();
+                st.selected_keys.clear();
             } else if !selected || hresp.clicked() {
                 // As `prop.select` does: drop the earlier mask points and keyframes too, so
                 // Delete and the arrows act on this effect, not on them (#3828).

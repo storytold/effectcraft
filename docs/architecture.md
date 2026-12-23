@@ -624,8 +624,10 @@ one with **Preserve resolution when nested** renders at full size inside a comp 
 resolution (the buffer's scale places it).
 
 **Motion blur** has one gate, `Renderer::mb_on`: the render options (Render Settings ▸ Motion
-Blur, previews), the comp's switch and the layer's switch, limited by the precomp layers above
-when switches affect nested comps. Layer motion, mask motion blur (the comp's Samples Per Frame,
+Blur, previews), the comp's Enable Motion Blur switch in effect and the layer's own switch. When
+switches affect nested comps, a nested comp follows the containing comp's switch (recursively)
+instead of its own; the precomp layer's switch blurs only the precomp's own motion, never gates
+the nested layers. Layer motion, mask motion blur (the comp's Samples Per Frame,
 four in Draft), effects that read the shutter and Advanced 3D all follow it, and the layer cache
 key of a layer with masks or effects records it.
 
