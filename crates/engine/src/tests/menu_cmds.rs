@@ -3248,3 +3248,17 @@ fn quick_set_anchor_keeps_a_parented_layer_in_place() {
     assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{before:?} → {after:?}");
     assert_eq!(layer(&s, child).transform().unwrap().get("anchor").unwrap().value.as_vec3()[..2], [200.0, 100.0]);
 }
+
+#[test]
+fn three_d_others_restores_unlocked_layers_beside_a_locked_3d_layer() {
+    let mut s = comp_640x360();
+    let [a, b, c] = ["#ff0000", "#00ff00", "#0000ff"].map(|color| solid(&mut s, color));
+    s.execute("layer.setSwitch", json!({"layers": [a, b, c], "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": c, "switch": "lock", "value": true})).unwrap();
+    let toggle = json!({"layers": [a], "switch": "threeD", "others": true});
+    let states = |s: &Session| [a, b, c].map(|id| layer(s, id).is_3d());
+    s.execute("layer.setSwitch", toggle.clone()).unwrap();
+    assert_eq!(states(&s), [true, false, true]);
+    s.execute("layer.setSwitch", toggle).unwrap();
+    assert_eq!(states(&s), [true; 3]);
+}

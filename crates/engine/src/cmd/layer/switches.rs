@@ -55,15 +55,17 @@ fn set_switch_others(s: &mut Session, cid: ItemId, ids: &[LayerId], name: &str, 
             "video" | "eye" => !mattes.contains(&l.id),
             _ => l.source.is_av() && !mattes.contains(&l.id),
         };
+        // A locked 3D layer stays on even when the selected layers stand alone.
+        let protected = |l: &Layer| l.switches.locked && l.switches.three_d && matches!(name, "threeD" | "3d" | "3D");
         let mut alone = true;
         for l in comp.layers.iter().filter(|l| applies(l)) {
             let Some(on) = switch_value(l, name) else { return Err(bad("layer.setSwitch", format!("unknown switch `{name}`"))) };
-            alone &= on == (ids.contains(&l.id) == active);
+            alone &= protected(l) || on == (ids.contains(&l.id) == active);
         }
         let others = value.unwrap_or(alone == active);
         for l in comp.layers.iter_mut_where(|l| applies(l)) {
             let v = if ids.contains(&l.id) { active } else { others };
-            if !v && l.switches.locked && l.switches.three_d && matches!(name, "threeD" | "3d" | "3D") {
+            if !v && protected(l) {
                 continue;
             }
             set_switch_value(l, name, v);
