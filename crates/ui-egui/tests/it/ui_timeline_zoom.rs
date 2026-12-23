@@ -579,6 +579,26 @@ fn the_timeline_follows_the_cti_past_its_edges() {
     assert!(s4 > s3 && cti >= s4 && cti <= e4, "paged from {s3}..{e3} to {s4}..{e4} for the CTI at {cti}");
 }
 
+#[test]
+fn a_jump_without_a_target_keeps_the_panned_view() {
+    let (mut h, _) = harness();
+    let ctx = h.ctx.clone();
+    let s = &mut h.state_mut().session;
+    s.execute("layer.select", json!({"layers": []})).unwrap();
+    s.execute("time.set", json!({"time": 0})).unwrap();
+    h.state_mut().ui.timeline.pps = Some(200.0);
+    h.state_mut().ui.timeline.start = 20.0;
+    h.run_steps(3);
+    let start = visible(&h).0;
+    assert!(start > 0.0);
+    for command in ["time.layerIn", "time.layerOut", "time.previousInOut", "time.previousKey"] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, command, json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().session.time().seconds(), 0.0, "{command}");
+        assert_eq!(visible(&h).0, start, "{command}");
+    }
+}
+
 /// #1072: a jump out of a zoomed-in Timeline's view (I, O, J, K, Home, End...) brings the current
 /// time back into view; one that stays in view does not scroll.
 #[test]

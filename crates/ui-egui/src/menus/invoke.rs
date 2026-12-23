@@ -270,20 +270,6 @@ fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>,
     }
 }
 
-/// The commands that jump to a point in time, rather than step or scrub to it.
-const JUMPS: [&str; 10] = [
-    "time.start",
-    "time.end",
-    "time.workAreaStart",
-    "time.workAreaEnd",
-    "time.layerIn",
-    "time.layerOut",
-    "time.previousInOut",
-    "time.nextInOut",
-    "time.previousKey",
-    "time.nextKey",
-];
-
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
@@ -310,10 +296,6 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
-    }
-    // The Timeline follows a jump that leaves its zoomed-in view (#1072).
-    if JUMPS.contains(&id) {
-        app.ui.timeline.scroll_to = Some(crate::state::ScrollTo::JumpedTime);
     }
     // Layer ▸ New ▸ Text (menu, shortcut, context menus) puts an insertion point in the centre of
     // the comp, as After Effects does, so typing goes into Source Text rather than running
