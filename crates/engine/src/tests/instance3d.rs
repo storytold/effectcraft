@@ -132,6 +132,32 @@ fn instance3d_creates_a_2d_copy_of_the_model() {
     assert!(p[2] > 0.9 && p[0] < 0.1, "the fill recolours the copy: {p:?}");
 }
 
+/// The comp-sized solids of Create 3D Layer Instance and Create Masks from Text fill a comp with
+/// non-square pixels: the copy covers what the original did. With square pixels they were
+/// narrower than the frame and squeezed the model and the letters.
+#[test]
+fn created_solids_fill_a_comp_with_non_square_pixels() {
+    let mut s = Session { footage: Arc::new(DiskModels), importer: Some(Arc::new(ModelImporter)), ..Default::default() };
+    s.execute("comp.new", json!({"width": 640, "height": 360, "frameRate": 30, "duration": 2, "pixelAspect": 2.0})).unwrap();
+    // the columns the picture covers
+    let span = |s: &Session| {
+        let img = s.render(cid(s), Tick::ZERO, RenderOpts::default());
+        let lit: Vec<usize> = img.data.iter().enumerate().filter(|(_, p)| p[3] > 0.5).map(|(i, _)| i % img.width as usize).collect();
+        (*lit.iter().min().expect("a picture"), *lit.iter().max().expect("a picture"))
+    };
+    let same = |a: (usize, usize), b: (usize, usize)| a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1;
+    let (_dir, model) = triangle_model(&mut s);
+    let before = span(&s);
+    s.execute("layer.create", json!({"op": "instance3d", "layers": [model]})).unwrap();
+    assert!(same(before, span(&s)), "3D instance: {before:?} became {:?}", span(&s));
+
+    s.execute("comp.new", json!({"width": 640, "height": 360, "frameRate": 30, "duration": 2, "pixelAspect": 2.0})).unwrap();
+    let text = s.execute("layer.newText", json!({"text": "HELLO", "size": 120})).unwrap()["layer"].as_u64().unwrap();
+    let before = span(&s);
+    s.execute("layer.create", json!({"op": "masksFromText", "layers": [text]})).unwrap();
+    assert!(same(before, span(&s)), "masks from text: {before:?} became {:?}", span(&s));
+}
+
 #[test]
 fn instance3d_also_takes_3d_primitives() {
     let mut s = session();
