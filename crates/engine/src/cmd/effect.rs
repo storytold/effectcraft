@@ -1141,6 +1141,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     for (lid, uid) in fx {
         let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
         let mut group = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).cloned().ok_or_else(|| bad(CMD, "the effect no longer exists"))?;
+        effect_masks::detach(&mut group, layer);
         retime_effect(&mut group, layer.stretch / 100.0, CMD, |t| {
             let t = effect_time(layer, t, true, CMD)?;
             earliest = Some(earliest.map_or(t, |first| first.min(t)));
@@ -1192,6 +1193,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let sel = selected_effects(s);
     let cti = s.time_of(cid);
     let label = if clip.len() == 1 { format!("Paste {}", clip[0].name) } else { "Paste Effects".to_string() };
+    let mut cleared_mask_references = 0;
     let uids = s.edit(&label, None, |proj, st| {
         let mut out = vec![];
         let mut next = proj.next_id;
@@ -1199,7 +1201,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         for lid in &ids {
             let l = layer_mut(proj, cid, *lid)?;
             let mut groups = clip.clone();
+            let masks = effect_masks::mask_uids(l);
             for group in &mut groups {
+                cleared_mask_references += effect_masks::attach(group, &masks);
                 retime_effect(group, 100.0 / l.stretch, CMD, |offset| {
                     let t = Tick(cti.0.checked_add(offset.0).ok_or_else(|| effect_time_error(CMD))?);
                     effect_time(l, t, false, CMD)
@@ -1225,11 +1229,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_props = new_sel;
         Ok(out)
     })?;
+    let mut out = json!({"effects": uids});
     if cleared_layer_references > 0 {
         s.toast("Pasted effects. Select new layers for inputs that are no longer available.");
-        return Ok(json!({"effects": uids, "clearedLayerReferences": cleared_layer_references}));
+        out["clearedLayerReferences"] = json!(cleared_layer_references);
     }
-    Ok(json!({"effects": uids}))
+    if cleared_mask_references > 0 {
+        s.toast("Pasted effects. Select masks of this layer for their mask references.");
+        out["clearedMaskReferences"] = json!(cleared_mask_references);
+    }
+    Ok(out)
 }
 
 /// Effect Controls' Reset: every parameter back to its default. Animated parameters get a

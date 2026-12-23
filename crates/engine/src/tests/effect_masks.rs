@@ -94,3 +94,26 @@ fn effects_that_draw_nothing_take_no_mask() {
         assert!(s.execute("effect.addMaskReference", json!({"layer": l, "effect": fx})).is_err(), "{fx}");
     }
 }
+
+#[test]
+fn a_pasted_effect_keeps_its_masks_only_on_their_layer() {
+    let (mut s, l) = session();
+    add(&mut s, l, json!("Mask 2"));
+    s.execute("effect.copy", json!({"layer": l, "effect": 1})).unwrap();
+    // The copy finds its mask also after the list changed.
+    s.execute("mask.remove", json!({"layer": l, "mask": "Mask 1"})).unwrap();
+    s.execute("effect.paste", json!({"layers": [l]})).unwrap();
+    assert_eq!(masks(&s, l), [["Mask 2"], ["Mask 2"]]);
+    let other = s.execute("layer.newSolid", json!({"width": 200, "height": 100, "color": "#cc6633"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addMask", json!({"layer": other, "shape": "rect"})).unwrap();
+    let pasted = s.execute("effect.paste", json!({"layers": [other]})).unwrap();
+    assert_eq!(pasted["clearedMaskReferences"], 1);
+    assert_eq!(masks(&s, other), [Vec::<String>::new()], "its first mask still cuts it");
+}
+
+#[test]
+fn a_reference_is_no_essential_property() {
+    let (mut s, l) = session();
+    let r = add(&mut s, l, json!("Mask 2"));
+    assert!(s.execute("essential.addProperty", json!({"layer": l, "prop": r})).is_err());
+}

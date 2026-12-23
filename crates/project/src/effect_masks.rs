@@ -58,8 +58,8 @@ pub fn add(effect: &mut PropGroup, ids: &mut Ids, place: usize) -> Uid {
     let uid = p.uid;
     if let Some(g) = effect.sub_mut(GROUP) {
         g.children.push(p.into());
-        number(g);
     }
+    number(effect);
     uid
 }
 
@@ -69,23 +69,63 @@ pub fn remove(effect: &mut PropGroup, at: Option<usize>) -> bool {
     let Some(uid) = references(effect).nth(at.unwrap_or(n)).map(|p| p.uid) else { return false };
     if let Some(g) = effect.sub_mut(GROUP) {
         g.children.retain(|c| c.uid() != uid);
-        number(g);
     }
+    number(effect);
     effect.children.retain(|c| c.as_group().is_none_or(|g| g.match_id != GROUP || !g.children.is_empty()));
     true
 }
 
-/// Name the references by their place.
-fn number(g: &mut PropGroup) {
-    let mut n = 0;
-    for p in &mut g.children {
-        if let Node::Prop(p) = p
+/// `effect`, copied from `layer`, for the clipboard: its references name their masks by uid, not
+/// by a place that means another mask on another layer.
+pub fn detach(effect: &mut PropGroup, layer: &Layer) {
+    let masks = mask_uids(layer);
+    each_reference(effect, |p| {
+        let uid = index(p).and_then(|i| masks.get(i)).copied().unwrap_or(0);
+        p.value = Value::Scalar(uid as f64);
+    });
+}
+
+/// A [`detach`]ed effect, pasted: its references find their masks among `masks` (the target
+/// layer's, [`mask_uids`]) or become None. Returns how many lost their mask.
+pub fn attach(effect: &mut PropGroup, masks: &[Uid]) -> usize {
+    let mut lost = 0;
+    each_reference(effect, |p| {
+        let uid = p.value.as_f64();
+        let place = masks.iter().position(|u| *u as f64 == uid).map_or(0, |i| i + 1);
+        lost += usize::from(place == 0 && uid != 0.0);
+        p.value = Value::Scalar(place as f64);
+    });
+    lost
+}
+
+/// Make a [`detach`]ed effect's references None: its masks are gone with their project.
+pub fn forget(effect: &mut PropGroup) {
+    each_reference(effect, |p| p.value = Value::Scalar(0.0));
+}
+
+/// The uids of a layer's masks, in order.
+pub fn mask_uids(layer: &Layer) -> Vec<Uid> {
+    layer.masks().into_iter().flat_map(|m| m.groups().map(|g| g.uid)).collect()
+}
+
+fn each_reference(effect: &mut PropGroup, mut f: impl FnMut(&mut Property)) {
+    let Some(g) = effect.sub_mut(GROUP) else { return };
+    for c in &mut g.children {
+        if let Node::Prop(p) = c
             && p.match_id == REFERENCE
         {
-            n += 1;
-            p.name = format!("Mask Reference {n}");
+            f(p);
         }
     }
+}
+
+/// Name the references by their place.
+fn number(effect: &mut PropGroup) {
+    let mut n = 0;
+    each_reference(effect, |p| {
+        n += 1;
+        p.name = format!("Mask Reference {n}");
+    });
 }
 
 /// After an edit: references follow their masks to a new place in the list, and become None when
@@ -120,8 +160,7 @@ fn moved_references(before: &Comp, after: &Comp) -> Vec<(crate::LayerId, Uid, us
             continue;
         }
         let Some(old) = before.layer(l.id) else { continue };
-        let list = |l: &Layer| -> Vec<Uid> { l.masks().into_iter().flat_map(|m| m.groups().map(|g| g.uid)).collect() };
-        let (was, is) = (list(old), list(l));
+        let (was, is) = (mask_uids(old), mask_uids(l));
         if was == is {
             continue;
         }

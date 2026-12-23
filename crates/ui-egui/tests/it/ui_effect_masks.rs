@@ -44,6 +44,10 @@ fn a_mask_reference_is_added_picked_and_removed_in_the_timeline() {
     h.run_steps(4);
     assert_eq!(masks(&h), ["Mask 2"]);
     assert!(h.state().auto.find(&mark).is_some(), "the effect is marked");
+    // Also in search results, which list the effect without its twirls.
+    h.state_mut().ui.timeline.search = "gaussian".into();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&menu).is_some(), "the reference is listed");
     click(&mut h, &format!("timeline.group.{fx}.removeMask"));
     assert!(h.state().auto.find(&menu).is_none());
     assert!(masks(&h).is_empty());

@@ -155,3 +155,29 @@ fn a_half_resolution_render_limits_the_effect_in_the_same_place() {
     let img = render_frame(&p, cid, Tick::ZERO, 0.5);
     assert_eq!([LEFT, MIDDLE, RIGHT].map(|x| img.get(x / 2, 25)[0] > 0.5), [false, true, false]);
 }
+
+#[test]
+fn a_feather_turns_with_an_adjustment_layer() {
+    // Feathered along the layer's x axis only, on a layer turned by 90 degrees.
+    let mask = Mask { rect: ShapePath::rect([100.0, 50.0], 40.0, 4000.0), mode: MaskMode::Add, inverted: false, feather: 0.0 };
+    let edit = |reference: bool| {
+        let (mut p, cid) = project(vec![], &[], |_| {});
+        let (mut q, _) = project(vec![Mask { rect: mask.rect.clone(), ..rect([0.0, 1.0], mask.mode) }], if reference { &[1] } else { &[] }, |l| {
+            l.id = effectcraft_project::LayerId(9_999);
+            l.switches.adjustment = true;
+            l.props.sub_mut("transform").unwrap().get_mut("rotation").unwrap().value = Value::Scalar(90.0);
+            l.props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap().get_mut("feather").unwrap().value = Value::Vec2([20.0, 0.0]);
+        });
+        let below = p.comp_mut(cid).unwrap();
+        below.layers[0].props.sub_mut("effects").unwrap().children.clear();
+        let top = q.comp_mut(cid).unwrap().layers.remove(0);
+        below.layers.insert(0, top);
+        render_frame(&p, cid, Tick::ZERO, 1.0)
+    };
+    // Referenced by the effect or cutting the adjustment, one mask covers the same.
+    let (limited, cut) = (edit(true), edit(false));
+    for (x, y) in [(100, 25), (100, 30), (100, 35), (100, 50), (60, 30), (140, 35)] {
+        assert!((limited.get(x, y)[0] - cut.get(x, y)[0]).abs() < 0.03, "({x}, {y}): {} and {}", limited.get(x, y)[0], cut.get(x, y)[0]);
+    }
+    assert!((0.3..0.7).contains(&limited.get(100, 30)[0]), "soft across the turned edge");
+}

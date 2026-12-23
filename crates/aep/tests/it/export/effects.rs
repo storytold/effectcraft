@@ -720,15 +720,21 @@ fn mesh_handles_moved_on_their_own_survive_the_round_trip() {
 }
 
 #[test]
-fn mask_references_are_reported() {
+fn mask_references_are_reported_also_on_an_effect_that_is_not_written() {
     let mut p = import_bytes(&fixture!("356-fx-tint-default.aep"));
     let c = p.items.values().find(|i| matches!(i.kind, ItemKind::Comp(_))).map(|i| i.id).expect("comp");
     let mut next = p.next_id;
     with_layer(&mut p, c, 0, |l| {
-        let tint = l.props.sub_mut("effects").and_then(|e| e.children.iter_mut().find_map(Node::as_group_mut)).expect("tint");
-        effectcraft_project::effect_masks::add(tint, &mut effectcraft_project::build::Ids(&mut next), 0);
+        let ids = &mut effectcraft_project::build::Ids(&mut next);
+        let fx = l.props.sub_mut("effects").expect("effects");
+        let grading = effectcraft_effects::find("ec.color.lumetri").expect("Color Grading");
+        fx.children.push(effectcraft_effects::instantiate(grading, ids, "Color Grading", [100.0, 100.0]).into());
+        for g in fx.children.iter_mut().filter_map(Node::as_group_mut) {
+            effectcraft_project::effect_masks::add(g, ids, 0);
+        }
     });
     p.next_id = next;
     let r = export_all(&p);
-    assert_eq!(r.report.count(LossCategory::Effects), 1, "{:?}", r.report.losses);
+    let lost: Vec<_> = r.report.losses.iter().flat_map(|l| &l.details).filter(|d| d.contains("mask references")).collect();
+    assert_eq!(lost.len(), 2, "{:?}", r.report.losses);
 }

@@ -268,10 +268,7 @@ fn value_mask(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     };
     let PropCx { t, uid, cy, vx, r, layer, prop, .. } = *cx;
     // A mask of this layer ("Path" popup).
-    let mut opts = vec!["None".to_string()];
-    if let Some(m) = layer.masks() {
-        opts.extend(m.groups().map(|g| g.name.clone()));
-    }
+    let opts = widgets::mask_options(layer);
     let i = v.round().max(0.0) as usize;
     let label = opts.get(i).cloned().unwrap_or_else(|| format!("Mask {i}"));
     let dr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - 56.0).clamp(80.0, 200.0), 18.0));

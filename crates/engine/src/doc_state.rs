@@ -255,6 +255,8 @@ impl EditorState {
     pub(crate) fn clear_effect_clipboard_layer_references(&mut self, mut should_clear: impl FnMut(u64) -> bool) {
         let mut cleared = 0;
         for group in &mut self.effect_clipboard {
+            // A mask uid of the closed project may name another mask in this one.
+            effectcraft_project::effect_masks::forget(group);
             group.walk_mut(&mut |prop| {
                 for value in std::iter::once(&mut prop.value).chain(prop.keys.iter_mut().map(|key| &mut key.value)) {
                     if let effectcraft_keyframe::Value::Layer(input) = value

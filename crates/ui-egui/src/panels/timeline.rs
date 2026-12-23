@@ -61,16 +61,20 @@ const GEOM_BIT: u64 = 1 << 59;
 /// has no mask reference and so no such group (never a real property uid).
 const COMPOSITING_BIT: u64 = 1 << 58;
 
+/// The name of that row.
+const COMPOSITING_NAME: &str = "Compositing Options";
+
 /// The Compositing Options row at the end of a video effect, and its mask references when open.
-fn compositing_rows(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open: &std::collections::BTreeSet<u64>) {
+fn compositing_rows(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open: Option<&std::collections::BTreeSet<u64>>) {
     let GroupKind::Effect { effect } = &g.kind else { return };
     if !effectcraft_engine::effects::takes_masks(effect) {
         return;
     }
     let uid = COMPOSITING_BIT | g.uid;
     let has_children = effect_masks::references(g).next().is_some();
-    let open = has_children && open.contains(&uid);
-    rows.push(Row { layer: l.id, depth, kind: RowKind::Group { uid, name: "Compositing Options".into(), open, has_children, fx: None, eye: None } });
+    // (search results show every group open)
+    let open = has_children && open.is_none_or(|open| open.contains(&uid));
+    rows.push(Row { layer: l.id, depth, kind: RowKind::Group { uid, name: COMPOSITING_NAME.into(), open, has_children, fx: None, eye: None } });
     if open {
         rows.extend(effect_masks::references(g).map(|p| Row { layer: l.id, depth: depth + 1, kind: RowKind::Prop { uid: p.uid } }));
     }
@@ -1204,6 +1208,8 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
             match c {
                 // A shape group's inner Contents is elided (as in AE): no row, items at the same depth.
                 Node::Group(sg) if g.match_id == "group" && sg.match_id == "contents" => all(l, sg, depth, out),
+                // (listed below, also without references)
+                Node::Group(sg) if sg.match_id == effect_masks::GROUP => {}
                 Node::Group(sg) => {
                     out.push(group_row(l, sg, depth, g));
                     all(l, sg, depth + 1, out);
@@ -1212,6 +1218,7 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
                 _ => {}
             }
         }
+        compositing_rows(out, l, g, depth, None);
     }
     /// The children of `g` that match `q`: a name-matching group brings its whole contents
     /// (`all`); otherwise the search recurses and keeps only subtrees with hits. A shape
@@ -1221,6 +1228,7 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
             match c {
                 // A shape group's inner Contents is elided (as in AE): search through it, no row.
                 Node::Group(sg) if g.match_id == "group" && sg.match_id == "contents" => rec(l, sg, depth, q, out),
+                Node::Group(sg) if sg.match_id == effect_masks::GROUP => {}
                 Node::Group(sg) if depth > 1 || group_visible(sg, l) => {
                     // An effect group also matches the name the row draws, so a search finds
                     // `高斯模糊` in a Chinese interface and `Gaussian Blur` in an English one.
@@ -1243,6 +1251,9 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
                 }
                 _ => {}
             }
+        }
+        if COMPOSITING_NAME.to_lowercase().contains(q) || effect_masks::references(g).any(|p| p.name.to_lowercase().contains(q)) {
+            compositing_rows(out, l, g, depth, None);
         }
     }
     let mut out = vec![];
@@ -1795,7 +1806,7 @@ fn push_group(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open:
             _ => {}
         }
     }
-    compositing_rows(rows, l, g, depth, open);
+    compositing_rows(rows, l, g, depth, Some(open));
 }
 
 fn layer_icon(l: &Layer, project: &effectcraft_engine::project::Project) -> Icon {
@@ -7523,8 +7534,7 @@ fn enum_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, 
 fn mask_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: f64) {
     let (at, uid) = (ve.at, ve.uid);
     let t = app.tokens;
-    let mut options = vec![tr("None").to_string()];
-    options.extend(ve.layer.masks().into_iter().flat_map(|m| m.groups().map(|g| g.name.clone())));
+    let options = widgets::mask_options(ve.layer);
     let cur = value.round().max(0.0) as usize;
     let shown = options.get(cur).cloned().unwrap_or_else(|| tr("None").to_string());
     let r = Rect::from_min_size(pos2(at.x, at.y - 9.0), vec2(PROPERTY_POPUP_W, 18.0));

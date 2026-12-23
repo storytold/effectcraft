@@ -79,7 +79,9 @@ fn differ(a: &Image, b: &Image, x: std::ops::Range<i64>) -> f32 {
     for y in 0..64 {
         for x in x.clone() {
             for (p, q) in a.get(x, y).into_iter().zip(b.get(x, y)) {
-                d = d.max((p - q).abs());
+                // (`max` alone would pass over a NaN)
+                let e = (p - q).abs();
+                d = if e.is_nan() { f32::INFINITY } else { d.max(e) };
             }
         }
     }
@@ -97,10 +99,9 @@ fn every_effect_shows_inside_its_mask_only() {
             let (full, limited) = (frame(Some(spec), by, false), frame(Some(spec), by, true));
             seen |= differ(&full, &plain, 0..48) > 0.01;
             let (inside, outside) = (differ(&limited, &full, 0..48), differ(&limited, &plain, 48..96));
-            // (written so that a NaN fails)
             // An effect that renders another frame size is resampled to the layer's pixels.
             let resized = spec.params.iter().any(|p| p.id == "outputFrameWidth") && by > 0.0;
-            if !(inside <= if resized { 0.02 } else { 1e-3 } && outside <= 1e-3) {
+            if inside > if resized { 0.02 } else { 1e-3 } || outside > 1e-3 {
                 wrong.push(format!("{} at {by} (inside {inside}, outside {outside})", spec.name));
             }
         }
