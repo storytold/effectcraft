@@ -930,18 +930,7 @@ impl Interpretation {
     pub(crate) fn apply(&self, f: &mut Footage, guessed: Option<(AlphaMode, [f32; 3])>) {
         let before = f.frame_rate;
         self.apply_settings(f, guessed);
-        // A sequence's length is its frames.
-        if f.kind == FootageKind::Sequence && !f.sequence.is_empty() {
-            f.sync_sequence_duration();
-            return;
-        }
-        // Conforming keeps the frames and changes how long they last (12 frames at 30 fps are
-        // 0.4 s; conformed to 12 fps, 1 s). Stills have no frame rate of their own.
-        let (old, new) = (before.as_f64(), f.frame_rate.as_f64());
-        if matches!(f.kind, FootageKind::Video | FootageKind::Sequence) && old > 0.0 && new > 0.0 && (old - new).abs() > 1e-9 {
-            let frames = (f.duration.seconds() * old).round() as i64;
-            f.duration = f.frame_rate.tick_of(frames);
-        }
+        keep_frames(f, before);
     }
 
     fn apply_settings(&self, f: &mut Footage, guessed: Option<(AlphaMode, [f32; 3])>) {
@@ -1063,18 +1052,7 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
             let old = f.looped_duration();
             it.apply(f, *g);
             let new = f.looped_duration();
-            if new == old {
-                continue;
-            }
-            // Layers that ran to the footage's end still do (After Effects re-times them too).
-            let ids: Vec<ItemId> = proj.comps().map(|(id, _)| *id).collect();
-            for cid in ids {
-                for l in proj.comp_mut(cid).into_iter().flat_map(|c| c.layers.iter_mut()) {
-                    if l.source.item() == Some(*i) && (l.stretch - 100.0).abs() < 1e-9 && l.out_point == l.start_time + old {
-                        l.out_point = l.start_time + new;
-                    }
-                }
-            }
+            retime_layers(proj, *i, old, new);
         }
         Ok(())
     })?;
@@ -1107,6 +1085,7 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Apply Interpretation", None, |proj, _| {
         for i in &items {
             if let Some(ItemKind::Footage(f)) = proj.item_mut(*i).map(|x| &mut x.kind) {
+                let old = f.looped_duration();
                 f.alpha = src.alpha;
                 f.premul_color = src.premul_color;
                 f.pixel_aspect = src.pixel_aspect;
@@ -1127,13 +1106,48 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
                     if f.native_rate.is_none() {
                         f.native_rate = Some(f.frame_rate);
                     }
-                    f.frame_rate = src.frame_rate;
+                    let before = std::mem::replace(&mut f.frame_rate, src.frame_rate);
+                    keep_frames(f, before);
                 }
+                let new = f.looped_duration();
+                retime_layers(proj, *i, old, new);
             }
         }
         Ok(())
     })?;
     Ok(json!({"items": items.len()}))
+}
+
+/// Layers that ran to the end of footage `item` still do once it lasts `new` instead of `old`
+/// (After Effects re-times them too).
+fn retime_layers(proj: &mut Project, item: ItemId, old: Tick, new: Tick) {
+    if new == old {
+        return;
+    }
+    let ids: Vec<ItemId> = proj.comps().map(|(id, _)| *id).collect();
+    for cid in ids {
+        for l in proj.comp_mut(cid).into_iter().flat_map(|c| c.layers.iter_mut()) {
+            if l.source.item() == Some(item) && (l.stretch - 100.0).abs() < 1e-9 && l.out_point == l.start_time + old {
+                l.out_point = l.start_time + new;
+            }
+        }
+    }
+}
+
+/// The length of `f` after its frame rate changed from `before`.
+fn keep_frames(f: &mut Footage, before: FrameRate) {
+    // A sequence's length is its frames.
+    if f.kind == FootageKind::Sequence && !f.sequence.is_empty() {
+        f.sync_sequence_duration();
+        return;
+    }
+    // Conforming keeps the frames and changes how long they last (12 frames at 30 fps are
+    // 0.4 s; conformed to 12 fps, 1 s). Stills have no frame rate of their own.
+    let (old, new) = (before.as_f64(), f.frame_rate.as_f64());
+    if matches!(f.kind, FootageKind::Video | FootageKind::Sequence) && old > 0.0 && new > 0.0 && (old - new).abs() > 1e-9 {
+        let frames = (f.duration.seconds() * old).round() as i64;
+        f.duration = f.frame_rate.tick_of(frames);
+    }
 }
 
 /// Whether a general probe confirms `f` is not an MPEG stream whose saved

@@ -1224,6 +1224,28 @@ fn fonts_named_by_their_postscript_or_full_name_are_not_missing() {
     assert_eq!((&f["family"], &f["style"], &f["missing"]), (&json!("Inter"), &json!("Bold"), &json!(false)), "{f}");
 }
 
+/// A conformed frame rate applied to another clip changes its length as conforming it does, and
+/// a layer that ran to the clip's end still does.
+#[test]
+fn an_applied_frame_rate_keeps_the_frames_of_the_clip() {
+    let mut s = Session { importer: Some(std::sync::Arc::new(super::stubs::MockImporter)), ..Default::default() };
+    let clips = s.execute("file.import", json!({"paths": ["a.mov", "b.mov"]})).unwrap()["items"].clone();
+    let length = |s: &Session, i: usize| match &s.project.item(effectcraft_project::ItemId(clips[i].as_u64().unwrap())).unwrap().kind {
+        ItemKind::Footage(f) => f.duration.seconds(),
+        _ => panic!(),
+    };
+    let imported = length(&s, 1);
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "frameRate": 30, "duration": 20})).unwrap();
+    s.execute("layer.addItem", json!({"item": clips[1]})).unwrap();
+    s.execute("file.interpretFootage", json!({"item": clips[0], "frameRate": 15})).unwrap();
+    s.execute("file.rememberInterpretation", json!({"item": clips[0]})).unwrap();
+    s.execute("file.applyInterpretation", json!({"item": clips[1]})).unwrap();
+    assert!(length(&s, 1) > imported);
+    assert_eq!(length(&s, 1), length(&s, 0));
+    let l = &s.active_comp().unwrap().layers[0];
+    assert_eq!((l.out_point - l.start_time).seconds(), length(&s, 1));
+}
+
 #[test]
 fn file_menu_project_ops() {
     let mut s = comp_640x360();
