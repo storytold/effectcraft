@@ -453,6 +453,10 @@ fn non_square_pixels_are_reported() {
         ["Square:", "Wide:", "a composition with a pixel aspect"].map(|t| res.warnings.iter().any(|w| w.contains("pixel aspect") && w.contains(t)))
     };
     assert_eq!(warned(&p), [false, true, false]);
+    // an adjustment layer has no picture in the file
+    p.comp_mut(cid).unwrap().layers[1].switches.adjustment = true;
+    assert_eq!(warned(&p), [false; 3]);
+    p.comp_mut(cid).unwrap().layers[1].switches.adjustment = false;
     p.comp_mut(cid).unwrap().pixel_aspect = 2.0;
     assert_eq!(warned(&p), [true, false, true]);
 }

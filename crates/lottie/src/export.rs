@@ -297,7 +297,7 @@ impl Doc<'_> {
     }
 
     /// Lottie has only square pixels: name what is not shown in its shape.
-    fn warn_pixel_shapes(&mut self, comp: &Comp) {
+    fn warn_pixel_shapes(&mut self, comp: &Comp, exported: &[LottieLayer]) {
         let differ = |a: f64, b: f64| (a - b).abs() > 1e-6;
         if differ(comp.pixel_aspect, 1.0) {
             self.ex.warn(format!(
@@ -305,7 +305,11 @@ impl Doc<'_> {
                 comp.pixel_aspect
             ));
         }
-        for l in &comp.layers {
+        for (l, o) in comp.layers.iter().zip(exported) {
+            // A null has no picture to squeeze.
+            if matches!(o.content, LayerContent::Null) {
+                continue;
+            }
             let (LayerSource::Solid { item } | LayerSource::Footage { item } | LayerSource::Comp { item }) = &l.source else { continue };
             let aspect = match self.project.item(*item).map(|i| &i.kind) {
                 Some(ItemKind::Solid(s)) => s.pixel_aspect,
@@ -346,7 +350,7 @@ impl Doc<'_> {
         for (idx, l) in comp.layers.iter().enumerate() {
             out.push(self.layer(comp, idx, l, mattes.contains(&l.id)));
         }
-        self.warn_pixel_shapes(comp);
+        self.warn_pixel_shapes(comp, &out);
         out
     }
 
