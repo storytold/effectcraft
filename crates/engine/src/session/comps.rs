@@ -304,8 +304,8 @@ impl Session {
 
     /// Reopen the compositions a project file was saved with (#748), each at its saved current
     /// time (#1714) and with its saved 3D views and view layout. Ids that no longer name a comp
-    /// are skipped, and so are 3D views that don't read. A view camera with a coordinate or
-    /// perspective zoom past 1e6 or an orthographic scale past 3e4 is brought to the limit
+    /// are skipped, and so are 3D views that don't read. A view camera with a coordinate
+    /// past 1e10, a perspective zoom past 1e6 or an orthographic scale past 3e4 is brought to the limit
     /// ([`effectcraft_render::three_d::ViewCam::limited`], which the commands that write view
     /// cameras apply too, so a session's cameras come back as they were saved), as values past
     /// the limits are corrected on opening (#788). One that can't be drawn at all (a zoom of 0 or
