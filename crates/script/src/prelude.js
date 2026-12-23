@@ -1698,6 +1698,12 @@ CompItem.prototype.constructor = CompItem;
   def("motionBlur", function () { return this.__info().motionBlur; }, function (v) { __call("comp.setSwitch", { comp: this.__id, "switch": "motionBlur", value: !!v }); });
   def("frameBlending", function () { return this.__info().frameBlending; }, function (v) { __call("comp.setSwitch", { comp: this.__id, "switch": "frameBlending", value: !!v }); });
   def("draft3d", function () { return this.__info().draft3d; }, function (v) { __call("comp.setSwitch", { comp: this.__id, "switch": "draft3d", value: !!v }); });
+  // One factor for both directions here, up to 40. Auto, which depends on the viewer, reads as Full.
+  def("resolutionFactor", function () { var n = this.__info().resolutionFactor; return [n, n]; }, function (v) {
+    var n = v && v[0];
+    if (typeof n !== "number" || n !== v[1] || n % 1 !== 0 || n < 1 || n > 40) throw __err("resolutionFactor must be two equal whole numbers from 1 to 40");
+    __call("view.res.custom", { factor: n, comp: this.__id });
+  });
   def("shutterAngle", function () { return this.__info().shutterAngle; }, function (v) { this.__settings({ shutterAngle: __num(v) }); });
   def("shutterPhase", function () { return this.__info().shutterPhase; }, function (v) { this.__settings({ shutterPhase: __num(v) }); });
   def("motionBlurSamplesPerFrame", function () { return this.__info().motionBlurSamplesPerFrame; }, function (v) { this.__settings({ motionBlurSamples: __num(v) }); });
