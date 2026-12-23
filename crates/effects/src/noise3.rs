@@ -745,22 +745,29 @@ mod tests {
     #[test]
     fn sub_influence_above_100_favours_the_finest_octave() {
         for id in ["ec.noise.fractal", "ec.noise.turbulent"] {
-            let at = |influence: f64, complexity: f64, kind: u32| {
+            let at = |influence: f64, complexity: f64, kind: u32, noise: u32| {
                 let vals = [
                     ("subSettings/subInfluence", num(influence)),
                     ("complexity", num(complexity)),
                     ("fractalType", Value::Enum(kind)),
+                    ("noiseType", Value::Enum(noise)),
                     ("overflow", Value::Enum(3)),
                     ("blendingMode", Value::Enum(BLEND_NONE)),
                 ];
                 run(id, &vals)
             };
-            assert_ne!(at(100.0, 6.0, 0), at(200.0, 6.0, 0), "{id}: 200 renders as 100");
-            assert_ne!(at(200.0, 6.0, 0), at(10000.0, 6.0, 0), "{id}: 10000 renders as 200");
+            assert_ne!(at(100.0, 6.0, 0, NOISE_SOFT_LINEAR), at(200.0, 6.0, 0, NOISE_SOFT_LINEAR), "{id}: 200 renders as 100");
+            assert_ne!(at(200.0, 6.0, 0, NOISE_SOFT_LINEAR), at(10000.0, 6.0, 0, NOISE_SOFT_LINEAR), "{id}: 10000 renders as 200");
             for kind in 0..FRACTAL_TYPES.len() as u32 {
-                let img = at(10000.0, 20.0, kind);
+                // Linear interpolates within the unit range. Soft Linear applies
+                // gain and can legitimately exceed it with Allow HDR Results.
+                let img = at(10000.0, 20.0, kind, 1);
                 assert!(img.data.iter().flatten().all(|c| (-0.01..=1.01).contains(c)), "{id} type {kind}: out of range");
                 assert!(img.data.iter().any(|p| p[0] != img.data[0][0]), "{id} type {kind}: flat");
+                let hdr = at(10000.0, 20.0, kind, NOISE_SOFT_LINEAR);
+                let limit = SOFT_LINEAR_GAIN * SOFT_LINEAR_GAIN;
+                assert!(hdr.data.iter().flatten().all(|v| v.abs() <= limit), "{id} type {kind}: unbounded HDR");
+                assert!(hdr.data.iter().any(|p| p[0] != hdr.data[0][0]), "{id} type {kind}: flat HDR");
             }
         }
     }
