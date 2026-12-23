@@ -1358,6 +1358,44 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
 /// One layer of a Move: its id, start Position and the Position's per-comp-axis weights.
 type MoveLayer = (LayerId, [f64; 3], [f64; 3], [f64; 3]);
 
+/// The Liquify effect a Selection-tool drag at `cpt` brushes (#4719): one selected in Effect
+/// Controls or the Timeline (the effect or one of its properties), enabled, on a selected, active
+/// layer under the point. Its own Tool, Brush Size and Brush Pressure apply.
+fn begin_liquify(app: &EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> Option<Gesture> {
+    let st = &app.session.state;
+    st.selected_props.iter().rev().filter(|(l, _)| st.selected_layers.contains(l)).find_map(|(lid, uid)| {
+        let layer = ectx.comp.layer(*lid).filter(|l| l.switches.effects)?;
+        let fx = layer.effects()?.groups().find(|g| {
+            g.enabled
+                && matches!(&g.kind, effectcraft_engine::project::GroupKind::Effect { effect } if effect == super::fx_editors::LIQUIFY)
+                && (g.uid == *uid || g.find(*uid).is_some())
+        })?;
+        if !layer_hit(ectx, *lid, cpt) {
+            return None;
+        }
+        // A layer with no comp → effect mapping now takes no stroke.
+        liquify_comp_to_effect(ectx, layer)?;
+        // Comp-space points; release maps them into mesh space with the layer's transform and
+        // the offset as evaluated then.
+        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, state: app.session.history.current_id, points: vec![cpt] })
+    })
+}
+
+/// Comp → effect space for a Liquify stroke on `layer` at `ectx`'s time, `None` when the
+/// mapping is singular. An adjustment layer's effects run on the comp below, in comp
+/// coordinates (as the renderer does). 2D shape effects run in comp space too. For 3D, use the
+/// viewer's camera.
+fn liquify_comp_to_effect(ectx: &EvalCtx, layer: &Layer) -> Option<Mat3> {
+    if layer.switches.adjustment {
+        Mat3::IDENTITY
+    } else if layer.is_3d() {
+        fx2c(ectx, layer)
+    } else {
+        ectx.effect_to_comp(layer)
+    }
+    .inverse()
+}
+
 /// The merge key of the drag in progress: every step it writes folds into one undo step.
 fn drag_merge_key(ui: &egui::Ui) -> String {
     format!("viewer-drag-{}", ui.data(|d| d.get_temp::<u64>(egui::Id::unique("viewer-drag-n")).unwrap_or(0)))
@@ -1434,9 +1472,68 @@ fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, pre
     begin_vertex_drag(app, map, h, press, mods)
 }
 
+/// A Selection-tool press on box handle `hi` of layer `lid` (at `cpt`, in comp space): scale it
+/// and the other selected layers.
+fn begin_handle_scale(app: &EffectcraftApp, ectx: &EvalCtx, comp: &Comp, lid: LayerId, hi: usize, cpt: [f64; 2]) -> Option<Gesture> {
+    let layer = comp.layer(lid).cloned()?;
+    let tr = layer.transform()?;
+    let (l2c, _) = l2c(ectx, &layer);
+    let inv = l2c.inverse()?;
+    let a = ectx.v3(&layer, tr, "anchor", [0.0; 3]);
+    let lp = inv.apply(gv2(cpt[0], cpt[1]));
+    let hp = handle_point(effectcraft_engine::render::content_bounds(ectx, &layer)?, hi);
+    Some(Gesture::Scale {
+        layer: lid,
+        start_scale: ectx.v3(&layer, tr, "scale", [100.0; 3]),
+        start_local: [lp.x - a[0], lp.y - a[1]],
+        handle: [hp[0] - a[0], hp[1] - a[1]],
+        anchor: [a[0], a[1]],
+        axes: handle_axes(hi),
+        l2c,
+        inv,
+        others: selected_others(app, comp, lid).into_iter().filter_map(|o| Some((o.id, ectx.v3(o, o.transform()?, "scale", [100.0; 3])))).collect(),
+    })
+}
+
 fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
+}
+
+/// A Selection-tool press at `cpt` (comp space, where the button went down) on layer `l`: move
+/// it and the other selected, unlocked layers (Alt: duplicate them and move the copies).
+fn begin_layer_move(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, comp: &Comp, l: LayerId, cpt: [f64; 2], alt: bool) -> Option<Gesture> {
+    let move_path = app.session.prefs.composition.move_entire_motion_path;
+    let layers: Vec<MoveLayer> = app
+        .session
+        .state
+        .selected_layers
+        .iter()
+        .filter_map(|id| comp.layer(*id))
+        .filter(|l| !l.switches.locked)
+        .filter_map(|l| {
+            let p0 = ectx.v3(l, l.transform()?, "position", [0.0; 3]);
+            let (ax, ay) = drag_axes(ectx, l);
+            Some((l.id, p0, ax, ay))
+        })
+        .collect();
+    // Snap the grabbed layer's feature nearest the pointer (AE's snap handle).
+    let snap_src = comp.layer(l).map(|layer| effectcraft_engine::viewer::layer_features(ectx, layer)).and_then(|f| {
+        f.into_iter().min_by(|a, b| {
+            let da = (a[0] - cpt[0]).powi(2) + (a[1] - cpt[1]).powi(2);
+            let db = (b[0] - cpt[0]).powi(2) + (b[1] - cpt[1]).powi(2);
+            da.total_cmp(&db)
+        })
+    });
+    // A layer whose parent (or grandparent…) is dragged too rides along with it:
+    // moving it as well would add the drag twice. It is still duplicated.
+    let led = led_by_a_moved_ancestor(comp, &layers);
+    // Alt-drag duplicates the dragged layers and moves the copies; the copy and the
+    // drag are one undo step.
+    let layers = if alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
+    let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
+    let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
+    (!layers.is_empty()).then_some(Gesture::Move { layers, start: cpt, snap_src, applied_path })
 }
 
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
@@ -1643,61 +1740,11 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         Gesture::Move { layers, start: cpt, snap_src: None, applied_path }
                     })
                 } else if let Some((lid, hi, ..)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0).cloned() {
-                    let layer = comp.layer(lid).cloned();
-                    layer.and_then(|layer| {
-                        let tr = layer.transform()?;
-                        let (l2c, _) = l2c(ectx, &layer);
-                        let inv = l2c.inverse()?;
-                        let a = ectx.v3(&layer, tr, "anchor", [0.0; 3]);
-                        let lp = inv.apply(gv2(cpt[0], cpt[1]));
-                        let hp = handle_point(effectcraft_engine::render::content_bounds(ectx, &layer)?, hi);
-                        Some(Gesture::Scale {
-                            layer: lid,
-                            start_scale: ectx.v3(&layer, tr, "scale", [100.0; 3]),
-                            start_local: [lp.x - a[0], lp.y - a[1]],
-                            handle: [hp[0] - a[0], hp[1] - a[1]],
-                            anchor: [a[0], a[1]],
-                            axes: handle_axes(hi),
-                            l2c,
-                            inv,
-                            others: selected_others(app, comp, lid)
-                                .into_iter()
-                                .filter_map(|o| Some((o.id, ectx.v3(o, o.transform()?, "scale", [100.0; 3]))))
-                                .collect(),
-                        })
-                    })
+                    begin_handle_scale(app, ectx, comp, lid, hi, cpt)
+                } else if let Some(stroke) = begin_liquify(app, ectx, cpt) {
+                    Some(stroke)
                 } else if let Some(l) = pick(app, ectx, cpt, mods.shift) {
-                    let layers: Vec<MoveLayer> = app
-                        .session
-                        .state
-                        .selected_layers
-                        .iter()
-                        .filter_map(|id| comp.layer(*id))
-                        .filter(|l| !l.switches.locked)
-                        .filter_map(|l| {
-                            let p0 = ectx.v3(l, l.transform()?, "position", [0.0; 3]);
-                            let (ax, ay) = drag_axes(ectx, l);
-                            Some((l.id, p0, ax, ay))
-                        })
-                        .collect();
-                    // Snap the grabbed layer's feature nearest the pointer (AE's snap handle).
-                    let snap_src = comp.layer(l).map(|layer| effectcraft_engine::viewer::layer_features(ectx, layer)).and_then(|f| {
-                        let c = map.to_comp(press);
-                        f.into_iter().min_by(|a, b| {
-                            let da = (a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2);
-                            let db = (b[0] - c[0]).powi(2) + (b[1] - c[1]).powi(2);
-                            da.total_cmp(&db)
-                        })
-                    });
-                    // A layer whose parent (or grandparent…) is dragged too rides along with it:
-                    // moving it as well would add the drag twice. It is still duplicated.
-                    let led = led_by_a_moved_ancestor(comp, &layers);
-                    // Alt-drag duplicates the dragged layers and moves the copies; the copy and the
-                    // drag are one undo step.
-                    let layers = if mods.alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
-                    let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
-                    let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
-                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src, applied_path })
+                    begin_layer_move(app, ui, ectx, comp, l, cpt, mods.alt)
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
                     // selected); otherwise it starts from a clean selection.
@@ -1825,6 +1872,16 @@ fn set_move_positions(app: &mut EffectcraftApp, layers: &[MoveLayer], d: [f64; 2
         let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
         let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge, "editAllSelected": true}));
     }
+}
+
+/// A Liquify drag step: the pointer's point (comp space) joins the stroke, drawn as it goes
+/// where the pointer went, which is where the deformation shows.
+fn liquify_step(painter: &egui::Painter, map: &ViewerMap, color: Color32, points: &mut Vec<[f64; 2]>, cpt: [f64; 2]) {
+    if points.last() != Some(&cpt) {
+        points.push(cpt);
+    }
+    let line: Vec<Pos2> = points.iter().map(|&c| map.to_screen(c)).collect();
+    painter.add(egui::Shape::line(line, Stroke::new(1.5, color)));
 }
 
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
@@ -2064,6 +2121,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let _ = app.session.execute("track.setPoint", q);
             }
             Gesture::ObjectMatteBox { start } => super::object_matte_tool::draw_box(app, &painter, start, pos),
+            Gesture::Liquify { layer, effect, state, mut points } => {
+                liquify_step(&painter, &map, t.accent, &mut points, cpt);
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, state, points }));
+            }
             Gesture::Marquee { start } | Gesture::PinMarquee { start } => {
                 let r = Rect::from_two_pos(start, pos);
                 painter.rect_filled(r, 0.0, t.accent.gamma_multiply(0.12));
@@ -2137,6 +2198,45 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                     super::puppet_tool::reveal_pin(app, layer, pin)
                 }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
+                // One stroke, one undo step; the effect's Tool, Brush Size and Pressure apply.
+                Gesture::Liquify { layer, effect, state, mut points } => {
+                    let c = map.to_comp(pos);
+                    if points.last() != Some(&c) {
+                        points.push(c);
+                    }
+                    // The layer's comp → effect mapping now, as the brush controls and offset
+                    // below are evaluated now, so the stroke lands where the frame shown deforms
+                    // even if time or the transform changed during the drag. A singular mapping
+                    // takes no stroke. A layer locked since the drag began takes none either, nor does a project that
+                    // is in another state (undo, redo or an edit since the press): the effect may be a
+                    // replacement that took the same uid.
+                    let same_state = app.session.history.current_id == state;
+                    if let Some((l, inv)) =
+                        comp.layer(layer).filter(|l| same_state && !l.switches.locked).and_then(|l| Some((l, liquify_comp_to_effect(ectx, l)?)))
+                    {
+                        // The brush controls as evaluated now, so animated ones apply as seen.
+                        let val = |id: &str| l.props.find_group(effect).and_then(|g| g.get(id)).map(|p| ectx.value(l, p));
+                        // The renderer samples the mesh at effect point − Distortion Mesh Offset,
+                        // so the stroke lands in mesh space with the offset at this time.
+                        let off = val("distortionMeshOffset").map(|v| v.as_vec2()).unwrap_or([0.0; 2]);
+                        // The stroke ends where the drag reaches a tilted 3D layer's horizon.
+                        let points: Vec<_> = points.iter().map_while(|q| unproject(&inv, *q)).map(|p| [p[0] - off[0], p[1] - off[1]]).collect();
+                        let tool = val("tool").map(|v| v.as_enum()).unwrap_or(0);
+                        let tool = effectcraft_engine::effects::distort4::LIQUIFY_TOOLS.get(tool as usize).copied().unwrap_or("warp");
+                        let mut q = json!({"layer": layer.0, "effect": effect, "tool": tool, "points": points});
+                        for (key, id) in [("size", "brushSize"), ("pressure", "brushPressure"), ("jitter", "turbulentJitter")] {
+                            if let Some(v) = val(id) {
+                                q[key] = json!(v.as_f64());
+                            }
+                        }
+                        if let Some(v) = val("cloneOffset") {
+                            q["cloneOffset"] = json!(v.as_vec2());
+                        }
+                        if let Err(e) = app.session.execute("liquify.stroke", q) {
+                            app.ui.status = e.to_string();
+                        }
+                    }
+                }
                 Gesture::Create { tool, start } => {
                     let end = map.to_comp(pos);
                     create_shape(app, tool, start, end, mods);
@@ -2512,7 +2612,7 @@ use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
     HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, quad_intersects_box, rotate_value,
-    rotation_sign, selected_others, snap_handle, turn_delta,
+    rotation_sign, selected_others, snap_handle, turn_delta, unproject,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped, project_segment};
