@@ -1276,6 +1276,18 @@ fn arrows_step_a_value_being_typed() {
         assert_eq!(value(&h), limit, "{typed} stops at the limit");
     }
 
+    // Typing and presses that arrive in one pass count in their order.
+    let press = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    for (typed, arrows, stepped) in [("50", &[Key::ArrowUp][..], 51.0), ("100", &[Key::ArrowUp, Key::ArrowDown], 99.0), ("0", &[], 0.0)] {
+        h.run_steps(5);
+        click(&mut h, p, 1);
+        h.input_mut().events.push(Event::Text(typed.into()));
+        h.input_mut().events.extend(arrows.iter().map(|k| press(*k)));
+        h.run_steps(2);
+        key(&mut h, Key::Enter);
+        assert_eq!(value(&h), stepped, "{typed} then {arrows:?} in one pass");
+    }
+
     let before = undo_steps(&h);
     h.run_steps(5);
     click(&mut h, p, 1);

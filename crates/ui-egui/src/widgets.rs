@@ -144,13 +144,7 @@ pub fn hot_number_step_at(
         let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
         let text_id = id.with("text");
-        if ui.memory(|m| m.has_focus(text_id))
-            && let Some(by) = arrow_step(ui)
-            && let Some(v) = crate::num_math::calc(buf.trim().trim_end_matches(suffix), Some(value))
-        {
-            buf = format!("{:.decimals$}", (v + by).clamp(range.0, range.1));
-            select_all(ui.ctx(), text_id, &buf);
-        }
+        let steps = if ui.is_enabled() && ui.memory(|m| m.has_focus(text_id)) { take_arrow_steps(ui) } else { Vec::new() };
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
         let r = child.add(
             egui::TextEdit::singleline(&mut buf)
@@ -160,6 +154,14 @@ pub fn hot_number_step_at(
                 .margin(egui::Margin::symmetric(2, 1))
                 .lock_focus(true),
         );
+        // After the text typed in the same pass, which the steps start from.
+        if !steps.is_empty()
+            && let Some(v) = crate::num_math::calc(buf.trim().trim_end_matches(suffix), Some(value))
+        {
+            buf = format!("{:.decimals$}", steps.iter().fold(v, |v, by| (v + by).clamp(range.0, range.1)));
+            select_all(ui.ctx(), text_id, &buf);
+            ui.ctx().request_repaint();
+        }
         // The field that holds the keyboard while typed: a hidden one ends its typed value (#4894).
         crate::pointer_wrap::track_typing(&r);
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
@@ -227,17 +229,22 @@ pub fn hot_number_step_at(
     (rect, out, resp.drag_stopped(), None)
 }
 
-/// The Up and Down presses in a number being typed: 1 each, 10 with Shift, as in After Effects
-/// (#1072). `None` when there are none.
-fn arrow_step(ui: &Ui) -> Option<f64> {
-    let by = ui.input_mut(|i| {
-        // Shift first: a press without modifiers also matches with Shift held.
-        [(egui::Modifiers::SHIFT, 10.0), (egui::Modifiers::NONE, 1.0)]
-            .map(|(m, by)| by * (i.count_and_consume_key(m, egui::Key::ArrowUp) as f64 - i.count_and_consume_key(m, egui::Key::ArrowDown) as f64))
-            .iter()
-            .sum::<f64>()
+/// Takes the Up and Down presses in a number being typed, in order: 1 each, 10 with Shift, as in
+/// After Effects (#1072).
+fn take_arrow_steps(ui: &Ui) -> Vec<f64> {
+    let mut steps = Vec::new();
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            let egui::Event::Key { key: key @ (egui::Key::ArrowUp | egui::Key::ArrowDown), pressed: true, modifiers: m, .. } = e else { return true };
+            if m.alt || m.ctrl || m.command {
+                return true;
+            }
+            let by = if m.shift { 10.0 } else { 1.0 };
+            steps.push(if *key == egui::Key::ArrowUp { by } else { -by });
+            false
+        });
     });
-    (by != 0.0).then_some(by)
+    steps
 }
 
 /// Mark a queued `prop.set` (with `selected`) as the typed `step` it came from, so every other
