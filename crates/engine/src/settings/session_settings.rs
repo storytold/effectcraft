@@ -374,20 +374,23 @@ impl Session {
             return None;
         }
         self.autosave.last = Some(now);
-        if !self.is_dirty() || self.autosave.pending.is_some() || self.autosave.saved_revision == Some(self.revision) || self.render_job.is_some() {
+        if !self.is_dirty() || self.autosave.pending.is_some() || self.render_job.is_some() {
+            return None;
+        }
+        // "Project File": save into the open project itself, like File ▸ Save, instead of writing a
+        // rotating copy. An untitled project has no file yet, so it still gets a copy.
+        // Headless (MCP) sessions are isolated from real projects, so they never take this branch.
+        let project_file = self.prefs.auto_save.location == "projectFile" && self.autosave_folder_override.is_none() && self.path.is_some();
+        // A revision already written as a rotating copy needs no second copy, but it is not in the
+        // project file: switching to Project File mode must still save it, so is_dirty() decides there.
+        if !project_file && self.autosave.saved_revision == Some(self.revision) {
             return None;
         }
         if self.path.is_none() && self.prefs.auto_save.location != "custom" && self.default_autosave_root().is_none() && self.autosave_folder_override.is_none()
         {
             return None;
         }
-        // "Project File": save into the open project itself, like File ▸ Save, instead of writing a
-        // rotating copy. An untitled project has no file yet, so it still gets a copy.
-        // Headless (MCP) sessions are isolated from real projects, so they never take this branch.
-        if self.prefs.auto_save.location == "projectFile"
-            && self.autosave_folder_override.is_none()
-            && let Some(path) = self.path.clone()
-        {
+        if project_file && let Some(path) = self.path.clone() {
             if self.autosave.background && !cfg!(target_arch = "wasm32") {
                 return Some(self.save_project_in_background(path));
             }

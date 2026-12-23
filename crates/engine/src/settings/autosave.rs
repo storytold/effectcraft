@@ -243,7 +243,23 @@ pub fn begin(store: &dyn ConfigStore, prefs: &Prefs) -> Option<Recovery> {
         .clone()
         .filter(|p| store.files().is_file(Path::new(p)))
         .or_else(|| latest_in(store.files(), prefs, s.project.as_deref(), fallback.as_deref()).map(|p| p.to_string_lossy().to_string()));
+    // A project file written after that copy (Project File auto-save, or File > Save) already holds
+    // the newer work: offering the older copy would drop those edits from the recovered project.
+    let autosave = autosave.filter(|copy| !written_after(store.files(), s.project.as_deref(), copy));
     Some(Recovery { project: s.project, autosave, dirty: s.dirty })
+}
+
+/// Whether the project file at `project` was modified after the auto-save copy at `copy`.
+fn written_after(fs: &dyn FileOps, project: Option<&str>, copy: &str) -> bool {
+    let modified = |path: &Path| {
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs.list(dir).into_iter().find(|(n, _)| *n == name).map(|(_, m)| m)
+    };
+    match (project.and_then(|p| modified(Path::new(p))), modified(Path::new(copy))) {
+        (Some(p), Some(c)) => p > c,
+        _ => false,
+    }
 }
 
 /// This process id (0 where processes don't exist, e.g. the browser).

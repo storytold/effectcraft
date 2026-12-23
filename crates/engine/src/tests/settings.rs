@@ -1208,6 +1208,69 @@ fn background_project_file_autosave_writes_off_the_ui_thread_and_marks_saved_onl
     let _ = std::fs::remove_dir_all(d);
 }
 
+fn recovery_after_project_file_and_copy(project_newer: bool) -> Option<String> {
+    let dir = tmp("recovery-project-file-vs-copy");
+    let (mut s, store) = background_autosave_session(&dir);
+    let proj = dir.join("R.ecproj");
+    s.execute("file.saveAs", json!({"path": proj.to_string_lossy()})).unwrap();
+    s.execute("layer.newNull", json!({"name": "in the copy"})).unwrap();
+    let copy = s.autosave_now().unwrap();
+    s.autosave_wait().unwrap();
+    s.execute("layer.newNull", json!({"name": "only in the project file"})).unwrap();
+    s.execute("prefs.set", json!({"values": {"autoSave.location": "projectFile"}})).unwrap();
+    assert!(s.autosave_tick(1000.0).is_none());
+    s.autosave_tick(1061.0).unwrap().unwrap();
+    s.autosave_wait().unwrap();
+    assert!(std::fs::read_to_string(&proj).unwrap().contains("only in the project file"));
+    // Pin which of the two was written last, whatever the file system's clock resolution.
+    let (old, new) = (std::time::SystemTime::now() - std::time::Duration::from_secs(120), std::time::SystemTime::now());
+    let stamp = |p: &std::path::Path, t| std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+    stamp(std::path::Path::new(&copy), if project_newer { old } else { new });
+    stamp(&proj, if project_newer { new } else { old });
+    let prefs = s.prefs.clone();
+    drop(s); // Simulate an unclean exit.
+    let mut restart = Session { config: Some(store), prefs, ..Default::default() };
+    let recovery = restart.begin_recovery().expect("the previous run did not exit cleanly");
+    assert_eq!(recovery.project.as_deref(), Some(proj.to_string_lossy().as_ref()));
+    let _ = std::fs::remove_dir_all(dir);
+    recovery.autosave
+}
+
+#[test]
+fn recovery_does_not_offer_a_rotating_copy_older_than_the_project_file() {
+    assert_eq!(recovery_after_project_file_and_copy(true), None, "the project file holds the newer work");
+}
+
+#[test]
+fn recovery_still_offers_a_rotating_copy_newer_than_the_project_file() {
+    assert!(recovery_after_project_file_and_copy(false).is_some(), "the copy holds the newer work");
+}
+
+#[test]
+fn switching_to_project_file_mode_saves_an_edit_already_backed_up_as_a_copy() {
+    let d = tmp("switch-to-project-file");
+    let mut s = session_with_comp();
+    let proj = d.join("S.ecproj");
+    s.execute("file.saveAs", json!({"path": proj.to_string_lossy()})).unwrap();
+    s.execute(
+        "prefs.set",
+        json!({"values": {"autoSave.intervalMinutes": 1, "autoSave.location": "custom", "autoSave.folder": d.join("copies").to_string_lossy()}}),
+    )
+    .unwrap();
+    s.execute("layer.newNull", json!({"name": "backed up as a copy"})).unwrap();
+    s.autosave_now().unwrap();
+    s.autosave_wait().unwrap();
+    assert!(s.is_dirty(), "a copy does not save the project");
+    assert!(s.autosave_tick(1000.0).is_none(), "the first tick starts the clock");
+    assert!(s.autosave_tick(1061.0).is_none(), "the revision already has a copy, and rotating copies skip it");
+    s.execute("prefs.set", json!({"values": {"autoSave.location": "projectFile"}})).unwrap();
+    let p = s.autosave_tick(1122.0).expect("Project File mode saves the still-unsaved revision").unwrap();
+    assert_eq!(p, proj.to_string_lossy());
+    assert!(std::fs::read_to_string(&proj).unwrap().contains("backed up as a copy"));
+    assert!(!s.is_dirty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn open_and_revert_wait_for_a_pending_project_file_write() {
     let d = tmp("tick-project-file-open");
