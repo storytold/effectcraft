@@ -1875,6 +1875,11 @@ fn escape_and_unescape_code_text_as_javascript_does() {
 }
 
 #[test]
+fn a_script_can_have_its_own_escape() {
+    assert_eq!(ok(&mut session(), "const escape = 1, unescape = 2; [escape, unescape]").result, json!([1, 2]));
+}
+
+#[test]
 fn import_options_preserve_layered_psd_compositions() {
     use effectcraft_psd::Rect;
     use effectcraft_psd::write::{WDoc, WLayer, write};

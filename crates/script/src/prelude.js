@@ -56,17 +56,18 @@ if (typeof String.prototype.substr !== "function") {
 
 // `escape` and `unescape` (ECMAScript, Annex B), which Boa does not provide. A template string
 // throws for a Symbol, as they must; `String()` does not.
-function escape(s) {
+// Assigned, not declared, so a script can still have its own `const` of these names.
+__ecGlobal.escape = function (s) {
   return `${s}`.replace(/[^A-Za-z0-9@*_+\-./]/g, function (c) {
     var n = c.charCodeAt(0), hex = n.toString(16).toUpperCase();
     return n < 256 ? "%" + hex.padStart(2, "0") : "%u" + hex.padStart(4, "0");
   });
-}
-function unescape(s) {
+};
+__ecGlobal.unescape = function (s) {
   return `${s}`.replace(/%u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})/g, function (m, unit, byte) {
     return String.fromCharCode(Number.parseInt(unit || byte, 16));
   });
-}
+};
 
 // ------------------------------------------------------------------ enums
 
