@@ -761,6 +761,28 @@ fn export_without_prerender_leaves_text_out() {
     assert_eq!(out.video_tracks, 3);
 }
 
+/// With a layer soloed, the composition shows and plays only the soloed layers: the others stay in
+/// the timeline as disabled clips.
+#[test]
+fn layers_that_are_not_soloed_are_disabled_clips() {
+    let shown = |solo: &[&str]| {
+        let (mut p, cid) = ae_project();
+        for l in p.comp_mut(cid).unwrap().layers.iter_mut() {
+            l.switches.solo = solo.contains(&l.name.as_str());
+        }
+        let out = export(&p, cid, &ExportOptions { prerender: PrerenderMode::None, ..Default::default() }, &HashMap::new()).unwrap();
+        let (q, r) = import_doc(&out.bytes, "Main.xml", &mut probe);
+        let main = r.comps.iter().copied().find(|c| q.item(*c).unwrap().name == "Main").unwrap();
+        let on = |name: &str| {
+            q.comp(main).unwrap().layers.iter().filter(|l| l.name == name).any(|l| if name == "tone (audio)" { l.switches.audio } else { l.switches.video })
+        };
+        ["clip a", "Inner", "tone (audio)"].map(on)
+    };
+    assert_eq!(shown(&[]), [true, true, true]);
+    assert_eq!(shown(&["clip a", "tone"]), [true, false, true]);
+    assert_eq!(shown(&["clip a", "Inner"]), [true, true, false]);
+}
+
 #[test]
 fn par_fraction_finds_the_nearest_fraction() {
     assert_eq!(par_fraction(0.9), (9, 10));
