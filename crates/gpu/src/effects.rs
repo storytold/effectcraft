@@ -403,7 +403,7 @@ fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 }
 
 fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
-    let radius = (ctx.params.f("radius") * b.scale).max(0.0);
+    let radius = (ctx.params.f("radius") * b.scale).clamp(0.0, 1e7);
     // Fractional radii blend two integer radii on the CPU (#1939).
     if radius - radius.floor() >= 1e-4 {
         return None;
@@ -412,11 +412,19 @@ fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     if r == 0 {
         return Some(b);
     }
-    let it = ctx.params.f("iterations").round().clamp(1.0, 50.0) as usize;
+    let it = (ctx.params.f("iterations").round() as usize).clamp(1, 50);
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        b.pad(e, (r * it) as u32 + 1)?;
+        // The GPU crops each pass. If an intermediate pass would be cut, the CPU
+        // evaluates all the boxes together before cropping the result (#3461).
+        let pad = (r * it) as u32 + 1;
+        let (w, h) = (b.img.width, b.img.height);
+        let allowed = effectcraft_effects::pad_within_budget(w, h, pad);
+        if allowed < (r * (it - 1)) as u32 || allowed > effectcraft_raster::MAX_PADDED_SIDE.saturating_sub(w.max(h)) / 2 {
+            return None;
+        }
+        b.pad(e, pad)?;
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(e, ctx.layer_size)?;

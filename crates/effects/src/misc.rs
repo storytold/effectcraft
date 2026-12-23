@@ -10,6 +10,8 @@ use crate::keying::spec;
 use crate::util::dims_xy;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
+mod fast_box;
+
 /// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.
 fn blur_sigma(blurriness: f64) -> f64 {
     blurriness.max(0.0) * 0.5
@@ -39,7 +41,11 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let radius = (ctx.params.f("radius") * b.scale).max(0.0);
+    // Keep expressions beyond the slider safe for 50 passes, even on wasm32.
+    let radius = (ctx.params.f("radius") * b.scale).clamp(0.0, 1e7);
+    if radius.is_nan() {
+        return b;
+    }
     let r = radius.floor() as usize;
     let frac = (radius - r as f64) as f32;
     // Fractional radius: blend the two neighbouring integer radii so the result changes continuously (#1939).
@@ -47,9 +53,10 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if r == 0 && frac == 0.0 {
         return b;
     }
-    let it = ctx.params.f("iterations").round().clamp(1.0, 50.0) as usize;
+    let it = (ctx.params.f("iterations").round() as usize).clamp(1, 50);
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
+    let width = b.img.width;
     if !repeat && !ctx.adjustment {
         let reach = if frac > 0.0 { r + 1 } else { r };
         b.pad((reach * it) as u32 + 1);
@@ -58,12 +65,17 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.cover(ctx.layer_size);
     }
     let edge = repeat || ctx.adjustment;
-    let lo = effectcraft_raster::box_blur(&b.img, r * kx as usize, r * ky as usize, it, edge);
+    let pad = ((b.img.width - width) / 2) as usize;
+    let blur = |r| {
+        let (rx, ry) = (r * kx as usize, r * ky as usize);
+        if !edge && pad < r * (it - 1) { fast_box::unbounded(&b.img, rx, ry, it) } else { effectcraft_raster::box_blur(&b.img, rx, ry, it, edge) }
+    };
+    let lo = blur(r);
     if frac == 0.0 {
         b.img = lo;
         return b;
     }
-    let hi = effectcraft_raster::box_blur(&b.img, (r + 1) * kx as usize, (r + 1) * ky as usize, it, edge);
+    let hi = blur(r + 1);
     for ((l, h), o) in lo.data.iter().zip(hi.data.iter()).zip(b.img.data.iter_mut()) {
         for c in 0..4 {
             o[c] = l[c] + (h[c] - l[c]) * frac;
@@ -1220,6 +1232,30 @@ mod tests {
         }
         // The bright side of the edge moves 80 × its difference from the blur: far past 10 × the input.
         assert!(top.get(19, 4)[0] > 1000.0 * 10.0, "{:?}", top.get(19, 4));
+    }
+
+    /// #3461: a one-row layer at the side limit gets no padding. The visible strip must
+    /// still agree with blurring a longer row that has room for every intermediate pass.
+    #[test]
+    fn fast_box_blur_keeps_the_tails_of_intermediate_passes() {
+        let w = effectcraft_raster::MAX_PADDED_SIDE;
+        let mut strip = Image::new(w, 1);
+        strip.set(0, 0, [0.5, 0.25, 0.0, 1.0]);
+        strip.set(7, 0, [0.25, 0.0, 0.5, 0.5]);
+        for (r, n) in [(30000, 2), (30000, 3), (7, 50)] {
+            let vals = [("radius", num(r as f64)), ("iterations", num(n as f64)), ("dimensions", Value::Enum(1))];
+            let got = run_fx("ec.blur.fastbox", &vals, strip.clone(), 0.0, EffectEnv::default());
+            let pad = r * n;
+            let mut full = Image::new(w + 2 * pad as u32, 1);
+            full.data[pad..pad + w as usize].copy_from_slice(&strip.data);
+            let want = effectcraft_raster::box_blur(&full, r, 0, n, false);
+            for x in [0, 7, 25, w as usize / 2, w as usize - 1] {
+                for c in 0..4 {
+                    let (a, b) = (got.img.data[x][c], want.data[pad + x][c]);
+                    assert!((a - b).abs() < b.abs() * 0.005 + 1e-7, "r {r} × {n}, x {x} channel {c}: {a} vs {b}");
+                }
+            }
+        }
     }
 
     #[test]
