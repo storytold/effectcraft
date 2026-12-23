@@ -295,14 +295,44 @@ pub fn shapes(ctx: &EvalCtx, layer: &Layer) -> Vec<effectcraft_effects::MaskShap
     out
 }
 
+/// The masks that cut the layer, in order: enabled, with a mode, and closed. An open mask (a path
+/// the Pen is still drawing) makes no transparency: the layer shows whole until the path is
+/// closed (After Effects; effects still use it as a path).
+fn cutting<'l>(ctx: &EvalCtx, layer: &'l Layer) -> Vec<&'l effectcraft_project::PropGroup> {
+    let closed = |g: &effectcraft_project::PropGroup| matches!(ctx.group_value(layer, g, "path"), Some(Value::Path(sp)) if sp.closed);
+    let Some(masks) = layer.masks() else { return vec![] };
+    masks.groups().filter(|g| g.enabled && matches!(g.kind, GroupKind::Mask { mode, .. } if mode != MaskMode::None) && closed(g)).collect()
+}
+
+/// `content` (a layer's content box, layer space) narrowed to what its masks leave of it, for the
+/// viewer's box and handles. By the mask paths alone: feather and expansion don't move it.
+/// `content` itself when the masks leave no box of their own: none cuts the layer, the first one
+/// subtracts, or they lie outside it.
+pub(crate) fn masked_box(ctx: &EvalCtx, layer: &Layer, content: kurbo::Rect) -> kurbo::Rect {
+    let mut left: Option<kurbo::Rect> = None;
+    for g in cutting(ctx, layer) {
+        let GroupKind::Mask { mode, inverted, .. } = g.kind else { continue };
+        let Some(Value::Path(sp)) = ctx.group_value(layer, g, "path") else { continue };
+        let shape = if inverted { Some(content) } else { effectcraft_path::bounds(&[effectcraft_path::to_kurbo(&sp)]) };
+        let Some(shape) = shape else { continue };
+        // As [`apply`] combines them.
+        left = Some(match (left, mode) {
+            (None, MaskMode::Subtract) => content,
+            (None, _) => shape,
+            (Some(r), MaskMode::Subtract) => r,
+            (Some(r), MaskMode::Intersect | MaskMode::Darken) => r.intersect(shape),
+            // (nothing left so far: a union would still reach out to where the empty box is)
+            (Some(r), _) if r.is_zero_area() => shape,
+            (Some(r), _) => r.union(shape),
+        });
+    }
+    left.map(|r| r.intersect(content)).filter(|r| r.width() > 0.0 && r.height() > 0.0).unwrap_or(content)
+}
+
 /// Apply the layer's masks to its buffer.
 /// Returns whether any mask was applied.
 pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> bool {
-    let Some(masks) = layer.masks() else { return false };
-    // An open mask (a path the Pen is still drawing) makes no transparency: the layer shows
-    // whole until the path is closed (After Effects; effects still use it as a path).
-    let closed = |g: &effectcraft_project::PropGroup| matches!(ctx.group_value(layer, g, "path"), Some(Value::Path(sp)) if sp.closed);
-    let list: Vec<_> = masks.groups().filter(|g| g.enabled && matches!(g.kind, GroupKind::Mask { mode, .. } if mode != MaskMode::None) && closed(g)).collect();
+    let list = cutting(ctx, layer);
     if list.is_empty() {
         return false;
     }

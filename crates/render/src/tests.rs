@@ -2045,6 +2045,58 @@ fn shape_content_bounds_are_the_visual_edges() {
     }
 }
 
+/// #4344: the box the viewer draws a masked layer with follows the area its masks leave visible;
+/// `content_bounds` keeps the whole source.
+#[test]
+fn visible_bounds_follow_the_masks() {
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::MaskMode::{self, Add, Difference, Intersect, Subtract};
+    const FULL: [f64; 4] = [0.0, 0.0, 200.0, 100.0];
+    // Masks as (box, mode), in order; the box the viewer shows.
+    let bounds = |masks: &[([f64; 4], MaskMode)], edit: &dyn Fn(&mut effectcraft_project::PropGroup)| {
+        let (mut p, cid, comp) = setup();
+        let mut l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+        let mut next = p.next_id;
+        for ([x0, y0, x1, y1], mode) in masks {
+            let path = ShapePath::rect([(x0 + x1) / 2.0, (y0 + y1) / 2.0], x1 - x0, y1 - y0);
+            let mut g = build::mask(&mut Ids(&mut next), "Mask", path, *mode, [255, 255, 0]);
+            edit(&mut g);
+            l.props.sub_mut("masks").unwrap().children.push(g.into());
+        }
+        p.next_id = next;
+        p.comp_mut(cid).unwrap().layers.push(l.clone());
+        let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::ZERO);
+        assert_eq!(crate::content_bounds(&ctx, &l), Some(FULL), "the source rectangle stays");
+        crate::visible_bounds(&ctx, &l).unwrap()
+    };
+    let (a, b) = ([20.0, 10.0, 80.0, 60.0], [60.0, 40.0, 120.0, 90.0]);
+    let keep = |_: &mut effectcraft_project::PropGroup| {};
+    for (masks, want) in [
+        (vec![], FULL),
+        (vec![(a, Add)], a),
+        (vec![(a, Intersect)], a),
+        (vec![(a, Add), (b, Add)], [20.0, 10.0, 120.0, 90.0]),
+        (vec![(a, Add), (b, Difference)], [20.0, 10.0, 120.0, 90.0]),
+        (vec![(a, Add), (b, Intersect)], [60.0, 40.0, 80.0, 60.0]),
+        (vec![(a, Add), ([100.0, 10.0, 140.0, 60.0], Intersect), ([130.0, 20.0, 150.0, 40.0], Add)], [130.0, 20.0, 150.0, 40.0]),
+        (vec![(a, Add), (b, Subtract)], a),
+        (vec![(a, Subtract)], FULL),
+        (vec![(a, MaskMode::None)], FULL),
+        (vec![([150.0, 50.0, 400.0, 300.0], Add)], [150.0, 50.0, 200.0, 100.0]),
+        (vec![([300.0, 300.0, 400.0, 400.0], Add)], FULL),
+    ] {
+        let got = bounds(&masks, &keep);
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{masks:?}: {got:?}, not {want:?}");
+    }
+    assert_eq!(bounds(&[(a, Add)], &|g| g.enabled = false), FULL, "a mask switched off");
+    let open = |g: &mut effectcraft_project::PropGroup| {
+        if let Some(Value::Path(sp)) = g.get_mut("path").map(|p| &mut p.value) {
+            sp.closed = false;
+        }
+    };
+    assert_eq!(bounds(&[(a, Add)], &open), FULL, "a mask still being drawn");
+}
+
 /// Solo is not time-dependent (as in After Effects): while any layer is soloed, the others stay
 /// excluded even when the playhead is outside the soloed layer's in-out range.
 #[test]
