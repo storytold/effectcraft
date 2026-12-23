@@ -362,7 +362,8 @@ pub(crate) fn limit_effect(
         return result;
     }
     // An effect may move, grow or crop its buffer: both are laid on the pixels of either.
-    let (mut input, mut result) = (input, result);
+    let mut result = on_grid_of(&input, result);
+    let mut input = input;
     if !same_pixels(&mut input, &mut result) {
         return result;
     }
@@ -376,6 +377,28 @@ pub(crate) fn limit_effect(
     });
     input
 }
+
+/// An effect's result on the pixel grid of its `input`. Some effects render a frame of another
+/// scale (VR Converter's Output Frame Width) or between the pixels (Motion Tile's Output Width).
+fn on_grid_of(input: &Buf, b: Buf) -> Buf {
+    let k = input.scale / b.scale;
+    // Where the space's origin lies in the result, at the input's scale, and the same on its grid.
+    let at = b.offset.map(|o| o * k);
+    let to: [f64; 2] = std::array::from_fn(|i| input.offset[i] + (at[i] - input.offset[i]).ceil());
+    let shift = [to[0] - at[0], to[1] - at[1]];
+    let off_grid = |s: f64| s > 1e-6 && s < 1.0 - 1e-6;
+    if !k.is_finite() || k <= 0.0 || ((k - 1.0).abs() < 1e-9 && !off_grid(shift[0]) && !off_grid(shift[1])) {
+        return b;
+    }
+    let side = |n: u32, shift: f64| (f64::from(n) * k + shift).ceil().clamp(1.0, f64::from(MAX_SIDE)) as u32;
+    let mut img = effectcraft_raster::Image::new(side(b.img.width, shift[0]), side(b.img.height, shift[1]));
+    let m = Mat3::translate(vec2(shift[0], shift[1])) * Mat3::scale(vec2(k, k));
+    effectcraft_raster::composite_warp(&mut img, &b.img, &m, &Default::default());
+    Buf { img, offset: to, scale: input.scale }
+}
+
+/// The longest side [`on_grid_of`] makes.
+const MAX_SIDE: u32 = 16_384;
 
 /// The most pixels [`same_pixels`] lays two buffers on.
 const MAX_UNION_PX: f64 = (1u32 << 28) as f64;
