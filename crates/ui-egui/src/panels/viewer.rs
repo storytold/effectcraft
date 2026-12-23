@@ -1444,6 +1444,10 @@ fn hand_drag(
     // Space with Convert Vertex moves the path point under the press.
     if app.ui.tool == Tool::PenConvert
         && let Some(hit) = vertex_at_press()
+        && app
+            .session
+            .active_comp()
+            .is_some_and(|comp| !ov::on_locked_mask(comp, &effectcraft_engine::VertexRef { layer: hit.layer, mask: hit.mask, index: hit.index }))
     {
         return pen_vertex_drag(app, map, &hit, press, mods);
     }

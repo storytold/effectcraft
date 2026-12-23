@@ -2537,6 +2537,24 @@ fn locked_pen_mask(open: bool) -> (Harness<'static, EffectcraftApp>, u64, u64) {
 }
 
 #[test]
+fn convert_vertex_space_drag_pans_over_an_unselected_locked_mask_point() {
+    let (mut h, layer, mask) = locked_pen_mask(false);
+    h.state_mut().ui.tool = Tool::PenConvert;
+    h.run_steps(2);
+    let path = path_by_uid(&h, layer, mask);
+    let pan = h.state().ui.viewer.pan;
+    let from = rect(&h, &format!("viewer.mask.{mask}.vertex.1")).center();
+    space(&mut h, true, false);
+    drag(&mut h, from, from + vec2(32.0, 16.0));
+    space(&mut h, false, false);
+
+    assert_eq!(path_by_uid(&h, layer, mask), path, "the locked mask keeps its vertices");
+    assert!(h.state().session.state.selected_vertices.is_empty(), "the locked point is not selected");
+    assert_ne!(h.state().ui.viewer.pan, pan, "Space pans over a locked point");
+    assert!(!h.state().playback.playing);
+}
+
+#[test]
 fn pen_leaves_a_locked_mask_alone_but_shows_it() {
     let presses: [(&str, [f32; 2], [f32; 2], egui::Modifiers); 5] = [
         ("drag a point", [400.0, 150.0], [450.0, 200.0], egui::Modifiers::NONE),
