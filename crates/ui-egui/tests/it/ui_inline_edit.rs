@@ -917,6 +917,27 @@ fn typing_one_component_with_several_layers_selected_keeps_their_other_component
     assert_eq!(pos(&h, b), [200.0, 120.0, -300.0], "B keeps its own X and Y");
 }
 
+/// #3373: horizontal drags scrub without activating the time dialog or changing display style.
+#[test]
+fn dragging_the_viewer_time_display_scrubs_the_comp() {
+    let (mut h, _) = harness();
+    h.state_mut().session.execute("time.set", json!({"frame": 30})).unwrap();
+    h.run_steps(2);
+    let undo = h.state().session.history.undo.len();
+    let style = h.state().session.project.settings.time_display;
+    for (dx, expected) in [(24.0, 42), (-16.0, 34), (-160.0, 0), (240.0, 95)] {
+        let at = center(&h, "viewer.timecode");
+        drag(&mut h, at, at + egui::vec2(dx, 0.0));
+        let s = &h.state().session;
+        assert_eq!(s.active_comp().unwrap().frame_rate.frame_at(s.time()), expected, "dragged {dx} points");
+        assert_eq!(s.project.settings.time_display, style);
+        assert_eq!(s.history.undo.len(), undo);
+        let display = h.get_by_role_and_label(egui::accesskit::Role::Button, "Current time");
+        assert_eq!(display.accesskit_node().value().as_deref(), Some(h.state().auto.find("timeline.timecode").unwrap().label.as_str()));
+        assert!(h.query_by_label("Go to Time").is_none());
+    }
+}
+
 /// #3373: a click on the Composition panel's time display opens Go to Time, as in After Effects;
 /// Ctrl/Cmd+click still switches between timecode and frames.
 #[test]

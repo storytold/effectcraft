@@ -1090,15 +1090,37 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     let tc = crate::panels::timecode(&app.session, comp, time);
     let g = p.layout_no_wrap(tc, Tokens::mono(12.0), t.timecode);
     let tr = Rect::from_min_size(pos2(x + 4.0, cy - 9.0), g.size() + vec2(8.0, 4.0));
+    let resp = ui.interact(tr, egui::Id::unique("vw-timecode"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Current time")));
+    crate::a11y::value(&resp, g.text());
     p.galley(pos2(tr.min.x + 4.0, tr.min.y + 2.0), g, t.timecode);
-    let resp = ui.interact(tr, egui::Id::unique("vw-timecode"), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Current time"));
     if resp.has_focus() {
         p.rect_stroke(tr.shrink(1.0), 2.0, Stroke::new(1.0, t.focus), StrokeKind::Inside);
     }
     app.auto.add_response("viewer.timecode", &resp, "Current time");
     crate::panels::toggle_time_display(app, &resp);
     go_to_time_on_click(app, &resp);
+    // Match the Timeline's two points per frame. Round the total displacement
+    // from the press so slow drags do not lose fractional frames.
+    let start = resp.id.with(("start", app.session.active_comp_id()));
+    let frame = comp.frame_rate.frame_at(time);
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        ui.data_mut(|d| d.insert_temp(start, frame));
+    }
+    if resp.dragged_by(egui::PointerButton::Primary)
+        && let (Some(first), Some(delta)) = (ui.data(|d| d.get_temp::<i64>(start)), resp.total_drag_delta())
+    {
+        let last = comp.frame_rate.frame_at(comp.last_frame_time());
+        let target = first.saturating_add((delta.x * 0.5).round() as i64).clamp(0, last.max(0));
+        if target != frame
+            && let Err(e) = app.session.execute("time.set", json!({"frame": target}))
+        {
+            app.ui.status = e.to_string();
+        }
+    }
+    if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<i64>(start));
+    }
     // Right: render time.
     if let Some(ms) = app.frame_render_ms()
         && tr.max.x + 50.0 < bar.max.x
