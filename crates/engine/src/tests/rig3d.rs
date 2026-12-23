@@ -365,22 +365,25 @@ fn keyed_orientation_under_a_tilted_null_follows_between_the_keys() {
     }
 }
 
-/// A one-node light parented under a mirrored null (Z scale -100%) keeps the Position and
-/// Orientation it was authored with: it has no Scale to carry the mirror, so none of it is
-/// compensated rather than reversing its frame (a half-compensated light would point backwards).
+/// A one-node light parented under a mirrored null (Z scale -100%, or other proportions with one
+/// axis flipped) keeps the Position and Orientation it was authored with: it has no Scale to carry
+/// the mirror, so none of it is compensated rather than reversing its frame (a half-compensated
+/// light would point backwards).
 #[test]
 fn one_node_light_under_a_mirrored_null_keeps_its_authored_values() {
-    let mut s = session();
-    let light = s.execute("layer.newLight", json!({"kind": "Point", "position": [320, 180, -500]})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("prop.set", json!({"layer": light, "path": "transform/orientation", "value": [30, 0, 0]})).unwrap();
-    let before = layer_in(&s, cid(&s), light);
-    let nul = rotated_null(&mut s, [0.0, 0.0, 0.0], 0.0);
-    s.execute("prop.set", json!({"layer": nul, "path": "transform/scale", "value": [100, 100, -100]})).unwrap();
-    s.execute("layer.setParent", json!({"layers": [light], "parent": nul})).unwrap();
-    let after = layer_in(&s, cid(&s), light);
-    assert_eq!(after.parent, Some(LayerId(nul)));
-    assert_eq!(v3(&after, "transform/position"), v3(&before, "transform/position"));
-    assert_eq!(v3(&after, "transform/orientation"), v3(&before, "transform/orientation"));
+    for scale in [[100, 100, -100], [-50, 80, 100]] {
+        let mut s = session();
+        let light = s.execute("layer.newLight", json!({"kind": "Point", "position": [320, 180, -500]})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": light, "path": "transform/orientation", "value": [30, 0, 0]})).unwrap();
+        let before = layer_in(&s, cid(&s), light);
+        let nul = rotated_null(&mut s, [0.0, 0.0, 0.0], 0.0);
+        s.execute("prop.set", json!({"layer": nul, "path": "transform/scale", "value": scale})).unwrap();
+        s.execute("layer.setParent", json!({"layers": [light], "parent": nul})).unwrap();
+        let after = layer_in(&s, cid(&s), light);
+        assert_eq!(after.parent, Some(LayerId(nul)));
+        assert_eq!(v3(&after, "transform/position"), v3(&before, "transform/position"), "{scale:?}");
+        assert_eq!(v3(&after, "transform/orientation"), v3(&before, "transform/orientation"), "{scale:?}");
+    }
 }
 
 /// Many strongly eased Orientation segments keep their authored key count and easing.

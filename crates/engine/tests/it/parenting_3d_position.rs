@@ -612,6 +612,13 @@ fn parenting_between_2d_and_3d_layers_keeps_the_picture() {
         ("3D, tilted, under a smaller 2D parent", flat, vec![half], deep, vec![("rotationY", json!(30.0))]),
         ("3D under a smaller, mirrored 2D parent", flat, vec![("scale", json!([-50.0, 50.0]))], deep, vec![("rotation", json!(20.0))]),
         ("3D under a 3D parent of other proportions", deep, vec![("scale", json!([50.0, 80.0, 120.0]))], deep, vec![("position", json!([30.0, 25.0, 3.0]))]),
+        (
+            "3D, tilted about a point off its plane, under such a parent",
+            deep,
+            vec![("scale", json!([50.0, 80.0, 120.0]))],
+            deep,
+            vec![("rotationY", json!(30.0)), ("anchor", json!([6.0, 5.0, 20.0]))],
+        ),
     ] {
         let (mut s, p, c) = mixed((parent_is, &parent_values), (child_is, &child_values));
         let before = cpu(&s, Tick::ZERO);
@@ -639,6 +646,34 @@ fn parenting_to_an_edge_on_3d_parent_leaves_2d_layers_as_authored() {
     assert!(displacement(before, world(&s, deep, Tick::ZERO)) < 1e-9);
     parent(&mut s, c, None, true);
     assert_eq!(transform(&s), authored, "unlinked again");
+}
+
+/// Nothing shows under a 2D parent with a Scale of 0, and unlinking doesn't change that.
+#[test]
+fn unparenting_from_a_2d_parent_without_a_size_keeps_a_2d_layer_hidden() {
+    for scale in [[0.0, 100.0], [100.0, 0.0], [0.0, 0.0]] {
+        let (mut s, p, c) = mixed((false, &[]), (false, &[("rotation", json!(20.0))]));
+        parent(&mut s, c, Some(p), true);
+        set(&mut s, p, "transform/scale", json!(scale));
+        let before = cpu(&s, Tick::ZERO);
+        parent(&mut s, c, None, true);
+        assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 1e-6, "{scale:?}");
+        assert!(world(&s, c, Tick::ZERO).0.iter().flatten().all(|v| v.is_finite()));
+    }
+}
+
+/// A camera has no source whose pixels could stretch it, however wide the comp's pixels are.
+#[test]
+fn parenting_to_a_camera_in_a_comp_of_wide_pixels_keeps_the_picture() {
+    for three in [false, true] {
+        let (mut s, _, c) = mixed((false, &[]), (three, &[]));
+        command(&mut s, "comp.settings", json!({"pixelAspect":2.0}));
+        let camera = command(&mut s, "layer.newCamera", json!({"name":"Camera"}))["layer"].as_u64().unwrap();
+        let before = cpu(&s, Tick::ZERO);
+        finite_visible(&before);
+        parent(&mut s, c, Some(camera), true);
+        assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 2e-5, "3D: {three}");
+    }
 }
 
 /// Children follow a layer without the stretch that its source's wide pixels give it.
