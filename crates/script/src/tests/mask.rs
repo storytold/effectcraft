@@ -69,3 +69,10 @@ fn a_removed_mask_does_not_stand_for_another_one() {
     );
     assert_eq!(o.result, json!([[], true]));
 }
+
+/// The numbers are After Effects', as in docsforadobe/Types-for-Adobe.
+#[test]
+fn mask_values_have_after_effects_numbers() {
+    let code = "[MaskMotionBlur.SAME_AS_LAYER, MaskMotionBlur.ON, MaskMotionBlur.OFF, MaskFeatherFalloff.FFO_SMOOTH, MaskFeatherFalloff.FFO_LINEAR]";
+    assert_eq!(ok(&mut session(), code).result, json!([7012, 7013, 7014, 7212, 7213]));
+}
