@@ -1024,9 +1024,9 @@ fn opening_drops_view_cameras_whose_view_or_projection_overflows() {
         (
             View3D::Custom2,
             ViewCam { eye: [1.7e308, 1.7e308, 0.0], poi: [1.7e308, 1.7e308, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
-            ViewCam { eye: [1e10, 1e10, 0.0], poi: [1e10, 1e10, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
+            ViewCam { eye: [5e9, 5e9, 0.0], poi: [5e9, 5e9, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
         ),
-        (View3D::Default, ViewCam { eye: [-1e300, 0.0, 5.0], ..orbited }, ViewCam { eye: [-1e10, 0.0, 5.0], ..orbited }),
+        (View3D::Default, ViewCam { eye: [-1e300, 0.0, 0.0], ..orbited }, ViewCam { eye: [orbited.poi[0] - 5e9, orbited.poi[1], orbited.poi[2]], ..orbited }),
         (View3D::Custom3, ViewCam { zoom: 1e200, ortho: true, ..orbited }, ViewCam { zoom: 3e4, ortho: true, ..orbited }),
         (View3D::Left, ViewCam { zoom: 1e200, ..left }, ViewCam { zoom: 3e4, ..left }),
         (View3D::Right, ViewCam { zoom: 1e31, ..right }, ViewCam { zoom: 3e4, ..right }),
@@ -1085,7 +1085,8 @@ fn view_cameras_a_session_writes_reopen_as_they_were() {
     let framed = s.state.views3d[&cid].cam(View3D::Front, 30000.0, 30000.0);
     let set = s.state.views3d[&cid].cam(View3D::Custom2, 30000.0, 30000.0);
     assert!((framed.zoom - 30000.0 / 2.2).abs() < 1e-6, "the framed scale is the one Look At needs, under the limit: {}", framed.zoom);
-    assert_eq!((set.eye, set.poi, set.zoom), ([1e10, -1e10, 7.0], [1e10, 0.0, 0.0], 1e6), "the set camera is at the limits");
+    assert_eq!(Some(set), set.limited(), "the set camera is within the limits");
+    assert!(set.poi[0] < 1e11 && set.eye[0] < 1e300 && set.zoom < 1e12, "the set camera was brought in: {set:?}");
     s.execute("file.saveAs", json!({"path": path})).unwrap();
 
     let mut s2 = Session::default();
@@ -1116,6 +1117,9 @@ fn look_at_in_a_custom_view_keeps_its_direction_on_a_wide_comp() {
     let framed = cam(&s);
     assert!(framed.eye.iter().any(|x| x.abs() > 1e6), "the eye is far out: {:?}", framed.eye);
     assert!((framed.state().forward() - before).length() < 1e-9, "the view did not turn: {:?}", framed.state().forward());
+    let opts = effectcraft_render::RenderOpts { view: Some(framed.state()), ..Default::default() };
+    let frame = effectcraft_render::Renderer::new(&s.project, &effectcraft_render::NoFootage, opts).comp_frame(cid, effectcraft_time::Tick::ZERO);
+    assert!((0..frame.width).any(|x| (0..frame.height).any(|y| frame.get(x as _, y as _)[3] > 0.0)), "the framed layer is drawn");
     s.execute("file.saveAs", json!({"path": path})).unwrap();
 
     let mut s2 = Session::default();
@@ -1142,6 +1146,32 @@ fn look_at_and_the_camera_tools_keep_a_view_camera_within_the_limits() {
     s.execute("view.lookAtAll", json!({})).unwrap();
     let framed = cam(&s);
     assert_eq!(Some(framed), framed.limited(), "Look At");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A camera past the coordinate limit is brought within it along its own direction: it looks the
+/// same way at the same point, from nearer. Cutting each coordinate on its own would turn it, and
+/// would roll it by its screen-down hint.
+#[test]
+fn a_view_camera_past_the_limits_keeps_its_direction() {
+    use effectcraft_render::three_d::{View3D, ViewCam};
+    let (mut s, cid, dir, _) = comp_with_3d_layer("direction");
+    let (eye, poi) = ([3e12, -1e12, -2e12], [320.0, 180.0, 0.0]);
+    s.execute("view.set3DViewCamera", json!({"view": "custom2", "eye": eye, "poi": poi})).unwrap();
+    let set = s.state.views3d[&cid].cam(View3D::Custom2, 640.0, 360.0);
+    let asked = ViewCam { eye, poi, ..set };
+    assert!((set.state().forward() - asked.state().forward()).length() < 1e-9, "the view did not turn: {:?}", set.eye);
+    assert_eq!(set.poi, poi, "it looks at the same point");
+    assert_eq!(Some(set), set.limited(), "within the limits");
+
+    let rolled = ViewCam { down: [3e12, 1e12, 0.0], ..set }.limited().unwrap();
+    assert!((rolled.down[0] / rolled.down[1] - 3.0).abs() < 1e-9, "not rolled: {:?}", rolled.down);
+    assert_eq!(Some(rolled), rolled.limited(), "within the limits");
+
+    // Opposite ends of the number range: their difference is not a finite number.
+    let widest = ViewCam { eye: [1.7e308, 0.0, 0.0], poi: [-1.7e308, 0.0, 0.0], ..set }.limited().unwrap();
+    assert!(widest.eye[0] > widest.poi[0] && widest.eye.iter().all(|x| x.is_finite()), "{widest:?}");
+    assert_eq!(Some(widest), widest.limited(), "within the limits");
     let _ = std::fs::remove_dir_all(dir);
 }
 
