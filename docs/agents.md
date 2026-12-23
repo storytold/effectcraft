@@ -945,7 +945,8 @@ effectcraft-cli render main.ecproj --comp Main --out main.mov --allow-missing-ef
 
 Runs that save over the project they opened (`--save`, or `--save-as` the same file) take turns, so
 parallel scripts don't lose edits. Each holds an OS lock on `.<name>.lock` next to the project from
-before it reads the file until it exits; the next one says so on stderr, waits, and then edits what
+before it reads the file until it exits. A run through a symbolic link takes the lock next to the file
+the link points to, so it takes turns with runs that open that file by another path; the next one says so on stderr, waits, and then edits what
 the first one saved. A crash releases the lock, and the empty file left behind is harmless. Only these
 CLI runs take the lock: the desktop app, `mcp`, and a `file.save` step in a run without `--save`
 don't. OS locks can also be unreliable over network shares and synced folders. If the lock can't be

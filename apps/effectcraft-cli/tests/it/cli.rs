@@ -255,11 +255,44 @@ fn a_symlinked_project_keeps_its_lock_after_a_save() {
     let link = dir.join("link.ecproj");
     std::os::unix::fs::symlink(&proj, &link).unwrap();
     for name in [r#"{"name":"first"}"#, r#"{"name":"second"}"#] {
-        let held = hold_lock(&dir, "link.ecproj");
+        let held = hold_lock(&dir, "p.ecproj");
         let mut child = start_waiting_run(&["exec", "project.newFolder", name, "--project", link.to_str().unwrap(), "--save"]);
         drop(held);
         assert!(child.wait().unwrap().success(), "{name}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every path that leads to the project takes the project's lock: a run through a link in another
+/// folder, a chain of links or a linked folder waits for a run on the project itself. Two at once
+/// would each save their own edits over the other's.
+#[cfg(unix)]
+#[test]
+fn runs_that_reach_one_project_by_different_paths_take_turns() {
+    let (dir, proj) = lock_test_project("paths");
+    let other = tmp("lock-paths-other");
+    let _ = std::fs::remove_dir_all(&other);
+    std::fs::create_dir_all(&other).unwrap();
+    let link = other.join("link.ecproj");
+    std::os::unix::fs::symlink(&proj, &link).unwrap();
+    let chained = other.join("chained.ecproj");
+    std::os::unix::fs::symlink(&link, &chained).unwrap();
+    let folder = other.join("folder");
+    std::os::unix::fs::symlink(&dir, &folder).unwrap();
+    let in_folder = folder.join("p.ecproj");
+    for (n, path) in [&link, &chained, &in_folder].into_iter().enumerate() {
+        let path = path.to_str().unwrap();
+        let held = hold_lock(&dir, "p.ecproj");
+        let before = std::fs::read(&proj).unwrap();
+        let params = json!({"name": format!("waited-{n}")}).to_string();
+        let mut child = start_waiting_run(&["exec", "project.newFolder", &params, "--project", path, "--save"]);
+        assert_eq!(std::fs::read(&proj).unwrap(), before, "{path} wrote while a run on the project held its lock");
+        drop(held);
+        assert!(child.wait().unwrap().success(), "{path}");
+        assert!(has_folder(&proj, &format!("waited-{n}")), "{path}");
+    }
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the save replaced the link");
+    let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
