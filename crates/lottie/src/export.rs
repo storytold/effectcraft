@@ -337,7 +337,7 @@ impl Doc<'_> {
             }
         }
         o.three_d = Some(i64::from(three));
-        let mut hidden = !l.switches.video || l.switches.guide;
+        let mut hidden = !l.switches.video || l.switches.guide || (comp.any_solo() && l.source.is_av() && !l.switches.solo);
         o.content = LayerContent::Null;
         match &l.source {
             LayerSource::Shape => {

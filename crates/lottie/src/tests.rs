@@ -1105,3 +1105,23 @@ fn dotlottie_export_rejects_an_unrepresentable_entry_name() {
     assert!(matches!(err, LottieError::Invalid(message) if message.contains("dotLottie ZIP")));
     assert_eq!(crate::try_to_dotlottie(&res, "Main").unwrap(), crate::to_dotlottie(&res, "Main"));
 }
+
+/// With a layer soloed, the composition shows only the soloed layers, and so does the export.
+#[test]
+fn layers_that_are_not_soloed_are_exported_hidden() {
+    let (mut p, cid) = setup();
+    for solo in [true, false] {
+        let mut l = solid_layer(&mut p, cid, [1.0, 0.0, 0.0], 200, 120);
+        l.switches.solo = solo;
+        push(&mut p, cid, l);
+    }
+    let hidden = |p: &Project| {
+        let res = export_comp(p, cid, &ExportOptions::default(), &no_read).unwrap();
+        res.json["layers"].as_array().unwrap().iter().filter(|l| l["hd"] == json!(true)).count()
+    };
+    assert_eq!(hidden(&p), 1);
+    for l in p.comp_mut(cid).unwrap().layers.iter_mut() {
+        l.switches.solo = false;
+    }
+    assert_eq!(hidden(&p), 0);
+}
