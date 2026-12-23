@@ -43,6 +43,7 @@ impl Session {
             let levels = self.prefs.general.undo_levels.max(1) as usize;
             let current = self.project.clone();
             self.history.trim(levels, &current);
+            self.state.release_views3d(&self.history, &current);
         }
         // Settings ▸ Roto Brush / Face Tracking: load (or drop) the chosen trained models.
         self.apply_models();
