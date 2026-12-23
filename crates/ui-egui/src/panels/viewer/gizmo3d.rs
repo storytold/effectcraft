@@ -306,6 +306,18 @@ fn plane_angle(plane: &[[f64; 3]; 3], p: [f64; 2]) -> f64 {
     if w > 0.0 { b.atan2(a).to_degrees() } else { f64::NAN }
 }
 
+/// Whether the pointer's step from comp pixel `from` to `to` goes into or through the middle of
+/// the ring of plane `plane`: its inner [`RING_FREE`] share, measured in the ring's own plane
+/// (where its radius is 1), not on screen, where a ring seen at a steep slant runs that close to
+/// the anchor point itself. Not for a step from or to beyond the plane's horizon.
+fn crosses_middle(plane: &[[f64; 3]; 3], from: [f64; 2], to: [f64; 2]) -> bool {
+    let on_plane = |p: [f64; 2]| {
+        let [a, b, w] = plane.map(|r| r[0] * p[0] + r[1] * p[1] + r[2]);
+        (w > 0.0).then(|| Pos2::new((a / w) as f32, (b / w) as f32))
+    };
+    on_plane(from).zip(on_plane(to)).is_some_and(|(p, q)| segment_distance(Pos2::ZERO, [p, q]) < RING_FREE)
+}
+
 /// The segments of the polylines `runs`.
 fn segments(runs: &[Vec<Pos2>]) -> impl Iterator<Item = [Pos2; 2]> + '_ {
     runs.iter().flat_map(|run| run.windows(2)).filter_map(|w| match w {
@@ -434,21 +446,18 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
     let copy = if alt { alt_copies(app, ui, &[l.id.0]).and_then(|c| c.first().copied()) } else { None };
     let layer = copy.map_or(l.id, LayerId);
     Some(match &part.kind {
-        // (the pivot in comp pixels, not screen points, as the Rotation tool keeps it, so zooming
+        // (the pointer in comp pixels, not screen points, as the Rotation tool keeps it, so zooming
         // mid-drag doesn't turn the layer)
-        PartKind::Ring { pivot, plane, free, .. } => {
-            let pivot = map.to_comp(*pivot);
+        PartKind::Ring { plane, .. } => {
             let last = map.to_comp(press);
             Gesture::RotateAxis {
                 layer,
                 axis: part.axis,
-                pivot,
                 last,
                 last_angle: plane_angle(plane, last),
                 turned: 0.0,
                 start: ectx.f(l, tr, rotation, 0.0),
                 plane: *plane,
-                free: (*free / map.zoom.max(1e-6)) as f64,
             }
         }
         PartKind::Scale { dir, .. } => {
@@ -467,12 +476,11 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
 /// where the pointer comes out. A step from or to where no point of the ring's plane in front of
 /// the camera shows adds nothing either ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, at: [f64; 2], shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, pivot, last, last_angle, turned, start, plane, free } = g else { return };
+    let Gesture::RotateAxis { layer, axis, last, last_angle, turned, start, plane } = g else { return };
     let angle = plane_angle(&plane, at);
-    let p = |q: [f64; 2]| Pos2::new(q[0] as f32, q[1] as f32);
-    let middle = f64::from(segment_distance(p(pivot), [p(last), p(at)])) < free;
+    let middle = crosses_middle(&plane, last, at);
     let turned = if middle { turned } else { turned + turn_delta(last_angle, angle) };
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last: at, last_angle: angle, turned, start, plane, free }));
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, last: at, last_angle: angle, turned, start, plane }));
     if middle {
         return;
     }

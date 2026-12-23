@@ -74,8 +74,6 @@ pub(super) enum Gesture {
     RotateAxis {
         layer: LayerId,
         axis: usize,
-        /// The anchor point where it shows, in comp pixels, as for [`Gesture::Rotate`].
-        pivot: [f64; 2],
         /// The pointer on the last frame, in comp pixels, and its angle round the anchor point in
         /// the ring's plane (not a number where no point of the plane in front of the camera
         /// shows there).
@@ -87,9 +85,6 @@ pub(super) enum Gesture {
         /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a comp pixel to
         /// the point of the plane it shows.
         plane: [[f64; 3]; 3],
-        /// Within this many comp pixels of the pivot the turn waits (the ring's middle): a step
-        /// of the pointer into or across it adds nothing.
-        free: f64,
     },
     /// A scale handle of the 3D gizmo: scales axis `axis` (Shift: all three) by 1 + the pointer's
     /// travel along `dir` (its unit direction on screen) / 72 points, never by less than 0.01 (a

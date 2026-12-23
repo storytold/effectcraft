@@ -243,6 +243,33 @@ fn a_ring_seen_at_a_slant_turns_the_layer_as_far_as_the_pointer_goes_along_it() 
     }
 }
 
+/// On a ring seen nearly edge-on the drag along it passes close to the anchor point on screen,
+/// but not through the ring's middle: with X Rotation 80° a drag along the Z ring from its 40° to
+/// its 140° point turns Rotation by all of those 100°.
+#[test]
+fn a_steeply_slanted_ring_keeps_up_where_it_runs_close_to_the_anchor_point() {
+    for view in ["view.3d.front", "view.3d.back"] {
+        let (mut h, solid) = harness("rotate");
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 80.0})).unwrap();
+        run(&mut h, view);
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let (ex, ey) = (centre(&h, &format!("viewer.handle.{solid}.5")) - a, centre(&h, &format!("viewer.handle.{solid}.6")) - a);
+        let q = centre(&h, &format!("viewer.gizmo.{solid}.ring.z")) - a;
+        let det = ex.x * ey.y - ex.y * ey.x;
+        let k = vec2((q.x * ey.y - q.y * ey.x) / det, (ex.x * q.y - ex.y * q.x) / det).length();
+        let along: Vec<Pos2> = (0..=10u8)
+            .map(|i| {
+                let (s, c) = (40.0 + 10.0 * f32::from(i)).to_radians().sin_cos();
+                a + (ex * c + ey * s) * k
+            })
+            .collect();
+        drag_through(&mut h, &along);
+        let [x, y, z] = rotations(&mut h, solid);
+        assert!(x == 80.0 && y == 0.0, "{view}: the Z ring took the press: {x} {y} {z}");
+        assert!((z - 100.0).abs() < 2.0, "{view}: the pointer went 100° along the ring, the layer {z}°");
+    }
+}
+
 /// A child turns with the pointer too under a parent turned half round (its Z axis then points at
 /// the camera) or mirrored: both run its Rotation the other way on screen.
 #[test]
