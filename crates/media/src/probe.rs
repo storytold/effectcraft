@@ -250,7 +250,7 @@ fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: boo
     if crate::MODEL_EXTENSIONS.contains(&ext_of(Path::new(path)).as_str()) {
         return probe_model(path, &bytes, &|_| None);
     }
-    if let Some(fmt) = crate::still_format(path, &bytes) {
+    if let Some(fmt) = crate::still_format(path, &bytes)? {
         // An animated GIF is a movie; one with a single frame is a still.
         if fmt == image::ImageFormat::Gif
             && let Some(f) = crate::gif_anim::probe(path, &bytes)
@@ -700,6 +700,43 @@ mod tests {
     fn rounded(rate: FrameRate, timescale: i64, n: i64) -> Vec<u32> {
         let at = |k: i64| (2 * k * timescale * rate.den + rate.num) / (2 * rate.num);
         (0..n).map(|k| (at(k + 1) - at(k)) as u32).collect()
+    }
+
+    #[test]
+    fn a_dng_preview_is_not_the_camera_image() {
+        use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags};
+
+        // A TIFF-readable RGB thumbnail in the first directory, with a larger raw subimage.
+        let mut preview = IfdBuilder::new()
+            .with(tags::IMAGE_WIDTH, Value::Long(vec![2]))
+            .with(tags::IMAGE_LENGTH, Value::Long(vec![1]))
+            .with(tags::SAMPLES_PER_PIXEL, Value::Short(vec![3]))
+            .with(tags::BITS_PER_SAMPLE, Value::Short(vec![8, 8, 8]))
+            .with(tags::PHOTOMETRIC, Value::Short(vec![2]))
+            .with(tags::COMPRESSION, Value::Short(vec![1]));
+        preview.set_image(ImageData::Strips { rows_per_strip: 1, strips: vec![vec![100; 6]] });
+        let writer = TiffWriter::default();
+        let ordinary = writer.write(std::slice::from_ref(&preview)).unwrap();
+        let mut footage = probe_bytes("ordinary.tiff", ordinary.into()).unwrap();
+        assert_eq!((footage.width, footage.height), (2, 1));
+        preview.set(tags::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+        preview.set(tags::NEW_SUBFILE_TYPE, Value::Long(vec![1]));
+        let mut raw = IfdBuilder::new()
+            .with(tags::IMAGE_WIDTH, Value::Long(vec![4]))
+            .with(tags::IMAGE_LENGTH, Value::Long(vec![2]))
+            .with(tags::PHOTOMETRIC, Value::Short(vec![32803]))
+            .with(tags::BITS_PER_SAMPLE, Value::Short(vec![16]));
+        raw.set_image(ImageData::Strips { rows_per_strip: 2, strips: vec![vec![0; 16]] });
+        preview.add_sub_ifd(raw);
+        let bytes: Arc<[u8]> = writer.write(&[preview]).unwrap().into();
+        for path in ["camera.DNG", "renamed.tif"] {
+            let result = probe_bytes(path, bytes.clone());
+            assert!(matches!(&result, Err(MediaError::Unsupported(why)) if why.contains("DNG")), "{result:?}");
+            let pool = crate::MediaPool::new();
+            pool.add_bytes(path, bytes.clone());
+            footage.path = path.to_owned();
+            assert!(matches!(pool.frame_at(&footage, Tick::ZERO), Err(MediaError::Unsupported(_))));
+        }
     }
 
     /// #2849: a stream's primaries and curve pick its profile; BT.2020 with PQ or HLG is Rec. 2100.

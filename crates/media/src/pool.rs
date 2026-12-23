@@ -2250,12 +2250,13 @@ impl Inner {
         }
         // A hostile OpenEXR header (a data window a billion pixels wide over one tiny chunk) made
         // the decoder allocate gigabytes for a block: refused before any decoder sees it.
-        if crate::still_format(path, &bytes) == Some(image::ImageFormat::OpenExr) && !crate::exr_index::safe_to_decode(&bytes) {
+        let fmt = crate::still_format(path, &bytes)?;
+        if fmt == Some(image::ImageFormat::OpenExr) && !crate::exr_index::safe_to_decode(&bytes) {
             return Err(MediaError::Decode(format!("{path}: an OpenEXR part larger than this reader takes")));
         }
         #[cfg(test)]
         crate::exr_channels::count_decode(false);
-        match crate::probe::load_oriented(&bytes, crate::still_format(path, &bytes)) {
+        match crate::probe::load_oriented(&bytes, fmt) {
             Ok(img) => Ok(dynamic_to_image(&img, op)),
             // Over the size limit: the layered fallback would allocate its planes anyway.
             Err(e @ image::ImageError::Limits(_)) => Err(MediaError::Decode(format!("{path}: {e}"))),

@@ -227,15 +227,24 @@ pub(crate) fn ext_of(path: &std::path::Path) -> String {
 
 /// The `image` crate format of a still: from its signature, else from its extension (Targa has
 /// no signature; a `.hdr` without the Radiance one then fails with the decoder's own error).
-pub(crate) fn still_format(path: &str, bytes: &[u8]) -> Option<image::ImageFormat> {
+pub(crate) fn still_format(path: &str, bytes: &[u8]) -> Result<Option<image::ImageFormat>> {
     if let Ok(fmt) = image::guess_format(bytes) {
-        return Some(fmt);
+        // DNG stores its version in IFD 0 even when that directory holds only a
+        // thumbnail. A TIFF decoder can silently return that preview as the image.
+        if fmt == image::ImageFormat::Tiff
+            && let Ok((tiff, first)) = craft_tiff::classic::Tiff::new(bytes)
+            && let Ok((ifd, _)) = tiff.read_ifd(first, 0)
+            && ifd.get(craft_tiff::tags::DNG_VERSION).is_some()
+        {
+            return Err(MediaError::Unsupported(format!("{path}: DNG raw images are not supported. Convert the image to TIFF or OpenEXR before importing.")));
+        }
+        return Ok(Some(fmt));
     }
-    match ext_of(std::path::Path::new(path)).as_str() {
+    Ok(match ext_of(std::path::Path::new(path)).as_str() {
         "tga" => Some(image::ImageFormat::Tga),
         "hdr" => Some(image::ImageFormat::Hdr),
         _ => None,
-    }
+    })
 }
 
 pub(crate) fn rate_from_fc(r: filmcraft_time::FrameRate) -> effectcraft_time::FrameRate {

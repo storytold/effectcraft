@@ -3288,6 +3288,7 @@ dependencies = [
  "craft-gif",
  "craft-media",
  "craft-media-source",
+ "craft-tiff",
  "craft-time",
  "craft-video",
  "craft-webp",
