@@ -6,9 +6,11 @@ use super::{ok, session};
 
 const LAYERS: &str = r#"
 var c = app.project.items.addComp("C", 100, 100, 1, 4, 25), sound = app.project.items.addComp("Sound", 100, 100, 1, 2, 25);
+sound.layers.addSolid([1, 1, 1], "S", 100, 100, 1).Effects.addProperty("Tone");
+function same(now, then) { if (now !== then) throw new Error("now " + now + ", at the time " + then); return now; }
 var a = c.layers.add(sound), b = c.layers.add(sound), text = c.layers.addText("T"), light = c.layers.addLight("L", [0, 0]);
-function video() { return [a, b, text, light].map(function (l) { return l.active && l.activeAtTime(c.time); }); }
-function audio() { return [a, b, text, light].map(function (l) { return l.audioActive && l.audioActiveAtTime(c.time); }); }
+function video() { return [a, b, text, light].map(function (l) { return same(l.active, l.activeAtTime(c.time)); }); }
+function audio() { return [a, b, text, light].map(function (l) { return same(l.audioActive, l.audioActiveAtTime(c.time)); }); }
 "#;
 
 #[test]
@@ -62,4 +64,35 @@ fn solo_and_the_switches_decide_what_is_active() {
             [true, false, false, false],
         ])
     );
+}
+
+#[test]
+fn a_nested_comp_without_sound_is_not_audio_active() {
+    let o = ok(
+        &mut session(),
+        &format!(
+            r#"{LAYERS} var silent = c.layers.add(app.project.items.addComp("Silent", 100, 100, 1, 2, 25)), before = silent.audioActive;
+            silent.Effects.addProperty("Tone");
+            [before, silent.active, silent.audioActive]"#
+        ),
+    );
+    assert_eq!(o.result, json!([false, true, true]));
+}
+
+#[test]
+fn the_active_camera_is_the_first_one_that_is_active() {
+    let o = ok(
+        &mut session(),
+        &format!(
+            r#"{LAYERS} var none = c.activeCamera, back = c.layers.addCamera("Back", [50, 50]), front = c.layers.addCamera("Front", [50, 50]);
+            function name() {{ return c.activeCamera && c.activeCamera.name; }}
+            var all = [none, name()];
+            text.solo = true; all.push(name());
+            front.outPoint = 1; c.time = 2; all.push(name());
+            back.enabled = false; all.push(name());
+            c.time = 0; all.push(name());
+            all"#
+        ),
+    );
+    assert_eq!(o.result, json!([null, "Front", "Front", "Back", null, "Front"]));
 }

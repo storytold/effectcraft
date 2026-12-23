@@ -1680,8 +1680,8 @@ CompItem.prototype.constructor = CompItem;
   def("activeCamera", function () {
     var ids = this.__info().layers;
     for (const elem of ids) {
-      var l = __get("layer", { comp: this.__id, layer: elem });
-      if (l.kind === "camera" && l.enabled && l.active) return __layer(this.__id, elem);
+      var l = __layer(this.__id, elem);
+      if (l instanceof CameraLayer && l.active) return l;
     }
     return null;
   });

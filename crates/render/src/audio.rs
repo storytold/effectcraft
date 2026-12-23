@@ -90,7 +90,7 @@ fn audio_effect_groups(l: &Layer) -> impl Iterator<Item = (&str, &effectcraft_pr
 }
 
 /// The layer makes sound on its own (Tone).
-fn generates(l: &Layer) -> bool {
+pub fn generates(l: &Layer) -> bool {
     audio_effect_groups(l).any(|(id, _)| audio_fx::generates_audio(id))
 }
 
