@@ -1141,6 +1141,7 @@ composition itself at any zoom.
 The native Effects & Presets panel's options menu includes **Copy Presets Folder Path**. It copies
 the folder the panel scans: `EC_PRESETS_DIR` when set, otherwise `~/Documents/EffectCraft/Presets`
 using `HOME` or `USERPROFILE`. Relative paths are resolved to an absolute path. The folder may
-not exist yet; this action does not create it.
+not exist yet. In that case the status message explains how to create it. Select a property
+and choose **Animation ▸ Save Animation Preset**. Copying the path does not create the folder.
 Over the live UI control channel, `ui.menu.invoke {"id":"effects.copyPresetsFolderPath"}` copies
 the same path and returns `{path}`. The web app reports that it has no local presets folder.

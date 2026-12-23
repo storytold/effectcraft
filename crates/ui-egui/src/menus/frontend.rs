@@ -129,8 +129,17 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             }
             let path = crate::panels::effects_presets::presets_dir().filter(|path| !path.as_os_str().is_empty()).ok_or("No presets folder is configured")?;
             let path = std::path::absolute(path).map_err(|e| format!("Cannot resolve the presets folder path: {e}"))?;
+            // Copying the path never creates the folder. Only suggest creating it if
+            // we know it is missing, not when the filesystem denied the check.
+            let missing = matches!(path.try_exists(), Ok(false));
             let path = path.to_str().ok_or("The presets folder path is not valid UTF-8")?;
             ctx.copy_text(path.to_string());
+            app.ui.status = if missing {
+                crate::i18n::tr("Path copied. Use Animation ▸ Save Animation Preset to create the missing folder.")
+            } else {
+                crate::i18n::tr("Presets folder path copied.")
+            }
+            .to_string();
             json!({"path": path})
         }
         "app.checkForUpdates" | "help.checkForUpdates" => {
