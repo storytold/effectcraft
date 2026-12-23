@@ -49,3 +49,37 @@ fn a_time_between_frames_means_the_marker_on_its_frame() {
         assert_eq!(o.result, json!([3, "second", [2, 2], 4, "third"]), "{markers}");
     }
 }
+
+#[test]
+fn a_change_takes_an_index_and_not_a_comment() {
+    let o = ok(
+        &mut session(),
+        &format!(
+            r#"{MARKERS} var m = layer.marker;
+            m.setValueAtTime(4, new MarkerValue("2")); m.setValueAtTime(6, new MarkerValue("other"));
+            m.setValueAtKey("2", new MarkerValue("changed"));
+            var changed = [m.keyTime(1), m.keyValue(1).comment, m.keyTime(2), m.keyValue(2).comment];
+            m.removeKey("1");
+            [changed, m.numKeys, m.keyValue(1).comment]"#
+        ),
+    );
+    assert_eq!(o.result, json!([[4, "2", 6, "changed"], 1, "changed"]));
+}
+
+#[test]
+fn a_value_that_adds_a_marker_while_it_is_read_replaces_the_right_one() {
+    for change in ["m.setValueAtTime(6, value)", "m.setValueAtKey(2, value)"] {
+        let o = ok(
+            &mut session(),
+            &format!(
+                r#"{MARKERS} var m = mark(layer.marker), value = new MarkerValue("");
+                Object.defineProperty(value, "comment", {{ get: function () {{ m.setValueAtTime(1, new MarkerValue("added")); return "changed"; }} }});
+                {change};
+                var all = [];
+                for (var i = 1; i <= m.numKeys; i++) all.push(m.keyTime(i) + m.keyValue(i).comment);
+                all"#
+            ),
+        );
+        assert_eq!(o.result, json!(["1added", "4beat", "6changed"]), "{change}");
+    }
+}
