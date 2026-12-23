@@ -5,7 +5,7 @@
 
 use effectcraft_keyframe::{ShapePath, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Layer, MaskMode, PropGroup, Uid};
+use effectcraft_project::{Layer, LayerId, MaskMode, PropGroup, Uid};
 use serde_json::{Value, json};
 
 use super::paint::pt;
@@ -402,13 +402,18 @@ fn edit_vertices(s: &mut Session, p: &Value, label: &str, f: impl Fn(&mut ShapeP
 /// when Preserve Constant Vertex Count is on).
 fn edit_vertices_counted(s: &mut Session, p: &Value, label: &str, removes: bool, f: impl Fn(&mut ShapePath, &[usize])) -> Result<Value> {
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    let groups = vertex_groups(s, p)?;
+    let mut groups = vertex_groups(s, p)?;
+    // Filter before editing so the reported vertex count excludes paths on locked layers.
+    let cmd = if removes { "mask.deleteVertices" } else { "mask.moveVertices" };
+    let layers = groups.keys().map(|&(l, _)| LayerId(l)).collect();
+    let editable: std::collections::BTreeSet<_> = super::unlocked(s, cid, layers, cmd)?.into_iter().collect();
+    groups.retain(|(l, _), _| editable.contains(&LayerId(*l)));
     let t = s.time();
     let preserve = removes && s.prefs.general.preserve_constant_vertex_count;
     s.edit(label, merge_p(p), |proj, _| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         for ((l, m), idx) in &groups {
-            let Some(layer) = comp.layer_mut(effectcraft_project::LayerId(*l)) else { continue };
+            let Some(layer) = comp.layer_mut(LayerId(*l)) else { continue };
             let lt = layer.layer_time(t);
             let Some(g) = layer.props.find_group_mut(*m).filter(|g| is_path_group(g)) else { continue };
             let roto = super::paths::is_roto(g);
