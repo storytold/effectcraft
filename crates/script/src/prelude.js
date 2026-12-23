@@ -1244,7 +1244,8 @@ Layer.prototype = {
   get canSetEnabled() { return true; },
   get enabled() { return this.__info().enabled; },
   set enabled(v) { this.__switch("video", v); },
-  get active() { return this.__info().active; },
+  __active: function (t) { return __get("layerActive", { comp: this.__comp, layer: this.__id, time: t }); },
+  get active() { return this.__active().video; },
   get solo() { return this.__info().solo; },
   set solo(v) { this.__switch("solo", v); },
   get locked() { return this.__info().locked; },
@@ -1255,7 +1256,7 @@ Layer.prototype = {
   set audioEnabled(v) { this.__switch("audio", v); },
   get hasVideo() { return this.__info().hasVideo; },
   get hasAudio() { return this.__info().hasAudio; },
-  get audioActive() { var i = this.__info(); return i.hasAudio && i.audioEnabled; },
+  get audioActive() { return this.__active().audio; },
   get nullLayer() { return this.__info().nullLayer; },
   get isNameSet() { return true; },
   get inPoint() { return this.__info().inPoint; },
@@ -1338,7 +1339,8 @@ Layer.prototype = {
     var me = this.index, to = other.index;
     __call("layer.arrange", this.__p({ to: "index", index: me < to ? to : to + 1 }));
   },
-  activeAtTime: function (t) { var i = this.__info(); return i.enabled && t >= i.inPoint && t < i.outPoint; },
+  activeAtTime: function (t) { t = __num(t, "time"); return isFinite(t) && this.__active(t).video; },
+  audioActiveAtTime: function (t) { t = __num(t, "time"); return isFinite(t) && this.__active(t).audio; },
   applyPreset: function (f) { __call("anim.applyPreset", this.__p({ path: __str(f) })); },
 };
 

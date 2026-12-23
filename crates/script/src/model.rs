@@ -40,6 +40,7 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         "project" => Ok(project(s)),
         "item" => item(s, a),
         "layer" => layer(s, a),
+        "layerActive" => layer_active(s, a),
         "node" => node(s, a),
         "child" => child(s, a),
         "value" => value(s, a),
@@ -258,7 +259,6 @@ fn layer(s: &Session, a: &J) -> R {
         "startTime": l.start_time.seconds(),
         "stretch": l.stretch,
         "time": l.layer_time(t).seconds(),
-        "active": l.switches.video && l.is_active_at(t),
         "parent": l.parent.map(|p| p.0),
         "blendingMode": l.blend_mode.label(),
         "trackMatte": l.track_matte.map(|m| json!({"layer": m.layer.0, "kind": format!("{:?}", m.kind)})),
@@ -395,6 +395,18 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
         }
     }
     Ok(o)
+}
+
+/// Whether a layer shows and is heard at `time` (without it: now), by the rules of the renderer
+/// and the audio mixer. Solo does not turn off cameras and lights.
+fn layer_active(s: &Session, a: &J) -> R {
+    let (cid, c, l) = layer_of(s, a)?;
+    let t = f(a, "time").map(Tick::from_seconds_f64).unwrap_or_else(|| s.time_of(cid));
+    let audible = |l: &Layer| effectcraft_render::audio::audible(&s.project, l);
+    let hidden = l.source.is_av() && c.any_solo() && !l.switches.solo;
+    let muted = !l.switches.solo && c.layers.iter().any(|x| x.switches.solo && audible(x));
+    let inside = l.is_active_at(t);
+    Ok(json!({"video": inside && l.switches.video && !hidden, "audio": inside && audible(l) && !muted}))
 }
 
 fn node(s: &Session, a: &J) -> R {
