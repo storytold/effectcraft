@@ -570,7 +570,8 @@ could open (each search-path candidate of every FileTransform however deeply nes
 and doesn't load a config that reaches outside the roots, saying which file. It finds and reads those
 files through its file services only, never from the filesystem directly; when the services refuse
 one, choosing or keeping that config in Project Settings is an error and the settings stay as they
-were. (The OCIO effects'
+were. In the open window the same limits (the agent folders) hold for an agent's requests and for a
+project one opened, until the person opens it again. (The OCIO effects'
 own config and LUT parameters are not covered by this.) The active
 config is, in order: the `OCIO` environment variable (read once by the host into
 `Session::ocio_env`), the project's config, the built-in one. The variable overrides the project's

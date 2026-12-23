@@ -476,9 +476,14 @@ pub fn resolve_stored(st: &mut ProjectSettings, doc: Option<&str>) -> Option<(St
 
 impl crate::Session {
     /// [`Readable`] for this session: the path wasn't refused when the project opened, and the
-    /// session's services can see the file.
+    /// session's services can see the file. A project an agent opened in the window keeps to the
+    /// agent folders, as its footage does, until the person opens it again.
     pub fn ocio_readable(&self) -> impl Fn(&str) -> Result<Option<Config>, Unread> + use<> {
-        let services = self.services.clone();
+        self.ocio_readable_through(self.recovery_services())
+    }
+
+    /// [`Session::ocio_readable`] through `services`.
+    fn ocio_readable_through(&self, services: std::sync::Arc<dyn crate::Services>) -> impl Fn(&str) -> Result<Option<Config>, Unread> + use<> {
         // The refusal is of the project's path: the `OCIO` variable may name the same file.
         let refused = self.ocio_refused.clone().filter(|_| some_path(self.ocio_env.as_deref()).is_none());
         move |p: &str| {
@@ -547,9 +552,10 @@ impl crate::Session {
         self.toast(n.text.clone());
     }
 
-    /// [`seed_new_project`] for this session's environment and settings.
+    /// [`seed_new_project`] for this session's environment and settings. The limits of a project
+    /// an agent opened end with it: they don't reach the person's next one.
     pub fn seed_new_project_color(&self, st: &mut ProjectSettings) -> Vec<Notice> {
-        let readable = self.ocio_readable();
+        let readable = self.ocio_readable_through(self.selected_services());
         let ctx = Ctx { env: self.ocio_env.as_deref(), studio: Some(&self.prefs.project.default_ocio_config), readable: &readable };
         seed_new_project(ctx, st)
     }

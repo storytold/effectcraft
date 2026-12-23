@@ -531,6 +531,55 @@ fn a_confined_session_does_not_load_a_config_whose_luts_are_outside_its_folders(
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// In the open window an agent's request, and the project it opened, read OCIO configs and their
+/// LUTs inside the agent folders only. The person's own projects read any.
+#[test]
+fn an_agents_project_in_the_window_reads_configs_inside_its_folders_only() {
+    let d = tmp("agent-window");
+    let (root, outside) = (d.join("root"), d.join("outside"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let lut = outside.join("grade.spi1d");
+    std::fs::write(&lut, "Version 1\nFrom 0.0 1.0\nLength 2\nComponents 1\n{\n0.0\n1.0\n}\n").unwrap();
+    let reaches_out = root.join("reaches-out.ocio");
+    let look = format!(
+        "  - !<Look>\n    name: Graded\n    process_space: Studio Working\n    transform: !<FileTransform> {{src: \"{}\"}}\n",
+        lut.to_string_lossy().replace('\\', "/")
+    );
+    std::fs::write(&reaches_out, config_text(ColorSpace::AcesCg, true) + &look).unwrap();
+    let out_cfg = write_config(&outside, "studio.ocio", ColorSpace::Aces2065);
+    let save = |config: &str, name: &str| {
+        let mut s = session();
+        s.execute("file.projectSettings", json!({"ocioConfig": config})).unwrap();
+        let path = root.join(name).to_string_lossy().into_owned();
+        s.execute("file.saveAs", json!({"path": path})).unwrap();
+        path
+    };
+    let projects = [save(&reaches_out.to_string_lossy(), "lut.ecproj"), save(&out_cfg, "config.ecproj")];
+    let folder = root.clone();
+    let agent = crate::FootageWrap { source: std::sync::Arc::new(|f| f), recovery: std::sync::Arc::new(move |_| std::sync::Arc::new(Rooted(folder.clone()))) };
+    let mut s = Session::default();
+    s.prefs.project.default_ocio_config = out_cfg;
+    for path in &projects {
+        s.agent_footage = Some(agent.clone());
+        let r = s.execute("file.open", json!({"path": path})).unwrap();
+        assert_eq!(r["ocio"]["loaded"], false, "the agent's request: {r}");
+        let before = s.project.settings.clone();
+        assert!(s.execute("file.projectSettings", json!({"ocioConfig": null})).is_ok());
+        let _ = s.execute("file.projectSettings", json!({"ocioConfig": reaches_out.to_string_lossy()})).unwrap_err();
+        assert!(s.undo());
+        assert_eq!(s.project.settings, before);
+        s.agent_footage = None;
+        assert_eq!(s.ocio_status()["loaded"], false, "the agent's project after its request");
+        // The person's next projects.
+        s.execute("file.newProject", json!({})).unwrap();
+        assert_eq!(s.project.settings.working_space, Some(ColorSpace::Aces2065), "the person's default config is read");
+        let r = s.execute("file.open", json!({"path": path})).unwrap();
+        assert_eq!(r["ocio"]["loaded"], true, "opened by the person: {r}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A confined session's file service, in memory: every file it holds is inside its folder, and
 /// it refuses to read the ones in `denied`.
 struct Served {
