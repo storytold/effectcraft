@@ -1160,6 +1160,12 @@ MarkerProperty.prototype = {
     return l[i - 1];
   },
   keyTime: function (i) { return this.__at(i).time; },
+  // A time to put a marker at.
+  __time: function (t) {
+    t = __num(t, "time");
+    if (!isFinite(t)) throw __err("time must be a finite number");
+    return Math.max(0, t);
+  },
   // The 1-based index of the marker on the frame at `t`, 0 for none.
   __indexAt: function (t) {
     var l = __get("markers", this.__p({ time: t }));
@@ -1172,7 +1178,7 @@ MarkerProperty.prototype = {
     return i ? this.keyValue(i) : null;
   },
   addKey: function (t) {
-    t = Math.max(0, __num(t, "time"));
+    t = this.__time(t);
     if (!this.__indexAt(t)) this.setValueAtTime(t, new MarkerValue(""));
     return this.__indexAt(t);
   },
@@ -1193,7 +1199,7 @@ MarkerProperty.prototype = {
     return best;
   },
   setValueAtTime: function (t, mv) {
-    t = Math.max(0, __num(t, "time"));
+    t = this.__time(t);
     var p = this.__fields(t, mv);
     this.__write(p, this.__indexAt(t));
   },
@@ -1201,10 +1207,10 @@ MarkerProperty.prototype = {
     if (!(mv instanceof MarkerValue)) throw __err("value must be a MarkerValue");
     var p = this.__p({ time: t, duration: mv.duration || 0, comment: mv.comment, chapter: mv.chapter, url: mv.url, frameTarget: mv.frameTarget, protected: !!mv.protectedRegion, label: mv.label || 0 });
     p.cuePoint = (mv.cuePointName || mv.__params.length) ? { name: mv.cuePointName, navigation: !mv.eventCuePoint, params: mv.__params } : null;
-    return p;
+    return JSON.parse(JSON.stringify(p));
   },
   // `at`: the 1-based index of the marker to replace, 0 to add one. Look it up after `__fields`: a
-  // getter of the script's can change the list.
+  // getter or `toJSON()` of the script's can change the list.
   __write: function (p, at) {
     if (at) p.index = at - 1;
     else p["new"] = true;

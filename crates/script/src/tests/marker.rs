@@ -68,18 +68,28 @@ fn a_change_takes_an_index_and_not_a_comment() {
 
 #[test]
 fn a_value_that_adds_a_marker_while_it_is_read_replaces_the_right_one() {
-    for change in ["m.setValueAtTime(6, value)", "m.setValueAtKey(2, value)"] {
+    let traps = ["Object.defineProperty(value, 'comment', { get: changed });", "value.comment = { toJSON: changed };"];
+    for (change, trap) in ["m.setValueAtTime(6, value)", "m.setValueAtKey(2, value)"].into_iter().flat_map(|c| traps.map(|t| (c, t))) {
         let o = ok(
             &mut session(),
             &format!(
                 r#"{MARKERS} var m = mark(layer.marker), value = new MarkerValue("");
-                Object.defineProperty(value, "comment", {{ get: function () {{ m.setValueAtTime(1, new MarkerValue("added")); return "changed"; }} }});
+                function changed() {{ m.setValueAtTime(1, new MarkerValue("added")); return "changed"; }}
+                {trap}
                 {change};
                 var all = [];
                 for (var i = 1; i <= m.numKeys; i++) all.push(m.keyTime(i) + m.keyValue(i).comment);
                 all"#
             ),
         );
-        assert_eq!(o.result, json!(["1added", "4beat", "6changed"]), "{change}");
+        assert_eq!(o.result, json!(["1added", "4beat", "6changed"]), "{change} {trap}");
+    }
+}
+
+#[test]
+fn a_marker_needs_a_finite_time() {
+    for change in ["m.addKey(Infinity)", "m.addKey(-Infinity)", "m.setValueAtTime(Infinity, new MarkerValue('x'))"] {
+        let o = ok(&mut session(), &format!("{MARKERS} var m = mark(layer.marker), e = ''; try {{ {change}; }} catch (x) {{ e = x.message; }} [e, m.numKeys]"));
+        assert_eq!(o.result, json!(["time must be a finite number", 2]), "{change}");
     }
 }
