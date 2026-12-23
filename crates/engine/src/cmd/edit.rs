@@ -140,7 +140,7 @@ fn relink_copies(comp: &mut Comp, map: &[(LayerId, LayerId)]) {
 pub(crate) fn reid(layer: &mut Layer, next: &mut u64) {
     layer.id = LayerId(*next);
     *next += 1;
-    layer.props.reassign_uids(next);
+    super::project_items::reassign_layer_properties(layer, next, false);
     *next += 1;
 }
 
