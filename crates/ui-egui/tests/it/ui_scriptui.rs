@@ -627,3 +627,56 @@ fn script_dialog_backdrop_notifies_without_forcing_a_close() {
     assert_eq!(layer_names(&h), ["Outside 2"]);
     assert!(h.state().session.script_ui.window(win).is_none());
 }
+
+#[test]
+fn script_dialog_backdrop_uses_the_frontmost_window() {
+    let mut h = harness();
+    let open = |h: &mut Harness<'_, EffectcraftApp>, name: &str| {
+        let code = format!(
+            r#"
+          var d = new Window("dialog", "{name}");
+          d.add("statictext", undefined, "Click outside");
+          d.onDeactivate = function () {{ this.close(2); }};
+          d.show();
+          app.project.activeItem.layers.addNull().name = "{name}";
+        "#
+        );
+        let r = h.state_mut().session.execute("script.run", json!({"code":code,"name":format!("{name}.jsx")})).unwrap();
+        assert_eq!(r["waiting"], true, "{r}");
+        h.run_steps(3);
+    };
+    open(&mut h, "First");
+    let first = h.state().session.script_ui.windows.iter().find(|w| w.modal).unwrap().id;
+    let center = rect(&h, &format!("scriptui.{first}")).center();
+    let layer = h.ctx.layer_id_at(center).unwrap();
+    open(&mut h, "Second");
+    h.ctx.move_to_top(layer);
+    h.run_steps(3);
+    assert_eq!(h.ctx.layer_id_at(center), Some(layer));
+    click_at(&mut h, pos2(80.0, 200.0));
+    assert_eq!(layer_names(&h), ["First"]);
+}
+
+#[test]
+fn script_dialog_backdrop_commits_text_before_deactivation() {
+    let mut h = harness();
+    let code = r#"
+      var d = new Window("dialog", "Quick Search");
+      var field = d.add("edittext", undefined, "", {name:"term"});
+      field.characters = 15;
+      var committed = "";
+      field.onChange = function () { committed = this.text; };
+      d.onDeactivate = function () { this.close(2); };
+      d.show();
+      app.project.activeItem.layers.addNull().name = "Value " + committed;
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code":code,"name":"search.jsx"})).unwrap();
+    assert_eq!(r["waiting"], true, "{r}");
+    h.run_steps(3);
+    let win = h.state().session.script_ui.windows.iter().find(|w| w.modal).unwrap().id;
+    click(&mut h, &format!("scriptui.{win}.term"));
+    h.event(Event::Text("Blue".into()));
+    h.run_steps(2);
+    click_at(&mut h, pos2(80.0, 200.0));
+    assert_eq!(layer_names(&h), ["Value Blue"]);
+}
