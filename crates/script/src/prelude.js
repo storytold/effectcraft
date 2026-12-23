@@ -138,13 +138,16 @@ __justKey[ParagraphJustification.FULL_JUSTIFY_LASTLINE_FULL] = "justifyAll";
 
 // Assigned, not declared: a script can then have its own `const` with the name.
 __ecGlobal.generateRandomNumber = function () { return Math.random(); };
-__ecGlobal.getEnumAsString = function (value) {
-  for (const e of __enum.all) {
-    var key = typeof value === "number" && __enumKey(e, value);
-    if (key) return e.__name + "." + key;
-  }
-  throw __err("getEnumAsString: " + value + " is not an enum value");
-};
+// The list and lookup are passed in, so a script's own function of the same name does not replace them.
+(function (all, keyOf) {
+  __ecGlobal.getEnumAsString = function (value) {
+    for (const e of all) {
+      var key = typeof value === "number" && keyOf(e, value);
+      if (key) return e.__name + "." + key;
+    }
+    throw __err("getEnumAsString: " + value + " is not an enum value");
+  };
+})(__enum.all, __enumKey);
 function writeLn(s) { __print(__str(s)); }
 function write(s) { __print(__str(s)); }
 function alert(s) { __print(__str(s)); }

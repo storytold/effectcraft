@@ -34,4 +34,6 @@ fn generate_random_number_is_from_0_to_1() {
 fn a_script_can_have_its_own_functions_of_these_names() {
     let code = "const generateRandomNumber = () => 4, getEnumAsString = () => 'mine'; [generateRandomNumber(), getEnumAsString()]";
     assert_eq!(ok(&mut session(), code).result, json!([4, "mine"]));
+    let code = "function __enum() {} function __enumKey() {} getEnumAsString(BlendingMode.NORMAL)";
+    assert_eq!(ok(&mut session(), code).result, json!("BlendingMode.NORMAL"));
 }
