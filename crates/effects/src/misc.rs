@@ -354,21 +354,30 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
         });
     };
+    let sigma = soft / 2.0;
+    // Small sigmas use the sampled kernel, like Gaussian Blur (#1939).
+    let small = effectcraft_raster::gaussian_is_exact(sigma, sigma);
     let mut sh = if soft > 0.0 && !holds_blur {
         // Only the fraction of the move is sampled (into one more column and row); the blur
         // moves the rest.
         let (ix, iy) = (dx.floor(), dy.floor());
-        let mut near = Image::new(src.width.saturating_add(1), src.height.saturating_add(1));
-        shadow(&mut near, (dx - ix, dy - iy));
-        gaussian_blur_unbounded_at(&near, soft / 2.0, soft / 2.0, [ix as i64, iy as i64], src.width, src.height)
+        // The few pixels a small blur reaches are added around the shadow.
+        let reach = if small { (sigma * 3.0).ceil() } else { 0.0 };
+        let more = 2 * reach as u32 + 1;
+        let mut near = Image::new(src.width.saturating_add(more), src.height.saturating_add(more));
+        shadow(&mut near, (dx - ix + reach, dy - iy + reach));
+        if small {
+            let near = effectcraft_raster::gaussian_blur_exact(&near, sigma, sigma, false);
+            near.crop((reach - ix) as i64, (reach - iy) as i64, src.width, src.height)
+        } else {
+            gaussian_blur_unbounded_at(&near, sigma, sigma, [ix as i64, iy as i64], src.width, src.height)
+        }
     } else {
         let mut sh = Image::new(src.width, src.height);
         shadow(&mut sh, (dx, dy));
-        let sigma = soft / 2.0;
         if soft <= 0.0 {
             sh
-        } else if effectcraft_raster::gaussian_is_exact(sigma, sigma) {
-            // Small sigmas use the sampled kernel, like Gaussian Blur (#1939).
+        } else if small {
             effectcraft_raster::gaussian_blur_exact(&sh, sigma, sigma, false)
         } else {
             gaussian_blur(&sh, sigma, sigma, false)
@@ -1165,6 +1174,28 @@ mod tests {
             let at = |v: f64, half: u32| (v + f64::from(half)) as i64;
             let got = f64::from(out.img.get(at(out.offset[0], w / 2), at(out.offset[1], h / 2))[3]);
             assert!((0.85..1.02).contains(&(got / want)), "softness {softness}: centre alpha {got}, Gaussian {want}");
+        }
+    }
+
+    /// A small Softness blurs the same whether or not the layer leaves room for a margin.
+    #[test]
+    fn drop_shadow_keeps_a_small_blur_past_a_cut_margin() {
+        let near_dot = |width: u32, softness: f64, distance: f64| {
+            let mut layer = effectcraft_raster::Image::new(width, 21);
+            layer.set(width / 2, 10, [1.0; 4]);
+            let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(distance)), ("shadowOnly", Value::Bool(true))];
+            let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
+            let (x, y) = (i64::from(width / 2) + out.offset[0] as i64, 10 + out.offset[1] as i64);
+            (-6..=6).flat_map(|dy| (-6..=6).map(move |dx| (dx, dy))).map(|(dx, dy)| out.img.get(x + dx, y + dy)[3]).collect::<Vec<f32>>()
+        };
+        for (softness, distance) in [(0.8, 0.0), (1.1, 2.5), (4.0, 3.0)] {
+            let room = near_dot(41, softness, distance);
+            let cut = near_dot(effectcraft_raster::MAX_PADDED_SIDE, softness, distance);
+            let peak = |alpha: &[f32]| alpha.iter().copied().fold(0.0, f32::max);
+            let (soft, hard) = (peak(&room), peak(&near_dot(41, 0.0, distance)));
+            assert!(soft > 0.0 && soft < hard, "softness {softness}, distance {distance}: peak {soft}, {hard} without it");
+            let off = room.iter().zip(&cut).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 1e-5, "softness {softness}, distance {distance}: off by {off}");
         }
     }
 

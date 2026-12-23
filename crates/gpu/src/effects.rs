@@ -351,8 +351,8 @@ pub(crate) fn f4(v: [f64; 4]) -> [f32; 4] {
     v.map(|x| x as f32)
 }
 
-/// Small Gaussian Blur uses the sampled kernel from raster::blur::gauss_pass (#1939).
-/// Normalize in f64 before packing the uniform. Other effects intentionally use box passes.
+/// The sampled kernel from raster::blur::gauss_pass, for small sigmas in Gaussian Blur (#1939), Channel
+/// Blur and Drop Shadow. Normalize in f64 before packing the uniform. Other effects use box passes.
 pub(crate) fn sampled_gaussian(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> Option<GpuImage> {
     let mut cur = img.clone();
     for (horizontal, sigma) in [(true, sx), (false, sy)] {
