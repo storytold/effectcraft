@@ -313,6 +313,13 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     Some(to) => to,
                     None => exposed[li][pi],
                 };
+                if path == "timeRemap" {
+                    if !matches!(src.value, KV::Scalar(_)) || src.keys.iter().any(|k| !matches!(k.value, KV::Scalar(_))) {
+                        skipped.push(path.clone());
+                        continue;
+                    }
+                    super::layer_time::ensure_remap_for_preset(l, &mut Ids(&mut next));
+                }
                 // An exposed Gamma is converted to the scale of the Cineon Converters it drives.
                 // One with an enabled expression is skipped: expressions are applied as saved.
                 let rescaled;
