@@ -143,6 +143,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .collect::<Result<_>>()?;
     let layer_spec = preset.get("layer").cloned();
     let (cid, ids) = layers_p(s, p)?;
+    let ids = super::unlocked(s, cid, ids, C)?;
     if ids.is_empty() {
         return Err(bad(C, "select a layer"));
     }

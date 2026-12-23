@@ -195,6 +195,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let animators = preset_animators(&doc)?;
     let (cid, ids) = layers_p(s, p)?;
+    let ids = super::unlocked(s, cid, ids, "anim.applyPreset")?;
     if ids.is_empty() {
         return Err(bad("anim.applyPreset", "select a layer"));
     }
