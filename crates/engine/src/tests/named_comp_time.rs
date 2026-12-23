@@ -5,7 +5,7 @@ use effectcraft_keyframe::Value as KV;
 use effectcraft_project::{ItemId, LayerId, Property};
 use serde_json::{Value, json};
 
-use crate::Session;
+use crate::{Session, VertexRef};
 
 const GROUP: &str = "contents/group/contents";
 
@@ -246,11 +246,16 @@ fn a_first_vertex_is_set_in_the_composition_the_command_names() {
     triangle.in_tangents.pop();
     triangle.out_tangents.pop();
     a.animate(solid, "masks/mask/path", json!(KV::Path(rect.clone())), json!(KV::Path(triangle)));
+    a.run("mask.selectVertices", json!({"vertices": [{"layer": solid, "mask": mask, "index": 1}]}));
     a.run("comp.new", json!({"name": "B", "duration": 9}));
     a.run("time.set", json!({"time": 5}));
     a.run("path.setFirstVertex", json!({"comp": comp, "layer": solid, "mask": mask, "index": 3}));
+    assert!(a.s.state.selected_vertices.is_empty(), "nothing is selected in the active composition");
     let KV::Path(path) = &a.prop(solid, "masks/mask/path").keys[0].value else { panic!("no path") };
     let mut expected = rect.vertices;
     expected.rotate_left(3);
     assert_eq!(path.vertices, expected);
+    // As in the active composition, the new first vertex is the selected one. Vertex 1 is another corner now.
+    a.run("comp.open", json!({"comp": comp}));
+    assert_eq!(a.s.state.selected_vertices, [VertexRef { layer: LayerId(solid), mask, index: 0 }]);
 }

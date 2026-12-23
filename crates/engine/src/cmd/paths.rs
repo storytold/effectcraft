@@ -505,9 +505,9 @@ fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.out_tangents.rotate_left(k.min(n));
             }
         });
-        if st.active_comp == Some(cid) {
-            st.selected_vertices = vec![VertexRef { index: 0, ..v }];
-        }
+        // The corners have other numbers now. The new first one is selected, in the composition it's in.
+        let selected = if st.active_comp == Some(cid) { &mut st.selected_vertices } else { &mut st.comp_selections.entry(cid).or_default().vertices };
+        *selected = vec![VertexRef { index: 0, ..v }];
         Ok(())
     })?;
     Ok(json!({"first": v.index}))
