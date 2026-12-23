@@ -136,6 +136,29 @@ impl ParentFix {
                 let q = m.apply(effectcraft_geom::vec2(c[0], c[1]));
                 KV::Vec3([q.x, q.y, c[2]])
             });
+            for key in &mut pr.keys {
+                for tangent in [&mut key.spatial_in, &mut key.spatial_out] {
+                    let direction = m.apply_vec(effectcraft_geom::vec2(tangent[0], tangent[1]));
+                    tangent[0] = direction.x;
+                    tangent[1] = direction.y;
+                }
+            }
+            if let Some(first) = pr.keys.first().filter(|_| pr.spatial) {
+                let z = first.value.as_vec3()[2];
+                // In the plane a rotation or uniform scale changes every path length by the
+                // same factor. The stored spatial speed is measured in those parent-space units.
+                let planar = pr.keys.iter().all(|key| key.value.as_vec3()[2] == z && key.spatial_in[2] == 0.0 && key.spatial_out[2] == 0.0);
+                if let Some(factor) = uniform_scale_2d(m)
+                    .filter(|_| planar)
+                    .filter(|factor| pr.keys.iter().flat_map(|key| key.in_ease.iter().chain(&key.out_ease)).all(|ease| (ease.speed * *factor).is_finite()))
+                {
+                    for key in &mut pr.keys {
+                        for ease in key.in_ease.iter_mut().chain(&mut key.out_ease) {
+                            ease.speed *= factor;
+                        }
+                    }
+                }
+            }
         }
         let (dr, k) = (self.rotation, self.scale);
         if let Some(pr) = tr.get_mut("rotation") {
@@ -148,6 +171,19 @@ impl ParentFix {
             });
         }
     }
+}
+
+/// Magnitude of the linear part of a 2D transform that scales distances equally.
+fn uniform_scale_2d(m: effectcraft_geom::Mat3) -> Option<f64> {
+    use effectcraft_geom::vec2;
+    let x = m.apply_vec(vec2(1.0, 0.0));
+    let scale = x.x.hypot(x.y);
+    if !scale.is_finite() || scale == 0.0 {
+        return None;
+    }
+    let x = x / scale;
+    let y = m.apply_vec(vec2(0.0, 1.0)) / scale;
+    ((y.dot(y) - 1.0).abs() <= 1e-9 && x.dot(y).abs() <= 1e-9).then_some(scale)
 }
 
 /// The rotation and signed scale factor of a uniform parent transform's linear part (negative for a

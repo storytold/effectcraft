@@ -1468,6 +1468,47 @@ fn deleting_a_parent_keeps_its_children_in_place() {
 }
 
 #[test]
+fn reparenting_preserves_a_curved_eased_2d_motion_path() {
+    let mut s = comp_640x360();
+    let child = solid(&mut s, "#00ff00");
+    let parent = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let position = "transform/position";
+    super::timeline::animate(&mut s, child, position, &[(0.0, json!([180.0, 160.0])), (1.0, json!([380.0, 150.0]))]);
+    s.execute("keys.setSpatialTangents", json!({"layer": child, "path": position, "time": 0.0, "out": [75.0, -95.0], "break": true})).unwrap();
+    s.execute("keys.setSpatialTangents", json!({"layer": child, "path": position, "time": 1.0, "in": [-60.0, -30.0], "break": true})).unwrap();
+    s.execute("keys.setEase", json!({"layer": child, "path": position, "time": 0.0, "side": "out", "speed": 110.0, "influence": 40.0})).unwrap();
+    s.execute("keys.setEase", json!({"layer": child, "path": position, "time": 1.0, "side": "in", "speed": 45.0, "influence": 30.0})).unwrap();
+    s.execute("prop.set", json!({"layer": parent, "path": position, "value": [420.0, 120.0]})).unwrap();
+    s.execute("prop.set", json!({"layer": parent, "path": "transform/rotation", "value": 30.0})).unwrap();
+    s.execute("prop.set", json!({"layer": parent, "path": "transform/scale", "value": [50.0, 50.0]})).unwrap();
+
+    let sample = |s: &Session| {
+        let cid = s.active_comp_id().unwrap();
+        let comp = s.active_comp().unwrap();
+        let layer = comp.layer(LayerId(child)).unwrap();
+        [0.0, 0.15, 0.35, 0.5, 0.75, 1.0].map(|time| {
+            let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, Tick::from_seconds_f64(time));
+            ctx.layer_to_comp(layer).0.apply(effectcraft_geom::vec2(100.0, 50.0))
+        })
+    };
+    let before = sample(&s);
+    let assert_path = |s: &Session| {
+        for (i, (want, actual)) in before.into_iter().zip(sample(s)).enumerate() {
+            assert!((want - actual).length() < 1e-5, "sample {i}: {actual:?} differs from {want:?}");
+        }
+    };
+
+    s.execute("layer.setParent", json!({"layers": [child], "parent": parent})).unwrap();
+    assert_path(&s);
+    s.execute("layer.setParent", json!({"layers": [child], "parent": null})).unwrap();
+    assert_path(&s);
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.clear", json!({"layers": [parent]})).unwrap();
+    assert!(layer(&s, child).parent.is_none());
+    assert_path(&s);
+}
+
+#[test]
 fn bring_forward_and_send_backward_move_each_layer_one_step() {
     let mut s = comp_640x360();
     let ids: Vec<u64> = (0..4).map(|_| solid(&mut s, "#ffffff")).collect();
