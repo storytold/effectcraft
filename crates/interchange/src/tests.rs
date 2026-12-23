@@ -519,6 +519,35 @@ fn edl_drop_frame_media_left_on_timecode_is_named() {
     assert_eq!(notes, ["EDL source timecodes stay media time for c.mov: the file is missing or has no start timecode"], "{:?}", r.warnings);
 }
 
+/// In a composition with non-square pixels a pre-rendered movie has the composition's pixels, and a
+/// solid of its size fills the frame only when its pixels have the same shape.
+#[test]
+fn a_comp_with_non_square_pixels_exports_its_movies_and_solids_in_shape() {
+    let (mut p, cid) = ae_project();
+    p.comp_mut(cid).unwrap().pixel_aspect = 2.0;
+    let mut solid = |pixel_aspect| {
+        let kind = ItemKind::Solid(effectcraft_project::Solid { color: [1.0, 0.0, 0.0], width: W, height: H, pixel_aspect });
+        let item = p.add_item("Solid", effectcraft_color::Label::Red, None, kind);
+        let c = p.comp(cid).unwrap().clone();
+        let l = effectcraft_project::build::layer(&mut p, &c, "Solid", LayerSource::Solid { item }, (W, H), None);
+        let id = l.id;
+        p.comp_mut(cid).unwrap().layers.push(l);
+        id
+    };
+    let (square, wide) = (solid(1.0), solid(2.0));
+    let opts = ExportOptions::default();
+    assert!(prerender_reason(&p, cid, square, &opts).is_some(), "it fills half the frame");
+    assert_eq!(prerender_reason(&p, cid, wide, &opts), None);
+
+    let title = layer(p.comp(cid).unwrap(), "Title").id;
+    let movie = Prerendered { path: "/media/title.mov".into(), width: W, height: H, frame_rate: FrameRate::new(25, 1), duration: t(2.0) };
+    let out = export(&p, cid, &opts, &HashMap::from([((cid, title), movie)])).unwrap();
+    let xml = String::from_utf8(out.bytes).unwrap();
+    let file = &xml[xml.find("title.mov</pathurl>").expect("the movie")..];
+    let shape = file.split("<pixelaspectratio>").nth(1).unwrap().split('<').next();
+    assert_eq!(shape, Some("custom"), "the format's word for pixels that are not square");
+}
+
 #[test]
 fn rejects_unknown_documents() {
     let mut p = Project::default();
