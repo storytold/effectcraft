@@ -94,10 +94,21 @@ fn gaussian_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
         2 => (0.0, 1.0),
         _ => (1.0, 1.0),
     };
-    if !ctx.adjustment {
-        b.pad((s * 3.0).ceil() as u32);
-    }
     let (sx, sy) = (s * kx, s * ky);
+    if !ctx.adjustment {
+        let pad = (s * 3.0).ceil() as u32;
+        let (w, h) = (b.img.width, b.img.height);
+        let kept = b.img.effective_pad(crate::pad_within_budget(w, h, pad));
+        if kept < pad && !effectcraft_raster::gaussian_is_exact(sx, sy) {
+            // Crop only the final halo. Intermediate box passes spread pixels
+            // outside this window that subsequent passes bring back in.
+            b.img = effectcraft_raster::gaussian_blur_unbounded_at(&b.img, sx, sy, [i64::from(kept); 2], w + 2 * kept, h + 2 * kept);
+            b.offset[0] += f64::from(kept);
+            b.offset[1] += f64::from(kept);
+            return b;
+        }
+        b.pad(pad);
+    }
     // Small sigmas use the sampled kernel, like Gaussian Blur (#1939).
     b.img = if effectcraft_raster::gaussian_is_exact(sx, sy) {
         effectcraft_raster::gaussian_blur_exact(&b.img, sx, sy, ctx.adjustment)
@@ -174,6 +185,22 @@ mod tests {
         assert!((total - 1.0).abs() < 1e-3, "{total}");
         let c = out.img.width / 2;
         assert!(out.img.get(c as i64, c as i64)[3] < 0.5);
+    }
+
+    #[test]
+    fn gaussian_legacy_crops_only_after_all_passes() {
+        // A maximum-width strip leaves no vertical padding either. Its centre
+        // must match the same vertical blur with space for the whole halo.
+        let blur = |width: u32| {
+            let mut img = Image::new(width, 1);
+            img.set(width / 2, 0, [1.0; 4]);
+            let params = [("blurriness", num(12.0)), ("blurDimensions", Value::Enum(2))];
+            let out = run_fx("ec.obsolete.gaussianlegacy", &params, img, 0.0, EffectEnv::default());
+            out.img.get(i64::from(out.img.width / 2), i64::from(out.img.height / 2))[3]
+        };
+        let reference = blur(3);
+        assert!(reference > 0.0);
+        assert!((blur(effectcraft_raster::MAX_PADDED_SIDE) - reference).abs() < 1e-5);
     }
 
     #[test]
