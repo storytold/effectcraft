@@ -908,3 +908,17 @@ fn reopening_a_project_restores_layer_times_and_current_time() {
     assert_eq!(s3.time(), c.frame_rate.snap_nearest(c.duration - c.frame_duration()));
     assert_eq!(s3.state.times.get(&b).copied(), Some(Tick::ZERO));
 }
+
+#[test]
+fn the_current_time_stays_inside_a_composition_that_gets_shorter() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"duration": 10.0})).unwrap();
+    let at_the_last_frame = |s: &Session| s.time() == s.active_comp().unwrap().last_frame_time();
+    s.execute("time.set", json!({"time": 8.0})).unwrap();
+    s.execute("comp.settings", json!({"duration": 2.0})).unwrap();
+    assert!(at_the_last_frame(&s), "a shorter duration set: {} s", s.time().seconds());
+    s.execute("comp.settings", json!({"duration": 20.0})).unwrap();
+    s.execute("time.set", json!({"time": 15.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(at_the_last_frame(&s), "a longer duration undone: {} s", s.time().seconds());
+}

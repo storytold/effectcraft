@@ -359,10 +359,11 @@ impl Session {
         let changed = !frames.is_empty();
         if changed {
             write_frames(Arc::make_mut(&mut self.project), job, &frames);
-            if self.state.active_comp == Some(job.comp)
+            let comp = job.comp;
+            if self.state.active_comp == Some(comp)
                 && let Some(last) = frames.last()
             {
-                self.state.times.insert(job.comp, last.comp_time);
+                self.set_time_of(comp, last.comp_time);
             }
             self.bump();
         }
@@ -598,6 +599,21 @@ mod tests {
         let l = s.active_comp().unwrap().layer(clip).unwrap();
         let keys = l.trackers().next().unwrap().0.track_points().next().unwrap().get("featureCenter").unwrap().keys.len();
         assert_eq!(keys, 2, "the frame added as the job finished was dropped");
+    }
+
+    /// The composition can get shorter while the analysis runs.
+    #[test]
+    fn a_track_past_the_end_leaves_the_current_time_inside() {
+        use crate::tests::track::{H, W, frame_time, setup};
+        let (mut s, clip, _) = setup(|_| Image::new(W, H));
+        s.execute("track.motion", serde_json::json!({})).unwrap();
+        let tracker = s.active_comp().unwrap().layer(clip).unwrap().trackers().next().unwrap().0.uid;
+        let job = TrackJob::new(s.active_comp_id().unwrap(), clip, TrackInfo { tracker, direction: Direction::Forward });
+        lock(&job.shared.out).push(FrameResult { comp_time: frame_time(20), layer_time: frame_time(20), points: vec![] });
+        s.track_job = Some(job);
+        s.execute("comp.settings", serde_json::json!({"duration": 0.2})).unwrap();
+        assert!(s.poll_track());
+        assert_eq!(s.time(), s.active_comp().unwrap().last_frame_time());
     }
 
     #[test]
