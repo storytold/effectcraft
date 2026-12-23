@@ -5060,6 +5060,14 @@ fn expr_editor_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc:
         st.store(&ctx, edit_id);
         ctx.memory_mut(|m| m.request_focus(edit_id));
     }
+    // The keypad's Enter confirms the expression (#1072): taken before the editor types a line
+    // break for it.
+    let keypad_enter = ctx.memory(|m| m.has_focus(edit_id))
+        && ui.input_mut(|i| {
+            let events = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Key { physical_key: Some(egui::Key::NumpadEnter), pressed: true, .. }));
+            i.events.len() < events
+        });
     // Settings ▸ Scripting & Expressions ▸ Expressions Editor.
     let sp = app.session.prefs.scripting.clone();
     let resp = super::expr_editor::editor(
@@ -5082,7 +5090,7 @@ fn expr_editor_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc:
         let n = ((py - r.min.y) / rh).round().clamp(1.0, EXPR_MAX_LINES as f32);
         app.ui.timeline.expr_lines.insert(*uid, n as usize);
     }
-    let commit = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.command || i.modifiers.ctrl));
+    let commit = keypad_enter || resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.command || i.modifiers.ctrl));
     if commit {
         resp.surrender_focus();
     }

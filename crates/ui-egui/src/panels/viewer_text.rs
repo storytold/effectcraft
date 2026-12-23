@@ -7,7 +7,7 @@
 //!   extends; typing, Backspace / Delete (Cmd or Alt: by word), Enter (new paragraph), Tab, Cmd+A,
 //!   copy / cut / paste, IME composition; Alt+←/→ kerning (caret) or tracking (selection) ±20
 //!   (Cmd: ±100); Cmd+Shift+< / > font size ±2; Cmd+Z / Cmd+Shift+Z undo / redo. Escape or
-//!   Cmd+Enter commits. Paragraph text shows its box with handles that resize it.
+//!   Cmd+Enter or the keypad's Enter commits. Paragraph text shows its box with handles that resize it.
 //! - Selection highlight, caret and box are drawn in comp space through the layer's transform
 //!   (and parenting).
 //!
@@ -1498,6 +1498,10 @@ fn keyboard(app: &mut EffectcraftApp, ui: &mut egui::Ui, viewer: Rect) {
                     note_ime_application_edit(app, &ctx, before);
                 }
                 typing_key(ui, true);
+            }
+            // The keypad's Enter confirms the text, as in After Effects (#1072).
+            egui::Event::Key { physical_key: Some(egui::Key::NumpadEnter), pressed: true, .. } => {
+                exec(app, "text.endEdit", json!({}));
             }
             egui::Event::Key { key, pressed: true, modifiers: m, .. } => key_event(app, ui, &ctx, &sel, key, m),
             _ => {}
