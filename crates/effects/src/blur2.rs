@@ -141,8 +141,16 @@ fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.pad((maxs * 3.0).ceil() as u32 + 1);
     }
     // The buffer is padded with transparency (or edges repeat), so an edge-clamped plane blur fits both.
-    let blur = |pl: &Plane, s: f64| -> Plane { gauss_plane(pl, s * kx, s * ky) };
     let chans: [Plane; 4] = crate::util::split(&b.img);
+    // Small sigmas use the sampled kernel, like Gaussian Blur (#1939).
+    let blur = |c: usize, s: f64| -> Plane {
+        if effectcraft_raster::gaussian_is_exact(s * kx, s * ky) {
+            let blurred = effectcraft_raster::gaussian_blur_exact(&b.img, s * kx, s * ky, true);
+            Plane::from_image(&blurred, |p| p[c])
+        } else {
+            gauss_plane(&chans[c], s * kx, s * ky)
+        }
+    };
     let alpha = &chans[3];
     let mut alpha_cache: Vec<(u64, Plane)> = Vec::new();
     let mut get_alpha = |s: f64| -> Plane {
@@ -150,7 +158,7 @@ fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if let Some((_, pl)) = alpha_cache.iter().find(|(k, _)| *k == key) {
             return pl.clone();
         }
-        let pl = if s < 0.05 { alpha.clone() } else { blur(alpha, s) };
+        let pl = if s < 0.05 { alpha.clone() } else { blur(3, s) };
         alpha_cache.push((key, pl.clone()));
         pl
     };
@@ -160,7 +168,7 @@ fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if sig[c] < 0.05 {
             straight.push(chans[c].zip_map(alpha, |v, a| if a > 1e-6 { v / a } else { 0.0 }));
         } else {
-            let bc = blur(&chans[c], sig[c]);
+            let bc = blur(c, sig[c]);
             let ba = get_alpha(sig[c]);
             straight.push(bc.zip_map(&ba, |v, a| if a > 1e-6 { v / a } else { 0.0 }));
         }

@@ -364,7 +364,15 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     } else {
         let mut sh = Image::new(src.width, src.height);
         shadow(&mut sh, (dx, dy));
-        if soft > 0.0 { gaussian_blur(&sh, soft / 2.0, soft / 2.0, false) } else { sh }
+        let sigma = soft / 2.0;
+        if soft <= 0.0 {
+            sh
+        } else if effectcraft_raster::gaussian_is_exact(sigma, sigma) {
+            // Small sigmas use the sampled kernel, like Gaussian Blur (#1939).
+            effectcraft_raster::gaussian_blur_exact(&sh, sigma, sigma, false)
+        } else {
+            gaussian_blur(&sh, sigma, sigma, false)
+        }
     };
     if !only {
         sh.data.par_iter_mut().zip(b.img.data.par_iter()).for_each(|(s, o)| {
@@ -1376,6 +1384,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Channel Blur and Drop Shadow blur at every setting above 0, a little more each time: small
+    /// ones neither do nothing nor jump.
+    #[test]
+    fn small_channel_blurs_and_soft_shadows_grow_with_their_setting() {
+        let mut dot = effectcraft_raster::Image::new(21, 21);
+        dot.set(10, 10, [1.0; 4]);
+        let peak = |id: &str, vals: &[(&str, Value)]| {
+            let o = run_fx(id, vals, dot.clone(), 0.0, EffectEnv::default());
+            o.img.data.iter().map(|p| p[3]).fold(0.0f32, f32::max)
+        };
+        let settings = [0.0, 0.8, 1.1, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0];
+        let shadow = |v: f64| {
+            peak("ec.perspective.dropshadow", &[("softness", num(v)), ("distance", num(0.0)), ("opacity", num(100.0)), ("shadowOnly", Value::Bool(true))])
+        };
+        let channel = |v: f64| peak("ec.blur.channel", &[("alphaBlurriness", num(v))]);
+        for (name, peaks) in [("Drop Shadow", settings.map(shadow)), ("Channel Blur", settings.map(channel))] {
+            assert!(peaks[0] > 0.99, "{name}: sharp at 0: {peaks:?}");
+            assert!(peaks.windows(2).all(|w| w[1] < w[0] - 1e-3), "{name}: every step blurs more: {peaks:?}");
         }
     }
 

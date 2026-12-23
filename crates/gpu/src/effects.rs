@@ -353,7 +353,7 @@ pub(crate) fn f4(v: [f64; 4]) -> [f32; 4] {
 
 /// Small Gaussian Blur uses the sampled kernel from raster::blur::gauss_pass (#1939).
 /// Normalize in f64 before packing the uniform. Other effects intentionally use box passes.
-fn sampled_gaussian(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> Option<GpuImage> {
+pub(crate) fn sampled_gaussian(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> Option<GpuImage> {
     let mut cur = img.clone();
     for (horizontal, sigma) in [(true, sx), (false, sy)] {
         if sigma.is_nan() || sigma <= 1e-3 {
@@ -499,7 +499,12 @@ fn drop_shadow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let mut sh = e.image(b.img.width, b.img.height);
     e.pixels("shadow_make", &p, &b.img, None, &sh, None);
     if soft > 0.0 {
-        sh = gaussian_blur(e, &sh, soft / 2.0, soft / 2.0, false);
+        let sigma = soft / 2.0;
+        sh = if effectcraft_raster::gaussian_is_exact(sigma, sigma) {
+            sampled_gaussian(e, &sh, sigma, sigma, false)?
+        } else {
+            gaussian_blur(e, &sh, sigma, sigma, false)
+        };
     }
     if !only {
         let out = e.scratch(b.img.width, b.img.height);
