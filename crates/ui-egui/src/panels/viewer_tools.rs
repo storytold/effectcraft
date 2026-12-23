@@ -1110,28 +1110,34 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     (tr.right() + 8.0 - bar.left()).max(bar.width())
 }
 
-/// Scrub from the frame displayed when the drag starts (#3373).
+/// Scrub from the frame displayed at the press, even when the last movement
+/// and the release arrive in one input batch (#3373).
 fn scrub_time_on_drag(app: &mut EffectcraftApp, resp: &egui::Response, comp: &Comp, time: Tick) {
-    // Match the Timeline's two points per frame. Round the total displacement
-    // from the press so slow drags do not lose fractional frames.
-    let start = resp.id.with(("start", app.session.active_comp_id()));
+    let start = resp.id.with("time-drag");
+    let cid = app.session.active_comp_id();
     let frame = comp.frame_rate.frame_at(time);
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        resp.ctx.data_mut(|d| d.insert_temp(start, frame));
-    }
-    if resp.dragged_by(egui::PointerButton::Primary)
-        && let (Some(first), Some(delta)) = (resp.ctx.data(|d| d.get_temp::<i64>(start)), resp.total_drag_delta())
+    if resp.is_pointer_button_down_on()
+        && resp.ctx.input(|i| i.pointer.primary_pressed())
+        && let Some(origin) = resp.ctx.input(|i| i.pointer.press_origin())
     {
-        let last = comp.frame_rate.frame_at(comp.last_frame_time());
-        let target = first.saturating_add((delta.x * 0.5).round() as i64).clamp(0, last.max(0));
-        if target != frame
-            && let Err(e) = app.session.execute("time.set", json!({"frame": target}))
-        {
-            app.ui.status = e.to_string();
-        }
+        resp.ctx.data_mut(|d| d.insert_temp(start, (cid, frame, origin.x)));
     }
-    if resp.drag_stopped() {
-        resp.ctx.data_mut(|d| d.remove::<i64>(start));
+    let Some((owner, first, x)) = resp.ctx.data(|d| d.get_temp::<(Option<ItemId>, i64, f32)>(start)) else { return };
+    if owner != cid || !resp.ctx.input(|i| i.pointer.primary_down()) {
+        resp.ctx.data_mut(|d| d.remove::<(Option<ItemId>, i64, f32)>(start));
+    }
+    let primary = egui::PointerButton::Primary;
+    if owner != cid || !(resp.dragged_by(primary) || resp.drag_stopped_by(primary)) {
+        return;
+    }
+    let Some(pos) = resp.ctx.input(|i| i.pointer.interact_pos()) else { return };
+    // Match the Timeline's two points per frame, rounding only the total displacement.
+    let last = comp.frame_rate.frame_at(comp.last_frame_time());
+    let target = first.saturating_add(((pos.x - x) * 0.5).round() as i64).clamp(0, last.max(0));
+    if target != frame
+        && let Err(e) = app.session.execute("time.set", json!({"frame": target}))
+    {
+        app.ui.status = e.to_string();
     }
 }
 

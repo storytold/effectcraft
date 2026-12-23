@@ -938,6 +938,48 @@ fn dragging_the_viewer_time_display_scrubs_the_comp() {
     }
 }
 
+#[test]
+fn viewer_time_drag_uses_the_release_position_and_keeps_command_click_separate() {
+    let (mut h, _) = harness();
+    h.state_mut().session.execute("time.set", json!({"frame": 30})).unwrap();
+    h.run_steps(2);
+    let frame = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().frame_rate.frame_at(h.state().session.time());
+    let at = center(&h, "viewer.timecode");
+    hooked_pass(&mut h, vec![Event::PointerMoved(at)]);
+    hooked_press(&mut h, at, true);
+    hooked_pass(&mut h, vec![Event::PointerMoved(at + egui::vec2(12.0, 0.0))]);
+    assert_eq!(frame(&h), 36);
+    let end = at + egui::vec2(24.0, 0.0);
+    h.input_mut().events.push(Event::PointerMoved(end));
+    hooked_press(&mut h, end, false);
+    assert_eq!(frame(&h), 42);
+    let style = h.state().session.project.settings.time_display;
+    drag_with(&mut h, at, at + egui::vec2(13.0, 0.0), Modifiers::COMMAND);
+    assert_eq!(frame(&h), 49);
+    assert_eq!(h.state().session.project.settings.time_display, style);
+    assert!(h.query_by_label("Go to Time").is_none());
+}
+
+#[test]
+fn viewer_time_drag_cannot_resume_on_another_composition() {
+    let (mut h, first) = harness();
+    h.state_mut().session.execute("comp.new", json!({"name": "Other"})).unwrap();
+    let other = h.state().session.active_comp_id().unwrap().0;
+    for switch_to in [first, other] {
+        h.run_steps(3);
+        let at = center(&h, "viewer.timecode");
+        hooked_pass(&mut h, vec![Event::PointerMoved(at)]);
+        hooked_press(&mut h, at, true);
+        hooked_pass(&mut h, vec![Event::PointerMoved(at + egui::vec2(12.0, 0.0))]);
+        h.state_mut().session.execute("comp.open", json!({"comp": switch_to})).unwrap();
+        let before = h.state().session.time();
+        let end = at + egui::vec2(36.0, 0.0);
+        hooked_pass(&mut h, vec![Event::PointerMoved(end)]);
+        hooked_press(&mut h, end, false);
+        assert_eq!(h.state().session.time(), before);
+    }
+}
+
 /// #3373: a click on the Composition panel's time display opens Go to Time, as in After Effects;
 /// Ctrl/Cmd+click still switches between timecode and frames.
 #[test]
