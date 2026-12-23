@@ -196,11 +196,11 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
         s.avoid_sources(&mut it);
     }
     it.post_render = PostRenderAction::SetProxy;
-    let id = s.edit("Create Proxy", None, |proj, _| {
-        it.id = proj.alloc();
-        let id = it.id;
+    it.id = s.new_queue_id();
+    let id = it.id;
+    s.edit("Create Proxy", None, |proj, _| {
         proj.render_queue.push(it);
-        Ok(id)
+        Ok(())
     })?;
     let path = s.project.render_queue.last().and_then(|i| s.resolve_output(i));
     Ok(json!({"item": id, "comp": cid.0, "kind": if still { "still" } else { "movie" }, "output": path, "time": Tick::ZERO.seconds()}))

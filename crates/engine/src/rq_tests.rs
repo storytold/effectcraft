@@ -421,11 +421,25 @@ fn a_new_item_does_not_get_the_id_of_a_removed_one() {
 }
 
 #[test]
-fn a_loaded_queue_keeps_its_ids_taken() {
+fn queue_ids_stay_taken_after_undo_and_do_not_use_up_project_ids() {
+    let mut s = demo();
+    let next = s.project.next_id;
+    let undone = s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
+    s.undo();
+    let id = s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
+    assert_eq!((undone, id), (1, 2));
+    assert_eq!(s.project.next_id, next);
+}
+
+#[test]
+fn the_id_of_a_removed_item_of_a_loaded_project_stays_taken() {
     let mut s = demo();
     s.execute("renderQueue.add", json!({})).unwrap();
     let mut project = (*s.project).clone();
-    project.render_queue[0].id = 1_000_000;
-    let mut project = effectcraft_project::Project::from_json(&project.to_json()).unwrap();
-    assert_eq!(project.alloc(), 1_000_001);
+    project.render_queue[0].id = 7;
+    let mut s = Session::default();
+    s.replace_project(project, None);
+    s.execute("renderQueue.remove", json!({"item": 7})).unwrap();
+    s.state.active_comp = s.project.items.values().find(|i| i.as_comp().is_some()).map(|i| i.id);
+    assert_eq!(s.execute("renderQueue.add", json!({})).unwrap()["item"], 8);
 }
