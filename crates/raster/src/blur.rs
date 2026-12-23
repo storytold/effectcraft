@@ -448,6 +448,10 @@ pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
     out
 }
 
+/// The most samples [`radial_blur`] averages per pixel. Sums scale each sample down by it, so that
+/// very bright pixels don't overflow; a power of two, so that the scaling is exact.
+pub const RADIAL_BLUR_MAX_SAMPLES: usize = 256;
+
 /// How many samples [`radial_blur`] averages per pixel of a `w` × `h` image. The samples of the
 /// longest streak, the one through the corner farthest from `center`, lie at most two pixels apart
 /// (#3825). From 256 samples on they lie farther apart instead, which bounds the work: there one
@@ -461,7 +465,7 @@ pub fn radial_blur_samples(w: u32, h: u32, center: (f64, f64), amount: f64, zoom
         (true, a) => 1.0 + a / 2.0,
     };
     // A saturating cast, so any centre gives a count in range.
-    ((reach * spread / 2.0).ceil() as usize).saturating_add(1).clamp(32, 256)
+    ((reach * spread / 2.0).ceil() as usize).saturating_add(1).clamp(32, RADIAL_BLUR_MAX_SAMPLES)
 }
 
 /// Where sample `i` of `n` lies in the blur's spread, from −0.5 to 0.5.
@@ -510,10 +514,10 @@ pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> 
                 // layer's edges (cases 713, 829) instead of fading them toward transparency.
                 let p = img.sample_bilinear(sx.clamp(0.5, (img.width as f64 - 0.5).max(0.5)), sy.clamp(0.5, (img.height as f64 - 0.5).max(0.5)));
                 for ch in 0..4 {
-                    acc[ch] += p[ch];
+                    acc[ch] += p[ch] / RADIAL_BLUR_MAX_SAMPLES as f32;
                 }
             }
-            *px = acc.map(|v| v / n as f32);
+            *px = acc.map(|v| v / (n as f32 / RADIAL_BLUR_MAX_SAMPLES as f32));
         }
     });
     out

@@ -89,7 +89,7 @@ fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// trades the ladder's banding for fine noise. A zoom sample never crosses the centre (its
 /// scale stays at or above 0, as in the evenly spaced blur).
 fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, seed: u32) -> Image {
-    use effectcraft_raster::{radial_blur_samples, radial_blur_spin_degrees, radial_blur_zoom_scale};
+    use effectcraft_raster::{RADIAL_BLUR_MAX_SAMPLES as MAX, radial_blur_samples, radial_blur_spin_degrees, radial_blur_zoom_scale};
     if amount.abs() < 1e-6 {
         return img.clone();
     }
@@ -118,10 +118,10 @@ fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, see
                 };
                 let p = img.sample_bilinear(sx.clamp(0.5, maxx), sy.clamp(0.5, maxy));
                 for ch in 0..4 {
-                    acc[ch] += p[ch];
+                    acc[ch] += p[ch] / MAX as f32;
                 }
             }
-            *px = acc.map(|v| v / n as f32);
+            *px = acc.map(|v| v / (n as f32 / MAX as f32));
         }
     });
     out
@@ -1377,6 +1377,19 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The largest Amounts average many samples: the sum of very bright ones stays finite, with and
+    /// without a Random Seed.
+    #[test]
+    fn radial_blur_keeps_very_bright_pixels_finite() {
+        let bright = 1e37f32;
+        let img = effectcraft_raster::Image::filled(64, 64, [bright, bright, bright, 1.0]);
+        for (ty, seed) in [(0, 0.0), (0, 7.0), (1, 0.0), (1, 7.0)] {
+            let vals = [("amount", num(1000.0)), ("type", Value::Enum(ty)), ("center", Value::Vec2([32.0, 32.0])), ("randomSeed", num(seed))];
+            let o = run_fx("ec.blur.radial", &vals, img.clone(), 0.0, EffectEnv::default());
+            assert!(o.img.data.iter().all(|p| (p[0] / bright - 1.0).abs() < 1e-3), "type {ty} seed {seed}: {:?}", o.img.get(5, 5));
         }
     }
 
