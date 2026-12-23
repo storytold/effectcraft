@@ -209,7 +209,11 @@ pub fn completions(text: &str, cursor: usize) -> (String, Vec<&'static str>) {
     if word.chars().count() < 2 || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         return (word, vec![]);
     }
-    let c: Vec<&str> = COMPLETIONS.iter().copied().filter(|w| w.starts_with(word.as_str()) && *w != word).take(6).collect();
+    let same_letters = |w: &&str| w.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(&word));
+    let mut c: Vec<&str> = COMPLETIONS.iter().copied().filter(|w| same_letters(w) && *w != word).collect();
+    // Names in the case typed come first.
+    c.sort_by_key(|w| !w.starts_with(word.as_str()));
+    c.truncate(6);
     (word, c)
 }
 
@@ -222,23 +226,23 @@ fn call_shape(name: &str) -> Option<bool> {
     (!calls.is_empty()).then(|| calls.iter().any(|rest| !rest.starts_with(')')))
 }
 
-/// Accepts the first auto-complete candidate at char index `cursor`: inserts the rest of the
-/// name, plus `()` for a function (#1393), and returns the new cursor: between the parentheses,
-/// or after them when the function takes no arguments.
+/// Accepts the first auto-complete candidate at char index `cursor`: the name, in its own case,
+/// replaces the typed letters, plus `()` for a function (#1393). Returns the new cursor: between
+/// the parentheses, or after them when the function takes no arguments.
 pub fn accept_completion(buf: &mut String, cursor: usize) -> Option<usize> {
     let (word, cands) = completions(buf, cursor);
     let first = cands.first()?;
     let at = byte_of(buf, cursor);
-    let rest = &first[word.len()..];
+    let typed = at - word.len()..at;
     let end = cursor + first.chars().count() - word.chars().count();
     let already_called = buf.get(at..).is_some_and(|after| after.starts_with('('));
     match call_shape(first).filter(|_| !already_called) {
         Some(takes_args) => {
-            buf.insert_str(at, &format!("{rest}()"));
+            buf.replace_range(typed, &format!("{first}()"));
             Some(end + if takes_args { 1 } else { 2 })
         }
         None => {
-            buf.insert_str(at, rest);
+            buf.replace_range(typed, first);
             Some(end)
         }
     }
@@ -493,6 +497,25 @@ mod completion_tests {
         let mut buf = String::from("tim");
         assert_eq!(accept_completion(&mut buf, 3), Some(4));
         assert_eq!(buf, "time");
+    }
+
+    /// #1072: names complete whatever case is typed, and come out in their own; one in the typed
+    /// case stays first.
+    #[test]
+    fn completion_ignores_the_case_typed() {
+        let mut buf = String::from("é + WIG");
+        assert_eq!(accept_completion(&mut buf, 7), Some(11));
+        assert_eq!(buf, "é + wiggle()");
+
+        let mut buf = String::from("thislayer.transform");
+        assert_eq!(accept_completion(&mut buf, 9), Some(9));
+        assert_eq!(buf, "thisLayer.transform");
+
+        for (typed, first) in [("ma", "mask"), ("Ma", "Math")] {
+            let names = completions(typed, 2).1;
+            assert_eq!(names.first(), Some(&first), "{typed}");
+            assert!(names.contains(&"mask") && names.contains(&"marker") && names.contains(&"Math"), "{names:?}");
+        }
     }
 
     /// Completing a name already followed by its call does not add a second pair.
