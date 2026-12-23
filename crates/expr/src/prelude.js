@@ -1330,6 +1330,19 @@ Markers.prototype = {
   },
 };
 
+// `escape` and `unescape` (ECMAScript, Annex B), which Boa does not provide.
+function escape(s) {
+  return String(s).replace(/[^A-Za-z0-9@*_+\-./]/g, function (c) {
+    var n = c.charCodeAt(0), hex = n.toString(16).toUpperCase();
+    return n < 256 ? "%" + hex.padStart(2, "0") : "%u" + hex.padStart(4, "0");
+  });
+}
+function unescape(s) {
+  return String(s).replace(/%u([0-9a-f]{4})|%([0-9a-f]{2})/gi, function (m, unit, byte) {
+    return String.fromCharCode(Number.parseInt(unit || byte, 16));
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Unqualified names: thisLayer / thisProperty attributes and the `this*` objects. They're
 // accessors on the global object; assigning one (`var width = 10`) shadows it for the current

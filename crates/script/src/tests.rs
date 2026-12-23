@@ -1857,6 +1857,23 @@ fn extendscript_substr_keeps_start_and_length_semantics() {
 }
 
 #[test]
+fn escape_and_unescape_code_text_as_javascript_does() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var all = "";
+        for (var i = 0; i < 600; i++) all += String.fromCharCode(i);
+        [
+          escape("50% caf\u00e9\n@*_+-./~"), escape("\u4e2d\ud83d\ude00"), escape(null),
+          unescape("%u4E2D%20%e9%u004"), unescape("%zz%"),
+          unescape(escape(all)) === all
+        ]"#,
+    );
+    assert_eq!(o.result, json!(["50%25%20caf%E9%0A@*_+-./%7E", "%u4E2D%uD83D%uDE00", "null", "中 é%u004", "%zz%", true]));
+}
+
+#[test]
 fn import_options_preserve_layered_psd_compositions() {
     use effectcraft_psd::Rect;
     use effectcraft_psd::write::{WDoc, WLayer, write};
