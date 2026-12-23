@@ -269,6 +269,96 @@ fn clip_segment(a: [f64; 2], b: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> Option<
     (t0 <= t1).then_some((t0, t1))
 }
 
+/// One brush dab: its centre, the local motion of the brush (at most r) and its noise seed.
+struct Dab {
+    at: [f64; 2],
+    mv: [f64; 2],
+    seed: u32,
+}
+
+/// The boxes a segment's dabs are laid in, each as `(lo, hi)` with the brush radius added: where
+/// they reach the layer's own nodes, and where they can reach any mesh of the layer.
+struct SegmentBoxes {
+    layer: ([f64; 2], [f64; 2]),
+    most: ([f64; 2], [f64; 2]),
+}
+
+/// Seeds of dabs past the layer's own nodes carry this bit, apart from the dabs on the layer.
+const OFF_LAYER_SEED: u32 = 1 << 31;
+
+/// Lay the dabs of segment `a`→`b` that reach `mesh` (the mesh's box, with the brush radius).
+///
+/// Where the brush reaches the layer's own nodes the dabs go every r/4 from where the segment
+/// enters that box, at most `MAX_SEGMENT_DABS` of them, as when the mesh was the layer alone.
+/// The rest of the dab budget goes to the parts of the segment past the layer but inside the
+/// largest mesh the layer can have, spread over their length there. Every position and seed so
+/// depends on the layer and the segment, never on how far other strokes widened this mesh, so
+/// a stroke added later leaves the earlier strokes as they were; only the dabs inside `mesh`
+/// are laid, so a far segment costs no more than its part on the mesh. `seeds` counts the dabs
+/// on the layer and past it so far in this stroke.
+fn segment_dabs(a: [f64; 2], b: [f64; 2], r: f64, boxes: &SegmentBoxes, mesh: ([f64; 2], [f64; 2]), seeds: &mut [u32; 2], out: &mut Vec<Dab>) {
+    let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    if !len.is_finite() {
+        return;
+    }
+    // Dabs every r/4 over the fraction `f` of the segment (at least one).
+    let fine = |f: f64| ((len * f / (r * 0.25)).ceil() as usize).max(1);
+    let core = clip_segment(a, b, boxes.layer.0, boxes.layer.1);
+    let n_core = core.map_or(0, |(t0, t1)| fine(t1 - t0).min(MAX_SEGMENT_DABS));
+    // The parts of the segment, in order along it: (from, to, on the layer).
+    let parts: Vec<(f64, f64, bool)> = match (clip_segment(a, b, boxes.most.0, boxes.most.1), core) {
+        (Some((m0, m1)), Some((c0, c1))) => vec![(m0, c0, false), (c0, c1, true), (c1, m1, false)],
+        (Some((m0, m1)), None) => vec![(m0, m1, false)],
+        (None, Some((c0, c1))) => vec![(c0, c1, true)],
+        (None, None) => vec![],
+    };
+    // The parts past the layer share what the layer leaves of the budget, by length.
+    let off_len: f64 = parts.iter().filter(|p| !p.2 && p.1 > p.0).map(|p| p.1 - p.0).sum();
+    let budget = MAX_SEGMENT_DABS - n_core;
+    let mut left = budget;
+    let parts: Vec<(f64, f64, bool, usize)> = parts
+        .into_iter()
+        .map(|(s0, s1, on)| {
+            let n = if on {
+                n_core
+            } else if s1 > s0 {
+                let n = fine(s1 - s0).min((budget as f64 * (s1 - s0) / off_len).floor() as usize).min(left);
+                left -= n;
+                n
+            } else {
+                0
+            };
+            (s0, s1, on, n)
+        })
+        .collect();
+    let reach = clip_segment(a, b, mesh.0, mesh.1);
+    for (s0, s1, on, n) in parts {
+        let seed = if on { seeds[0] } else { OFF_LAYER_SEED | seeds[1] };
+        seeds[usize::from(!on)] = seeds[usize::from(!on)].wrapping_add(n as u32);
+        let Some((u0, u1)) = reach.filter(|_| n > 0) else { continue };
+        let pa = [a[0] + (b[0] - a[0]) * s0, a[1] + (b[1] - a[1]) * s0];
+        let pb = [a[0] + (b[0] - a[0]) * s1, a[1] + (b[1] - a[1]) * s1];
+        let step = [(pb[0] - pa[0]) / n as f64, (pb[1] - pa[1]) / n as f64];
+        let sl = len * (s1 - s0) / n as f64;
+        let mv = if sl > r { [step[0] * r / sl, step[1] * r / sl] } else { step };
+        // The layer's own box lies inside the mesh, so all of its dabs are laid; past the layer
+        // only those inside the mesh's box.
+        let (k0, k1) = if on || s1 <= s0 {
+            (1, n)
+        } else {
+            let k = |u: f64| (u - s0) / (s1 - s0) * n as f64;
+            // A part that ends where the layer's box begins stops short of it: that point is the
+            // edge of the box, which the dabs past the layer never reach into.
+            let last = if core.is_some_and(|(c0, _)| s1 == c0) { n - 1 } else { n };
+            (k(u0).ceil().max(1.0) as usize, k(u1).floor().clamp(0.0, last as f64) as usize)
+        };
+        for k in k0..=k1 {
+            let seed = seed.wrapping_add(k as u32 - 1) | (seed & OFF_LAYER_SEED);
+            out.push(Dab { at: [pa[0] + step[0] * k as f64, pa[1] + step[1] * k as f64], mv, seed });
+        }
+    }
+}
+
 /// Replay strokes into a displacement mesh for a `w`×`h` layer. The cell size comes from the
 /// layer alone; the mesh covers the layer and the brush of the strokes' points (strokes beyond the
 /// layer, e.g. an adjustment layer smaller than the comp it brushes in comp space, still land),
@@ -324,34 +414,26 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
         let r = (s.size * 0.5).max(1.0);
         let pr = (s.pressure / 100.0).clamp(0.0, 1.0);
         let tool = LIQUIFY_TOOLS[s.tool];
+        // Where this brush's dabs reach the layer's own nodes, and where they can reach any mesh
+        // these strokes' layer can have: both come from the layer alone, so a later stroke that
+        // widens the mesh changes neither. The mesh box is where they reach this mesh.
+        let reach = |lo: [f64; 2], hi: [f64; 2]| ([lo[0] - r, lo[1] - r], [hi[0] + r, hi[1] + r]);
+        let boxes = SegmentBoxes {
+            layer: reach([0.0; 2], layer_nodes.map(|n| n * cell)),
+            most: reach([0, 1].map(|i| -(axis_extra(size[i], cell) + cell)), [0, 1].map(|i| size[i] + axis_extra(size[i], cell) + cell)),
+        };
+        let mesh_box = reach(origin, [ox + (m.nx - 1) as f64 * cell, oy + (m.ny - 1) as f64 * cell]);
         // Dabs every r/4 along the stroke (at most MAX_SEGMENT_DABS per segment); each dab knows
-        // the local motion of the brush, at most r.
-        let mut dabs: Vec<([f64; 2], [f64; 2])> = vec![];
+        // the local motion of the brush, at most r, and its noise seed.
+        let mut dabs: Vec<Dab> = vec![];
         if s.points.len() == 1 && s.points[0].iter().all(|v| v.is_finite()) {
-            dabs.push((s.points[0], [0.0; 2]));
+            dabs.push(Dab { at: s.points[0], mv: [0.0; 2], seed: 0 });
         }
+        let mut seeds = [0u32; 2];
         for seg in s.points.windows(2) {
-            let (a, b) = (seg[0], seg[1]);
-            let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-            if !len.is_finite() {
-                continue;
-            }
-            // Only the part of the segment whose brush reaches the mesh lays dabs, so the cap
-            // never thins the dabs on a mesh a long segment crosses.
-            let Some((t0, t1)) = clip_segment(a, b, [ox - r, oy - r], [ox + (m.nx - 1) as f64 * cell + r, oy + (m.ny - 1) as f64 * cell + r]) else {
-                continue;
-            };
-            let (a, b) = ([a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0], [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1]);
-            let len = len * (t1 - t0);
-            let n = ((len / (r * 0.25)).ceil() as usize).clamp(1, MAX_SEGMENT_DABS);
-            let step = [(b[0] - a[0]) / n as f64, (b[1] - a[1]) / n as f64];
-            let sl = len / n as f64;
-            let mv = if sl > r { [step[0] * r / sl, step[1] * r / sl] } else { step };
-            for k in 1..=n {
-                dabs.push(([a[0] + step[0] * k as f64, a[1] + step[1] * k as f64], mv));
-            }
+            segment_dabs(seg[0], seg[1], r, &boxes, mesh_box, &mut seeds, &mut dabs);
         }
-        for (di, (c, mv)) in dabs.iter().enumerate() {
+        for Dab { at: c, mv, seed: di } in &dabs {
             let (cx, cy) = (c[0] - ox, c[1] - oy);
             let (gx0, gx1) = (((cx - r) / cell).floor().max(0.0) as usize, (((cx + r) / cell).ceil() as usize).min(m.nx - 1));
             let (gy0, gy1) = (((cy - r) / cell).floor().max(0.0) as usize, (((cy + r) / cell).ceil() as usize).min(m.ny - 1));
@@ -398,7 +480,7 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
                         }
                         "turbulence" => {
                             let j = s.jitter / 100.0 * r * 0.1;
-                            let seed = (si as u32).wrapping_mul(7919) ^ di as u32;
+                            let seed = (si as u32).wrapping_mul(7919) ^ *di;
                             let (hx, hy) = ((ix0 + gx as i64) as u32, (iy0 + gy as i64) as u32);
                             d[0] += (hash1(hx, hy, seed) as f64 * 2.0 - 1.0) * j * w;
                             d[1] += (hash1(hx, hy, seed ^ 0x55) as f64 * 2.0 - 1.0) * j * w;
@@ -1012,6 +1094,105 @@ mod tests {
             assert!(c.nodes <= MAX_CACHED_TOTAL_NODES);
         }
         assert!(c.meshes.len() <= MAX_CACHED_TOTAL_NODES / big.d.len());
+    }
+
+    /// The displacement at each of the `w`×`h` layer's own grid nodes, row by row.
+    fn layer_nodes_of(m: &Mesh, w: f64, h: f64) -> Vec<[f64; 2]> {
+        let (size, cell) = layer_grid(w, h);
+        let n = size.map(|v| (v / cell).ceil() as i64);
+        let (ix0, iy0) = ((m.origin[0] / cell).round() as i64, (m.origin[1] / cell).round() as i64);
+        let mut out = vec![];
+        for j in 0..=n[1] {
+            for i in 0..=n[0] {
+                out.push(m.d[(j - iy0) as usize * m.nx + (i - ix0) as usize]);
+            }
+        }
+        out
+    }
+
+    /// A long segment from far left onto a 64×64 layer, then a zero-pressure point that only widens
+    /// the mesh to the left: the first stroke's displacement on the layer's nodes stays the same.
+    fn assert_domain_growth_keeps_layer_nodes(tool: &str, jitter: f64) {
+        let tool = LIQUIFY_TOOLS.iter().position(|t| *t == tool).unwrap();
+        let first = LiquifyStroke { tool, size: 2.0, pressure: 100.0, jitter, clone_offset: [0.0, 0.0], points: vec![[-10000.0, 32.0], [64.0, 32.0]] };
+        let widen = LiquifyStroke { tool, size: 2.0, pressure: 0.0, jitter, clone_offset: [0.0, 0.0], points: vec![[-4000.0, 32.0]] };
+        let alone = build_mesh(std::slice::from_ref(&first), 64.0, 64.0, &|_, _| false);
+        let both = build_mesh(&[first, widen], 64.0, 64.0, &|_, _| false);
+        assert!(both.origin[0] <= -4000.0 && alone.origin[0] == 0.0, "{:?} {:?}", alone.origin, both.origin);
+        let (a, b) = (layer_nodes_of(&alone, 64.0, 64.0), layer_nodes_of(&both, 64.0, 64.0));
+        assert!(a.iter().any(|d| d[0] != 0.0), "the first stroke paints the layer");
+        for (k, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x, y, "{} node {} ({}, {})", LIQUIFY_TOOLS[tool], k, k % 33, k / 33);
+        }
+    }
+
+    #[test]
+    fn liquify_warp_on_the_layer_stays_when_a_later_stroke_widens_the_mesh() {
+        assert_domain_growth_keeps_layer_nodes("warp", 0.0);
+    }
+
+    #[test]
+    fn liquify_turbulence_on_the_layer_stays_when_a_later_stroke_widens_the_mesh() {
+        assert_domain_growth_keeps_layer_nodes("turbulence", 70.0);
+    }
+
+    #[test]
+    fn liquify_earlier_strokes_of_every_tool_stay_when_a_later_stroke_widens_the_mesh() {
+        // Several strokes of each tool, some leaving the layer, then a far zero-pressure point:
+        // every node of the layer's own grid keeps its displacement.
+        for t in 0..LIQUIFY_TOOLS.len() {
+            let base = LiquifyStroke { tool: t, size: 6.0, pressure: 90.0, jitter: 70.0, clone_offset: [9.0, -5.0], points: vec![] };
+            let strokes = vec![
+                LiquifyStroke { tool: 0, points: vec![[-2000.0, 20.0], [40.0, 30.0], [70.0, 50.0]], ..base.clone() },
+                LiquifyStroke { points: vec![[5.0, 60.0], [60.0, 2.0], [300.0, -400.0]], ..base.clone() },
+                LiquifyStroke { size: 2.0, points: vec![[-1e6, 33.0], [1e6, 31.0]], ..base.clone() },
+                LiquifyStroke { points: vec![[30.0, 30.0]], ..base.clone() },
+            ];
+            let widen = LiquifyStroke { pressure: 0.0, points: vec![[-3000.0, 32.0]], ..base.clone() };
+            let alone = build_mesh(&strokes, 64.0, 64.0, &|x, _| x > 50.0);
+            let mut more = strokes.clone();
+            more.push(widen);
+            let wide = build_mesh(&more, 64.0, 64.0, &|x, _| x > 50.0);
+            assert!(wide.nx > alone.nx, "{}: the later stroke widens the mesh", LIQUIFY_TOOLS[t]);
+            assert_eq!(layer_nodes_of(&alone, 64.0, 64.0), layer_nodes_of(&wide, 64.0, 64.0), "{}", LIQUIFY_TOOLS[t]);
+        }
+    }
+
+    #[test]
+    fn liquify_long_crossing_segment_keeps_its_layer_dabs_and_its_dab_budget() {
+        // A segment crossing the whole layer from far off on both sides: on the layer the dabs go
+        // every r/4 whatever the mesh, past it they are spread, and the segment never lays more
+        // than its budget, whether the mesh is the layer's or the largest the layer can have.
+        let r = 1.0;
+        let (size, cell) = layer_grid(64.0, 64.0);
+        let reach = |lo: [f64; 2], hi: [f64; 2]| ([lo[0] - r, lo[1] - r], [hi[0] + r, hi[1] + r]);
+        let boxes = SegmentBoxes {
+            layer: reach([0.0; 2], size.map(|v| (v / cell).ceil() * cell)),
+            most: reach([0, 1].map(|i| -(axis_extra(size[i], cell) + cell)), [0, 1].map(|i| size[i] + axis_extra(size[i], cell) + cell)),
+        };
+        let (a, b) = ([-1e6, 32.0], [1e6, 32.0]);
+        let lay = |mesh| {
+            let mut out = vec![];
+            segment_dabs(a, b, r, &boxes, mesh, &mut [0; 2], &mut out);
+            out
+        };
+        let on_layer = lay(boxes.layer);
+        let widest = lay(boxes.most);
+        assert!(widest.len() <= MAX_SEGMENT_DABS && on_layer.len() <= MAX_SEGMENT_DABS, "{} {}", on_layer.len(), widest.len());
+        let in_layer = |d: &&Dab| d.seed & OFF_LAYER_SEED == 0;
+        let (l, w): (Vec<_>, Vec<_>) = (on_layer.iter().filter(in_layer).collect(), widest.iter().filter(in_layer).collect());
+        assert_eq!(l.len(), w.len());
+        for (p, q) in l.iter().zip(&w) {
+            assert_eq!((p.at, p.mv, p.seed), (q.at, q.mv, q.seed));
+        }
+        // At most r/4 apart across the layer's box (-1..65), so the brush leaves no gap.
+        assert!(l.windows(2).all(|p| (p[1].at[0] - p[0].at[0]) > 0.0 && (p[1].at[0] - p[0].at[0]) <= r * 0.25 + 1e-6));
+        assert!(l[0].at[0] < -1.0 + r * 0.25 && l[l.len() - 1].at[0] > 65.0 - r * 0.25, "{} {}", l[0].at[0], l[l.len() - 1].at[0]);
+        assert!(widest.len() > l.len() + 1000, "dabs past the layer too: {}", widest.len());
+        // Past the layer they reach the far ends of the largest mesh.
+        let xs = widest.iter().map(|d| d.at[0]);
+        let (lo, hi) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        assert!(lo < boxes.most.0[0] + 4.0 && hi > boxes.most.1[0] - 4.0, "{lo} {hi}");
     }
 
     #[test]
