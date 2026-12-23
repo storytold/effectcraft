@@ -1118,8 +1118,8 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"items": items.len()}))
 }
 
-/// Layers that ran to the end of footage `item` still do once it lasts `new` instead of `old`
-/// (After Effects re-times them too).
+/// Only untrimmed, unstretched layers follow the new footage duration. Shortening an
+/// in-trimmed layer could otherwise put its out point at or before its in point.
 fn retime_layers(proj: &mut Project, item: ItemId, old: Tick, new: Tick) {
     if new == old {
         return;
@@ -1127,7 +1127,7 @@ fn retime_layers(proj: &mut Project, item: ItemId, old: Tick, new: Tick) {
     let ids: Vec<ItemId> = proj.comps().map(|(id, _)| *id).collect();
     for cid in ids {
         for l in proj.comp_mut(cid).into_iter().flat_map(|c| c.layers.iter_mut()) {
-            if l.source.item() == Some(item) && (l.stretch - 100.0).abs() < 1e-9 && l.out_point == l.start_time + old {
+            if l.source.item() == Some(item) && (l.stretch - 100.0).abs() < 1e-9 && l.in_point == l.start_time && l.out_point == l.start_time + old {
                 l.out_point = l.start_time + new;
             }
         }
