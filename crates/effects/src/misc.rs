@@ -138,7 +138,9 @@ fn radial(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 fn unsharp_core(img: &Image, amount: f32, sigma: f64, threshold: f32) -> Image {
-    let blurred = gaussian_blur(img, sigma, sigma, true);
+    // Sharpen at a reduced preview resolution blurs by less than a box can.
+    let blur = if effectcraft_raster::boxes_are_identity(sigma) { effectcraft_raster::gaussian_blur_exact } else { gaussian_blur };
+    let blurred = blur(img, sigma, sigma, true);
     let mut out = img.clone();
     out.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, bl)| {
         for c in 0..3 {
@@ -1304,6 +1306,37 @@ mod tests {
         let (bx, by) = o.to_px([-1.5, 100.0]);
         let p = o.img.get(bx.floor() as i64, by.floor() as i64);
         assert!((p[1] / p[3] - 3.69).abs() < 0.05, "{p:?}");
+    }
+
+    /// A half-resolution preview shows Sharpen's edge contrast as the full resolution does (#3812),
+    /// and a small Unsharp Mask Radius sharpens too.
+    #[test]
+    fn sharpen_works_at_half_resolution() {
+        let step = |w: u32, edge: u32| {
+            let mut img = effectcraft_raster::Image::new(w, 8);
+            img.rows_mut().for_each(|(_, row)| {
+                row.iter_mut().enumerate().for_each(|(x, px)| *px = if x < edge as usize { [0.3, 0.3, 0.3, 1.0] } else { [0.6, 0.6, 0.6, 1.0] })
+            });
+            img
+        };
+        let fx = |id: &str, vals: &[(&str, Value)], img, scale: f64| {
+            let spec = crate::find(id).unwrap();
+            let size = [64.0, 16.0];
+            let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+            params.values.extend(vals.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: EffectEnv::default() };
+            crate::apply(spec, &ctx, Buf { img, offset: [0.0; 2], scale }).img
+        };
+        let amount = [("amount", num(50.0))];
+        let full = fx("ec.blur.sharpen", &amount, step(64, 32), 1.0);
+        let half = fx("ec.blur.sharpen", &amount, step(32, 16), 0.5);
+        // How far the pixel beside the edge goes past the flat brightness.
+        let want = (full.get(32, 4)[0] + full.get(33, 4)[0]) / 2.0 - 0.6;
+        let got = half.get(16, 4)[0] - 0.6;
+        assert!(got > want / 2.0 && got < want * 1.5, "half resolution: {got}, full resolution scaled down: {want}");
+
+        let small = fx("ec.blur.unsharp", &[("amount", num(200.0)), ("radius", num(0.5))], step(64, 32), 1.0);
+        assert!(small.get(32, 4)[0] > 0.61, "Unsharp Mask with Radius 0.5: {:?}", small.get(32, 4));
     }
 
     /// After Effects 2026: Radial Blur keeps the layer's edges. Zoom 20 on a flat grey 960 × 540
