@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use craft_lottie::model::{Asset, Effect, Font, Fonts, Layer as LottieLayer, LayerContent, Marker, Mask, PrecompLayer, SolidLayer, Transform};
 use craft_lottie::{Animated, Animation, Json};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerSource, MaskMode, MatteKind, Project, PropGroup};
+use effectcraft_project::{Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MaskMode, MatteKind, Project, PropGroup};
 use serde_json::json;
 
 use crate::anim::{self, Ex, export_prop};
@@ -318,15 +318,23 @@ impl Doc<'_> {
     }
 
     fn layers(&mut self, comp: &Comp) -> Vec<LottieLayer> {
-        let mattes: BTreeSet<_> = comp.layers.iter().filter_map(|l| l.track_matte.map(|m| m.layer)).collect();
+        let solo = comp.any_solo();
+        // A hidden layer doesn't use its matte: one that only hidden layers use, and that is shown
+        // itself, is exported as the picture it is (Lottie never shows a matte).
+        let of = |shown_only: bool| -> BTreeSet<_> {
+            comp.layers.iter().filter(|l| !shown_only || !hides(l, solo)).filter_map(|l| l.track_matte.map(|m| m.layer)).collect()
+        };
+        let (all, used) = (of(false), of(true));
+        let mattes: BTreeSet<_> = comp.layers.iter().filter(|l| used.contains(&l.id) || (all.contains(&l.id) && hides(l, solo))).map(|l| l.id).collect();
         let mut out = vec![];
         for (idx, l) in comp.layers.iter().enumerate() {
-            out.push(self.layer(comp, idx, l, mattes.contains(&l.id)));
+            out.push(self.layer(comp, idx, l, &mattes, solo));
         }
         out
     }
 
-    fn layer(&mut self, comp: &Comp, idx: usize, l: &Layer, is_matte: bool) -> LottieLayer {
+    fn layer(&mut self, comp: &Comp, idx: usize, l: &Layer, mattes: &BTreeSet<LayerId>, solo: bool) -> LottieLayer {
+        let is_matte = mattes.contains(&l.id);
         let name = l.name.clone();
         let mut o = LottieLayer { index: Some(idx as i64 + 1), name: Some(name.clone()), ..Default::default() };
         let three = l.is_3d();
@@ -337,7 +345,7 @@ impl Doc<'_> {
             }
         }
         o.three_d = Some(i64::from(three));
-        let mut hidden = !l.switches.video || l.switches.guide || (comp.any_solo() && l.source.is_av() && !l.switches.solo);
+        let mut hidden = hides(l, solo);
         o.content = LayerContent::Null;
         match &l.source {
             LayerSource::Shape => {
@@ -434,15 +442,19 @@ impl Doc<'_> {
         if let Some(tm) = l.track_matte
             && let Some(mi) = comp.index_of(tm.layer)
         {
-            o.matte_mode = Some(i64::from(matte_code(tm.kind)));
-            o.matte_parent = Some(mi as i64);
-            if mi != idx {
-                self.ex.warn(format!("{name}: track matte layer is not directly above (players without `tp` support use the layer above)"));
+            if !mattes.contains(&tm.layer) {
+                self.ex.warn(format!("{name}: hidden, and exported without its track matte, which is a visible layer itself"));
+            } else {
+                o.matte_mode = Some(i64::from(matte_code(tm.kind)));
+                o.matte_parent = Some(mi as i64);
+                if mi != idx {
+                    self.ex.warn(format!("{name}: track matte layer is not directly above (players without `tp` support use the layer above)"));
+                }
             }
         }
         if is_matte {
             o.is_matte = Some(1);
-            if l.switches.video {
+            if !hidden {
                 self.ex.warn(format!("{name}: visible track matte layer (Lottie always hides matte layers)"));
             }
         } else if hidden {
@@ -460,6 +472,11 @@ impl Doc<'_> {
         }
         o
     }
+}
+
+/// Whether the composition doesn't show `l`; `solo`: whether it has a soloed layer.
+fn hides(l: &Layer, solo: bool) -> bool {
+    !l.switches.video || l.switches.guide || (solo && l.source.is_av() && !l.switches.solo)
 }
 
 /// Export composition `comp` as a Lottie document. `read` loads footage files (still images are

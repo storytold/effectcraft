@@ -1101,20 +1101,37 @@ fn only_image_bytes_are_embedded() {
 #[test]
 fn layers_that_are_not_soloed_are_exported_hidden() {
     let (mut p, cid) = setup();
-    for solo in [true, false] {
+    for name in ["matte", "cut", "other"] {
         let mut l = solid_layer(&mut p, cid, [1.0, 0.0, 0.0], 200, 120);
-        l.switches.solo = solo;
+        l.name = name.into();
         push(&mut p, cid, l);
     }
-    let hidden = |p: &Project| {
+    // the layers the file shows, and those it uses as mattes
+    let export = |p: &Project| {
         let res = export_comp(p, cid, &ExportOptions::default(), &no_read).unwrap();
-        res.json["layers"].as_array().unwrap().iter().filter(|l| l["hd"] == json!(true)).count()
+        let layers = res.json["layers"].as_array().unwrap().clone();
+        let names = |f: &dyn Fn(&Json) -> bool| layers.iter().filter(|l| f(l)).map(|l| l["nm"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        (names(&|l| l["hd"] != json!(true) && l["td"] != json!(1)), names(&|l| l["td"] == json!(1)))
     };
-    assert_eq!(hidden(&p), 1);
-    for l in p.comp_mut(cid).unwrap().layers.iter_mut() {
-        l.switches.solo = false;
-    }
-    assert_eq!(hidden(&p), 0);
+    let solo = |p: &mut Project, soloed: &[&str]| {
+        for l in p.comp_mut(cid).unwrap().layers.iter_mut() {
+            l.switches.solo = soloed.contains(&l.name.as_str());
+        }
+    };
+    let none: [&str; 0] = [];
+    let shown = |p: &Project| export(p).0;
+    assert_eq!(shown(&p), ["matte", "cut", "other"]);
+    solo(&mut p, &["cut"]);
+    assert_eq!(shown(&p), ["cut"]);
+
+    // a matte still cuts the soloed layer out, and is a picture of its own when only it is soloed
+    let layers = &mut p.comp_mut(cid).unwrap().layers;
+    let matte = layers[0].id;
+    layers[1].track_matte = Some(TrackMatte { layer: matte, kind: MatteKind::Alpha });
+    assert_eq!(export(&p), (vec!["cut".to_string()], vec!["matte".to_string()]));
+    solo(&mut p, &["matte"]);
+    assert_eq!(shown(&p), ["matte"]);
+    assert_eq!(export(&p).1, none);
 }
 
 #[test]
