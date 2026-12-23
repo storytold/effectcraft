@@ -920,6 +920,8 @@ fn replacing_audio_updates_only_full_length_layers() {
             let video = path.ends_with(".mov");
             let seconds = if path.ends_with("original.wav") {
                 2.01
+            } else if path.ends_with("shifted.wav") {
+                2.14
             } else if path.ends_with("long.wav") {
                 4.02
             } else {
@@ -967,4 +969,15 @@ fn replacing_audio_updates_only_full_length_layers() {
     assert_eq!(bounds(&s, whole), (1.0, 5.0));
     s.execute("file.replaceFootage", json!({"item":item,"path":file("video.mov")})).unwrap();
     assert_eq!(bounds(&s, whole), (1.0, 5.0));
+
+    // At 29 fps adding a one-frame shift to the out point can land a tick off the grid.
+    s.execute("comp.new", json!({"name":"Shifted","duration":10,"frameRate":29})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[file("shifted.wav")]})).unwrap()["items"][0].clone();
+    let layer = s.execute("layer.addItem", json!({"item":item,"time":0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.timing", json!({"layers":[layer],"delta":1.0 / 29.0})).unwrap();
+    s.execute("file.replaceFootage", json!({"item":item,"path":file("replacement.wav")})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let shifted = comp.layer(LayerId(layer)).unwrap();
+    assert_eq!(shifted.in_point, comp.frame_rate.tick_of(1));
+    assert_eq!(shifted.out_point, comp.frame_rate.tick_of(30));
 }

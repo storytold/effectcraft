@@ -1476,7 +1476,9 @@ fn reshape_layers(
                 && l.props.get("timeRemap").is_none()
             {
                 let end = |duration| c.frame_rate.snap_nearest(l.start_time + duration).max(l.start_time + c.frame_rate.frame_duration());
-                if l.out_point == end(before) {
+                // A frame move adds a rounded delta to a rounded out point. The sum
+                // can differ by one tick from rounding the shifted endpoint once.
+                if l.out_point.0.abs_diff(end(before).0) <= 1 {
                     l.out_point = end(after);
                 }
             }
