@@ -1247,3 +1247,39 @@ fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
     assert_eq!(value_of(&h, layer, "transform/rotation")[0], 40.0, "{field}");
     assert_eq!(undo_steps(&h), before + 2, "{field}: the value typed before the field was hidden is its own step");
 }
+
+/// #1072: Up and Down step a number being typed by 1, with Shift by 10, within its limits. The
+/// value is set once, on Enter, as one undo step, and Escape leaves it alone.
+#[test]
+fn arrows_step_a_value_being_typed() {
+    let (mut h, _) = harness();
+    let (layer, opacity, _) = open_transform(&mut h, "Plate");
+    let value = |h: &Harness<'_, EffectcraftApp>| value_of(h, layer, "transform/opacity")[0];
+    let field = format!("timeline.prop.{opacity}.value");
+
+    let before = undo_steps(&h);
+    let p = center(&h, &field);
+    click(&mut h, p, 1);
+    type_text(&mut h, "50");
+    key(&mut h, Key::ArrowUp);
+    key_with(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    key(&mut h, Key::Enter);
+    assert_eq!(value(&h), 41.0, "50, up 1, down 10");
+    assert_eq!(undo_steps(&h), before + 1, "one undo step for the whole edit");
+
+    for (typed, arrow, limit) in [("95", Key::ArrowUp, 100.0), ("5", Key::ArrowDown, 0.0)] {
+        h.run_steps(5);
+        click(&mut h, p, 1);
+        type_text(&mut h, typed);
+        key_with(&mut h, arrow, Modifiers::SHIFT);
+        key(&mut h, Key::Enter);
+        assert_eq!(value(&h), limit, "{typed} stops at the limit");
+    }
+
+    let before = undo_steps(&h);
+    h.run_steps(5);
+    click(&mut h, p, 1);
+    key(&mut h, Key::ArrowUp);
+    key(&mut h, Key::Escape);
+    assert_eq!((value(&h), undo_steps(&h)), (0.0, before), "Escape drops the step");
+}

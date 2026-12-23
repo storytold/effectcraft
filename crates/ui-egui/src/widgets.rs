@@ -97,7 +97,8 @@ fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Co
 
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
-/// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
+/// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]); Up and
+/// Down step it by 1, with Shift by 10.
 /// Returns (response, Some(new value) when changed, drag finished).
 pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
     let (rect, out, done, _) = hot_number_step_at(ui, rect_min, id, value, spec, t);
@@ -142,10 +143,18 @@ pub fn hot_number_step_at(
     if let Some(mut buf) = editing {
         let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
+        let text_id = id.with("text");
+        if ui.memory(|m| m.has_focus(text_id))
+            && let Some(by) = arrow_step(ui)
+            && let Some(v) = crate::num_math::calc(buf.trim().trim_end_matches(suffix), Some(value))
+        {
+            buf = format!("{:.decimals$}", (v + by).clamp(range.0, range.1));
+            select_all(ui.ctx(), text_id, &buf);
+        }
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
         let r = child.add(
             egui::TextEdit::singleline(&mut buf)
-                .id(id.with("text"))
+                .id(text_id)
                 .desired_width(er.width())
                 .font(Tokens::ui(12.0))
                 .margin(egui::Margin::symmetric(2, 1))
@@ -216,6 +225,19 @@ pub fn hot_number_step_at(
         ui.data_mut(|d| d.insert_temp(editing_id, format!("{value:.decimals$}")));
     }
     (rect, out, resp.drag_stopped(), None)
+}
+
+/// The Up and Down presses in a number being typed: 1 each, 10 with Shift, as in After Effects
+/// (#1072). `None` when there are none.
+fn arrow_step(ui: &Ui) -> Option<f64> {
+    let by = ui.input_mut(|i| {
+        // Shift first: a press without modifiers also matches with Shift held.
+        [(egui::Modifiers::SHIFT, 10.0), (egui::Modifiers::NONE, 1.0)]
+            .map(|(m, by)| by * (i.count_and_consume_key(m, egui::Key::ArrowUp) as f64 - i.count_and_consume_key(m, egui::Key::ArrowDown) as f64))
+            .iter()
+            .sum::<f64>()
+    });
+    (by != 0.0).then_some(by)
 }
 
 /// Mark a queued `prop.set` (with `selected`) as the typed `step` it came from, so every other
