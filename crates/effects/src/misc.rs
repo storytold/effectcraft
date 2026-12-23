@@ -89,15 +89,16 @@ fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// trades the ladder's banding for fine noise. A zoom sample never crosses the centre (its
 /// scale stays at or above 0, as in the evenly spaced blur).
 fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, seed: u32) -> Image {
-    use effectcraft_raster::{RADIAL_BLUR_SAMPLES as N, radial_blur_spin_degrees, radial_blur_zoom_scale};
+    use effectcraft_raster::{radial_blur_samples, radial_blur_spin_degrees, radial_blur_zoom_scale};
     if amount.abs() < 1e-6 {
         return img.clone();
     }
+    let n = radial_blur_samples(img.width, img.height, center, amount, zoom);
     // One step of the ladder (the samples are evenly spaced).
     let step = if zoom {
-        radial_blur_zoom_scale(1, amount) - radial_blur_zoom_scale(0, amount)
+        radial_blur_zoom_scale(1, n, amount) - radial_blur_zoom_scale(0, n, amount)
     } else {
-        radial_blur_spin_degrees(1, amount) - radial_blur_spin_degrees(0, amount)
+        radial_blur_spin_degrees(1, n, amount) - radial_blur_spin_degrees(0, n, amount)
     };
     let mut out = Image::new(img.width, img.height);
     let (maxx, maxy) = ((img.width as f64 - 0.5).max(0.5), (img.height as f64 - 0.5).max(0.5));
@@ -106,12 +107,12 @@ fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, see
             let (vx, vy) = (x as f64 + 0.5 - center.0, y as f64 + 0.5 - center.1);
             let j = crate::util::hash1(x as u32, y as u32, seed) as f64 - 0.5;
             let mut acc = [0.0f32; 4];
-            for i in 0..N {
+            for i in 0..n {
                 let (sx, sy) = if zoom {
-                    let k = (radial_blur_zoom_scale(i, amount) + j * step).max(0.0);
+                    let k = (radial_blur_zoom_scale(i, n, amount) + j * step).max(0.0);
                     (center.0 + vx * k, center.1 + vy * k)
                 } else {
-                    let deg = radial_blur_spin_degrees(i, amount) + j * step;
+                    let deg = radial_blur_spin_degrees(i, n, amount) + j * step;
                     let (s, c) = deg.to_radians().sin_cos();
                     (center.0 + vx * c - vy * s, center.1 + vx * s + vy * c)
                 };
@@ -120,7 +121,7 @@ fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, see
                     acc[ch] += p[ch];
                 }
             }
-            *px = acc.map(|v| v / N as f32);
+            *px = acc.map(|v| v / n as f32);
         }
     });
     out
@@ -850,7 +851,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("amount", "Amount", num(10.0), slider(0.0, 1000.0, 0.0, 100.0, 1)),
                 p("center", "Center", Value::Vec2([0.5, 0.5]), ParamUi::Point),
                 p("type", "Type", Value::Enum(0), popup(&["Spin", "Zoom"])),
-                // Our blur is always fully anti-aliased; the choice is kept for compatibility.
+                // The renderer does not read it; the choice is kept for compatibility.
                 p("antialiasing", "Antialiasing (Best Quality)", Value::Enum(0), popup(&["Low", "High"])),
                 p("randomSeed", "Random Seed", num(0.0), slider(0.0, 100000.0, 0.0, 1000.0, 0)),
             ],
