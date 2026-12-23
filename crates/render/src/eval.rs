@@ -163,7 +163,7 @@ impl<'a> EvalCtx<'a> {
 
     /// The source time a layer names at the context time: Time Remap's value when enabled, else
     /// the (stretch-aware) layer time.
-    fn named_source_time(&self, layer: &Layer) -> Tick {
+    pub fn named_source_time(&self, layer: &Layer) -> Tick {
         if let Some(tr) = layer.props.get("timeRemap") {
             return Tick::from_seconds_f64(self.value(layer, tr).as_f64());
         }

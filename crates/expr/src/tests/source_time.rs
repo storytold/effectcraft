@@ -27,6 +27,9 @@ fn source_time_follows_start_stretch_and_time_remap() {
     tr.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(10.0)), Keyframe::new(secs(1.0), Value::Scalar(0.0))];
     f.layer_mut(b).props.children.insert(0, tr.into());
     assert_close!(f.num("thisComp.layer('B').sourceTime(0.25)", 0.0), 8.75);
+    // Reversed: the time the layer names, not the tick earlier that picks its frame.
+    f.layer_mut(a).stretch = -100.0;
+    assert_eq!(f.num("thisComp.layer('A').sourceTime(1)", 0.0), 1.0);
 }
 
 /// A comp reached through a precomp layer's `source` carries the time that layer maps the
