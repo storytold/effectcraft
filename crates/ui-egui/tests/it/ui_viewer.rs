@@ -1419,6 +1419,26 @@ fn hidden_masked_layer_keeps_its_mask_path_editable() {
     assert_eq!(after.vertices[1..], before.vertices[1..]);
 }
 
+#[test]
+fn wireframe_preview_outlines_the_visible_part_of_a_masked_layer() {
+    let mut h = harness();
+    let plate = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("mask.new", json!({"layer": plate, "vertices": [[100, 60], [200, 60], [200, 120], [100, 120]], "closed": true})).unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    s.state.viewer.fast_previews = effectcraft_engine::commands::viewer_cmds::FastPreviews::Wireframe;
+    h.run_steps(2);
+    let expected = Rect::from_two_pos(screen(&h, [100.0, 60.0]), screen(&h, [200.0, 120.0]));
+    assert!(
+        h.output().shapes.iter().any(|c| {
+            let egui::Shape::Path(path) = &c.shape else { return false };
+            let bounds = Rect::from_points(&path.points);
+            path.closed && bounds.min.distance(expected.min) < 1.0 && bounds.max.distance(expected.max) < 1.0
+        }),
+        "the unselected layer's wireframe follows its mask"
+    );
+}
+
 /// #4344: a masked layer's handles sit on the area its mask leaves visible and scale from there,
 /// and a click beside that area picks what shows there instead.
 #[test]
