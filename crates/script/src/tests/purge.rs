@@ -32,6 +32,53 @@ fn an_open_undo_group_stays_one_step_after_a_purge() {
 }
 
 #[test]
+fn purging_undo_keeps_both_state_ids_across_a_merged_edit() {
+    // The second drag merges into the first, so the group's opening snapshot has no undo entry.
+    let result = ok(
+        &mut session(),
+        "var c = app.project.items.addComp('C', 100, 100, 1, 2, 30);
+         function drag(end) {
+             __call('comp.workArea', {comp: c.id, start: 0, end: end, merge: 'drag'});
+             return __call('edit.history.list', {}).states.filter(function (s) { return s.current; })[0].id;
+         }
+         var before = drag(1);
+         app.beginUndoGroup('Drag');
+         var after = drag(0.5);
+         app.purge(PurgeTarget.UNDO_CACHES);
+         app.endUndoGroup();
+         __call('edit.history.goto', {id: before, expect: after});
+         var first = c.workAreaDuration;
+         __call('edit.history.goto', {id: after, expect: before});
+         [first, c.workAreaDuration]",
+    );
+    assert_eq!(result.result, json!([1, 0.5]));
+}
+
+#[test]
+fn a_trimmed_group_after_repeated_purges_keeps_only_its_endpoints() {
+    let mut s = session();
+    s.prefs.general.undo_levels = 1;
+    ok(&mut s, "app.project.items.addFolder('Before');");
+    let start = s.history.current_id;
+    let end = ok(
+        &mut s,
+        "app.beginUndoGroup('Folders');
+         app.project.items.addFolder('A');
+         app.purge(PurgeTarget.UNDO_CACHES);
+         app.purge(PurgeTarget.UNDO_CACHES);
+         app.project.items.addFolder('B');
+         var list = __call('edit.history.list', {});
+         app.endUndoGroup();
+         list.states[list.current].id",
+    );
+    assert_eq!(s.history.undo.len(), 1);
+    s.execute_checked("edit.undo", json!({"expect": end.result})).unwrap();
+    assert_eq!(s.history.current_id, start);
+    assert_eq!(ok(&mut s, "app.project.numItems").result, json!(1));
+    assert!(!s.undo());
+}
+
+#[test]
 fn a_purge_in_a_group_does_not_bring_back_a_closed_project() {
     let mut s = session();
     ok(&mut s, "app.beginUndoGroup('G'); app.project.items.addFolder('Old'); app.newProject(); app.purge(PurgeTarget.UNDO_CACHES); app.endUndoGroup();");

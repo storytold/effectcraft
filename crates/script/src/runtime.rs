@@ -69,7 +69,7 @@ impl Outcome {
 pub(crate) struct Active {
     pub(crate) session: crate::ui::SessionParcel,
     pub(crate) output: Vec<String>,
-    /// Open groups: name, project snapshot, original bounded history and save generation.
+    /// Open groups: name, project snapshot, original bounded history and project epoch.
     /// The history snapshot preserves earlier steps if long groups hit the limit.
     pub(crate) groups: Vec<(String, Arc<Project>, History, u64)>,
     pub(crate) name: String,
@@ -98,9 +98,9 @@ impl Drop for Active {
         // An unexpected host unwind can bypass normal settlement. Preserve the outer group's
         // pre-script history before the parcel returns the actual session to its caller.
         if self.session.recoverable()
-            && let Some((name, snap, prior, saved)) = self.groups.first()
+            && let Some((name, snap, prior, epoch)) = self.groups.first()
         {
-            collapse(&mut self.session, name, snap, prior, *saved);
+            collapse(&mut self.session, name, snap, prior, *epoch);
         }
     }
 }
@@ -282,13 +282,13 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                     if name.is_empty() || name == "undefined" { "Script".into() } else { name },
                     snap,
                     a.session.history.clone(),
-                    a.session.saved_baseline_generation,
+                    a.session.script_ui.project_epoch,
                 ));
             }
             _ => {
                 if a.groups.len() == 1 {
-                    if let Some((name, snap, prior, saved)) = a.groups.pop() {
-                        collapse(&mut a.session, &name, &snap, &prior, saved);
+                    if let Some((name, snap, prior, epoch)) = a.groups.pop() {
+                        collapse(&mut a.session, &name, &snap, &prior, epoch);
                     }
                 } else {
                     a.groups.pop();
@@ -303,7 +303,11 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 /// Fold every command in a group into a single bounded-history entry, even if the
 /// oldest intermediate undo state was trimmed before the group ended.
-pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, saved_generation: u64) {
+pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, epoch: u64) {
+    // New and Open replace the project. Saving the current project keeps its group.
+    if s.script_ui.project_epoch != epoch {
+        return;
+    }
     let h = &mut s.history;
     if let Some(start) = h.undo.iter().rposition(|(_, p)| h.same_state(p, snap)) {
         // The group is short enough that its opening snapshot is still in history.
@@ -311,26 +315,29 @@ pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: 
         h.undo.truncate(start);
         h.undo.push((name.to_string(), first));
         h.merge_key = None;
-    } else if !h.same_state(&s.project, snap) && s.saved_baseline_generation == saved_generation && !h.undo.is_empty() {
+    } else if !h.same_state(&s.project, snap) && !h.undo.is_empty() {
         // The group exceeded Levels of Undo. Restore the pre-group history (including
         // older steps and redo branches) and record one step for the *whole* group.
-        // A New / Open Project changes the save generation; never resurrect the old history.
+        let current_id = h.current_id;
         h.restore_before_group(prior);
         h.record(name, snap.clone(), s.prefs.general.undo_levels.max(1) as usize);
+        h.current_id = current_id;
     }
 }
 
 /// The undo history was purged while a group is open: what came before the group must not come back
 /// when the group ends, and what the group did so far must stay one step.
 fn keep_group_after_purge(a: &mut Active) {
-    let levels = a.session.prefs.general.undo_levels.max(1) as usize;
-    // A New / Open Project or a save changes the generation: the group's start may be another project's.
-    if let Some((name, snap, prior, saved)) = a.groups.first_mut()
-        && *saved == a.session.saved_baseline_generation
+    if let Some((name, snap, prior, epoch)) = a.groups.first_mut()
+        && *epoch == a.session.script_ui.project_epoch
     {
-        *prior = a.session.history.clone();
-        if !a.session.history.same_state(&a.session.project, snap) {
-            a.session.history.record(name, snap.clone(), levels);
+        // Clear the saved history too, retaining the opening state's ID across repeated purges.
+        prior.clear();
+        let h = &mut a.session.history;
+        if h.current_id != prior.current_id {
+            // The purge didn't edit the project. Recording a new edit would replace its ID.
+            h.register(snap, prior.current_id);
+            h.undo.push((name.clone(), snap.clone()));
         }
     }
 }
@@ -747,8 +754,8 @@ impl Drop for Restore<'_> {
 /// and take the output so far.
 pub(crate) fn settle() -> Vec<String> {
     with_active(|a| {
-        if let Some((name, snap, prior, saved)) = a.groups.first().cloned() {
-            collapse(&mut a.session, &name, &snap, &prior, saved);
+        if let Some((name, snap, prior, epoch)) = a.groups.first().cloned() {
+            collapse(&mut a.session, &name, &snap, &prior, epoch);
             a.groups.clear();
         }
         a.session.sanitize_state();

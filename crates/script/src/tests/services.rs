@@ -33,6 +33,24 @@ impl Services for Mem {
 }
 
 #[test]
+fn saving_before_purging_undo_keeps_the_open_group() {
+    let mut s = super::session();
+    s.services = Arc::new(Mem::default());
+    s.path = Some("/browser/project.ecproj".into());
+    s.prefs.scripting.allow_scripts_write_files = true;
+    super::ok(
+        &mut s,
+        "app.beginUndoGroup('Folder'); app.project.items.addFolder('A'); app.project.save();
+         app.purge(PurgeTarget.UNDO_CACHES); app.endUndoGroup();",
+    );
+    assert!(!s.is_dirty());
+    assert!(s.undo() && s.is_dirty());
+    assert_eq!(super::ok(&mut s, "app.project.numItems").result, serde_json::json!(0));
+    assert!(s.redo() && !s.is_dirty());
+    assert_eq!(super::ok(&mut s, "app.project.item(1).name").result, serde_json::json!("A"));
+}
+
+#[test]
 fn a_script_opens_a_file_only_the_host_holds() {
     let mem = Arc::new(Mem::default());
     mem.write_file("/browser/data.txt", b"hello").unwrap();
