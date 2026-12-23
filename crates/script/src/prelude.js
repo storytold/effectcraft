@@ -859,7 +859,8 @@ MaskPropertyGroup.prototype = Object.create(PropertyGroup.prototype);
 MaskPropertyGroup.prototype.constructor = MaskPropertyGroup;
 (function () {
   var modes = { "None": 6812, "Add": 6813, "Subtract": 6814, "Intersect": 6815, "Lighten": 6816, "Darken": 6817, "Difference": 6818 };
-  function mask(o) { return { comp: o.__layer.__comp, layer: o.__layer.__id, mask: o.__uid }; }
+  // "@": a plain number would also mean a position, which is another mask once this one is removed.
+  function mask(o) { return { comp: o.__layer.__comp, layer: o.__layer.__id, mask: "@" + o.__uid }; }
   Object.defineProperty(MaskPropertyGroup.prototype, "maskMode", {
     get: function () { return modes[this.__info().maskMode]; },
     set: function (v) {

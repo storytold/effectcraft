@@ -41,3 +41,31 @@ fn a_wrong_mask_value_is_an_error() {
         assert!(error.message.contains(message), "{code}: {}", error.message);
     }
 }
+
+#[test]
+fn a_removed_mask_does_not_stand_for_another_one() {
+    let o = ok(
+        &mut session(),
+        r#"
+        var layer = app.project.items.addComp("C", 100, 100, 1, 1, 25).layers.addSolid([1, 1, 1], "S", 100, 100, 1), old = layer.Masks.addProperty("Mask");
+        // As many masks as the number of the old one, so that number is also a position.
+        while (layer.Masks.numProperties <= old.__uid) layer.Masks.addProperty("Mask");
+        function state() {
+          var all = [];
+          for (var i = 1; i <= layer.Masks.numProperties; i++) {
+            var m = layer.Masks.property(i);
+            all.push([m.color, m.maskMode, m.inverted, m.locked, m.maskMotionBlur, m.maskFeatherFalloff, m.rotoBezier].join());
+          }
+          return all.join(";");
+        }
+        old.remove();
+        var before = state(), taken = [];
+        [["color", [1, 0, 0.2]], ["maskMode", MaskMode.SUBTRACT], ["inverted", true], ["locked", true], ["maskMotionBlur", MaskMotionBlur.ON],
+         ["maskFeatherFalloff", MaskFeatherFalloff.FFO_LINEAR], ["rotoBezier", true]].forEach(function (a) {
+          try { old[a[0]] = a[1]; taken.push(a[0]); } catch (e) {}
+        });
+        [taken, state() === before]
+        "#,
+    );
+    assert_eq!(o.result, json!([[], true]));
+}
