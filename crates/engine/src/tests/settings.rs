@@ -1658,6 +1658,23 @@ fn window_graphics_is_validated() {
     assert_eq!(Prefs::from_json(r#"{"startup":{"windowGraphics":"dx9"}}"#).startup.window_graphics, "auto");
 }
 
+/// Turkish is stored as `tr` rather than a locale tag, and persists like every other language choice.
+#[test]
+fn turkish_interface_language_is_validated_and_persisted() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    assert!(crate::prefs::LANGUAGES.contains(&("Türkçe", "tr")));
+    for value in ["tr-TR", "tr_TR", "TR"] {
+        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
+    }
+    s.execute("prefs.set", json!({"key": "general.language", "value": "tr"})).unwrap();
+    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("tr"));
+    let mut tr = Session { config: Some(store), ..Default::default() };
+    tr.load_settings();
+    assert_eq!(tr.prefs.general.language, "tr");
+    assert_eq!(Prefs::from_json(r#"{"general":{"language":"tr"}}"#).general.language, "tr");
+}
+
 #[test]
 fn interface_language_is_validated_persisted_and_backward_compatible() {
     let store = Arc::new(MemoryConfig::default());

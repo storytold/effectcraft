@@ -38,14 +38,35 @@ pub(crate) fn has_arabic_catalog() -> bool {
     ARABIC_CATALOG.get().is_some()
 }
 
+/// An optional Turkish menu catalog. Nothing registers one yet: the loader that consumes
+/// `storytold/craft-i18n` (`locales/tr/effectcraft.tsv`) will add the setter alongside its
+/// caller, so until then Turkish stays hidden and falls back to English everywhere.
+static TURKISH_CATALOG: std::sync::OnceLock<&'static [(&'static str, &'static str, &'static str)]> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TURKISH_CATALOG: std::cell::Cell<Option<&'static [(&'static str, &'static str, &'static str)]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a Turkish catalog has been loaded into the runtime.
+pub(crate) fn has_turkish_catalog() -> bool {
+    #[cfg(test)]
+    if TEST_TURKISH_CATALOG.with(|c| c.get().is_some()) {
+        return true;
+    }
+    TURKISH_CATALOG.get().is_some()
+}
+
 /// Every language with a catalog, in the order Settings ▸ General ▸ Language lists them.
-const CATALOG_CODES: [&str; 14] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
+const CATALOG_CODES: [&str; 15] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "tr", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
 
 /// The active interface language: the stored preference when it names a catalog, otherwise `en`
 /// (English is the source of every label and needs no lookup).
 pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
     match app.session.prefs.general.language.as_str() {
-        "system" => system_language(),
+        // Apply catalog and platform gates on every read: `system_language` caches its answer on
+        // native, so that answer must not depend on which catalogs are loaded.
+        "system" => code(system_language()),
         stored => code(stored),
     }
 }
@@ -53,6 +74,9 @@ pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
 /// Resolve the interface language for `stored` preference on a specific platform (`is_web`).
 pub(crate) fn resolve_language(stored: &str, is_web: bool) -> &'static str {
     if stored == "ar" && (is_web || !has_arabic_catalog()) {
+        return "en";
+    }
+    if stored == "tr" && !has_turkish_catalog() {
         return "en";
     }
     if stored == "system" {
@@ -121,6 +145,12 @@ pub(crate) fn arabic(app: &EffectcraftApp) -> bool {
     language(app) == "ar"
 }
 
+/// The UI is in Turkish.
+#[cfg(test)]
+pub(crate) fn turkish(app: &EffectcraftApp) -> bool {
+    language(app) == "tr"
+}
+
 /// Whether `language` reads right-to-left.
 pub(crate) fn is_rtl_language(language: &str) -> bool {
     matches!(language, "ar" | "he")
@@ -165,9 +195,11 @@ pub fn set_system_locales(requested: Option<String>, browser: Vec<String>) {
     let _ = SYSTEM_LOCALES.set((requested, browser));
 }
 
-/// `requested` when EffectCraft has a catalog for it, else the first of `browser` it has a
-/// catalog for and `drawable` accepts (English counts), else English: someone who prefers Dutch,
-/// then Czech, gets Czech.
+/// `requested` when EffectCraft has a catalog for it that the web build shows, else the first of
+/// `browser` it has such a catalog for and `drawable` accepts (English counts), else English:
+/// someone who prefers Dutch, then Czech, gets Czech. A language [`resolve_language`] does not
+/// currently enable on web (`ar`, or an unloaded external catalog like `tr`) is passed over even
+/// when requested.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl Fn(&str) -> bool) -> &'static str {
     let english = |t: &str| t.split(['-', '_']).next().is_some_and(|p| p.eq_ignore_ascii_case("en"));
@@ -176,7 +208,7 @@ fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl F
         .into_iter()
         .chain(browser.iter().map(|t| (t.as_str(), false)))
         .map(|(t, asked)| (t, asked, supported(Some(t))))
-        .find(|(t, asked, code)| (*code != "en" && (*asked || drawable(code))) || english(t))
+        .find(|(t, asked, code)| (*code != "en" && resolve_language(code, true) == *code && (*asked || drawable(code))) || english(t))
         .map_or("en", |(_, _, code)| code)
 }
 
@@ -190,7 +222,8 @@ fn web_draws(language: &str) -> bool {
 
 /// The language EffectCraft shows for a BCP 47 locale (`ja-JP` → `ja`, `zh-Hans-CN` → `zh-hans`,
 /// `zh-TW` → `zh-hant`, `uk-UA` → `uk`, `es-ES` → `es`, `pt-BR` → `pt-br`, `cs-CZ` → `cs`,
-/// `ka-GE` → `ka`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`).
+/// `ka-GE` → `ka`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`, `tr-TR` → `tr`,
+/// which [`code`] then enables only when a Turkish catalog is loaded).
 fn supported(locale: Option<&str>) -> &'static str {
     let Some(locale) = locale else { return "en" };
     let mut parts = locale.split(['-', '_']);
@@ -207,6 +240,7 @@ fn supported(locale: Option<&str>) -> &'static str {
         "de" => "de",
         "fr" => "fr",
         "sv" => "sv",
+        "tr" => "tr",
         // The only Portuguese catalog: Brazil's, also for Portugal rather than English.
         "pt" => "pt-br",
         "zh" => {
@@ -233,6 +267,7 @@ const REVEAL_FINDER: &[(&str, &str, &str)] = &[
     ("pt-br", "Mostrar no Explorador", "Mostrar no gerenciador de arquivos"),
     ("fr", "Afficher dans l’Explorateur", "Afficher dans le gestionnaire de fichiers"),
     ("ru", "Показать в Проводнике", "Показать в файловом менеджере"),
+    ("tr", "Gezgin'de Göster", "Dosya Yöneticisinde Göster"),
 ];
 
 pub(crate) fn label<'a>(app: &EffectcraftApp, command: &str, source: &'a str) -> &'a str {
@@ -270,6 +305,13 @@ fn menu_catalog(language: &str) -> Option<&'static [(&'static str, &'static str,
             return Some(cat);
         }
         return ARABIC_CATALOG.get().copied();
+    }
+    if language == "tr" {
+        #[cfg(test)]
+        if let Some(cat) = TEST_TURKISH_CATALOG.with(|c| c.get()) {
+            return Some(cat);
+        }
+        return TURKISH_CATALOG.get().copied();
     }
     Some(match language {
         "ja" => JAPANESE,
@@ -372,6 +414,8 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
         // A colon before the history's (untranslated) action name: "Отменить: Comp1".
         "ru" => Some(("Отменить:", "Нечего отменять", "Повторить:", "Нечего повторять")),
         "sv" => Some(("Ångra", "Det går inte att ångra", "Gör om", "Det går inte att göra om")),
+        // A colon before the history's (untranslated) action name: "Geri Al: Comp1".
+        "tr" => Some(("Geri Al:", "Geri alınacak işlem yok", "Yinele:", "Yinelenecek işlem yok")),
         _ => None,
     };
     match e.command.as_str() {
@@ -8984,7 +9028,7 @@ mod tests {
             keys(&parse(TREE, mac).unwrap(), &mut actual);
         }
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if matches!(code, "ar" | "tr") && menu_catalog(code).is_none() {
                 continue;
             }
             let catalog = menu_catalog(code).unwrap_or_else(|| panic!("{code}: missing shipped menu catalog"));
@@ -9035,6 +9079,9 @@ mod tests {
     fn the_reveal_command_names_the_file_manager_in_every_catalog() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         for (code, explorer, manager) in REVEAL_FINDER {
+            if *code == "tr" && !has_turkish_catalog() {
+                continue;
+            }
             app.session.execute("prefs.set", json!({"key":"general.language", "value": code})).unwrap();
             assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), *explorer, "{code}");
             assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), *manager, "{code}");
@@ -9256,7 +9303,7 @@ mod tests {
         let new_comp = menu_entry("comp.new", "New Composition...");
         let closed_path = menu_entry("path.toggleClosed", "Closed");
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if matches!(code, "ar" | "tr") && menu_catalog(code).is_none() {
                 continue;
             }
             assert!(menu_catalog(code).is_some(), "{code}: missing shipped menu catalog");
@@ -9331,5 +9378,106 @@ mod tests {
 
         set_current("en");
         assert!(!is_rtl());
+    }
+
+    #[test]
+    fn turkish_match_system_and_web_respect_catalog_gate() {
+        let tags = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let czech = tags(&["cs-CZ"]);
+        assert_eq!(supported(Some("tr")), "tr");
+        assert_eq!(supported(Some("tr-TR")), "tr");
+        assert_eq!(supported(Some("tr_TR.UTF-8")), "tr");
+        assert!(web_draws("tr"), "Turkish uses Latin script covered by bundled fonts");
+
+        // Without a loaded Turkish catalog, both Match System and ?lang=tr skip Turkish.
+        assert_eq!(code(supported(Some("tr-TR"))), "en");
+        assert_eq!(resolve_language("tr", false), "en");
+        assert_eq!(resolve_language("tr", true), "en");
+        assert_eq!(first_supported(None, &tags(&["tr-TR", "cs-CZ"]), web_draws), "cs");
+        assert_eq!(first_supported(Some("tr"), &czech, web_draws), "cs");
+        assert_eq!(first_supported(Some("tr-TR"), &[], web_draws), "en");
+
+        static TR_TEST_CATALOG: &[(&str, &str, &str)] = &[("file.new", "New", "Yeni")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_TURKISH_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_TURKISH_CATALOG.with(|c| c.replace(Some(TR_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert_eq!(resolve_language(supported(Some("tr-TR")), false), "tr");
+        assert_eq!(resolve_language(supported(Some("tr-TR")), true), "tr");
+        assert_eq!(first_supported(None, &tags(&["tr-TR", "cs-CZ"]), web_draws), "tr");
+        assert_eq!(first_supported(Some("tr"), &czech, web_draws), "tr");
+    }
+
+    #[test]
+    fn turkish_availability_is_gated_on_catalog_and_verifies_real_translations() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        assert!(!turkish(&app));
+        assert!(!is_rtl_language("tr"));
+
+        // Stored "tr" preference falls back to English when no catalog is registered.
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "tr"})).unwrap();
+        assert_eq!(language(&app), "en");
+        assert_eq!(label(&app, "comp.new", "New Composition..."), "New Composition...");
+        assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), "Reveal in Explorer");
+
+        // Load a Turkish catalog scoped to this test thread.
+        static TR_TEST_CATALOG: &[(&str, &str, &str)] = &[("comp.new", "New Composition...", "Yeni Kompozisyon..."), ("file.new", "New", "Yeni")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_TURKISH_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_TURKISH_CATALOG.with(|c| c.replace(Some(TR_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert!(has_turkish_catalog());
+        assert!(turkish(&app));
+        assert!(!is_rtl());
+        assert_eq!(language(&app), "tr");
+        assert_eq!(label(&app, "comp.new", "New Composition..."), "Yeni Kompozisyon...");
+        // Platform file-manager labels and Undo/Redo history entries bypass menu_catalog.
+        assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), "Gezgin'de Göster");
+        assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), "Dosya Yöneticisinde Göster");
+        let entry_of = |app: &EffectcraftApp, command: &str| {
+            let (_, e) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command).unwrap();
+            entry(app, e, e.label.clone())
+        };
+        assert_eq!(entry_of(&app, "edit.undo"), "Geri alınacak işlem yok");
+        assert_eq!(entry_of(&app, "edit.redo"), "Yinelenecek işlem yok");
+        app.session.execute("comp.new", json!({"name": "A", "duration": 1})).unwrap();
+        let action = app.session.history.undo.last().map(|u| u.0.clone()).unwrap();
+        assert_eq!(entry_of(&app, "edit.undo"), format!("Geri Al: {action}"));
+        app.session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(entry_of(&app, "edit.redo"), format!("Yinele: {action}"));
+    }
+
+    #[test]
+    fn bundled_fonts_draw_turkish_characters() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let tokens = crate::theme::Tokens::for_kind(crate::theme::ThemeKind::Dark);
+        crate::theme::install(&ctx, &tokens, "en");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        ctx.fonts_mut(|fonts| {
+            for family in [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Monospace,
+                egui::FontFamily::Name("medium".into()),
+                egui::FontFamily::Name("semibold".into()),
+            ] {
+                let font = egui::FontId::new(13.0, family);
+                let missing = fonts.layout_no_wrap("\u{10ffff}".into(), font.clone(), egui::Color32::WHITE).rows[0].glyphs[0].uv_rect;
+                for ch in "çğıöşüÇĞİÖŞÜ".chars() {
+                    let uv = fonts.layout_no_wrap(ch.to_string(), font.clone(), egui::Color32::WHITE).rows[0].glyphs[0].uv_rect;
+                    assert!(uv.size.x > 0.0 && uv.size.y > 0.0, "empty glyph for {ch} in {font:?}");
+                    assert_ne!((uv.min, uv.max), (missing.min, missing.max), "replacement glyph for {ch} in {font:?}");
+                }
+            }
+        });
     }
 }
