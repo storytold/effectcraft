@@ -313,6 +313,25 @@ fn a_new_ease_on_a_fixed_key_moves_its_roving_keys() {
     assert_eq!(s.state.selected_keys[0].time, back);
 }
 
+/// A previous project can have roving keys at stored times that do not yet follow the new ease.
+/// Editing the start of one run must not re-time the rest of the property.
+#[test]
+fn an_ease_edit_leaves_separate_roving_runs_alone() {
+    let (mut s, l) = setup();
+    let path = "transform/position";
+    animate(&mut s, l, path, &[(0.0, json!([0, 0])), (0.3, json!([150, 0])), (2.0, json!([200, 0])), (2.3, json!([350, 0])), (4.0, json!([400, 0]))]);
+    let comp = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(l)).unwrap();
+    let keys = &mut layer.props.prop_mut(path).unwrap().keys;
+    keys[1].roving = true;
+    keys[3].roving = true;
+    let before = [keys[1].time, keys[3].time];
+    s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 0.0, "side": "out", "speed": 0, "influence": 80})).unwrap();
+    let keys = prop(&s, l, path).keys;
+    assert_ne!(keys[1].time, before[0]);
+    assert_eq!(keys[3].time, before[1]);
+}
+
 #[test]
 fn editing_a_muted_endpoint_does_not_move_the_last_active_key() {
     let (mut s, l) = setup();

@@ -602,6 +602,12 @@ fn segment_eases<K: Borrow<Keyframe>>(keys: &[K], i: usize, dur: f64, len: f64) 
 /// the time the layer passes it and that moment's ease. The first and last keys never rove.
 /// Returns true when any key time changed. Key order is preserved.
 pub fn retime_roving(keys: &mut [Keyframe], spatial: bool) -> bool {
+    retime_roving_where(keys, spatial, |_, _| true)
+}
+
+/// Re-time only the runs selected by their fixed endpoint indices. Keep the whole key list
+/// available for auto-Bezier tangents and eases, which can depend on neighbours outside a run.
+pub fn retime_roving_where(keys: &mut [Keyframe], spatial: bool, affected: impl Fn(usize, usize) -> bool) -> bool {
     let n = keys.len();
     if n < 3 {
         for k in keys.iter_mut() {
@@ -618,7 +624,7 @@ pub fn retime_roving(keys: &mut [Keyframe], spatial: bool) -> bool {
     let mut a = 0;
     while a < n - 1 {
         let Some(b) = (a + 1..n).find(|&j| !keys[j].roving) else { break };
-        if b > a + 1 {
+        if b > a + 1 && affected(a, b) {
             // Cumulative path length (spatial) or value distance (other) of the run a..=b.
             let mut acc = vec![0.0];
             for i in a..b {

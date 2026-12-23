@@ -760,6 +760,10 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
                                     prop: c2.prop.uid,
                                     dim: c2.editable.then_some(c2.dim),
                                     time: k2.time,
+                                    index: k2.idx,
+                                    count: c2.prop.keys.len(),
+                                    value: c2.prop.keys[k2.idx].value.clone(),
+                                    roving: c2.prop.keys[k2.idx].roving,
                                     out: h2.out,
                                     key: (k2.t, k2.v),
                                     end: (h2.t, h2.v),
@@ -783,9 +787,7 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
                     let dt = if time_ok { tm.t(pt.x) - tm.t(press.x) } else { 0.0 };
                     let dv = if value_ok { vmap(pt.y) - vmap(press.y) } else { 0.0 };
                     let merge = format!("ghandle-{uid}-{}", k.idx);
-                    for g in &grabs {
-                        actions.push(("keys.setEase".into(), g.ease(g.end.0 + dt, g.end.1 + dv, speed, &merge)));
-                    }
+                    drag_handles(app, &ctx, &grabs, (dt, dv), speed, &merge, actions);
                 }
                 if hresp.drag_stopped() {
                     ctx.data_mut(|dd| {
@@ -1105,6 +1107,10 @@ struct HandleGrab {
     /// `None` for a property drawn as one curve (spatial).
     dim: Option<usize>,
     time: Tick,
+    index: usize,
+    count: usize,
+    value: Value,
+    roving: bool,
     out: bool,
     key: (f64, f64),
     end: (f64, f64),
@@ -1114,9 +1120,39 @@ struct HandleGrab {
     dur: f64,
 }
 
+/// An earlier handle in this drag can re-time the next one. Resolve each spatial
+/// key against the current project just before applying its command.
+fn drag_handles(app: &mut EffectcraftApp, ctx: &egui::Context, grabs: &[HandleGrab], (dt, dv): (f64, f64), speed: bool, merge: &str, actions: &mut Actions) {
+    for g in grabs {
+        let params = |time| g.ease(time, g.end.0 + dt, g.end.1 + dv, speed, merge);
+        if g.dim.is_some() {
+            actions.push(("keys.setEase".into(), params(g.time)));
+        } else if let Some(time) = g.current_time(app)
+            && let Err(e) = crate::menus::invoke(app, ctx, "keys.setEase", params(time))
+        {
+            app.ui.status = e;
+        }
+    }
+}
+
 impl HandleGrab {
+    /// Roving preserves order and values. Do not redirect a stale grab to the nearest key
+    /// when a different edit has removed, reordered or replaced the selected key.
+    fn current_time(&self, app: &EffectcraftApp) -> Option<Tick> {
+        let keys = &app.session.active_comp()?.layer(self.layer)?.props.find(self.prop)?.keys;
+        let k = keys.get(self.index)?;
+        let selected = KeyRef { layer: self.layer, prop: self.prop, time: k.time };
+        (keys.len() == self.count
+            && k.roving == self.roving
+            && k.value == self.value
+            && (k.time == self.time || k.roving)
+            && !k.muted
+            && app.session.state.selected_keys.contains(&selected))
+        .then_some(k.time)
+    }
+
     /// `keys.setEase` putting the handle's end at (`t` comp seconds, `v` in the graph).
-    fn ease(&self, t: f64, v: f64, speed: bool, merge: &str) -> serde_json::Value {
+    fn ease(&self, time: Tick, t: f64, v: f64, speed: bool, merge: &str) -> serde_json::Value {
         let dir = if self.out { 1.0 } else { -1.0 };
         let dt = ((t - self.key.0) * dir).max(self.dur * 0.001);
         let influence = (dt / self.dur.max(1e-9) * 100.0).clamp(0.1, 100.0);
@@ -1128,7 +1164,7 @@ impl HandleGrab {
         };
         let side = if self.out { "out" } else { "in" };
         let mut params =
-            json!({"layer": self.layer.0, "prop": self.prop, "time": self.time.seconds(), "side": side, "speed": sp, "influence": influence, "merge": merge});
+            json!({"layer": self.layer.0, "prop": self.prop, "time": time.seconds(), "side": side, "speed": sp, "influence": influence, "merge": merge});
         if let Some(d) = self.dim {
             params["dim"] = json!(d);
         }

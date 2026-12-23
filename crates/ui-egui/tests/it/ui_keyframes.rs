@@ -436,6 +436,40 @@ fn a_graph_handle_drag_moves_the_handles_of_every_selected_key() {
     assert!((handle(&h, 0).x - k0.x - px_per_s * 0.2).abs() < 2.0, "key 0's handle moved on screen");
 }
 
+/// A saved roving key can be far from where the new ease will put it. After the fixed
+/// handle moves it, applying the second handle at its old time would edit the fixed key again.
+#[test]
+fn a_grabbed_roving_handle_still_targets_the_moved_key() {
+    let (mut h, id, _) = harness();
+    let s = &mut h.state_mut().session;
+    let path = "transform/position";
+    for (t, x) in [(0.0, 0), (0.3, 300), (2.0, 400)] {
+        s.execute("prop.addKey", json!({"layer": id.0, "path": path, "time": t, "value": [x, 0]})).unwrap();
+    }
+    let comp = s.active_comp_id().unwrap();
+    let p = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(id).unwrap().props.prop_mut(path).unwrap();
+    let uid = p.uid;
+    p.keys[1].roving = true;
+    s.execute("prop.select", json!({"layer": id.0, "prop": uid})).unwrap();
+    s.execute("keys.select", json!({"keys": [{"layer": id.0, "prop": uid, "time": 0.0}, {"layer": id.0, "prop": uid, "time": 0.3}]})).unwrap();
+    h.state_mut().ui.timeline.graph_editor = true;
+    h.run_steps(4);
+    let center = |name: String| {
+        let e = h.state().auto.find(&name).unwrap().clone();
+        pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
+    };
+    let start = center(format!("timeline.graph.handle.{uid}.0.0.out"));
+    let first = center(format!("timeline.graph.key.{uid}.0.0"));
+    let second = center(format!("timeline.graph.key.{uid}.0.1"));
+    let width = second.x - first.x;
+    let expected = (start.x - first.x) / width + 0.4;
+    drag(&mut h, start, start + egui::vec2(width * 0.4, 0.0), Default::default());
+    let keys = &h.state().session.active_comp().unwrap().layer(id).unwrap().props.prop(path).unwrap().keys;
+    assert!(keys[1].time.seconds() > 0.6, "the original time is now closer to the fixed key");
+    let influence = keys[0].out_ease[0].influence;
+    assert!((influence - f64::from(expected)).abs() < 0.02, "the roving handle overwrote the fixed one: {influence} vs {expected}");
+}
+
 #[test]
 fn graph_editor_buttons_that_do_not_fit_move_to_the_more_menu() {
     let (mut h, _, _) = harness();

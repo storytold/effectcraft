@@ -424,6 +424,7 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             k.in_interp = Interp::Bezier;
         }
+        let both = k.auto_bezier || k.continuous;
         k.auto_bezier = false;
         // Continuous Bezier keys keep matching speeds on both sides.
         if k.continuous {
@@ -444,7 +445,8 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // On a motion path the roving keys beside this one follow its ease; the selection follows them.
         let old: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
-        if retime_roving(&mut pr.keys, true) {
+        let affected = |a, b| (a < i && i < b) || (a == i && (out || both)) || (b == i && (!out || both));
+        if effectcraft_keyframe::retime_roving_where(&mut pr.keys, true, affected) {
             let selected = super::prop::comp_key_selection(st, cid).into_iter().flatten();
             for r in selected.filter(|r| r.layer == lid && r.prop == uid) {
                 if let Some(k) = old.binary_search(&r.time).ok().and_then(|i| pr.keys.get(i)) {
