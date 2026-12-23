@@ -400,6 +400,120 @@ fn post_render_actions_import_and_set_proxy() {
 }
 
 #[test]
+fn saved_exr_pass_selection_exports_and_skips_incompatible_post_render_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, exporter) = rq();
+    let inner = s.active_comp_id().unwrap();
+    let layer = s.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap()["layer"].clone();
+    s.execute("comp.new", json!({"name": "Outer"})).unwrap();
+    let outer = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": inner.0})).unwrap();
+    let passes = json!({"composite": false, "layers": [layer], "depth": true, "multipart": true});
+    for (name, action) in [("export", PostRenderAction::None), ("replace", PostRenderAction::ImportAndReplace), ("proxy", PostRenderAction::SetProxy)] {
+        let output = dir.path().join(format!("{name}.exr"));
+        s.execute_checked("renderQueue.add", json!({"comp": inner.0, "output": output, "exrSelection": passes})).unwrap();
+        // A project saved by a version that allowed replacement/proxy actions without a composite.
+        Arc::make_mut(&mut s.project).render_queue.last_mut().unwrap().post_render = action;
+    }
+    let all = json!({"composite": true, "layers": [], "depth": false, "allLayers": true});
+    s.execute_checked("renderQueue.add", json!({"comp": inner.0, "output": dir.path().join("all.exr"), "exrSelection": all})).unwrap();
+    s.execute_checked("renderQueue.add", json!({"comp": inner.0, "output": dir.path().join("default.exr")})).unwrap();
+    let path = dir.path().join("passes.ecproj");
+    s.execute_checked("file.saveAs", json!({"path": path})).unwrap();
+    let mut reopened = Session { exporter: Some(exporter.clone()), importer: Some(Arc::new(MockImporter)), ..Default::default() };
+    reopened.execute_checked("file.open", json!({"path": path})).unwrap();
+    let restored: Vec<_> = reopened.project.render_queue.iter().map(|item| json!(item.output.exr_selection)).collect();
+    assert_eq!(restored, [passes.clone(), passes.clone(), passes, all, serde_json::Value::Null]);
+    let items_before = reopened.project.items.len();
+    reopened.drain_events();
+    reopened.execute_checked("renderQueue.render", json!({})).unwrap();
+    assert_eq!(exporter.log.lock().unwrap().len(), 5, "all exports complete");
+    assert_eq!(reopened.project.items.len(), items_before);
+    assert!(matches!(reopened.project.comp(outer).unwrap().layers[0].source, LayerSource::Comp { item } if item == inner));
+    assert!(reopened.project.item(inner).unwrap().proxy.is_none());
+    let warnings: Vec<_> = reopened
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, Event::Toast { message, error: true } if message.contains("Include Composite")))
+        .collect();
+    assert_eq!(warnings.len(), 2, "warn only for the two skipped actions");
+}
+
+#[test]
+fn only_reuse_in_the_primary_exr_modules_segments_blocks_post_render_actions() {
+    use effectcraft_project::render_queue::{OutputModule, RenderQueueItem, RenderStatus, TimeSpan, sequence_path};
+
+    struct ReuseExporter {
+        reuse_in_module: String,
+        reused: Mutex<Vec<String>>,
+    }
+
+    impl Exporter for ReuseExporter {
+        fn formats(&self) -> Vec<OutputFormat> {
+            vec![OutputFormat::ExrSequence]
+        }
+
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            let comp = job.project.comp(job.item.comp).unwrap();
+            let first = job.item.settings.first_frame(comp);
+            let reused_frames = job.item.output.output == self.reuse_in_module && first > 0;
+            let path = sequence_path(job.path, first);
+            if reused_frames {
+                self.reused.lock().unwrap().push(path.clone());
+            }
+            Ok(ExportResult { path, reused_frames, ..Default::default() })
+        }
+    }
+
+    for action in [PostRenderAction::ImportAndReplace, PostRenderAction::SetProxy] {
+        for reuse_in_primary in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = comp();
+            let inner = s.active_comp_id().unwrap();
+            s.execute("comp.new", json!({"name": "Outer"})).unwrap();
+            let outer = s.active_comp_id().unwrap();
+            s.execute("layer.addItem", json!({"item": inner.0})).unwrap();
+            let module = |name: &str| OutputModule {
+                output: dir.path().join(format!("{name}_[#####].exr")).to_string_lossy().into_owned(),
+                ..OutputModule::for_format(OutputFormat::ExrSequence)
+            };
+            let primary = module("primary");
+            let secondary = module("secondary");
+            let exporter = Arc::new(ReuseExporter {
+                reuse_in_module: if reuse_in_primary { primary.output.clone() } else { secondary.output.clone() },
+                reused: Mutex::default(),
+            });
+            s.exporter = Some(exporter.clone());
+            s.importer = Some(Arc::new(MockImporter));
+            s.prefs.export.segment_sequences = true;
+            s.prefs.export.segment_sequence_files = 2;
+            let mut item = RenderQueueItem::new(1, inner);
+            item.settings.time_span = TimeSpan::Custom { start: Tick::ZERO, end: FrameRate::FPS_30.tick_of(4) };
+            item.settings.skip_existing = true;
+            item.output = primary;
+            item.extra_outputs.push(secondary);
+            item.post_render = action;
+            Arc::make_mut(&mut s.project).render_queue.push(item);
+
+            s.start_render(true).unwrap();
+            let item = &s.project.render_queue[0];
+            assert_eq!(item.status, RenderStatus::Done);
+            assert!(item.last_output.as_deref().is_some_and(|path| path.contains("primary_001")));
+            let reused = exporter.reused.lock().unwrap();
+            assert_eq!(reused.len(), 1);
+            assert!(reused[0].contains(if reuse_in_primary { "primary_002" } else { "secondary_002" }));
+
+            let applied = match action {
+                PostRenderAction::ImportAndReplace => matches!(s.project.comp(outer).unwrap().layers[0].source, LayerSource::Footage { .. }),
+                PostRenderAction::SetProxy => s.project.item(inner).unwrap().proxy.is_some(),
+                PostRenderAction::None | PostRenderAction::Import => false,
+            };
+            assert_eq!(applied, !reuse_in_primary, "{action:?}, reuse in primary: {reuse_in_primary}");
+        }
+    }
+}
+
+#[test]
 fn templates_save_apply_default_and_persist() {
     let (mut s, _) = rq();
     let t = s.execute("renderQueue.templates", json!({})).unwrap();

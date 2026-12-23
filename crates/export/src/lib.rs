@@ -35,6 +35,7 @@
 
 mod encode;
 pub mod exr_out;
+mod exr_sequence;
 mod hevc_av1;
 mod out;
 mod pipeline;
@@ -219,6 +220,8 @@ pub struct Report {
     pub seconds: f64,
     pub bytes: u64,
     pub audio: bool,
+    /// At least one sequence frame was kept by Skip Existing Files.
+    pub reused_frames: bool,
     /// The render log, when one was written.
     pub log: Option<String>,
     /// Files that went to an overflow folder.
@@ -425,37 +428,41 @@ fn first_frame_number(job: &Job, comp: &Comp) -> i64 {
 async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let f0 = first_frame_number(cx, comp);
     let fmt = cx.output.format;
+    if fmt == OutputFormat::ExrSequence
+        && let Some(selection) = &cx.output.exr_selection
+    {
+        let (bytes, reused_frames) = exr_sequence::write(cx, comp, selection, (w, h), f0, st).await?;
+        return Ok(Report {
+            path: sequence_path(cx.path, f0),
+            frames: 0,
+            width: w,
+            height: h,
+            seconds: 0.0,
+            bytes,
+            audio: false,
+            reused_frames,
+            log: None,
+            overflow: vec![],
+            timing: Default::default(),
+        });
+    }
     let channels = match cx.output.channels {
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
     let batch = batch_size();
     let mut bytes = 0u64;
+    let mut reused_frames = false;
     let mut i = 0;
     while i < st.total {
         let end = (i + batch).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        reused_frames |= (ks.len() as u64) < end - i;
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
-                // Do not open a file for a failed draw.
-                check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
                 let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
-                if cx.sink.is_some() && cx.options.strict_footage {
-                    // Charge parallel encoders as they grow, before holding a complete frame.
-                    let mut file = cx.create(&path)?;
-                    write_still(cx, &mut file, &img, comp, output)?;
-                    if let out::Out::Mem { path, cur, .. } = &mut file {
-                        *path = cx.place(path, cur.get_ref().len() as u64);
-                    }
-                    return file.finish();
-                }
-                // Encode in memory first: the storage hook decides where it fits.
-                let mut buf = std::io::Cursor::new(Vec::new());
-                write_still(cx, &mut buf, &img, comp, output)?;
-                let data = buf.into_inner();
-                let path = cx.place(&path, data.len() as u64);
-                cx.write_frame(&path, &data)
+                publish_sequence_frame(cx, &path, |mut file| write_still(cx, &mut file, &img, comp, output))
             })
             .await;
         for r in written {
@@ -472,10 +479,34 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         seconds: 0.0,
         bytes,
         audio: false,
+        reused_frames,
         log: None,
         overflow: vec![],
         timing: Default::default(),
     })
+}
+
+trait FrameWriter: std::io::Write + std::io::Seek {}
+impl<T: std::io::Write + std::io::Seek> FrameWriter for T {}
+
+/// Share the strict module budget and replacement journal across ordinary and layered frames.
+fn publish_sequence_frame(cx: &Cx<'_>, path: &str, encode: impl FnOnce(&mut dyn FrameWriter) -> Result<()>) -> Result<u64> {
+    check_vector_draw(&cx.vector_failure)?;
+    if cx.sink.is_some() && cx.options.strict_footage {
+        // Charge each encoder as its buffer grows, before holding a complete frame.
+        let mut file = cx.create(path)?;
+        encode(&mut file)?;
+        if let out::Out::Mem { path, cur, .. } = &mut file {
+            *path = cx.place(path, cur.get_ref().len() as u64);
+        }
+        return file.finish();
+    }
+    // Size determines the storage folder. Native replacements must enter the frame journal.
+    let mut buf = std::io::Cursor::new(Vec::new());
+    encode(&mut buf)?;
+    let data = buf.into_inner();
+    let path = cx.place(path, data.len() as u64);
+    cx.write_frame(&path, &data)
 }
 
 struct StillOutput {
@@ -495,35 +526,12 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
             // The frame was rendered without the HDR step (`RenderOpts::skip_hdr_step`) and is
             // decoded with the output space's curve, in the output space's primaries.
             let pipe = effectcraft_render::color::Pipe::of(&cx.project.settings);
-            let dec = pipe.output_linear();
-            let lin3 = |c: [f32; 3]| dec.apply(c.map(|v| v.max(0.0)));
-            let mut data = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    let p = if x < img.width && y < img.height { img.data[img.idx(x, y)] } else { [0.0; 4] };
-                    let (c, a) = match channels {
-                        // Alpha is coverage, not encoded colour: written as it is.
-                        Channels::Alpha => ([p[3].clamp(0.0, 1.0); 3], 1.0),
-                        Channels::Rgba => {
-                            let a = p[3].clamp(0.0, 1.0);
-                            let c = if a > 0.0 { lin3([p[0] / a, p[1] / a, p[2] / a]).map(|v| v * a) } else { [0.0; 3] };
-                            (c, a)
-                        }
-                        Channels::Rgb => {
-                            // The background is added to the output-encoded frame as it is, as every other output
-                            // does (`Image::to_rgba8_over`), then decoded with the frame: same colour as a PNG.
-                            let k = 1.0 - p[3].clamp(0.0, 1.0);
-                            (lin3([0, 1, 2].map(|i| p[i] + comp.background[i] * k)), 1.0)
-                        }
-                    };
-                    data.extend_from_slice(&[c[0], c[1], c[2], a]);
-                }
-            }
+            let data = exr_sequence::linear_pixels(img, comp, (w, h), channels, &pipe);
             // Scan lines with the module's compression and sample type (`exr_out`), naming the primaries and
             // white the values are in (the output space's), for Nuke, AE and Blender.
             let om = cx.output;
             let chroma = Some(pipe.output_linear_space().exr_chromaticities());
-            exr_out::write_rgba(file, &data, (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
+            exr_out::write_rgba(file, data.as_flattened(), (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         OutputFormat::JpegSequence => {
@@ -613,7 +621,19 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     job.add_time(pipeline::Stage::EncodeWrite, t);
     finished?;
     let bytes = job.timed(pipeline::Stage::EncodeWrite, || file.finish())?;
-    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: false, log: None, overflow: vec![], timing: Default::default() })
+    Ok(Report {
+        path,
+        frames: 0,
+        width: w,
+        height: h,
+        seconds: 0.0,
+        bytes,
+        audio: false,
+        reused_frames: false,
+        log: None,
+        overflow: vec![],
+        timing: Default::default(),
+    })
 }
 
 fn validate_gif_dimensions(w: u32, h: u32) -> Result<()> {

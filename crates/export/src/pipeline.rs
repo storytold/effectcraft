@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use effectcraft_project::render_queue::{
     AlphaMode, Channels, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, RenderLog, RenderTiming, ResizeQuality, SwitchOverride, log_path,
 };
-use effectcraft_project::{BitDepth, Comp, Project};
+use effectcraft_project::{BitDepth, Comp, LayerId, Project};
 use effectcraft_raster::Image;
 use effectcraft_render::{Backend, LayerCache, RenderOpts, Renderer};
 use effectcraft_time::Tick;
@@ -649,6 +649,21 @@ impl<'a> Cx<'a> {
         out
     }
 
+    /// Settle the shared compositor before a serial output renders its first frame.
+    /// Probe ordinary composition frames and drop the pixels immediately. Selected EXR
+    /// produces its requested passes separately, one frame at a time.
+    pub(crate) fn settle_serial_renderer(&self, comp: &Comp, first: u64, end: u64, mut pending: impl FnMut(u64) -> bool) {
+        let end = end.min(first.saturating_add((1 + PROBE_FRAMES + PROBE_CPU_FRAMES) as u64));
+        let frames: Vec<_> = std::iter::once(first).chain((first + 1..end).filter(|&i| pending(i))).collect();
+        // Selected passes are not timed here. Reporting the discarded probe alone as render
+        // time would omit every render that produced the selected EXR pixels.
+        drop(self.probe(&frames, &|i, on| drop(self.frame_on(comp, i, on))));
+        // None of these frames was written. The real composite renders record their own times.
+        if let Some(ft) = &self.frame_times {
+            ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        }
+    }
+
     /// Choose the job's compositor by timing both on the first frames of `ks` (#3335), as the
     /// viewer's Auto does per comp: frame 0 warms each up (layer cache misses, uploads, kernel
     /// builds) untimed, then the GPU renders the next [`PROBE_FRAMES`] under its in-flight cap
@@ -888,6 +903,32 @@ impl<'a> Cx<'a> {
             ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
         }
         img
+    }
+
+    pub(crate) async fn exr_layer_frame(&self, comp: &Comp, i: u64, layer: LayerId) -> crate::Result<Image> {
+        let sample = self.job.settings.sample(comp, i);
+        let first = match sample {
+            FrameSample::Progressive(t) | FrameSample::Fields { first: t, .. } => t,
+        };
+        let id = self.job.comp;
+        let isolated = crate::exr_out::isolate_exr_layer(&self.project, id, layer, first)
+            .ok_or_else(|| crate::ExportError::Encode(format!("Cannot isolate composition layer {}", layer.0)))?;
+        let base = self.renderer_on(self.backend());
+        // Solo and opacity change the render context. Keep isolated buffers out of the job's shared cache.
+        let mut renderer = Renderer::new(&isolated.project, base.footage, base.opts);
+        renderer.expr = base.expr;
+        renderer.accel = base.accel;
+        renderer.vector_failure = base.vector_failure;
+        let img = sample_image(sample, async |t| effectcraft_render::passes::comp_frame(&renderer, id, t).await).await;
+        Ok(self.crop_resize(img))
+    }
+
+    /// The auxiliary compositor already resolves visible surfaces in active-camera space. Use a
+    /// CPU renderer so the synchronous pass also works with deferred browser GPU readbacks.
+    pub(crate) fn exr_depth_at(&self, t: Tick) -> Option<effectcraft_raster::AuxChannels> {
+        let mut renderer = self.renderer_on(crate::JobRenderer::Cpu);
+        renderer.accel = None;
+        renderer.comp_aux(self.job.comp, t)
     }
 
     /// Output frame `i` as the H.264 export's 4:2:0 planes at `w`×`h`, rendered and converted
@@ -1214,6 +1255,16 @@ pub(crate) fn describe_choice(c: &Choice) -> String {
         format!("{name} ({})", c.why)
     } else {
         format!("{name} ({}: GPU {}, CPU {})", c.why, ms(c.gpu_ms), ms(c.cpu_ms))
+    }
+}
+
+async fn sample_image(sample: FrameSample, render: impl AsyncFn(Tick) -> Image) -> Image {
+    match sample {
+        FrameSample::Progressive(t) => render(t).await,
+        FrameSample::Fields { first, second, upper_first } => {
+            let a = render(first).await;
+            if second == first { a } else { interleave(&a, &render(second).await, upper_first) }
+        }
     }
 }
 

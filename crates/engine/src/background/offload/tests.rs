@@ -79,7 +79,7 @@ fn protocol_round_trips() {
     s.execute("renderQueue.add", serde_json::json!({})).unwrap();
     let item = s.project.render_queue[0].clone();
     let reqs = [
-        WorkerJob::Render { strict_footage: true, items: vec![vec![(item.clone(), "/out.gif".into())]] },
+        WorkerJob::Render { strict_footage: true, items: vec![vec![RenderOutput { item: item.clone(), path: "/out.gif".into(), module: 0 }]] },
         WorkerJob::Warp { comp, layer: LayerId(3), effect: 9 },
         WorkerJob::WarpPlan { comp, layer: LayerId(3), effect: 9, time: Tick::from_seconds_f64(0.5) },
         WorkerJob::RotoFreeze { comp, layer: LayerId(3), effect: 9 },
@@ -137,7 +137,14 @@ fn protocol_round_trips() {
         WorkerReply::Render { state: JobState { current: Some(3), done: 4, total: 10, items_total: 1, ..Default::default() } },
         WorkerReply::Item { update: ItemUpdate::Started { id: 3, unix: 1_700_000_000 } },
         WorkerReply::Item {
-            update: ItemUpdate::Finished { id: 3, status: RenderStatus::Failed("x".into()), seconds: 1.5, output: Some("/a.gif".into()), timing: None },
+            update: ItemUpdate::Finished {
+                id: 3,
+                status: RenderStatus::Failed("x".into()),
+                seconds: 1.5,
+                output: Some("/a.gif".into()),
+                reused_exr_frames: true,
+                timing: None,
+            },
         },
         WorkerReply::Progress { done: 1, total: 2 },
         WorkerReply::WarpPlan {
