@@ -89,7 +89,8 @@ fn shared_mov_timecode_rebases_edl_labels_on_its_own_presentation_clock() {
 
     // The timecode track is written independently to vary its real media edit,
     // rather than accidentally using the video's edit as a timecode adjustment.
-    let make_mov = |video_edits: Vec<Edit>, tc_edits: Vec<Edit>, counter: u32, movie_clock: u32| {
+    // `late`: how many frames after zero the pictures and the timecode start.
+    let make_mov = |late: [i32; 2], video_edits: Vec<Edit>, tc_edits: Vec<Edit>, counter: u32, movie_clock: u32| {
         let mut opts = WriterOptions::new(Brand::Mov);
         opts.movie_timescale = movie_clock;
         let mut w = Mp4Writer::new(Cursor::new(Vec::new()), opts).expect("writer");
@@ -104,14 +105,15 @@ fn shared_mov_timecode_rebases_edl_labels_on_its_own_presentation_clock() {
         tc_cfg.edits = tc_edits;
         let tc = w.add_track(tc_cfg).expect("timecode track");
         for packet in &packets {
-            w.write_sample(video, WriteSample { data: packet, duration: 2, composition_offset: 0, is_sync: true }).expect("write ProRes");
+            w.write_sample(video, WriteSample { data: packet, duration: 2, composition_offset: late[0] * 2, is_sync: true }).expect("write ProRes");
         }
-        w.write_sample(tc, WriteSample { data: &counter.to_be_bytes(), duration: 12, composition_offset: 0, is_sync: true }).expect("write timecode");
+        let counter = counter.to_be_bytes();
+        w.write_sample(tc, WriteSample { data: &counter, duration: 12, composition_offset: late[1] * 4, is_sync: true }).expect("write timecode");
         w.finish().expect("finish").into_inner()
     };
 
     let pool = MediaPool::new();
-    let plain: std::sync::Arc<[u8]> = make_mov(vec![], vec![], START, MOVIE_CLOCK).into();
+    let plain: std::sync::Arc<[u8]> = make_mov([0, 0], vec![], vec![], START, MOVIE_CLOCK).into();
     let unedited = probe_bytes("plain.mov", plain.clone()).expect("probe unedited MOV");
     assert_eq!(unedited.file_timecode, Some(i64::from(START)));
     pool.add_bytes("plain.mov", plain);
@@ -120,12 +122,17 @@ fn shared_mov_timecode_rebases_edl_labels_on_its_own_presentation_clock() {
     assert!(pixels[0][0] < pixels[1][0] && pixels[1][0] < pixels[2][0], "reference pictures must be distinct");
 
     let cases = [
-        ("matched-trim.mov", vec![edit(2, 2)], vec![edit(2, 4)], START, -4, START + 1, [(START + 1, 0, 1), (START + 2, 1, 2)]),
-        ("video-only-trim.mov", vec![edit(2, 2)], vec![], START + 1, 0, START + 1, [(START + 1, 0, 1), (START + 2, 1, 2)]),
-        ("matched-delay.mov", vec![edit(1, -1), edit(3, 0)], vec![edit(1, -1), edit(3, 0)], START, 4, START - 1, [(START, 1, 0), (START + 1, 2, 1)]),
+        ("matched-trim.mov", [0, 0], vec![edit(2, 2)], vec![edit(2, 4)], START, -4, START + 1, [(START + 1, 0, 1), (START + 2, 1, 2)]),
+        ("video-only-trim.mov", [0, 0], vec![edit(2, 2)], vec![], START + 1, 0, START + 1, [(START + 1, 0, 1), (START + 2, 1, 2)]),
+        ("matched-delay.mov", [0, 0], vec![edit(1, -1), edit(3, 0)], vec![edit(1, -1), edit(3, 0)], START, 4, START - 1, [(START, 1, 0), (START + 1, 2, 1)]),
+        // Without an edit list the movie starts at its first picture, wherever the timecode starts.
+        ("late-pictures.mov", [2, 0], vec![], vec![], START, 0, START, [(START, 0, 0), (START + 1, 1, 1)]),
+        ("late-together.mov", [2, 2], vec![], vec![], START, 8, START, [(START, 0, 0), (START + 1, 1, 1)]),
+        ("later-timecode.mov", [1, 2], vec![], vec![], START, 8, START - 1, [(START, 1, 1), (START + 1, 2, 2)]),
+        ("late-pictures-trimmed-timecode.mov", [2, 0], vec![], vec![edit(2, 4)], START, -4, START + 1, [(START + 1, 0, 0), (START + 2, 1, 1)]),
     ];
-    for (name, video_edits, tc_edits, counter, tc_pts, expected_origin, points) in cases {
-        let bytes: std::sync::Arc<[u8]> = make_mov(video_edits, tc_edits, counter, MOVIE_CLOCK).into();
+    for (name, late, video_edits, tc_edits, counter, tc_pts, expected_origin, points) in cases {
+        let bytes: std::sync::Arc<[u8]> = make_mov(late, video_edits, tc_edits, counter, MOVIE_CLOCK).into();
         let parsed = isobmff::open(bytes.as_ref()).expect("parse generated MOV");
         let tc = parsed.tracks.iter().find(|track| track.kind == TrackKind::Timecode).expect("timecode track");
         assert_eq!(tc.presentation_pts(0), Some(tc_pts), "{name}: fixture timecode edit");
@@ -145,14 +152,14 @@ fn shared_mov_timecode_rebases_edl_labels_on_its_own_presentation_clock() {
         }
     }
 
-    let disjoint = make_mov(vec![edit(1, 0), edit(1, 4)], vec![], START, MOVIE_CLOCK);
+    let disjoint = make_mov([0, 0], vec![edit(1, 0), edit(1, 4)], vec![], START, MOVIE_CLOCK);
     let footage = probe_bytes("disjoint.mov", disjoint.into()).expect("probe disjoint MOV");
     assert_eq!(footage.codec, "ProRes", "ambiguous timecode alone must not force a decoder fallback");
     assert_eq!(footage.file_timecode, None, "a single EDL origin cannot describe disjoint edits");
 
     // One millisecond cannot be represented in the 96 Hz timecode track.
     // The demuxer reports zero after conversion, but the EDL origin is ambiguous.
-    let fractional = make_mov(vec![], vec![edit(1, -1), edit(125, 0)], START, 1000);
+    let fractional = make_mov([0, 0], vec![], vec![edit(1, -1), edit(125, 0)], START, 1000);
     let parsed = isobmff::open(fractional.as_slice()).expect("parse fractional delay MOV");
     let tc = parsed.tracks.iter().find(|track| track.kind == TrackKind::Timecode).expect("timecode track");
     assert_eq!(tc.presentation_pts(0), Some(0), "demux rounded the empty edit");

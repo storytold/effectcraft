@@ -958,7 +958,8 @@ fn indexed_video_extension(file: &Mp4File, track: &isobmff::Track, file_size: u6
 /// clock determine that sample's position; the video may have a different edit.
 fn isobmff_timecode_origin(file: &Mp4File, video_idx: usize, video_rate: FrameRate) -> Option<i64> {
     let video = file.tracks.get(video_idx)?;
-    continuous_edit_mapping(video, file.timescale)?;
+    // (without an edit list, `start_at_first_picture` may have moved the pictures)
+    let moved = if video.edits.is_empty() { video.edit_offset } else { continuous_edit_mapping(video, file.timescale).map(|_| 0)? };
     let mut links = video.references.iter().filter(|(kind, _)| kind.0 == *b"tmcd").flat_map(|(_, ids)| ids);
     let linked = links.next();
     if links.next().is_some() {
@@ -990,8 +991,12 @@ fn isobmff_timecode_origin(file: &Mp4File, video_idx: usize, video_rate: FrameRa
     {
         return None;
     }
-    let delta = (i128::from(sample.pts) + i128::from(timecode_offset)) * num;
-    let divisor = i128::from(track.timescale) * den;
+    let start = (i128::from(sample.pts) + i128::from(timecode_offset)) * i128::from(video.timescale);
+    // A timecode that starts late moves with the pictures, but not past zero: with B-frames only the
+    // pictures are late, and the timecode is that of the first one.
+    let start = start.min((start + i128::from(moved) * i128::from(track.timescale)).max(0));
+    let delta = start.checked_mul(num)?;
+    let divisor = i128::from(track.timescale) * i128::from(video.timescale) * den;
     if delta % divisor != 0 {
         return None;
     }
@@ -1231,12 +1236,11 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         (None, None, FramePresentation { container_color: None, par: (1, 1), rotation: 0, aperture: None }, duration)
     };
 
-    let start_timecode = video_idx.zip(video_info.as_ref()).and_then(|(idx, info)| isobmff_timecode_origin(&file, idx, info.frame_rate));
     if let Some(idx) = video_idx {
-        // (after the timecode, which goes by the tracks as the file states them)
         let sound = audio_candidates.iter().map(|&(idx, ..)| idx);
         start_at_first_picture(&mut file, &std::iter::once(idx).chain(sound).collect::<Vec<_>>());
     }
+    let start_timecode = video_idx.zip(video_info.as_ref()).and_then(|(idx, info)| isobmff_timecode_origin(&file, idx, info.frame_rate));
     // The cache routes frames through the APV decode path, so it follows the sample description
     // the decoder is handed, not the first the track lists: frames of another description must
     // not be decoded as APV because an unused description at the front says so.
