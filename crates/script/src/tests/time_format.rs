@@ -16,6 +16,14 @@ fn times_are_written_and_read_in_the_projects_display_style() {
     assert_eq!(ok(&mut s, both).result, json!(["00076", "00075", 2.5, 2.5]));
     s.execute_checked("file.projectSettings", json!({"timeDisplay": "feet35"})).unwrap();
     assert_eq!(ok(&mut s, both).result, json!(["0004+12", "0004+11", 2.5, 2.5]));
+    for style in ["feet16", "feet35", "frames", "timecode"] {
+        s.execute_checked("file.projectSettings", json!({"timeDisplay": style})).unwrap();
+        let back = ok(
+            &mut s,
+            "[-2.5, 0, 2.5].map(function (t) { return [currentFormatToTime(timeToCurrentFormat(t, 30), 30), currentFormatToTime(timeToCurrentFormat(t, 30, true), 30, true)]; })",
+        );
+        assert_eq!(back.result, json!([[-2.5, -2.5], [0, 0], [2.5, 2.5]]), "{style}");
+    }
     assert_eq!(ok(&mut s, "const timeToCurrentFormat = 1; timeToCurrentFormat").result, json!(1), "the names stay free");
 }
 

@@ -83,11 +83,13 @@ fn time_text(s: &Session, a: &J) -> R {
 fn time_from_text(s: &Session, a: &J) -> R {
     let comp = comp_at_rate(a)?;
     let text = a["text"].as_str().unwrap_or_default().trim();
-    let mut frame = time::parse_display_time(s, &comp, text, 0)?;
-    // A duration is a count of frames: Start Numbering Frames At does not move it.
-    if a["duration"] == true && s.project.settings.time_display != TimeDisplayStyle::Timecode && !text.starts_with(['+', '-']) {
-        frame += s.project.settings.frame_start;
-    }
+    // Typed in the Timeline, a sign means a step from the current time. Here it belongs to the time.
+    let (sign, text) = text.strip_prefix('-').map_or((1, text.strip_prefix('+').unwrap_or(text)), |t| (-1, t));
+    let settings = &s.project.settings;
+    let start = if settings.time_display == TimeDisplayStyle::Timecode { 0 } else { settings.frame_start };
+    let shown = sign * (time::parse_display_time(s, &comp, text, 0)? + start);
+    // Start Numbering Frames At does not move a duration.
+    let frame = if a["duration"] == true { shown } else { shown - start };
     Ok(json!(comp.frame_rate.tick_of(frame).seconds()))
 }
 
