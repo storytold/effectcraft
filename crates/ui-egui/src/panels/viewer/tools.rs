@@ -94,6 +94,25 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
 }
 
+/// The Position change per comp pixel of drag (x, y) that keeps `l` on its axis `axis` (0 X, 1 Y,
+/// 2 Z) while that key is held during a drag. A 3D layer takes its move arrow's, so the key moves
+/// it as dragging that arrow does; `None` when the camera's near plane clips that arrow away. A 2D
+/// layer has no depth: X and Y keep the drag's horizontal or vertical part and Z holds it still.
+pub(super) fn axis_key_weights(ectx: &EvalCtx, l: &Layer, axis: usize, map: &ViewerMap) -> Option<([f64; 3], [f64; 3])> {
+    const STILL: [f64; 3] = [0.0; 3];
+    if !l.is_3d() {
+        let (ax, ay) = drag_axes(ectx, l);
+        return Some(match axis {
+            0 => (ax, STILL),
+            1 => (STILL, ay),
+            _ => (STILL, STILL),
+        });
+    }
+    let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
+    let name = ["x", "y", "z"].get(axis)?;
+    axis_arrows(ectx, l, anchor, map).into_iter().find(|g| g.name == *name).map(|g| g.drag)
+}
+
 /// A selected light's Position or Point of Interest in the current view.
 #[derive(Clone, Copy)]
 pub(super) struct LightHandle {
