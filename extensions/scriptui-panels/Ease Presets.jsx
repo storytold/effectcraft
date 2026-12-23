@@ -280,6 +280,14 @@
   graph.onDraw = function () {
     var g = this.graphics, w = this.size.width, h = this.size.height;
     var at = function (x, v) { return [m + (w - 2 * m) * x, h - m - (h - 2 * m) * (v - lo) / (hi - lo)]; };
+    // Fit typed tangents outside the default view. Keep this mapping fixed while
+    // dragging so the handle stays under the pointer.
+    if (!drag) {
+      var outY = working.outSpeed * working.outInfluence / 100;
+      var inY = 1 - working.inSpeed * working.inInfluence / 100;
+      lo = Math.min(-0.35, outY, inY);
+      hi = Math.max(1.35, outY, inY);
+    }
     var frame = g.newPen(g.PenType.SOLID_COLOR, [0.5, 0.5, 0.5, 0.6], 1);
     g.newPath();
     g.rectPath(0, 0, w, h);
@@ -352,7 +360,16 @@
     var c = drag.incoming
       ? curve(working.outInfluence, working.outSpeed, fraction * 100, speed)
       : curve(fraction * 100, speed, working.inInfluence, working.inSpeed);
-    showCurve(sanitized(c));
+    // Only update the dragged side. Apply reads the fields, so formatting the
+    // other side here would round values the user typed.
+    working = sanitized(c);
+    if (drag.incoming) {
+      inInfluence.text = round(working.inInfluence, 10);
+      inSpeed.text = round(working.inSpeed, 10);
+    } else {
+      outInfluence.text = round(working.outInfluence, 10);
+      outSpeed.text = round(working.outSpeed, 10);
+    }
   }
   graph.addEventListener("mousemove", function (e) {
     if (e.buttons & 1) dragHandle(e);

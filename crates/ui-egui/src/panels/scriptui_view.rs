@@ -102,7 +102,10 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         // The script dispatches its mouse events separately. Claim the drag here so a
         // dock's ScrollArea does not pan the control away before those events reach it.
         // Native children are registered later and keep priority over this surface.
-        ui.interact(rect, id.with("script-drag"), Sense::DRAG);
+        let drag = ui.interact(rect, id.with("script-drag"), Sense::DRAG);
+        if w.kind.is_container() {
+            tip(drag);
+        }
     }
     let os = w.draw.iter().any(|d| matches!(d, DrawOp::Os));
     if custom && !os {

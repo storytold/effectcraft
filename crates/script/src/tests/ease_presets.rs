@@ -688,3 +688,36 @@ fn drag_ease_graph_handles() {
     assert_eq!(control(&mut s, win, "outInfluence")["text"], "0.1");
     assert_eq!(control(&mut s, win, "outSpeed")["text"], "100");
 }
+
+#[test]
+fn high_speed_handle_is_reachable_at_the_graph_edge() {
+    let mut s = session(&Arc::new(MemoryConfig::default()));
+    let win = open_panel(&mut s);
+    set(&mut s, win, "outInfluence", json!("100"));
+    set(&mut s, win, "outSpeed", json!("2"));
+    let bounds = &control(&mut s, win, "curveGraph")["bounds"];
+    let w = bounds[2].as_f64().unwrap() - 20.0;
+    let h = bounds[3].as_f64().unwrap() - 20.0;
+    s.execute("scriptui.mouse", json!({"window":win,"widget":"curveGraph","type":"mousedown","x":10.0+w,"y":10})).unwrap();
+    s.execute("scriptui.mouse", json!({"window":win,"widget":"curveGraph","type":"mouseup","x":10.0+w/2.0,"y":10.0+h/2.35})).unwrap();
+    assert_eq!(control(&mut s, win, "outInfluence")["text"], "50");
+    assert_eq!(control(&mut s, win, "outSpeed")["text"], "2");
+}
+
+#[test]
+fn dragging_one_handle_preserves_the_other_fields_precision() {
+    let mut s = session(&Arc::new(MemoryConfig::default()));
+    let win = open_panel(&mut s);
+    set(&mut s, win, "outInfluence", json!("0.149"));
+    set(&mut s, win, "outSpeed", json!("100"));
+    let bounds = &control(&mut s, win, "curveGraph")["bounds"];
+    let w = bounds[2].as_f64().unwrap() - 20.0;
+    let h = bounds[3].as_f64().unwrap() - 20.0;
+    // Editing either field rereads the displayed incoming influence (33.3%).
+    let x = 10.0 + w * 0.667;
+    let y = 10.0 + h * (1.35 - 0.667) / 1.7;
+    s.execute("scriptui.mouse", json!({"window":win,"widget":"curveGraph","type":"mousedown","x":x,"y":y})).unwrap();
+    s.execute("scriptui.mouse", json!({"window":win,"widget":"curveGraph","type":"mouseup","x":10.0+w/2.0,"y":y})).unwrap();
+    assert_eq!(control(&mut s, win, "inInfluence")["text"], "50");
+    assert_eq!(control(&mut s, win, "outInfluence")["text"], "0.149");
+}
