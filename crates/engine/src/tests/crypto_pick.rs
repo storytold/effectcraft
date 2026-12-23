@@ -183,6 +183,18 @@ fn time_remap_picks_the_shown_source_frame() {
     assert_eq!(pick(&mut s, 0.5, "replace")["name"], "late");
 }
 
+/// With `comp` and no `time`, the pick reads the frame at that composition's current time.
+#[test]
+fn a_pick_in_a_composition_that_is_not_active_reads_its_current_frame() {
+    let mut s = session();
+    let comp = s.active_comp_id().unwrap().0;
+    let layer = s.active_comp().unwrap().layers[0].id.0;
+    s.execute_checked("time.set", json!({"time": 1.5})).unwrap();
+    s.execute_checked("comp.new", json!({"name": "Other"})).unwrap();
+    let r = s.execute_checked("effect.cryptomatteAt", json!({"comp": comp, "layer": layer, "effect": 1, "x": 0.5, "y": 1.5})).unwrap();
+    assert_eq!(r["name"], "late");
+}
+
 /// A precomp of a 3D comp: the generated CryptoObject pass names its layers.
 #[test]
 fn picks_on_a_precomp_of_a_3d_comp() {

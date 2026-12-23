@@ -27,7 +27,7 @@ struct Placed {
 
 fn placed(s: &Session, cid: ItemId, ids: &[LayerId]) -> Result<Vec<Placed>> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let ctx = EvalCtx { footage: Some(s.footage.as_ref()), expr: s.expr.as_deref(), ..EvalCtx::new(&s.project, cid, comp, s.time()) };
+    let ctx = EvalCtx { footage: Some(s.footage.as_ref()), expr: s.expr.as_deref(), ..EvalCtx::new(&s.project, cid, comp, s.time_of(cid)) };
     let mut out = vec![];
     for &id in ids {
         let Some(l) = comp.layer(id) else { continue };
@@ -67,7 +67,7 @@ fn to_parent(ctx: &EvalCtx, l: &Layer) -> Mat4 {
 /// Move layers by comp-space offsets, as one undo step (merged into the last one with the same
 /// `merge` key).
 fn apply_moves(s: &mut Session, cid: ItemId, label: &str, moves: Vec<(LayerId, Mat4, [f64; 2])>, merge: Option<&str>) -> Result<Value> {
-    let t = s.time();
+    let t = s.time_of(cid);
     let moved: Vec<u64> = moves.iter().filter(|m| m.2[0].abs() > 1e-9 || m.2[1].abs() > 1e-9).map(|m| m.0.0).collect();
     s.edit(label, merge, |proj, _| {
         for (lid, to_parent, d) in &moves {
@@ -191,7 +191,7 @@ fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = super::unlocked(s, cid, ids, c)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let ctx = EvalCtx { footage: Some(s.footage.as_ref()), expr: s.expr.as_deref(), ..EvalCtx::new(&s.project, cid, comp, s.time()) };
+    let ctx = EvalCtx { footage: Some(s.footage.as_ref()), expr: s.expr.as_deref(), ..EvalCtx::new(&s.project, cid, comp, s.time_of(cid)) };
     let moves = ids.iter().filter_map(|id| comp.layer(*id)).filter(|l| l.transform().is_some()).map(|l| (l.id, to_parent(&ctx, l), d)).collect();
     apply_moves(s, cid, "Nudge", moves, merge_p(p))
 }

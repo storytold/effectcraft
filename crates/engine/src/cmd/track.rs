@@ -429,7 +429,7 @@ fn analyze(s: &mut Session, p: &V) -> Result<V> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let (tg, settings) = layer.tracker(uid).ok_or_else(|| bad("track.analyze", "no tracker"))?;
-    let now = comp.frame_rate.snap_nearest(if s.state.active_comp == Some(cid) { s.time() } else { Tick::ZERO });
+    let now = comp.frame_rate.snap_nearest(s.time_of(cid));
     let start = f_p(p, "start").map(|v| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(v)));
     let end = f_p(p, "end").map(|v| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(v)));
     let times = analysis_times(comp, layer, dir, now, start, end);
@@ -578,7 +578,7 @@ fn status(s: &mut Session, p: &V) -> Result<V> {
             .track_points()
             .map(|tp| {
                 let keys = tp.get("featureCenter").map(|p| p.keys.len()).unwrap_or(0);
-                let v = point_values(tp, layer.layer_time(s.time()));
+                let v = point_values(tp, layer.layer_time(s.time_of(cid)));
                 json!({"name": tp.name, "uid": tp.uid, "center": v.spec.center, "featureSize": v.spec.feature_size, "searchOffset": v.spec.search_offset, "searchSize": v.spec.search_size, "attachOffset": v.attach_offset, "keys": keys})
             })
             .collect();

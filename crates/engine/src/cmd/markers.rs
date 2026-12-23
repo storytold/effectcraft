@@ -217,7 +217,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let adding = b_p(p, "new").unwrap_or(false);
     let idx = if adding { None } else { Some(find_index(comp, o, p, c)?) };
-    let now = s.time();
+    let now = s.time_of(cid);
     let label = if adding { "Add Marker" } else { "Marker Settings" };
     let i = s.edit(label, merge_p(p), |proj, _| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;

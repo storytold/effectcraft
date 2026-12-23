@@ -86,7 +86,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp))?;
+    let t = time_p(s, p, cid)?;
     let (_, mut targets) = layers_p(s, p)?;
     if targets.is_empty() {
         targets = clip.iter().map(|c| c.layer).collect();
@@ -202,7 +202,7 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
 /// vertices are pasted as they are (layer-space numbers, not converted to the target's space).
 pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, LayerId, Uid), path: &ShapePath) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp))?;
+    let t = time_p(s, p, cid)?;
     let target = comp.layer(lid).ok_or(EngineError::NoComp)?;
     if target.switches.locked {
         return Err(bad("keys.paste", "the target layer is locked"));

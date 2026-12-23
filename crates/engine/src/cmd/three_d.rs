@@ -133,7 +133,7 @@ fn new_camera(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let name = str_p(p, "name").unwrap_or("Camera 1").to_string();
-    let t = time_p(s, p, Some(&comp))?;
+    let t = time_p(s, p, cid)?;
     let id = s.edit("New Camera", None, |proj, st| {
         let mut l = build::layer(proj, &comp, &name, LayerSource::Camera, (comp.width, comp.height), None);
         apply_camera(&mut l, &comp, p, t, "layer.newCamera")?;
@@ -156,7 +156,7 @@ fn target(s: &Session, p: &Value, cmd: &str, want_camera: bool) -> Result<(ItemI
 fn camera_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = target(s, p, "layer.cameraSettings", true)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let t = time_p(s, p, Some(&comp))?;
+    let t = time_p(s, p, cid)?;
     let name = str_p(p, "name").map(str::to_string);
     s.edit("Camera Settings", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
@@ -185,7 +185,7 @@ fn reset_camera_pose(s: &mut Session, p: &Value) -> Result<Value> {
     if layer.switches.locked {
         return Err(bad(CMD, "the layer is locked"));
     }
-    let t = time_p(s, p, Some(comp))?;
+    let t = time_p(s, p, cid)?;
     let ctx = super::expr_tools::eval_ctx(s, cid, comp, t);
     let inv = camera::parent_world(&ctx, layer).inverse().ok_or_else(|| bad(CMD, "the parent transform cannot be inverted"))?;
     let zoom = camera::layer_camera(&ctx, layer).zoom;
@@ -273,7 +273,7 @@ fn new_light(s: &mut Session, p: &Value) -> Result<Value> {
         None => LightKind::Spot,
     };
     let name = str_p(p, "name").unwrap_or("Light 1").to_string();
-    let t = time_p(s, p, Some(&comp))?;
+    let t = time_p(s, p, cid)?;
     // Only the Advanced 3D renderer lights with Environment lights, so adding one switches a
     // Classic 3D comp to it, like After Effects (inside the adding edit: one undo step).
     let env = kind == LightKind::Environment;
@@ -290,7 +290,7 @@ fn new_light(s: &mut Session, p: &Value) -> Result<Value> {
 fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = target(s, p, "layer.lightSettings", false)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let t = time_p(s, p, Some(&comp))?;
+    let t = time_p(s, p, cid)?;
     let name = str_p(p, "name").map(str::to_string);
     let kind = match p.get("kind").or_else(|| p.get("type")) {
         Some(_) => Some(

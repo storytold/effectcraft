@@ -43,6 +43,16 @@ fn edge_blend_publishes_a_frame_before_reading_the_next() {
     assert_eq!(result["frames"], FRAMES);
 }
 
+#[test]
+fn the_reference_layer_is_one_of_the_composition_the_command_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut session, comp, clip, _) = setup(SIZE.0, SIZE.1, 0.12, |index| frame(index, true));
+    session.execute("layer.newSolid", json!({"name": "Reference"})).unwrap();
+    session.execute("comp.new", json!({"name": "Other"})).unwrap();
+    let params = json!({"comp": comp.0, "layer": clip.0, "method": "edgeBlend", "referenceLayer": "Reference", "outputDir": tmp.path(), "wait": true});
+    assert_eq!(session.execute("contentFill.generate", params).unwrap()["frames"], FRAMES);
+}
+
 struct CountedClip {
     calls: Mutex<Vec<u32>>,
     first: Option<std::path::PathBuf>,

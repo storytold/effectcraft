@@ -175,7 +175,7 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
         Some(d) => Direction::from_name(d).ok_or_else(|| bad(CMD, "direction: forward|backward|frameForward|frameBackward"))?,
         None => Direction::Forward,
     };
-    let now = comp.frame_rate.snap_nearest(if s.state.active_comp == Some(cid) { s.time() } else { Tick::ZERO });
+    let now = comp.frame_rate.snap_nearest(s.time_of(cid));
     let start = f_p(p, "start").map(|v| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(v)));
     let end = f_p(p, "end").map(|v| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(v)));
     let times = super::track::analysis_times(comp, layer, dir, now, start, end);

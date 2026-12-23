@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::scene_detect::LayerFrames;
-use super::{CommandSpec, always, b_p, bad, f_p, has_layers, layer_p, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_layers, layer_p, str_p};
 use crate::jobs::Apply;
 use crate::{EngineError, Result, Session, cmd};
 
@@ -94,9 +94,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     match p.get("referenceLayer") {
         Some(Value::Null) => st.reference_layer = None,
         Some(v) => {
-            let comp = s.active_comp().ok_or(EngineError::NoComp)?;
+            let cid = comp_id(s, p)?;
+            let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
             st.reference_layer = Some(super::resolve_layer(comp, v).ok_or_else(|| bad(c, format!("no layer {v}")))?);
-            st.reference_time = Some(f_p(p, "referenceTime").unwrap_or(s.time().seconds()));
+            st.reference_time = Some(f_p(p, "referenceTime").unwrap_or(s.time_of(cid).seconds()));
         }
         None => {
             if let Some(t) = f_p(p, "referenceTime") {
@@ -536,6 +537,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
             o.retain(|k, _| ["method", "range", "alphaExpansion", "lightingCorrection", "referenceLayer", "referenceTime"].contains(&k.as_str()));
+            o.insert("comp".into(), json!(cid.0));
         }
         set(s, &q)?;
         std::mem::swap(&mut st, &mut s.state.content_fill);

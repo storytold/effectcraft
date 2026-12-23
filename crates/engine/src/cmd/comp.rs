@@ -170,7 +170,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn work_area(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     let begin = f_p(p, "start").map(Tick::from_seconds_f64);
     let end = f_p(p, "end").map(Tick::from_seconds_f64);
     let which = str_p(p, "set");
@@ -256,7 +256,7 @@ fn comp_switch(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let t = time_p(s, p, s.project.comp(cid))?;
+    let t = time_p(s, p, cid)?;
     let comment = str_p(p, "comment").unwrap_or("").to_string();
     s.edit("Add Marker", None, |proj, _| {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
@@ -269,7 +269,7 @@ fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn poster(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     s.edit("Set Poster Time", None, |proj, _| {
         proj.comp_mut(cid).ok_or(EngineError::NoComp)?.poster_time = t;
         Ok(())

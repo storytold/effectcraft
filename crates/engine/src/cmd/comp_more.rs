@@ -48,7 +48,7 @@ fn crop_to_roi(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn crop_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
@@ -313,7 +313,7 @@ fn copy_frame(s: &mut Session, p: &Value) -> Result<Value> {
 fn responsive_time(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     let (start, end, comment) = match str_p(p, "op").unwrap_or("workArea") {
         "intro" => (Tick::ZERO, t, "Intro"),
         "outro" => (t, comp.duration, "Outro"),

@@ -150,7 +150,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
         ids.iter().filter_map(|id| comp.layer(*id)).map(|l| (l.id, effectcraft_render::effect_bounds(&s.project, comp, l).0)).collect()
     };
-    let now = s.time();
+    let now = s.time_of(cid);
     let (added, skipped) = s.edit(&format!("Apply Animation Preset {name}"), None, |proj, _| {
         let mut added: Vec<u64> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();

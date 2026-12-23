@@ -52,6 +52,7 @@ mod menu_cmds;
 mod model3d;
 mod models;
 mod motion_blur_depth;
+mod named_comp_time;
 mod offload;
 mod paint;
 mod panels;
