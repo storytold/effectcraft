@@ -241,11 +241,17 @@ fn layer_grid(w: f64, h: f64) -> ([f64; 2], f64) {
     (size, cell)
 }
 
-/// The nodes of a `w`×`h` layer's own grid, as [`build_mesh`] makes it when no stroke leaves the
-/// layer.
-fn layer_grid_nodes(w: f64, h: f64) -> usize {
+/// Nodes added on each side of a layer's own grid that a mesh may have and still be cached: a
+/// brush near the layer's edge reaches past it by its radius, which widens the mesh by a few
+/// nodes, as a drag in the viewer that strays past the edge does.
+const MESH_CACHE_EDGE_NODES: usize = 32;
+
+/// The most nodes a `w`×`h` layer's mesh may have and still be cached whatever the layer's size:
+/// its own grid, as [`build_mesh`] makes it when no stroke leaves the layer, plus
+/// [`MESH_CACHE_EDGE_NODES`] on every side.
+fn cacheable_nodes(w: f64, h: f64) -> usize {
     let (size, cell) = layer_grid(w, h);
-    let per_axis = |v: f64| ((v / cell).ceil() as usize).saturating_add(1).clamp(2, MAX_MESH_NODES);
+    let per_axis = |v: f64| ((v / cell).ceil() as usize).saturating_add(1).saturating_add(2 * MESH_CACHE_EDGE_NODES).clamp(2, MAX_MESH_NODES);
     per_axis(size[0]).saturating_mul(per_axis(size[1]))
 }
 
@@ -539,7 +545,8 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
 }
 
 /// The most nodes a mesh grown past its layer by far strokes may have and still be cached. A
-/// mesh no bigger than its layer's own grid is always cached, whatever the layer's size.
+/// mesh no bigger than its layer's own grid and its edge margin ([`cacheable_nodes`]) is always
+/// cached, whatever the layer's size.
 const MAX_CACHED_MESH_NODES: usize = 512 * 512;
 /// The most nodes all cached meshes hold together (24 bytes a node), so a few big layers cannot
 /// pin gigabytes.
@@ -559,8 +566,8 @@ impl MeshCache {
         self.meshes.get(&key).cloned()
     }
 
-    /// Keep `m` unless it is bigger than both [`MAX_CACHED_MESH_NODES`] and its layer's own grid
-    /// (`layer_nodes`). When the cache is full by count or by nodes, it starts again with `m`.
+    /// Keep `m` unless it is bigger than both [`MAX_CACHED_MESH_NODES`] and what its layer's grid
+    /// and edge margin allow (`layer_nodes`, from [`cacheable_nodes`]). When the cache is full by count or by nodes, it starts again with `m`.
     fn insert(&mut self, key: u64, m: &Arc<Mesh>, layer_nodes: usize) {
         let n = m.d.len();
         if n > MAX_CACHED_MESH_NODES.max(layer_nodes) {
@@ -609,7 +616,7 @@ pub fn liquify_mesh(ctx: &EffectCtx) -> Arc<Mesh> {
     };
     let m = Arc::new(build_mesh(&strokes, ctx.layer_size[0], ctx.layer_size[1], &frozen));
     if let Ok(mut c) = cache.lock() {
-        c.insert(key, &m, layer_grid_nodes(ctx.layer_size[0], ctx.layer_size[1]));
+        c.insert(key, &m, cacheable_nodes(ctx.layer_size[0], ctx.layer_size[1]));
     }
     m
 }
@@ -1070,22 +1077,22 @@ mod tests {
         // 10000×7000 px: 626×439 = 274,814 nodes, over the per-mesh limit, but the layer's own grid.
         let big = Arc::new(build_mesh(&[], 10000.0, 7000.0, &none));
         assert_eq!(big.d.len(), 274_814);
-        assert_eq!(big.d.len(), layer_grid_nodes(10000.0, 7000.0));
+        assert!(big.d.len() <= cacheable_nodes(10000.0, 7000.0));
         let mut c = MeshCache::default();
-        c.insert(1, &big, layer_grid_nodes(10000.0, 7000.0));
+        c.insert(1, &big, cacheable_nodes(10000.0, 7000.0));
         assert!(Arc::ptr_eq(&c.get(1).unwrap(), &big), "served from the cache");
         // The same mesh with strokes that stay inside the layer is as big as the layer's grid.
         let inside =
             LiquifyStroke { tool: 0, size: 30.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[100.0, 100.0], [200.0, 100.0]] };
         let m = Arc::new(build_mesh(&[inside], 10000.0, 7000.0, &none));
-        c.insert(2, &m, layer_grid_nodes(10000.0, 7000.0));
+        c.insert(2, &m, cacheable_nodes(10000.0, 7000.0));
         assert!(c.get(2).is_some());
         // A small layer grown past the limit by a far stroke is not kept.
         let far =
             LiquifyStroke { tool: 0, size: 64.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[4000.0, 4000.0], [4010.0, 4010.0]] };
         let grown = Arc::new(build_mesh(&[far], 64.0, 64.0, &none));
         assert!(grown.d.len() > MAX_CACHED_MESH_NODES);
-        c.insert(3, &grown, layer_grid_nodes(64.0, 64.0));
+        c.insert(3, &grown, cacheable_nodes(64.0, 64.0));
         assert!(c.get(3).is_none());
         // The total is bounded: a mesh that does not fit beside the others restarts the cache.
         let mut c = MeshCache::default();
@@ -1193,6 +1200,33 @@ mod tests {
         let xs = widest.iter().map(|d| d.at[0]);
         let (lo, hi) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
         assert!(lo < boxes.most.0[0] + 4.0 && hi > boxes.most.1[0] - 4.0, "{lo} {hi}");
+    }
+
+    #[test]
+    fn liquify_cache_keeps_a_big_layers_mesh_when_a_brush_crosses_its_edge() {
+        let none = |_: f64, _: f64| false;
+        let (w, h) = (10000.0, 7000.0);
+        let allowed = cacheable_nodes(w, h);
+        let mut c = MeshCache::default();
+        // A size-64 Warp at x = 9990 reaches x = 10022: two more columns than the layer's 626 (cell 16).
+        let edge =
+            LiquifyStroke { tool: 0, size: 64.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[9990.0, 100.0], [9995.0, 100.0]] };
+        let m = Arc::new(build_mesh(&[edge], w, h, &none));
+        assert_eq!((m.nx, m.ny), (628, 439));
+        assert!(m.d.len() > 626 * 439 && m.d.len() <= allowed);
+        c.insert(1, &m, allowed);
+        assert!(Arc::ptr_eq(&c.get(1).unwrap(), &m), "served from the cache");
+        // A size-4000 brush past two corners reaches 2000 px (125 nodes) out on each side, far past
+        // the margin of 32 nodes, so that mesh is not kept.
+        let wide = LiquifyStroke {
+            size: 4000.0,
+            points: vec![[-100.0, -100.0], [10100.0, 7100.0]],
+            ..LiquifyStroke { tool: 0, size: 1.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![] }
+        };
+        let g = Arc::new(build_mesh(&[wide], w, h, &none));
+        assert!(g.d.len() > allowed, "{}", g.d.len());
+        c.insert(2, &g, allowed);
+        assert!(c.get(2).is_none());
     }
 
     #[test]

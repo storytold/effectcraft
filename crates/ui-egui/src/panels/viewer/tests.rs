@@ -389,6 +389,50 @@ fn liquify_drag_on_a_layer_locked_before_release_strokes_nothing() {
     }
 }
 
+/// Undo and a fresh Liquify during the drag: the replacement takes the same uid (undo restores the
+/// id allocator), and the pending stroke is dropped instead of landing on it.
+#[test]
+fn liquify_drag_does_not_land_on_a_replacement_effect_with_the_same_uid() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"width": 320, "height": 180, "duration": 2})).unwrap();
+    session.execute("layer.newShape", json!({"kind": "rect"})).unwrap();
+    let lid = session.active_comp().unwrap().layers[0].id;
+    session.execute("effect.apply", json!({"layers": [lid.0], "effect": "Liquify"})).unwrap();
+    let uid = |s: &effectcraft_engine::Session| s.active_comp().unwrap().layer(lid).unwrap().effects().unwrap().groups().next().unwrap().uid;
+    let first = uid(&session);
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    let a = super::comp_to_screen(&ctx, [120.0, 90.0]).unwrap();
+    let b = super::comp_to_screen(&ctx, [200.0, 90.0]).unwrap();
+    h.event(egui::Event::PointerMoved(a));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for i in 1..=4 {
+        h.event(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 8.0)));
+        h.step();
+    }
+    // Undo removes the effect; applying it again gives the replacement the same uid.
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.state_mut().session.execute("effect.apply", json!({"layers": [lid.0], "effect": "Liquify"})).unwrap();
+    assert_eq!(uid(&h.state().session), first, "the replacement reuses the uid");
+    for i in 5..=8 {
+        h.event(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 8.0)));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    let c = h.state().session.active_comp().unwrap();
+    let fx = c.layer(lid).unwrap().effects().unwrap().groups().next().unwrap();
+    if let effectcraft_engine::keyframe::Value::Str(s) = &fx.get("distortionMesh").unwrap().value {
+        assert!(effectcraft_engine::effects::distort4::parse_strokes(s).is_empty(), "{s}");
+    }
+}
+
 /// An adjustment layer's Liquify runs on the comp below, in comp coordinates, whatever the layer's
 /// own transform: a stroke lands under the pointer, less the Distortion Mesh Offset.
 #[test]

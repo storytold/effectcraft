@@ -1377,7 +1377,7 @@ fn begin_liquify(app: &EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> Option<
         liquify_comp_to_effect(ectx, layer)?;
         // Comp-space points; release maps them into mesh space with the layer's transform and
         // the offset as evaluated then.
-        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, points: vec![cpt] })
+        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, state: app.session.history.current_id, points: vec![cpt] })
     })
 }
 
@@ -2121,9 +2121,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let _ = app.session.execute("track.setPoint", q);
             }
             Gesture::ObjectMatteBox { start } => super::object_matte_tool::draw_box(app, &painter, start, pos),
-            Gesture::Liquify { layer, effect, mut points } => {
+            Gesture::Liquify { layer, effect, state, mut points } => {
                 liquify_step(&painter, &map, t.accent, &mut points, cpt);
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, points }));
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, state, points }));
             }
             Gesture::Marquee { start } | Gesture::PinMarquee { start } => {
                 let r = Rect::from_two_pos(start, pos);
@@ -2199,7 +2199,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                 }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
                 // One stroke, one undo step; the effect's Tool, Brush Size and Pressure apply.
-                Gesture::Liquify { layer, effect, mut points } => {
+                Gesture::Liquify { layer, effect, state, mut points } => {
                     let c = map.to_comp(pos);
                     if points.last() != Some(&c) {
                         points.push(c);
@@ -2207,8 +2207,13 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                     // The layer's comp → effect mapping now, as the brush controls and offset
                     // below are evaluated now, so the stroke lands where the frame shown deforms
                     // even if time or the transform changed during the drag. A singular mapping
-                    // takes no stroke. A layer locked since the drag began takes none either.
-                    if let Some((l, inv)) = comp.layer(layer).filter(|l| !l.switches.locked).and_then(|l| Some((l, liquify_comp_to_effect(ectx, l)?))) {
+                    // takes no stroke. A layer locked since the drag began takes none either, nor does a project that
+                    // is in another state (undo, redo or an edit since the press): the effect may be a
+                    // replacement that took the same uid.
+                    let same_state = app.session.history.current_id == state;
+                    if let Some((l, inv)) =
+                        comp.layer(layer).filter(|l| same_state && !l.switches.locked).and_then(|l| Some((l, liquify_comp_to_effect(ectx, l)?)))
+                    {
                         // The brush controls as evaluated now, so animated ones apply as seen.
                         let val = |id: &str| l.props.find_group(effect).and_then(|g| g.get(id)).map(|p| ectx.value(l, p));
                         // The renderer samples the mesh at effect point − Distortion Mesh Offset,
