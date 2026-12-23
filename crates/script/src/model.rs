@@ -398,7 +398,9 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
 }
 
 /// Whether a layer shows and is heard at `time` (without it: now), by the rules of the renderer
-/// and the audio mixer. Solo does not turn off cameras and lights.
+/// and the audio mixer. Solo does not turn off cameras and lights. For sound, After Effects asks for
+/// the Audio switch, Solo and the In and Out points: a nested comp with sound counts for all of its
+/// layer's time, also while nothing in it plays.
 fn layer_active(s: &Session, a: &J) -> R {
     let (cid, c, l) = layer_of(s, a)?;
     let t = f(a, "time").map(Tick::from_seconds_f64).unwrap_or_else(|| s.time_of(cid));
