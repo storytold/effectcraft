@@ -117,6 +117,7 @@ const REFUSED: &[&str] = &[
     "scriptui.click",
     "scriptui.set",
     "scriptui.mouse",
+    "scriptui.deactivate",
     "scriptui.close",
     // Hands a script the file it waits on, so its code goes on.
     "scriptui.fileDialog",

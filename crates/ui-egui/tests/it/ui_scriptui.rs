@@ -598,3 +598,32 @@ fn a_docked_panel_button_opens_the_file_dialog() {
     let status = h.state().session.script_ui.window(panel).and_then(|w| w.root.lookup(&json!("status"))).map(|w| w.text.clone()).unwrap_or_default();
     assert_eq!(status, "Episode 1.srt");
 }
+
+/// #5151: a modal backdrop click notifies the script, which decides whether to dismiss.
+#[test]
+fn script_dialog_backdrop_notifies_without_forcing_a_close() {
+    let mut h = harness();
+    let code = r#"
+      var d = new Window("dialog", "Quick Search");
+      d.add("statictext", undefined, "Click outside twice");
+      var count = 0;
+      d.onDeactivate = function () {
+        count++;
+        if (count === 2) this.close(2);
+      };
+      d.show();
+      app.project.activeItem.layers.addNull().name = "Outside " + count;
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code":code,"name":"search.jsx"})).unwrap();
+    assert_eq!(r["waiting"], true, "{r}");
+    h.run_steps(3);
+    let win = h.state().session.script_ui.windows.iter().find(|w| w.modal).unwrap().id;
+    let inside = rect(&h, &format!("scriptui.{win}")).center();
+    click_at(&mut h, inside);
+    let outside = pos2(80.0, 200.0);
+    click_at(&mut h, outside);
+    assert!(h.state().session.script_ui.window(win).is_some(), "the first notification left the dialog open");
+    click_at(&mut h, outside);
+    assert_eq!(layer_names(&h), ["Outside 2"]);
+    assert!(h.state().session.script_ui.window(win).is_none());
+}

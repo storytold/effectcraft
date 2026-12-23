@@ -24,6 +24,7 @@ enum Act {
     /// A live update (each keystroke / slider step): fires onChanging.
     Changing(u32, u32, Value),
     Close(u32),
+    Deactivate(u32),
     /// A mouse event (`scriptui.mouse` parameters without window and widget).
     Mouse(u32, u32, Value),
     /// A docked panel's new size (`scriptui.resize`).
@@ -523,6 +524,7 @@ fn perform(app: &mut EffectcraftApp, ctx: &egui::Context, acts: Vec<Act>) {
             Act::Set(w, id, v) => ("scriptui.set", json!({"window": w, "widget": id, "value": v})),
             Act::Changing(w, id, v) => ("scriptui.set", json!({"window": w, "widget": id, "value": v, "changing": true})),
             Act::Close(w) => ("scriptui.close", json!({"window": w})),
+            Act::Deactivate(w) => ("scriptui.deactivate", json!({"window": w})),
             Act::Resize(w, [x, y]) => ("scriptui.resize", json!({"window": w, "size": [x, y]})),
             Act::Mouse(w, id, mut v) => {
                 if let Some(o) = v.as_object_mut() {
@@ -675,10 +677,17 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if blocked {
         // A modal dialog blocks the app behind it, as in After Effects.
         let r = egui::Area::new(egui::Id::unique("scriptui-modal-block")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-            ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+            let (_, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+            backdrop.clicked()
         });
-        let _ = r;
+        // Only the top dialog may react. An ordinary modal stays open on an outside click.
+        if r.inner
+            && let Some(dialog) = windows.iter().rev().find(|w| w.modal)
+            && dialog.root.handlers.iter().any(|h| h == "onDeactivate")
+        {
+            acts.push(Act::Deactivate(dialog.id));
+        }
     }
     for w in &windows {
         let size = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);

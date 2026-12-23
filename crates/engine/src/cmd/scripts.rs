@@ -614,6 +614,15 @@ pub fn specs() -> Vec<CommandSpec> {
             scriptui::resize
         ),
         cmd!(
+            "scriptui.deactivate",
+            "Notify Script Window of Deactivation",
+            [],
+            None,
+            "{window?} → run the window's onDeactivate handler, as when clicking a dialog backdrop",
+            always,
+            scriptui::deactivate
+        ),
+        cmd!(
             "scriptui.close",
             "Close Script Window",
             [],
