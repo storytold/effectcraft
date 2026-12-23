@@ -443,3 +443,21 @@ fn the_id_of_a_removed_item_of_a_loaded_project_stays_taken() {
     s.state.active_comp = s.project.items.values().find(|i| i.as_comp().is_some()).map(|i| i.id);
     assert_eq!(s.execute("renderQueue.add", json!({})).unwrap()["item"], 8);
 }
+
+#[test]
+fn a_huge_queue_id_in_a_file_leaves_ids_to_give() {
+    for huge in [u64::MAX, u64::MAX - 1, 1 << 52] {
+        let mut s = demo();
+        s.execute("renderQueue.add", json!({})).unwrap();
+        let mut project = (*s.project).clone();
+        project.render_queue[0].id = huge;
+        let project = effectcraft_project::Project::from_json(&project.to_json()).unwrap();
+        let mut s = Session::default();
+        s.replace_project(project, None);
+        s.state.active_comp = s.project.items.values().find(|i| i.as_comp().is_some()).map(|i| i.id);
+        let mut add = || s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
+        assert_eq!([add(), add(), add()], [1, 2, 3], "after {huge}");
+        s.execute("file.openDemoProject", json!({})).unwrap();
+        assert_eq!(s.execute("renderQueue.add", json!({})).unwrap()["item"], 4, "in the next project");
+    }
+}

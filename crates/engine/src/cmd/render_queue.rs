@@ -45,13 +45,18 @@ impl Session {
     /// An ID for a new render queue item. The ID of a removed item is not given again: a script or
     /// an automation client may still hold it.
     pub(super) fn new_queue_id(&mut self) -> u64 {
-        self.last_queue_id = self.highest_queue_id(&self.project).saturating_add(1);
-        self.last_queue_id
+        let mut id = self.highest_queue_id(&self.project) + 1;
+        while self.project.render_queue.iter().any(|i| i.id == id) {
+            id += 1;
+        }
+        self.last_queue_id = id;
+        id
     }
 
-    /// The highest ID that a queue item had in this session or has in `p`.
+    /// The highest ID that a queue item had in this session or has in `p`. A damaged file's huge
+    /// ID does not count: after it there would be none left to give.
     pub(crate) fn highest_queue_id(&self, p: &effectcraft_project::Project) -> u64 {
-        p.render_queue.iter().map(|i| i.id).max().unwrap_or(0).max(self.last_queue_id)
+        p.render_queue.iter().map(|i| i.id).filter(|id| *id < 1 << 52).max().unwrap_or(0).max(self.last_queue_id)
     }
 }
 
