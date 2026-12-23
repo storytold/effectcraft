@@ -10,7 +10,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn app() -> EffectcraftApp {
@@ -945,6 +945,9 @@ fn a_selected_mask_makes_the_tools_draw_masks_on_a_shape_layer() {
     h.state_mut().ui.tool = Tool::Ellipse;
     h.run_steps(2);
     assert!(h.state().auto.find("header.fill").is_none(), "no Fill or Stroke for masks");
+    let mode = h.get_by_label("Mask Mode");
+    assert_eq!(mode.accesskit_node().role(), egui::accesskit::Role::Status);
+    assert_eq!(mode.accesskit_node().live(), egui::accesskit::Live::Polite);
     let (a, b) = (screen(&h, [100.0, 100.0]), screen(&h, [200.0, 200.0]));
     drag(&mut h, a, b);
     assert_eq!(count(&h), (layers, masks + 1, shapes), "the ellipse is a mask");
@@ -957,6 +960,8 @@ fn a_selected_mask_makes_the_tools_draw_masks_on_a_shape_layer() {
     let shape = rect(&h, "header.createsShape").center();
     click(&mut h, shape);
     assert!(h.state().session.state.selected_vertices.is_empty(), "the mask's point is no longer selected");
+    h.run_steps(2);
+    assert!(h.query_by_label("Mask Mode").is_none(), "the viewer returns to shape mode");
     let next = screen(&h, [500.0, 100.0]);
     click(&mut h, next);
     assert_eq!(count(&h), (layers, masks + 2, shapes + 1), "the Pen leaves its mask and starts a shape");

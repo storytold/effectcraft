@@ -330,6 +330,38 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     phase_tail(app, ui, &ectx, &mut v);
     multiview::active_border(app, &ctx, &v.p, cid);
+    mask_mode_indicator(app, ui, &v);
+}
+
+/// Report mask drawing with the same target used by the tools and their header button.
+fn mask_mode_indicator(app: &mut EffectcraftApp, ui: &mut egui::Ui, v: &Vw<'_>) {
+    use effectcraft_engine::commands::shape_tool::{mask_target, selected_mask_layer};
+
+    if !v.overlays || !app.layer_controls_visible() {
+        return;
+    }
+    let Some(comp) = app.session.project.comp(v.cid) else { return };
+    let drawing_tool = app.ui.tool.is_shape() || app.ui.tool == Tool::Pen;
+    let target = if drawing_tool { mask_target(&app.session, comp) } else { selected_mask_layer(&app.session, comp) };
+    if target.is_none() {
+        return;
+    }
+
+    let border = v.area.shrink(1.0);
+    v.painter.rect_stroke(border, 0.0, Stroke::new(3.0, v.t.panel_bg), StrokeKind::Inside);
+    v.painter.rect_stroke(border.shrink(1.0), 0.0, Stroke::new(1.0, v.t.focus), StrokeKind::Inside);
+    let label = crate::i18n::tr("Mask Mode");
+    let text = v.painter.layout_no_wrap(label.into(), Tokens::ui(12.0), v.t.text);
+    let padding = vec2(6.0, 3.0);
+    let badge = Rect::from_min_size(border.min + vec2(8.0, 8.0), text.size() + 2.0 * padding);
+    if border.contains_rect(badge) {
+        v.painter.rect_filled(badge, 4.0, v.t.panel_bg);
+        v.painter.galley(badge.min + padding, text, v.t.text);
+        let response = ui.interact(badge, egui::Id::unique(("viewer-mask-mode", v.cid.0)), Sense::hover());
+        crate::a11y::role_name(&response, egui::accesskit::Role::Status, label);
+        response.ctx.accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        app.auto.add("viewer.maskMode", badge, label);
+    }
 }
 
 fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw<'_>) {
