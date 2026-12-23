@@ -433,6 +433,30 @@ fn extra_dash_gap_pairs_survive_a_roundtrip() {
 
 // ---------------------------------------------------------------- layers
 
+/// Lottie can't hold non-square pixels: the export says which layers, or that the whole
+/// composition, come out in another shape.
+#[test]
+fn non_square_pixels_are_reported() {
+    let (mut p, cid) = setup();
+    for (name, aspect) in [("Square", 1.0), ("Wide", 2.0)] {
+        let mut l = solid_layer(&mut p, cid, [1.0, 0.0, 0.0], 200, 120);
+        l.name = name.into();
+        if let LayerSource::Solid { item } = l.source
+            && let ItemKind::Solid(s) = &mut p.item_mut(item).unwrap().kind
+        {
+            s.pixel_aspect = aspect;
+        }
+        push(&mut p, cid, l);
+    }
+    let warned = |p: &Project| {
+        let res = export_comp(p, cid, &ExportOptions::default(), &no_read).unwrap();
+        ["Square:", "Wide:", "a composition with a pixel aspect"].map(|t| res.warnings.iter().any(|w| w.contains("pixel aspect") && w.contains(t)))
+    };
+    assert_eq!(warned(&p), [false, true, false]);
+    p.comp_mut(cid).unwrap().pixel_aspect = 2.0;
+    assert_eq!(warned(&p), [true, false, true]);
+}
+
 #[test]
 fn layers_parenting_timing_mattes_masks_and_blend_modes() {
     let (mut p, cid) = setup();

@@ -296,6 +296,29 @@ impl Doc<'_> {
         Some(id)
     }
 
+    /// Lottie has only square pixels: name what is not shown in its shape.
+    fn warn_pixel_shapes(&mut self, comp: &Comp) {
+        let differ = |a: f64, b: f64| (a - b).abs() > 1e-6;
+        if differ(comp.pixel_aspect, 1.0) {
+            self.ex.warn(format!(
+                "Lottie has only square pixels: a composition with a pixel aspect ratio of {:.2} is exported squeezed or stretched",
+                comp.pixel_aspect
+            ));
+        }
+        for l in &comp.layers {
+            let (LayerSource::Solid { item } | LayerSource::Footage { item } | LayerSource::Comp { item }) = &l.source else { continue };
+            let aspect = match self.project.item(*item).map(|i| &i.kind) {
+                Some(ItemKind::Solid(s)) => s.pixel_aspect,
+                Some(ItemKind::Footage(f)) if f.kind == FootageKind::Still => f.pixel_aspect,
+                Some(ItemKind::Comp(c)) => c.pixel_aspect,
+                _ => continue,
+            };
+            if differ(aspect, comp.pixel_aspect) {
+                self.ex.warn(format!("{}: its pixel aspect ratio is not the composition's, which Lottie can't hold (exported squeezed or stretched)", l.name));
+            }
+        }
+    }
+
     fn precomp_asset(&mut self, item: ItemId) -> Option<String> {
         let id = format!("comp_{}", item.0);
         if self.done.contains(&id) {
@@ -323,6 +346,7 @@ impl Doc<'_> {
         for (idx, l) in comp.layers.iter().enumerate() {
             out.push(self.layer(comp, idx, l, mattes.contains(&l.id)));
         }
+        self.warn_pixel_shapes(comp);
         out
     }
 
