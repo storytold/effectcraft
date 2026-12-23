@@ -2496,6 +2496,25 @@ fn copy_paste_masks_between_layers() {
     assert_eq!(names(&s, b), ["Mask 1"]);
 }
 
+#[test]
+fn pasting_a_shape_into_another_comp_leaves_the_active_mask_alone() {
+    let mut s = comp_640x360();
+    let main = s.active_comp_id().unwrap();
+    s.execute("comp.new", json!({"name": "Other", "width": 640, "height": 360, "duration": 10})).unwrap();
+    s.execute("comp.open", json!({"comp": main.0})).unwrap();
+    let plate = solid(&mut s, "#ff0000");
+    let mask = s.execute("layer.addMask", json!({"layer": plate})).unwrap()["mask"].clone();
+    let shape = s.execute("shape.newPath", json!({"vertices": [[10, 20], [90, 20], [50, 80]], "closed": true, "space": "comp"})).unwrap();
+    s.execute("prop.select", json!({"layer": shape["layer"], "prop": shape["path"]})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    s.execute("prop.select", json!({"layer": plate, "prop": mask})).unwrap();
+    let before = s.project.clone();
+    assert!(s.execute("edit.paste", json!({"comp": "Other"})).is_err());
+    assert_eq!(s.project, before);
+    assert_eq!(s.execute("edit.paste", json!({"comp": main.0})).unwrap()["values"], 1);
+}
+
 /// #4777: a path copied from a shape layer pastes into the selected mask, from its Path property
 /// and from a path item's own row.
 #[test]

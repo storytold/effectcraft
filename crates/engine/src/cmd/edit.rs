@@ -571,6 +571,11 @@ fn paste_into_path(s: &mut Session, p: &Value) -> Result<Option<Value>> {
             (_, [item]) if mask_locked.is_some() => super::paths::item_path(&ctx, l, item),
             _ => None,
         };
+        // Only the active composition owns the Timeline selection. An explicitly
+        // named destination must never redirect a paste back to that selection.
+        if path.is_some() && super::comp_id(s, p)? != cid {
+            return Err(super::bad("edit.paste", "the selected path belongs to another composition"));
+        }
         if path.is_some() && mask_locked == Some(true) {
             return Err(super::bad("edit.paste", "the mask is locked (Layer ▸ Mask ▸ Locked)"));
         }
