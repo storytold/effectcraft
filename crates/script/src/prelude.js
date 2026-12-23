@@ -1568,21 +1568,23 @@ ItemCollection.prototype = {
   },
   get length() { return this.__ids().length; },
   __at: function (i) { var ids = this.__ids(); return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined; },
-  __place: function (id) {
-    if (this.__folder) __call("project.move", { items: [id], folder: this.__folder });
+  __place: function (id, folder) {
+    if (folder) __call("project.move", { items: [id], folder: folder });
     return __item(id);
   },
   addComp: function (name, width, height, pixelAspect, duration, frameRate) {
+    var folder = this.__folder; // throws before anything is made
     var r = __call("comp.new", {
       name: String(name), width: Math.round(__num(width, "width")), height: Math.round(__num(height, "height")),
       pixelAspect: __num(pixelAspect, "pixelAspect"), duration: __num(duration, "duration"), frameRate: __num(frameRate, "frameRate"), open: false,
     });
-    return this.__place(r.comp);
+    return this.__place(r.comp, folder);
   },
   addFolder: function (name) {
+    var folder = this.__folder;
     var r = __call("project.newFolder", { name: String(name) });
     var id = r && typeof r === "object" ? (r.folder || r.item || r.id) : r;
-    return this.__place(id);
+    return this.__place(id, folder);
   },
   toString: function () { return "[object ItemCollection]"; },
 };
