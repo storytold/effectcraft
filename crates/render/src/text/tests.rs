@@ -1428,3 +1428,34 @@ fn selector_evaluations_are_counted_across_the_layer_not_timed() {
     assert!([b.take(), b.take(), b.take()].iter().all(|t| *t));
     assert!(!b.take() && !b.take());
 }
+
+#[test]
+fn a_line_longer_than_the_raster_limit_keeps_its_end() {
+    let (mut p, cid, comp) = setup(400, 200);
+    let text = TextDoc { justify: effectcraft_keyframe::Justify::Center, ..doc(&"M".repeat(250), 100.0) };
+    let l = text_layer(&mut p, &comp, text);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let c = ctx(&p, cid, 0.0);
+    let layer = &p.comp(cid).unwrap().layers[0];
+    let paths = glyph_paths(&c, layer);
+    let ink = bounds_of(&paths);
+    assert!(ink.width() > f64::from(MAX_RASTER_SIDE), "{ink:?}");
+    let buf = render(&c, layer, 1.0);
+    assert!(buf.img.width <= MAX_RASTER_SIDE && buf.scale < 1.0, "{} at {}", buf.img.width, buf.scale);
+    let right = ink.x1 * buf.scale + buf.offset[0];
+    assert!(right <= f64::from(buf.img.width), "{right} in {}", buf.img.width);
+    let from = (right - 40.0).max(0.0) as u32;
+    let drawn = (from..buf.img.width).any(|x| (0..buf.img.height).any(|y| buf.img.data[(y * buf.img.width + x) as usize][3] > 0.5));
+    assert!(drawn, "the last character is drawn");
+}
+
+#[test]
+fn content_taller_than_the_raster_limit_fits_whole() {
+    let tall = kurbo::Rect::new(0.0, 0.0, 100.0, 18000.0);
+    for (clip, bottom) in [(None, 18000.0), (Some(kurbo::Rect::new(0.0, 0.0, 100.0, 17000.0)), 17000.0)] {
+        let s = fit_scale(tall, 1.0, clip);
+        let (_, h, offset) = raster_window(tall, s, clip).unwrap();
+        assert!(s < 1.0 && bottom * s + offset[1] <= f64::from(h), "{clip:?}: {h} at {s}");
+    }
+    assert_eq!(fit_scale(kurbo::Rect::new(0.0, 0.0, 100.0, 1000.0), 2.0, None), 2.0, "content that fits keeps its scale");
+}
