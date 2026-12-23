@@ -539,7 +539,7 @@ impl<'a> Resolver<'a> {
             Req::SourceTime { comp, layer, t } => {
                 let l = self.layer(*comp, *layer)?;
                 let ctx = self.ctx_at(*comp, f64::from_bits(*t))?;
-                Resp::Num(ctx.source_time(l).seconds())
+                Resp::Num(ctx.named_source_time(l).seconds())
             }
             Req::SourceRect { comp, layer, t, extents: _ } => {
                 let l = self.layer(*comp, *layer)?;
