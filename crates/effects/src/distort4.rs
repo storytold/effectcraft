@@ -206,37 +206,77 @@ const MAX_MESH_COORD: f64 = 32768.0;
 /// The most nodes a mesh has per axis; with the finest cell (2 px) that spans 4096 px.
 const MAX_MESH_NODES: usize = 2049;
 
-/// One axis of the mesh domain: `(origin, node count)` covering the layer `[0, layer]` and
-/// the brush span `[lo, hi]`. The span is clamped to ±`MAX_MESH_COORD`; when it needs more
-/// than `MAX_MESH_NODES` the layer is covered first and the rest is shared between the two
-/// sides (half each, a side that needs less giving its share to the other), so a hostile far
-/// point cannot push the layer out of the mesh.
+/// The extra span, layer pixels, an axis may add to the layer on both sides together. One cell is
+/// kept back for snapping the origin down onto the grid.
+fn axis_extra(layer: f64, cell: f64) -> f64 {
+    ((MAX_MESH_NODES - 2) as f64 * cell - layer).max(0.0)
+}
+
+/// An axis span `[lo, hi]` as the mesh covers it: clamped to ±`MAX_MESH_COORD`, with `lo` ≤ 0 and
+/// `hi` ≥ `layer`.
+fn axis_span(layer: f64, lo: f64, hi: f64) -> (f64, f64) {
+    (lo.clamp(-MAX_MESH_COORD, 0.0), hi.clamp(layer, MAX_MESH_COORD.max(layer)))
+}
+
+/// Whether the span `[lo, hi]` fits the axis budget together with the layer.
+fn axis_fits(layer: f64, lo: f64, hi: f64, cell: f64) -> bool {
+    let (lo, hi) = axis_span(layer, lo, hi);
+    -lo + (hi - layer) <= axis_extra(layer, cell)
+}
+
+/// One axis of the mesh domain: `(origin, node count)` covering the layer `[0, layer]` and the
+/// brush span `[lo, hi]`, which [`axis_fits`] has admitted (a span past the budget is clamped, so
+/// a hostile far point cannot push the layer out of the mesh).
 fn mesh_axis(layer: f64, lo: f64, hi: f64, cell: f64) -> (f64, usize) {
-    let lo = lo.clamp(-MAX_MESH_COORD, 0.0);
-    let hi = hi.clamp(layer, MAX_MESH_COORD.max(layer));
-    // One cell is kept back for snapping the origin down onto the grid.
-    let extra = ((MAX_MESH_NODES - 2) as f64 * cell - layer).max(0.0);
-    let (need_lo, need_hi) = (-lo, hi - layer);
-    let (lo, hi) = if need_lo + need_hi > extra {
-        let take_lo = need_lo.min((extra * 0.5).max(extra - need_hi));
-        let take_hi = need_hi.min(extra - take_lo);
-        (-take_lo, layer + take_hi)
-    } else {
-        (lo, hi)
-    };
+    let (lo, hi) = axis_span(layer, lo, hi);
     let origin = (lo / cell).floor() * cell;
     let n = (((hi - origin) / cell).ceil() as usize + 1).clamp(2, MAX_MESH_NODES);
     (origin, n)
 }
 
-/// Replay strokes into a displacement mesh for a `w`×`h` layer. The cell size comes from the
-/// layer alone; the mesh covers the layer and every stroke's brush (strokes beyond the layer,
-/// e.g. an adjustment layer smaller than the comp it brushes in comp space, still land), within
-/// the bounds of [`mesh_axis`]. Non-finite points are left out of the domain. `frozen(x, y)`
-/// reports mask-frozen points (Freeze Area Mask).
-pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f64, f64) -> bool + Sync)) -> Mesh {
+/// A layer's own size and cell: the cell size comes from the layer alone.
+fn layer_grid(w: f64, h: f64) -> ([f64; 2], f64) {
     let size = [w, h].map(|v| if v.is_finite() { v.clamp(1.0, MAX_MESH_COORD) } else { 1.0 });
     let cell = (size[0].max(size[1]) / 128.0).clamp(2.0, 16.0);
+    (size, cell)
+}
+
+/// The nodes of a `w`×`h` layer's own grid, as [`build_mesh`] makes it when no stroke leaves the
+/// layer.
+fn layer_grid_nodes(w: f64, h: f64) -> usize {
+    let (size, cell) = layer_grid(w, h);
+    let per_axis = |v: f64| ((v / cell).ceil() as usize).saturating_add(1).clamp(2, MAX_MESH_NODES);
+    per_axis(size[0]).saturating_mul(per_axis(size[1]))
+}
+
+/// The parameter range `[t0, t1]` ⊆ `[0, 1]` of the segment `a`→`b` inside the box `lo`..`hi`
+/// (Liang–Barsky), `None` when it misses the box.
+fn clip_segment(a: [f64; 2], b: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for i in 0..2 {
+        let d = b[i] - a[i];
+        if d == 0.0 {
+            if a[i] < lo[i] || a[i] > hi[i] {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((lo[i] - a[i]) / d, (hi[i] - a[i]) / d);
+        let (u, v) = if u < v { (u, v) } else { (v, u) };
+        t0 = t0.max(u);
+        t1 = t1.min(v);
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+/// Replay strokes into a displacement mesh for a `w`×`h` layer. The cell size comes from the
+/// layer alone; the mesh covers the layer and the brush of the strokes' points (strokes beyond the
+/// layer, e.g. an adjustment layer smaller than the comp it brushes in comp space, still land),
+/// within the bounds of [`mesh_axis`]. Points are admitted in replay order: a point that would take
+/// an axis past its budget is left out of the domain, so earlier strokes keep their nodes. So are
+/// non-finite points. `frozen(x, y)` reports mask-frozen points (Freeze Area Mask).
+pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f64, f64) -> bool + Sync)) -> Mesh {
+    let (size, cell) = layer_grid(w, h);
     let (mut lo, mut hi) = ([0.0f64; 2], size);
     for s in strokes {
         let r = (s.size * 0.5).max(1.0);
@@ -245,9 +285,11 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
             if !p.iter().all(|v| (v - r).is_finite() && (v + r).is_finite()) {
                 continue;
             }
-            for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
-                *l = l.min(v - r);
-                *h = h.max(v + r);
+            let want = [0, 1].map(|i| (lo[i].min(p[i] - r), hi[i].max(p[i] + r)));
+            if (0..2).all(|i| axis_fits(size[i], want[i].0, want[i].1, cell)) {
+                for i in 0..2 {
+                    (lo[i], hi[i]) = want[i];
+                }
             }
         }
     }
@@ -257,11 +299,18 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
     // Absolute node index of node (0, 0), so per-node noise keys on the node's layer position.
     let (ix0, iy0) = ((ox / cell).round() as i64, (oy / cell).round() as i64);
     // Clone reads its source on the layer's own nodes (0..=ceil(size / cell) per axis), as it did
-    // before the mesh grew past the layer, mapped to the mesh node index.
+    // before the mesh grew past the layer, for a destination node on the layer. A destination
+    // node past the layer reads anywhere in the mesh, so a warp painted out there is copied too.
     let layer_nodes = size.map(|v| (v / cell).ceil());
-    let clone_src = |x: f64, y: f64, nx: usize, ny: usize| -> usize {
-        let fx = ((x / cell).round().clamp(0.0, layer_nodes[0]) - ix0 as f64).clamp(0.0, (nx - 1) as f64) as usize;
-        let fy = ((y / cell).round().clamp(0.0, layer_nodes[1]) - iy0 as f64).clamp(0.0, (ny - 1) as f64) as usize;
+    let clone_src = |x: f64, y: f64, off: [f64; 2], nx: usize, ny: usize| -> usize {
+        let (dx, dy) = ((x / cell).round(), (y / cell).round());
+        let on_layer = (0.0..=layer_nodes[0]).contains(&dx) && (0.0..=layer_nodes[1]).contains(&dy);
+        let node = |v: f64, n: f64| {
+            let v = (v / cell).round();
+            if on_layer { v.clamp(0.0, n) } else { v }
+        };
+        let fx = (node(x + off[0], layer_nodes[0]) - ix0 as f64).clamp(0.0, (nx - 1) as f64) as usize;
+        let fy = (node(y + off[1], layer_nodes[1]) - iy0 as f64).clamp(0.0, (ny - 1) as f64) as usize;
         fy * nx + fx
     };
     let mut m = Mesh::new(origin, nx, ny, cell);
@@ -287,6 +336,13 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
             if !len.is_finite() {
                 continue;
             }
+            // Only the part of the segment whose brush reaches the mesh lays dabs, so the cap
+            // never thins the dabs on a mesh a long segment crosses.
+            let Some((t0, t1)) = clip_segment(a, b, [ox - r, oy - r], [ox + (m.nx - 1) as f64 * cell + r, oy + (m.ny - 1) as f64 * cell + r]) else {
+                continue;
+            };
+            let (a, b) = ([a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0], [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1]);
+            let len = len * (t1 - t0);
             let n = ((len / (r * 0.25)).ceil() as usize).clamp(1, MAX_SEGMENT_DABS);
             let step = [(b[0] - a[0]) / n as f64, (b[1] - a[1]) / n as f64];
             let sl = len / n as f64;
@@ -307,7 +363,7 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
                 for gy in gy0..=gy1 {
                     for gx in gx0..=gx1 {
                         let (x, y) = (ox + gx as f64 * cell, oy + gy as f64 * cell);
-                        prev.push(m.d[clone_src(x + s.clone_offset[0], y + s.clone_offset[1], m.nx, m.ny)]);
+                        prev.push(m.d[clone_src(x, y, s.clone_offset, m.nx, m.ny)]);
                     }
                 }
             }
@@ -400,9 +456,45 @@ pub fn build_mesh(strokes: &[LiquifyStroke], w: f64, h: f64, frozen: &(dyn Fn(f6
     m
 }
 
-type MeshCache = Mutex<HashMap<u64, Arc<Mesh>>>;
-/// The most nodes a mesh may have and still be cached.
+/// The most nodes a mesh grown past its layer by far strokes may have and still be cached. A
+/// mesh no bigger than its layer's own grid is always cached, whatever the layer's size.
 const MAX_CACHED_MESH_NODES: usize = 512 * 512;
+/// The most nodes all cached meshes hold together (24 bytes a node), so a few big layers cannot
+/// pin gigabytes.
+const MAX_CACHED_TOTAL_NODES: usize = 8 * 1024 * 1024;
+/// The most meshes the cache holds.
+const MAX_CACHED_MESHES: usize = 33;
+
+/// Built meshes by key, bounded in count and in total nodes.
+#[derive(Default)]
+struct MeshCache {
+    meshes: HashMap<u64, Arc<Mesh>>,
+    nodes: usize,
+}
+
+impl MeshCache {
+    fn get(&self, key: u64) -> Option<Arc<Mesh>> {
+        self.meshes.get(&key).cloned()
+    }
+
+    /// Keep `m` unless it is bigger than both [`MAX_CACHED_MESH_NODES`] and its layer's own grid
+    /// (`layer_nodes`). When the cache is full by count or by nodes, it starts again with `m`.
+    fn insert(&mut self, key: u64, m: &Arc<Mesh>, layer_nodes: usize) {
+        let n = m.d.len();
+        if n > MAX_CACHED_MESH_NODES.max(layer_nodes) {
+            return;
+        }
+        if let Some(old) = self.meshes.remove(&key) {
+            self.nodes -= old.d.len();
+        }
+        if self.meshes.len() >= MAX_CACHED_MESHES || self.nodes.saturating_add(n) > MAX_CACHED_TOTAL_NODES {
+            self.meshes.clear();
+            self.nodes = 0;
+        }
+        self.meshes.insert(key, m.clone());
+        self.nodes += n;
+    }
+}
 
 /// Liquify's displacement mesh for the instance (replayed strokes, cached; also used by the
 /// GPU kernels).
@@ -423,9 +515,9 @@ pub fn liquify_mesh(ctx: &EffectCtx) -> Arc<Mesh> {
         p.inverted.hash(&mut h);
     }
     let key = h.finish();
-    static CACHE: OnceLock<MeshCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(m) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+    static CACHE: OnceLock<Mutex<MeshCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(MeshCache::default()));
+    if let Some(m) = cache.lock().ok().and_then(|c| c.get(key)) {
         return m;
     }
     let strokes = parse_strokes(text);
@@ -434,15 +526,8 @@ pub fn liquify_mesh(ctx: &EffectCtx) -> Arc<Mesh> {
         None => false,
     };
     let m = Arc::new(build_mesh(&strokes, ctx.layer_size[0], ctx.layer_size[1], &frozen));
-    // Only small meshes are kept: a mesh grown by far strokes can hold millions of nodes.
-    if m.d.len() > MAX_CACHED_MESH_NODES {
-        return m;
-    }
     if let Ok(mut c) = cache.lock() {
-        if c.len() > 32 {
-            c.clear();
-        }
-        c.insert(key, m.clone());
+        c.insert(key, &m, layer_grid_nodes(ctx.layer_size[0], ctx.layer_size[1]));
     }
     m
 }
@@ -855,6 +940,78 @@ mod tests {
         let plain = build_mesh(&[clone], 64.0, 64.0, &|_, _| false);
         assert!(warped.at(64.0, 32.0)[0] < 0.0, "the warp moves the layer edge");
         assert!(warped.at(10.0, 32.0)[0] < plain.at(10.0, 32.0)[0], "the clone copies the warped edge");
+    }
+
+    #[test]
+    fn liquify_clone_outside_the_layer_copies_the_warp_there() {
+        // An adjustment layer smaller than the comp: a warp and a clone dab both past its edge. The
+        // source is read from the mesh there, not forced onto the layer edge.
+        let warp = LiquifyStroke { tool: 0, size: 64.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[900.0, 50.0], [940.0, 50.0]] };
+        let tool = LIQUIFY_TOOLS.iter().position(|t| *t == "clone").unwrap();
+        let clone = LiquifyStroke { tool, size: 16.0, clone_offset: [-200.0, 0.0], points: vec![[1120.0, 50.0]], ..warp.clone() };
+        let both = build_mesh(&[warp, clone.clone()], 200.0, 100.0, &|_, _| false);
+        let plain = build_mesh(&[clone], 200.0, 100.0, &|_, _| false);
+        // An unwarped source copies only the offset (−200); a warp to the right adds a negative shift.
+        let (a, b) = (both.at(1120.0, 50.0)[0], plain.at(1120.0, 50.0)[0]);
+        assert!(a < b, "the clone copies the warp painted at the source: {a} vs {b}");
+    }
+
+    #[test]
+    fn liquify_a_later_far_stroke_keeps_an_earlier_off_layer_stroke() {
+        // Strokes at both ends fit the axis budget one by one; a stroke that would not fit with
+        // them is left out of the domain, and the earlier ones keep their nodes.
+        let layer = [64.0, 64.0];
+        let left =
+            LiquifyStroke { tool: 0, size: 30.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[-3000.0, 32.0], [-2990.0, 32.0]] };
+        let far = LiquifyStroke { points: vec![[1e9, 32.0]], ..left.clone() };
+        let alone = build_mesh(std::slice::from_ref(&left), layer[0], layer[1], &|_, _| false);
+        let both = build_mesh(&[left, far], layer[0], layer[1], &|_, _| false);
+        assert_eq!(alone.origin, both.origin);
+        assert_eq!(alone.at(-2995.0, 32.0), both.at(-2995.0, 32.0));
+        assert!(alone.at(-2995.0, 32.0)[0] != 0.0);
+    }
+
+    #[test]
+    fn liquify_long_segment_keeps_its_dabs_on_the_mesh() {
+        // A segment far longer than the dab cap allows at r/4 still lays them across the layer.
+        let s = LiquifyStroke { tool: 0, size: 2.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[-1e6, 32.0], [1e6, 32.0]] };
+        let m = build_mesh(&[s], 64.0, 64.0, &|_, _| false);
+        assert_eq!((m.origin, m.nx, m.ny), ([0.0, 0.0], 33, 33), "the far points are not in the domain");
+        for i in 1..32 {
+            assert!(m.at(i as f64 * 2.0, 32.0)[0] != 0.0, "node {i}");
+        }
+    }
+
+    #[test]
+    fn liquify_cache_keeps_a_big_layers_own_grid_and_bounds_the_rest() {
+        let none = |_: f64, _: f64| false;
+        // 10000×7000 px: 626×439 = 274,814 nodes, over the per-mesh limit, but the layer's own grid.
+        let big = Arc::new(build_mesh(&[], 10000.0, 7000.0, &none));
+        assert_eq!(big.d.len(), 274_814);
+        assert_eq!(big.d.len(), layer_grid_nodes(10000.0, 7000.0));
+        let mut c = MeshCache::default();
+        c.insert(1, &big, layer_grid_nodes(10000.0, 7000.0));
+        assert!(Arc::ptr_eq(&c.get(1).unwrap(), &big), "served from the cache");
+        // The same mesh with strokes that stay inside the layer is as big as the layer's grid.
+        let inside =
+            LiquifyStroke { tool: 0, size: 30.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[100.0, 100.0], [200.0, 100.0]] };
+        let m = Arc::new(build_mesh(&[inside], 10000.0, 7000.0, &none));
+        c.insert(2, &m, layer_grid_nodes(10000.0, 7000.0));
+        assert!(c.get(2).is_some());
+        // A small layer grown past the limit by a far stroke is not kept.
+        let far =
+            LiquifyStroke { tool: 0, size: 64.0, pressure: 100.0, jitter: 0.0, clone_offset: [0.0, 0.0], points: vec![[4000.0, 4000.0], [4010.0, 4010.0]] };
+        let grown = Arc::new(build_mesh(&[far], 64.0, 64.0, &none));
+        assert!(grown.d.len() > MAX_CACHED_MESH_NODES);
+        c.insert(3, &grown, layer_grid_nodes(64.0, 64.0));
+        assert!(c.get(3).is_none());
+        // The total is bounded: a mesh that does not fit beside the others restarts the cache.
+        let mut c = MeshCache::default();
+        for k in 0..=MAX_CACHED_TOTAL_NODES / big.d.len() {
+            c.insert(k as u64, &big, big.d.len());
+            assert!(c.nodes <= MAX_CACHED_TOTAL_NODES);
+        }
+        assert!(c.meshes.len() <= MAX_CACHED_TOTAL_NODES / big.d.len());
     }
 
     #[test]

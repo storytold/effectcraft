@@ -2207,8 +2207,8 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                     // The layer's comp → effect mapping now, as the brush controls and offset
                     // below are evaluated now, so the stroke lands where the frame shown deforms
                     // even if time or the transform changed during the drag. A singular mapping
-                    // takes no stroke.
-                    if let Some((l, inv)) = comp.layer(layer).and_then(|l| Some((l, liquify_comp_to_effect(ectx, l)?))) {
+                    // takes no stroke. A layer locked since the drag began takes none either.
+                    if let Some((l, inv)) = comp.layer(layer).filter(|l| !l.switches.locked).and_then(|l| Some((l, liquify_comp_to_effect(ectx, l)?))) {
                         // The brush controls as evaluated now, so animated ones apply as seen.
                         let val = |id: &str| l.props.find_group(effect).and_then(|g| g.get(id)).map(|p| ectx.value(l, p));
                         // The renderer samples the mesh at effect point − Distortion Mesh Offset,
