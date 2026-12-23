@@ -38,6 +38,9 @@ fn a_wrong_frame_rate_or_time_is_an_error() {
     s.execute_checked("file.projectSettings", json!({"timeDisplay": "frames"})).unwrap();
     let far = "['100000001', '-100000001', '99900000'].map(function (n) { return timeToCurrentFormat(currentFormatToTime(n, 999), 999); }).concat(timeToCurrentFormat(0.0999, 10))";
     assert_eq!(ok(&mut s, far).result, json!(["100000001", "-100000001", "99900000", "00000"]));
+    // The nearest frame starts beyond Tick::MAX. The last supported frame must still round-trip.
+    let last = "var frame = timeToCurrentFormat(9077550.269328285, 662.203); [frame, timeToCurrentFormat(currentFormatToTime(frame, 662.203), 662.203)]";
+    assert_eq!(ok(&mut s, last).result, json!(["6011181020", "6011181020"]));
     assert!(run_code(&mut s, "currentFormatToTime('999999999999999999', 30)", "test.jsx").error.is_some(), "a frame count out of range");
     s.execute_checked("file.projectSettings", json!({"timeDisplay": "timecode"})).unwrap();
     for (code, message) in [

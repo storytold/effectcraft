@@ -79,7 +79,7 @@ fn time_text(s: &Session, a: &J) -> R {
     let t = Tick::from_seconds_f64(f(a, "time").ok_or("time must be a number")?);
     // Seconds are not exact for a very long time: it can arrive a few ticks before its own frame.
     let near = comp.frame_rate.snap_nearest(t);
-    let t = if near.0.abs_diff(t.0) <= t.0.unsigned_abs() >> 51 { near } else { t };
+    let t = if near.0.abs_diff(t.0) <= t.0.unsigned_abs() >> 51 && (Tick::MIN..=Tick::MAX).contains(&near) { near } else { t };
     Ok(json!(if a["duration"] == true { time::display_duration(s, &comp, t) } else { time::display_time(s, &comp, t) }))
 }
 
