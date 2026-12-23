@@ -104,6 +104,25 @@ impl PanelColumns {
         }
     }
 
+    /// Leaves out of a file's settings what isn't of the kind this version reads, such as a width that
+    /// is no number: each entry of a list or a map for itself, else the setting.
+    fn keep_readable(settings: &mut serde_json::Value) {
+        use serde_json::{Value, json};
+        let reads = |key: &str, value: Value| serde_json::from_value::<Self>(json!({ key: value })).is_ok();
+        let Value::Object(settings) = settings else {
+            *settings = json!({});
+            return;
+        };
+        for (key, value) in settings.iter_mut() {
+            match value {
+                Value::Array(entries) => entries.retain(|entry| reads(key, json!([entry]))),
+                Value::Object(entries) => entries.retain(|id, entry| reads(key, json!({ id: entry }))),
+                _ => {}
+            }
+        }
+        settings.retain(|key, value| reads(key, value.clone()));
+    }
+
     /// Applies what this version can show. An unknown column or an unusable width, from a newer
     /// version or an edit by hand, falls back to its default rather than refusing the file.
     fn apply(self, ui: &mut UiState) {
@@ -222,7 +241,7 @@ impl WorkspaceStore {
         let mut original = None;
         let loaded = config.map_or(Ok(None), |c| c.read_bounded(FILE, MAX_BYTES)).map_err(|e| e.to_string()).and_then(|text| {
             text.map(|text| {
-                let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
                 let snapshot = if legacy::is_legacy(&value) {
                     let snapshot = legacy::migrate(value, ui)?;
                     original = Some(text);
@@ -232,6 +251,9 @@ impl WorkspaceStore {
                 } else {
                     // A file written before the lock moved out of the workspace keeps its lock once.
                     let earlier_lock = value.get("locked").is_none().then(|| value.pointer("/dock/locked").and_then(serde_json::Value::as_bool)).flatten();
+                    if let Some(columns) = value.get_mut("panel_columns") {
+                        PanelColumns::keep_readable(columns);
+                    }
                     let mut snapshot = serde_json::from_value::<Snapshot>(value).map_err(|e| e.to_string())?;
                     if let Some(locked) = earlier_lock {
                         snapshot.locked = locked;

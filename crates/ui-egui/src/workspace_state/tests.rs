@@ -389,14 +389,15 @@ fn unknown_columns_and_unusable_widths_do_not_cost_the_layout() {
     let mut file = serde_json::to_value(Snapshot::capture(&layout)).unwrap();
     // 1e39 is a JSON number beyond an f32: it reads as infinity.
     file["panel_columns"] = serde_json::json!({
-        "timeline_columns": ["num", "name", "hologram"],
-        "timeline_column_widths": {"comment": 1e39, "in": 1e9, "out": -5.0, "hologram": 80.0, "duration": 90.0},
-        "timeline_column_order": ["hologram", "parent", "parent", "num"],
-        "project_columns": ["comment", "hologram", "comment", "type"],
+        "timeline_columns": ["num", "name", "hologram", 7],
+        "timeline_show_modes": "yes",
+        "timeline_column_widths": {"comment": 1e39, "in": 1e9, "out": -5.0, "hologram": 80.0, "duration": 90.0, "stretch": "wide", "parent": null},
+        "timeline_column_order": ["hologram", "parent", {}, "parent", "num"],
+        "project_columns": ["comment", "hologram", "comment", null, "type"],
         "project_sort": "hologram",
         "project_sort_desc": true,
         "project_name_width": 1e39,
-        "project_column_widths": {"type": 1e39, "size": 1e9, "hologram": 80.0, "fps": 90.0},
+        "project_column_widths": {"type": 1e39, "size": 1e9, "hologram": 80.0, "fps": 90.0, "comment": [80.0]},
     });
     config.write(FILE, &file.to_string()).unwrap();
     let mut ui = UiState::default();
@@ -406,6 +407,7 @@ fn unknown_columns_and_unusable_widths_do_not_cost_the_layout() {
 
     let tl = &ui.timeline;
     assert_eq!(tl.columns.iter().collect::<Vec<_>>(), ["num"]);
+    assert!(!tl.show_modes);
     assert_eq!(tl.column_order, ["parent", "num"]);
     assert_eq!(tl.column_widths.keys().collect::<Vec<_>>(), ["duration", "in", "out"]);
     assert_eq!(tl.column_widths["duration"], 90.0);
@@ -417,6 +419,12 @@ fn unknown_columns_and_unusable_widths_do_not_cost_the_layout() {
     assert_eq!((ui.project_sort.as_str(), ui.project_sort_desc), ("name", false));
     assert_eq!(ui.project_name_w, None);
     assert!(!store.has_changes(&ui), "opening the file doesn't rewrite it");
+
+    file["panel_columns"] = "hologram".into();
+    config.write(FILE, &file.to_string()).unwrap();
+    let mut ui = UiState::default();
+    assert_eq!(WorkspaceStore::load(Some(&config), &mut ui).error, None);
+    assert_eq!((&ui.dock, &ui.timeline.columns), (&layout.dock, &default_tl_columns()));
 }
 
 #[test]
