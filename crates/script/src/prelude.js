@@ -1882,7 +1882,11 @@ function OutputModule(rq, n) {
 }
 OutputModule.prototype = {
   constructor: OutputModule,
-  __info: function () { return this.__rq.__info(); },
+  __info: function () {
+    var i = this.__rq.__info();
+    if (this.__n > i.outputModules) throw __err("the output module no longer exists");
+    return i;
+  },
   get name() { var i = this.__info(); return this.__n === 1 ? i.outputModuleSummary : i.extraOutputs[this.__n - 2].summary; },
   get file() {
     var i = this.__info();

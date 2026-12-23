@@ -54,3 +54,18 @@ fn is_valid_tells_what_was_deleted() {
 fn a_script_can_have_its_own_is_valid() {
     assert_eq!(ok(&mut session(), "const isValid = 1; isValid").result, json!(1));
 }
+
+#[test]
+fn an_output_module_that_was_undone_is_not_valid() {
+    let o = ok(
+        &mut session(),
+        r#"
+        var queued = app.project.renderQueue.items.add(app.project.items.addComp("C", 100, 100, 1, 1, 25));
+        queued.outputModuleAdd();
+        var first = queued.outputModule(1), second = queued.outputModule(2), before = [first, second].map(isValid);
+        app.executeCommand(16);
+        [before, [first, second].map(isValid)]
+        "#,
+    );
+    assert_eq!(o.result, json!([[true, true], [true, false]]));
+}
