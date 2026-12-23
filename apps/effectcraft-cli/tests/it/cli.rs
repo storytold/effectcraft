@@ -296,6 +296,32 @@ fn runs_that_reach_one_project_by_different_paths_take_turns() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A lock file this user can't write, left by another user, still makes runs take turns: the run
+/// opens it to read and waits, instead of warning and saving over the holder's edits.
+#[cfg(unix)]
+#[test]
+fn a_lock_file_this_user_cannot_write_still_makes_runs_take_turns() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, proj) = lock_test_project("read-only");
+    let link = tmp("lock-read-only-link.ecproj");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&proj, &link).unwrap();
+    let lock = dir.join(".p.ecproj.lock");
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+    for (n, path) in [proj.as_str(), link.to_str().unwrap()].into_iter().enumerate() {
+        let held = std::fs::File::open(&lock).unwrap();
+        held.lock().unwrap();
+        let params = json!({"name": format!("waited-{n}")}).to_string();
+        let mut child = start_waiting_run(&["exec", "project.newFolder", &params, "--project", path, "--save"]);
+        drop(held);
+        assert!(child.wait().unwrap().success(), "{path}");
+        assert!(has_folder(&proj, &format!("waited-{n}")), "{path}");
+    }
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn runs_that_do_not_save_in_place_ignore_the_lock() {
     let (dir, proj) = lock_test_project("ignore");

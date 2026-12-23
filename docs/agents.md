@@ -949,8 +949,9 @@ before it reads the file until it exits. A run through a symbolic link takes the
 the link points to, so it takes turns with runs that open that file by another path; the next one says so on stderr, waits, and then edits what
 the first one saved. A crash releases the lock, and the empty file left behind is harmless. Only these
 CLI runs take the lock: the desktop app, `mcp`, and a `file.save` step in a run without `--save`
-don't. OS locks can also be unreliable over network shares and synced folders. If the lock can't be
-taken, the run warns on stderr and saves anyway.
+don't. OS locks can also be unreliable over network shares and synced folders. A lock file another user left is
+opened to read, which still locks it. If the lock can't be taken, the run warns on stderr and saves
+anyway.
 
 `render` exits 1 when a queued composition, or a composition nested in it, uses an enabled effect that is
 not installed, naming it, instead of leaving it out of the picture. Effects that are turned off, on layers whose

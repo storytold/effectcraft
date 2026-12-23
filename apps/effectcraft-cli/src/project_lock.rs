@@ -68,9 +68,14 @@ fn lock_name(project: &Path) -> PathBuf {
     project.to_path_buf()
 }
 
-/// Lock `project`, calling `waiting` first if another run holds the lock.
+/// Lock `project`, calling `waiting` first if another run holds the lock. A lock file this user
+/// can't write, another user's, is opened to read: a lock taken through that still keeps runs apart.
 fn lock(project: &Path, waiting: impl FnOnce()) -> std::io::Result<File> {
-    let file = File::options().create(true).truncate(false).read(true).write(true).open(lock_path(&lock_name(project)))?;
+    let path = lock_path(&lock_name(project));
+    let file = match File::options().create(true).truncate(false).read(true).write(true).open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => File::open(&path).map_err(|_| e)?,
+        file => file?,
+    };
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
