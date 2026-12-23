@@ -79,7 +79,8 @@ fn execute(s: &mut Session, command: &str, params: Value) -> Result<Value, Failu
     s.execute_checked(command, params).map_err(|e| Failure::Error(e.to_string()))
 }
 
-// Use the same instance commands to reject invalid values before import extracts media.
+// Use the same instance commands before import extracts media. Even with the default
+// values, the wrapper composition and its layer need ids beyond the template's own.
 fn preflight(s: &Session, path: &str, values: &Map<String, Value>) -> Result<(), Failure> {
     let bytes = s.services.read_file(path).map_err(|e| Failure::Error(format!("cannot read {path}: {e}")))?;
     effectcraft_engine::guard::guarded("template value validation", || {
@@ -100,9 +101,7 @@ fn preflight(s: &Session, path: &str, values: &Map<String, Value>) -> Result<(),
 pub(super) fn prepare(s: &mut Session, args: &Args) -> Result<(), Failure> {
     let Some(path) = args.opt("--template") else { return Ok(()) };
     let values = values(args)?;
-    if !values.is_empty() {
-        preflight(s, path, &values)?;
-    }
+    preflight(s, path, &values)?;
     let imported = execute(s, "essential.importTemplate", json!({"path": path, "addToComp": false}))?;
     let source = imported.get("comp").and_then(Value::as_u64).ok_or_else(|| Failure::Error("template import did not return a composition".into()))?;
     instantiate(s, source, &values, true)
