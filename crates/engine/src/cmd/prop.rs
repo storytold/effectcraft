@@ -298,13 +298,21 @@ fn property_reply(p: &Value, layer: &Layer, pr: &Property, time: Tick, value: Va
 
 // ---------------------------------------------------------------- several selected layers
 
+#[derive(PartialEq, Eq)]
+struct SelectedTwin {
+    layer: LayerId,
+    uid: Uid,
+    /// A separated Position axis corresponding to a component of this layer's combined Position.
+    component: Option<usize>,
+}
+
 /// With `selected: true` (the Timeline, Properties and Effect Controls panels pass it): the same
 /// property (by match path, `transform/position`, `effects/<effect>#n/<param>`) of every other
-/// selected, unlocked layer of the comp whose value is of the same kind, as (layer, uid). Empty
+/// selected, unlocked layer of the comp whose value is of the same kind, as edit targets. Empty
 /// when `selected` is not set or the edited layer isn't selected. After Effects applies a value
 /// edit, the stopwatch and the keyframe button to all selected layers (#355, #491). A parameter
 /// of a selected Puppet pin also reaches the same parameter of the other selected pins (#1751).
-fn selected_twins(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid)>> {
+fn selected_twins(s: &Session, p: &Value, cmd: &str) -> Result<Vec<SelectedTwin>> {
     if b_p(p, "selected") != Some(true) {
         return Ok(vec![]);
     }
@@ -317,14 +325,30 @@ fn selected_twins(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid
     }
     let kind = (pr.value.kind_name(), pr.value.components().len());
     let same_kind = |q: &&Property| (q.value.kind_name(), q.value.components().len()) == kind;
-    let mut twins: Vec<(LayerId, Uid)> = s
+    let position_component = match (cmd, path.as_str()) {
+        ("prop.set", "transform/positionX") => Some(0),
+        ("prop.set", "transform/positionY") => Some(1),
+        ("prop.set", "transform/positionZ") => Some(2),
+        _ => None,
+    };
+    let mut twins: Vec<SelectedTwin> = s
         .state
         .selected_layers
         .iter()
         .filter(|o| **o != lid)
         .filter_map(|o| comp.layer(*o))
         .filter(|l| !l.switches.locked)
-        .filter_map(|l| l.props.prop(&path).filter(same_kind).map(|q| (l.id, q.uid)))
+        .filter_map(|l| {
+            if let Some(q) = l.props.prop(&path).filter(same_kind) {
+                return Some(SelectedTwin { layer: l.id, uid: q.uid, component: None });
+            }
+            let component = position_component?;
+            if component == 2 && !l.is_3d() {
+                return None;
+            }
+            let position = l.transform()?.get("position")?;
+            Some(SelectedTwin { layer: l.id, uid: position.uid, component: Some(component) })
+        })
         .collect();
     // A parameter of a selected Puppet pin: the same parameter of every other selected pin, on
     // this layer too, so several pins move or key together (#1751).
@@ -335,8 +359,9 @@ fn selected_twins(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid
         for (ol, ou) in &s.state.selected_props {
             let Some(other) = comp.layer(*ol).filter(|l| !l.switches.locked) else { continue };
             let Some(q) = super::puppet::layer_pins(other).find(|g| g.uid == *ou).and_then(|g| g.get(&pr.match_id)).filter(same_kind) else { continue };
-            if (*ol, q.uid) != (lid, uid) && !twins.contains(&(*ol, q.uid)) {
-                twins.push((*ol, q.uid));
+            let twin = SelectedTwin { layer: *ol, uid: q.uid, component: None };
+            if (*ol, q.uid) != (lid, uid) && !twins.contains(&twin) {
+                twins.push(twin);
             }
         }
     }
@@ -416,7 +441,7 @@ fn set_selected(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Proportional Scrubbing: the edited layer and its twins in selection order.
     let order: Option<Vec<LayerId>> = (delta.is_some() && b_p(p, "proportional") == Some(true))
-        .then(|| s.state.selected_layers.iter().copied().filter(|o| *o == lid || twins.iter().any(|(t, _)| t == o)).collect());
+        .then(|| s.state.selected_layers.iter().copied().filter(|o| *o == lid || twins.iter().any(|t| t.layer == *o)).collect());
     let share = |l: LayerId| order.as_ref().map_or(1.0, |o| o.iter().position(|x| *x == l).map_or(1.0, |i| proportional_share(i, o.len())));
     let scalar = p.get("value").is_some_and(Value::is_number);
     // Typed into some components only: the others stay each layer's own.
@@ -489,14 +514,28 @@ fn set_selected(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             set(s, p)?
         };
-        for (olid, ouid) in twins {
+        for SelectedTwin { layer: olid, uid: ouid, component } in twins {
             let k = share(olid);
             if k <= 0.0 {
                 continue;
             }
             let mut q = twin_params(p, olid, ouid);
-            shifted(s, &mut q, olid, ouid, k);
-            typed(s, &mut q, olid, ouid);
+            if let Some(component) = component {
+                let Ok(at) = write_key_time(s, cid, olid, &q, "prop.set", true) else { continue };
+                let Some(mut position) = components_at(s, cid, olid, ouid, at) else { continue };
+                let Some(value) = position.get_mut(component) else { continue };
+                let input = |values: &[f64]| values.first().copied();
+                let next = match delta.as_deref().and_then(input) {
+                    Some(change) => Some(*value + k * change),
+                    None => own_step(*value).or_else(|| new.as_deref().and_then(input)),
+                };
+                let Some(next) = next else { continue };
+                *value = next;
+                q["value"] = json!(position);
+            } else {
+                shifted(s, &mut q, olid, ouid, k);
+                typed(s, &mut q, olid, ouid);
+            }
             if is_mask_feather(s, cid, olid, ouid) {
                 non_negative(&mut q["value"]);
             }
@@ -536,7 +575,7 @@ fn toggle_anim_selected(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let run = |s: &mut Session| -> Result<Value> {
         let on = toggle_anim(s, p)?;
-        for (olid, ouid) in twins {
+        for SelectedTwin { layer: olid, uid: ouid, .. } in twins {
             let mut q = twin_params(p, olid, ouid);
             q["value"] = on.clone();
             let _ = toggle_anim(s, &q);
@@ -558,7 +597,7 @@ fn toggle_key_selected(s: &mut Session, p: &Value) -> Result<Value> {
     super::app_more::grouped(s, "Add/Remove Keyframe", |s| {
         let added = toggle_key(s, p)?;
         let want = added.as_bool().unwrap_or(true);
-        for (olid, ouid) in twins {
+        for SelectedTwin { layer: olid, uid: ouid, .. } in twins {
             let _ = with_prop(s, "Add/Remove Keyframe", None, cid, olid, ouid, |pr, lt| {
                 if !pr.static_only && key_at(&pr.keys, lt).is_some() != want {
                     toggle_key_at(pr, lt);
