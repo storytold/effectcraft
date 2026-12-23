@@ -26,11 +26,56 @@ Queue are checked against the files they write (the open project's, the queued o
 `renderQueue.add`, `render.preRender` and `file.createProxy` without an output file need a saved
 project, since an unsaved one's default output would go to the home folder (#2479). In a headless
 session the footage a project names, and what an imported file pulls in, is read only inside the
-roots too: footage outside them shows as missing (#2131). Scripts
+roots too: footage outside them shows as missing (#2131). Importing a folder, or a still's
+sequence, takes only the files that are inside the roots with symbolic links resolved. A headless
+session leaves the others out, and doesn't follow a link once it leads away from the roots (a
+link may spell its target through a root as it was given or as it resolves, in the same case).
+Over the bridge, where the desktop app lists the folder, a command that would take such a file is
+refused: an import, a timeline's import, setting a proxy and File Info. Replace Footage and the
+commands that read footage again (`file.reloadFootage`, `footage.reloadChanged`,
+`footage.check`) are refused outright there: run them in a `--headless` session. The timeline
+import also runs on its own, not in a batch.
+`prefs.set` can't turn on Automatically Reload Footage ▸ All Footage there. The app's own
+automatic reload and its check after opening a project are not checked. Those refusals rest on
+a listing `mcp` makes just before it forwards the command; the app lists the folder again when it
+runs it, and nothing ties the two together, so a link another process adds or points elsewhere in
+between is not caught. A Post-Render Action (import, Import & Replace Usage, Set Proxy: queued by
+`render.preRender`, `file.createProxy` or `renderQueue.setOutputModule`) imports the rendered
+file's run from the output folder when the render ends. Starting the render
+(`renderQueue.render`) is refused while that folder holds a link that leads outside the write
+roots, but a link added during the render is not caught either. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Only the deprecated `--bridge`
 without roots leaves file access to the app it drives.
+
+When you supply automation roots and MCP reaches a desktop window (including via `--bridge`),
+the window cannot enforce those extra roots on footage paths it discovers itself.
+Use `--headless` to open, import or revert a project, or to check, relink, replace or
+reload footage. Remove `--bridge PORT` if present. The bridge refuses these commands
+even inside a batch. Importing an EffectCraft or After Effects project checks its
+references, so a single project in a mixed `file.import` request blocks the whole
+request. You can still import ordinary footage separately.
+
+Save desktop edits first. A new headless session works on a separate copy of the
+project state and enforces only its launch roots. It does not inherit the desktop's
+agent folders. For plain MCP, compare both policies and grant only the access
+allowed by both, checking reads and writes separately. A write root also permits
+reads. Open the saved project there and use `file.saveAs` with a new, unused path
+under an allowed write root. Later desktop edits will not merge into that copy.
+
+Check import losses and missing media before reopening the copy on the desktop.
+Saving preserves media references, even ones the headless session could not read.
+The copy carries no automation roots, and the desktop can probe those files with
+your account's permissions. Remove or relink untrusted references while confined.
+If you cannot verify them, keep the copy in the confined session.
+
+A root the system will not open as a folder (on Unix, a writable, searchable folder
+that cannot be listed; on any system, a root that is a file) still starts the session
+and accepts ordinary reads and saves. Sequence renders require a folder check, and
+picture recovery needs a directory handle. If the system denies that handle at
+startup, recovery through that root is refused: grant the folder again in a new
+session after restoring access to enable recovery.
 
 These core tools follow the same conventions as FilmCraft #28. Call `tools/list` for
 the full catalog exposed by your current session, including any bridge-only tools:

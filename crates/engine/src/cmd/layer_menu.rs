@@ -557,10 +557,11 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
         for lid in &ids {
             let Some(masks) = comp.layer(*lid).and_then(|l| l.masks()) else { continue };
             let g = match m {
-                Value::Number(n) => {
-                    let n = n.as_u64().unwrap_or(1);
-                    masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize))
-                }
+                Value::Number(_) => match super::whole_u64(m) {
+                    Some(n) => masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize)),
+                    // A number that is not whole (`2.5`) names no mask: refused, never mask 1.
+                    None => return Err(bad("mask", format!("no mask {m} on the given layers"))),
+                },
                 Value::String(name) => match super::id_ref(m) {
                     Some(r) => masks.children.iter().find(|c| Some(c.uid()) == r.uid()),
                     None => masks.children.iter().find(|c| c.name() == name),
@@ -1034,7 +1035,7 @@ fn mask_lock_others(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let t = time_p(s, p, s.project.comp(cid));
+    let t = time_p(s, p, s.project.comp(cid))?;
     let comment = str_p(p, "comment").unwrap_or_default().to_string();
     if ids.is_empty() {
         s.edit("Add Marker", None, |proj, _| {

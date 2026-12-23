@@ -15,6 +15,10 @@
 <h1 align="center">EffectCraft</h1>
 
 <p align="center">
+  English · <a href="README.ja.md">日本語</a>
+</p>
+
+<p align="center">
   <b>Motion graphics and visual effects; an open-source, professional motion graphics and visual effects studio, built in pure Rust.</b>
 </p>
 
@@ -286,6 +290,13 @@ send us right now.
 
 **Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/effectcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/effectcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
 
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask effectcraft    # the app
+brew install effectcraft-cli       # the command-line tool
+```
+
 ### Windows
 
 | Build | Installer | Portable |
@@ -315,13 +326,33 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 
 | Format | x86_64 | aarch64 (ARM64) | Notes |
 |---|---|---|---|
-| AppImage | `effectcraft-<ver>-linux-x86_64.AppImage` | `effectcraft-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
+| AppImage | `effectcraft-<ver>-linux-x86_64.AppImage` | `effectcraft-<ver>-linux-aarch64.AppImage` | Needs the [host libraries](#host-libraries-for-the-appimage-and-tarball) below. Supports updates with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
 | Flatpak | `effectcraft-<ver>-linux-x86_64.flatpak` | `effectcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>` |
 | Debian/Ubuntu | `effectcraft-<ver>-linux-x86_64.deb` | `effectcraft-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `effectcraft-<ver>-linux-x86_64.rpm` | `effectcraft-<ver>-linux-aarch64.rpm` | |
-| Tarball | `effectcraft-<ver>-linux-x86_64.tar.gz` | `effectcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
+| Tarball | `effectcraft-<ver>-linux-x86_64.tar.gz` | `effectcraft-<ver>-linux-aarch64.tar.gz` | Requires the [host libraries](#host-libraries-for-the-appimage-and-tarball) below |
 
 RISC-V 64-bit: `effectcraft-<ver>-linux-riscv64.tar.gz` (tarball only; needs glibc 2.39+, e.g. Ubuntu 24.04+ or Debian 13+).
+
+#### Host libraries for the AppImage and tarball
+
+The AppImage and tarball rely on your system for the following desktop libraries.
+The x86_64 and aarch64 builds also need glibc 2.35 or newer.
+
+- **All desktops** need `libgcc_s`, libxkbcommon, ALSA (libasound) and either Vulkan with a driver or EGL/OpenGL.
+- **Wayland** needs libwayland-client.
+- **X11 and XWayland** need libX11, libX11-xcb, libxkbcommon-x11, libXcursor, libXi and libXrandr.
+- **File dialogs** use xdg-desktop-portal with a backend for your desktop.
+
+For example, on Debian 12 or Ubuntu 22.04, install the libraries for both display backends
+and Mesa Vulkan drivers with the following command. On Debian 13 and Ubuntu 24.04 or later,
+replace `libasound2` with `libasound2t64`. If your desktop has no file chooser backend,
+also install one such as `xdg-desktop-portal-gtk`.
+
+```sh
+sudo apt install libgcc-s1 libxkbcommon0 libasound2 libvulkan1 mesa-vulkan-drivers libwayland-client0 \
+  libx11-6 libx11-xcb1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xdg-desktop-portal
+```
 
 **File drag-and-drop on Linux:** The current eframe/winit 0.30 native Wayland backend does not
 deliver file-hover or file-drop events. On Hyprland and other native Wayland sessions, use

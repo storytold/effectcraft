@@ -9,7 +9,7 @@ use effectcraft_render::EvalCtx;
 use serde_json::{Value, json};
 
 use super::layer_menu::target_masks;
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, unlocked};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, fit, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, uint_p, unlocked};
 use crate::{EngineError, Result, Session, VertexRef, cmd};
 
 mod closed;
@@ -467,11 +467,12 @@ fn has_one_vertex(s: &Session) -> std::result::Result<(), String> {
 }
 
 fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let v = match (p.get("layer"), p.get("mask"), p.get("index").and_then(Value::as_u64)) {
-        (Some(_), Some(m), Some(i)) => {
+    let mask = uint_p(p, "mask")?;
+    let v = match (p.get("layer"), p.get("mask"), uint_p(p, "index")?) {
+        (Some(_), Some(_), Some(i)) => {
             let (_, lid) = layer_p(s, p, "path.setFirstVertex")?;
-            let mask = m.as_u64().ok_or_else(|| bad("path.setFirstVertex", "`mask` is the mask uid"))?;
-            VertexRef { layer: lid, mask, index: i as usize }
+            let mask = mask.ok_or_else(|| bad("path.setFirstVertex", "`mask` is the mask uid"))?;
+            VertexRef { layer: lid, mask, index: fit::<usize>(i, "index")? }
         }
         _ => *s
             .state
@@ -481,11 +482,22 @@ fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("path.setFirstVertex", "select one mask vertex"))?,
     };
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
+    let t = s.time();
     s.edit("Set First Vertex", None, |proj, st| {
         let l = layer_mut(proj, cid, v.layer)?;
+        let lt = l.layer_time(t);
         let g = l.props.sub_mut("masks").and_then(|m| m.find_group_mut(v.mask)).ok_or_else(|| bad("path.setFirstVertex", "no such mask"))?;
         let k = v.index;
-        let mut err = None;
+        // The index names a vertex of the path shown now. On an animated path that is a key's
+        // path; the static value is not kept up to date.
+        if let Some(KV::Path(sp)) = g.get("path").map(|p| p.value_at(lt)) {
+            if !sp.closed {
+                return Err(bad("path.setFirstVertex", "open paths always start at their first vertex"));
+            }
+            if k >= sp.vertices.len() {
+                return Err(bad("path.setFirstVertex", format!("no vertex {k} (the path has {})", sp.vertices.len())));
+            }
+        }
         map_path(g, &|sp| {
             if k < sp.vertices.len() && sp.closed {
                 sp.vertices.rotate_left(k);
@@ -495,14 +507,6 @@ fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.out_tangents.rotate_left(k.min(n));
             }
         });
-        if let Some(KV::Path(sp)) = g.get("path").map(|p| &p.value)
-            && !sp.closed
-        {
-            err = Some(bad("path.setFirstVertex", "open paths always start at their first vertex"));
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
         st.selected_vertices = vec![VertexRef { index: 0, ..v }];
         Ok(())
     })?;

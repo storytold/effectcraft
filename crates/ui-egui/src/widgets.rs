@@ -536,7 +536,8 @@ pub fn text_button(ui: &mut Ui, rect: Rect, text: &str, primary: bool, t: &Token
         t.hover
     };
     ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), if primary { Color32::WHITE } else { t.text });
+    // Cut short with "…" only when the caption is wider than the button; the accessible name stays whole.
+    text_fit(ui.painter(), rect.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), rect.width(), if primary { Color32::WHITE } else { t.text });
     crate::a11y::role_name(&resp, egui::accesskit::Role::Button, text);
     focus_outline(ui, &resp, t);
     resp
@@ -1059,8 +1060,9 @@ impl PanelScroll {
             gutter = Gutter { on: true, wide: Some(content), shrunk: 0.0 };
         }
         ui.data_mut(|d| d.insert_temp(self.id.with("gutter"), gutter));
-        // The rows were laid out for the other width: lay them out again.
-        if gutter.on != self.gutter.on {
+        // The rows were laid out for the other width, or drawn at an offset their height no longer
+        // allows (they got shorter while scrolled): lay them out again.
+        if gutter.on != self.gutter.on || offset != self.offset {
             ui.ctx().request_repaint();
         }
     }
@@ -1247,13 +1249,48 @@ pub fn layer_picker(
 /// returns a choice, on Escape, or on a press outside it and outside `anchor` (a control that
 /// toggles the list itself). Returns the choice.
 pub fn popup_list<R>(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
+    popup_list_anchored(ui, id, (pos, egui::Align2::LEFT_TOP), anchor, rows, seps, body)
+}
+
+/// Like [`popup_list`], but places the popup's bottom edge above `anchor` using its actual
+/// rendered height instead of an estimate, so it stays off the bar below it. The list is as tall
+/// as the room above `anchor` allows (down to one row), scrolling beyond that, so it neither
+/// covers `anchor` nor runs off the top of the window, however short the window is.
+pub fn popup_list_above<R>(ui: &mut Ui, id: egui::Id, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
+    popup_list_anchored(ui, id, (egui::pos2(anchor.left(), anchor.top() - 4.0), egui::Align2::LEFT_BOTTOM), anchor, rows, seps, body)
+}
+
+fn popup_list_anchored<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    (pos, pivot): (egui::Pos2, egui::Align2),
+    anchor: Rect,
+    rows: usize,
+    seps: usize,
+    body: impl FnOnce(&mut Ui) -> Option<R>,
+) -> Option<R> {
     let screen = ui.ctx().content_rect();
-    let max_h = (screen.height() - 24.0).max(120.0);
+    let above = pivot == egui::Align2::LEFT_BOTTOM;
+    let max_h = if above {
+        // Only the room above the pivot: a floor taller than that would push the list's top off
+        // the window, and egui would move it down over `anchor`. One row is the least worth showing.
+        (pos.y - screen.top() - 8.0).max(ui.spacing().interact_size.y)
+    } else {
+        (screen.height() - 24.0).max(120.0)
+    };
     let sp = ui.spacing();
     let est = (rows as f32 * (sp.interact_size.y + sp.item_spacing.y + 4.0) + seps as f32 * (2.0 * sp.item_spacing.y + 2.0) + 16.0).min(max_h + 12.0);
-    let pos = egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top()));
+    let pos = if above {
+        egui::pos2(pos.x, pos.y.min(screen.bottom()).max(screen.top()))
+    } else {
+        egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top()))
+    };
+    let area_id = id.with("area");
+    let first_layout = ui.ctx().memory(|m| m.area_rect(area_id)).is_none();
     let mut chosen = None;
-    let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+    // A bottom pivot moves the top edge with the height, so a list that grew since last frame
+    // is laid out again at its new height rather than drawn one frame off its rect.
+    let area = egui::Area::new(area_id).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).max_height_from_constrain(above).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             // (An area's content is laid out in last frame's size: ask for the estimate.)
             // Justified: each row spans the list, so a press anywhere along it takes the entry, not
@@ -1263,6 +1300,11 @@ pub fn popup_list<R>(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, anchor: Rect, r
             });
         });
     });
+    if above && first_layout {
+        // The first pass only measures the list, drawn off the spot it ends up at: lay it out
+        // again in this frame, so the rows (and what is registered for them) are where they stay.
+        ui.ctx().request_discard("popup list measured");
+    }
     note_open_popup_list(ui.ctx());
     let outside = pressed_outside(ui.ctx(), &area.response) && !ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| anchor.contains(p));
     if chosen.is_some() || outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1665,6 +1707,35 @@ mod tests {
         });
         output.textures_delta.clear();
         width
+    }
+
+    /// Rows that get shorter while scrolled to their end were drawn at an offset past their new
+    /// end: the pass that clamps it asks for another, so that frame does not stay on screen.
+    #[test]
+    fn panel_scroll_repaints_when_shorter_rows_clamp_the_offset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ctx = egui::Context::default();
+        // (Counted where they are asked for: egui reports one request in two passes' output.)
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&requests);
+        ctx.set_repaint_observer(move |i| {
+            if i.delay.is_zero() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let repaints = |rows: f32| {
+            let before = requests.load(Ordering::SeqCst);
+            scroll_frame(&ctx, &|_| rows);
+            requests.load(Ordering::SeqCst) > before
+        };
+        repaints(200.0);
+        assert!(!repaints(200.0), "nothing moved: no other pass");
+        // Scrolled to the end: 100 of the 100 points the rows overflow the 100 tall area by.
+        PanelScroll::reveal(&ctx, egui::Id::unique("rows"), 190.0, 200.0, 100.0);
+        assert!(!repaints(200.0), "drawn at the offset it keeps: no other pass");
+        // They overflow by 50 now, so the frame drawn at 100 is displaced by 50.
+        assert!(repaints(150.0), "the offset is clamped: another pass");
+        assert!(!repaints(150.0), "drawn at the clamped offset: no other pass");
     }
 
     /// Rows that fit only in the narrower width (a graph sized by the width gets shorter) keep the

@@ -32,7 +32,8 @@ struct Plane {
     ints: vec4<u32>,
     // Casts shadows, accepts shadows (0 off, 1 on, 2 only), layer id, stack order.
     ints2: vec4<u32>,
-    // Track matte (index + 1; 0 = none), dissolve seed.
+    // Track matte (index + 1; 0 = none), dissolve seed, motion-blur sub-samples requested
+    // (≥ the geometry count: sub-samples with no geometry still weigh 1 / requested).
     ints3: vec4<u32>,
 }
 
@@ -424,8 +425,10 @@ fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!hit) {
             continue;
         }
-        if (ng > 1u) {
-            acc *= 1.0 / f32(ng);
+        // Normalized by the requested sub-samples, not the ones with geometry (`ng`), as on the CPU.
+        let ns = max(pl.ints3.z, ng);
+        if (ns > 1u) {
+            acc *= 1.0 / f32(ns);
         }
         let m = pl.ints3.x;
         if (m != 0u) {
