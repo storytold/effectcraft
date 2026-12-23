@@ -908,3 +908,76 @@ fn reopening_a_project_restores_layer_times_and_current_time() {
     assert_eq!(s3.time(), c.frame_rate.snap_nearest(c.duration - c.frame_duration()));
     assert_eq!(s3.state.times.get(&b).copied(), Some(Tick::ZERO));
 }
+
+/// #3371: a layer added at the full source duration follows replacement audio.
+#[test]
+fn replacing_audio_updates_only_full_length_layers() {
+    use effectcraft_project::{Footage, FootageKind, LayerId};
+    use effectcraft_time::Tick;
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            let video = path.ends_with(".mov");
+            let seconds = if path.ends_with("original.wav") {
+                2.01
+            } else if path.ends_with("shifted.wav") {
+                2.14
+            } else if path.ends_with("long.wav") {
+                4.02
+            } else {
+                1.0
+            };
+            Ok(Footage {
+                path: path.into(),
+                kind: if video { FootageKind::Video } else { FootageKind::Audio },
+                has_video: video,
+                has_audio: true,
+                duration: Tick::from_seconds_f64(seconds),
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"mock media").unwrap();
+        path
+    };
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+    s.execute("comp.new", json!({"name":"Audio","duration":10,"frameRate":24})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[file("original.wav")]})).unwrap()["items"][0].clone();
+    let mut add = || s.execute("layer.addItem", json!({"item":item,"time":1})).unwrap()["layer"].as_u64().unwrap();
+    let (whole, trim_in, trim_out, remapped, stretched) = (add(), add(), add(), add(), add());
+    s.execute("layer.timing", json!({"layers":[trim_in],"in":1.5})).unwrap();
+    s.execute("layer.timing", json!({"layers":[trim_out],"out":2.5})).unwrap();
+    s.execute("layer.enableTimeRemap", json!({"layers":[remapped]})).unwrap();
+    s.execute("layer.timeStretch", json!({"layers":[stretched],"percent":50})).unwrap();
+    let bounds = |s: &Session, id| {
+        let l = s.active_comp().unwrap().layer(LayerId(id)).unwrap();
+        (l.in_point.seconds(), l.out_point.seconds())
+    };
+    let edited = |s: &Session| [trim_in, trim_out, remapped, stretched].map(|id| bounds(s, id));
+    let before = edited(&s);
+    assert_eq!(bounds(&s, whole), (1.0, 3.0));
+    for (name, end) in [("long.wav", 5.0), ("short.wav", 2.0)] {
+        s.execute("file.replaceFootage", json!({"item":item,"path":file(name)})).unwrap();
+        assert_eq!(bounds(&s, whole), (1.0, end));
+        assert_eq!(edited(&s), before);
+    }
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(bounds(&s, whole), (1.0, 5.0));
+    s.execute("file.replaceFootage", json!({"item":item,"path":file("video.mov")})).unwrap();
+    assert_eq!(bounds(&s, whole), (1.0, 5.0));
+
+    // At 29 fps adding a one-frame shift to the out point can land a tick off the grid.
+    s.execute("comp.new", json!({"name":"Shifted","duration":10,"frameRate":29})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[file("shifted.wav")]})).unwrap()["items"][0].clone();
+    let layer = s.execute("layer.addItem", json!({"item":item,"time":0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.timing", json!({"layers":[layer],"delta":1.0 / 29.0})).unwrap();
+    s.execute("file.replaceFootage", json!({"item":item,"path":file("replacement.wav")})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let shifted = comp.layer(LayerId(layer)).unwrap();
+    assert_eq!(shifted.in_point, comp.frame_rate.tick_of(1));
+    assert_eq!(shifted.out_point, comp.frame_rate.tick_of(30));
+}

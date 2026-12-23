@@ -1356,6 +1356,13 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // with the old Footage link; footage that is no longer a model leaves it (#5202).
     let model = f.kind == FootageKind::Model;
     let has_audio = f.has_audio;
+    let audio_lengths = match existing {
+        Some(ItemKind::Footage(old)) if old.kind == FootageKind::Audio && f.kind == FootageKind::Audio => {
+            let (before, after) = (old.looped_duration(), f.looped_duration());
+            (before != after && before > Tick::ZERO && after > Tick::ZERO).then_some((before, after))
+        }
+        _ => None,
+    };
     // Default anchors are source centres; reshaping moves only an anchor still at the old one.
     let centres = (
         match existing {
@@ -1387,7 +1394,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         it.name = name;
         it.kind = ItemKind::Footage(f);
         retarget_layers(proj, item, |_| if model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
-        let switched = reshape_layers(proj, item, model, has_audio, fit.as_ref().and_then(|f| f.as_ref()), centres);
+        let switched = reshape_layers(proj, item, model, has_audio, audio_lengths, fit.as_ref().and_then(|f| f.as_ref()), centres);
         for (id, nf, _) in moved {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
@@ -1439,6 +1446,7 @@ fn reshape_layers(
     item: ItemId,
     model: bool,
     has_audio: bool,
+    audio_lengths: Option<(Tick, Tick)>,
     fit: Option<&(f64, Vec<String>)>,
     centres: (Option<[f64; 3]>, [f64; 3]),
 ) -> Vec<ItemId> {
@@ -1460,6 +1468,20 @@ fn reshape_layers(
         let height = c.height as f64;
         let mut gains_model = false;
         for l in c.layers.iter_mut().filter(|l| l.source.item() == Some(item)) {
+            // Match layer.addItem's frame rounding. Only a layer still using the whole
+            // audio source follows its replacement; keep deliberate timing edits intact.
+            if let Some((before, after)) = audio_lengths
+                && l.in_point == l.start_time
+                && l.stretch == 100.0
+                && l.props.get("timeRemap").is_none()
+            {
+                let end = |duration| c.frame_rate.snap_nearest(l.start_time + duration).max(l.start_time + c.frame_rate.frame_duration());
+                // A frame move adds a rounded delta to a rounded out point. The sum
+                // can differ by one tick from rounding the shifted endpoint once.
+                if l.out_point.0.abs_diff(end(before).0) <= 1 {
+                    l.out_point = end(after);
+                }
+            }
             // Only a layer that changes shape counts: a model replaced by another model leaves
             // the comp's renderer alone.
             gains_model |= model && !(model_geometry(l) && model_materials(l));
