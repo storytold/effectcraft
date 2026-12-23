@@ -288,6 +288,11 @@ enum Added {
 /// pixels) places point defaults.
 pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
+    if super::changed_shutter_angle(g) {
+        // The old renderer produced different pixels. A frozen matte made
+        // from them cannot survive reopening with the expanded range.
+        return format!("extendedShutterAngle:{g:?}");
+    }
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut popups = POPUPS_0_24.iter().filter(|r| r.0 == effect).peekable();
@@ -568,6 +573,19 @@ mod tests {
     fn instance(effect: &str, size: [f64; 2]) -> PropGroup {
         let spec = effectcraft_effects::find(effect).unwrap();
         effectcraft_effects::instantiate(spec, &mut Ids(&mut 1), spec.name, size)
+    }
+
+    #[test]
+    fn frozen_shutter_angle_only_reuses_unchanged_inputs() {
+        let size = [320.0, 180.0];
+        let effect = "ec.time.pixelmotionblur";
+        let mut g = instance(effect, size);
+        for value in [720.0, 1440.0] {
+            g.prop_mut("shutterAngle").unwrap().value = Value::Scalar(value);
+            let mut old = g.clone();
+            old.prop_mut("shutterAngle").unwrap().ui = ParamUi::Slider { min: 0.0, max: 720.0, slider_min: 0.0, slider_max: 360.0, decimals: 1 };
+            assert_eq!(effect_text(&g, size) == format!("{old:?}"), value <= 720.0, "{effect} at {value}");
+        }
     }
 
     /// Every row names a parameter its effect has (a typo would quietly keep the parameter).

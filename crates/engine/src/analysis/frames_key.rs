@@ -251,6 +251,14 @@ pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: It
     !media.is_empty() && key(signature(after, comp, layer), Era::Current) == saved
 }
 
+/// The old renderer clamped imported values at 720. Animation can also
+/// cross the old limit between keys, making a saved analysis unsafe to reuse.
+fn changed_shutter_angle(g: &PropGroup) -> bool {
+    g.enabled
+        && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.time.pixelmotionblur")
+        && g.prop("shutterAngle").is_some_and(|p| !p.keys.is_empty() || p.expr.is_some() || matches!(p.value, Value::Scalar(v) if v > 720.0))
+}
+
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
 /// no value can end its field early.
 struct Text(String);
@@ -868,6 +876,9 @@ impl Text {
         self.str("group", match_id);
         self.str("name", name);
         self.group_kind(kind);
+        if changed_shutter_angle(g) {
+            self.word("extendedShutterAngle");
+        }
         self.field("enabled", enabled);
         for c in children {
             match c {
