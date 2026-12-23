@@ -282,7 +282,8 @@ pub fn is_frozen(params: &Params) -> bool {
 
 enum FrozenMatch {
     Missing,
-    /// The saved key no longer matches, or the payload is malformed ([`SavedFreeze::Malformed`]).
+    /// The saved key no longer matches, or the payload does not parse or is not on the layer's
+    /// grid. A frame whose matte does not decode is found only when that frame is decoded.
     Stale,
     Current(Arc<ParsedFreeze>),
 }
@@ -292,7 +293,7 @@ fn frozen_match(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&
     if j.is_empty() {
         return FrozenMatch::Missing;
     }
-    let Some(saved) = usable_freeze(j, layer_size) else { return FrozenMatch::Stale };
+    let Some(saved) = parsed_on_grid(j, layer_size) else { return FrozenMatch::Stale };
     if frozen_key_matches(&saved.cache.key, params, layer_size, fps, model) { FrozenMatch::Current(saved) } else { FrozenMatch::Stale }
 }
 
@@ -306,15 +307,18 @@ pub enum SavedFreeze {
     /// The instance is not frozen.
     Missing,
     /// The payload cannot be used: it does not parse, it is not on the layer's grid, or a
-    /// frame's matte does not decode. The renderer uses a live matte, as for a stale key.
+    /// frame's matte does not decode. The renderer uses a live matte, as for a stale key (for a
+    /// frame whose matte does not decode, only for that frame).
     Malformed,
     /// A payload whose mattes all decode on the layer's grid, saved under this key ([`frozen_key`]).
     Key(String),
 }
 
-/// Read and check the Frozen parameter, as the renderer does. The payload is parsed once per
-/// content, and its mattes are decoded once per content, only when it is on the layer's grid;
-/// later calls with the same content only hash it.
+/// Read and check the whole Frozen parameter, for the status of the freeze. The renderer checks
+/// less: it decodes only the frame it renders, so a frame that does not decode is a live matte
+/// for that frame only. The payload is parsed once per content, and its mattes are decoded once
+/// per content, only when it is on the layer's grid; later calls with the same content only hash
+/// it. This decodes every frame on first use, so call it off the render path.
 pub fn saved_freeze(params: &Params, layer_size: [f64; 2]) -> SavedFreeze {
     let j = s(params, FROZEN);
     if j.is_empty() {
@@ -388,8 +392,8 @@ fn decode_frozen(fc: &FrozenCache, layer_size: [f64; 2], f: i64, w: usize, h: us
 }
 
 /// A parsed Frozen parameter and, once checked, whether every frame's matte decodes to one
-/// plane of its stored size. The check only runs for a freeze on the layer's grid
-/// ([`usable_freeze`]), so the size a project file claims never sets how much is decoded.
+/// plane of its stored size. The check is the status path's ([`usable_freeze`]) and only runs
+/// for a freeze on the layer's grid, so the size a project file claims never sets how much is decoded.
 struct ParsedFreeze {
     cache: FrozenCache,
     frames_decode: std::sync::OnceLock<bool>,
@@ -401,16 +405,25 @@ fn parsed_freeze(j: &str) -> Option<Arc<ParsedFreeze>> {
     crate::util::parsed(&C, j, 8, |j| Some(ParsedFreeze { cache: FrozenCache::from_json(j)?, frames_decode: Default::default() }))
 }
 
-/// The Frozen parameter `j` when its mattes can be used on the layer's grid (`None`: malformed).
-/// A freeze that holds no frames has no grid to check. Any other size than the layer's grid is
-/// refused before a plane is decoded, and the mattes are decoded once per content.
-fn usable_freeze(j: &str, layer_size: [f64; 2]) -> Option<Arc<ParsedFreeze>> {
+/// The parsed Frozen parameter `j` when it holds no frames or its frames are on the layer's grid
+/// (`None`: malformed). Nothing is decoded: this is the check of the render, which decodes (and
+/// so checks) only the frame it uses ([`decode_frozen`]), never every frame of the freeze.
+fn parsed_on_grid(j: &str, layer_size: [f64; 2]) -> Option<Arc<ParsedFreeze>> {
     let saved = parsed_freeze(j)?;
+    if !saved.cache.frames.is_empty() && saved.cache.size != roto::frozen_grid(layer_size) {
+        return None;
+    }
+    Some(saved)
+}
+
+/// The Frozen parameter `j` when all its mattes can be used on the layer's grid (`None`:
+/// malformed), for the status of the freeze. A freeze that holds no frames has no grid to
+/// check. Any other size than the layer's grid is refused before a plane is decoded, and the
+/// mattes are decoded once per content. The render does not call this ([`parsed_on_grid`]).
+fn usable_freeze(j: &str, layer_size: [f64; 2]) -> Option<Arc<ParsedFreeze>> {
+    let saved = parsed_on_grid(j, layer_size)?;
     if saved.cache.frames.is_empty() {
         return Some(saved);
-    }
-    if saved.cache.size != roto::frozen_grid(layer_size) {
-        return None;
     }
     let decodes = *saved.frames_decode.get_or_init(|| {
         frozen_plane_len(&saved.cache).is_some_and(|n| saved.cache.frames.par_iter().all(|(_, fr)| rle::decode_bounded(&fr.a, n).is_some_and(|a| a.len() == n)))
@@ -694,6 +707,27 @@ mod tests {
         let host = Seq::default();
         assert!(run_with_host(&p, 0, &host).data.iter().all(|px| px[3] > 0.99), "the frozen matte is used");
         assert!(!host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// The render decodes only the frame it renders. Another frame that does not decode makes the
+    /// status ask for a refreeze, but renders the good frame from the freeze without a warning,
+    /// and the bad frame as a live matte with one.
+    #[test]
+    fn a_render_decodes_only_its_own_frame() {
+        let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0])), ("objectTracking/framesAfter", Value::Scalar(1.0))]);
+        let key = frozen_key(&p, [100.0, 80.0], 25.0, None);
+        let bad = roto::FrozenFrame { a: "!!!!".into(), b: String::new() };
+        let frames = [(0, roto::freeze_frame(&[1.0; 100 * 80], &[])), (1, bad)].into();
+        let json = FrozenCache { key, size: [100, 80], frames, ..Default::default() }.to_json();
+        p.values.insert(FROZEN.into(), Value::Str(json.clone()));
+        let host = Seq::default();
+        assert!(run_with_host(&p, 0, &host).data.iter().all(|px| px[3] > 0.99), "the good frame is the frozen matte");
+        assert!(!host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(parsed_freeze(&json).is_some_and(|saved| saved.frames_decode.get().is_none()), "the render checked no other frame");
+        let host = Seq::default();
+        run_with_host(&p, 1, &host);
+        assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed), "the bad frame is a live matte, and says so");
+        assert_eq!(saved_freeze(&p, [100.0, 80.0]), SavedFreeze::Malformed);
     }
 
     /// The size a payload claims never decides how much is decoded: a freeze that is not on the
