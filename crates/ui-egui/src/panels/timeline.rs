@@ -4820,7 +4820,8 @@ fn static_parametric_paths(g: &PropGroup) -> Vec<u64> {
 /// Right-click on a Rectangle, Ellipse or Polystar Path row, or on a shape group holding such
 /// paths: After Effects' Convert To Bezier Path, acting on that row (#3237). A path's own row
 /// converts it even when animated (After Effects makes a static path at the current time); the
-/// group's entry, an addition to After Effects, converts the static paths inside it.
+/// group's entry converts the static paths inside it. Ungroup Shapes acts on the clicked
+/// group even when it contains no paths to convert (#2202).
 fn shape_path_menu(
     auto: &mut crate::automation::Registry,
     resp: &egui::Response,
@@ -4843,17 +4844,22 @@ fn shape_path_menu(
     } else {
         return;
     };
-    if items.is_empty() {
-        return;
-    }
-    let (cmd, label) = ("path.convertToBezier", "Convert To Bezier Path");
-    let params = json!({"layer": layer.id.0, "items": items});
     crate::widgets::context_menu(resp, |ui| {
-        let r = ui.add_enabled(!layer.switches.locked, egui::Button::new(crate::i18n::context_item(cmd, &params, label)));
-        auto.add(&format!("timeline.group.{uid}.menu.convertToBezier"), r.rect, label);
-        if r.clicked() {
-            actions.push((cmd.into(), params.clone()));
-            ui.close();
+        let mut entry = |cmd: &str, label: &str, targets: &[u64]| {
+            let params = json!({"layer": layer.id.0, "items": targets});
+            let r = ui.add_enabled(!layer.switches.locked, egui::Button::new(crate::i18n::context_item(cmd, &params, label)));
+            let key = cmd.trim_start_matches("path.");
+            auto.add(&format!("timeline.group.{uid}.menu.{key}"), r.rect, label);
+            if r.clicked() {
+                actions.push((cmd.into(), params));
+                ui.close();
+            }
+        };
+        if !items.is_empty() {
+            entry("path.convertToBezier", "Convert To Bezier Path", &items);
+        }
+        if g.match_id == "group" {
+            entry("path.ungroupShapes", "Ungroup Shapes", &[uid]);
         }
     });
 }
