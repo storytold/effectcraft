@@ -191,11 +191,13 @@ fn unsupported_clip(project: &Project, comp: &Comp, l: &Layer, format: TimelineF
         return Some("preserve underlying transparency".into());
     }
     if let Some(tr) = l.transform() {
+        let moves = |m| tr.get(m).is_some_and(|p| p.keys.iter().any(|k| !k.muted));
         // A clip has one Position with one ease per key.
-        if ["positionX", "positionY"].iter().any(|m| tr.get(m).is_some_and(|p| p.is_animated())) {
+        if moves("positionX") || moves("positionY") {
             return Some("separate X and Y Position keyframes".into());
         }
-        if l.auto_orient == AutoOrient::AlongPath && tr.get("position").is_some_and(|p| p.is_animated()) {
+        // (Beside a separate X and Y the old Position is not used.)
+        if l.auto_orient == AutoOrient::AlongPath && tr.get("positionX").is_none() && moves("position") {
             return Some("Auto-Orient".into());
         }
     }
@@ -206,8 +208,15 @@ fn unsupported_clip(project: &Project, comp: &Comp, l: &Layer, format: TimelineF
 /// `position` beside them is then what it was before they were separated), linear between keys.
 fn position(tr: &PropGroup) -> Option<Cow<'_, Property>> {
     let p = tr.get("position")?;
-    let (Some(x), Some(y)) = (tr.get("positionX"), tr.get("positionY")) else { return Some(Cow::Borrowed(p)) };
-    let mut times: Vec<Tick> = x.keys.iter().chain(&y.keys).filter(|k| !k.muted).map(|k| k.time).collect();
+    // without the muted keys, which each evaluation would filter again
+    let axis = |m| {
+        tr.get(m).cloned().map(|mut p| {
+            p.keys.retain(|k| !k.muted);
+            p
+        })
+    };
+    let (Some(x), Some(y)) = (axis("positionX"), axis("positionY")) else { return Some(Cow::Borrowed(p)) };
+    let mut times: Vec<Tick> = x.keys.iter().chain(&y.keys).map(|k| k.time).collect();
     times.sort();
     times.dedup();
     let mut p = p.clone();

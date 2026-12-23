@@ -789,6 +789,9 @@ fn separated_position_and_auto_orient_reach_the_timeline() {
     let keys = export_with(&keyed, PrerenderMode::None).1.expect("the clip").keys;
     assert_eq!(keys.iter().map(|k| k.value.as_vec3()[0]).collect::<Vec<_>>(), [100.0, 300.0]);
 
+    let still = |l: &mut Layer| l.auto_orient = effectcraft_project::AutoOrient::AlongPath;
+    assert_eq!(export_with(&still, PrerenderMode::Unsupported).0, None, "it has no path to turn along");
+
     let along_path = |l: &mut Layer| {
         l.transform_mut().unwrap().children.retain(|c| !["positionX", "positionY"].contains(&c.match_id()));
         l.auto_orient = effectcraft_project::AutoOrient::AlongPath;
