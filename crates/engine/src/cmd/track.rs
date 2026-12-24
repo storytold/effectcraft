@@ -230,7 +230,7 @@ fn track_property(s: &mut Session, p: &V) -> Result<V> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let target = match p.get("layer") {
         Some(v) => resolve_layer(comp, v).ok_or_else(|| bad("track.property", format!("no layer {v}")))?,
-        None => s.state.props_selected_in(&s.project, cid).first().map(|(l, _)| *l).ok_or_else(|| bad("track.property", "select a property first"))?,
+        None => s.state.selected_props.first().map(|(l, _)| *l).ok_or_else(|| bad("track.property", "select a property first"))?,
     };
     let source = match p.get("source") {
         Some(v) => resolve_layer(comp, v).ok_or_else(|| bad("track.property", format!("no layer {v}")))?,

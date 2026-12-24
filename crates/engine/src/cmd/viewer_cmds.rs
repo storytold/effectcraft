@@ -259,7 +259,7 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
     let mut outs = pts(p.get("outTangents"));
     ins.resize(n, [0.0; 2]);
     outs.resize(n, [0.0; 2]);
-    let target = super::shape_tool::draw_target(s, cid, &comp, p, "shape.newPath")?;
+    let target = super::shape_tool::draw_target(s, &comp, p, "shape.newPath")?;
     let comp_space = str_p(p, "space").map(|s| s == "comp").unwrap_or(target.is_none());
     if comp_space {
         // Comp → layer space of the target (a new layer sits at the comp centre, unrotated).
@@ -301,10 +301,8 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
         let g = build::shape_group(&mut ids, "Shape 1", items);
         proj.next_id = next;
         let group = super::shape_tool::add_to_contents(proj, cid, lid, g, [0.0, 0.0], "shape.newPath")?;
-        st.with_selection_of(proj, cid, |st| {
-            super::layer::set_layers(st, vec![lid]);
-            st.selected_vertices = vec![VertexRef { layer: lid, mask: path_uid, index: n - 1 }];
-        });
+        super::layer::set_layers(st, vec![lid]);
+        st.selected_vertices = vec![VertexRef { layer: lid, mask: path_uid, index: n - 1 }];
         Ok((lid, group, path_uid))
     })?;
     if target.is_none() {

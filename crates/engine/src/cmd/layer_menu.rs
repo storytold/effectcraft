@@ -1315,7 +1315,7 @@ fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
     // Selection order (AE sequences in the order layers were selected).
     let ids: Vec<LayerId> = match p.get("layers") {
         Some(_) => layers_p(s, p)?.1,
-        None => s.state.layers_selected_in(&s.project, cid).to_vec(),
+        None => s.state.selected_layers.clone(),
     };
     if ids.len() < 2 {
         return Err(bad("layer.sequence", "select two or more layers"));

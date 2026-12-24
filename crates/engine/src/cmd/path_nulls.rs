@@ -65,7 +65,7 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
     // The first path of `layer` (or of the first selected layer).
     let lid = match explicit {
         Some(e) => e,
-        None => *s.state.layers_selected_in(&s.project, cid).first().ok_or_else(|| bad(cmd, "select a layer with a mask or shape path"))?,
+        None => *s.state.selected_layers.first().ok_or_else(|| bad(cmd, "select a layer with a mask or shape path"))?,
     };
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let mut found = None;
@@ -344,7 +344,7 @@ fn pin_targets(s: &Session, p: &Value, cmd: &str) -> Result<Option<(ItemId, Vec<
         let cid = comp_id(s, p)?;
         let lid = match p.get("layer") {
             Some(_) => super::layer_p(s, p, cmd)?.1,
-            None => match s.state.layers_selected_in(&s.project, cid).first() {
+            None => match s.state.selected_layers.first() {
                 Some(l) => *l,
                 None => return Ok(None),
             },

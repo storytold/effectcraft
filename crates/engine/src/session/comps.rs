@@ -1,4 +1,4 @@
-use super::{Comp, Event, ItemId, LayerId, Result, Session, Tick, Value, commands, guard};
+use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, Visit, commands};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
 /// ([`Comp::last_frame_time`]), so a final partial frame stays reachable.
@@ -95,13 +95,21 @@ impl Session {
             !sel.is_empty()
         });
         if self.state.active_comp.is_some_and(|c| p.comp(c).is_none()) {
+            self.clear_live_selection();
             // A matching layer id in the fallback comp is not the document being edited.
             self.state.text_edit = None;
-            // The selection goes with its comp.
-            self.state.active_comp = None;
-            self.state.switch_selection(self.state.open_comps.first().copied());
+            self.state.active_comp = self.state.open_comps.first().copied();
+            if let Some(id) = self.state.active_comp {
+                self.recall_selection(id);
+            }
         }
-        self.sanitize_live_selection();
+        if let Some(c) = self.state.active_comp.and_then(|cid| p.comp(cid)) {
+            let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
+            self.state.selected_layers.retain(|l| ids.contains(l));
+            self.state.selected_props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
+            self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
+            self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
+        }
         if let Some((l, t)) = self.state.current_track
             && self.active_comp().and_then(|c| c.layer(l)).and_then(|l| l.tracker(t)).is_none()
         {
@@ -109,16 +117,6 @@ impl Session {
         }
         self.state.project_selection.retain(|i| p.item(*i).is_some());
         commands::text_edit::sanitize(self);
-    }
-
-    /// Drop from the live selection what the active comp does not have.
-    fn sanitize_live_selection(&mut self) {
-        let Some(c) = self.state.active_comp.and_then(|cid| self.project.comp(cid)) else { return };
-        let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
-        self.state.selected_layers.retain(|l| ids.contains(l));
-        self.state.selected_props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
-        self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
-        self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
     }
 
     /// Put back editor state kept apart from its project (the web app's last-session snapshot
@@ -234,9 +232,7 @@ impl Session {
         if self.project.comp(id).is_none() || self.state.active_comp == Some(id) {
             return;
         }
-        self.state.enter_selection_of(&self.project, id);
-        // A command can remove what is selected in a comp while another one is active.
-        self.sanitize_live_selection();
+        self.switch_selection(Some(id));
         self.state.current_track = None;
         // A text-edit session belongs to the comp that owned it. Switching comps ends it; even
         // a same-numbered layer in the new comp must not inherit the old IME composition.
@@ -245,23 +241,85 @@ impl Session {
 
     /// Leave no comp active, keeping the one that was active in [`EditorState::comp_selections`].
     pub fn activate_comp_none(&mut self) {
-        self.state.switch_selection(None);
+        self.switch_selection(None);
         self.state.current_track = None;
         self.state.text_edit = None;
     }
 
-    /// Run `f` with comp `id` active, for a command that acts on whatever is selected there through
-    /// commands that take the active comp. The comp that was active is again afterwards, with its
-    /// selection, text editor and tracker, also when `f` panics.
-    pub(crate) fn in_comp<T>(&mut self, id: ItemId, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
-        let active = self.state.active_comp;
-        let (text_edit, current_track) = (self.state.text_edit.take(), self.state.current_track.take());
-        self.state.enter_selection_of(&self.project, id);
-        let out = guard::guarded("the command", || f(self));
-        self.state.switch_selection(active);
-        self.state.text_edit = text_edit;
-        self.state.current_track = current_track;
-        out
+    /// Make comp `id` the active one while a command runs in it, until [`Session::end_visit`].
+    pub(crate) fn visit_comp(&mut self, id: ItemId) {
+        let edited = commands::text_edit::active_editor_snapshot(self);
+        self.state.visits.push(Visit {
+            from: self.state.active_comp,
+            text_edit: self.state.text_edit.take(),
+            current_track: self.state.current_track.take(),
+            edited,
+        });
+        self.switch_selection(Some(id));
+    }
+
+    /// Make the comp active again that was before [`Session::visit_comp`], with its selection, text
+    /// editor and tracker. Nothing to do when the command opened a comp: that one stays active.
+    pub(crate) fn end_visit(&mut self) {
+        let Some(visit) = self.state.visits.pop() else { return };
+        self.switch_selection(visit.from);
+        self.state.text_edit = visit.text_edit;
+        self.state.current_track = visit.current_track;
+        // The command can have changed or removed what this comp had selected or was editing.
+        self.sanitize_state();
+        commands::text_edit::after_external_change(self, visit.edited.as_ref());
+    }
+
+    /// End every visit, for what opens or closes a comp: that starts from the comp a person sees.
+    pub(crate) fn end_visits(&mut self) {
+        while !self.state.visits.is_empty() {
+            self.end_visit();
+        }
+    }
+
+    /// Make `comp` the active one: the live selection is kept for the comp that was active, and the
+    /// one kept for `comp` becomes the live one.
+    fn switch_selection(&mut self, comp: Option<ItemId>) {
+        self.remember_selection();
+        self.state.active_comp = comp;
+        match comp {
+            Some(id) => self.recall_selection(id),
+            None => self.clear_live_selection(),
+        }
+    }
+
+    fn remember_selection(&mut self) {
+        let Some(id) = self.state.active_comp else { return };
+        let sel = CompSelection {
+            layers: self.state.selected_layers.clone(),
+            props: self.state.selected_props.clone(),
+            keys: self.state.selected_keys.clone(),
+            vertices: self.state.selected_vertices.clone(),
+        };
+        if sel.is_empty() {
+            self.state.comp_selections.remove(&id);
+        } else {
+            self.state.comp_selections.insert(id, sel);
+        }
+    }
+
+    fn recall_selection(&mut self, id: ItemId) {
+        match self.state.comp_selections.remove(&id) {
+            Some(sel) => {
+                self.state.selected_layers = sel.layers;
+                self.state.selected_props = sel.props;
+                self.state.selected_keys = sel.keys;
+                self.state.selected_vertices = sel.vertices;
+            }
+            None => self.clear_live_selection(),
+        }
+    }
+
+    fn clear_live_selection(&mut self) {
+        self.state.selected_layers.clear();
+        self.state.selected_props.clear();
+        self.state.selected_keys.clear();
+        self.state.selected_vertices.clear();
     }
 
     /// Open a comp in the viewer/timeline and make it active.
@@ -269,6 +327,7 @@ impl Session {
         if self.project.comp(id).is_none() {
             return;
         }
+        self.end_visits();
         if !self.state.open_comps.contains(&id) {
             self.state.open_comps.push(id);
         }
@@ -303,7 +362,8 @@ impl Session {
             })
             .collect();
         effectcraft_project::SavedView {
-            active_comp: self.state.active_comp,
+            // The one a person sees, also when a command that runs in another comp saves.
+            active_comp: self.state.visits.first().map_or(self.state.active_comp, |v| v.from),
             open_comps: self.state.open_comps.clone(),
             comp_times,
             views3d,

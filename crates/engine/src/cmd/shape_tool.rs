@@ -247,20 +247,15 @@ pub fn mask_path_rounded(kind: &str, centre: [f64; 2], size: [f64; 2], radius: O
 /// The layer a shape tool draws into when no `layer` is given: the first selected unlocked shape
 /// layer, else none (a new shape layer).
 pub fn selected_shape_target(s: &Session, comp: &Comp) -> Option<LayerId> {
-    drawable(&s.state.selected_layers, comp)
-}
-
-/// The first unlocked shape layer of `comp` among `layers`.
-fn drawable(layers: &[LayerId], comp: &Comp) -> Option<LayerId> {
-    layers.iter().copied().find(|l| comp.layer(*l).is_some_and(|l| matches!(l.source, LayerSource::Shape) && !l.switches.locked))
+    s.state.selected_layers.iter().copied().find(|l| comp.layer(*l).is_some_and(|l| matches!(l.source, LayerSource::Shape) && !l.switches.locked))
 }
 
 /// The shape layer a shape tool or the Pen draws into: `layer` (which must be a shape layer),
-/// else the first unlocked shape layer selected in the comp, else none (a new shape layer).
-pub(crate) fn draw_target(s: &Session, cid: ItemId, comp: &Comp, p: &Value, cmd: &str) -> Result<Option<LayerId>> {
+/// else the first selected unlocked shape layer, else none (a new shape layer).
+pub(crate) fn draw_target(s: &Session, comp: &Comp, p: &Value, cmd: &str) -> Result<Option<LayerId>> {
     let target = match p.get("layer") {
         Some(l) => Some(super::resolve_layer(comp, l).ok_or_else(|| bad(cmd, format!("no layer {l}")))?),
-        None => drawable(s.state.layers_selected_in(&s.project, cid), comp),
+        None => selected_shape_target(s, comp),
     };
     if target.and_then(|l| comp.layer(l)).is_some_and(|l| !matches!(l.source, LayerSource::Shape)) {
         return Err(bad(cmd, "the layer is not a shape layer"));
@@ -269,7 +264,7 @@ pub(crate) fn draw_target(s: &Session, cid: ItemId, comp: &Comp, p: &Value, cmd:
 }
 
 /// A new empty shape layer ("Shape Layer n" unless `name`) with its Position at `position` (comp
-/// pixels; else the comp centre), above the comp's selected layer and selected there. `span` is the
+/// pixels; else the comp centre), above the selected layer and selected. `span` is the
 /// [`new_layer_span`](super::layer::new_layer_span) the layer takes, if any.
 pub(crate) fn new_shape_layer(
     proj: &mut Project,
@@ -334,7 +329,7 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let pos = position_p(p, c)?.unwrap_or([comp.width as f64 / 2.0, comp.height as f64 / 2.0]);
     let paint = paint_p(p, &s.state.shape_tool, c)?;
-    let target = draw_target(s, cid, &comp, p, c)?;
+    let target = draw_target(s, &comp, p, c)?;
     // In the target layer's space: the centre maps through the layer's transform, the size by
     // its scale.
     let (centre, size) = match target.and_then(|l| comp.layer(l)) {
@@ -365,7 +360,7 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
         let g = shape_group(&mut Ids(&mut next), kind, size, &paint).ok_or_else(|| bad(c, "unknown kind"))?;
         proj.next_id = next;
         let group = add_to_contents(proj, cid, lid, g, centre, c)?;
-        st.with_selection_of(proj, cid, |st| super::layer::set_layers(st, vec![lid]));
+        super::layer::set_layers(st, vec![lid]);
         Ok((lid, group))
     })?;
     if target.is_none() {

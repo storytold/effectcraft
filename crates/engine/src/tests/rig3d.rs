@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::{Importer, Session};
 
-pub(super) fn session() -> Session {
+fn session() -> Session {
     let mut s = Session { footage: Arc::new(DiskModels), importer: Some(Arc::new(ModelImporter)), ..Default::default() };
     s.execute("comp.new", json!({"name": "Scene", "width": 640, "height": 360, "frameRate": 30, "duration": 2})).unwrap();
     s
@@ -418,7 +418,7 @@ impl Importer for ModelImporter {
     }
 }
 
-pub(super) const RIGGED: &str = r#"{
+const RIGGED: &str = r#"{
   "asset": {"version": "2.0"},
   "scenes": [{"nodes": [0, 1, 2]}],
   "nodes": [

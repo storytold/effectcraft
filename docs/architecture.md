@@ -781,6 +781,11 @@ menu, an agent can do too. Every interactive widget registers an automation id, 
 inspect and click the interface. See [agents.md](agents.md) and
 [control-protocol.md](control-protocol.md).
 
+A command works on the active comp, its selection and its current time. When `comp` names another
+comp, `Session::execute` makes that one active while the command runs, so no command needs code of its
+own for it. The few that stay in the active comp are listed beside that rule (`IN_ACTIVE_COMP` in
+`engine/src/session/dispatch.rs`).
+
 Settings (`engine::prefs`), keyboard shortcut presets (`engine::shortcuts`) and auto-save /
 crash recovery (`engine::autosave`) live in the engine too; they persist through a
 `ConfigStore` the frontend provides (a directory on the desktop; the Origin Private File System,

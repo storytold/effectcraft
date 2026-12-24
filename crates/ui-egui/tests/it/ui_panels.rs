@@ -10,7 +10,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::{Event, Pos2, pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT as _, Queryable};
 use serde_json::json;
 
 fn harness() -> Harness<'static, EffectcraftApp> {
@@ -438,6 +438,34 @@ fn essential_graphics_scale_keeps_constrain_proportions() {
     drag_x(&mut h, &format!("{value}.0"), 40.0);
     let unlinked = scale(&h);
     assert!(unlinked[0] > linked[0] && unlinked[1] == linked[1], "unlinked, X moves alone: {unlinked:?}");
+}
+
+/// Link Selected Property links what is selected in the Timeline, so it is off while the panel
+/// shows another composition than the Timeline.
+#[test]
+fn essential_graphics_links_a_selected_property_of_the_composition_it_shows() {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    let primary = s.active_comp_id().unwrap().0;
+    let layer = s.active_comp().unwrap().layers[0].id.0;
+    let c = s.execute("essential.addProperty", json!({"layer": layer, "path": "transform/opacity"})).unwrap()["controls"][0].as_u64().unwrap();
+    s.execute("essential.setPrimary", json!({"comp": primary})).unwrap();
+    s.execute("prop.select", json!({"layer": layer, "path": "transform/rotation"})).unwrap();
+    open(&mut h, "essentialGraphics");
+    let enabled = |h: &mut Harness<'_, EffectcraftApp>| {
+        click(h, &format!("essential.control.{c}.menu"));
+        let enabled = !h.get_by_label("Link Selected Property").accesskit_node().is_disabled();
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        enabled
+    };
+    assert!(enabled(&mut h));
+    let s = &mut h.state_mut().session;
+    s.execute("comp.new", json!({"name": "Other", "width": 320, "height": 180, "duration": 4})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"name": "Plate"})).unwrap()["layer"].clone();
+    s.execute("prop.select", json!({"layer": layer, "path": "transform/rotation"})).unwrap();
+    h.run_steps(2);
+    assert!(!enabled(&mut h));
 }
 
 /// #956: the Properties panel's Scale chain link shares the Timeline's Constrain Proportions

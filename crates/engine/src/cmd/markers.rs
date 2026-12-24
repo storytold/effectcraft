@@ -266,7 +266,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         Owner::Layer(_) => vec![],
         Owner::Comp => match p.get("toLayer") {
             Some(v) => vec![resolve_layer(&comp, v).ok_or_else(|| bad(c, format!("no layer {v}")))?],
-            None => s.state.layers_selected_in(&s.project, cid).iter().copied().filter(|l| comp.layer(*l).is_some()).collect(),
+            None => s.state.selected_layers.iter().copied().filter(|l| comp.layer(*l).is_some()).collect(),
         },
     };
     if o == Owner::Comp && targets.is_empty() {

@@ -70,7 +70,7 @@ fn camera_p(s: &Session, p: &Value, cid: ItemId, cmd: &str) -> Result<LayerId> {
         Some(v) => resolve_layer(comp, v).ok_or_else(|| bad(cmd, "no such layer"))?,
         None => s
             .state
-            .layers_selected_in(&s.project, cid)
+            .selected_layers
             .iter()
             .copied()
             .find(|id| comp.layer(*id).is_some_and(Layer::is_camera))
@@ -367,7 +367,7 @@ fn control_light(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let lights: Vec<LayerId> = match p.get("layers").or_else(|| p.get("layer")) {
         Some(v) => resolve_layers_skipping(&comp, v)?,
-        None => s.state.layers_selected_in(&s.project, cid).iter().copied().filter(|id| comp.layer(*id).is_some_and(Layer::is_light)).collect(),
+        None => s.state.selected_layers.iter().copied().filter(|id| comp.layer(*id).is_some_and(Layer::is_light)).collect(),
     };
     if lights.is_empty() || lights.iter().any(|id| !comp.layer(*id).is_some_and(Layer::is_light)) {
         return Err(bad(cmd, "select a light layer"));
@@ -419,16 +419,10 @@ fn control_light(s: &mut Session, p: &Value) -> Result<Value> {
 // cameras and lights from models
 
 /// Model layers a "from 3D Model" command reads: `layers`/`layer`, else the selected model layers.
-fn model_layers(s: &Session, p: &Value, cid: ItemId, comp: &Comp, cmd: &str) -> Result<Vec<LayerId>> {
+fn model_layers(s: &Session, p: &Value, comp: &Comp, cmd: &str) -> Result<Vec<LayerId>> {
     let ids: Vec<LayerId> = match p.get("layers").or_else(|| p.get("layer")) {
         Some(v) => resolve_layers_skipping(comp, v)?,
-        None => s
-            .state
-            .layers_selected_in(&s.project, cid)
-            .iter()
-            .copied()
-            .filter(|id| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Model { .. })))
-            .collect(),
+        None => s.state.selected_layers.iter().copied().filter(|id| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Model { .. }))).collect(),
     };
     if ids.is_empty() || ids.iter().any(|id| !comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Model { .. }))) {
         return Err(bad(cmd, "select a 3D model layer"));
@@ -446,7 +440,7 @@ fn from_model(s: &mut Session, p: &Value, lights: bool) -> Result<Value> {
     let cmd = if lights { "light.fromModel" } else { "camera.fromModel" };
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let ids = model_layers(s, p, cid, &comp, cmd)?;
+    let ids = model_layers(s, p, &comp, cmd)?;
     let env = Env::of(s, cid);
     let ctx = env.ctx(&s.project, cid, &comp);
     let mut found = vec![];
@@ -534,7 +528,7 @@ fn environment_background(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => resolve_layer(&comp, v).and_then(|id| comp.layer(id)).filter(|l| is_env(l)).ok_or_else(|| bad(cmd, "not an environment light"))?,
         None => s
             .state
-            .layers_selected_in(&s.project, cid)
+            .selected_layers
             .iter()
             .filter_map(|id| comp.layer(*id))
             .find(|l| is_env(l))

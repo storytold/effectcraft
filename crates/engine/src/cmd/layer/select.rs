@@ -13,13 +13,7 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let toggle = b_p(p, "toggle").unwrap_or(false);
     // The script `selected` setter changes one layer only and leaves the selected property rows alone.
     let keep_properties = b_p(p, "keepProperties").unwrap_or(false);
-    let unchanged = (toggle || add) && ids.is_empty();
-    if !unchanged && s.state.active_comp != Some(cid) {
-        // The live selection stands for this comp's from here on, also when it is left empty: a
-        // command that names the comp must not find what was selected in it before.
-        s.state.comp_selections.remove(&cid);
-    }
-    if unchanged {
+    if (toggle || add) && ids.is_empty() {
         // Nothing named to add or toggle (a box released over keyframes only): the selection,
         // property rows included, stays as it is.
     } else if toggle || add {

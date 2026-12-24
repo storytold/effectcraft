@@ -1,4 +1,4 @@
-use super::{Deserialize, ItemId, Layer, LayerId, Project, Serialize, Tick, Uid, commands, mask_track, media_browser, roto, viewer};
+use super::{Deserialize, ItemId, Layer, LayerId, Serialize, Tick, Uid, commands, mask_track, media_browser, roto, viewer};
 
 /// A keyframe reference: layer, property uid, key time (layer time).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,10 +58,25 @@ impl CompSelection {
     }
 }
 
+/// The comp that was active when a command began to run in another one ([`crate::Session::visit_comp`]),
+/// and the state that only the active comp has.
+#[derive(Clone, Debug)]
+pub(crate) struct Visit {
+    pub(crate) from: Option<ItemId>,
+    pub(crate) text_edit: Option<commands::text_edit::TextEdit>,
+    pub(crate) current_track: Option<(LayerId, Uid)>,
+    /// The document the text editor showed, to see whether the command replaced it.
+    pub(crate) edited: Option<commands::text_edit::EditorSnapshot>,
+}
+
 /// Editing state that commands depend on (headless-relevant, serde for agents).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditorState {
     pub active_comp: Option<ItemId>,
+    /// The comps to go back to while a command runs in one that is not active, innermost last. It
+    /// is state, so a batch that rolls its steps back is in the comp again that it began in.
+    #[serde(skip)]
+    pub(crate) visits: Vec<Visit>,
     /// Open compositions (viewer/timeline tabs), in tab order.
     pub open_comps: Vec<ItemId>,
     /// Compositions that were active before the current one, most recent first (Shift+Esc).
@@ -209,76 +224,6 @@ pub struct EditorState {
 }
 
 impl EditorState {
-    /// Make `comp` the active comp: the live selection is kept for the comp that was active, and
-    /// the one kept for `comp` becomes the live one. A comp with nothing selected has no entry in
-    /// [`Self::comp_selections`].
-    pub(crate) fn switch_selection(&mut self, comp: Option<ItemId>) {
-        let live = CompSelection {
-            layers: std::mem::take(&mut self.selected_layers),
-            props: std::mem::take(&mut self.selected_props),
-            keys: std::mem::take(&mut self.selected_keys),
-            vertices: std::mem::take(&mut self.selected_vertices),
-        };
-        if let Some(previous) = self.active_comp {
-            if live.is_empty() {
-                self.comp_selections.remove(&previous);
-            } else {
-                self.comp_selections.insert(previous, live);
-            }
-        }
-        self.active_comp = comp;
-        if let Some(own) = comp.and_then(|id| self.comp_selections.remove(&id)) {
-            self.selected_layers = own.layers;
-            self.selected_props = own.props;
-            self.selected_keys = own.keys;
-            self.selected_vertices = own.vertices;
-        }
-    }
-
-    /// Whether the live selection is the one of comp `cid`: it is the active comp's, unless a
-    /// command that takes a comp (`layer.select`) has put layers of another one there.
-    fn live_selection_is_of(&self, project: &Project, cid: ItemId) -> bool {
-        self.active_comp == Some(cid) || project.comp(cid).is_some_and(|c| self.selected_layers.iter().any(|l| c.layer(*l).is_some()))
-    }
-
-    /// Run `f` with the selection of comp `cid` as the live one, for a command that works in the
-    /// comp it is given: what it selects belongs to that comp, and the active comp keeps its own.
-    pub(crate) fn with_selection_of<T>(&mut self, project: &Project, cid: ItemId, f: impl FnOnce(&mut Self) -> T) -> T {
-        let active = self.active_comp;
-        self.enter_selection_of(project, cid);
-        let out = f(self);
-        if active != Some(cid) {
-            self.switch_selection(active);
-        }
-        out
-    }
-
-    /// Make comp `cid` the active one with its selection live: the one kept for it, or the live one
-    /// if that has layers of `cid` already.
-    pub(crate) fn enter_selection_of(&mut self, project: &Project, cid: ItemId) {
-        if self.live_selection_is_of(project, cid) {
-            self.active_comp = Some(cid);
-        } else {
-            self.switch_selection(Some(cid));
-        }
-    }
-
-    /// The selection kept for comp `cid`, `None` when the live one is its own or nothing is kept.
-    fn kept_selection_of(&self, project: &Project, cid: ItemId) -> Option<&CompSelection> {
-        if self.live_selection_is_of(project, cid) { None } else { self.comp_selections.get(&cid) }
-    }
-
-    /// The selected layers for a command that works in comp `cid` and names none. The caller leaves
-    /// out layers of other comps: with nothing selected in `cid` these are the active comp's.
-    pub(crate) fn layers_selected_in(&self, project: &Project, cid: ItemId) -> &[LayerId] {
-        self.kept_selection_of(project, cid).map_or(&self.selected_layers, |sel| &sel.layers)
-    }
-
-    /// [`Self::layers_selected_in`] for the selected properties and groups.
-    pub(crate) fn props_selected_in(&self, project: &Project, cid: ItemId) -> &[(LayerId, Uid)] {
-        self.kept_selection_of(project, cid).map_or(&self.selected_props, |sel| &sel.props)
-    }
-
     /// Make [`Self::views3d`] hold the views of the comps `project` has. A comp id is given out
     /// again after an undo, so the views kept under an id can be another comp's: they are set
     /// aside for that comp, and the comp that has the id now gets the views it was set aside with,
