@@ -66,6 +66,7 @@ fn live(s: &Session) -> CompSelection {
         props: s.state.selected_props.clone(),
         keys: s.state.selected_keys.clone(),
         vertices: s.state.selected_vertices.clone(),
+        current_track: s.state.current_track,
     }
 }
 
@@ -166,7 +167,8 @@ fn a_command_that_names_only_the_composition_takes_what_was_made_there() {
             ("layer.newLight", json!({"name": "Below", "kind": "Environment"})),
             ("light.environmentBackground", json!({})),
         ],
-        &[("track.new", json!({"layer": "A"})), ("track.options", json!({"name": "Hand"})), ("track.delete", json!({}))],
+        // The tracker made last, not the layer's first.
+        &[("track.new", json!({"layer": "A"})), ("track.new", json!({"layer": "A"})), ("track.options", json!({"name": "Hand"})), ("track.delete", json!({}))],
         &[("layer.select", json!({"layers": ["A"]})), ("layer.select", json!({"layers": ["B"], "add": true})), ("edit.label", json!({"label": "Blue"}))],
         &[("time.set", json!({"time": 1})), ("prop.addKey", json!({"layer": "A", "path": "transform/scale"})), ("edit.splitLayer", json!({"layers": ["B"]}))],
     ];

@@ -43,28 +43,30 @@ pub struct VertexRef {
 }
 
 /// One composition's selection. The active comp's copy lives in [`EditorState::selected_layers`]
-/// (and the property, key, and vertex lists); every other comp keeps its own here (#1001).
+/// (and the property, key, and vertex lists, and the current track); every other comp keeps its own
+/// here (#1001).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompSelection {
     pub layers: Vec<LayerId>,
     pub props: Vec<(LayerId, Uid)>,
     pub keys: Vec<KeyRef>,
     pub vertices: Vec<VertexRef>,
+    #[serde(default)]
+    pub current_track: Option<(LayerId, Uid)>,
 }
 
 impl CompSelection {
     pub(crate) fn is_empty(&self) -> bool {
-        self.layers.is_empty() && self.props.is_empty() && self.keys.is_empty() && self.vertices.is_empty()
+        self.layers.is_empty() && self.props.is_empty() && self.keys.is_empty() && self.vertices.is_empty() && self.current_track.is_none()
     }
 }
 
 /// The comp that was active when a command began to run in another one ([`crate::Session::visit_comp`]),
-/// and the state that only the active comp has.
+/// and its text editor, which only the active comp has.
 #[derive(Clone, Debug)]
 pub(crate) struct Visit {
     pub(crate) from: Option<ItemId>,
     pub(crate) text_edit: Option<commands::text_edit::TextEdit>,
-    pub(crate) current_track: Option<(LayerId, Uid)>,
     /// The document the text editor showed, to see whether the command replaced it.
     pub(crate) edited: Option<commands::text_edit::EditorSnapshot>,
 }

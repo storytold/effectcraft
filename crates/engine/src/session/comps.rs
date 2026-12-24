@@ -10,6 +10,10 @@ fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: cra
     project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| g.uid == mask))
 }
 
+fn has_tracker(comp: &Comp, layer: LayerId, tracker: crate::Uid) -> bool {
+    comp.layer(layer).is_some_and(|l| l.tracker(tracker).is_some())
+}
+
 impl Session {
     /// Keep selections valid after the project was replaced by another state (undo, redo, a
     /// history jump, a rollback): the same layer id can name a different document, so the
@@ -92,6 +96,7 @@ impl Session {
             sel.props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
             sel.keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
             sel.vertices.retain(|v| ids.contains(&v.layer));
+            sel.current_track = sel.current_track.filter(|(l, t)| has_tracker(c, *l, *t));
             !sel.is_empty()
         });
         if self.state.active_comp.is_some_and(|c| p.comp(c).is_none()) {
@@ -101,6 +106,7 @@ impl Session {
             self.state.active_comp = self.state.open_comps.first().copied();
             if let Some(id) = self.state.active_comp {
                 self.recall_selection(id);
+                self.state.current_track = None;
             }
         }
         if let Some(c) = self.state.active_comp.and_then(|cid| p.comp(cid)) {
@@ -110,11 +116,7 @@ impl Session {
             self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
             self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
         }
-        if let Some((l, t)) = self.state.current_track
-            && self.active_comp().and_then(|c| c.layer(l)).and_then(|l| l.tracker(t)).is_none()
-        {
-            self.state.current_track = None;
-        }
+        self.state.current_track = self.state.current_track.filter(|(l, t)| self.active_comp().is_some_and(|c| has_tracker(c, *l, *t)));
         self.state.project_selection.retain(|i| p.item(*i).is_some());
         commands::text_edit::sanitize(self);
     }
@@ -249,12 +251,7 @@ impl Session {
     /// Make comp `id` the active one while a command runs in it, until [`Session::end_visit`].
     pub(crate) fn visit_comp(&mut self, id: ItemId) {
         let edited = commands::text_edit::active_editor_snapshot(self);
-        self.state.visits.push(Visit {
-            from: self.state.active_comp,
-            text_edit: self.state.text_edit.take(),
-            current_track: self.state.current_track.take(),
-            edited,
-        });
+        self.state.visits.push(Visit { from: self.state.active_comp, text_edit: self.state.text_edit.take(), edited });
         self.switch_selection(Some(id));
     }
 
@@ -264,7 +261,6 @@ impl Session {
         let Some(visit) = self.state.visits.pop() else { return };
         self.switch_selection(visit.from);
         self.state.text_edit = visit.text_edit;
-        self.state.current_track = visit.current_track;
         // The command can have changed or removed what this comp had selected or was editing.
         self.sanitize_state();
         commands::text_edit::after_external_change(self, visit.edited.as_ref());
@@ -295,6 +291,7 @@ impl Session {
             props: self.state.selected_props.clone(),
             keys: self.state.selected_keys.clone(),
             vertices: self.state.selected_vertices.clone(),
+            current_track: self.state.current_track,
         };
         if sel.is_empty() {
             self.state.comp_selections.remove(&id);
@@ -310,6 +307,7 @@ impl Session {
                 self.state.selected_props = sel.props;
                 self.state.selected_keys = sel.keys;
                 self.state.selected_vertices = sel.vertices;
+                self.state.current_track = sel.current_track;
             }
             None => self.clear_live_selection(),
         }
@@ -320,6 +318,7 @@ impl Session {
         self.state.selected_props.clear();
         self.state.selected_keys.clear();
         self.state.selected_vertices.clear();
+        self.state.current_track = None;
     }
 
     /// Open a comp in the viewer/timeline and make it active.
