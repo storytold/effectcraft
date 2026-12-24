@@ -16,6 +16,7 @@
 //! every setting; entries needing numbers (custom time span and frame rate, crop, resize, bitrate,
 //! key frame interval, Make Template) open a form that runs the same command.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::project::render_queue::{
     AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, OpusApplication,
@@ -689,19 +690,19 @@ fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, picked: 
         aim(&mut p, item_id, picked);
         p
     };
-    if ui.button(tr("Duplicate")).clicked() {
+    if ui.action(tr("Duplicate")).clicked() {
         actions.push(("renderQueue.duplicate", json!({"item": item_id})));
         ui.close();
     }
-    if ui.button(tr("Remove")).clicked() {
+    if ui.action(tr("Remove")).clicked() {
         actions.push(("renderQueue.remove", with(json!({}))));
         ui.close();
     }
-    if first > 0 && ui.button(tr("Move Up")).clicked() {
+    if first > 0 && ui.action(tr("Move Up")).clicked() {
         actions.push(("renderQueue.move", with(json!({"to": first}))));
         ui.close();
     }
-    if last + 1 < order.len() && ui.button(tr("Move Down")).clicked() {
+    if last + 1 < order.len() && ui.action(tr("Move Down")).clicked() {
         actions.push(("renderQueue.move", with(json!({"to": (last + 3).saturating_sub(group.len())}))));
         ui.close();
     }

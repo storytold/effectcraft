@@ -8,6 +8,7 @@
 //!
 //! Automation ids: `dialog.aepLosses.continue`, `dialog.aepLosses.cancel`.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use egui::vec2;
 use serde_json::{Value, json};
@@ -113,25 +114,25 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         } else {
             tr("Some parts of this project cannot be exported exactly (left out or changed):")
         };
-        ui.label(egui::RichText::new(text).color(t.tab_text_active));
+        ui.caption(egui::RichText::new(text).color(t.tab_text_active));
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
             for (head, details) in lines(&report) {
-                ui.label(egui::RichText::new(head).color(t.tab_text_active));
+                ui.caption(egui::RichText::new(head).color(t.tab_text_active));
                 for d in details {
-                    ui.label(egui::RichText::new(format!("    {d}")).color(t.text_dim).size(11.0));
+                    ui.caption(egui::RichText::new(format!("    {d}")).color(t.text_dim).size(11.0));
                 }
             }
         });
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if import { tr("Import Anyway") } else { tr("Export Anyway") };
-            let r = ui.button(label);
+            let r = ui.action(label);
             app.auto.add("dialog.aepLosses.continue", r.rect, label);
             if r.clicked() {
                 answer = Some(true);
             }
-            let r = ui.button(tr("Cancel"));
+            let r = ui.action(tr("Cancel"));
             app.auto.add("dialog.aepLosses.cancel", r.rect, "Cancel");
             if r.clicked() {
                 answer = Some(false);

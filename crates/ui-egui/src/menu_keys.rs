@@ -282,8 +282,11 @@ pub fn handle(ctx: &Context, nav: &Nav) {
         }
         ctx.data_mut(|d| d.remove::<FirstEntry>(pending_id()));
     }
-    let pressed =
-        |k: Key| ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if *key == k && !modifiers.any())));
+    let events = craft_ui::runtime::keys::pass_events(ctx);
+    let pressed = |k: Key| {
+        let is_key = |e: &Event| matches!(e,Event::Key{key,pressed:true,modifiers,..} if *key==k&&!modifiers.any());
+        ctx.input(|i| i.events.iter().any(is_key)) || events.iter().any(|(_, e)| is_key(e))
+    };
     let cur = nav.focused(focus_id);
     let row = cur.and_then(|(d, i)| nav.levels.get(d)?.rows.get(i).copied());
     for (key, dir) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {

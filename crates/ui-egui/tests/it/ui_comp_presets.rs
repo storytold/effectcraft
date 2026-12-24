@@ -254,3 +254,24 @@ fn new_composition_dialog_ok_leaves_the_home_screen() {
     assert!(h.state().session.active_comp_id().is_some(), "a composition was made");
     assert!(!h.state().ui.start_screen, "OK leaves the Home screen");
 }
+
+/// The three tabs and the aspect lock must remain legible in the measured
+/// dialog. A clipped caption can still have a perfectly good accessible name.
+#[test]
+fn comp_tabs_and_aspect_lock_paint_inside_their_targets() {
+    use super::ui_menus::{painted, rect};
+
+    let mut h = harness();
+    open_settings(&mut h);
+    for (id, label) in [("tab.basic", "Basic"), ("tab.advanced", "Advanced"), ("tab.renderer", "3D Renderer"), ("lockAspect", "Lock Aspect Ratio")] {
+        let target = rect(&h, &format!("dialog.comp.{id}"));
+        assert!(h.output().shapes.iter().any(|s| painted(&s.shape, label, s.clip_rect.intersect(target))), "{label} should fit inside {target:?}");
+    }
+    click(&mut h, "dialog.comp.tab.advanced");
+    assert!(h.state().auto.find("dialog.comp.shutterAngle").is_some());
+    assert!(h.state().auto.find("dialog.comp.lockAspect").is_none());
+    click(&mut h, "dialog.comp.tab.basic");
+    assert!(h.state().auto.find("dialog.comp.lockAspect").is_some());
+    key(&mut h, Key::Escape);
+    assert_eq!(h.state().dialog, None);
+}

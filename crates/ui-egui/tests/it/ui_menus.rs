@@ -452,3 +452,32 @@ fn pointer_reentering_over_another_title_switches_menus() {
     assert!(shown(&h, "Keyboard Shortcuts"), "coming back over Edit opened it");
     assert!(!shown(&h, "Open Project"), "and closed File");
 }
+
+pub(crate) fn painted(shape: &egui::Shape, title: &str, target: Rect) -> bool {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().any(|s| painted(s, title, target)),
+        egui::Shape::Text(t) if t.galley.text().trim().starts_with(title) && !t.galley.elided => {
+            target.expand(1.).contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+        }
+        _ => false,
+    }
+}
+
+/// A menu title must paint its full name inside the rectangle that opens it.
+/// AccessKit alone can report a complete name while the screen shows an ellipsis.
+#[test]
+fn menu_titles_fit_their_click_targets_and_open_by_pointer() {
+    let mut h = harness();
+    let mut right = 0.0;
+    for title in ["File", "Edit", "Composition", "Layer", "Effect", "Animation", "View", "Window", "Help"] {
+        let target = rect(&h, &format!("menu.{title}"));
+        assert!(target.min.x >= right, "{title} overlaps the previous menu");
+        right = target.max.x;
+        assert!(h.output().shapes.iter().any(|s| painted(&s.shape, title, s.clip_rect.intersect(target))), "{title} must fit in {target:?}");
+        click_at(&mut h, target.center());
+        assert!(egui::Popup::is_any_open(&h.ctx), "{title} opens at the painted position");
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes {title}");
+    }
+}

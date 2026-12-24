@@ -8,6 +8,7 @@
 //! `dialog.unsaved.cancel`. Enter answers Save, Cmd+Backspace (Ctrl elsewhere) Don't Save and, in
 //! the Revert prompt, Cmd+R Revert.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use egui::{Color32, vec2};
 use serde_json::{Value, json};
@@ -124,21 +125,21 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         } else {
             format!("Save changes to “{name}” before closing?")
         };
-        ui.label(egui::RichText::new(text).color(t.tab_text_active));
+        ui.caption(egui::RichText::new(text).color(t.tab_text_active));
         if !revert {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(tr("Your changes will be lost if you don't save them.")).color(t.text_dim).size(11.0));
+            ui.caption(egui::RichText::new(tr("Your changes will be lost if you don't save them.")).color(t.text_dim).size(11.0));
         }
         ui.add_space(18.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (label, key) = if revert { ("  Revert  ", "dialog.unsaved.revert") } else { ("   Save   ", "dialog.unsaved.save") };
             // Revert discards work: red, like Delete.
-            let r = ui.add(egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(if revert { t.danger } else { t.accent }));
+            let r = ui.add(crate::controls::Action::new(egui::RichText::new(label).color(Color32::WHITE)).fill(if revert { t.danger } else { t.accent }));
             app.auto.add(key, r.rect, label.trim());
             if r.clicked() {
                 answer = Some(if revert { Answer::Discard } else { Answer::Save });
             }
-            let r = ui.button(tr("Cancel"));
+            let r = ui.action(tr("Cancel"));
             app.auto.add("dialog.unsaved.cancel", r.rect, "Cancel");
             if r.clicked() {
                 answer = Some(Answer::Cancel);
@@ -146,7 +147,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             if !revert {
                 // Set apart from Save, as is customary.
                 ui.add_space(ui.available_width() - 90.0);
-                let r = ui.button(tr("Don't Save"));
+                let r = ui.action(tr("Don't Save"));
                 app.auto.add("dialog.unsaved.dontSave", r.rect, "Don't Save");
                 if r.clicked() {
                     answer = Some(Answer::Discard);

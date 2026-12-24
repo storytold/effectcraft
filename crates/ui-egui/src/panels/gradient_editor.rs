@@ -16,6 +16,7 @@
 //! `dialog.gradient.delete`, `dialog.gradient.preview`, `dialog.gradient.ok`,
 //! `dialog.gradient.cancel`.
 
+use crate::controls::EditorUi as _;
 use effectcraft_engine::keyframe::{Gradient, Value};
 use effectcraft_engine::project::{ItemId, LayerId};
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -429,10 +430,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let selected = selected.and_then(|(track, id)| app.dialog_state.gradient.index_of(track, id).map(|i| (track, id, i)));
         ui.horizontal(|ui| {
             let Some((track, id, i)) = selected else {
-                ui.label(egui::RichText::new(tr("Click above the bar to add an opacity stop, below it to add a color stop.")).color(t.text_dim));
+                ui.caption(egui::RichText::new(tr("Click above the bar to add an opacity stop, below it to add a color stop.")).color(t.text_dim));
                 return;
             };
-            ui.label(tr("Location:"));
+            ui.caption(tr("Location:"));
             let d = &app.dialog_state.gradient;
             let pos = match track {
                 Track::Color => d.colors.get(i).map(|s| s.pos),
@@ -457,7 +458,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             let Some(i) = app.dialog_state.gradient.index_of(track, id) else { return };
             match track {
                 Track::Opacity => {
-                    ui.label(tr("Opacity:"));
+                    ui.caption(tr("Opacity:"));
                     let mut a = app.dialog_state.gradient.opacities.get(i).map_or(1.0, |s| s.value) as f64 * 100.0;
                     let r = ui.add(
                         egui::DragValue::new(&mut a)
@@ -473,7 +474,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                 }
                 Track::Color => {
-                    ui.label(tr("Color:"));
+                    ui.caption(tr("Color:"));
                     let c = app.dialog_state.gradient.colors.get(i).map_or([1.0; 4], |s| s.value);
                     // The shared colour picker (sRGB, hex field, OK / Cancel); the stop keeps its alpha.
                     let mut rgb = [c[0], c[1], c[2]];
@@ -485,7 +486,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 }
             }
             let can_delete = app.dialog_state.gradient.len(track) > 1;
-            let r = ui.add_enabled(can_delete, egui::Button::new(tr("Delete")));
+            let r = ui.add_enabled(can_delete, crate::controls::Action::new(tr("Delete")));
             app.auto.add("dialog.gradient.delete", r.rect, "Delete");
             if r.clicked() {
                 app.dialog_state.gradient.remove(track, id);
@@ -493,22 +494,22 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         if app.dialog_state.gradient.mismatched() {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(tr("These adjacent keyframes cannot interpolate because their stop counts differ.")).color(t.danger).size(11.0));
+            ui.caption(egui::RichText::new(tr("These adjacent keyframes cannot interpolate because their stop counts differ.")).color(t.danger).size(11.0));
         }
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = ui.button(tr("Cancel"));
+            let r = ui.action(tr("Cancel"));
             app.auto.add("dialog.gradient.cancel", r.rect, "Cancel");
             if r.clicked() {
                 answer = Some(false);
             }
-            let r = ui.button(tr("OK"));
+            let r = ui.action(tr("OK"));
             app.auto.add("dialog.gradient.ok", r.rect, "OK");
             if r.clicked() {
                 answer = Some(true);
             }
             let mut preview = app.dialog_state.gradient.preview;
-            let r = ui.checkbox(&mut preview, tr("Preview"));
+            let r = ui.check(&mut preview, tr("Preview"));
             app.auto.add("dialog.gradient.preview", r.rect, "Preview");
             app.dialog_state.gradient.preview = preview;
         });

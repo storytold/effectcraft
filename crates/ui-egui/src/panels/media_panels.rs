@@ -10,6 +10,7 @@
 //!   3D Camera Tracker / Roto Brush analyses, Content-Aware Fill, Scene Edit Detection) with a
 //!   progress bar and a cancel button, and the recently finished ones.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::media_browser as mb;
 use effectcraft_engine::project::ItemId;
@@ -234,7 +235,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             egui::DragAndDrop::set_payload(&ctx, DragPayload::Files(vec![e.path.clone()]));
         }
         crate::widgets::context_menu(&resp, |ui| {
-            let copy = ui.button(tr("Copy Source Path"));
+            let copy = ui.action(tr("Copy Source Path"));
             app.auto.add(&format!("mediaBrowser.entry.{}.copySourcePath", e.name), copy.rect, "Copy Source Path");
             if copy.clicked() {
                 if let Err(e) = crate::menus::invoke(app, &ctx, "mediaBrowser.copySourcePath", json!({"path": e.path})) {
@@ -242,15 +243,15 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
                 ui.close();
             }
-            if !e.is_dir && ui.button(tr("Import")).clicked() {
+            if !e.is_dir && ui.action(tr("Import")).clicked() {
                 actions.push(("mediaBrowser.import", json!({"paths": [e.path]})));
                 ui.close();
             }
-            if !e.is_dir && ui.button(tr("Import and Add to Composition")).clicked() {
+            if !e.is_dir && ui.action(tr("Import and Add to Composition")).clicked() {
                 actions.push(("mediaBrowser.import", json!({"paths": [e.path], "addToComp": true})));
                 ui.close();
             }
-            if e.is_dir && ui.button(tr("Add to Favorites")).clicked() {
+            if e.is_dir && ui.action(tr("Add to Favorites")).clicked() {
                 actions.push(("mediaBrowser.addFavorite", json!({"path": e.path})));
                 ui.close();
             }

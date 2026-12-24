@@ -8,6 +8,7 @@
 //! extend the selection and open / close folders; rows and buttons carry AccessKit names and
 //! states for screen readers). Edits are engine commands, so they are undoable.
 
+use crate::controls::EditorUi as _;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_engine::color::Label;
@@ -539,7 +540,7 @@ fn details_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
             egui::Popup::menu(&aresp).show(|ui| {
                 for (cid, name, n) in &names {
                     let label = if *n == 1 { name.clone() } else { format!("{name} ({n})") };
-                    let b = ui.button(label);
+                    let b = ui.action(label);
                     app.auto.add(&format!("project.details.usedIn.{cid}"), b.rect, name);
                     if b.clicked() {
                         open = Some(*cid);
@@ -863,26 +864,26 @@ fn item_menu(
     let t = app.tokens;
     let footage = matches!(it.kind, ItemKind::Footage(_));
     // First on a comp, as in After Effects; for this comp, not the viewer's (#1058).
-    if matches!(it.kind, ItemKind::Comp(_)) && ui.button(crate::i18n::tr("Composition Settings…")).clicked() {
+    if matches!(it.kind, ItemKind::Comp(_)) && ui.action(crate::i18n::tr("Composition Settings…")).clicked() {
         actions.push(("comp.settings".into(), json!({"comp": id.0})));
         ui.close();
     }
-    if ui.button(crate::i18n::tr("Delete")).clicked() {
+    if ui.action(crate::i18n::tr("Delete")).clicked() {
         actions.push(("project.delete".into(), json!({"items": targets(app, id, selected)})));
         ui.close();
     }
-    if matches!(it.kind, ItemKind::Comp(_)) && ui.button(crate::i18n::tr("Open Composition")).clicked() {
+    if matches!(it.kind, ItemKind::Comp(_)) && ui.action(crate::i18n::tr("Open Composition")).clicked() {
         actions.push(("comp.open".into(), json!({"comp": id.0})));
         ui.close();
     }
-    if ui.button(crate::i18n::tr("Rename")).clicked() {
+    if ui.action(crate::i18n::tr("Rename")).clicked() {
         ctx.data_mut(|d| d.insert_temp::<Editing>(edit_id(), (id.0, "name".into(), it.name.clone())));
         ui.close();
     }
     let duplicate_items = targets(app, id, selected);
     // Like Edit > Duplicate: folders disable the whole operation, including mixed selections.
     let can_duplicate = !duplicate_items.is_empty() && duplicate_items.iter().all(|id| app.session.project.item(ItemId(*id)).is_some_and(|i| !i.is_folder()));
-    let mut duplicate = egui::Button::new(crate::i18n::tr("Duplicate"));
+    let mut duplicate = crate::controls::Action::new(crate::i18n::tr("Duplicate"));
     if let Some(shortcut) = app.session.shortcuts().shortcut_of("edit.duplicate", &serde_json::Value::Null) {
         duplicate = duplicate.shortcut_text(crate::menus::shortcut_text(shortcut));
     }
@@ -892,13 +893,13 @@ fn item_menu(
         actions.push(("project.duplicate".into(), json!({"items": duplicate_items})));
         ui.close();
     }
-    if it.parent.is_some() && ui.button(crate::i18n::tr("Move to Project Root")).clicked() {
+    if it.parent.is_some() && ui.action(crate::i18n::tr("Move to Project Root")).clicked() {
         actions.push(("project.move".into(), json!({"items": targets(app, id, selected), "folder": null})));
         ui.close();
     }
     // A composition cannot contain itself, so its own row offers nothing to add to (#2589).
     if !it.is_folder() {
-        let add = ui.add_enabled(app.session.state.active_comp != Some(id), egui::Button::new(crate::i18n::tr("Add to Composition")));
+        let add = ui.add_enabled(app.session.state.active_comp != Some(id), crate::controls::Action::new(crate::i18n::tr("Add to Composition")));
         app.auto.add("project.context.addToComposition", add.rect, "Add to Composition");
         if add.clicked() {
             actions.push(("layer.addItem".into(), json!({"item": id.0})));
@@ -907,7 +908,7 @@ fn item_menu(
     }
     // File ▸ New Comp from Selection on the selection (the right-clicked row joins it
     // above): several items ask how in its dialog, as in After Effects (#360).
-    if ui.button(crate::i18n::tr("New Comp from Selection")).clicked() {
+    if ui.action(crate::i18n::tr("New Comp from Selection")).clicked() {
         actions.push(("file.newCompFromSelection".into(), json!({})));
         ui.close();
     }
@@ -919,11 +920,11 @@ fn item_menu(
         1 => format!("{} ({})", crate::i18n::tr("Replace with Precomposition"), crate::i18n::tr("used once")),
         n => format!("{} ({})", crate::i18n::tr("Replace with Precomposition"), crate::i18n::tr_args("used {} times", &[&n])),
     };
-    if (footage || matches!(it.kind, ItemKind::Solid(_))) && ui.button(label).clicked() {
+    if (footage || matches!(it.kind, ItemKind::Solid(_))) && ui.action(label).clicked() {
         actions.push(("file.replaceWithPrecomp".into(), json!({"item": id.0})));
         ui.close();
     }
-    ui.separator();
+    ui.rule();
     ui.menu_button(crate::i18n::tr("Label"), |ui| {
         for l in Label::ALL {
             if widgets::label_entry(ui, l, &app.session.prefs.label_name(l), l == it.label, &t).clicked() {
@@ -1636,7 +1637,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         for (key, label, command) in
             [("newComp", "New Composition…", "comp.new"), ("newFolder", "New Folder", "project.newFolder"), ("import", "Import File…", "file.import")]
         {
-            let response = ui.button(label);
+            let response = ui.action(label);
             app.auto.add(&format!("project.context.{key}"), response.rect, label);
             if response.clicked() {
                 actions.push((command.into(), json!({})));
@@ -1665,7 +1666,7 @@ fn label_index(l: Label) -> usize {
 /// The column header's context menu: show or hide the optional columns.
 fn column_menu(app: &mut EffectcraftApp, resp: &egui::Response) {
     crate::widgets::context_menu(resp, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr("Columns")).weak());
+        ui.caption(egui::RichText::new(crate::i18n::tr("Columns")).weak());
         for (key, label, _) in COLUMNS {
             let mut on = app.ui.project_columns.iter().any(|c| c == key);
             if crate::widgets::labelled_checkbox(ui, &mut on, crate::i18n::tr(label)).changed() {

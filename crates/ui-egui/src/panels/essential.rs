@@ -20,6 +20,7 @@
 //! id (`essential.primary`, `essential.solo`, `essential.name`, `essential.control.<id>.value`,
 //! `essential.instance.<id>.value`, `essential.export`…).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::essential::{self, ControlType, EgControl, EgKind};
@@ -69,7 +70,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
     let mut actions: Actions = vec![];
     let mut invoke: Vec<(String, Value)> = vec![];
     let Some(cid) = primary(app) else {
-        ui.label(RichText::new(tr("Open a composition to build Essential Graphics")).color(t.text_faint));
+        ui.caption(RichText::new(tr("Open a composition to build Essential Graphics")).color(t.text_faint));
         return (actions, invoke);
     };
     let project = app.session.project.clone();
@@ -77,11 +78,11 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
 
     // Primary + Solo.
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tr("Primary:")).color(t.text_dim));
-        let r = egui::ComboBox::from_id_salt("eg-primary").selected_text(&comp_name).width(150.0).show_ui(ui, |ui| {
+        ui.caption(RichText::new(tr("Primary:")).color(t.text_dim));
+        let r = crate::controls::Picker::new("eg-primary").selected_text(&comp_name).width(150.0).show_ui(ui, |ui| {
             for (id, _) in project.comps() {
                 let name = project.item(*id).map(|i| i.name.clone()).unwrap_or_default();
-                if ui.selectable_label(*id == cid, name).clicked() {
+                if ui.choice(*id == cid, name).clicked() {
                     actions.push(("essential.setPrimary".into(), json!({"comp": id.0})));
                 }
             }
@@ -93,7 +94,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
         app.auto.add("essential.primary", r.response.rect, &comp_name);
     });
     let solo = app.session.state.essential_solo;
-    let r = ui.add(egui::Button::new(tr("Solo Supported Properties")).selected(solo));
+    let r = ui.add(crate::controls::Action::new(tr("Solo Supported Properties")).selected(solo));
     app.auto.add("essential.solo", r.rect, "Solo Supported Properties");
     if r.clicked() {
         actions.push(("essential.soloSupported".into(), json!({"on": !solo})));
@@ -113,13 +114,15 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
         }
         ctx.data_mut(|d| d.remove::<String>(name_id));
     }
-    ui.separator();
+    ui.rule();
 
     // Controls (drop target for timeline properties).
     let list = ui.scope(|ui| {
         ui.set_min_height(60.0);
         if eg.controls.is_empty() {
-            ui.label(RichText::new(tr("Drag properties here from the timeline,\nor use Animation > Add Property to Essential Graphics.")).color(t.text_faint));
+            ui.caption(
+                RichText::new(tr("Drag properties here from the timeline,\nor use Animation > Add Property to Essential Graphics.")).color(t.text_faint),
+            );
         }
         controls(app, ui, cid, &eg.controls, None, &mut actions, time);
     });
@@ -136,16 +139,16 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
             egui::DragAndDrop::clear_payload(&ctx);
         }
     }
-    ui.separator();
+    ui.rule();
 
     // Bottom buttons.
     ui.horizontal_wrapped(|ui| {
         let r = crate::widgets::menu_button(ui, tr("Add Formatting"), |ui| {
-            if ui.button(tr("Add Group")).clicked() {
+            if ui.action(tr("Add Group")).clicked() {
                 actions.push(("essential.addGroup".into(), json!({"comp": cid.0})));
                 ui.close();
             }
-            if ui.button(tr("Add Comment")).clicked() {
+            if ui.action(tr("Add Comment")).clicked() {
                 actions.push(("essential.addComment".into(), json!({"comp": cid.0})));
                 ui.close();
             }
@@ -156,7 +159,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
         let r = ui.add_enabled_ui(has_sel, |ui| {
             crate::widgets::menu_button(ui, tr("Add Selected As"), |ui| {
                 for (label, as_type) in [("Font Control", "font"), ("Uniform Scale", "scale")] {
-                    if ui.button(label).clicked() {
+                    if ui.action(label).clicked() {
                         actions.push(("essential.addProperty".into(), json!({"as": as_type})));
                         ui.close();
                     }
@@ -167,14 +170,14 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
         let footage_layer = app.session.active_comp().and_then(|c| {
             app.session.state.selected_layers.iter().filter_map(|l| c.layer(*l)).find(|l| matches!(l.source, LayerSource::Footage { .. })).map(|l| l.id.0)
         });
-        let r = ui.add_enabled(footage_layer.is_some(), egui::Button::new(tr("Media Replacement")));
+        let r = ui.add_enabled(footage_layer.is_some(), crate::controls::Action::new(tr("Media Replacement")));
         app.auto.add("essential.addMedia", r.rect, "Add Media Replacement");
         if r.clicked()
             && let Some(l) = footage_layer
         {
             actions.push(("essential.addMedia".into(), json!({"layer": l})));
         }
-        let r = ui.add_enabled(!eg.controls.is_empty(), egui::Button::new(tr("Export Template…")));
+        let r = ui.add_enabled(!eg.controls.is_empty(), crate::controls::Action::new(tr("Export Template…")));
         app.auto.add("essential.export", r.rect, "Export Template");
         if r.clicked() {
             invoke.push(("essential.exportTemplate".into(), json!({"comp": cid.0})));
@@ -194,7 +197,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
         let row = ui.horizontal(|ui| {
             // Reorder / remove.
             for (label, auto, enabled, to) in [("▲", "up", i > 0, i.saturating_sub(1)), ("▼", "down", i + 1 < n, i + 1)] {
-                let r = ui.add_enabled(enabled, egui::Button::new(RichText::new(label).size(9.0)).small().frame(false));
+                let r = ui.add_enabled(enabled, crate::controls::Action::new(RichText::new(label).size(9.0)).small().frame(false));
                 app.auto.add(&format!("essential.control.{}.{auto}", c.id), r.rect, label);
                 if r.clicked() {
                     actions.push(("essential.move".into(), json!({"comp": cid.0, "control": c.id, "group": group, "index": to})));
@@ -224,7 +227,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
                         _ => None,
                     };
                     if let Some((text, tip)) = badge {
-                        let r = ui.label(RichText::new(text).color(t.accent).size(10.0)).on_hover_text(&tip);
+                        let r = ui.caption(RichText::new(text).color(t.accent).size(10.0)).on_hover_text(&tip);
                         app.auto.add(&format!("essential.control.{}.badge", c.id), r.rect, &tip);
                     }
                     let src = essential::source_prop(&app.session.project, cid, c).map(|(l, p)| (l.id.0, l.layer_time(time), p.clone()));
@@ -246,7 +249,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
                             }
                         }
                         None => {
-                            ui.label(RichText::new(tr("(missing)")).color(t.danger));
+                            ui.caption(RichText::new(tr("(missing)")).color(t.danger));
                         }
                     }
                     link_menu(app, ui, cid, c, group, actions);
@@ -255,10 +258,10 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
                     name_label(app, ui, cid, c, RichText::new(&c.name), actions);
                     let item = essential::source_media(&app.session.project, cid, c);
                     let name = item.and_then(|i| app.session.project.item(i)).map(|i| i.name.clone()).unwrap_or_default();
-                    ui.label(RichText::new(tr_args("▣ {}", &[&name])).color(t.text_dim));
+                    ui.caption(RichText::new(tr_args("▣ {}", &[&name])).color(t.text_dim));
                 }
             }
-            let r = ui.add(egui::Button::new(RichText::new("×").size(10.0)).small().frame(false)).on_hover_text(tr("Remove"));
+            let r = ui.add(crate::controls::Action::new(RichText::new("×").size(10.0)).small().frame(false)).on_hover_text(tr("Remove"));
             app.auto.add(&format!("essential.control.{}.remove", c.id), r.rect, "Remove");
             if r.clicked() {
                 actions.push(("essential.remove".into(), json!({"comp": cid.0, "control": c.id})));
@@ -282,16 +285,16 @@ fn link_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, c: &EgCon
     };
     let has_sel = !app.session.state.selected_props.is_empty();
     let r = crate::widgets::menu_button(ui, RichText::new("⋯").size(10.0), |ui| {
-        if ui.button(tr("Add Mirror")).clicked() {
+        if ui.action(tr("Add Mirror")).clicked() {
             actions.push(("essential.addMirror".into(), json!({"comp": cid.0, "control": c.id, "group": group})));
             ui.close();
         }
-        if ui.add_enabled(has_sel, egui::Button::new(tr("Link Selected Property"))).clicked() {
+        if ui.add_enabled(has_sel, crate::controls::Action::new(tr("Link Selected Property"))).clicked() {
             actions.push(("essential.linkProperty".into(), json!({"comp": cid.0, "control": c.id})));
             ui.close();
         }
         for (layer, prop, name) in &links {
-            if ui.button(tr_args("Unlink {}", &[&name])).clicked() {
+            if ui.action(tr_args("Unlink {}", &[&name])).clicked() {
                 actions.push(("essential.unlinkProperty".into(), json!({"comp": cid.0, "control": c.id, "layer": layer, "prop": prop})));
                 ui.close();
             }
@@ -319,7 +322,8 @@ fn name_label(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, c: &EgCo
             }
         }
         None => {
-            let r = ui.add(egui::Label::new(text).sense(egui::Sense::click()).truncate());
+            let label = ui.add(crate::controls::Caption::new(text).truncate());
+            let r = ui.interact(label.rect, label.id.with("rename"), egui::Sense::click());
             app.auto.add(&format!("essential.control.{}.name", c.id), r.rect, &c.name);
             if r.double_clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(edit_id, c.name.clone()));
@@ -376,9 +380,9 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
                 _ => vec![],
             };
             let cur = v.as_enum() as usize;
-            let r = egui::ComboBox::from_id_salt(("eg-dd", auto)).selected_text(opts.get(cur).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+            let r = crate::controls::Picker::new(("eg-dd", auto)).selected_text(opts.get(cur).cloned().unwrap_or_default()).show_ui(ui, |ui| {
                 for (i, o) in opts.iter().enumerate() {
-                    if ui.selectable_label(i == cur, o).clicked() {
+                    if ui.choice(i == cur, o).clicked() {
                         out = Some(json!(i));
                     }
                 }
@@ -440,18 +444,18 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             let fams = effectcraft_engine::text::fonts::families();
             let mut d = (**doc).clone();
             let mut changed = false;
-            let r1 = egui::ComboBox::from_id_salt(("eg-font", auto)).selected_text(&d.font).width(110.0).show_ui(ui, |ui| {
+            let r1 = crate::controls::Picker::new(("eg-font", auto)).selected_text(&d.font).width(110.0).show_ui(ui, |ui| {
                 for (f, _) in &fams {
-                    if ui.selectable_label(*f == d.font, f).clicked() {
+                    if ui.choice(*f == d.font, f).clicked() {
                         d.font = f.clone();
                         changed = true;
                     }
                 }
             });
             let styles: Vec<String> = fams.iter().find(|(f, _)| *f == d.font).map(|(_, st)| st.clone()).unwrap_or_default();
-            let r2 = egui::ComboBox::from_id_salt(("eg-style", auto)).selected_text(&d.style).width(70.0).show_ui(ui, |ui| {
+            let r2 = crate::controls::Picker::new(("eg-style", auto)).selected_text(&d.style).width(70.0).show_ui(ui, |ui| {
                 for st in &styles {
-                    if ui.selectable_label(*st == d.style, st).clicked() {
+                    if ui.choice(*st == d.style, st).clicked() {
                         d.style = st.clone();
                         changed = true;
                     }
@@ -502,8 +506,8 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
     let Some(eg) = app.session.project.comp(src).and_then(|c| c.essential.clone()) else { return };
     let over = essential::overridden(&layer);
     let lt = layer.layer_time(time);
-    ui.separator();
-    ui.label(RichText::new(tr_args("Essential Properties — {}", &[&layer.name])).strong());
+    ui.rule();
+    ui.caption(RichText::new(tr_args("Essential Properties — {}", &[&layer.name])).strong());
     let group = essential::group(&layer).cloned().unwrap_or_else(|| effectcraft_engine::project::PropGroup::new(0, "", ""));
     for c in eg.flat() {
         let m = essential::match_id(c.id);
@@ -516,12 +520,12 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
         let Some(p) = pr else { continue };
         let is_over = over.contains(&p.uid);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(if is_over { "●" } else { "○" }).color(if is_over { t.accent } else { t.text_faint })).on_hover_text(if is_over {
+            ui.caption(RichText::new(if is_over { "●" } else { "○" }).color(if is_over { t.accent } else { t.text_faint })).on_hover_text(if is_over {
                 "Overridden in this instance"
             } else {
                 "Follows the source composition"
             });
-            ui.label(&c.name);
+            ui.caption(&c.name);
             let auto = format!("essential.instance.{}.value", c.id);
             match c.kind {
                 EgKind::Media { .. } => {
@@ -535,9 +539,9 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
                         .filter(|i| matches!(&i.kind, ItemKind::Footage(f) if f.has_video))
                         .map(|i| (i.id, i.name.clone()))
                         .collect();
-                    let r = egui::ComboBox::from_id_salt(("eg-media", layer.id.0, c.id)).selected_text(cur_name).show_ui(ui, |ui| {
+                    let r = crate::controls::Picker::new(("eg-media", layer.id.0, c.id)).selected_text(cur_name).show_ui(ui, |ui| {
                         for (id, name) in &items {
-                            if ui.selectable_label(*id == cur, name).clicked() {
+                            if ui.choice(*id == cur, name).clicked() {
                                 actions.push(("essential.set".into(), json!({"layer": layer.id.0, "control": c.id, "item": id.0})));
                             }
                         }
@@ -555,12 +559,12 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
                 }
             }
             if is_over {
-                let r = ui.small_button("Revert");
+                let r = ui.compact_action("Revert");
                 app.auto.add(&format!("essential.instance.{}.revert", c.id), r.rect, "Revert");
                 if r.clicked() {
                     actions.push(("essential.revert".into(), json!({"layer": layer.id.0, "control": c.id})));
                 }
-                let r = ui.small_button("Push");
+                let r = ui.compact_action("Push");
                 app.auto.add(&format!("essential.instance.{}.push", c.id), r.rect, "Push to Comp");
                 if r.clicked() {
                     actions.push(("essential.pushToComp".into(), json!({"layer": layer.id.0, "control": c.id})));
@@ -570,12 +574,12 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
     }
     ui.horizontal(|ui| {
         let any = !over.is_empty();
-        let r = ui.add_enabled(any, egui::Button::new(tr("Push All to Comp")));
+        let r = ui.add_enabled(any, crate::controls::Action::new(tr("Push All to Comp")));
         app.auto.add("essential.instance.pushAll", r.rect, "Push Override Values to Source");
         if r.clicked() {
             actions.push(("essential.pushToComp".into(), json!({"layer": layer.id.0})));
         }
-        let r = ui.add_enabled(any, egui::Button::new(tr("Revert All")));
+        let r = ui.add_enabled(any, crate::controls::Action::new(tr("Revert All")));
         app.auto.add("essential.instance.revertAll", r.rect, "Revert All");
         if r.clicked() {
             actions.push(("essential.revert".into(), json!({"layer": layer.id.0})));

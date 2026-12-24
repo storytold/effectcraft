@@ -5,6 +5,7 @@
 //!
 //! Every edit is an engine command (`keys.set`, `keys.setEase`, `keys.select`, `keys.*`).
 
+use crate::controls::EditorUi as _;
 use effectcraft_engine::KeyRef;
 use effectcraft_engine::keyframe::{Interp, Value, side_ease};
 use effectcraft_engine::project::{Comp, Layer, LayerId, Property};
@@ -404,7 +405,7 @@ impl ButtonBar {
         let chosen = widgets::popup_list(ui, pid, pos, r, rows, 0, |ui| {
             let mut chosen = None;
             for (id, label, on, tip) in &self.hidden {
-                let item = ui.selectable_label(*on, crate::i18n::tr(label)).on_hover_text(crate::i18n::tr(tip));
+                let item = ui.choice(*on, crate::i18n::tr(label)).on_hover_text(crate::i18n::tr(tip));
                 app.auto.add(&format!("timeline.graph.more.{id}"), item.rect, tip);
                 if item.clicked() {
                     chosen = Some(id.clone());

@@ -8,7 +8,12 @@
 //! composition marker bin, at the right end of the time ruler, adds a composition marker where it
 //! is dropped. Every change is an engine command, so it is undoable and agent-drivable.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use effectcraft_engine::project::{Comp, Layer, LayerId, Marker};
 use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -116,7 +121,7 @@ pub fn draft_params(d: &MarkerDraft) -> Value {
 }
 
 fn text_field(ui: &mut egui::Ui, app: &mut EffectcraftApp, id: &str, v: &mut String, w: f32) {
-    let r = ui.add(egui::TextEdit::singleline(v).desired_width(w));
+    let r = ui.add(crate::controls::Input::new(v).desired_width(w));
     app.auto.add(id, r.rect, id);
 }
 
@@ -131,26 +136,26 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let title = d.title.clone();
     super::dialogs::modal(ctx, &title, vec2(520.0, 560.0), t, |ui| {
         egui::Grid::new("marker-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label(tr("Time:"));
+            ui.caption(tr("Time:"));
             let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.time).speed(0.01).range(0.0..=1e6).suffix(" s").max_decimals(3)));
             app.auto.add("dialog.marker.time", r.rect, "Time");
             ui.end_row();
-            ui.label(tr("Duration:"));
+            ui.caption(tr("Duration:"));
             let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.duration).speed(0.01).range(0.0..=1e6).suffix(" s").max_decimals(3)));
             app.auto.add("dialog.marker.duration", r.rect, "Duration");
             ui.end_row();
-            ui.label(tr("Comment:"));
+            ui.caption(tr("Comment:"));
             let r = ui.add(egui::TextEdit::multiline(&mut d.comment).desired_rows(3).desired_width(320.0));
             crate::widgets::focus_on_open(ui.ctx(), &r, &d.comment);
             app.auto.add("dialog.marker.comment", r.rect, "Comment");
             ui.end_row();
-            ui.label(tr("Chapter:"));
+            ui.caption(tr("Chapter:"));
             text_field(ui, app, "dialog.marker.chapter", &mut d.chapter, 320.0);
             ui.end_row();
-            ui.label(tr("URL:"));
+            ui.caption(tr("URL:"));
             text_field(ui, app, "dialog.marker.url", &mut d.url, 320.0);
             ui.end_row();
-            ui.label(tr("Frame Target:"));
+            ui.caption(tr("Frame Target:"));
             text_field(ui, app, "dialog.marker.frameTarget", &mut d.frame_target, 320.0);
             ui.end_row();
         });
@@ -159,21 +164,23 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         app.auto.add("dialog.marker.cue", r.rect, "Cue Point");
         ui.add_enabled_ui(d.cue, |ui| {
             ui.horizontal(|ui| {
-                let r = ui.radio_value(&mut d.cue_navigation, false, tr("Event"));
-                app.auto.add("dialog.marker.cue.event", r.rect, "Event");
-                let r = ui.radio_value(&mut d.cue_navigation, true, tr("Navigation"));
-                app.auto.add("dialog.marker.cue.navigation", r.rect, "Navigation");
-                ui.label(tr("Name:"));
+                RadioGroup::new(tr("Cue Point"), Bind::bound(&mut d.cue_navigation)).show(ui, |ui, _| {
+                    let r = crate::controls::radio(ui, Radio::new(false).label(tr("Event")));
+                    app.auto.add("dialog.marker.cue.event", r.rect, "Event");
+                    let r = crate::controls::radio(ui, Radio::new(true).label(tr("Navigation")));
+                    app.auto.add("dialog.marker.cue.navigation", r.rect, "Navigation");
+                });
+                ui.caption(tr("Name:"));
                 text_field(ui, app, "dialog.marker.cue.name", &mut d.cue_name, 160.0);
             });
             let mut remove = None;
             for (i, (k, v)) in d.cue_params.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(tr("Parameter Name:"));
+                    ui.caption(tr("Parameter Name:"));
                     text_field(ui, app, &format!("dialog.marker.cue.param.{i}.name"), k, 110.0);
-                    ui.label(tr("Value:"));
+                    ui.caption(tr("Value:"));
                     text_field(ui, app, &format!("dialog.marker.cue.param.{i}.value"), v, 110.0);
-                    let r = ui.small_button("−");
+                    let r = ui.compact_action("−");
                     app.auto.add(&format!("dialog.marker.cue.param.{i}.remove"), r.rect, "Remove");
                     if r.clicked() {
                         remove = Some(i);
@@ -183,7 +190,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             if let Some(i) = remove {
                 d.cue_params.remove(i);
             }
-            let r = ui.small_button("+ Parameter");
+            let r = ui.compact_action("+ Parameter");
             app.auto.add("dialog.marker.cue.addParam", r.rect, "Add Parameter");
             if r.clicked() {
                 d.cue_params.push((String::new(), String::new()));
@@ -194,10 +201,10 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             let r = crate::widgets::labelled_checkbox(ui, &mut d.protected, tr("Protected Region"));
             app.auto.add("dialog.marker.protected", r.rect, "Protected Region");
             ui.add_space(20.0);
-            ui.label(tr("Label:"));
+            ui.caption(tr("Label:"));
             let labels = effectcraft_engine::color::Label::ALL;
             let cur = labels.get(d.label).copied().unwrap_or_default();
-            let r = egui::ComboBox::from_id_salt("dialog.marker.label").selected_text(app.session.prefs.label_name(cur)).show_ui(ui, |ui| {
+            let r = crate::controls::Picker::new("dialog.marker.label").selected_text(app.session.prefs.label_name(cur)).show_ui(ui, |ui| {
                 for (i, l) in labels.into_iter().enumerate() {
                     if crate::widgets::label_entry(ui, l, &app.session.prefs.label_name(l), d.label == i, &app.tokens).clicked() {
                         d.label = i;
@@ -208,14 +215,14 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            let r = ui.button(tr("Delete"));
+            let r = ui.action(tr("Delete"));
             app.auto.add("dialog.marker.delete", r.rect, "Delete");
             delete = r.clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(app.tokens.accent));
+                let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(app.tokens.accent));
                 app.auto.add("dialog.marker.ok", r.rect, "OK");
                 ok = r.clicked();
-                let r = ui.button(tr("Cancel"));
+                let r = ui.action(tr("Cancel"));
                 app.auto.add("dialog.marker.cancel", r.rect, "Cancel");
                 cancel = r.clicked();
             });
@@ -367,7 +374,7 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
     }
     crate::widgets::context_menu(&resp, |ui| {
         let run = |ui: &mut egui::Ui, label: &str, cmd: &str, params: Value, app: &mut EffectcraftApp| {
-            if ui.button(label).clicked() {
+            if ui.action(label).clicked() {
                 if cmd == "dialog" {
                     let _ = open_dialog(app, r);
                 } else if let Err(e) = app.session.execute(cmd, params) {
@@ -383,7 +390,7 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
         } else {
             run(ui, "Convert to Layer Marker (selected layers)", "markers.convert", r.params(), app);
         }
-        ui.separator();
+        ui.rule();
         run(ui, "Delete This Marker", "markers.delete", r.params(), app);
         if let Some(l) = r.layer {
             run(ui, "Delete All Markers", "layer.deleteAllMarkers", json!({"layers": [l]}), app);

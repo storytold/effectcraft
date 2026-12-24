@@ -4,6 +4,11 @@
 //!
 //! Everything goes through `track.*` commands, so agents can do the same.
 
+use crate::controls::EditorUi as _;
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::project::tracking::{LowConfidence, TrackChannel, TrackKind, TrackerOptions};
 use effectcraft_engine::project::{Layer, LayerId, Uid};
@@ -490,10 +495,10 @@ fn ok_cancel(ui: &mut egui::Ui, app: &mut EffectcraftApp, t: &Tokens, prefix: &s
     let (mut ok, mut cancel) = (false, false);
     ui.add_space(14.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let r = ui.add(egui::Button::new(egui::RichText::new(crate::i18n::tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+        let r = ui.add(crate::controls::Action::new(egui::RichText::new(crate::i18n::tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
         app.auto.add(&format!("{prefix}.ok"), r.rect, "OK");
         ok = r.clicked();
-        let r = ui.button(crate::i18n::tr("Cancel"));
+        let r = ui.action(crate::i18n::tr("Cancel"));
         app.auto.add(&format!("{prefix}.cancel"), r.rect, "Cancel");
         cancel = r.clicked();
     });
@@ -505,20 +510,22 @@ pub fn options_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens)
     let (mut ok, mut cancel) = (false, false);
     super::dialogs::modal(ctx, "Motion Tracker Options", vec2(460.0, 470.0), t, |ui| {
         ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Track Name:"));
-            let r = ui.text_edit_singleline(&mut d.name);
+            ui.caption(crate::i18n::tr("Track Name:"));
+            let r = ui.add(crate::controls::Input::new(&mut d.name));
             app.auto.add("dialog.trackOptions.name", r.rect, "Track Name");
         });
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("Channel")).font(Tokens::medium(12.5)));
+        ui.caption(egui::RichText::new(crate::i18n::tr("Channel")).font(Tokens::medium(12.5)));
         ui.horizontal(|ui| {
-            for (c, l) in [(TrackChannel::Rgb, "RGB"), (TrackChannel::Luminance, "Luminance"), (TrackChannel::Saturation, "Saturation")] {
-                let r = ui.radio_value(&mut d.opts.channel, c, l);
-                app.auto.add(&format!("dialog.trackOptions.channel.{}", l.to_ascii_lowercase()), r.rect, l);
-            }
+            RadioGroup::new(crate::i18n::tr("Channel"), Bind::bound(&mut d.opts.channel)).show(ui, |ui, _| {
+                for (c, l) in [(TrackChannel::Rgb, "RGB"), (TrackChannel::Luminance, "Luminance"), (TrackChannel::Saturation, "Saturation")] {
+                    let r = crate::controls::radio(ui, Radio::new(c).label(crate::i18n::tr(l)));
+                    app.auto.add(&format!("dialog.trackOptions.channel.{}", l.to_ascii_lowercase()), r.rect, l);
+                }
+            });
         });
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("Process Before Match")).font(Tokens::medium(12.5)));
+        ui.caption(egui::RichText::new(crate::i18n::tr("Process Before Match")).font(Tokens::medium(12.5)));
         ui.horizontal(|ui| {
             let r = crate::widgets::labelled_checkbox(ui, &mut d.blur_on, crate::i18n::tr("Blur"));
             app.auto.add("dialog.trackOptions.blurOn", r.rect, "Blur");
@@ -544,16 +551,16 @@ pub fn options_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens)
                 (LowConfidence::Adapt, "Adapt Feature"),
             ];
             let cur = actions.iter().find(|(a, _)| *a == d.opts.action).map(|(_, l)| *l).unwrap_or("Adapt Feature");
-            let r = egui::ComboBox::from_id_salt("track-action")
+            let r = crate::controls::Picker::new("track-action")
                 .selected_text(cur)
                 .show_ui(ui, |ui| {
                     for (a, l) in actions {
-                        ui.selectable_value(&mut d.opts.action, a, l);
+                        ui.choose(&mut d.opts.action, a, l);
                     }
                 })
                 .response;
             app.auto.add("dialog.trackOptions.action", r.rect, "If Confidence is Below action");
-            ui.label(crate::i18n::tr("If Confidence is Below"));
+            ui.caption(crate::i18n::tr("If Confidence is Below"));
             let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.opts.threshold).speed(0.5).range(0.0..=100.0).suffix(" %")));
             app.auto.add("dialog.trackOptions.threshold", r.rect, "Confidence threshold");
         });
@@ -593,17 +600,17 @@ pub fn target_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
     let layers: Vec<(u64, String)> =
         app.session.active_comp().map(|c| c.layers.iter().enumerate().map(|(i, l)| (l.id.0, format!("{}. {}", i + 1, l.name))).collect()).unwrap_or_default();
     super::dialogs::modal(ctx, "Motion Target", vec2(400.0, 200.0), t, |ui| {
-        ui.label(crate::i18n::tr("Apply Motion To:"));
+        ui.caption(crate::i18n::tr("Apply Motion To:"));
         ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Layer:"));
+            ui.caption(crate::i18n::tr("Layer:"));
             let cur = d.target.and_then(|id| layers.iter().find(|(l, _)| *l == id)).map(|(_, n)| n.clone()).unwrap_or_else(|| "None".into());
-            let r = egui::ComboBox::from_id_salt("track-target")
+            let r = crate::controls::Picker::new("track-target")
                 .selected_text(cur)
                 .width(240.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut d.target, None, crate::i18n::tr("None"));
+                    ui.choose(&mut d.target, None, crate::i18n::tr("None"));
                     for (id, n) in &layers {
-                        ui.selectable_value(&mut d.target, Some(*id), n);
+                        ui.choose(&mut d.target, Some(*id), n);
                     }
                 })
                 .response;
@@ -628,13 +635,13 @@ pub fn apply_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let (mut ok, mut cancel) = (false, false);
     super::dialogs::modal(ctx, "Motion Tracker Apply Options", vec2(380.0, 170.0), t, |ui| {
         ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Apply Dimensions:"));
+            ui.caption(crate::i18n::tr("Apply Dimensions:"));
             let labels = [crate::i18n::tr("X and Y"), crate::i18n::tr("X only"), crate::i18n::tr("Y only")];
-            let r = egui::ComboBox::from_id_salt("track-apply-dims")
+            let r = crate::controls::Picker::new("track-apply-dims")
                 .selected_text(labels[d.dims.min(2)])
                 .show_ui(ui, |ui| {
                     for (i, l) in labels.iter().enumerate() {
-                        ui.selectable_value(&mut d.dims, i, *l);
+                        ui.choose(&mut d.dims, i, *l);
                     }
                 })
                 .response;

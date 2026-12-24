@@ -9,6 +9,7 @@
 //! (`dialog.deleteTemplate.delete`, `dialog.deleteTemplate.cancel`); agents running
 //! `templates.delete` with `engine.execute` are never asked.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -177,17 +178,17 @@ pub fn show_delete(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     };
     let mut answer: Option<bool> = None;
     super::dialogs::modal(ctx, "Delete Template", vec2(460.0, 150.0), t, |ui| {
-        ui.label(egui::RichText::new(format!("Delete the template “{name}”?")).color(t.tab_text_active));
+        ui.caption(egui::RichText::new(format!("Delete the template “{name}”?")).color(t.tab_text_active));
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("You can't undo this.")).color(t.text_dim).size(11.0));
+        ui.caption(egui::RichText::new(crate::i18n::tr("You can't undo this.")).color(t.text_dim).size(11.0));
         ui.add_space(18.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = ui.add(egui::Button::new(egui::RichText::new(crate::i18n::tr("  Delete  ")).color(Color32::WHITE)).fill(t.danger));
+            let r = ui.add(crate::controls::Action::new(egui::RichText::new(crate::i18n::tr("  Delete  ")).color(Color32::WHITE)).fill(t.danger));
             app.auto.add("dialog.deleteTemplate.delete", r.rect, "Delete");
             if r.clicked() {
                 answer = Some(true);
             }
-            let r = ui.button(crate::i18n::tr("Cancel"));
+            let r = ui.action(crate::i18n::tr("Cancel"));
             app.auto.add("dialog.deleteTemplate.cancel", r.rect, "Cancel");
             if r.clicked() {
                 answer = Some(false);
