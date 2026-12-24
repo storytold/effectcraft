@@ -1,6 +1,7 @@
 //! Control styles shared by the inspectors, dialogs, command menus and timeline.
 //! EffectCraft's rows wrap and its dock can get very narrow. Allocate in the host
 //! layout, then give Craft that rectangle for painting, input and accessibility.
+mod number;
 mod palette;
 use craft_ui::buttons::{ActiveLook, Button, ToggleButton};
 use craft_ui::choice::Checkbox;
@@ -10,6 +11,7 @@ use craft_ui::fonts::FontRef;
 use craft_ui::menu::MenuItem;
 use craft_ui::primitives::DocRun;
 use egui::{Color32, Response, TextStyle, TextWrapMode, Ui, Vec2, Widget, WidgetText};
+pub use number::Number;
 pub(super) use palette::environment;
 
 /// The editor registers the entire labelled choice as an automation target.
@@ -224,8 +226,64 @@ impl Action {
     }
 }
 
+impl Action {
+    fn menu_row(self, ui: &mut Ui, id: egui::Id, rect: egui::Rect, label: &str) -> Response {
+        if ui.memory(|m| m.has_focus(id)) && self.selected.is_some() && !self.gutter {
+            for (_, event) in craft_ui::runtime::keys::pass_events(ui.ctx()) {
+                if let egui::Event::Key { key, pressed: true, .. } = event {
+                    match key {
+                        egui::Key::ArrowDown => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down)),
+                        egui::Key::ArrowUp => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Up)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut row = MenuItem::new(craft_keymap::mnemonic::literal(label)).id(id).no_icon(!self.gutter && self.swatch.is_none());
+        if let Some(swatch) = self.swatch {
+            row = row.size(craft_theme::ControlSize::Sm).icon(swatch);
+        }
+        if let Some(selected) = self.selected {
+            row = row.entry_checked(selected);
+        }
+        // EffectCraft manages the focused item of an egui menu (F10, Alt and
+        // mnemonics), so activation need not come from a Craft menu level.
+        let focused = ui.memory(|m| m.has_focus(id));
+        if ui.is_enabled() && (focused || ui.rect_contains_pointer(rect)) {
+            ui.painter().rect_filled(rect, ui.visuals().widgets.hovered.corner_radius, ui.visuals().widgets.hovered.bg_fill);
+        }
+        let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        if let Some(key) = self.key {
+            row = row.shortcut(key.text().to_owned());
+        }
+        let output = row.show_at(ui, rect);
+        let mut response = output.response;
+        response.rect = rect;
+        // Automation and assistive clients include the bar's check column in the name.
+        if self.gutter {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_label(format!("{} {label}", if self.selected == Some(true) { "✔" } else { "" }));
+            });
+        }
+        // Standalone popup lists expose toggle buttons. Keep the same
+        // role and checked state as the toggles in the rest of the editor.
+        if let Some(checked) = self.selected
+            && !self.gutter
+        {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_role(egui::accesskit::Role::Button);
+                node.set_toggled(checked.into());
+            });
+        }
+        if (keyed || output.ran || ui.ctx().read_response(response.id).is_some_and(|r| r.clicked())) && response.enabled() && !response.clicked() {
+            response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+        }
+        response
+    }
+}
+
 impl Widget for Action {
-    fn ui(self, ui: &mut Ui) -> Response {
+    fn ui(mut self, ui: &mut Ui) -> Response {
         let mut pad = ui.spacing().button_padding;
         if self.small {
             pad.y = 0.;
@@ -242,7 +300,7 @@ impl Widget for Action {
             pad.x = pad.x.max(ui.spacing().item_spacing.x);
         }
         let available = (ui.available_width() - 2. * pad.x).max(1.);
-        let text = self.label.into_galley(
+        let text = std::mem::take(&mut self.label).into_galley(
             ui,
             Some(if self.wrap { TextWrapMode::Wrap } else { TextWrapMode::Extend }),
             available,
@@ -278,58 +336,8 @@ impl Widget for Action {
             size.x = size.x.min(ui.available_width());
         }
         let (id, rect) = ui.allocate_space(size.max(self.minimum));
-        if menu && ui.memory(|m| m.has_focus(id)) && self.selected.is_some() && !self.gutter {
-            for (_, event) in craft_ui::runtime::keys::pass_events(ui.ctx()) {
-                if let egui::Event::Key { key, pressed: true, .. } = event {
-                    match key {
-                        egui::Key::ArrowDown => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down)),
-                        egui::Key::ArrowUp => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Up)),
-                        _ => {}
-                    }
-                }
-            }
-        }
         if menu {
-            let mut row = MenuItem::new(craft_keymap::mnemonic::literal(&label)).id(id).no_icon(!self.gutter && self.swatch.is_none());
-            if let Some(swatch) = self.swatch {
-                row = row.size(craft_theme::ControlSize::Sm).icon(swatch);
-            }
-            if let Some(selected) = self.selected {
-                row = row.entry_checked(selected);
-            }
-            // EffectCraft manages the focused item of an egui menu (F10, Alt and
-            // mnemonics), so activation need not come from a Craft menu level.
-            let focused = ui.memory(|m| m.has_focus(id));
-            if ui.is_enabled() && (focused || ui.rect_contains_pointer(rect)) {
-                ui.painter().rect_filled(rect, ui.visuals().widgets.hovered.corner_radius, ui.visuals().widgets.hovered.bg_fill);
-            }
-            let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
-            if let Some(key) = self.key {
-                row = row.shortcut(key.text().to_owned());
-            }
-            let output = row.show_at(ui, rect);
-            let mut response = output.response;
-            response.rect = rect;
-            // Automation and assistive clients include the bar's check column in the name.
-            if self.gutter {
-                ui.ctx().accesskit_node_builder(response.id, |node| {
-                    node.set_label(format!("{} {label}", if self.selected == Some(true) { "✔" } else { "" }));
-                });
-            }
-            // Standalone popup lists expose toggle buttons. Keep the same
-            // role and checked state as the toggles in the rest of the editor.
-            if let Some(checked) = self.selected
-                && !self.gutter
-            {
-                ui.ctx().accesskit_node_builder(response.id, |node| {
-                    node.set_role(egui::accesskit::Role::Button);
-                    node.set_toggled(checked.into());
-                });
-            }
-            if (keyed || output.ran || ui.ctx().read_response(response.id).is_some_and(|r| r.clicked())) && response.enabled() && !response.clicked() {
-                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
-            }
-            response
+            self.menu_row(ui, id, rect, &label)
         } else if let Some(selected) = self.selected {
             ToggleButton::new(label.trim().to_owned(), Bind::given(selected)).active_look(ActiveLook::Solid).id(id).show_at(ui, rect).edit.response
         } else {
@@ -388,18 +396,23 @@ impl Picker {
             width = width.max(text.size().x + ui.spacing().icon_width + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x);
         }
         let size = egui::vec2(width, ui.spacing().interact_size.y);
+        if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
+            return egui::InnerResponse { inner: None, response: ui.allocate_response(size, egui::Sense::hover()) };
+        }
         let (_, rect) = ui.allocate_space(size);
-        let response = Button::new(value.clone())
+        let button = Button::new(value.clone())
             .id(id)
             .frame(craft_ui::buttons::ButtonFrame::Dropdown)
             .align(craft_ui::primitives::HAlign::Start)
             .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
             .popup(craft_ui::contract::PopupKind::Listbox)
             .expanded(egui::Popup::is_id_open(ui.ctx(), list))
-            .show_at(ui, rect)
-            .response;
+            .show_at(ui, rect);
+        let activated = button.clicked() || button.response.clicked();
+        let response = button.response;
         let height = ui.spacing().combo_height;
         let inner = egui::Popup::menu(&response)
+            .open_memory(activated.then_some(egui::SetOpenCommand::Toggle))
             .id(list)
             .width(rect.width())
             .max_height_from_constrain(true)

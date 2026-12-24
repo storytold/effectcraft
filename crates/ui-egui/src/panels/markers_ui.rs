@@ -137,15 +137,15 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     super::dialogs::modal(ctx, &title, vec2(520.0, 560.0), t, |ui| {
         egui::Grid::new("marker-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.caption(tr("Time:"));
-            let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.time).speed(0.01).range(0.0..=1e6).suffix(" s").max_decimals(3)));
+            let r = ui.add(crate::controls::Number::new(&mut d.time).step(0.01).range(0.0..=1e6).unit(" s").precision(3));
             app.auto.add("dialog.marker.time", r.rect, "Time");
             ui.end_row();
             ui.caption(tr("Duration:"));
-            let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.duration).speed(0.01).range(0.0..=1e6).suffix(" s").max_decimals(3)));
+            let r = ui.add(crate::controls::Number::new(&mut d.duration).step(0.01).range(0.0..=1e6).unit(" s").precision(3));
             app.auto.add("dialog.marker.duration", r.rect, "Duration");
             ui.end_row();
             ui.caption(tr("Comment:"));
-            let r = ui.add(egui::TextEdit::multiline(&mut d.comment).desired_rows(3).desired_width(320.0));
+            let r = ui.add(egui::TextEdit::multiline(&mut d.comment).id_salt("marker-comment").desired_rows(3).desired_width(320.0));
             crate::widgets::focus_on_open(ui.ctx(), &r, &d.comment);
             app.auto.add("dialog.marker.comment", r.rect, "Comment");
             ui.end_row();

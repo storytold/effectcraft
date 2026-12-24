@@ -220,13 +220,13 @@ pub fn camera(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             ui.end_row();
             ui.caption(tr("Zoom"));
             ui.horizontal(|ui| {
-                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.zoom).range(1.0..=100000.0).speed(1.0).suffix(" px")));
+                ui.add(crate::controls::Number::new(&mut d.zoom).range(1.0..=100000.0).step(1.0).unit(" px"));
                 let mut aov = angle_of_view(w, d.zoom);
-                if ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut aov).range(0.1..=179.0).speed(0.1).suffix("°"))).changed() {
+                if ui.add(crate::controls::Number::new(&mut aov).range(0.1..=179.0).step(0.1).unit("°")).changed() {
                     d.zoom = w * 0.5 / (aov.to_radians() * 0.5).tan();
                 }
                 let mut fl = focal_for_zoom(w, d.zoom);
-                if ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut fl).range(0.1..=10000.0).speed(0.1).suffix(" mm"))).changed() {
+                if ui.add(crate::controls::Number::new(&mut fl).range(0.1..=10000.0).step(0.1).unit(" mm")).changed() {
                     d.zoom = zoom_for_focal(w, fl);
                 }
             });
@@ -236,15 +236,15 @@ pub fn camera(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             ui.end_row();
             ui.caption(tr("Focus Distance"));
             ui.horizontal(|ui| {
-                ui.add_enabled(!d.lock_to_zoom, crate::widgets::drag_value(egui::DragValue::new(&mut d.focus).range(0.0..=100000.0).suffix(" px")));
+                ui.add_enabled(!d.lock_to_zoom, crate::controls::Number::new(&mut d.focus).range(0.0..=100000.0).unit(" px"));
                 crate::widgets::labelled_checkbox(ui, &mut d.lock_to_zoom, tr("Lock to Zoom"));
             });
             ui.end_row();
             ui.caption(tr("Aperture"));
-            ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.aperture).range(0.0..=10000.0).speed(0.1).suffix(" px")));
+            ui.add(crate::controls::Number::new(&mut d.aperture).range(0.0..=10000.0).step(0.1).unit(" px"));
             ui.end_row();
             ui.caption(tr("Blur Level"));
-            ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.blur).range(0.0..=10000.0).suffix(" %")));
+            ui.add(crate::controls::Number::new(&mut d.blur).range(0.0..=10000.0).unit(" %"));
             ui.end_row();
         });
         ui.add_space(14.0);
@@ -326,14 +326,14 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             crate::widgets::srgb_color_button(ui, &mut d.color);
             ui.end_row();
             ui.caption(tr("Intensity"));
-            ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.intensity).range(-10000.0..=10000.0).suffix(" %")));
+            ui.add(crate::controls::Number::new(&mut d.intensity).range(-10000.0..=10000.0).unit(" %"));
             ui.end_row();
             if d.kind == LightKind::Spot {
                 ui.caption(tr("Cone Angle"));
-                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.cone_angle).range(0.0..=180.0).suffix("°")));
+                ui.add(crate::controls::Number::new(&mut d.cone_angle).range(0.0..=180.0).unit("°"));
                 ui.end_row();
                 ui.caption(tr("Cone Feather"));
-                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.cone_feather).range(0.0..=100.0).suffix(" %")));
+                ui.add(crate::controls::Number::new(&mut d.cone_feather).range(0.0..=100.0).unit(" %"));
                 ui.end_row();
             }
             if falls_off(d.kind) {
@@ -346,10 +346,10 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 ui.end_row();
                 if d.falloff > 0 {
                     ui.caption(tr("Radius"));
-                    ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.radius).range(0.0..=100000.0).suffix(" px")));
+                    ui.add(crate::controls::Number::new(&mut d.radius).range(0.0..=100000.0).unit(" px"));
                     ui.end_row();
                     ui.caption(tr("Falloff Distance"));
-                    ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.falloff_distance).range(0.0..=100000.0).suffix(" px")));
+                    ui.add(crate::controls::Number::new(&mut d.falloff_distance).range(0.0..=100000.0).unit(" px"));
                     ui.end_row();
                 }
             }
@@ -359,10 +359,10 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 app.auto.add_response("dialog.light.casts", &cb, "Casts Shadows");
                 ui.end_row();
                 ui.caption(tr("Shadow Darkness"));
-                ui.add_enabled(d.casts_shadows, crate::widgets::drag_value(egui::DragValue::new(&mut d.shadow_darkness).range(0.0..=100.0).suffix(" %")));
+                ui.add_enabled(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_darkness).range(0.0..=100.0).unit(" %"));
                 ui.end_row();
                 ui.caption(tr("Shadow Diffusion"));
-                ui.add_enabled(d.casts_shadows, crate::widgets::drag_value(egui::DragValue::new(&mut d.shadow_diffusion).range(0.0..=1000.0).suffix(" px")));
+                ui.add_enabled(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_diffusion).range(0.0..=1000.0).unit(" px"));
                 ui.end_row();
             }
         });

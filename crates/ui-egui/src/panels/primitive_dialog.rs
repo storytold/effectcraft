@@ -81,7 +81,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 ui.caption(tr(&p.name));
                 // Counts (segments, rings) are whole numbers; sizes are pixels.
                 let suffix = if decimals == 0 { "" } else { " px" };
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut v).range(min..=max).max_decimals(decimals as usize).suffix(suffix)));
+                let r = ui.add(crate::controls::Number::new(&mut v).range(min..=max).precision(decimals as usize).unit(suffix));
                 app.auto.add_response(&format!("dialog.primitive.{}", p.match_id), &r, &p.name);
                 if r.changed() {
                     d.dims.insert(p.match_id, v);

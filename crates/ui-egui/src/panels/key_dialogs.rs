@@ -138,8 +138,7 @@ struct DragSpec<'a> {
 }
 
 fn drag(ui: &mut egui::Ui, app: &mut EffectcraftApp, id: &str, v: &mut f64, spec: DragSpec, enabled: bool) {
-    let r =
-        ui.add_enabled(enabled, crate::widgets::drag_value(egui::DragValue::new(v).speed(spec.speed).range(spec.range).max_decimals(2).suffix(spec.suffix)));
+    let r = ui.add_enabled(enabled, crate::controls::Number::new(v).step(spec.speed).range(spec.range).precision(2).unit(spec.suffix));
     app.auto.add(id, r.rect, id);
 }
 

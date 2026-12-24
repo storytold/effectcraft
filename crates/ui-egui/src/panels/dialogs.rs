@@ -709,7 +709,7 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             let (ow, oh) = (size[0], size[1]);
             ui.caption(tr("Width:"));
             ui.horizontal(|ui| {
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut size[0]).range(1..=30000).suffix(" px")));
+                let r = ui.add(crate::controls::Number::new(&mut size[0]).range(1..=30000).unit(" px"));
                 auto.add("dialog.solid.width", r.rect, "Width");
                 let r = crate::widgets::labelled_checkbox(
                     ui,
@@ -720,7 +720,7 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
             ui.end_row();
             ui.caption(tr("Height:"));
-            let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut size[1]).range(1..=30000).suffix(" px")));
+            let r = ui.add(crate::controls::Number::new(&mut size[1]).range(1..=30000).unit(" px"));
             auto.add("dialog.solid.height", r.rect, "Height");
             ui.end_row();
             if lock && ow > 0 && oh > 0 {

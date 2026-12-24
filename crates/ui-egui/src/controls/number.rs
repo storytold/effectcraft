@@ -1,0 +1,119 @@
+//! Scrubbable fields share the editor's arithmetic input language.
+use craft_behavior::{NumberCodec, Reader};
+use craft_ui::{
+    contract::{Bind, Props, Show, Sizing},
+    text::{NumberField, NumberFit},
+};
+use std::ops::RangeInclusive;
+
+pub trait Scalar: Copy + PartialEq {
+    fn number(self) -> f64;
+    fn from_number(n: f64) -> Self;
+    const WHOLE: bool;
+}
+impl Scalar for f64 {
+    fn number(self) -> f64 {
+        self
+    }
+    fn from_number(n: f64) -> Self {
+        n
+    }
+    const WHOLE: bool = false;
+}
+impl Scalar for f32 {
+    fn number(self) -> f64 {
+        f64::from(self)
+    }
+    fn from_number(n: f64) -> Self {
+        n as f32
+    }
+    const WHOLE: bool = false;
+}
+macro_rules! whole {
+    ($($t:ty),+) => {
+        $(impl Scalar for $t {
+            fn number(self) -> f64 { self as f64 }
+            fn from_number(n: f64) -> Self { n.round() as Self }
+            const WHOLE: bool = true;
+        })+
+    };
+}
+whole!(u8, i32, u32, i64);
+pub struct Number<'a, T> {
+    value: &'a mut T,
+    step: f64,
+    range: Option<RangeInclusive<f64>>,
+    unit: &'a str,
+    places: Option<usize>,
+    commit: bool,
+}
+impl<'a, T: Scalar> Number<'a, T> {
+    pub fn new(value: &'a mut T) -> Self {
+        Self { value, step: 1., range: None, unit: "", places: None, commit: false }
+    }
+    pub fn step(mut self, step: impl Into<f64>) -> Self {
+        self.step = step.into();
+        self
+    }
+    pub fn range<V: Scalar>(mut self, bounds: RangeInclusive<V>) -> Self {
+        self.range = Some(bounds.start().number()..=bounds.end().number());
+        self
+    }
+    pub fn unit(mut self, suffix: &'a str) -> Self {
+        self.unit = suffix.trim();
+        self
+    }
+    pub fn precision(mut self, places: usize) -> Self {
+        self.places = Some(places);
+        self
+    }
+    pub fn on_commit(mut self) -> Self {
+        self.commit = true;
+        self
+    }
+}
+impl<T: Scalar> egui::Widget for Number<'_, T> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let current = *self.value;
+        // NumberField owns the draft. Only write a real edit back to the
+        // project, preserving whole values even when a field is only measured.
+        let mut shown = Some(current.number());
+        let digits = if T::WHOLE { 0 } else { self.places.unwrap_or_else(|| craft_behavior::decimals_for_step(self.step) + 2) };
+        let codec = NumberCodec::new(Reader::new(), digits)
+            .at_least(craft_behavior::decimals_for_step(self.step).min(digits))
+            .parse_with(|s| crate::num_math::calc(s, None));
+        let mut field = NumberField::new(self.unit.to_owned(), Bind::bound(&mut shown))
+            .codec(codec)
+            .sizing(Sizing::Content)
+            .fit(NumberFit::Value)
+            .step(self.step)
+            .scrub_step(self.step)
+            .max_decimals(digits)
+            .commit_typed(self.commit)
+            .whole_only(T::WHOLE)
+            .select_on_focus();
+        if let Some(bounds) = self.range {
+            field = field.range(bounds);
+        }
+        if !self.unit.is_empty() {
+            field = field.unit(self.unit.to_owned());
+        }
+        if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
+            let size = field.measure_in(ui, craft_behavior::Proposal::Ideal);
+            return ui.allocate_response(size, egui::Sense::hover());
+        }
+        let mut response = field.show(ui).edit.response;
+        if let Some(n) = shown
+            && n.is_finite()
+            && n != current.number()
+        {
+            *self.value = T::from_number(n);
+            if *self.value != current {
+                response.mark_changed();
+            }
+        }
+        crate::pointer_wrap::track(&response);
+        crate::pointer_wrap::track_typing(&response);
+        response
+    }
+}

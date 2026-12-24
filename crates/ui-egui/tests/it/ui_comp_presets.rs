@@ -275,3 +275,41 @@ fn comp_tabs_and_aspect_lock_paint_inside_their_targets() {
     key(&mut h, Key::Escape);
     assert_eq!(h.state().dialog, None);
 }
+
+/// Width is a whole-number Craft field. It still accepts the editor's
+/// arithmetic syntax and enters the result as a single change.
+#[test]
+fn composition_width_accepts_typed_arithmetic() {
+    let mut h = harness();
+    open_settings(&mut h);
+    click(&mut h, "dialog.comp.width");
+    h.input_mut().events.push(Event::Text("1920/2".into()));
+    h.run_steps(2);
+    key(&mut h, Key::Enter);
+    if h.state().dialog == Some(Dialog::CompSettings) {
+        click(&mut h, "dialog.comp.ok");
+    }
+    assert_eq!(h.state().session.active_comp().unwrap().width, 960);
+}
+
+/// The tab sizing pass must not consume a button press, close the popup it
+/// just opened, or intercept the selection intended for a visible row.
+#[test]
+fn composition_pickers_open_and_change_the_visible_draft() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness();
+    open_settings(&mut h);
+    for (field, option) in [("preset", "NTSC DV"), ("pixelAspect", "D1/DV PAL (1.09)"), ("frameRates", "12.5")] {
+        click(&mut h, &format!("dialog.comp.{field}"));
+        let item = h.query_by_label(option).unwrap_or_else(|| panic!("missing {option} in {field}")).rect();
+        assert!(item.is_positive(), "{option} has an onscreen target");
+        super::ui_menus::click_at(&mut h, item.center());
+        h.run_steps(2);
+        let draft = &h.state().dialog_state().comp;
+        match field {
+            "preset" => assert_eq!((draft.width, draft.height), (720, 480)),
+            "pixelAspect" => assert!((draft.pixel_aspect - 1.094).abs() < 1e-6),
+            _ => assert_eq!(draft.fps, 12.5),
+        }
+    }
+}
