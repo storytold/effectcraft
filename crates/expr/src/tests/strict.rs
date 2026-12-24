@@ -9,13 +9,13 @@ use effectcraft_render::{FootageSource, Image, LayerCache, StrictFailure};
 
 use super::*;
 
-/// A movie whose file is damaged while the flag is set: it gives no picture then, else a white one.
+/// Movies with white pictures. "clip.mov" is damaged while the flag is set, and gives none then.
 #[derive(Default)]
 struct Movie(AtomicBool);
 
 impl FootageSource for Movie {
     fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
-        (!self.0.load(Ordering::Relaxed)).then(|| Arc::new(Image::filled(f.width, f.height, [1.0; 4])))
+        (f.path != "clip.mov" || !self.0.load(Ordering::Relaxed)).then(|| Arc::new(Image::filled(f.width, f.height, [1.0; 4])))
     }
 }
 
@@ -278,5 +278,34 @@ fn a_strict_render_blurs_moving_text_by_its_own_samples() {
         assert!(frame(&p, main, None, strict) != whole);
         let after = frame_from(&p, main, false, None, Some(&StrictFailure::default()));
         assert!(after == whole, "after a render that was strict: {}", strict.is_some());
+    }
+}
+
+/// An instance of a template can show another movie in place of the template's own. Its expressions
+/// sample that one, so it needs no other, whatever other instances sampled before.
+#[test]
+fn a_strict_render_samples_the_movie_its_instance_shows() {
+    let (mut p, main) = movie_project();
+    let LayerSource::Footage { item } = p.comp(main).unwrap().layers[1].source else { panic!() };
+    let ItemKind::Footage(mut other) = p.item(item).unwrap().kind.clone() else { panic!() };
+    other.path = "other.mov".into();
+    let other = p.add_item("other.mov", Label::Aqua, None, ItemKind::Footage(other));
+    let comp = p.comp(main).unwrap();
+    let shown = [effectcraft_render::MediaOverride::new(comp.layers[1].id, other)];
+    let movie = Movie(AtomicBool::new(true));
+    let job = StrictFailure::default();
+    for replaced in [false, true, false] {
+        let failure = job.apart();
+        let ctx = EvalCtx {
+            expr: Some(&Expressions),
+            footage: Some(&movie),
+            media_overrides: if replaced { &shown } else { &[] },
+            vector_failure: Some(&failure),
+            ..EvalCtx::new(&p, main, comp, Tick::ZERO)
+        };
+        let layer = &comp.layers[0];
+        let alpha = crate::evaluate(&Expressions, &ctx, layer, layer.props.prop(OPA).unwrap(), &Value::Scalar(0.0), &alpha_of("Movie")).unwrap();
+        assert_eq!(alpha.as_f64(), if replaced { 100.0 } else { 0.0 });
+        assert_eq!(failure.get().is_none(), replaced, "{failure:?}");
     }
 }

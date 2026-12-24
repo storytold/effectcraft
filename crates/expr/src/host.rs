@@ -622,7 +622,8 @@ impl<'a> Resolver<'a> {
             Req::Sample { comp, layer, x, y, rx, ry, post, t } => {
                 let l = self.layer(*comp, *layer)?;
                 let f = |b: &Secs| f64::from_bits(*b);
-                Resp::nums(crate::sample::sample_image(self.ctx, ItemId(*comp), l, [f(x), f(y)], [f(rx), f(ry)], *post, f(t))?.map(|v| v as f64))
+                let ctx = self.ctx_at(*comp, f(t))?;
+                Resp::nums(crate::sample::sample_image(ctx, l, [f(x), f(y)], [f(rx), f(ry)], *post)?.map(|v| v as f64))
             }
             Req::Markers { comp, layer } => {
                 let marks: Vec<(f64, &effectcraft_project::Marker)> = match layer {

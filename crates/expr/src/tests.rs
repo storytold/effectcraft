@@ -2085,8 +2085,8 @@ fn sample_image_maps_shape_points_into_composition_effect_pixels() {
         let comp = f.p.comp(f.cid).unwrap();
         let layer = comp.layer(f.shape).unwrap();
         let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
-        let post = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap();
-        let source = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], false, 0.0).unwrap();
+        let post = crate::sample::sample_image(ctx, layer, [0.0; 2], [0.5; 2], true).unwrap();
+        let source = crate::sample::sample_image(ctx, layer, [0.0; 2], [0.5; 2], false).unwrap();
         assert!(source[0] > 0.99 && source[1] < 0.01 && source[3] > 0.99, "bare shape source {source:?}");
         assert!(post[3] > 0.99);
         samples.push(post[0]);
@@ -2101,7 +2101,7 @@ fn sample_image_maps_shape_points_into_composition_effect_pixels() {
         let comp = f.p.comp(f.cid).unwrap();
         let layer = comp.layer(f.shape).unwrap();
         let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
-        parented.push(crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap()[0]);
+        parented.push(crate::sample::sample_image(ctx, layer, [0.0; 2], [0.5; 2], true).unwrap()[0]);
     }
     assert!(parented[1] > parented[0] + 0.2, "moving a parent invalidates the sampled pixels: {parented:?}");
 }
@@ -2118,7 +2118,7 @@ fn sample_image_invalidates_shape_pixels_when_composition_pixel_aspect_changes()
     layer.props.prop_mut(POS).unwrap().value = Value::Vec3([160.0, 50.0, 0.0]);
     let sample = |f: &Fx| {
         let comp = f.p.comp(f.cid).unwrap();
-        crate::sample::sample_image(EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), f.cid, comp.layer(f.shape).unwrap(), [20.0, 0.0], [0.5; 2], true, 0.0).unwrap()
+        crate::sample::sample_image(EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), comp.layer(f.shape).unwrap(), [20.0, 0.0], [0.5; 2], true).unwrap()
     };
     let square = sample(&f);
     assert_eq!(sample(&f), square, "an unchanged composition keeps its sampled result");
@@ -2157,7 +2157,7 @@ fn sample_image_notes_the_files_it_reads() {
     for pass in ["rendered", "cached"] {
         let log = ReadLog::new();
         let ctx = EvalCtx { footage: Some(&Clip), reads: Some(&log), ..EvalCtx::new(&p, cid, c, Tick::ZERO) };
-        let px = crate::sample::sample_image(ctx, cid, &layer, [4.0, 4.0], [0.5, 0.5], false, 0.0).unwrap();
+        let px = crate::sample::sample_image(ctx, &layer, [4.0, 4.0], [0.5, 0.5], false).unwrap();
         assert!((px[0] - 0.5).abs() < 1e-3 && px[3] > 0.99, "{pass}: {px:?}");
         let files = log.into_files();
         assert_eq!(files.files().iter().map(|f| &*f.path).collect::<Vec<_>>(), ["/clip.png"], "{pass}");
@@ -2807,7 +2807,7 @@ fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
     let layer = &comp.layers[0];
     let ctx = EvalCtx::new(&p, cid, comp, Tick::ZERO);
     for post in [false, true] {
-        let pixel = crate::sample::sample_image(ctx, cid, layer, [0.0, 0.0], [0.5, 0.5], post, 0.0).unwrap();
+        let pixel = crate::sample::sample_image(ctx, layer, [0.0, 0.0], [0.5, 0.5], post).unwrap();
         assert!(pixel[0] > 0.99 && pixel[3] > 0.99, "postEffect={post}: {pixel:?}");
     }
 }
