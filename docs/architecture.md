@@ -787,7 +787,8 @@ active before, with its selection and open text editor. So a command needs no co
 The few that stay in the active comp are listed beside that rule (`IN_ACTIVE_COMP` in
 `crates/engine/src/session/dispatch.rs`). Three kinds of command do more: one that opens or closes a comp
 starts from the one a person sees (`Session::end_visits`), one that needs an open text editor is refused
-elsewhere, and a background job goes to its comp again for its result (`Session::in_comp`).
+elsewhere, and a background job goes to its comp again for its result, if that comp is still in the
+project (`Session::in_job_comp`).
 
 Settings (`engine::prefs`), keyboard shortcut presets (`engine::shortcuts`) and auto-save /
 crash recovery (`engine::autosave`) live in the engine too; they persist through a
