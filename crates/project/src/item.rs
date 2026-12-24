@@ -129,6 +129,7 @@ impl Default for Project {
             render_templates: Default::default(),
             render_prefs: Default::default(),
             instance_ids: Default::default(),
+            comp_ids: Default::default(),
         }
     }
 }

@@ -186,6 +186,10 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
     }
 
+    fn note_object_matte_mismatch(&self) {
+        self.r.note_object_matte_mismatch();
+    }
+
     fn original(&self) -> Option<&Buf> {
         self.original
     }

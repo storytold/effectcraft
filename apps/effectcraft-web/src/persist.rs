@@ -293,7 +293,7 @@ pub fn restore(s: &mut Session) -> bool {
     };
     s.replace_project(p, meta.path.clone());
     if let Some(st) = meta.state.and_then(|v| serde_json::from_value(v).ok()) {
-        s.state = st;
+        s.restore_editor_state(st);
     }
     if meta.dirty {
         // Unsaved changes stay unsaved.

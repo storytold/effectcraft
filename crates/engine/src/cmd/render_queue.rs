@@ -907,7 +907,7 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "framesDone": p.done,
             "framesTotal": p.total,
             "percent": p.frame_fraction() * 100.0,
-            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then(|| p.done as f64 / p.output_elapsed),
+            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then_some(p.done as f64 / p.output_elapsed),
             "elapsed": p.elapsed,
             "itemElapsed": p.item_elapsed,
             "remaining": p.remaining,
@@ -1046,6 +1046,7 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
 
         caches: None,
         renderer: None,
+        object_matte_warning: None,
         gpu_frames: s.prefs.memory.gpu_frames(),
         cache_budget: Some(s.export_cache_budget()),
     };
