@@ -243,6 +243,8 @@ impl CleanupDir {
 /// closes, if it is empty then. The removal belongs to the handle: it follows the
 /// directory through a rename and never touches another one that takes its name.
 /// This has to be asked for here, as `ReOpenFile` refuses every directory (#5362).
+/// The trailing separator makes Windows refuse a file that has taken the name:
+/// once a file is open with this flag, nothing can stop its removal.
 #[cfg(windows)]
 fn open_delete_on_close(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -252,16 +254,20 @@ fn open_delete_on_close(path: &Path) -> io::Result<File> {
         .access_mode((AccessMode::DELETE | AccessMode::FILE_READ_ATTRIBUTES).bits())
         .share_mode((ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE | ShareMode::FILE_SHARE_DELETE).bits())
         .custom_flags((Flags::FILE_FLAG_BACKUP_SEMANTICS | Flags::FILE_FLAG_OPEN_REPARSE_POINT | Flags::FILE_FLAG_DELETE_ON_CLOSE).bits())
-        .open(path)
+        .open(path.join(""))
 }
 
 impl Drop for CleanupDir {
     fn drop(&mut self) {
         #[cfg(unix)]
         let result = self.retire(|| {}, || {});
-        // Closing `identity` removes the directory if it is empty.
+        // Closing `identity` removes the directory if it is empty, also after a
+        // rename, so a name that is gone is not a failure.
         #[cfg(windows)]
-        let result = self.verify().and(self.kept.take().map_or(Ok(()), Err));
+        let result = match self.kept.take() {
+            Some(e) => Err(e),
+            None => self.verify().or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+        };
         #[cfg(any(unix, windows))]
         if let Err(e) = result {
             log::warn!("Could not retire {}: {e}", self.path.display());
@@ -1980,6 +1986,16 @@ mod cleanup_tests {
         drop(reservation);
         assert!(!original.exists());
         assert_eq!(name.is_dir(), swapped);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_the_place_of_the_cleanup_directory_is_not_removed_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reservation");
+        fs::write(&path, b"someone else's").unwrap();
+        assert!(open_delete_on_close(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"someone else's");
     }
 
     #[test]
