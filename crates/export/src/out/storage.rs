@@ -544,7 +544,7 @@ impl Drop for OwnFile {
         if let Some(contents) = self.contents.take()
             && let Err(e) = contents.set_len(0)
         {
-            log::warn!("Could not empty {}: {e}", self.path.display());
+            log::warn!("Could not empty a recovery file: {e}; {}", location(&contents, &self.path, "path: ", "the file"));
         }
     }
 }
