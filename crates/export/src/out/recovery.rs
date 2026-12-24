@@ -68,13 +68,16 @@ pub(super) struct Journal {
 impl Journal {
     /// Also returns the open recovery file. `output` is the job's, `path` the first file it replaces.
     pub fn create(output: &str, path: &str, allows_write: Option<AllowsWrite<'_>>) -> io::Result<(Self, File)> {
-        // Not the folder of just this frame, as the next render may start at another one.
-        let folder = if sequence_frame(output, path).is_some() { unnumbered(output) } else { parent(Path::new(path)).to_owned() };
+        // Around numbered folders, as the next render may start at another one. Only if no file can
+        // be made there in the frame's own folder: that is not found again, but the job can go on.
+        let around = sequence_frame(output, path).map(|_| unnumbered(output));
         let mut result = Err(io::Error::other("no folder for a recovery file"));
-        for place in places(&folder, allows_write)? {
-            result = Self::create_in(&place, output);
-            if result.is_ok() {
-                break;
+        for folder in around.into_iter().chain([parent(Path::new(path)).to_owned()]) {
+            for place in places(&folder, allows_write)? {
+                result = Self::create_in(&place, output);
+                if result.is_ok() {
+                    return result;
+                }
             }
         }
         result
@@ -502,6 +505,21 @@ mod tests {
         // The list of a render on another computer.
         let _running = with_original(&output, &output, None);
         settle_locking(&output, &[], None, None, |_| Err(fs::TryLockError::Error(io::ErrorKind::PermissionDenied.into()))).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numbered_folders_can_be_in_one_that_takes_no_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, out, _) = folder();
+        let output = out.join("shot_[##]").join("a.png").to_str().unwrap().to_owned();
+        let frame = output.replace("[##]", "07");
+        fs::create_dir(parent(Path::new(&frame))).unwrap();
+        let mode = |mode| [&out, dir.path()].map(|folder| fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap());
+        mode(0o500);
+        let result = Journal::create(&output, &frame, None);
+        mode(0o700);
+        result.map(drop).unwrap();
     }
 
     #[cfg(unix)]
