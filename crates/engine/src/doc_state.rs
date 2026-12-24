@@ -253,8 +253,8 @@ impl EditorState {
         out
     }
 
-    /// Make comp `cid` the active one with its selection live, until [`Self::switch_selection`]
-    /// goes back to the comp that was active.
+    /// Make comp `cid` the active one with its selection live: the one kept for it, or the live one
+    /// if that has layers of `cid` already.
     pub(crate) fn enter_selection_of(&mut self, project: &Project, cid: ItemId) {
         if self.live_selection_is_of(project, cid) {
             self.active_comp = Some(cid);

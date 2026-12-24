@@ -234,7 +234,7 @@ impl Session {
         if self.project.comp(id).is_none() || self.state.active_comp == Some(id) {
             return;
         }
-        self.state.switch_selection(Some(id));
+        self.state.enter_selection_of(&self.project, id);
         // A command can remove what is selected in a comp while another one is active.
         self.sanitize_live_selection();
         self.state.current_track = None;

@@ -249,6 +249,16 @@ fn opening_a_composition_does_not_select_what_was_removed_from_it() {
     assert_eq!(live(&s).layers, []);
 }
 
+#[test]
+fn opening_a_composition_selects_what_was_selected_in_it_meanwhile() {
+    let Fixture { mut s, main, other, .. } = fixture();
+    let b = run(&mut s, "layer.select", json!({"comp": "Main", "layers": ["B"]}))[0].as_u64().map(LayerId).unwrap();
+    s.open_comp(main);
+    assert_eq!(live(&s), CompSelection { layers: vec![b], ..Default::default() });
+    s.open_comp(other);
+    assert_eq!(live(&s), CompSelection::default());
+}
+
 /// Clear acts in the composition it names, and a person goes on where they were in the active one.
 #[test]
 fn clearing_in_a_named_composition_leaves_the_active_one_as_it_was() {
