@@ -142,7 +142,8 @@ compiled twice) and its own memory (`crates/engine/src/offload.rs`, `src/worker.
    `track`, `maskTrack`, `rotoFreeze`, `rotoPropagate` with the target and analysis parameters;
    `contentFill` with its plan).
 2. `js/host.js` takes an idle worker from its pool (or starts one), sends it the footage bytes it
-   doesn't have yet, then the request.
+   doesn't have yet, then the request. A worker that still holds a file of the job which the page
+   no longer has is replaced by a new one.
 3. The worker runs the job on a plain engine session and posts `WorkerReply`s: render progress
    (at most every 100 ms), item started/finished, rendered files (transferred), analysis
    progress, the analysed property group, `failed`, `done`; then `{type: "stats"}` with the
@@ -488,7 +489,8 @@ node apps/effectcraft-web/tests/smoke.mjs --url http://127.0.0.1:8765/ --out tar
 
 `apps/effectcraft-web/tests/workers.mjs` checks the job-worker plumbing (`js/host.js`,
 `web/worker.js`) under Node with a fake `Worker`, without a build: a replaced file is sent to a
-reused worker again even at the same size, a worker that fails to start fails its job and is
+reused worker again even at the same size, a worker that holds a file the page no longer has is
+not reused for a job that names it, a worker that fails to start fails its job and is
 terminated, and a `new Worker` that throws (a sandboxed iframe) fails the job and reports the
 frame worker dead instead of stopping startup (`node apps/effectcraft-web/tests/workers.mjs`).
 

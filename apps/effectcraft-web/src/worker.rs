@@ -70,9 +70,11 @@ impl Offload for WorkerOffload {
         let files = js_sys::Array::new();
         for p in &req.files {
             // The page pool's accepted bytes, the ones preflight checked (not a deferred replacement).
-            if let Some((d, version)) = crate::files::get_for_worker(p) {
-                files.push(&js_sys::Array::of3(&JsValue::from_str(p), &js_sys::Uint8Array::from(&d[..]), &JsValue::from_f64(version as f64)));
-            }
+            let (bytes, version) = match crate::files::get_for_worker(p) {
+                Some((d, version)) => (js_sys::Uint8Array::from(&d[..]).into(), JsValue::from_f64(version as f64)),
+                None => (JsValue::NULL, JsValue::NULL),
+            };
+            files.push(&js_sys::Array::of3(&JsValue::from_str(p), &bytes, &version));
         }
         let json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         // The worker has no access to the page's pending downloads. A refusal
