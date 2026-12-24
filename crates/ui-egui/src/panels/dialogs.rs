@@ -699,8 +699,9 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     modal_placed(ctx, "Solid Settings", vec2(480.0, if editing.is_some() { 430.0 } else { 390.0 }), t, place, |ui| {
         ui.horizontal(|ui| {
             ui.caption(tr("Name:"));
-            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(320.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &name);
+            let (r, submitted, escaped) = crate::controls::Input::new(&mut name).desired_width(320.0).name(ui);
+            ok |= submitted;
+            close |= escaped;
             auto.add("dialog.solid.name", r.rect, "Name");
         });
         ui.add_space(8.0);
@@ -782,10 +783,10 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             auto.add("dialog.solid.ok", r.rect, "OK");
-            ok = r.clicked();
+            ok |= r.clicked();
             let r = ui.action(tr("Cancel"));
             auto.add("dialog.solid.cancel", r.rect, "Cancel");
-            close = r.clicked();
+            close |= r.clicked();
             if live {
                 super::live_preview::checkbox(ui, auto, &mut preview, "dialog.solid.preview");
             }
@@ -1229,15 +1230,14 @@ mod tests {
     #[test]
     fn a_dialog_opens_with_its_name_field_focused_and_selected() {
         let (mut app, ctx) = app();
-        let selected = |ctx: &egui::Context| {
-            let id = ctx.memory(|m| m.focused())?;
-            egui::TextEdit::load_state(ctx, id)?.cursor.char_range().map(|r| r.as_sorted_char_range()).map(|r| r.start.0..r.end.0)
-        };
+        crate::framework::install_headless(&ctx);
         open_new_comp(&mut app);
         let name = app.dialog_state.comp.name.clone();
         frame(&mut app, &ctx);
         frame(&mut app, &ctx);
-        assert_eq!(selected(&ctx), Some(0..name.chars().count()), "typing replaces “{name}”");
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        frame_with(&mut app, &ctx, vec![egui::Event::Text("Orbit".into())]);
+        assert_eq!(app.dialog_state.comp.name, "Orbit", "typing replaces “{name}”");
         // Afterwards the focus is the user's: it is not taken back.
         ctx.memory_mut(|m| m.stop_text_input());
         frame(&mut app, &ctx);
@@ -1249,7 +1249,9 @@ mod tests {
         open_new_solid(&mut app).unwrap();
         frame(&mut app, &ctx);
         frame(&mut app, &ctx);
-        assert_eq!(selected(&ctx), Some(0..app.dialog_state.solid_name.chars().count()));
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        frame_with(&mut app, &ctx, vec![egui::Event::Text("Matte".into())]);
+        assert_eq!(app.dialog_state.solid_name, "Matte");
     }
 
     /// One frame of Composition Settings (or New Composition) with Enter pressed: OK.

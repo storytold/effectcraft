@@ -98,11 +98,14 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
         if !self.unit.is_empty() {
             field = field.unit(self.unit.to_owned());
         }
+        // Keep a usable scrub target even for one digit. Reserve the same
+        // rectangle in the layout pass so adjacent labels stay in place.
+        let size = field.measure_in(ui, craft_behavior::Proposal::Ideal).max(ui.spacing().interact_size);
         if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
-            let size = field.measure_in(ui, craft_behavior::Proposal::Ideal);
             return ui.allocate_response(size, egui::Sense::hover());
         }
-        let mut response = field.show(ui).edit.response;
+        let (id, rect) = ui.allocate_space(size);
+        let mut response = field.id(id).show_at(ui, rect).edit.response;
         if let Some(n) = shown
             && n.is_finite()
             && n != current.number()

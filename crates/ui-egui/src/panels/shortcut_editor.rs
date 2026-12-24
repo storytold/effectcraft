@@ -284,9 +284,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 run.push(("shortcuts.preset".into(), json!({"op": "duplicate", "from": active, "name": format!("{active} copy")})));
             }
             if let Some(name) = &mut st.rename {
-                let r = ui.add(egui::TextEdit::singleline(name).desired_width(140.0));
+                let (r, submitted) = crate::controls::Input::new(name).desired_width(140.0).edit(ui);
                 app.auto.add("shortcuts.renameField", r.rect, "New name");
-                if ui.action(tr("Rename")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                if ui.action(tr("Rename")).clicked() || submitted {
                     run.push(("shortcuts.preset".into(), json!({"op": "rename", "name": active, "newName": name})));
                     st.rename = None;
                 }

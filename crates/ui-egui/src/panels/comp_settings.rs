@@ -201,12 +201,6 @@ fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, r
     r
 }
 
-/// The temp-data id of the one-shot flag that makes the Save Preset name field take focus when
-/// it is next drawn.
-fn name_focus_id() -> egui::Id {
-    egui::Id::unique("comp-preset-name-focus")
-}
-
 /// Save Preset's Choose Name prompt (drawn in its own modal over the dialog while
 /// `d.preset_name` is `Some`): OK or Enter saves the draft's frame size, pixel aspect and frame
 /// rate under the name, replacing a saved preset with that name; Cancel or Escape closes it.
@@ -220,10 +214,10 @@ pub fn choose_name(
 ) {
     let Some(mut name) = d.preset_name.take() else { return };
     let mut keep = true;
-    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(ui.available_width()));
+    let (r, submitted, escaped) = crate::controls::Input::new(&mut name).desired_width(ui.available_width()).name(ui);
     auto.add("dialog.comp.presetName", r.rect, "Preset Name");
-    if ui.data_mut(|m| m.remove_temp::<bool>(name_focus_id())).unwrap_or(false) {
-        r.request_focus();
+    if escaped {
+        return;
     }
     let trimmed = name.trim();
     let builtin = PRESETS.iter().any(|p| p.0 == trimmed);
@@ -239,7 +233,7 @@ pub fn choose_name(
     ui.add_space(4.0);
     ui.caption(egui::RichText::new(note).color(Color32::GRAY));
     ui.add_space(8.0);
-    let mut save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut save = submitted;
     let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let b = ui.add_enabled(ok, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
@@ -311,7 +305,6 @@ fn tab_body(
                     auto.add("dialog.comp.presetSave", save_r, "Save Preset");
                     if save.clicked() {
                         d.preset_name = Some(own.map(|q| q.name.clone()).unwrap_or_default());
-                        ui.data_mut(|m| m.insert_temp(name_focus_id(), true));
                     }
                     if let Some(q) = own {
                         let (del_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
@@ -533,8 +526,12 @@ pub fn show(
     auto.add("dialog.comp.view", ui.clip_rect(), "Composition Settings");
     let name_row = ui.horizontal(|ui| {
         ui.caption(tr("Composition Name:"));
-        let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(300.0));
-        crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+        let (r, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(300.0).name(ui);
+        if escaped {
+            out = Some(serde_json::Value::Null);
+        } else if submitted {
+            out = Some(params(d));
+        }
         auto.add("dialog.comp.name", r.rect, "Composition Name");
     });
     ui.add_space(8.0);

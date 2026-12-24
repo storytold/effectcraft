@@ -149,6 +149,7 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
         })
         .collect();
     let (id, rect) = ui.allocate_space(galley.size());
+    let rect = ui.layout().align_size_within_rect(galley.size(), rect);
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
     let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
     // A label exposes its text as the value. Reserve the accessible name
@@ -403,6 +404,7 @@ impl Picker {
         let button = Button::new(value.clone())
             .id(id)
             .frame(craft_ui::buttons::ButtonFrame::Dropdown)
+            .tight()
             .align(craft_ui::primitives::HAlign::Start)
             .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
             .popup(craft_ui::contract::PopupKind::Listbox)
@@ -458,14 +460,32 @@ impl<'a> Input<'a> {
         self.field = self.field.label(text.clone()).placeholder(text);
         self
     }
-}
-impl Widget for Input<'_> {
-    fn ui(self, ui: &mut Ui) -> Response {
+    /// Select the initial name just once when opening the dialog. Keep the
+    /// user's caret and selection after a return to the field by mouse or Tab.
+    pub fn name(self, ui: &mut Ui) -> (Response, bool, bool) {
+        self.show(ui, true)
+    }
+    pub fn edit(self, ui: &mut Ui) -> (Response, bool) {
+        let (r, submitted, _) = self.show(ui, false);
+        (r, submitted)
+    }
+    fn show(self, ui: &mut Ui, name: bool) -> (Response, bool, bool) {
         use craft_ui::runtime::focus;
         let width = self.width.unwrap_or(ui.spacing().text_edit_width).min(ui.available_width()).max(ui.spacing().interact_size.x);
         let (id, rect) = ui.allocate_space(egui::vec2(width, ui.spacing().interact_size.y));
-        let field = self.field;
-        let edit = field.id(id).show_at(ui, rect);
+        let first = name && ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx()) && {
+            let key = id.with("last-drawn");
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| {
+                let previous = d.get_temp::<u64>(key);
+                d.insert_temp(key, pass);
+                previous.is_none_or(|p| p.saturating_add(1) < pass)
+            })
+        };
+        let edit = self.field.select_all(first).id(id).show_at(ui, rect);
+        if first {
+            focus::request(ui.ctx(), focus::FocusTarget::Id(id));
+        }
         let mut response = edit.response;
         if edit.events.landed().is_some() {
             response.mark_changed();
@@ -477,6 +497,14 @@ impl Widget for Input<'_> {
                 }
             });
         }
-        response
+        // An Enter delivered on the first visible pass belongs to the dialog.
+        // Its text stop was not registered yet when the runtime routed the key.
+        let submit = edit.submitted || first && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        (response, submit, edit.escaped)
+    }
+}
+impl Widget for Input<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        self.show(ui, false).0
     }
 }

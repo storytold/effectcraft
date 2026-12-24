@@ -15,6 +15,7 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
     let mut root = RootEnv::new().density(craft_theme::Size::Compact).mode(if t.kind.is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark });
     root.sizes = SIZES.get_or_init(|| Arc::new(AppSizes::parse_or_default(include_bytes!("sizes.json")))).clone();
     root.values.set(craft_ui::buttons::PushButtonLook::Filled);
+    root.values.set(craft_ui::style::DisabledSolidLook::Neutral);
     root.values.set(craft_ui::controls::disclosure::DropdownArrow::Triangle);
     root.values.set(craft_ui::buttons::TextToggleLook::new(craft_ui::buttons::ActiveLook::Solid).flat());
     root.values.set(craft_ui::choice::ChoiceLook::Well);
