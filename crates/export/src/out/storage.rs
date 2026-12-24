@@ -20,7 +20,7 @@ pub(crate) struct Written<'a> {
     replacements: Vec<Replacement>,
     spool: Option<File>,
     #[cfg(not(target_arch = "wasm32"))]
-    journal: Option<OwnName>,
+    journal: Option<OwnFile>,
     #[cfg(unix)]
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
@@ -92,13 +92,12 @@ impl CleanupDir {
     // Never resolve the cleanup directory name again during the move,
     // identity check, restoration or unlink.
     fn take(&self, path: &Path, slot: &str, id: &Identity) -> io::Result<bool> {
-        use rustix::fs::{self as at, AtFlags, CWD};
+        use rustix::fs::{self as at, AtFlags, CWD, Mode, OFlags};
         let dir = &self.handle;
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
         at::renameat_with(CWD, path, dir, slot, at::RenameFlags::NOREPLACE)?;
         #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
         {
-            use rustix::fs::{Mode, OFlags};
             // Other Unix targets lack an exclusive rename. Claim the name
             // inside the owner-only directory before moving over our placeholder.
             let flags = OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY;
@@ -110,7 +109,9 @@ impl CleanupDir {
         }
         let finish = || -> io::Result<bool> {
             // Treat an unreadable identity as a successor and put it back.
-            if id.is_in(dir, slot) {
+            let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::WRONLY;
+            let ours = at::openat(dir, slot, flags, Mode::empty()).is_ok_and(|fd| Identity::capture(&File::from(fd)).is_ok_and(|actual| actual == *id));
+            if ours {
                 at::unlinkat(dir, slot, AtFlags::empty())?;
                 return Ok(true);
             }
@@ -413,13 +414,6 @@ impl Identity {
         Ok(*self == Self::from_meta(&fs::symlink_metadata(path)?))
     }
 
-    /// Whether `name` in the open folder `dir` is this file. False also if that can't be told.
-    fn is_in(&self, dir: &File, name: impl rustix::path::Arg) -> bool {
-        use rustix::fs::{Mode, OFlags, openat};
-        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::WRONLY;
-        openat(dir, name, flags, Mode::empty()).is_ok_and(|fd| Self::capture(&File::from(fd)).is_ok_and(|actual| actual == *self))
-    }
-
     fn open(&self, path: &str) -> io::Result<File> {
         if self.matches(path.as_ref())? {
             let file = open_regular(path)?;
@@ -497,14 +491,9 @@ fn open_regular(path: &str) -> io::Result<File> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn recovery_file(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<(OwnName, File)> {
+fn recovery_file(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("effectcraft-recovery-");
-    let make = |folder: &Path| {
-        let dir = File::open(folder).ok();
-        let (file, path) = builder.tempfile_in(folder)?.into_parts();
-        Ok((OwnName::new(path, &file, dir)?, file))
-    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -516,64 +505,44 @@ fn recovery_file(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Re
         if let Some(base) = folder.parent()
             && allows_write.is_none_or(|allowed| allowed(base))
             && base.metadata().is_ok_and(|m| m.dev() == device)
-            && let Ok(made) = make(base)
+            && let Ok(file) = builder.tempfile_in(base)
         {
-            return Ok(made);
+            return Ok(file);
         }
     }
     #[cfg(not(unix))]
     let _ = allows_write;
-    make(folder)
+    builder.tempfile_in(folder)
 }
 
-/// The name of a file a render made for itself. The file is removed when this is dropped.
+/// A file a job made for itself, removed when this is dropped.
 #[cfg(not(target_arch = "wasm32"))]
-struct OwnName {
+struct OwnFile {
     path: tempfile::TempPath,
-    /// The file's folder, if it could be opened, and which file it is. It is removed there, also
-    /// after the folder moved, and a file that has taken its name is not.
-    #[cfg(unix)]
-    held: Option<(File, Identity)>,
+    /// To empty the file first: its path doesn't lead to it any more once a folder above has moved.
+    contents: Option<File>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl OwnName {
-    /// `folder` is that of `path`, opened before `file` was made in it.
-    fn new(path: tempfile::TempPath, file: &File, folder: Option<File>) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            let mut path = path;
-            let id = Identity::capture(file)?;
-            if let (Some(folder), Some(name)) = (&folder, path.file_name())
-                && !id.is_in(folder, name)
-            {
-                return Err(io::Error::other(format!("{} was moved while a file was made in it", parent(&path).display())));
-            }
-            path.disable_cleanup(folder.is_some());
-            Ok(Self { path, held: folder.map(|folder| (folder, id)) })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (file, folder);
-            Ok(Self { path })
-        }
+impl OwnFile {
+    /// Also returns the open file.
+    fn new(file: tempfile::NamedTempFile) -> io::Result<(Self, File)> {
+        let (file, path) = file.into_parts();
+        Ok((Self { path, contents: Some(file.try_clone()?) }, file))
     }
 
     /// Leaves the file for the person.
     fn keep(&mut self) {
         self.path.disable_cleanup(true);
-        #[cfg(unix)]
-        self.held.take();
+        self.contents = None;
     }
 }
 
-#[cfg(unix)]
-impl Drop for OwnName {
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for OwnFile {
     fn drop(&mut self) {
-        if let (Some((folder, id)), Some(name)) = (&self.held, self.path.file_name())
-            && id.is_in(folder, name)
-        {
-            let _ = rustix::fs::unlinkat(folder, name, rustix::fs::AtFlags::empty());
+        if let Some(contents) = self.contents.take() {
+            let _ = contents.set_len(0);
         }
     }
 }
@@ -759,8 +728,8 @@ impl<'a> Written<'a> {
                 {
                     // Allocate the recovery name before touching any originals. A failed
                     // restore may leave no space to create another copy.
-                    let (name, file) = recovery_file(parent(Path::new(path)), self.allows_write).map_err(export_io)?;
-                    self.journal = Some(name);
+                    let (journal, file) = recovery_file(parent(Path::new(path)), self.allows_write).and_then(OwnFile::new).map_err(export_io)?;
+                    self.journal = Some(journal);
                     Ok(self.spool.insert(file))
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -1667,65 +1636,25 @@ mod tests {
     }
 
     #[test]
-    fn a_recovery_file_is_removed_from_a_folder_that_moved_during_the_render() {
-        for above in [true, false] {
+    fn a_recovery_file_whose_folder_moved_is_left_empty() {
+        for publish in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let (top, moved) = (dir.path().join("top"), dir.path().join("moved"));
-            fs::create_dir_all(top.join("frames")).unwrap();
-            let path = top.join("frames/one");
+            let (frames, moved) = (dir.path().join("frames"), dir.path().join("moved"));
+            fs::create_dir(&frames).unwrap();
+            let path = frames.join("one");
             fs::write(&path, b"prior").unwrap();
-            let allows_write = move |_: &Path| above;
-            let mut files = Written::new(Some(&allows_write));
+            let mut files = Written::new(Some(&|_| false));
             files.frame(path.to_str().unwrap(), true, b"new").unwrap();
-            let folder = if above { &moved } else { &moved.join("frames") };
-            let entries = || fs::read_dir(folder).unwrap().count();
-            fs::rename(&top, &moved).unwrap();
-            assert_eq!(entries(), 2, "the recovery file is in {}", folder.display());
+            fs::rename(&frames, &moved).unwrap();
+            let recovery = || fs::read_dir(&moved).unwrap().map(|e| e.unwrap()).find(|e| e.file_name() != "one").unwrap().metadata().unwrap().len();
+            assert_eq!(recovery(), 3);
+            if publish {
+                files.publish(None).unwrap_err();
+            }
             files.remove();
-            assert_eq!(entries(), 1, "the recovery file stayed in {}", folder.display());
+            assert_eq!(recovery(), 0, "publish: {publish}");
+            assert_eq!(fs::read(moved.join("one")).unwrap(), b"prior");
         }
-    }
-
-    #[test]
-    fn a_file_that_took_the_recovery_files_name_is_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let (frames, moved) = (dir.path().join("frames"), dir.path().join("moved"));
-        fs::create_dir(&frames).unwrap();
-        let (own, _file) = recovery_file(&frames, Some(&|_| false)).unwrap();
-        let (old, name) = (own.path.to_path_buf(), own.path.file_name().unwrap().to_owned());
-        fs::rename(&frames, &moved).unwrap();
-        fs::create_dir(&frames).unwrap();
-        fs::rename(moved.join(&name), moved.join("aside")).unwrap();
-        for path in [&old, &moved.join(&name)] {
-            fs::write(path, b"another").unwrap();
-        }
-        drop(own);
-        assert!(old.exists() && moved.join(&name).exists());
-    }
-
-    #[test]
-    fn a_recovery_file_goes_from_a_folder_that_cannot_be_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().join("top");
-        fs::create_dir_all(top.join("frames")).unwrap();
-        fs::set_permissions(&top, fs::Permissions::from_mode(0o300)).unwrap();
-        let (own, _file) = recovery_file(&top.join("frames"), None).unwrap();
-        let path = own.path.to_path_buf();
-        let made = path.exists();
-        drop(own);
-        let left = path.exists();
-        fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(made && !left);
-    }
-
-    /// Its folder can be replaced while the file is made: it would be looked for in the wrong one.
-    #[test]
-    fn a_recovery_file_has_to_be_in_the_folder_that_was_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let (file, path) = tempfile::NamedTempFile::new_in(dir.path()).unwrap().into_parts();
-        assert!(OwnName::new(path, &file, File::open(elsewhere.path()).ok()).is_err());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
