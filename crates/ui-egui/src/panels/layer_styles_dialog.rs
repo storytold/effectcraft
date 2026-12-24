@@ -119,10 +119,10 @@ fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<V
                     crate::pointer_wrap::track_typing(&r);
                     r
                 }
-                ParamUi::Percent => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("%"))),
-                ParamUi::Angle => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("°"))),
-                ParamUi::Pixels => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.25).suffix(" px"))),
-                _ => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.1))),
+                ParamUi::Percent => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("%")),
+                ParamUi::Angle => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("°")),
+                ParamUi::Pixels => ui.add(crate::controls::Number::new(&mut y).step(0.25).unit(" px")),
+                _ => ui.add(crate::controls::Number::new(&mut y).step(0.1)),
             };
             let changed = r.changed() && y != *x;
             (r, changed.then(|| json!(y)))

@@ -138,8 +138,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     // pointer mid-drag (#2582) or at a typed number's first digit.
                                     let held = egui::Id::unique(("settings-drag", key));
                                     let mut x = ui.data(|d| d.get_temp::<i64>(held)).unwrap_or_else(|| v.as_i64().unwrap_or(0));
-                                    let drag = egui::DragValue::new(&mut x).range(lo..=hi).speed(0.25).update_while_editing(false);
-                                    let r = ui.add(crate::widgets::drag_value(drag));
+                                    let drag = crate::controls::Number::new(&mut x).range(lo..=hi).step(0.25).on_commit();
+                                    let r = ui.add(drag);
                                     if !unit.is_empty() {
                                         ui.caption(RichText::new(tr(unit)).color(t.text_dim));
                                     }
@@ -153,7 +153,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                 }
                                 Kind::Float(lo, hi, unit) => {
                                     let mut x = v.as_f64().unwrap_or(0.0);
-                                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut x).range(lo..=hi).speed(0.1).max_decimals(3)));
+                                    let r = ui.add(crate::controls::Number::new(&mut x).range(lo..=hi).step(0.1).precision(3));
                                     if !unit.is_empty() {
                                         ui.caption(RichText::new(tr(unit)).color(t.text_dim));
                                     }
@@ -165,7 +165,13 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                 Kind::Slider(lo, hi) => {
                                     let mut x = v.as_f64().unwrap_or(0.0);
                                     ui.caption(RichText::new(tr("Darker")).color(t.text_dim));
-                                    let r = ui.add(egui::Slider::new(&mut x, lo..=hi).show_value(false));
+                                    let size = vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
+                                    let (id, rect) = ui.allocate_space(size);
+                                    let r = craft_ui::value_drag::Slider::new(Bind::bound(&mut x), lo..=hi)
+                                        .label(tr("Brightness"))
+                                        .id(id)
+                                        .show_at(ui, rect)
+                                        .response;
                                     ui.caption(RichText::new(tr("Lighter")).color(t.text_dim));
                                     if ui.compact_action(tr("Default")).clicked() {
                                         acts.push(Act::Set(key.into(), json!(0.0)));

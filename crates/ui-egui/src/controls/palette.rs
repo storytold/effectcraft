@@ -18,6 +18,8 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
     root.values.set(craft_ui::controls::disclosure::DropdownArrow::Triangle);
     root.values.set(craft_ui::buttons::TextToggleLook::new(craft_ui::buttons::ActiveLook::Solid).flat());
     root.values.set(craft_ui::choice::ChoiceLook::Well);
+    root.values.set(craft_ui::text::NumberLook::Inline);
+    root.values.set(craft_ui::text::NumberPrecision::Stepped);
     if let Some(mut theme) = craft_theme::builtins().iter().find(|theme| theme.id == ThemeId::suite_default()).cloned()
         && let Ok(id) = ThemeId::parse("effectcraft.interface")
     {

@@ -306,7 +306,7 @@ fn tab_body(
                     });
                     auto.add("dialog.comp.preset", r.response.rect, "Preset");
                     let (save_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
-                    let save = crate::widgets::icon_button(ui, save_r, Icon::Plus, d.preset_name.is_some(), t, egui::Id::unique("comp-preset-save"))
+                    let save = crate::widgets::icon_button(ui, save_r, Icon::Plus, d.preset_name.is_some(), t, ui.make_persistent_id("comp-preset-save"))
                         .on_hover_text(tr("Save Preset…"));
                     auto.add("dialog.comp.presetSave", save_r, "Save Preset");
                     if save.clicked() {
@@ -315,7 +315,7 @@ fn tab_body(
                     }
                     if let Some(q) = own {
                         let (del_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
-                        let del = crate::widgets::icon_button(ui, del_r, Icon::Trash, false, t, egui::Id::unique("comp-preset-delete"))
+                        let del = crate::widgets::icon_button(ui, del_r, Icon::Trash, false, t, ui.make_persistent_id("comp-preset-delete"))
                             .on_hover_text(tr("Delete Preset"));
                         auto.add("dialog.comp.presetDelete", del_r, "Delete Preset");
                         if del.clicked() {
@@ -327,7 +327,7 @@ fn tab_body(
                 ui.caption(tr("Width:"));
                 ui.horizontal(|ui| {
                     let (ow, oh) = (d.width, d.height);
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.width).range(4..=30000).suffix(" px")));
+                    let r = ui.add(crate::controls::Number::new(&mut d.width).range(4..=30000).unit(" px"));
                     auto.add("dialog.comp.width", r.rect, "Width");
                     let lbl = tr_args("Lock Aspect Ratio to {}", &[&(aspect_label(ow as f64, oh as f64))]);
                     let r = crate::widgets::labelled_checkbox(ui, &mut d.lock_aspect, lbl);
@@ -339,7 +339,7 @@ fn tab_body(
                 ui.end_row();
                 ui.caption(tr("Height:"));
                 let (ow, oh) = (d.width, d.height);
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.height).range(4..=30000).suffix(" px")));
+                let r = ui.add(crate::controls::Number::new(&mut d.height).range(4..=30000).unit(" px"));
                 auto.add("dialog.comp.height", r.rect, "Height");
                 if d.lock_aspect && oh != d.height && oh > 0 {
                     d.width = ((d.height as f64) * ow as f64 / oh as f64).round().max(4.0) as u32;
@@ -369,7 +369,7 @@ fn tab_body(
                 ui.caption(tr("Frame Rate:"));
                 ui.horizontal(|ui| {
                     // Any rate can be typed; the list holds the common ones.
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.fps).range(1.0..=999.0).speed(0.01).max_decimals(3)));
+                    let r = ui.add(crate::controls::Number::new(&mut d.fps).range(1.0..=999.0).step(0.01).precision(3));
                     auto.add("dialog.comp.frameRate", r.rect, "Frame Rate");
                     let r = crate::controls::Picker::new("comp-fps").width(18.0).selected_text("").show_ui(ui, |ui| {
                         for f in FRAME_RATES {
@@ -401,7 +401,7 @@ fn tab_body(
                     auto.add("dialog.comp.resolution", r.response.rect, "Resolution");
                     if let Resolution::Custom(n) = d.resolution {
                         let mut n = n;
-                        let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut n).range(2..=40)));
+                        let r = ui.add(crate::controls::Number::new(&mut n).range(2..=40));
                         auto.add("dialog.comp.resolutionFactor", r.rect, "Custom Resolution");
                         d.resolution = Resolution::Custom(n);
                     }
@@ -456,19 +456,19 @@ fn tab_body(
                 ui.caption(egui::RichText::new(tr("Motion Blur")).strong());
                 ui.end_row();
                 ui.caption(tr("Shutter Angle:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.shutter_angle).range(0.0..=720.0).suffix("°")));
+                let r = ui.add(crate::controls::Number::new(&mut d.shutter_angle).range(0.0..=720.0).unit("°"));
                 auto.add("dialog.comp.shutterAngle", r.rect, "Shutter Angle");
                 ui.end_row();
                 ui.caption(tr("Shutter Phase:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.shutter_phase).range(-360.0..=360.0).suffix("°")));
+                let r = ui.add(crate::controls::Number::new(&mut d.shutter_phase).range(-360.0..=360.0).unit("°"));
                 auto.add("dialog.comp.shutterPhase", r.rect, "Shutter Phase");
                 ui.end_row();
                 ui.caption(tr("Samples Per Frame:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.samples).range(2..=64)));
+                let r = ui.add(crate::controls::Number::new(&mut d.samples).range(2..=64));
                 auto.add("dialog.comp.samples", r.rect, "Samples Per Frame");
                 ui.end_row();
                 ui.caption(tr("Adaptive Sample Limit:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.adaptive_limit).range(16..=256)));
+                let r = ui.add(crate::controls::Number::new(&mut d.adaptive_limit).range(16..=256));
                 auto.add("dialog.comp.adaptiveLimit", r.rect, "Adaptive Sample Limit");
                 ui.end_row();
             });
@@ -494,7 +494,12 @@ fn tab_body(
 fn tab_size(ui: &mut egui::Ui, tab: Tab, d: &CompDraft, t: &Tokens, custom: &[CompPreset], top: f32) -> egui::Vec2 {
     let rect = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top), vec2(ui.max_rect().width(), 0.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("comp-tab-measure").invisible());
-    tab_body(&mut child, tab, &mut d.clone(), t, &mut Registry::default(), custom, &mut Vec::new());
+    child.set_clip_rect(egui::Rect::NOTHING);
+    // The invisible layouts must not register live text-edit or scrub targets
+    // over the visible tab's fields.
+    craft_ui::runtime::measure::run(ui.ctx(), || {
+        tab_body(&mut child, tab, &mut d.clone(), t, &mut Registry::default(), custom, &mut Vec::new());
+    });
     vec2(child.min_rect().width(), child.cursor().top() - top)
 }
 

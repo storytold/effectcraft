@@ -345,7 +345,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 regs.push(("importDialog.alphabetical".into(), alpha.rect, "Force alphabetical order".into()));
                 ui.add_space(12.0);
                 let label = ui.caption(tr("Frame rate (fps)"));
-                let rate = egui::DragValue::new(&mut d.frame_rate).range(1.0..=999.0).speed(0.1).max_decimals(3);
+                let rate = crate::controls::Number::new(&mut d.frame_rate).range(1.0..=999.0).step(0.1).precision(3);
                 // Import Folder also reads this rate, even with no files selected.
                 let fps = ui.add(rate).labelled_by(label.id);
                 regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
