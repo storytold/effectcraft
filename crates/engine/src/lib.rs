@@ -361,8 +361,8 @@ pub struct FootageWrap {
 }
 
 impl Session {
-    /// A person can choose a file directly even in a project opened by an
-    /// agent. Inferred companions always go through recovery_services.
+    /// A person can choose a file directly, or render, even in a project opened
+    /// by an agent. Inferred companions always go through recovery_services.
     pub(crate) fn selected_services(&self) -> Arc<dyn Services> {
         if self.agent_footage.is_some() { self.recovery_services() } else { self.services.clone() }
     }

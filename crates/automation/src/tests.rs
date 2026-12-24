@@ -2817,8 +2817,8 @@ impl effectcraft_engine::Exporter for RecoveryWatch {
 
 /// A render that replaces a file keeps its recovery file inside the write roots: in the folder
 /// above the output only where the session may write there. The same goes for a render an agent
-/// starts in the open window, whose folders come with the request and with the project it opened.
-/// (Windows keeps the file beside the output in every case.)
+/// starts in the open window, whose folders come with the request and with the project it opened,
+/// but not for one the person starts there. (Windows keeps the file beside the output in every case.)
 #[cfg(unix)]
 #[test]
 fn a_confined_render_keeps_its_recovery_file_inside_the_write_roots() {
@@ -2835,7 +2835,8 @@ fn a_confined_render_keeps_its_recovery_file_inside_the_write_roots() {
     std::fs::create_dir(&links).unwrap();
     std::os::unix::fs::symlink(&root, &alias).unwrap();
 
-    let roots = |root: &PathBuf| Confinement::new(&[], std::slice::from_ref(root)).unwrap();
+    // (the folder above may be read: that is no leave to write there)
+    let roots = |root: &PathBuf| Confinement::new(std::slice::from_ref(&above), std::slice::from_ref(root)).unwrap();
     let agent = |root: &PathBuf| {
         let confinement = roots(root);
         FootageWrap { source: Arc::new(|footage| footage), recovery: Arc::new(move |inner| Arc::new(ConfinedServices::new(inner, confinement.clone()))) }
@@ -2853,6 +2854,7 @@ fn a_confined_render_keeps_its_recovery_file_inside_the_write_roots() {
     let in_window: Start = &|session| headless(Session { agent_footage: Some(agent(&root)), ..session });
     let in_narrower_project: Start =
         &|session| headless(Session { project_recovery: Some(agent(&root).recovery), agent_footage: Some(agent(&above)), ..session });
+    let person_in_agents_project: Start = &|session| headless(Session { project_recovery: Some(agent(&root).recovery), ..session });
 
     let mut found = vec![];
     let mut expected = vec![];
@@ -2864,6 +2866,7 @@ fn a_confined_render_keeps_its_recovery_file_inside_the_write_roots() {
         ("roots given through a link", through_link, &root, &root),
         ("agent in the window", in_window, &root, &root),
         ("agent in the window, project opened with fewer roots", in_narrower_project, &root, &root),
+        ("person in the window, project opened by an agent", person_in_agents_project, &root, &above),
     ] {
         // (a GIF opens its file before the first frame, so every progress call finds the recovery file)
         let output = output.join("clip.gif");

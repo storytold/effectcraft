@@ -401,7 +401,7 @@ impl Work {
             accel: s.accel.clone(),
             exporter,
             storage: s.storage_quota.clone(),
-            services: s.recovery_services(),
+            services: s.selected_services(),
             items,
             nested_switches: s.prefs.general.switches_affect_nested_comps,
             gpu_frames: s.prefs.memory.gpu_frames(),
