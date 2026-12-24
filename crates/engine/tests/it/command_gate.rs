@@ -104,4 +104,9 @@ fn a_gate_set_while_the_session_has_none_stays() {
     assert!(stays(&|s| assert!(s.execute("comp.new", json!({})).is_err())), "execute");
     assert!(stays(&|s| assert!(s.check_gate("comp.new", &json!({})).is_err())), "check_gate");
     assert!(stays(&|s| s.without_gate(|s| s.command_gate = Some(refuse.clone()))), "without_gate");
+    let set_and_panic = |s: &mut Session| {
+        s.command_gate = Some(refuse.clone());
+        panic!("a job with a bug")
+    };
+    assert!(stays(&|s| assert!(catch_unwind(AssertUnwindSafe(|| s.without_gate(set_and_panic))).is_err())), "after a panic");
 }
