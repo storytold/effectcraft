@@ -18,7 +18,7 @@ use effectcraft_project::{GroupKind, ItemId, ItemKind, LayerId, LayerSource, Par
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, has_comp, item_p, layer_p, selected_leaf_props, str_p, uint_fit, uint_p};
+use super::{CommandSpec, b_p, bad, comp_id, has_comp, item_p, layer_p, merge_p, selected_leaf_props, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// Format id written into template manifests.
@@ -652,7 +652,7 @@ fn set_override(s: &mut Session, p: &Value) -> Result<Value> {
         if !matches!(s.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_video) {
             return Err(bad(C, "replacement media must be footage with video"));
         }
-        s.edit("Replace Media", None, |proj, _| {
+        s.edit("Replace Media", merge_p(p), |proj, _| {
             let pr = super::layer_mut(proj, cid, lid)?.props.find_mut(uid).ok_or_else(|| bad(C, "no such property"))?;
             pr.value = KV::Scalar(item.0 as f64);
             Ok(())

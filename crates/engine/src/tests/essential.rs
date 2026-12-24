@@ -696,6 +696,12 @@ fn a_media_control_takes_only_footage_with_a_picture() {
         assert_eq!(shown(&mut s), replaced, "{key}");
         s.execute("essential.revert", json!({"layer": inst})).unwrap();
         assert_eq!(shown(&mut s), before, "{key}: reverted");
+        // Edits with the same merge key are one step to undo, as on any other control.
+        for item in [&replacement, &default] {
+            s.execute("essential.set", json!({"layer": inst, "control": media, key: item, "merge": "swap"})).unwrap();
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(shown(&mut s), before, "{key}: undone in one step");
     }
 }
 
