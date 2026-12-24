@@ -3,7 +3,7 @@
 //! parameters are reported.
 
 use crate::import::helpers::comp;
-use effectcraft_aep::import::{LossCategory, analyze, supported_effects};
+use effectcraft_aep::import::{LossCategory, supported_effects};
 use effectcraft_keyframe::{Interp, Value};
 use effectcraft_project::{GroupKind, Layer, Project, PropGroup};
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
@@ -72,10 +72,63 @@ fn the_table_names_tint_gradient_ramp_and_exposure() {
     ] {
         assert!(t.contains(&want), "{want:?}");
     }
-    assert_eq!(t.len(), 67);
+    // No count: the table grows with every effect the import maps, and a pinned count failed main whenever two
+    // branches each added one (#4692).
     for (_, id) in t {
         assert!(effectcraft_effects::find(id).is_some(), "{id}");
     }
+}
+
+#[test]
+fn remove_grain_imports_as_a_native_effect_with_its_saved_settings() {
+    use crate::import::fx_inject::{Default, Fx, losses, near, other, popup, run, slider};
+    use effectcraft_aep::ParamKind as K;
+
+    // Populate the parT positions relevant to the regression. The other entries have no values.
+    let mut defs = vec![other(K::NoData, "", Default::None); 56];
+    defs[0] = popup("Viewing Mode", 1, &["Preview", "Noise Samples", "Blending Matte", "Final Output"]);
+    defs[9] = slider(K::FixedSlider, "Noise Reduction", 1.0, (0.0, 100.0));
+    defs[10] = slider(K::IntSlider, "Passes", 3.0, (1.0, 6.0));
+    defs[13] = slider(K::FixedSlider, "Red Noise Reduction", 1.0, (0.0, 100.0));
+    defs[14] = slider(K::FixedSlider, "Green Noise Reduction", 1.0, (0.0, 100.0));
+    defs[15] = slider(K::FixedSlider, "Blue Noise Reduction", 1.0, (0.0, 100.0));
+    defs[19] = slider(K::FixedSlider, "Chroma Suppression", 1.0, (0.0, 10.0));
+    defs[30] = slider(K::FixedSlider, "Amount", 0.0, (0.0, 5.0));
+    defs[32] = slider(K::FixedSlider, "Threshold", 0.0, (0.0, 1.0));
+    defs[37] = slider(K::IntSlider, "Sample Size", 24.0, (16.0, 256.0));
+    defs[55] = popup("Combine Match and Mask Using", 1, &["Multiply", "Screen"]);
+    let fx = Fx {
+        match_name: "VISINF Grain Removal",
+        name: "Remove Grain",
+        defs,
+        values: vec![(1, 2.0), (10, 10.5), (14, 6.0), (15, 8.0), (16, 9.5), (20, 7.5), (31, 1.25), (33, 0.5), (38, 120.0), (56, 2.0)],
+        data: vec![],
+        keys: vec![],
+    };
+
+    let (effect, report) = run(&fx, "ec.noise.removegrain");
+    let effect = effect.expect("native Remove Grain effect");
+    assert_eq!(value(&effect, "viewingMode"), Value::Enum(1));
+    for (id, saved, maximum) in [
+        ("noiseReductionSettings/noiseReduction", 10.5, 100.0),
+        ("noiseReductionSettings/channelNoiseReduction/redNoiseReduction", 6.0, 100.0),
+        ("noiseReductionSettings/channelNoiseReduction/greenNoiseReduction", 8.0, 100.0),
+        ("noiseReductionSettings/channelNoiseReduction/blueNoiseReduction", 9.5, 100.0),
+        ("fineTuning/chromaSuppression", 7.5, 10.0),
+        ("sampling/sampleSize", 120.0, 256.0),
+    ] {
+        near(&effect, id, saved);
+        assert!(
+            matches!(effect.prop(id).unwrap().ui, effectcraft_project::ParamUi::Slider { max, .. } if max >= maximum),
+            "{id} remains editable throughout the imported range"
+        );
+    }
+    near(&effect, "noiseReductionSettings/passes", 3.0);
+    near(&effect, "unsharpMask/amount", 125.0);
+    near(&effect, "unsharpMask/threshold", 127.5);
+    let warnings = losses(&report, LossCategory::Effects, fx.match_name);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Combine Match and Mask Using") && warnings[0].contains("not imported"), "{warnings:?}");
 }
 
 // ---------------------------------------------------------------------------- Tint
@@ -272,14 +325,21 @@ fn exposure_keyframes() {
 
 #[test]
 fn unmapped_effects_stay_reported_by_match_name() {
-    // A dropdown is not in the table (a Layer Control is since 905).
-    {
-        let (name, matchname) = ("077-fx-dropdown-default.aep", "Pseudo/");
-        let report = analyze(&fixture!(name), &|_| false).unwrap();
-        assert_eq!(report.count(LossCategory::Effects), 1, "{name}");
-        assert_eq!(report.imported.effects, 0);
-        assert!(report.losses[0].details[0].contains(matchname), "{:?}", report.losses);
-    }
+    // A third-party effect is not in the table: it is kept as a placeholder and reported by its
+    // match name (a pseudo effect is no loss, #3543).
+    let fx = crate::import::fx_inject::Fx {
+        match_name: "CC Cylinder",
+        name: "CC Cylinder",
+        defs: vec![crate::import::fx_inject::slider(effectcraft_aep::ParamKind::FloatSlider, "Radius", 30.0, (0.0, 100.0))],
+        values: vec![],
+        data: vec![],
+        keys: vec![],
+    };
+    let (_, r) = crate::import::fx_inject::run(&fx, "CC Cylinder");
+    let found = crate::import::fx_inject::losses(&r, LossCategory::Effects, "CC Cylinder");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("CC Cylinder"), "{found:?}");
+    assert_eq!(r.report.imported.placeholder_effects, 1);
 }
 
 #[test]

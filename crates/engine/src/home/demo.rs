@@ -284,7 +284,6 @@ pub fn demo_project() -> Project {
     let (cw, ch) = (1920.0, 1080.0);
     let size = [cw, ch];
 
-    // Lower third precomp.
     let lt = lower_third(&mut p);
     let lt_id = p.add_item("Lower Third", Label::Sandstone, Some(precomps), ItemKind::Comp(lt.into()));
 

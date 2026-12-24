@@ -64,6 +64,7 @@ impl ToolDef {
 
 /// Tools that only read.
 const READ_ONLY: &[&str] = &[
+    "agent_folders",
     "command_list",
     "list_commands",
     "describe_command",
@@ -117,10 +118,15 @@ pub fn run(b: &mut Backend, name: &str, args: &Value) -> Result<Reply> {
         return Err(Error::BadArgs(format!("`{name}` is not available while file access is confined (--automation-read-root/--automation-write-root)")));
     }
     let empty = json!({});
-    (t.run)(b, if args.is_null() { &empty } else { args })
+    let args = if args.is_null() { &empty } else { args };
+    // Plain `mcp`: every call of this tool goes where its first one goes.
+    if let Some(inner) = b.route()? {
+        return (t.run)(&mut crate::backend::lock(&inner), args);
+    }
+    (t.run)(b, args)
 }
 
-// ------------------------------------------------------------------ schema fragments
+// schema fragments
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
@@ -129,7 +135,7 @@ fn comp_s() -> Value {
     json!({"type": ["integer", "string"], "description": "Composition item id or name; omit for the active comp."})
 }
 fn layer_s() -> Value {
-    json!({"type": ["integer", "string"], "description": "Layer id (from get_comp), \"#n\" (1-based index from the top) or layer name."})
+    json!({"type": ["integer", "string"], "description": "Layer id (from get_comp), \"@id\", \"#n\" or layer name. A bare number is an id, else the 1-based place it spells; \"@id\" is that id and nothing else and is refused when no layer has it (use it for an id kept across calls); \"#n\" is a 1-based place from the top."})
 }
 fn path_s() -> Value {
     json!({"type": "string", "description": "Property path from get_layer: match ids joined by `/`, `#n` for the nth child, or `@uid`. E.g. `transform/position`, `transform/opacity`, `transform/scale`, `transform/rotation`, `effects/#1/blurriness`, `masks/#1/feather`, `@57`."})
@@ -150,7 +156,7 @@ fn value_s() -> Value {
     json!({"description": "Number for 1-D properties (50), array for vectors ([960,540]), \"#rrggbb\" or [r,g,b,a] (0-1) for colours, bool for checkboxes, string for text/menus."})
 }
 
-// ------------------------------------------------------------------ helpers
+// helpers
 
 /// Build a params object from the present, non-null entries.
 fn obj(entries: &[(&str, Option<&Value>)]) -> Value {
@@ -165,6 +171,24 @@ fn obj(entries: &[(&str, Option<&Value>)]) -> Value {
 
 fn get<'a>(a: &'a Value, k: &str) -> Option<&'a Value> {
     a.get(k).filter(|v| !v.is_null())
+}
+
+/// A whole-number argument: `2` and `2.0` alike. `None` when it is left out (or `null`); a
+/// fraction, a negative or a non-number is refused, naming the key.
+fn uint_arg(a: &Value, k: &str) -> Result<Option<u64>> {
+    get(a, k)
+        .map(|v| {
+            effectcraft_engine::cmd::whole_u64(v).ok_or_else(|| {
+                Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}{}", effectcraft_engine::cmd::inexact_decimal_hint(v, false)))
+            })
+        })
+        .transpose()
+}
+
+/// [`uint_arg`] for a size stored in 32 bits: a number above `u32::MAX` is refused, not wrapped to
+/// a different size (`4294967296` would read as `0`, which `render_frame` takes as full size).
+fn u32_arg(a: &Value, k: &str) -> Result<Option<u32>> {
+    uint_arg(a, k)?.map(|n| u32::try_from(n).map_err(|_| Error::BadArgs(format!("`{k}` must be a whole number from 0 to {}, not {n}", u32::MAX)))).transpose()
 }
 
 fn need<'a>(a: &'a Value, k: &str) -> Result<&'a Value> {
@@ -185,7 +209,7 @@ fn params_of(v: Option<&Value>) -> Result<Value> {
     }
 }
 
-// ------------------------------------------------------------------ engine tools
+// engine tools
 
 /// `list_commands` tool: the engine command list, minus empty fields; with `compact`, only `id` and `label`.
 fn list_commands(b: &mut Backend, a: &Value) -> Result<Reply> {
@@ -201,7 +225,6 @@ fn list_commands(b: &mut Backend, a: &Value) -> Result<Reply> {
             if compact {
                 return json!({"id": c["id"], "label": c["label"]});
             }
-            // Drop empty fields.
             if let Some(o) = c.as_object_mut() {
                 o.retain(|_, v| !(v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v.as_str() == Some("{}")));
             }
@@ -416,7 +439,7 @@ fn add_keyframe(b: &mut Backend, a: &Value) -> Result<Reply> {
 }
 
 fn render_frame(b: &mut Backend, a: &Value) -> Result<Reply> {
-    let max_side = get(a, "max_side").and_then(Value::as_u64).map(|m| m as u32);
+    let max_side = u32_arg(a, "max_side")?;
     let transparent = get(a, "transparent").and_then(Value::as_bool).unwrap_or(false);
     let path = get(a, "path").and_then(Value::as_str);
     let comp = get(a, "comp");
@@ -474,7 +497,9 @@ fn contact_sheet(b: &mut Backend, a: &Value, times: &Value, f: FrameArgs) -> Res
     let times = sheet_times(a, times)?;
     let columns = match get(a, "columns") {
         None => None,
-        Some(c) => Some(c.as_u64().filter(|c| *c >= 1).ok_or_else(|| Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}")))?),
+        Some(c) => Some(effectcraft_engine::cmd::whole_u64(c).filter(|c| *c >= 1).ok_or_else(|| {
+            Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}{}", effectcraft_engine::cmd::inexact_decimal_hint(c, false)))
+        })?),
     };
     let labels = match get(a, "labels") {
         None => true,
@@ -535,17 +560,16 @@ fn save_project(b: &mut Backend, a: &Value) -> Result<Reply> {
 }
 
 fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
-    let steps = get(a, "steps").and_then(Value::as_u64).unwrap_or(1).max(1);
-    let mut done = 0;
-    for _ in 0..steps {
-        match b.exec(id, json!({})) {
-            Ok(_) => done += 1,
-            Err(e) if done == 0 => return Err(e),
-            Err(_) => break,
-        }
+    let steps = uint_arg(a, "steps")?.unwrap_or(1);
+    if steps == 0 {
+        return Err(Error::BadArgs("`steps` must be a whole number of at least 1".into()));
     }
+    // One request, so the engine takes all the steps as one command: an edit by the window or by
+    // another controller cannot come between two of them, and `expect` guards the whole call. The
+    // steps stop early when the history runs out; the engine's answer counts them.
+    let done = b.exec(id, obj(&[("steps", Some(&json!(steps))), ("expect", get(a, "expect"))]))?;
     let s = b.exec("project.summary", json!({}))?;
-    json_reply(json!({"steps": done, "undoStack": s["undo"]}))
+    json_reply(json!({"steps": done["steps"], "undoStack": s["undo"]}))
 }
 
 fn undo(b: &mut Backend, a: &Value) -> Result<Reply> {
@@ -572,11 +596,14 @@ fn script_ui_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
 
 fn history_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
     if let Some(g) = get(a, "goto") {
-        let p = match g {
+        let mut p = match g {
             Value::String(id) if id.parse::<u64>().is_err() => json!({"id": id}),
             Value::String(n) => json!({"index": n.parse::<u64>().unwrap_or(0)}),
             v => json!({"index": v}),
         };
+        if let (Some(expect), Some(m)) = (get(a, "expect"), p.as_object_mut()) {
+            m.insert("expect".into(), expect.clone());
+        }
         b.exec("edit.history.goto", p)?;
     }
     json_reply(b.exec("edit.history.list", json!({}))?)
@@ -591,21 +618,33 @@ fn batch_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
     json_reply(b.exec("engine.batch", obj(&[("steps", Some(&steps)), ("label", get(a, "label")), ("atomic", get(a, "atomic"))]))?)
 }
 
-// ------------------------------------------------------------------ bridge-only tools
+// bridge-only tools
 
 fn screenshot(b: &mut Backend, a: &Value) -> Result<Reply> {
-    let max_side = get(a, "max_side").and_then(Value::as_u64).unwrap_or(1600) as u32;
+    let max_side = u32_arg(a, "max_side")?.unwrap_or(1600);
     let keep = get(a, "path").and_then(Value::as_str).map(str::to_string);
     if let (Some(c), Some(p)) = (b.confinement(), &keep) {
         c.check(p, crate::confine::Access::Write)?;
     }
-    let path =
-        keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("effectcraft-mcp-shot-{}.png", std::process::id())).to_string_lossy().into_owned());
-    b.control("ui.screenshot", obj(&[("path", Some(&json!(path))), ("panel", get(a, "panel")), ("id", get(a, "id"))]))?;
-    let bytes = std::fs::read(&path).map_err(|e| Error::Other(format!("screenshot: {e}")))?;
-    if keep.is_none() {
-        let _ = std::fs::remove_file(&path);
-    }
+    // Inline unless the agent keeps the file: the window's agents channel writes only inside the
+    // agent folders, and a temporary file is outside them.
+    let target = match &keep {
+        Some(path) => ("path", json!(path)),
+        None => ("base64", json!(true)),
+    };
+    let r = b.control("ui.screenshot", obj(&[(target.0, Some(&target.1)), ("panel", get(a, "panel")), ("id", get(a, "id"))]))?;
+    let bytes = match (r.get("png").and_then(Value::as_str), r.get("path").and_then(Value::as_str)) {
+        (Some(data), _) => crate::base64::decode(data).ok_or_else(|| Error::App("screenshot: bad base64".into()))?,
+        (None, Some(path)) => {
+            // An app from before inline screenshots wrote a file of its own choosing.
+            let bytes = std::fs::read(path).map_err(|e| Error::Other(format!("screenshot: {e}")))?;
+            if keep.is_none() {
+                let _ = std::fs::remove_file(path);
+            }
+            bytes
+        }
+        (None, None) => return Err(Error::App("ui.screenshot returned no image".into())),
+    };
     let (png, w, h) = recompress_png(&bytes, max_side)?;
     Ok(Reply::Image { png, info: json!({"width": w, "height": h, "path": keep}) })
 }
@@ -641,7 +680,7 @@ fn control(b: &mut Backend, a: &Value) -> Result<Reply> {
     json_reply(b.control(m, p)?)
 }
 
-// ------------------------------------------------------------------ the catalogue
+// the catalogue
 
 static TOOLS: &[ToolDef] = &[
     ToolDef {
@@ -877,23 +916,41 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "undo",
-        description: "Undo the last `steps` edits (default 1). Returns the remaining undo stack.",
+        description: "Undo the last `steps` edits (default 1) in one engine command. Returns {steps (how many were undone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one, so an edit another controller made meanwhile is not taken back; it is checked once, before the first step, and no edit can come between the steps.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}}), &[]),
+        schema: || {
+            schema(
+                json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}),
+                &[],
+            )
+        },
         run: undo,
     },
     ToolDef {
         name: "redo",
-        description: "Redo `steps` undone edits (default 1).",
+        description: "Redo `steps` undone edits (default 1) in one engine command. Returns {steps (how many were redone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one; it is checked once, before the first step, and no edit can come between the steps.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}}), &[]),
+        schema: || {
+            schema(
+                json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}),
+                &[],
+            )
+        },
         run: redo,
     },
     ToolDef {
         name: "history",
-        description: "The branching undo history (History panel): without arguments lists every state {index, id, label, parent, depth (0 = working line, >0 = branch), current, future}; undoing and then editing keeps the undone states as a branch. With `goto` (an index or id from the listing) jumps to that state, on any branch, without losing the others.",
+        description: "The branching undo history (History panel): without arguments lists every state {index, id, label, parent, depth (0 = working line, >0 = branch), current, future}; undoing and then editing keeps the undone states as a branch. With `goto` (an index or id from the listing) jumps to that state, on any branch, without losing the others. A state's id is never given to another state of the session. With `expect` (the id of the state you think is current) the jump is made only while that state is the current one.",
         bridge_only: false,
-        schema: || schema(json!({"goto": {"type": ["integer", "string"], "description": "State index or id to jump to (edit.history.goto)."}}), &[]),
+        schema: || {
+            schema(
+                json!({
+                    "goto": {"type": ["integer", "string"], "description": "State index or id to jump to (edit.history.goto)."},
+                    "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}
+                }),
+                &[],
+            )
+        },
         run: history_tool,
     },
     ToolDef {
@@ -1096,7 +1153,19 @@ static TOOLS: &[ToolDef] = &[
         schema: || schema(json!({}), &[]),
         run: doc_inspect,
     },
+    ToolDef {
+        name: craft_control::agents::FOLDERS_TOOL,
+        description: craft_control::agents::FOLDERS_TOOL_DESCRIPTION,
+        bridge_only: false,
+        schema: || schema(json!({}), &[]),
+        run: agent_folders,
+    },
 ];
+
+/// The folders this session's file commands may use (`agent_folders`).
+fn agent_folders(b: &mut Backend, _: &Value) -> Result<Reply> {
+    json_reply(b.agent_folders()?)
+}
 
 fn doc_inspect(b: &mut Backend, _: &Value) -> Result<Reply> {
     let project = b.exec("project.summary", json!({}))?;

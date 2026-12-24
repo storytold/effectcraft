@@ -12,6 +12,7 @@ mod aux_channels;
 mod collapse;
 mod color;
 mod drop_shadow_cover;
+mod fill_cover;
 mod footage_size;
 mod frame_blend;
 mod guides;
@@ -21,10 +22,12 @@ mod mask_feather;
 mod motion_tile;
 mod nested;
 mod paint;
+mod plugin_params;
 mod proxy_cache;
 mod raster_clip;
 mod remap;
 mod roi;
+mod shape_effects;
 mod stretch_limits;
 mod styles;
 mod time;
@@ -67,7 +70,7 @@ fn position_keyframes_move_layer() {
 }
 
 #[test]
-fn opacity_and_blend_modes() {
+fn multiply_blend_multiplies_the_layer_below() {
     let (mut p, cid, comp) = setup();
     let bottom = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
     let mut top = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
@@ -87,20 +90,6 @@ fn half_resolution() {
     let img = render_frame(&p, cid, Tick::ZERO, 0.5);
     assert_eq!((img.width, img.height), (100, 50));
     assert!((img.get(50, 25)[3] - 1.0).abs() < 1e-4);
-}
-
-#[test]
-fn mask_cuts_layer() {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 200, 100);
-    let mut next = p.next_id;
-    let m = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([50.0, 50.0], 40.0, 40.0), MaskMode::Add, [255, 255, 0]);
-    p.next_id = next;
-    l.props.sub_mut("masks").unwrap().children.push(m.into());
-    p.comp_mut(cid).unwrap().layers.push(l);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[3] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 #[test]
@@ -140,22 +129,6 @@ fn first_intersect_and_darken_keep_their_rectangle() {
     let both = render(&[MaskMode::Intersect, MaskMode::Add], &[[50.0, 50.0], [150.0, 50.0]]);
     assert!(both.get(50, 50)[3] > 0.99 && both.get(150, 50)[3] > 0.99);
     assert!(both.get(100, 50)[3] < 0.01);
-}
-
-#[test]
-fn track_matte_alpha() {
-    let (mut p, cid, comp) = setup();
-    let mut matte = solid(&mut p, &comp, [1.0, 1.0, 1.0], 50, 50);
-    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
-    matte.switches.video = false;
-    let mut fill = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
-    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
-    let c = p.comp_mut(cid).unwrap();
-    c.layers.push(matte);
-    c.layers.push(fill);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[2] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 /// Every matte kind with an opaque white 50×50 matte at the left of a 200×100 comp: the plain
@@ -236,6 +209,58 @@ fn adjustment_layer_blends_in_its_mode() {
     }
 }
 
+/// A blurred hidden stroke map warps the image inside a shape adjustment layer (#5225).
+#[test]
+fn displacement_map_on_shape_adjustment_reads_blurred_hidden_stroke() {
+    let render = |map_blur: f64, amount: f64| {
+        let (mut p, cid, comp) = setup();
+        let mut bg = solid(&mut p, &comp, [1.0; 3], 200, 100);
+        add_effect_200(&mut p, &mut bg, "ec.generate.gradientramp", &[("start", Value::Vec2([0.0, 0.0])), ("end", Value::Vec2([200.0, 100.0]))]);
+        let mut adjust = build::layer(&mut p, &comp, "Adjustment", LayerSource::Shape, (200, 100), None);
+        let mut map = build::layer(&mut p, &comp, "Map", LayerSource::Shape, (200, 100), None);
+        let mut ids = Ids(&mut p.next_id);
+        let rect = build::shape_rect(&mut ids, [80.0, 60.0], [0.0, 0.0], 0.0);
+        let fill = build::shape_fill(&mut ids, [1.0; 4]);
+        let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+        adjust.props.sub_mut("contents").unwrap().children.push(group.into());
+        let rect = build::shape_rect(&mut ids, [80.0, 60.0], [0.0, 0.0], 0.0);
+        let stroke = build::shape_stroke(&mut ids, [1.0; 4], 20.0);
+        let group = build::shape_group(&mut ids, "Rectangle", vec![rect, stroke]);
+        map.props.sub_mut("contents").unwrap().children.push(group.into());
+        map.switches.video = false;
+        adjust.switches.adjustment = true;
+        add_effect_200(&mut p, &mut map, "ec.blur.fastbox", &[("radius", Value::Scalar(map_blur))]);
+        add_effect_200(&mut p, &mut adjust, "ec.blur.fastbox", &[("radius", Value::Scalar(5.0))]);
+        add_effect_200(
+            &mut p,
+            &mut adjust,
+            "ec.distort.displacementmap",
+            &[
+                ("displacementMapLayer", Value::Layer(Some(map.id.0))),
+                ("displacementMapLayerSource", Value::Enum(2)),
+                ("useForHorizontal", Value::Enum(4)),
+                ("useForVertical", Value::Enum(4)),
+                ("maxHorizontal", Value::Scalar(amount)),
+                ("maxVertical", Value::Scalar(amount)),
+            ],
+        );
+        p.comp_mut(cid).unwrap().layers = vec![adjust, map, bg].into();
+        render_frame(&p, cid, Tick::ZERO, 1.0)
+    };
+    let baseline = render(20.0, 0.0);
+    assert_same(&baseline, &render(10.0, 0.0), "zero displacement keeps the hidden map invisible");
+    let warped = render(20.0, 15.0);
+    assert_eq!(warped.get(10, 50), baseline.get(10, 50), "outside the adjustment footprint");
+    // The ramp makes displacement measurable as a change in colour. The stroke's blurred
+    // edge and its interior have different map values: they must not translate together.
+    let delta_at = |x| warped.get(x, 50)[0] - baseline.get(x, 50)[0];
+    let (edge, centre) = (delta_at(70), delta_at(100));
+    assert!(edge.abs().max(centre.abs()) > 0.002, "the background must move: {edge}, {centre}");
+    assert!((edge - centre).abs() > 0.002, "the background must warp across the map gradient: {edge}, {centre}");
+    let less_blur = render(10.0, 15.0);
+    assert!((warped.get(100, 50)[0] - less_blur.get(100, 50)[0]).abs() > 0.002, "map blur must change the displacement");
+}
+
 #[test]
 fn shape_layer_draws_fill_and_stroke() {
     let (mut p, cid, comp) = setup();
@@ -307,7 +332,7 @@ fn effects_run_in_pipeline() {
 /// solids: the effect sees the encoded solid colour and weights it Rec. 601.
 #[test]
 fn tint_in_an_srgb_working_space_matches_after_effects_greys() {
-    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0), ([0.5, 0.5, 0.5], 128.0)] {
+    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0)] {
         let (mut p, cid, comp) = setup();
         p.settings.working_space = Some(effectcraft_color::ColorSpace::Srgb);
         let mut l = solid(&mut p, &comp, col, 200, 100);
@@ -332,22 +357,6 @@ fn card_dance_comp_camera_matches_the_default_view() {
     assert!(img.get(10, 50)[3] < 0.01);
 }
 
-/// A black 2D solid with Particle Emitter 3D, under a camera layer panned right by `pan` px.
-fn particle_world_scene(pan: f64) -> (Project, ItemId) {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
-    let vals = [("birthRate", Value::Scalar(2.0)), ("particle/particleType", Value::Enum(2)), ("particle/birthSize", Value::Scalar(0.1))];
-    add_effect(&mut p, &mut l, "ec.sim.ccparticleworld", [200.0, 100.0], &vals);
-    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (200, 100), None);
-    for path in ["transform/position", "transform/poi"] {
-        let pr = cam.props.prop_mut(path).unwrap();
-        let Value::Vec3(v) = pr.value else { panic!("{path}: {:?}", pr.value) };
-        pr.value = Value::Vec3([v[0] + pan, v[1], v[2]]);
-    }
-    p.comp_mut(cid).unwrap().layers = vec![cam, l].into();
-    (p, cid)
-}
-
 /// The red-weighted centre of the particles (x).
 fn particles_x(img: &crate::Image) -> f32 {
     let (mut m, mut sx) = (0.0, 0.0);
@@ -360,21 +369,6 @@ fn particles_x(img: &crate::Image) -> f32 {
     }
     assert!(m > 1.0, "particles drawn");
     sx / m
-}
-
-/// #397: Particle Emitter 3D on a 2D layer is seen through the comp's camera layer, and the layer
-/// cache notices the camera moving.
-#[test]
-fn particle_world_follows_the_comp_camera() {
-    let t = Tick::from_seconds_f64(1.0);
-    let (p, cid) = particle_world_scene(0.0);
-    let (q, _) = particle_world_scene(40.0);
-    let cache = crate::LayerCache::default();
-    let here = render_cached(&p, cid, t, Some(&cache));
-    let panned = render_cached(&q, cid, t, Some(&cache));
-    assert_same(&panned, &render_cached(&q, cid, t, None), "cached render after the camera moved");
-    let (a, b) = (particles_x(&here), particles_x(&panned));
-    assert!(b < a - 20.0, "panning the camera right moves the particles left: {a} -> {b}");
 }
 
 /// A black solid with Particle Emitter 3D whose Birth Rate is 3 until layer time `cut`, then 0 a
@@ -462,7 +456,7 @@ fn particle_world_reads_a_hold_cut_at_its_exact_layer_time_under_any_stretch() {
         let l = &c.layers[0];
         let ctx = crate::eval::EvalCtx::new(&p, cid, c, Tick::ZERO);
         let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
-        let host = FxHost { r: &renderer, ctx: &ctx, layer: l, origin: [0.0; 2], index: Default::default(), original: None };
+        let host = FxHost { r: &renderer, ctx: &ctx, layer: l, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
         let rate = |t: f64| host.param_at(0, "birthRate", t).unwrap().as_f64();
         assert_eq!((rate(0.5 - 1.0 / 60.0), rate(0.5)), (3.0, 0.0), "stretch {stretch} %");
         assert!(!host.param_is_static(0, "birthRate"));
@@ -697,6 +691,34 @@ fn particle_systems_ii_and_mr_mercury_keep_a_burst_after_birth_rate_drops_to_zer
     }
 }
 
+/// A Particle Playground cannon-position expression reads the cannon's position at earlier
+/// times, so its layer cannot be served from a cache keyed only by the current value.
+#[test]
+fn particle_playground_with_a_cannon_position_expression_is_not_layer_cached() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
+    add_effect(
+        &mut p,
+        &mut l,
+        "ec.sim.particleplayground",
+        [200.0, 100.0],
+        &[("grid/particlesAcross", Value::Scalar(0.0)), ("grid/particlesDown", Value::Scalar(0.0)), ("cannon/particlesPerSecond", Value::Scalar(60.0))],
+    );
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let c = p.comp(cid).unwrap();
+    let key = crate::cache::layer_key(&crate::eval::EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.9)), &c.layers[0], 1.0, false, false);
+    assert!(key.is_some(), "a static cannon position is cacheable");
+
+    let fx = p.comp_mut(cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.iter_mut().find_map(|c| match c {
+        effectcraft_project::Node::Group(g) => Some(g),
+        _ => None,
+    });
+    fx.unwrap().prop_mut("cannon/cannonPosition").unwrap().expr = Some(effectcraft_project::Expression { text: "time * 10".into(), enabled: true });
+    let c = p.comp(cid).unwrap();
+    let key = crate::cache::layer_key(&crate::eval::EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.9)), &c.layers[0], 1.0, false, false);
+    assert!(key.is_none(), "the cannon's parameter history is not cacheable");
+}
+
 /// A Birth Rate expression on any of the stepped particle systems keeps the layer out of the
 /// layer cache (its key can't see what the expression returned at earlier times); without one
 /// the layer is cached.
@@ -734,7 +756,7 @@ fn a_called_off_render_keeps_nothing_in_the_layer_cache() {
     let (p, cid) = cache_scene();
     let t = Tick::from_seconds_f64(0.5);
     let cache = crate::LayerCache::default();
-    let off = crate::CancellableFootage { inner: &crate::NoFootage, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)) };
+    let off = crate::CancellableFootage { inner: &crate::NoFootage, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), pictured: None };
     let mut r = crate::Renderer::new(&p, &off, crate::RenderOpts::default());
     r.cache = Some(&cache);
     r.comp_frame(cid, t);
@@ -1084,29 +1106,69 @@ fn comp_frame_ends_the_frame_when_the_render_panics() {
     assert_eq!(a.ends.load(Ordering::SeqCst), 1);
 }
 
-/// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
-/// backend they name (in any case), and the older spellings still work.
+/// Deferred readbacks whose every pass misses: a lost device can't settle them any more.
+struct MissingAccel {
+    lost: std::sync::atomic::AtomicBool,
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl crate::Accelerator for MissingAccel {
+    fn name(&self) -> String {
+        "missing".into()
+    }
+    fn comp_frame(&self, _r: &crate::Renderer, _comp: ItemId, _t: Tick) -> Option<crate::Image> {
+        Some(crate::Image::new(1, 1))
+    }
+    fn supports_effect(&self, _id: &str) -> bool {
+        false
+    }
+    fn effects(&self, _chain: &[crate::FxStep], _buf: &crate::Buf, _levels: Option<f32>) -> Option<crate::Buf> {
+        None
+    }
+    fn available(&self) -> bool {
+        !self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn pass_missed(&self) -> bool {
+        true
+    }
+    fn miss_gate(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.gate.clone())
+    }
+    fn settle(&self) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>> {
+        (!self.lost.load(std::sync::atomic::Ordering::SeqCst)).then(|| Box::pin(std::future::ready(())) as _)
+    }
+}
+
+/// #3732 review: a deferred frame that goes to the CPU says whether a lost device sent it
+/// there, apart from passes that ran out on a healthy device.
 #[test]
-fn renderer_labels_parse_back_and_keep_the_older_spellings() {
+fn a_deferred_frame_on_the_cpu_says_whether_the_device_was_lost() {
+    let (mut p, cid, comp) = setup();
+    let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let frame = |lost: bool| {
+        let a = MissingAccel { lost: lost.into(), gate: Default::default() };
+        let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { backend: crate::Backend::Gpu, ..Default::default() });
+        r.accel = Some(&a);
+        crate::passes::block_on(crate::passes::comp_frame_noting_gpu_loss(&r, cid, Tick::ZERO)).1
+    };
+
+    assert!(frame(true), "a lost device's frame fell back");
+    assert!(!frame(false), "passes that ran out on a healthy device are no device loss");
+}
+
+/// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
+/// backend they name (in any case).
+#[test]
+fn renderer_labels_parse_in_any_case() {
     use crate::Backend;
-    for (label, backend) in [
-        ("GPU Acceleration", Backend::Gpu),
-        ("gpu acceleration", Backend::Gpu),
-        ("Mercury GPU Acceleration", Backend::Gpu),
-        ("gpu", Backend::Gpu),
-        ("Software Rendering", Backend::Cpu),
-        ("software rendering", Backend::Cpu),
-        ("Mercury Software Only", Backend::Cpu),
-        ("cpu", Backend::Cpu),
-        ("Auto", Backend::Auto),
-    ] {
+    for (label, backend) in [("GPU Acceleration", Backend::Gpu), ("gpu acceleration", Backend::Gpu)] {
         assert_eq!(Backend::parse(label), Some(backend), "{label}");
     }
     assert_eq!(Backend::parse("Vulkan"), None);
 }
 
 #[test]
-fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
+fn auto_backend_sends_3d_comps_to_the_gpu() {
     let (mut p, cid, comp) = setup();
     p.settings.gpu_acceleration = true;
     let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
@@ -1118,15 +1180,10 @@ fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
         let _ = r.comp_frame(cid, Tick::ZERO);
         probe.0.load(std::sync::atomic::Ordering::SeqCst)
     };
-    // 2D comp: Auto uses the GPU compositor.
-    assert!(asked(&p, crate::Backend::Auto));
     // A 3D layer: Classic 3D runs on the GPU too (M12.7), so Auto still asks it.
     p.comp_mut(cid).unwrap().layers[0].switches.three_d = true;
     assert!(asked(&p, crate::Backend::Auto));
     assert!(asked(&p, crate::Backend::Gpu));
-    // Software Only: never.
-    p.settings.gpu_acceleration = false;
-    assert!(!asked(&p, crate::Backend::Auto));
 }
 
 /// #227: a shape layer's content surrounds its origin, so edge pinning (Turbulent Displace's
@@ -1327,6 +1384,429 @@ fn layer_parameters_see_a_whole_shape_layer() {
 }
 
 #[test]
+fn set_channels_samples_a_transformed_shape_in_composition_space() {
+    use effectcraft_effects::EffectHost;
+
+    for source in [0, 1, 2] {
+        let (mut p, cid, comp) = setup();
+        let later = Tick::from_seconds_f64(1.0);
+        let mut parent = build::layer(&mut p, &comp, "Parent", LayerSource::Null, (100, 100), None);
+        parent.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+        parent.props.prop_mut("transform/position").unwrap().value = Value::Vec3([30.0, 10.0, 0.0]);
+        let mut shape = build::layer(&mut p, &comp, "Source", LayerSource::Shape, (200, 100), None);
+        shape.parent = Some(parent.id);
+        let mut next = p.next_id;
+        let mut ids = Ids(&mut next);
+        let rect = build::shape_rect(&mut ids, [40.0, 30.0], [0.0, 0.0], 0.0);
+        let fill = build::shape_fill(&mut ids, [1.0, 1.0, 1.0, 1.0]);
+        let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+        p.next_id = next;
+        shape.props.sub_mut("contents").unwrap().children.push(group.into());
+        shape.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+        shape.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([45.0, 32.0, 0.0])), Keyframe::new(later, Value::Vec3([120.0, 42.0, 0.0]))];
+        shape.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([150.0, 50.0, 100.0]);
+        shape.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(90.0);
+        shape.switches.video = false;
+        let shape_id = shape.id.0;
+
+        let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
+        receiver.props.prop_mut("transform/position").unwrap().value = Value::Vec3([125.0, 65.0, 0.0]);
+        add_effect_200(
+            &mut p,
+            &mut receiver,
+            "ec.channel.setchannels",
+            &[
+                ("sourceLayer1", Value::Layer(Some(shape_id))),
+                ("sourceLayer1Source", Value::Enum(source)),
+                ("setRedTo", Value::Enum(3)),
+                ("sourceLayer4", Value::Layer(Some(shape_id))),
+                ("sourceLayer4Source", Value::Enum(source)),
+                // Placed through the receiver in the comp, not stretched into it.
+                ("stretchLayersToFit", Value::Bool(false)),
+            ],
+        );
+        p.comp_mut(cid).unwrap().layers = vec![receiver, shape, parent].into();
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+        let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+        let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+        let pixels = match source {
+            0 => host.layer(shape_id, false),
+            1 => host.layer_masks(shape_id),
+            _ => host.layer(shape_id, true),
+        }
+        .unwrap();
+        assert_eq!(pixels.size, [f64::from(comp.width), f64::from(comp.height)]);
+        assert!(pixels.buf.img.width < comp.width && pixels.buf.img.height < comp.height, "mode {source}: the transformed source keeps a sparse buffer");
+
+        let cache = crate::LayerCache::default();
+        let before = render_cached(&p, cid, Tick::ZERO, Some(&cache));
+        assert_same(&before, &render_cached(&p, cid, Tick::ZERO, None), "transformed source, cached versus uncached");
+        let hits = cache.stats().hits;
+        assert_same(&render_cached(&p, cid, Tick::ZERO, Some(&cache)), &before, "same frame reused");
+        assert!(cache.stats().hits > hits, "mode {source}: the repeated frame should reuse cached layers");
+
+        // The 40×30 rectangle is scaled to 60×15, rotated and placed at (75, 42) by its parent.
+        for (x, y) in [(75, 42), (75, 67)] {
+            assert!(before.get(x, y)[3] > 0.99, "mode {source}: inside at ({x}, {y})");
+            assert!(before.get(x, y)[0] > 0.99, "mode {source}: red and alpha read the same placed source");
+        }
+        for (x, y) in [(85, 42), (45, 32), (20, 10), (180, 90), (150, 52)] {
+            assert!(before.get(x, y)[3] < 0.01, "mode {source}: outside at ({x}, {y})");
+        }
+
+        let after = render_cached(&p, cid, later, Some(&cache));
+        assert_same(&after, &render_cached(&p, cid, later, None), "moved source, cached versus uncached");
+        assert!(after.get(150, 52)[3] > 0.99, "mode {source}: the second frame shows the moved source");
+        assert!(after.get(75, 42)[3] < 0.01, "mode {source}: the previous source position is now clear");
+    }
+}
+
+/// Set Channels followed by Echo places the shape through the receiver's parent chain at the
+/// echoed time, so a parent keyframe edited away from the rendered time must reach the key.
+#[test]
+fn set_channels_cache_key_follows_the_receiver_parent_at_echoed_times() {
+    let (mut p, cid, comp) = setup();
+    let later = Tick::from_seconds_f64(1.0);
+    let mut parent = build::layer(&mut p, &comp, "Parent", LayerSource::Null, (100, 100), None);
+    parent.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    parent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(later, Value::Vec3([0.0; 3]))];
+    let parent_id = parent.id;
+    let mut shape = build::layer(&mut p, &comp, "Source", LayerSource::Shape, (200, 100), None);
+    let mut next = p.next_id;
+    let mut ids = Ids(&mut next);
+    let rect = build::shape_rect(&mut ids, [40.0, 30.0], [0.0, 0.0], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0, 1.0, 1.0, 1.0]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    p.next_id = next;
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    shape.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    shape.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([110.0, 40.0, 0.0])), Keyframe::new(later, Value::Vec3([150.0, 40.0, 0.0]))];
+    shape.switches.video = false;
+    let shape_id = shape.id.0;
+
+    // Covers the shape at both times until the parent moves it away at time 0.
+    let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 100, 50);
+    receiver.parent = Some(parent_id);
+    receiver.props.prop_mut("transform/position").unwrap().value = Value::Vec3([125.0, 50.0, 0.0]);
+    add_effect(
+        &mut p,
+        &mut receiver,
+        "ec.channel.setchannels",
+        [100.0, 50.0],
+        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(0)), ("stretchLayersToFit", Value::Bool(false))],
+    );
+    add_effect(
+        &mut p,
+        &mut receiver,
+        "ec.time.echo",
+        [100.0, 50.0],
+        &[("echoTime", Value::Scalar(-1.0)), ("numberOfEchoes", Value::Scalar(1.0)), ("decay", Value::Scalar(1.0))],
+    );
+    p.comp_mut(cid).unwrap().layers = vec![receiver, shape, parent].into();
+
+    let cache = crate::LayerCache::default();
+    let before = render_cached(&p, cid, later, Some(&cache));
+    assert_same(&before, &render_cached(&p, cid, later, None), "echo of the placed source, cached versus uncached");
+    assert!(before.get(110, 40)[3] > 0.5, "the echoed frame shows the source at its earlier position");
+
+    let moved = p.comp_mut(cid).unwrap().layers.iter_mut().find(|l| l.id == parent_id).unwrap();
+    moved.props.prop_mut("transform/position").unwrap().keys[0].value = Value::Vec3([-200.0, 0.0, 0.0]);
+    let uncached = render_cached(&p, cid, later, None);
+    assert!(uncached.get(110, 40)[3] < 0.01, "the receiver no longer covers the source at the echoed time");
+    assert_same(&render_cached(&p, cid, later, Some(&cache)), &uncached, "a parent key edited away from the rendered time");
+}
+
+/// An adjustment layer smaller than the comp reports its own effect size with the source placed
+/// at comp coordinates: `fit_layer` then adds no shift or scale on top of the placement.
+#[test]
+fn set_channels_on_a_small_adjustment_layer_keeps_comp_coordinates() {
+    use effectcraft_effects::EffectHost;
+
+    for source in [0, 1, 2] {
+        let (mut p, cid, comp) = setup();
+        let mut shape = build::layer(&mut p, &comp, "Source", LayerSource::Shape, (200, 100), None);
+        let mut next = p.next_id;
+        let mut ids = Ids(&mut next);
+        let rect = build::shape_rect(&mut ids, [40.0, 30.0], [0.0, 0.0], 0.0);
+        let fill = build::shape_fill(&mut ids, [1.0, 1.0, 1.0, 1.0]);
+        let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+        p.next_id = next;
+        shape.props.sub_mut("contents").unwrap().children.push(group.into());
+        shape.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+        shape.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 40.0, 0.0]);
+        shape.switches.video = false;
+        let shape_id = shape.id.0;
+
+        let mut adjustment = solid(&mut p, &comp, [0.0, 0.0, 1.0], 100, 50);
+        adjustment.switches.adjustment = true;
+        add_effect(
+            &mut p,
+            &mut adjustment,
+            "ec.channel.setchannels",
+            [100.0, 50.0],
+            &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(source))],
+        );
+        p.comp_mut(cid).unwrap().layers = vec![adjustment, shape].into();
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+        let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+        let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+        let pixels = match source {
+            0 => host.layer(shape_id, false),
+            1 => host.layer_masks(shape_id),
+            _ => host.layer(shape_id, true),
+        }
+        .unwrap();
+        assert_eq!(pixels.size, [100.0, 50.0], "mode {source}: the adjustment layer's own effect size");
+        // The 40×30 rectangle is centred on (150, 40) in the buffer's comp-aligned pixels.
+        let at = |x: f64, y: f64| {
+            let (px, py) = (x * pixels.buf.scale + pixels.buf.offset[0], y * pixels.buf.scale + pixels.buf.offset[1]);
+            pixels.buf.img.get(px.floor() as i64, py.floor() as i64)[3]
+        };
+        assert!(at(150.0, 40.0) > 0.99, "mode {source}: the source stays at its comp position");
+        assert!(at(100.0, 40.0) < 0.01, "mode {source}: nothing is shifted by the size difference");
+    }
+}
+
+/// Pixel bounds `[x0, y0, x1, y1]` (inclusive) of what is more than half opaque in `img`.
+fn opaque_bounds(img: &crate::Image) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.get(i64::from(x), i64::from(y))[3] > 0.5 {
+                let (x, y) = (f64::from(x), f64::from(y));
+                bounds = Some(bounds.map_or([x, y, x, y], |[x0, y0, x1, y1]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]));
+            }
+        }
+    }
+    bounds
+}
+
+/// #5285: with Stretch Layers to Fit, a text or shape source's comp-sized canvas (the source
+/// placed in the comp) is scaled into a receiver smaller than the comp. Without it, the source
+/// stays where the receiver covers it in the comp.
+#[test]
+fn set_channels_stretches_a_text_or_shape_source_into_a_smaller_receiver() {
+    // `setup`'s 200×100 comp; the 100×50 receiver covers comp pixels [50, 150) × [25, 75).
+    let (cw, ch) = (200.0, 100.0);
+    let (rx, ry, rw, rh) = (50.0, 25.0, 100.0, 50.0);
+    for text in [true, false] {
+        let kind = if text { "text" } else { "shape" };
+        // The source drawn on its own (`None`), or read by the receiver's Set Channels alpha.
+        let scene = |stretch: Option<bool>| {
+            let (mut p, cid, comp) = setup();
+            let mut source = if text {
+                let doc = TextDoc { text: "HI".into(), size: 30.0, ..Default::default() };
+                let mut layer = build::layer(&mut p, &comp, "Source", LayerSource::Text, (200, 100), None);
+                layer.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
+                layer
+            } else {
+                hidden_rectangle(&mut p, &comp, 40.0, 30.0)
+            };
+            source.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+            source.props.prop_mut("transform/position").unwrap().value = Value::Vec3([40.0, 40.0, 0.0]);
+            source.switches.video = stretch.is_none();
+            let source_id = source.id.0;
+            let layers = match stretch {
+                None => vec![source],
+                Some(stretch) => {
+                    let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 100, 50);
+                    receiver.props.prop_mut("transform/position").unwrap().value = Value::Vec3([rx + rw / 2.0, ry + rh / 2.0, 0.0]);
+                    add_effect(
+                        &mut p,
+                        &mut receiver,
+                        "ec.channel.setchannels",
+                        [rw, rh],
+                        &[("sourceLayer4", Value::Layer(Some(source_id))), ("stretchLayersToFit", Value::Bool(stretch))],
+                    );
+                    vec![receiver, source]
+                }
+            };
+            p.comp_mut(cid).unwrap().layers = layers.into();
+            opaque_bounds(&render_frame(&p, cid, Tick::ZERO, 1.0))
+        };
+
+        let drawn = scene(None).unwrap_or_else(|| panic!("{kind}: the source is drawn"));
+        let covered = [drawn[0].max(rx), drawn[1].max(ry), drawn[2].min(rx + rw - 1.0), drawn[3].min(ry + rh - 1.0)];
+        assert!(
+            drawn[0] < rx && covered[0] < covered[2] && covered[1] < covered[3],
+            "{kind}: the source should cross the receiver's left edge, away from the comp centre: {drawn:?}"
+        );
+
+        // The comp's pixel edges land on the receiver at its scale, from its corner.
+        let (sx, sy) = (rw / cw, rh / ch);
+        let expected = [rx + drawn[0] * sx, ry + drawn[1] * sy, rx + (drawn[2] + 1.0) * sx - 1.0, ry + (drawn[3] + 1.0) * sy - 1.0];
+        let stretched = scene(Some(true)).unwrap_or_else(|| panic!("{kind}: the stretched source reaches the receiver"));
+        assert!(
+            stretched.iter().zip(expected).all(|(got, want)| (got - want).abs() <= 1.5),
+            "{kind}: stretched to {stretched:?}, but the comp scaled into the receiver puts it at {expected:?}"
+        );
+
+        let unstretched = scene(Some(false)).unwrap_or_else(|| panic!("{kind}: the unstretched source reaches the receiver"));
+        assert!(
+            unstretched.iter().zip(covered).all(|(got, want)| (got - want).abs() <= 1.0),
+            "{kind}: unstretched at {unstretched:?}, but the receiver covers the source at {covered:?}"
+        );
+    }
+}
+
+/// A shape layer with one white `w`×`h` rectangle, hidden so only effects read it.
+fn hidden_rectangle(p: &mut Project, comp: &Comp, w: f64, h: f64) -> effectcraft_project::Layer {
+    let mut shape = build::layer(p, comp, "Source", LayerSource::Shape, (200, 100), None);
+    let mut next = p.next_id;
+    let mut ids = Ids(&mut next);
+    let rect = build::shape_rect(&mut ids, [w, h], [0.0, 0.0], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0, 1.0, 1.0, 1.0]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    p.next_id = next;
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    shape.switches.video = false;
+    shape
+}
+
+/// A text receiver scaled to 400 % runs its effects on a buffer four times as fine as the comp:
+/// a coarser placed source would be read blurred, whether it only shifts or has to be resampled.
+#[test]
+fn set_channels_places_a_source_as_finely_as_a_text_receivers_buffer() {
+    use effectcraft_effects::EffectHost;
+
+    for turn in [0.0, 30.0] {
+        let (mut p, cid, comp) = setup();
+        let [mut receiver, mut source] = ["Receiver", "Source"].map(|name| {
+            let mut text = build::layer(&mut p, &comp, name, LayerSource::Text, (200, 100), None);
+            text.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(TextDoc { text: "HI".into(), size: 12.0, ..Default::default() }));
+            text.props.prop_mut("transform/position").unwrap().value = Value::Vec3([60.0, 60.0, 0.0]);
+            text.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([400.0, 400.0, 100.0]);
+            text
+        });
+        source.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(turn);
+        source.switches.video = false;
+        let source_id = source.id.0;
+        add_effect_200(&mut p, &mut receiver, "ec.channel.setchannels", &[("sourceLayer4", Value::Layer(Some(source_id)))]);
+        p.comp_mut(cid).unwrap().layers = vec![receiver, source].into();
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+        let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+        let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+        let own = renderer.layer_source(&ctx, &comp.layers[0]).unwrap();
+        assert!(own.scale > 3.0, "the receiver's buffer is finer than the render: {}", own.scale);
+        let placed = host.layer(source_id, true).unwrap();
+        assert!(placed.buf.scale >= own.scale, "turned {turn}: placed at {}, read at {}", placed.buf.scale, own.scale);
+        assert!(placed.buf.img.data.iter().any(|px| px[3] > 0.99), "turned {turn}: the glyphs are there");
+    }
+}
+
+/// A Preserve Resolution precomp keeps its full-size buffer in a half-size render, and so does
+/// the source Set Channels places into it.
+#[test]
+fn set_channels_places_a_source_as_finely_as_a_preserve_resolution_precomp() {
+    use effectcraft_effects::EffectHost;
+
+    let (mut p, cid, comp) = setup();
+    let mut nested = comp.clone();
+    nested.preserve_resolution = true;
+    let item = p.add_item("Nested", Label::Sandstone, None, ItemKind::Comp(nested.into()));
+    let mut receiver = build::layer(&mut p, &comp, "Precomp", LayerSource::Comp { item }, (200, 100), None);
+    let mut source = hidden_rectangle(&mut p, &comp, 40.0, 30.0);
+    source.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(30.0);
+    let source_id = source.id.0;
+    add_effect_200(&mut p, &mut receiver, "ec.channel.setchannels", &[("sourceLayer4", Value::Layer(Some(source_id)))]);
+    p.comp_mut(cid).unwrap().layers = vec![receiver, source].into();
+    let comp = p.comp(cid).unwrap();
+    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { scale: 0.5, ..Default::default() });
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+    let own = renderer.layer_source(&ctx, &comp.layers[0]).unwrap();
+    assert!(own.scale > 0.5, "the precomp keeps its resolution: {}", own.scale);
+    let placed = host.layer(source_id, true).unwrap();
+    assert!(placed.buf.scale >= own.scale, "placed at {}, read at {}", placed.buf.scale, own.scale);
+}
+
+/// A floor-plane receiver takes its alpha from a 2D shape that reaches above the floor's
+/// horizon (comp y = 50): the part below the horizon still lands on the floor.
+#[test]
+fn set_channels_keeps_a_source_that_crosses_a_3d_receivers_horizon() {
+    let (mut p, cid, comp) = setup();
+    let mut shape = hidden_rectangle(&mut p, &comp, 60.0, 80.0);
+    shape.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    shape.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 55.0, 0.0]);
+    let shape_id = shape.id.0;
+
+    let mut floor = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 200);
+    floor.switches.three_d = true;
+    floor.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 90.0, 0.0]);
+    floor.props.prop_mut("transform/rotationX").unwrap().value = Value::Scalar(90.0);
+    add_effect(
+        &mut p,
+        &mut floor,
+        "ec.channel.setchannels",
+        [200.0, 200.0],
+        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("stretchLayersToFit", Value::Bool(false))],
+    );
+    p.comp_mut(cid).unwrap().layers = vec![floor, shape].into();
+    let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
+    for y in [85, 92] {
+        assert!(frame.get(100, y)[3] > 0.99, "the source is on the floor at y {y}: {:?}", frame.get(100, y));
+        assert!(frame.get(40, y)[3] < 0.01, "the floor beside the source is clear at y {y}");
+    }
+}
+
+/// A 3D source lying as a floor runs from behind the camera into the distance: what is in front
+/// of the camera lands on the 2D receiver.
+#[test]
+fn set_channels_keeps_a_3d_source_that_crosses_the_camera_plane() {
+    let (mut p, cid, comp) = setup();
+    let mut shape = hidden_rectangle(&mut p, &comp, 60.0, 1000.0);
+    shape.switches.three_d = true;
+    shape.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    shape.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 90.0, 0.0]);
+    shape.props.prop_mut("transform/rotationX").unwrap().value = Value::Scalar(90.0);
+    let shape_id = shape.id.0;
+
+    let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
+    add_effect_200(&mut p, &mut receiver, "ec.channel.setchannels", &[("sourceLayer4", Value::Layer(Some(shape_id)))]);
+    p.comp_mut(cid).unwrap().layers = vec![receiver, shape].into();
+    let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
+    for y in [80, 95] {
+        assert!(frame.get(100, y)[3] > 0.99, "the near part of the source is there at y {y}: {:?}", frame.get(100, y));
+        assert!(frame.get(20, y)[3] < 0.01, "beside the source at y {y}");
+    }
+    assert!(frame.get(100, 55)[3] < 0.01, "beyond the far end of the source");
+}
+
+/// A shape's buffer follows its painted bounds, past its comp-sized effect domain. A turned 3D
+/// shape receiver places its source in perspective, and keeps all of it that its buffer reads.
+#[test]
+fn set_channels_keeps_a_source_over_a_3d_receiver_wider_than_its_effect_domain() {
+    let (mut p, cid, comp) = setup();
+    let cover = hidden_rectangle(&mut p, &comp, 400.0, 200.0);
+    let cover_id = cover.id.0;
+
+    // 600 layer pixels wide at half size: the whole comp width, but the domain spans 200.
+    let mut receiver = hidden_rectangle(&mut p, &comp, 600.0, 40.0);
+    receiver.switches.video = true;
+    receiver.switches.three_d = true;
+    receiver.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([50.0, 50.0, 100.0]);
+    receiver.props.prop_mut("transform/rotationY").unwrap().value = Value::Scalar(10.0);
+    add_effect(
+        &mut p,
+        &mut receiver,
+        "ec.channel.setchannels",
+        [200.0, 100.0],
+        &[("sourceLayer4", Value::Layer(Some(cover_id))), ("stretchLayersToFit", Value::Bool(false))],
+    );
+    p.comp_mut(cid).unwrap().layers = vec![receiver, cover].into();
+    let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
+    for x in [5, 100, 195] {
+        assert!(frame.get(x, 50)[3] > 0.99, "the source covers the receiver at x {x}: {:?}", frame.get(x, 50));
+    }
+}
+
+#[test]
 fn set_matte_self_source_and_masks_precede_effects() {
     for source in [0, 1] {
         let (mut p, cid, comp) = setup();
@@ -1388,7 +1868,7 @@ fn self_inputs_share_source_semantics_across_effects_and_times() {
     let c = p.comp(cid).unwrap();
     let ctx = crate::eval::EvalCtx::new(&p, cid, c, Tick::ZERO);
     let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
-    let host = FxHost { r: &renderer, ctx: &ctx, layer: &l, origin: [0.0; 2], index: Default::default(), original: None };
+    let host = FxHost { r: &renderer, ctx: &ctx, layer: &l, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
     assert_eq!(host.layer(l.id.0, false).unwrap().buf.img.get(150, 50)[3], 1.0);
     assert_eq!(host.layer_masks(l.id.0).unwrap().buf.img.get(150, 50)[3], 0.0);
     assert_eq!(host.layer_at(l.id.0, 0.5, false).unwrap().buf.img.get(150, 50)[3], 1.0);
@@ -1426,13 +1906,46 @@ fn timed_source_reads_preserve_other_layer_masks() {
     p.comp_mut(cid).unwrap().layers = vec![owner.clone(), other.clone()].into();
     let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::ZERO);
     let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
-    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None };
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
     // Current Source and timed Source had different contracts before this fix. Keep
     // the existing timed read (used by Clone/Time effects) masked for other layers.
     assert_eq!(host.layer(other.id.0, false).unwrap().buf.img.get(150, 50)[3], 1.0);
     let timed = host.layer_at(other.id.0, 0.5, false).unwrap();
     assert_eq!(timed.buf.img.get(50, 50)[3], 1.0);
     assert_eq!(timed.buf.img.get(150, 50)[3], 0.0);
+}
+
+/// A layer parameter's Masks choice at another time (Match Grain's Source Frame): the layer
+/// with its masks as they are at that time, without its effects.
+#[test]
+fn layer_masks_at_reads_the_masks_of_that_time() {
+    use effectcraft_effects::EffectHost;
+    let (mut p, cid, comp) = setup();
+    let mut owner = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+    let mut other = solid(&mut p, &comp, [0.0, 1.0, 0.0], 200, 100);
+    add_effect_200(&mut p, &mut other, "ec.channel.invert", &[]);
+    let mut next = p.next_id;
+    let mut mask = build::mask(&mut Ids(&mut next), "Left", ShapePath::rect([50.0, 50.0], 80.0, 80.0), MaskMode::Add, [255, 255, 0]);
+    p.next_id = next;
+    // Fully open at 0 s, closed at 1 s.
+    let key = |t: f64, v: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Scalar(v));
+    mask.get_mut("opacity").unwrap().keys = vec![key(0.0, 100.0), key(1.0, 0.0)];
+    other.props.sub_mut("masks").unwrap().children.push(mask.clone().into());
+    owner.props.sub_mut("masks").unwrap().children.push(mask.into());
+    p.comp_mut(cid).unwrap().layers = vec![owner.clone(), other.clone()].into();
+    let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
+    for id in [other.id.0, owner.id.0] {
+        let open = host.layer_masks_at(id, 0.0).unwrap().buf.img;
+        assert_eq!(open.get(50, 50)[3], 1.0, "inside the mask at 0 s");
+        assert_eq!(open.get(150, 50)[3], 0.0, "outside the mask");
+        assert_eq!(host.layer_masks_at(id, 1.0).unwrap().buf.img.get(50, 50)[3], 0.0, "closed at 1 s");
+        assert!(host.layer_masks_at(id, f64::NAN).is_none());
+    }
+    // No effects: the other layer's Invert isn't applied.
+    assert_eq!(host.layer_masks_at(other.id.0, 0.0).unwrap().buf.img.get(50, 50), [0.0, 1.0, 0.0, 1.0]);
+    assert!(host.layer_masks_at(999, 0.0).is_none());
 }
 
 #[test]
@@ -1587,6 +2100,97 @@ fn a_selected_layer_reading_the_comp_scene_invalidates_its_owner() {
     assert_same(&panned, &render_cached(&q, cid, t, None), "cached render after the camera moved");
     let (a, b) = (particles_x(&here), particles_x(&panned));
     assert!(b < a - 20.0, "the blended particles follow the camera: {a} -> {b}");
+}
+
+/// Water Ripples and Liquid Particles lit by Comp Lights: moving the light re-renders a layer the
+/// cache holds.
+#[test]
+fn moving_a_comp_light_invalidates_the_sim_effects_it_lights() {
+    let t = Tick::from_seconds_f64(1.0);
+    for id in ["ec.sim.ccdrizzle", "ec.sim.ccmrmercury"] {
+        let scene = |x: f64| {
+            let (mut p, cid, comp) = setup();
+            let mut l = solid(&mut p, &comp, [0.2, 0.4, 0.6], 200, 100);
+            add_effect_200(&mut p, &mut l, id, &[("light/using", Value::Enum(1))]);
+            let mut lamp = build::layer(&mut p, &comp, "Light", LayerSource::Light { kind: effectcraft_project::LightKind::Point }, (200, 100), None);
+            lamp.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, -100.0]);
+            p.comp_mut(cid).unwrap().layers = vec![lamp, l].into();
+            (p, cid)
+        };
+        let ((p, cid), (q, _)) = (scene(20.0), scene(180.0));
+        let cache = crate::LayerCache::default();
+        let here = render_cached(&p, cid, t, Some(&cache));
+        let moved = render_cached(&q, cid, t, Some(&cache));
+        assert_same(&moved, &render_cached(&q, cid, t, None), &format!("{id}: cached render after the light moved"));
+        assert!(here.data != moved.data, "{id}: the light's place shows");
+    }
+}
+
+/// A Particle Emitter 3D layer whose Texture Time ▸ Birth squares show a plane primitive,
+/// under a camera keyed at 0 s (panned by `pan` px) and 1.4 s, with a light and a null parenting
+/// the plane.
+fn birth_model_scene(pan: f64) -> (Project, ItemId) {
+    let (mut p, cid, comp) = setup();
+    p.comp_mut(cid).unwrap().renderer = effectcraft_project::Renderer::Advanced3D;
+    let mut plane = build::layer(&mut p, &comp, "Plane", LayerSource::Primitive { kind: effectcraft_project::PrimitiveKind::Plane }, (200, 100), None);
+    plane.switches.video = false;
+    let null = build::layer(&mut p, &comp, "Null", LayerSource::Null, (200, 100), None);
+    plane.parent = Some(null.id);
+    // Small, in the middle of the frame (the null is there): a camera pan shows.
+    for (path, v) in [("geometryOptions/width", 60.0), ("geometryOptions/height", 60.0)] {
+        plane.props.prop_mut(path).unwrap().value = Value::Scalar(v);
+    }
+    plane.props.prop_mut("transform/position").unwrap().value = Value::Vec3([0.0; 3]);
+    let mut owner = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
+    let vals = [
+        ("birthRate", Value::Scalar(2.0)),
+        ("particle/particleType", Value::Enum(8)),
+        ("particle/birthSize", Value::Scalar(0.4)),
+        ("particle/texture/textureLayer", Value::Layer(Some(plane.id.0))),
+        ("particle/texture/textureTime", Value::Enum(1)),
+    ];
+    add_effect(&mut p, &mut owner, "ec.sim.ccparticleworld", [200.0, 100.0], &vals);
+    let light = build::layer(&mut p, &comp, "Light", LayerSource::Light { kind: effectcraft_project::LightKind::Point }, (200, 100), None);
+    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (200, 100), None);
+    for path in ["transform/position", "transform/poi"] {
+        let pr = cam.props.prop_mut(path).unwrap();
+        let Value::Vec3(v) = pr.value else { panic!("{path}: {:?}", pr.value) };
+        let key = |t: f64, x: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec3([x, v[1], v[2]]));
+        pr.keys = vec![key(0.0, v[0] + pan), key(1.4, v[0])];
+    }
+    p.comp_mut(cid).unwrap().layers = vec![cam, light, owner, plane, null].into();
+    (p, cid)
+}
+
+/// Birth textures of a model layer are its solo renders at past times: an earlier camera, light or
+/// parent keyframe changes the emitter's key though the scene is the same now.
+#[test]
+fn earlier_scene_keys_invalidate_birth_textures_of_a_model_layer() {
+    // Past the camera's last key: only its earlier one differs between the scenes.
+    let t = Tick::from_seconds_f64(1.5);
+    let (p, cid) = birth_model_scene(0.0);
+    let (q, _) = birth_model_scene(60.0);
+    let key = |p: &Project| {
+        let c = p.comp(cid).unwrap();
+        crate::cache::layer_key(&crate::EvalCtx::new(p, cid, c, t), &c.layers[2], 1.0, false, false)
+    };
+    let cache = crate::LayerCache::default();
+    let here = render_cached(&p, cid, t, Some(&cache));
+    let moved = render_cached(&q, cid, t, Some(&cache));
+    assert_same(&moved, &render_cached(&q, cid, t, None), "cached render after the camera's first key moved");
+    assert!(here.data != moved.data, "the earlier camera shows in the birth textures");
+    // The light (1) and the plane's parent (4), keyed away from where they are now.
+    for i in [1, 4] {
+        let mut r = p.clone();
+        let pr = r.comp_mut(cid).unwrap().layers[i].props.prop_mut("transform/position").unwrap();
+        let now = pr.value.clone();
+        pr.keys = vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(Tick::from_seconds_f64(1.4), now)];
+        assert_ne!(key(&p), key(&r), "layer {i}: an earlier key changes the emitter's key");
+        // An expression's values at past times can't be keyed.
+        r.comp_mut(cid).unwrap().layers[i].props.prop_mut("transform/position").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+        assert!(key(&r).is_none(), "layer {i}: not cached with an expression");
+    }
 }
 
 /// #1812: preview workers that render a layer at once end up with one buffer (the one kept

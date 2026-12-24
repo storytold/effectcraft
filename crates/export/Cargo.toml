@@ -18,12 +18,25 @@ craft-video = { workspace = true }
 craft-audio = { workspace = true }
 craft-media = { workspace = true }
 craft-gif = { workspace = true }
+craft-tga = { workspace = true }
 craft-exr = { workspace = true, features = ["decode"] }
 image = { workspace = true, features = ["png", "jpeg", "tiff", "exr", "tga"] }
 rayon = { workspace = true }
 web-time = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(not(any(unix, target_arch = "wasm32")))'.dependencies]
+same-file = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winx = { workspace = true }
 
 [dev-dependencies]
 exr = { workspace = true }

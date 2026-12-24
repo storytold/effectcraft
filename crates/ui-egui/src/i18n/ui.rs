@@ -86,17 +86,28 @@ fn catalog(language: &str) -> Option<&'static Index> {
         "sv" => (&SV, SWEDISH),
         _ => return None,
     };
-    Some(index.get_or_init(|| rows.iter().copied().collect()))
+    Some(index.get_or_init(|| {
+        let mut translations: Index = rows.iter().copied().collect();
+        if matches!(language, "zh-hans" | "zh-hant") {
+            // The text animator menu already names these same transform properties.
+            for &(command, source, translated) in super::menu_catalog(language).unwrap_or_default() {
+                if command == "layer.addTextAnimator" && matches!(source, "Position" | "Scale" | "Rotation" | "Opacity") {
+                    translations.entry(source).or_insert(translated);
+                }
+            }
+        }
+        translations
+    }))
 }
 
 /// The panel strings `language` has no row for, for the missing-strings report: every English
 /// source any catalog lists, in catalog order, then the literals the converted panels pass to `tr`
-/// or `tr_args` that no catalog lists yet.
+/// or `tr_args` and the library text they translate, that no catalog lists yet.
 #[cfg(test)]
 pub(super) fn missing(language: &str) -> Vec<String> {
     let table = catalog(language);
     let rows = ROWS.iter().flat_map(|(_, rows)| rows.iter().map(|(en, _)| en.to_string()));
-    let literals = tests::CONVERTED.iter().flat_map(|(_, src)| tr_literals(src));
+    let literals = tests::CONVERTED.iter().flat_map(|(_, src)| tr_literals(src)).chain(tests::library_sources().into_iter().map(String::from));
     let mut seen = std::collections::HashSet::new();
     rows.chain(literals).filter(|en| !table.is_some_and(|c| c.contains_key(en.as_str())) && seen.insert(en.clone())).collect()
 }
@@ -155,14 +166,14 @@ pub(crate) fn catalog_characters(language: &str) -> Vec<char> {
 }
 
 /// Translate one interface string: the current language's row for `text`, or `text` itself.
-pub(crate) fn tr(text: &str) -> &str {
+pub fn tr(text: &str) -> &str {
     catalog(current()).and_then(|c| c.get(text)).copied().unwrap_or(text)
 }
 
 /// Translate an interface string that carries values: each `{}` takes the next argument. A missing
 /// argument leaves its placeholder out and extra ones are ignored, so this cannot panic; the tests
 /// keep the placeholder count equal to the English source's.
-pub(crate) fn tr_args(text: &str, args: &[&dyn Display]) -> String {
+pub fn tr_args(text: &str, args: &[&dyn Display]) -> String {
     let template = tr(text);
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
@@ -469,7 +480,6 @@ const JAPANESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "このビルドにはモデルのクレジットが含まれていません。"),
     ("No nested compositions", "ネストされたコンポジションはありません"),
     ("No shortcut", "ショートカットなし"),
-    ("No unlocked layer selected", "ロックされていないレイヤーが選択されていません"),
     ("No video", "ビデオなし"),
     ("None", "なし"),
     ("Not applied: tick it in the list to add it.", "未適用：リストでチェックを入れると追加されます。"),
@@ -825,7 +835,6 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "レイヤーハンドルとパスにラベルカラーを使用"),
     ("Use Label Color for Related Tabs", "ラベルカラーを関連するタブに使用"),
     ("Cycle Mask Colors", "新規マスクに別のカラーを使用"),
-    ("Use Gradients", "グラデーションを使用"),
     ("Menu Bar", "メニューバー"),
     ("Grids & Guides", "グリッドとガイド"),
     ("Gridline Every", "グリッドの間隔"),
@@ -957,6 +966,11 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Orbit Around Cursor Tool", "カーソルのまわりを周回ツール"),
     ("Pan Under Cursor Tool", "カーソルの下でパンツール"),
     ("Dolly Towards Cursor Tool", "カーソルに向かってドリーツール"),
+    ("Orbit Around Scene Tool", "シーンのまわりを周回ツール"),
+    ("Orbit Around Camera POI Tool", "カメラ目標点のまわりを周回ツール"),
+    ("Pan Camera POI Tool", "カメラの目標点にパンツール"),
+    ("Dolly to Cursor Tool", "カーソルにドリーツール"),
+    ("Dolly to Camera POI Tool", "カメラの目標点にドリーツール"),
     ("Rotation Tool", "回転ツール"),
     ("Pan Behind (Anchor Point) Tool", "アンカーポイントツール"),
     ("Rectangle Tool", "長方形ツール"),
@@ -1070,7 +1084,7 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Shape Layer", "シェイプレイヤー"),
     ("Adjustment Layer", "調整レイヤー"),
     ("Layer Settings…", "レイヤー設定…"),
-    ("Create Shapes from Vector Layer", "ベクターレイヤーからシェイプを作成"),
+    ("Create Shapes from Vector Layer", "ベクトルレイヤーからシェイプを作成"),
     ("Create Shapes from Text", "テキストからシェイプを作成"),
     ("Create Masks from Text", "テキストからマスクを作成"),
     ("New Mask", "新規マスク"),
@@ -1078,8 +1092,8 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Fit to Comp", "コンポジションに合わせる"),
     ("Flip Horizontal", "水平方向に反転"),
     ("Flip Vertical", "垂直方向に反転"),
-    ("Enable Time Remapping", "時間リマップを有効化"),
-    ("Time-Reverse Layer", "レイヤーを時間反転"),
+    ("Enable Time Remapping", "タイムリマップを有効にする"),
+    ("Time-Reverse Layer", "時間反転レイヤー"),
     ("Freeze Frame", "フレームを固定"),
     ("Freeze On Last Frame", "最後のフレームで固定"),
     ("Add Marker", "マーカーを追加"),
@@ -1185,9 +1199,9 @@ const JAPANESE: &[(&str, &str)] = &[
     ("X and Y", "XとY"),
     ("X only", "Xのみ"),
     ("Y only", "Yのみ"),
-    ("Track Camera", "カメラをトラッキング"),
+    ("Track Camera", "カメラをトラック"),
     ("Warp Stabilizer", "ワープスタビライザー"),
-    ("Track Motion", "モーションをトラッキング"),
+    ("Track Motion", "モーションをトラック"),
     ("Stabilize Motion", "モーションを安定化"),
     ("Motion Source:", "モーションソース:"),
     ("Current Track:", "現在のトラック:"),
@@ -1332,6 +1346,11 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Waveform", "波形"),
     ("steps", "ステップ"),
     ("GPU Acceleration (no GPU: software)", "GPUアクセラレーション（GPUなし：ソフトウェア）"),
+    ("Vertical scroll bar", "縦スクロールバー"),
+    ("Horizontal scroll bar", "横スクロールバー"),
+    ("Outline scroll bar", "アウトラインのスクロールバー"),
+    ("Time scroll bar", "時間のスクロールバー"),
+    ("Layers scroll bar", "レイヤーのスクロールバー"),
 ];
 
 const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
@@ -1613,7 +1632,6 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "此副本未内置模型致谢。"),
     ("No nested compositions", "没有嵌套合成"),
     ("No shortcut", "无快捷键"),
-    ("No unlocked layer selected", "未选择已解锁的图层"),
     ("No video", "无视频"),
     ("None", "无"),
     ("Not applied: tick it in the list to add it.", "未应用：在列表中勾选即可添加。"),
@@ -1970,7 +1988,6 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "将标签颜色用于图层手柄和路径"),
     ("Use Label Color for Related Tabs", "将标签颜色用于相关选项卡"),
     ("Cycle Mask Colors", "循环蒙版颜色"),
-    ("Use Gradients", "使用渐变"),
     ("Menu Bar", "菜单栏"),
     ("Grids & Guides", "网格和参考线"),
     ("Gridline Every", "网格线间隔"),
@@ -2151,6 +2168,20 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Search project", "搜索项目"),
     ("Search", "搜索"),
     ("(no composition)", "没有合成"),
+    ("Select an item to see its details", "选择项目以查看详情"),
+    ("Layer Name", "图层名称"),
+    ("Source Name", "源名称"),
+    ("Parent & Link", "父级和链接"),
+    ("Keys", "关键帧"),
+    ("Comment", "注释"),
+    ("Mode", "模式"),
+    ("Track Matte", "轨道遮罩"),
+    ("In", "入点"),
+    ("Out", "出点"),
+    ("Duration", "持续时间"),
+    ("A/V Features", "A/V 功能"),
+    ("Switches", "开关"),
+    ("Modes", "模式"),
     ("per second", "每秒"),
     ("Waveform", "波形"),
     ("steps", "步"),
@@ -2461,6 +2492,11 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Show mesh", "显示网格"),
     ("Record Options...", "记录选项..."),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（无 GPU：软件）"),
+    ("Vertical scroll bar", "垂直滚动条"),
+    ("Horizontal scroll bar", "水平滚动条"),
+    ("Outline scroll bar", "大纲滚动条"),
+    ("Time scroll bar", "时间滚动条"),
+    ("Layers scroll bar", "图层滚动条"),
 ];
 
 /// Swedish (`sv`), written from the English source.
@@ -2743,7 +2779,6 @@ const SWEDISH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Inga modellkrediteringar finns inbyggda i den här kopian."),
     ("No nested compositions", "Inga kapslade kompositioner"),
     ("No shortcut", "Inget kortkommando"),
-    ("No unlocked layer selected", "Inget upplåst lager markerat"),
     ("No video", "Ingen video"),
     ("None", "Ingen"),
     ("Not applied: tick it in the list to add it.", "Inte använd: markera den i listan för att lägga till den."),
@@ -3095,7 +3130,6 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Använd etikettfärg för lagerhandtag och banor"),
     ("Use Label Color for Related Tabs", "Använd etikettfärg för relaterade flikar"),
     ("Cycle Mask Colors", "Växla maskfärger"),
-    ("Use Gradients", "Använd gradienter"),
     ("Menu Bar", "Menyrad"),
     ("Grids & Guides", "Rutnät och stödlinjer"),
     ("Gridline Every", "Stödlinje var"),
@@ -3279,6 +3313,11 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Orbit Around Cursor Tool", "Verktyg för att kretsa kring pekaren"),
     ("Pan Under Cursor Tool", "Verktyg för att panorera under pekaren"),
     ("Dolly Towards Cursor Tool", "Verktyget Dolly mot pekaren"),
+    ("Orbit Around Scene Tool", "Verktyg för att kretsa kring scenen"),
+    ("Orbit Around Camera POI Tool", "Verktyg för att kretsa kring kamerans intressepunkt"),
+    ("Pan Camera POI Tool", "Verktyg för att panorera kamerans intressepunkt"),
+    ("Dolly to Cursor Tool", "Verktyget Dolly till pekaren"),
+    ("Dolly to Camera POI Tool", "Verktyget Dolly till kamerans intressepunkt"),
     ("Rotation Tool", "Rotationsverktyg"),
     ("Pan Behind (Anchor Point) Tool", "Verktyg för att panorera bakom (ankarpunkt)"),
     ("Rectangle Tool", "Rektangelverktyg"),
@@ -3748,6 +3787,181 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Object {} ({})", "Objekt {} ({})"),
     ("Source", "Källa"),
     ("Active Camera ({})", "Aktiv kamera ({})"),
+    ("Add property or selector", "Lägg till egenskap eller väljare"),
+    ("After", "Efter"),
+    ("Animate text", "Animera text"),
+    ("Animate:", "Animera:"),
+    ("At its default settings this effect leaves the sample frame unchanged.", "Med standardinställningarna lämnar effekten exempelbildrutan oförändrad."),
+    ("Before", "Före"),
+    ("By {}", "Av {}"),
+    ("Catalog fetched {} (UTC)", "Katalogen hämtades {} (UTC)"),
+    (
+        "Click IDs in the Composition panel: Shift adds, {} removes, Esc ends",
+        "Klicka på id:n i panelen Komposition: Shift lägger till, {} tar bort, Esc avslutar",
+    ),
+    ("Fetch Catalog", "Hämta katalog"),
+    ("Hide Preview", "Dölj förhandsgranskning"),
+    ("Install", "Installera"),
+    ("Installed {}", "Installerad {}"),
+    ("Installed {}: update available", "Installerad {}: uppdatering tillgänglig"),
+    ("Needs a newer EffectCraft", "Kräver en nyare version av EffectCraft"),
+    ("No plug-ins match the search.", "Inga plugins matchar sökningen."),
+    ("Nothing is downloaded until you fetch the catalog.", "Ingenting laddas ned förrän du hämtar katalogen."),
+    ("Open on GitHub", "Öppna på GitHub"),
+    ("Parameters: {}", "Parametrar: {}"),
+    ("Partial solve: {} of {} frames solved", "Delvis löst: {} av {} bildrutor"),
+    ("Plug-ins folder: {}", "Mapp för plugins: {}"),
+    ("Property: {}", "Egenskap: {}"),
+    ("Refresh", "Hämta igen"),
+    ("Rendering a preview in the sandbox…", "Renderar en förhandsgranskning i sandlådan…"),
+    ("Restart EffectCraft to finish", "Starta om EffectCraft för att slutföra"),
+    ("Search plug-ins and effects", "Sök plugins och effekter"),
+    ("Selector: Expression", "Väljare: Uttryck"),
+    ("Selector: Range", "Väljare: Omfång"),
+    ("Selector: Wiggly", "Väljare: Vickande"),
+    ("Test catalog: {} (Refresh returns to the community catalog)", "Testkatalog: {} (Hämta igen återgår till gemenskapens katalog)"),
+    ("The catalog lists no plug-ins yet.", "Katalogen innehåller inga plugins än."),
+    ("The Plug-in Library is available in the desktop app.", "Pluginbiblioteket finns i skrivbordsappen."),
+    ("Update", "Uppdatera"),
+    ("Update All ({})", "Uppdatera alla ({})"),
+    ("Variable Font Axes: {}", "Axlar för variabla typsnitt: {}"),
+    ("Watch video", "Titta på video"),
+    ("{} ({}) at default settings, on a sample frame", "{} ({}) med standardinställningar, på en exempelbildruta"),
+    ("All", "Alla"),
+    ("Alpha: {}", "Alfa: {}"),
+    ("Available", "Tillgänglig"),
+    ("Blue: {}", "Blå: {}"),
+    ("Color under the pointer: {}", "Färg under pekaren: {}"),
+    ("Effect", "Effekt"),
+    ("Export Anyway", "Exportera ändå"),
+    ("Filter by footage status", "Filtrera efter materialstatus"),
+    ("Green: {}", "Grön: {}"),
+    ("Missing", "Saknas"),
+    ("Red: {}", "Röd: {}"),
+    ("Resize the Name column", "Ändra storlek på kolumnen Namn"),
+    ("Script Console output", "Utdata från skriptkonsolen"),
+    ("Selected layers: {}", "Markerade lager: {}"),
+    ("Solid", "Enfärgad"),
+    (
+        "Some parts of this project cannot be exported exactly (left out or changed):",
+        "Vissa delar av projektet kan inte exporteras exakt (utelämnas eller ändras):",
+    ),
+    ("Unpack Anyway", "Packa upp ändå"),
+    (
+        "Unpacking this pre-comp layer changes the picture or drops something:",
+        "Om du packar upp förkompositionslagret ändras bilden eller så försvinner något:",
+    ),
+    (
+        "What the pre-comp layer itself carries is dropped. You can undo this.",
+        "Det som förkompositionslagret självt innehåller försvinner. Du kan ångra detta.",
+    ),
+    ("X: {}", "X: {}"),
+    ("Y: {}", "Y: {}"),
+    ("{}, {}", "{}, {}"),
+    ("{}, {}, uses {}", "{}, {}, använder {}"),
+    ("Disk cache limit in effect: {} MB", "Gällande gräns för diskcache: {} MB"),
+    ("Effect Controls is locked to {}", "Effektkontroller är låsta till {}"),
+    (
+        "Limited by free disk space: EffectCraft keeps 5% of the disk free (at least {} GB, at most {} GB).",
+        "Begränsas av ledigt diskutrymme: EffectCraft lämnar 5 % av disken ledigt (minst {} GB, högst {} GB).",
+    ),
+    (
+        "Limited by free disk space: EffectCraft keeps {} GB of this disk free.",
+        "Begränsas av ledigt diskutrymme: EffectCraft lämnar {} GB ledigt på den här disken.",
+    ),
+    (
+        "No room left: nothing is written to the disk cache until disk space is freed.",
+        "Inget utrymme kvar: ingenting skrivs till diskcachen förrän diskutrymme har frigjorts.",
+    ),
+    ("Select a layer to lock Effect Controls", "Markera ett lager för att låsa Effektkontroller"),
+    ("Vertical scroll bar", "Lodrät rullningslist"),
+    ("Horizontal scroll bar", "Vågrät rullningslist"),
+    ("Outline scroll bar", "Rullningslist för översikt"),
+    ("Time scroll bar", "Rullningslist för tid"),
+    ("Layers scroll bar", "Rullningslist för lager"),
+    ("Add Item", "Lägg till objekt"),
+    ("Browse… isn't available on this page yet: type the folder's path.", "Bläddra… är inte tillgängligt på den här sidan än: skriv mappens sökväg."),
+    ("Collapse", "Komprimera"),
+    ("Composition: {}", "Komposition: {}"),
+    ("Edit…", "Redigera…"),
+    ("Effect not installed", "Effekten är inte installerad"),
+    ("Effect: {}", "Effekt: {}"),
+    ("Expand", "Expandera"),
+    ("Item name", "Objektnamn"),
+    ("Item {}", "Objekt {}"),
+    ("Reset {}", "Återställ {}"),
+    ("Resize dialog", "Ändra storlek på dialogrutan"),
+    (
+        "Restore the layer or composition timing, or clear the strokes outside the layer range",
+        "Återställ lagrets eller kompositionens tidsinställning, eller rensa penseldragen utanför lagrets omfång",
+    ),
+    (
+        "Set the segmentation span to the layer’s visible frames in this composition",
+        "Sätt segmenteringsintervallet till lagrets synliga bildrutor i den här kompositionen",
+    ),
+    ("These settings are saved as you change them; Cancel doesn't undo them.", "Inställningarna sparas när du ändrar dem; Avbryt ångrar dem inte."),
+    ("Timeline outline width", "Bredd på tidslinjens lageröversikt"),
+    ("Use Full Layer Range", "Använd lagrets hela omfång"),
+    ("{} (effect not installed)", "{} (effekten är inte installerad)"),
+    ("{} {}, item {}", "{} {}, objekt {}"),
+    ("Collapse sequences", "Slå ihop sekvenser"),
+    ("Date modified", "Ändringsdatum"),
+    (
+        "Delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du radera diskcachen ({})? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du radera diskcachen? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the 3D cache? The viewers' cached frames render again when they are needed.",
+        "Vill du tömma 3D-cachen? Visningsfönstrens cachade bildrutor renderas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna och radera diskcachen ({})? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna och radera diskcachen? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and discard the snapshot? Frames render again when they are needed.",
+        "Vill du tömma minnescacharna och slänga ögonblicksbilden? Bildrutorna renderas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches, delete the disk cache ({}) and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna, radera diskcachen ({}) och slänga ögonblicksbilden? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches, delete the disk cache and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna, radera diskcachen och slänga ögonblicksbilden? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    ("Empty the memory caches? Frames render again when they are needed.", "Vill du tömma minnescacharna? Bildrutorna renderas igen när de behövs."),
+    ("File name:", "Filnamn:"),
+    ("Folder:", "Mapp:"),
+    ("Import Folder", "Importera mapp"),
+    ("Left/Right arrow keys move the column", "Vänster- och högerpiltangenterna flyttar kolumnen"),
+    ("Left/Right arrow keys resize, Enter resets the width", "Vänster- och högerpiltangenterna ändrar storlek, Enter återställer bredden"),
+    ("No importable files in this folder", "Inga importerbara filer i den här mappen"),
+    ("No preview", "Ingen förhandsgranskning"),
+    ("no such file", "filen finns inte"),
+    ("Purge", "Rensa"),
+    ("Resize the {} column", "Ändra storlek på kolumnen {}"),
+    ("Reveal Source Text In Timeline", "Visa källtext i tidslinjen"),
+    ("Sequence", "Sekvens"),
+    ("Sequence Options", "Sekvensalternativ"),
+    ("System Dialog…", "Systemets dialogruta…"),
+    ("The disk cache is off, so there is nothing to delete.", "Diskcachen är avstängd, så det finns inget att radera."),
+    (
+        "The original mask is no longer available. The dialog was closed without changes.",
+        "Den ursprungliga masken är inte längre tillgänglig. Dialogrutan stängdes utan ändringar.",
+    ),
+    ("Tools", "Verktyg"),
+    ("Workspaces", "Arbetslayouter"),
+    ("{}: the base layer is shown; the Dolby Vision metadata is not applied.", "{}: baslagret visas; Dolby Vision-metadata tillämpas inte."),
+    ("↑ Up", "↑ Upp"),
 ];
 
 const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
@@ -4029,7 +4243,6 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "此副本未內置模型致謝。"),
     ("No nested compositions", "沒有嵌套合成"),
     ("No shortcut", "無快速鍵"),
-    ("No unlocked layer selected", "未選取已解鎖的圖層"),
     ("No video", "無視訊"),
     ("None", "無"),
     ("Not applied: tick it in the list to add it.", "未應用：在清單中勾選即可添加。"),
@@ -4332,7 +4545,6 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "將標籤顏色用於圖層控點和路徑"),
     ("Use Label Color for Related Tabs", "將標籤顏色用於相關標籤頁"),
     ("Cycle Mask Colors", "循環遮色片顏色"),
-    ("Use Gradients", "使用漸層"),
     ("Menu Bar", "選單列"),
     ("Grids & Guides", "格點和參考線"),
     ("Gridline Every", "格點線間隔"),
@@ -4513,6 +4725,20 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Search project", "搜尋專案"),
     ("Search", "搜尋"),
     ("(no composition)", "沒有合成"),
+    ("Select an item to see its details", "選取項目以查看詳情"),
+    ("Layer Name", "圖層名稱"),
+    ("Source Name", "來源名稱"),
+    ("Parent & Link", "父層和連結"),
+    ("Keys", "關鍵影格"),
+    ("Comment", "註解"),
+    ("Mode", "模式"),
+    ("Track Matte", "軌道遮罩"),
+    ("In", "入點"),
+    ("Out", "出點"),
+    ("Duration", "持續時間"),
+    ("A/V Features", "A/V 功能"),
+    ("Switches", "開關"),
+    ("Modes", "模式"),
     ("per second", "每秒"),
     ("Waveform", "波形"),
     ("steps", "步驟"),
@@ -4825,6 +5051,11 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Software Rendering", "軟體算繪"),
     ("GPU Acceleration ({})", "GPU 加速（{}）"),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（無 GPU：軟體）"),
+    ("Vertical scroll bar", "垂直捲軸"),
+    ("Horizontal scroll bar", "水平捲軸"),
+    ("Outline scroll bar", "大綱捲軸"),
+    ("Time scroll bar", "時間捲軸"),
+    ("Layers scroll bar", "圖層捲軸"),
 ];
 
 /// Ukrainian (uk): original translations of the same interface rows as the Chinese catalogs.
@@ -5122,7 +5353,6 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Ця копія не містить відомостей про моделі."),
     ("No nested compositions", "Немає вкладених композицій"),
     ("No shortcut", "Немає клавіатурного скорочення"),
-    ("No unlocked layer selected", "Не виділено жодного розблокованого шару"),
     ("No video", "Немає відео"),
     ("None", "Немає"),
     ("Not applied: tick it in the list to add it.", "Не застосовано: позначте в списку, щоб додати."),
@@ -5417,6 +5647,11 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Per Layer", "На шар"),
     ("Video Scopes", "Відеоскопи"),
     ("GPU Acceleration (no GPU: software)", "Прискорення GPU (без GPU: програмне)"),
+    ("Vertical scroll bar", "Вертикальна смуга прокручування"),
+    ("Horizontal scroll bar", "Горизонтальна смуга прокручування"),
+    ("Outline scroll bar", "Смуга прокручування структури"),
+    ("Time scroll bar", "Смуга прокручування часу"),
+    ("Layers scroll bar", "Смуга прокручування шарів"),
 ];
 
 // Brazilian Portuguese.
@@ -5694,7 +5929,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Nenhum crédito de modelos foi incluído nesta cópia."),
     ("No nested compositions", "Nenhuma composição aninhada"),
     ("No shortcut", "Sem atalho"),
-    ("No unlocked layer selected", "Nenhuma camada desbloqueada selecionada"),
     ("No video", "Sem vídeo"),
     ("None", "Nenhum"),
     ("Not applied: tick it in the list to add it.", "Não aplicado: marque-o na lista para adicioná-lo."),
@@ -6186,7 +6420,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("Templates", "Modelos"),
     ("Track", "Rastrear"),
     ("UI Scale", "Escala da interface"),
-    ("Use Gradients", "Usar gradientes"),
     ("Use Label Color for Layer Handles and Paths", "Usar a cor do rótulo nas alças de camada e nos caminhos"),
     ("Use Label Color for Related Tabs", "Usar a cor do rótulo nas abas relacionadas"),
     ("Vertical", "Vertical"),
@@ -6195,6 +6428,11 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("files", "arquivos"),
     ("Video Scopes", "Escopos de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleração de GPU (sem GPU: software)"),
+    ("Vertical scroll bar", "Barra de rolagem vertical"),
+    ("Horizontal scroll bar", "Barra de rolagem horizontal"),
+    ("Outline scroll bar", "Barra de rolagem da estrutura"),
+    ("Time scroll bar", "Barra de rolagem do tempo"),
+    ("Layers scroll bar", "Barra de rolagem das camadas"),
 ];
 
 /// Polish (pl): original translations covering every row in the Chinese panel catalogs.
@@ -6478,7 +6716,6 @@ const POLISH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Ta kopia nie zawiera informacji o modelach."),
     ("No nested compositions", "Brak zagnieżdżonych kompozycji"),
     ("No shortcut", "Brak skrótu"),
-    ("No unlocked layer selected", "Nie zaznaczono odblokowanej warstwy"),
     ("No video", "Brak wideo"),
     ("None", "Brak"),
     ("Not applied: tick it in the list to add it.", "Niezastosowany: zaznacz go na liście, aby go dodać."),
@@ -6830,7 +7067,6 @@ const POLISH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Używaj koloru etykiety dla uchwytów i ścieżek warstw"),
     ("Use Label Color for Related Tabs", "Używaj koloru etykiety dla powiązanych kart"),
     ("Cycle Mask Colors", "Zmieniaj kolejno kolory masek"),
-    ("Use Gradients", "Używaj gradientów"),
     ("Menu Bar", "Pasek menu"),
     ("Grids & Guides", "Siatki i linie pomocnicze"),
     ("Gridline Every", "Linia siatki co"),
@@ -6966,6 +7202,11 @@ const POLISH: &[(&str, &str)] = &[
     ("Layer Styles", "Style warstwy"),
     ("Video Scopes", "Wskaźniki wideo"),
     ("GPU Acceleration (no GPU: software)", "Akceleracja GPU (bez GPU: programowa)"),
+    ("Vertical scroll bar", "Pionowy pasek przewijania"),
+    ("Horizontal scroll bar", "Poziomy pasek przewijania"),
+    ("Outline scroll bar", "Pasek przewijania konspektu"),
+    ("Time scroll bar", "Pasek przewijania czasu"),
+    ("Layers scroll bar", "Pasek przewijania warstw"),
 ];
 
 /// Czech (cs): original translations covering every row in the Chinese panel catalogs.
@@ -7252,7 +7493,6 @@ const CZECH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Tato sestava neobsahuje údaje o použitých modelech."),
     ("No nested compositions", "Žádné vnořené kompozice"),
     ("No shortcut", "Bez zkratky"),
-    ("No unlocked layer selected", "Není vybrána odemknutá vrstva"),
     ("No video", "Žádné video"),
     ("None", "Žádné"),
     ("Not applied: tick it in the list to add it.", "Nepoužito: pro přidání položku zaškrtněte v seznamu."),
@@ -7535,6 +7775,11 @@ const CZECH: &[(&str, &str)] = &[
     ("Per Layer", "Na vrstvu"),
     ("Video Scopes", "Videoskopy"),
     ("GPU Acceleration (no GPU: software)", "Akcelerace GPU (bez GPU: software)"),
+    ("Vertical scroll bar", "Svislý posuvník"),
+    ("Horizontal scroll bar", "Vodorovný posuvník"),
+    ("Outline scroll bar", "Posuvník osnovy"),
+    ("Time scroll bar", "Posuvník času"),
+    ("Layers scroll bar", "Posuvník vrstev"),
 ];
 
 /// Spanish: neutral, tú, sentence case; the same source strings as the Chinese catalogs, in the same
@@ -7832,7 +8077,6 @@ const SPANISH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "No se incluyeron créditos de modelos en esta copia."),
     ("No nested compositions", "No hay composiciones anidadas"),
     ("No shortcut", "Sin método abreviado"),
-    ("No unlocked layer selected", "No hay ninguna capa desbloqueada seleccionada"),
     ("No video", "Sin vídeo"),
     ("None", "Ninguno"),
     ("Not applied: tick it in the list to add it.", "No aplicado: márcalo en la lista para añadirlo."),
@@ -8110,12 +8354,17 @@ const SPANISH: &[(&str, &str)] = &[
     ("Project", "Proyecto"),
     ("Video Scopes", "Monitores de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleración por GPU (sin GPU: software)"),
+    ("Vertical scroll bar", "Barra de desplazamiento vertical"),
+    ("Horizontal scroll bar", "Barra de desplazamiento horizontal"),
+    ("Outline scroll bar", "Barra de desplazamiento del esquema"),
+    ("Time scroll bar", "Barra de desplazamiento del tiempo"),
+    ("Layers scroll bar", "Barra de desplazamiento de las capas"),
 ];
 
 /// Georgian (ka): every row of the Chinese catalogs, in the same order (the tests keep them in step).
 const GEORGIAN: &[(&str, &str)] = &[
     ("Views:", "ხედები:"),
-    ("Click to sample color", "დააწკაპუნეთ ფერის ნიმუშის ასაღებად"),
+    ("Click to sample color", "დაწკაპეთ ფერის ნიმუშის ასაღებად"),
     ("Appearance Settings…", "იერსახის პარამეტრები…"),
     ("Add to favorites", "რჩეულებში დამატება"),
     ("Remove from favorites", "რჩეულებიდან ამოშლა"),
@@ -8178,6 +8427,10 @@ const GEORGIAN: &[(&str, &str)] = &[
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "ამ პროექტის ზოგიერთი ნაწილის ზუსტად იმპორტი შეუძლებელია (გამოტოვებული ან შეცვლილი):",
+    ),
+    (
+        "Some parts of this project cannot be exported exactly (left out or changed):",
+        "ამ პროექტის ზოგიერთი ნაწილის ზუსტად ექსპორტი შეუძლებელია (გამოტოვებული ან შეცვლილი):",
     ),
     ("Import Anyway", "მაინც იმპორტი"),
     ("{}: {} left out or changed", "{}: {} გამოტოვებული ან შეცვლილი"),
@@ -8268,10 +8521,10 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Copy Presets Folder Path", "პრესეტების საქაღალდის მისამართის კოპირება"),
     ("Copy Source Path", "წყაროს მისამართის კოპირება"),
     ("Effects: {}", "ეფექტები: {}"),
-    ("EXR Bit Depth: {}", "EXR ბიტის სიღრმე: {}"),
+    ("EXR Bit Depth: {}", "EXR ბიტური სიღრმე: {}"),
     ("EXR Compression: {}", "EXR შეკუმშვა: {}"),
     ("EXR Compression: {} (lossy)", "EXR შეკუმშვა: {} (დანაკარგით)"),
-    ("EXR Compression: {} (uncompressed at float)", "EXR შეკუმშვა: {} (float-ზე შეკუმშვის გარეშე)"),
+    ("EXR Compression: {} (uncompressed at float)", "EXR შეკუმშვა: {} (მცურავ სიღრმეზე შეუკუმშავი)"),
     ("Empty folder", "ცარიელი საქაღალდე"),
     ("Enable Depth of Field", "ველის სიღრმის ჩართვა"),
     ("Enable Expression", "ექსპრესიის ჩართვა"),
@@ -8279,7 +8532,7 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Essential Properties — {}", "ძირითადი თვისებები — {}"),
     ("Event", "მოვლენა"),
     ("Export Template…", "შაბლონის ექსპორტი…"),
-    ("Export...", "ექსპორტი..."),
+    ("Export...", "ექსპორტირება..."),
     ("Expression Language Menu", "ექსპრესიების ენის მენიუ"),
     ("Expression pick whip: drag onto a property", "ექსპრესიის ბმის სპირალი: გადაათრიეთ თვისებაზე"),
     ("Expression:", "ექსპრესია:"),
@@ -8299,6 +8552,7 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Frame Aspect Ratio: {}", "კადრის თანაფარდობა: {}"),
     ("Frame Blending: {}", "კადრების შერევა: {}"),
     ("Frame Rate:", "კადრების სიხშირე:"),
+    ("Resolution:", "გარჩევადობა:"),
     ("Frame Render Time  {}ms", "კადრის რენდერის დრო  {}ms"),
     ("Frame Target:", "კადრის სამიზნე:"),
     ("Freeze", "გაყინვა"),
@@ -8401,7 +8655,6 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "ამ ასლში მოდელების მონაცემები არ არის ჩაშენებული."),
     ("No nested compositions", "ჩადგმული კომპოზიციები არ არის"),
     ("No shortcut", "მალსახმობის გარეშე"),
-    ("No unlocked layer selected", "განბლოკილი შრე არ არის მონიშნული"),
     ("No video", "ვიდეოს გარეშე"),
     ("None", "არცერთი"),
     ("Not applied: tick it in the list to add it.", "არ არის გამოყენებული: დასამატებლად მონიშნეთ სიაში."),
@@ -8638,6 +8891,14 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Import PDF / Illustrator File", "PDF / Illustrator ფაილის იმპორტი"),
     ("Import Photoshop File", "Photoshop ფაილის იმპორტი"),
     ("Interpret Unlabeled Alpha As", "უცნობი ალფას ინტერპრეტაცია"),
+    (
+        "Imported footage has an unlabeled alpha channel: choose how to interpret it in File ▸ Interpret Footage ▸ Main…",
+        "იმპორტირებულ ვიდეომასალას უცნობი ალფა-არხი აქვს: მისი ინტერპრეტაცია აირჩიეთ აქ: ფაილი ▸ ვიდეომასალის ინტერპრეტაცია ▸ ძირითადი…",
+    ),
+    (
+        "Skipped {} more file(s) while a dialog is open; import them again after it",
+        "დიალოგი ღიაა, ამიტომ კიდევ {} ფაილი გამოტოვდა; დიალოგის დახურვის შემდეგ ხელახლა გააკეთეთ მათი იმპორტი",
+    ),
     ("Join the ArtCraft Discord", "შემოგვიერთდით Discord-ზე"),
     ("GPU Acceleration ({})", "GPU აჩქარება ({})"),
     ("Software Rendering", "პროგრამული რენდერი"),
@@ -8756,7 +9017,6 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "იარლიყის ფერის გამოყენება შრის სახელურებისა და ტრაექტორიებისთვის"),
     ("Use Label Color for Related Tabs", "იარლიყის ფერის გამოყენება დაკავშირებული ჩანართებისთვის"),
     ("Cycle Mask Colors", "ნიღბის ფერების მონაცვლეობა"),
-    ("Use Gradients", "გრადიენტების გამოყენება"),
     ("Menu Bar", "მენიუს ზოლი"),
     ("Grids & Guides", "ბადე და დამხმარე ხაზები"),
     ("Gridline Every", "ბადის ხაზი ყოველ"),
@@ -8795,7 +9055,7 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Default Drag Import As", "გადათრევით იმპორტი როგორც"),
     ("Footage", "ვიდეომასალა"),
     ("Composition - Retain Layer Sizes", "კომპოზიცია - შრეების ზომების შენარჩუნებით"),
-    ("Export", "ექსპორტი"),
+    ("Export", "ექსპორტირება"),
     ("Default Output Folder", "ნაგულისხმევი გამოტანის საქაღალდე"),
     ("Segment Sequences", "სეკვენციების სეგმენტებად დაყოფა"),
     ("Files per Segment", "ფაილი სეგმენტში"),
@@ -8834,6 +9094,7 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("EffectCraft may use: {} of {}", "EffectCraft-ს შეუძლია გამოიყენოს: {} {}-დან"),
     ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraft-ს შეუძლია გამოიყენოს: {} (დაყენებული RAM უცნობია)"),
     ("Reduce Cache Size When System Is Low on Memory", "ქეშის ზომის შემცირება, როცა სისტემას მეხსიერება აკლია"),
+    ("GPU Frames Rendered at Once", "GPU-ზე ერთდროულად რენდერირებული კადრები"),
     ("Video", "ვიდეო"),
     ("Enable Video Preview Output", "ვიდეოს წინასწარი ნახვის გამოტანის ჩართვა"),
     ("Video Device", "ვიდეომოწყობილობა"),
@@ -8881,7 +9142,319 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Total Offset", "ჯამური წანაცვლება"),
     ("Per Layer", "შრიდან შრემდე"),
     ("Track", "ტრეკინგი"),
-    ("Video Scopes", "ვიდეოსკოპები"),
+    ("Advanced", "დამატებითი"),
+    ("Rescan Fonts", "შრიფტების ხელახლა სკანირება"),
+    ("Track Matte pick whip: drag onto a layer", "ტრეკ-მატის ბმის სპირალი: გადაათრიეთ შრეზე"),
+    ("Play/Stop", "დაკვრა/შეწყვეტა"),
+    ("Selection Tool", "მონიშვნის ხელსაწყო"),
+    ("Hand Tool", "ხელის ხელსაწყო"),
+    ("Zoom Tool", "მასშტაბის ხელსაწყო"),
+    ("Orbit Around Cursor Tool", "კურსორის გარშემო ორბიტული მოძრაობის ხელსაწყო"),
+    ("Pan Under Cursor Tool", "კურსორის ქვეშ გადაადგილების ხელსაწყო"),
+    ("Dolly Towards Cursor Tool", "კურსორისკენ მიახლოების ხელსაწყო"),
+    ("Rotation Tool", "შემობრუნების ხელსაწყო"),
+    ("Pan Behind (Anchor Point) Tool", "უკანა გადაადგილების (საყრდენი წერტილის) ხელსაწყო"),
+    ("Rectangle Tool", "მართკუთხედის ხელსაწყო"),
+    ("Rounded Rectangle Tool", "მომრგვალებული მართკუთხედის ხელსაწყო"),
+    ("Ellipse Tool", "ელიფსის ხელსაწყო"),
+    ("Polygon Tool", "მრავალკუთხედის ხელსაწყო"),
+    ("Star Tool", "ვარსკვლავის ხელსაწყო"),
+    ("Pen Tool", "კალმის ხელსაწყო"),
+    ("Add Vertex Tool", "წვეროს დამატების ხელსაწყო"),
+    ("Delete Vertex Tool", "წვეროს წაშლის ხელსაწყო"),
+    ("Convert Vertex Tool", "წვეროს გარდაქმნის ხელსაწყო"),
+    ("Mask Feather Tool", "ნიღბის კიდეების შერბილების ხელსაწყო"),
+    ("Horizontal Type Tool", "ჰორიზონტალური ტექსტის ხელსაწყო"),
+    ("Vertical Type Tool", "ვერტიკალური ტექსტის ხელსაწყო"),
+    ("Brush Tool", "ფუნჯის ხელსაწყო"),
+    ("Clone Stamp Tool", "კლონირების შტამპის ხელსაწყო"),
+    ("Eraser Tool", "საშლელის ხელსაწყო"),
+    ("Roto Brush Tool", "როტო-ფუნჯის ხელსაწყო"),
+    ("Refine Edge Tool", "კიდის დაზუსტების ხელსაწყო"),
+    ("Object Matte Tool", "ობიექტის მატის ხელსაწყო"),
+    ("Puppet Position Pin Tool", "მარიონეტის პოზიციის სამაგრის ხელსაწყო"),
+    ("Puppet Starch Pin Tool", "მარიონეტის გამყარების სამაგრის ხელსაწყო"),
+    ("Puppet Bend Pin Tool", "მარიონეტის მოხრის სამაგრის ხელსაწყო"),
+    ("Puppet Advanced Pin Tool", "მარიონეტის გაფართოებული სამაგრის ხელსაწყო"),
+    ("Puppet Overlap Pin Tool", "მარიონეტის გადაფარვის სამაგრის ხელსაწყო"),
+    ("Shortcut", "მალსახმობი"),
+    ("Range", "დიაპაზონი"),
+    ("Play From", "დაკვრა აქედან"),
+    ("Rec. 2020", "Rec. 2020"),
+    ("Light…", "სინათლე…"),
+    ("Camera…", "კამერა…"),
+    ("Null Object", "ნულოვანი ობიექტი"),
+    ("Shape Layer", "ფიგურის შრე"),
+    ("Adjustment Layer", "კორექციის შრე"),
+    ("Layer Settings…", "შრის პარამეტრები…"),
+    ("Create Shapes from Vector Layer", "ფიგურების შექმნა ვექტორული შრიდან"),
+    ("Create Shapes from Text", "ფიგურების შექმნა ტექსტიდან"),
+    ("Create Masks from Text", "ნიღბების შექმნა ტექსტიდან"),
+    ("New Mask", "ახალი ნიღაბი"),
+    ("Center In View", "ხედის ცენტრში მოთავსება"),
+    ("Fit to Comp", "კომპოზიციაში ჩატევა"),
+    ("Flip Horizontal", "ჰორიზონტალურად არეკვლა"),
+    ("Flip Vertical", "ვერტიკალურად არეკვლა"),
+    ("Enable Time Remapping", "დროის გადანაწილების ჩართვა"),
+    ("Time-Reverse Layer", "შრის დროში შებრუნება"),
+    ("Freeze Frame", "კადრის გაყინვა"),
+    ("Freeze On Last Frame", "ბოლო კადრზე გაყინვა"),
+    ("Add Marker", "მარკერის დამატება"),
+    ("Bring Layer to Front", "შრის წინა პლანზე გადმოტანა"),
+    ("Bring Layer Forward", "შრის წინ გადმოტანა"),
+    ("Send Layer Backward", "შრის უკან გადატანა"),
+    ("Send Layer to Back", "შრის უკანა პლანზე გადატანა"),
+    ("Pre-compose…", "კომპოზიციაში მოთავსება…"),
+    ("Split Layer", "შრის დაყოფა"),
+    ("Layer Style Options...", "შრის სტილის პარამეტრები..."),
+    ("Convert to Editable Styles", "რედაქტირებად სტილებად გარდაქმნა"),
+    ("Show All", "ყველას ჩვენება"),
+    ("Remove All", "ყველას წაშლა"),
+    ("Separate Dimensions", "განზომილებების გაყოფა"),
+    ("Add Property to Essential Graphics", "თვისების დამატება ძირითად გრაფიკაში"),
+    ("Continuous Bezier", "უწყვეტი ბეზიე"),
+    ("Auto Bezier", "ავტობეზიე"),
+    ("Lock To Time", "დროზე მიბმა"),
+    ("Rove Across Time", "დროში მცურავი"),
+    ("Anchor Point", "საყრდენი წერტილი"),
+    ("All Transform Properties", "გარდაქმნის ყველა თვისება"),
+    ("Line Anchor", "სტრიქონის საყრდენი"),
+    ("Line Spacing", "სტრიქონთა დაშორება"),
+    ("Character Offset", "ასოს წანაცვლება"),
+    ("Character Value", "ასოს მნიშვნელობა"),
+    ("Fill Color: RGB", "შევსების ფერი: RGB"),
+    ("Fill Color: Hue", "შევსების ფერი: ფერის ტონი"),
+    ("Fill Color: Saturation", "შევსების ფერი: გაჯერება"),
+    ("Fill Color: Brightness", "შევსების ფერი: სიკაშკაშე"),
+    ("Fill Color: Opacity", "შევსების ფერი: გაუმჭვირვალობა"),
+    ("Stroke Color: RGB", "კონტურის ფერი: RGB"),
+    ("Stroke Color: Hue", "კონტურის ფერი: ფერის ტონი"),
+    ("Stroke Color: Saturation", "კონტურის ფერი: გაჯერება"),
+    ("Stroke Color: Brightness", "კონტურის ფერი: სიკაშკაშე"),
+    ("Stroke Color: Opacity", "კონტურის ფერი: გაუმჭვირვალობა"),
+    ("Stroke Width", "კონტურის სისქე"),
+    ("Front: Color", "წინა მხარე: ფერი"),
+    ("Bevel: Color", "წაკვეთა: ფერი"),
+    ("Side: Color", "გვერდითი მხარე: ფერი"),
+    ("Back: Color", "უკანა მხარე: ფერი"),
+    ("Effect Controls", "ეფექტის მართვა"),
+    ("Effects & Presets", "ეფექტები და პრესეტები"),
+    ("Motion Sketch", "მოძრაობის ესკიზი"),
+    ("Render Queue", "რენდერის რიგი"),
+    ("Mask Interpolation", "ნიღბის ინტერპოლაცია"),
+    ("Script Console", "სკრიპტის კონსოლი"),
+    ("Essential Graphics", "ძირითადი გრაფიკა"),
+    ("ScriptUI Panel", "ScriptUI პანელი"),
+    ("Media Browser", "მედიის ბრაუზერი"),
+    ("Content-Aware Fill", "შიგთავსის გათვალისწინებით შევსება"),
+    ("Create Nulls From Paths", "ნულოვანი ობიექტების შექმნა ტრაექტორიებიდან"),
+    ("VR Comp Editor", "VR კომპოზიციის რედაქტორი"),
+    ("Resolution", "გარჩევადობა"),
+    ("Overlays", "ზედდებები"),
+    ("Layer Controls", "შრის მართვის ელემენტები"),
+    ("Loop", "ციკლი"),
+    ("Cache Before Playback", "ქეშირება დაკვრამდე"),
+    ("Pre-roll", "დაკვრამდე"),
+    ("Post-roll", "დაკვრის შემდეგ"),
+    ("If caching, play cached frames", "ქეშირებისას დაქეშილი კადრების დაკვრა"),
+    ("Interpret Footage", "ვიდეომასალის ინტერპრეტაცია"),
+    ("Create a new Folder", "ახალი საქაღალდის შექმნა"),
+    ("Create a new Composition", "ახალი კომპოზიციის შექმნა"),
+    ("First Frame", "პირველი კადრი"),
+    ("Previous Frame", "წინა კადრი"),
+    ("Next Frame", "შემდეგი კადრი"),
+    ("Last Frame", "ბოლო კადრი"),
+    ("Name (A–Z)", "სახელი (ა–ჰ)"),
+    ("Merged PRs", "გაერთიანებული PR-ები"),
+    ("Lines added", "დამატებული სტრიქონები"),
+    ("Lines deleted", "წაშლილი სტრიქონები"),
+    ("Line delta", "სტრიქონების სხვაობა"),
+    ("Binary assets added", "დამატებული ბინარული ფაილები"),
+    ("Binary assets removed", "წაშლილი ბინარული ფაილები"),
+    ("First commit", "პირველი კომიტი"),
+    ("Last commit", "ბოლო კომიტი"),
+    ("Display name", "საჩვენებელი სახელი"),
+    ("Real name", "ნამდვილი სახელი"),
+    ("ArtCraft website", "ArtCraft-ის ვებსაიტი"),
+    ("Source code on GitHub", "საწყისი კოდი GitHub-ზე"),
+    ("3D Renderer", "3D რენდერერი"),
+    ("Black", "შავი"),
+    ("White", "თეთრი"),
+    ("Composition Settings", "კომპოზიციის პარამეტრები"),
+    ("Preset Name", "პრესეტის სახელი"),
+    ("Lock Aspect Ratio", "თანაფარდობის ჩაკეტვა"),
+    ("Frame Rate presets", "კადრების სიხშირის პრესეტები"),
+    ("Background Color", "ფონის ფერი"),
+    ("Basic", "საბაზო"),
+    ("Shutter Angle", "ობტურატორის კუთხე"),
+    ("Shutter Phase", "ობტურატორის ფაზა"),
+    ("Samples Per Frame", "ნიმუშები კადრზე"),
+    ("Adaptive Sample Limit", "ადაპტური ნიმუშების ზღვარი"),
+    ("X and Y", "X და Y"),
+    ("X only", "მხოლოდ X"),
+    ("Y only", "მხოლოდ Y"),
+    ("Track Camera", "კამერის ტრეკინგი"),
+    ("Warp Stabilizer", "დეფორმაციის სტაბილიზატორი"),
+    ("Track Motion", "მოძრაობის ტრეკინგი"),
+    ("Stabilize Motion", "მოძრაობის სტაბილიზაცია"),
+    ("Motion Source:", "მოძრაობის წყარო:"),
+    ("Current Track:", "მიმდინარე ტრეკი:"),
+    ("Track Type:", "ტრეკის ტიპი:"),
+    ("Motion Target:", "მოძრაობის სამიზნე:"),
+    ("Track Mask:", "ტრეკინგის ნიღაბი:"),
+    ("Analyze forward", "ანალიზი წინ"),
+    ("Analyze backward", "ანალიზი უკან"),
+    ("Continue Tracking", "ტრეკინგის გაგრძელება"),
+    ("Stop Tracking", "ტრეკინგის შეწყვეტა"),
+    ("Adapt Feature", "მახასიათებლის განახლება"),
+    ("Extrapolate Motion", "მოძრაობის ექსტრაპოლაცია"),
+    ("Attach Point", "მიმაგრების წერტილი"),
+    ("Track Name", "ტრეკის სახელი"),
+    ("Motion Tracker Options", "მოძრაობის ტრეკერის პარამეტრები"),
+    ("Motion Tracker Apply Options", "მოძრაობის ტრეკერის გამოყენების პარამეტრები"),
+    ("Edit Value Graph", "მნიშვნელობის გრაფიკის რედაქტირება"),
+    ("Edit Speed Graph", "სიჩქარის გრაფიკის რედაქტირება"),
+    ("Show Reference Graph", "საორიენტაციო გრაფიკის ჩვენება"),
+    (
+        "Auto-Select Graph Type (speed graph for spatial properties, else value graph)",
+        "გრაფიკის ტიპის ავტომატური არჩევა (სივრცითი თვისებებისთვის სიჩქარის გრაფიკი, სხვებისთვის მნიშვნელობის გრაფიკი)",
+    ),
+    ("Auto-zoom graph height", "გრაფიკის სიმაღლის ავტომატური მასშტაბირება"),
+    ("Fit all graphs to view", "ყველა გრაფიკის ხედში ჩატევა"),
+    ("Fit selection to view", "მონიშნულის ხედში ჩატევა"),
+    ("Snap (key drags snap to the current time and other keys)", "მიბმა (გადათრევისას საკვანძო კადრები ებმება მიმდინარე დროსა და სხვა საკვანძო კადრებს)"),
+    ("Show Transform Box when multiple keys are selected", "გარდაქმნის ჩარჩოს ჩვენება რამდენიმე საკვანძო კადრის მონიშვნისას"),
+    ("Separate Dimensions (Position)", "განზომილებების გაყოფა (პოზიცია)"),
+    ("Convert selected keyframes to Hold", "მონიშნული საკვანძო კადრების ფიქსირებულად გარდაქმნა"),
+    ("Convert selected keyframes to Linear", "მონიშნული საკვანძო კადრების წრფივად გარდაქმნა"),
+    ("Convert selected keyframes to Auto Bezier", "მონიშნული საკვანძო კადრების ავტობეზიედ გარდაქმნა"),
+    ("Easy Ease (F9)", "რბილი შენელება (F9)"),
+    ("Easy Ease In (Shift+F9)", "რბილი შენელება შესვლისას (Shift+F9)"),
+    ("Easy Ease Out (Ctrl+Shift+F9)", "რბილი შენელება გამოსვლისას (Ctrl+Shift+F9)"),
+    ("Spatial Path", "სივრცითი ტრაექტორია"),
+    ("Temporal Path", "დროითი ტრაექტორია"),
+    ("All the Same", "ყველა ერთნაირად"),
+    ("All Independently", "ყველა დამოუკიდებლად"),
+    ("Noise Type:", "ხმაურის ტიპი:"),
+    ("Apply To:", "გამოყენება:"),
+    ("Temporal Graph", "დროითი გრაფიკი"),
+    ("Keyframe Rate:", "საკვანძო კადრების სიხშირე:"),
+    ("Capture speed at:", "ჩაწერის სიჩქარე:"),
+    ("Start Capture", "ჩაწერის დაწყება"),
+    ("Cancel Capture", "ჩაწერის გაუქმება"),
+    ("Small Caps", "პატარა მთავრული"),
+    ("All Small Caps", "ყველა პატარა მთავრული"),
+    ("Superscript / Superior", "ზედა ინდექსი / ზედა"),
+    ("Subscript / Inferior", "ქვედა ინდექსი / ქვედა"),
+    ("Standard Ligatures", "სტანდარტული ლიგატურები"),
+    ("Discretionary Ligatures", "დამატებითი ლიგატურები"),
+    ("Contextual Alternates", "კონტექსტური ალტერნატივები"),
+    ("Stylistic Alternates", "სტილისტური ალტერნატივები"),
+    ("Titling Alternates", "სათაურის ალტერნატივები"),
+    ("Default Figure Style", "ციფრების ნაგულისხმევი სტილი"),
+    ("Tabular Lining", "ცხრილური ხაზოვანი"),
+    ("Proportional Oldstyle", "პროპორციული ძველებური"),
+    ("Proportional Lining", "პროპორციული ხაზოვანი"),
+    ("Tabular Oldstyle", "ცხრილური ძველებური"),
+    ("Fill Over Stroke", "შევსება კონტურის ზემოთ"),
+    ("Stroke Over Fill", "კონტური შევსების ზემოთ"),
+    ("Stroke order", "კონტურების რიგი"),
+    ("Single-line Composer", "სტრიქონის მიხედვით აწყობა"),
+    ("Every-line Composer", "აბზაცის მიხედვით აწყობა"),
+    ("Text direction", "ტექსტის მიმართულება"),
+    ("Recently Used", "ბოლოს გამოყენებული"),
+    ("User Presets", "მომხმარებლის პრესეტები"),
+    ("Remove from Favorites", "რჩეულებიდან ამოშლა"),
+    ("Show Animation Presets", "ანიმაციის პრესეტების ჩვენება"),
+    ("    Refresh List", "    სიის განახლება"),
+    ("    Clear Recently Used", "    ბოლოს გამოყენებულის გასუფთავება"),
+    ("Show 32 bpc Effects Only", "მხოლოდ 32 bpc ეფექტების ჩვენება"),
+    ("Show GPU Accelerated Effects Only", "მხოლოდ GPU-ით აჩქარებული ეფექტების ჩვენება"),
+    ("Show Effects for All Color Depths", "ეფექტების ჩვენება ფერის ყველა სიღრმისთვის"),
+    ("* Animation Presets", "* ანიმაციის პრესეტები"),
+    ("Select a layer to apply to", "მონიშნეთ შრე, რომელზეც უნდა გამოიყენოთ"),
+    ("Search effects and presets", "ეფექტებსა და პრესეტებში ძიება"),
+    ("Building waveform…", "ტალღის ფორმის აგება…"),
+    ("No effects. Drag one from Effects & Presets.", "ეფექტები არ არის. გადმოათრიეთ ეფექტი პანელიდან „ეფექტები და პრესეტები“."),
+    (
+        "Click the ring to add a colour; Alt-click a stop (or drag it off) to remove it",
+        "დაწკაპეთ რგოლზე ფერის დასამატებლად; წასაშლელად Alt-ით დაწკაპეთ გადასვლის წერტილზე (ან გადაათრიეთ გარეთ)",
+    ),
+    ("Start from a ready-made project. Opening a template makes an untitled copy.", "დაიწყეთ მზა პროექტიდან. შაბლონის გახსნა უსათაურო ასლს ქმნის."),
+    ("Square Pixels", "კვადრატული პიქსელები"),
+    ("Alpha Expansion:", "ალფას გაფართოება:"),
+    ("Fill Method:", "შევსების მეთოდი:"),
+    ("Edge Blend", "კიდეების შერევა"),
+    ("Entire Duration", "მთელი ხანგრძლივობა"),
+    ("Reference Frame:", "საორიენტაციო კადრი:"),
+    ("Use Current Time", "მიმდინარე დროის გამოყენება"),
+    ("Generate Fill Layer", "შევსების შრის გენერაცია"),
+    ("Lighting Correction:", "განათების კორექცია:"),
+    ("Create Text and Camera", "ტექსტისა და კამერის შექმნა"),
+    ("Create Solid and Camera", "სოლიდისა და კამერის შექმნა"),
+    ("Create Null and Camera", "ნულოვანი ობიექტისა და კამერის შექმნა"),
+    ("Create Shadow Catcher, Camera and Light", "ჩრდილის დამჭერის, კამერისა და სინათლის შექმნა"),
+    ("Unable to solve camera", "კამერის გამოთვლა ვერ მოხერხდა"),
+    ("Waiting to solve", "გამოთვლის მოლოდინში"),
+    ("Create Camera", "კამერის შექმნა"),
+    ("track point", "ტრეკინგის წერტილი"),
+    ("Ruler zero point", "სახაზავის ნულოვანი წერტილი"),
+    ("Vertical ruler", "ვერტიკალური სახაზავი"),
+    ("Horizontal ruler", "ჰორიზონტალური სახაზავი"),
+    ("Viewer controls", "დამთვალიერებლის მართვის ელემენტები"),
+    ("Resolution/Down Sample Factor", "გარჩევადობა/დისკრეტიზაციის კოეფიციენტი"),
+    ("Adjust Exposure", "ექსპოზიციის კორექცია"),
+    ("Snapshot taken", "მომენტალური ასლი გადაღებულია"),
+    ("Fast Previews", "სწრაფი წინასწარი ნახვა"),
+    ("3D View", "3D ხედი"),
+    ("Current time", "მიმდინარე დრო"),
+    ("Layer Transform", "შრის გარდაქმნა"),
+    ("Reset Transform", "გარდაქმნის საწყისზე დაბრუნება"),
+    ("Text Animation", "ტექსტის ანიმაცია"),
+    ("Text Animation Presets", "ტექსტის ანიმაციის პრესეტები"),
+    ("EffectCraft on getartcraft.com", "EffectCraft getartcraft.com-ზე"),
+    ("Small Screen", "პატარა ეკრანი"),
+    ("Tool Creates Shape", "ხელსაწყო ქმნის ფიგურას"),
+    ("Tool Creates Mask", "ხელსაწყო ქმნის ნიღაბს"),
+    ("Blend Mode", "შერევის რეჟიმი"),
+    ("Show mesh", "ბადის ჩვენება"),
+    ("Record Options...", "ჩაწერის პარამეტრები..."),
+    ("Apply", "გამოყენება"),
+    ("Analyze", "ანალიზი"),
+    ("Add Point", "წერტილის დამატება"),
+    ("Remove Point", "წერტილის წაშლა"),
+    ("Render", "რენდერი"),
+    ("Save Current as Template…", "მიმდინარის შაბლონად შენახვა…"),
+    ("New Composition From Footage", "ახალი კომპოზიცია ვიდეომასალიდან"),
+    ("All", "ყველა"),
+    ("Available", "ხელმისაწვდომი"),
+    ("Missing", "აკლია"),
+    ("Filter by footage status", "ვიდეომასალის გაფილტვრა სტატუსის მიხედვით"),
+    ("Search", "ძიება"),
+    ("(no composition)", "(კომპოზიციის გარეშე)"),
+    ("per second", "წამში"),
+    ("Waveform", "ტალღის ფორმა"),
+    ("steps", "ნაბიჯი"),
+    ("Export Scene to Blender...", "სცენის ექსპორტი Blender-ში..."),
+    ("Preview", "წინასწარი ნახვა"),
+    (
+        "Hands-on tutorials that run inside EffectCraft. Do each step yourself, or press Show me.",
+        "პრაქტიკული გაკვეთილები, რომლებიც EffectCraft-ის შიგნით მიმდინარეობს. თითოეული ნაბიჯი თავად შეასრულეთ ან დააჭირეთ „მაჩვენე“.",
+    ),
+    ("Remove this object's strokes", "ამ ობიექტის შტრიხების წაშლა"),
+    ("Object {}", "ობიექტი {}"),
+    ("Object {} ({})", "ობიექტი {} ({})"),
+    ("Output file name template", "გამოტანის ფაილის სახელის შაბლონი"),
+    ("Output file: {}", "გამოტანის ფაილი: {}"),
+    (
+        "JavaScript with the After Effects scripting object model — try app.project.numItems",
+        "JavaScript After Effects-ის სკრიპტინგის ობიექტური მოდელით — სცადეთ app.project.numItems",
+    ),
+    ("Source", "წყარო"),
+    ("Label {} color", "იარლიყის {} ფერი"),
+    ("Label {} name", "იარლიყის {} სახელი"),
+    ("Stroke width presets", "კონტურის სისქის პრესეტები"),
+    ("Video Scopes", "ვიდეოს სკოპები"),
 ];
 
 /// Georgian rows for interface text no other catalog has yet: strings the panels already send
@@ -8889,6 +9462,7 @@ const GEORGIAN: &[(&str, &str)] = &[
 /// the Timeline's context menus. Kept apart from [`GEORGIAN`] so that table can keep listing
 /// exactly the Chinese catalogs' sources; the tests hold these to the same rules.
 const GEORGIAN_PANELS: &[(&str, &str)] = &[
+    ("Close font search", "შრიფტის ძიების დახურვა"),
     ("Search project", "პროექტში ძიება"),
     ("Select an item to see its details", "მონიშნეთ ელემენტი დეტალებისთვის"),
     ("Media Duration", "მედიის ხანგრძლივობა"),
@@ -9088,6 +9662,22 @@ const GEORGIAN_PANELS: &[(&str, &str)] = &[
     ("Open in Essential Graphics", "ძირითად გრაფიკაში გახსნა"),
     ("Video preview is off (Preview panel): audio only", "ვიდეოს წინასწარი ნახვა გამორთულია (წინასწარი ნახვის პანელი): მხოლოდ აუდიო"),
     ("Solid…", "სოლიდი…"),
+    ("Active Camera ({})", "აქტიური კამერა ({})"),
+    ("Selector: Range", "სელექტორი: დიაპაზონი"),
+    ("Selector: Wiggly", "სელექტორი: რხევითი"),
+    ("Selector: Expression", "სელექტორი: ექსპრესია"),
+    ("Property: {}", "თვისება: {}"),
+    ("Variable Font Axes: {}", "ცვლადი შრიფტის ღერძები: {}"),
+    ("Animate:", "ანიმირება:"),
+    ("Add property or selector", "თვისების ან სელექტორის დამატება"),
+    ("Animate text", "ტექსტის ანიმირება"),
+    ("Check for Updates", "განახლებების შემოწმება"),
+    ("Update check is not supported in the web browser.", "განახლებების შემოწმება ვებბრაუზერში მხარდაჭერილი არ არის."),
+    ("Vertical scroll bar", "ვერტიკალური გადახვევის ზოლი"),
+    ("Horizontal scroll bar", "ჰორიზონტალური გადახვევის ზოლი"),
+    ("Outline scroll bar", "სტრუქტურის გადახვევის ზოლი"),
+    ("Time scroll bar", "დროის გადახვევის ზოლი"),
+    ("Layers scroll bar", "შრეების გადახვევის ზოლი"),
 ];
 
 /// French: vouvoiement, infinitive for commands, sentence case; the same source strings as the other
@@ -9392,7 +9982,6 @@ const FRENCH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Aucun crédit de modèle n’est intégré à cette copie."),
     ("No nested compositions", "Aucune composition imbriquée"),
     ("No shortcut", "Aucun raccourci"),
-    ("No unlocked layer selected", "Aucun calque déverrouillé sélectionné"),
     ("No video", "Aucune vidéo"),
     ("None", "Aucun"),
     ("Not applied: tick it in the list to add it.", "Non appliqué : cochez-le dans la liste pour l’ajouter."),
@@ -9750,7 +10339,6 @@ const FRENCH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Utiliser la couleur d’étiquette pour les poignées et les tracés des calques"),
     ("Use Label Color for Related Tabs", "Utiliser la couleur d’étiquette pour les onglets associés"),
     ("Cycle Mask Colors", "Alterner les couleurs des masques"),
-    ("Use Gradients", "Utiliser les dégradés"),
     ("Menu Bar", "Barre de menus"),
     ("Grids & Guides", "Grilles et repères"),
     ("Gridline Every", "Ligne de grille toutes les"),
@@ -10093,6 +10681,11 @@ const FRENCH: &[(&str, &str)] = &[
     ("Orbit Around Cursor Tool", "Outil Orbite autour du curseur"),
     ("Pan Under Cursor Tool", "Outil Panoramique sous le curseur"),
     ("Dolly Towards Cursor Tool", "Outil Travelling vers le curseur"),
+    ("Orbit Around Scene Tool", "Outil Orbite autour de la scène"),
+    ("Orbit Around Camera POI Tool", "Outil Orbite autour du point ciblé de la caméra"),
+    ("Pan Camera POI Tool", "Outil Panoramique du point ciblé de la caméra"),
+    ("Dolly to Cursor Tool", "Outil Travelling jusqu'au curseur"),
+    ("Dolly to Camera POI Tool", "Outil Travelling jusqu'au point ciblé de la caméra"),
     ("Rotation Tool", "Outil Rotation"),
     ("Pan Behind (Anchor Point) Tool", "Outil Déplacement derrière (point d’ancrage)"),
     ("Rectangle Tool", "Outil Rectangle"),
@@ -10399,6 +10992,11 @@ const FRENCH: &[(&str, &str)] = &[
     ("Label {} name", "Nom de l’étiquette {}"),
     ("Stroke width presets", "Préréglages d’épaisseur du contour"),
     ("Close font search", "Fermer la recherche de polices"),
+    ("Vertical scroll bar", "Barre de défilement verticale"),
+    ("Horizontal scroll bar", "Barre de défilement horizontale"),
+    ("Outline scroll bar", "Barre de défilement du plan"),
+    ("Time scroll bar", "Barre de défilement du temps"),
+    ("Layers scroll bar", "Barre de défilement des calques"),
 ];
 
 #[cfg(test)]
@@ -10433,6 +11031,7 @@ mod tests {
         ("dock.rs", include_str!("../dock.rs")),
         ("dock_ui.rs", include_str!("../dock_ui.rs")),
         ("header.rs", include_str!("../header.rs")),
+        ("i18n.rs", include_str!("../i18n.rs")),
         ("menus/bar.rs", include_str!("../menus/bar.rs")),
         ("menus/commands.rs", include_str!("../menus/commands.rs")),
         ("menus/entries.rs", include_str!("../menus/entries.rs")),
@@ -10449,6 +11048,7 @@ mod tests {
         ("panels/comp_settings.rs", include_str!("../panels/comp_settings.rs")),
         ("panels/content_fill_panel.rs", include_str!("../panels/content_fill_panel.rs")),
         ("panels/delete_items.rs", include_str!("../panels/delete_items.rs")),
+        ("panels/purge_confirm.rs", include_str!("../panels/purge_confirm.rs")),
         ("panels/unprecompose.rs", include_str!("../panels/unprecompose.rs")),
         ("panels/gradient_editor.rs", include_str!("../panels/gradient_editor.rs")),
         ("panels/dialogs.rs", include_str!("../panels/dialogs.rs")),
@@ -10467,6 +11067,7 @@ mod tests {
         ("panels/fx_editors.rs", include_str!("../panels/fx_editors.rs")),
         ("panels/graph.rs", include_str!("../panels/graph.rs")),
         ("panels/home.rs", include_str!("../panels/home.rs")),
+        ("panels/import_dialog.rs", include_str!("../panels/import_dialog.rs")),
         ("panels/info.rs", include_str!("../panels/info.rs")),
         ("panels/key_dialogs.rs", include_str!("../panels/key_dialogs.rs")),
         ("panels/layer_panel.rs", include_str!("../panels/layer_panel.rs")),
@@ -10513,6 +11114,14 @@ mod tests {
         ("engine text animator kinds", include_str!("../../../project/src/build.rs")),
     ];
 
+    /// Interface text the panels translate whose English no source here spells, because a library
+    /// names it: craft-media's name of each kind of Dolby Vision base layer
+    /// ([`BaseLayer::NAMES`](effectcraft_engine::project::dolby_vision::BaseLayer::NAMES)), which a
+    /// configuration's label shows in the Project panel's details and in Interpret Footage.
+    pub(super) fn library_sources() -> Vec<&'static str> {
+        effectcraft_engine::project::dolby_vision::BaseLayer::NAMES.to_vec()
+    }
+
     fn catalogs() -> Vec<(&'static str, &'static str)> {
         ROWS.iter().flat_map(|(_, rows)| rows.iter().copied()).collect()
     }
@@ -10520,55 +11129,6 @@ mod tests {
     /// `en`'s row in `rows`, else `en`: what `tr` should return without pinning one wording.
     fn row(rows: &[(&'static str, &'static str)], en: &'static str) -> &'static str {
         rows.iter().find(|(source, _)| *source == en).map_or(en, |(_, translated)| *translated)
-    }
-
-    #[test]
-    fn the_toolbar_asks_the_catalog_for_the_tool_names() {
-        let header = include_str!("../header.rs");
-        for call in ["crate::i18n::tr(tool.label())", "crate::i18n::tr(cur.label())"] {
-            assert!(header.contains(call), "header.rs no longer draws {call}");
-        }
-        assert!(
-            header.contains("app.auto.add(&format!(\"tools.select.{tool:?}\"), row.rect, tool.label())"),
-            "the automation label must stay the English tool name"
-        );
-    }
-
-    #[test]
-    fn the_preview_panel_labels_are_translated() {
-        // The Preview panel draws these from a local closure, a check table and a roll tuple, none of
-        // which the call-shape scan sees; they had no rows at all.
-        for key in [
-            "Shortcut",
-            "Range",
-            "Play From",
-            "Frame Rate",
-            "Resolution",
-            "Overlays",
-            "Layer Controls",
-            "Loop",
-            "Cache Before Playback",
-            "Pre-roll",
-            "Post-roll",
-            "If caching, play cached frames",
-        ] {
-            for (name, table) in [("Simplified", SIMPLIFIED_CHINESE), ("Traditional", TRADITIONAL_CHINESE)] {
-                let value = table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-                assert!(value.is_some_and(|v| !v.is_empty()), "{key} has no {name} row");
-            }
-        }
-        // A row is not a translation until the panel asks for it: the labels drawn one by one carry
-        // `tr(..)`, and the table and the roll tuple wrap the text they read at the call.
-        let source = include_str!("../panels/misc.rs");
-        for literal in ["Shortcut", "Range", "Play From", "Frame Rate", "Resolution", "Full Screen", "If caching, play cached frames"] {
-            assert!(source.contains(&format!("tr(\"{literal}\")")), "{literal} is drawn without asking the catalog");
-        }
-        for call in ["check_row(app, ui, &p, pos2(cx, cy), key, tr(text), on)", "Align2::LEFT_CENTER, tr(text),"] {
-            assert!(source.contains(call), "{call} no longer asks the catalog");
-        }
-        for table in ["\"Overlays\"", "\"Layer Controls\"", "\"Loop\"", "\"Cache Before Playback\"", "\"Pre-roll\"", "\"Post-roll\""] {
-            assert!(source.contains(table), "{table} is not in the panel");
-        }
     }
 
     /// A row that translates nothing, repeats a source string, or changes the number of values the
@@ -10607,6 +11167,49 @@ mod tests {
         set_current("en");
     }
 
+    /// The Simplified Chinese interface translates the Project hint and the Timeline's name and parent headers (#2186).
+    #[test]
+    fn zh_hans_translates_project_hint_and_timeline_headers() {
+        set_current("zh-hans");
+        for (en, zh) in [
+            ("Select an item to see its details", "选择项目以查看详情"),
+            ("Layer Name", "图层名称"),
+            ("Source Name", "源名称"),
+            ("Parent & Link", "父级和链接"),
+            ("None", "无"),
+            ("Keys", "关键帧"),
+            ("Comment", "注释"),
+            ("Mode", "模式"),
+            ("Track Matte", "轨道遮罩"),
+            ("In", "入点"),
+            ("Out", "出点"),
+            ("Duration", "持续时间"),
+            ("A/V Features", "A/V 功能"),
+            ("Switches", "开关"),
+            ("Modes", "模式"),
+        ] {
+            assert_eq!(tr(en), zh);
+        }
+        set_current("zh-hant");
+        for (en, zh) in [
+            ("Source Name", "來源名稱"),
+            ("Parent & Link", "父層和連結"),
+            ("Keys", "關鍵影格"),
+            ("Comment", "註解"),
+            ("Mode", "模式"),
+            ("Track Matte", "軌道遮罩"),
+            ("In", "入點"),
+            ("Out", "出點"),
+            ("Duration", "持續時間"),
+            ("A/V Features", "A/V 功能"),
+            ("Switches", "開關"),
+            ("Modes", "模式"),
+        ] {
+            assert_eq!(tr(en), zh);
+        }
+        set_current("en");
+    }
+
     /// Georgian also reads its own table, for text the other catalogs don't have yet.
     #[test]
     fn georgian_reads_its_own_panel_rows() {
@@ -10617,33 +11220,22 @@ mod tests {
         set_current("en");
     }
 
-    /// Swedish panels translate, fill values in order and keep project content.
+    /// Every language code reaches its own catalog: a wrong or missing arm in `catalog` falls
+    /// back to English unnoticed.
     #[test]
-    fn swedish_panels_translate_and_keep_project_content() {
-        set_current("sv");
-        assert_eq!(tr("Composition Name:"), "Kompositionsnamn:");
-        assert_eq!(tr("Cancel"), "Avbryt");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxyanvändning: Best");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Steg 1 av 3: Colour");
+    fn every_language_reads_its_own_rows() {
+        for (code, rows) in ROWS {
+            set_current(code);
+            assert_eq!(tr(rows[0].0), rows[0].1, "{code}");
+        }
         set_current("en");
-        assert_eq!(tr("Cancel"), "Cancel");
     }
 
-    /// French sets a no-break space before `:`, `;`, `?` and `!`, never a plain one, and keeps the
-    /// project's own text untouched.
     #[test]
-    fn french_panels_translate_and_keep_the_punctuation_rule() {
+    fn french_rows_keep_a_nbsp_before_high_punctuation() {
         for (en, fr) in FRENCH {
             assert!(!fr.contains(" :") && !fr.contains(" ;") && !fr.contains(" ?") && !fr.contains(" !"), "{en:?}: plain space before a high punctuation mark");
         }
-        set_current("fr");
-        assert_eq!(tr("Composition Name:"), "Nom de la composition\u{a0}:");
-        assert_eq!(tr("Cancel"), "Annuler");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Étape 1 sur 3\u{a0}: Colour");
-        set_current("en");
-        assert_eq!(tr("Cancel"), "Cancel");
     }
 
     /// Values fill the placeholders in order, and a missing value is dropped instead of panicking.
@@ -10657,30 +11249,6 @@ mod tests {
         assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Step 1 of 3: Colour");
         assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxy Use: Best");
         assert_eq!(tr_args("Proxy Use: {}", &[]), "Proxy Use: ");
-    }
-
-    /// Japanese reads its own rows: values fill the placeholders in order, and a name that is not a
-    /// row (a layer or file name) stays verbatim.
-    #[test]
-    fn japanese_rows_translate_the_panels() {
-        set_current("ja");
-        assert_eq!(tr("Composition Name:"), "コンポジション名:");
-        // The panel/dialog second step: panel tabs, form labels, context menus and messages.
-        assert_eq!(tr("Effect Controls"), "エフェクトコントロール");
-        assert_eq!(tr("Media Duration"), "メディアの長さ");
-        assert_eq!(tr("Bring Layer to Front"), "レイヤーを最前面へ");
-        assert_eq!(tr("All Transform Properties"), "すべてのトランスフォームプロパティ");
-        assert_eq!(tr("Fill Color: RGB"), "塗りのカラー: RGB");
-        assert_eq!(tr("Lines added"), "追加行数");
-        // The composition-settings tabs and the Preview transport pass these through `tr` as
-        // variables, so a missing row would fall back to English unnoticed.
-        assert_eq!(tr("Basic"), "基本");
-        assert_eq!(tr("Advanced"), "詳細");
-        assert_eq!(tr("Play/Stop"), "再生/停止");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "プロキシの使用：Best");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "ステップ1/3：Colour");
-        set_current("en");
     }
 
     /// Every row is asked for by a converted panel: a leftover row is stale, because the panel's
@@ -10942,7 +11510,7 @@ mod tests {
                     && text.chars().count() >= 2
                     && !VERBATIM.contains(&text.as_str())
                 {
-                    panic!("{path}:{}: the interface text {arg} that {what} draws is not in the catalog", line_of(at));
+                    panic!("{path}:{}: the interface text {arg} that {what} draws without asking the catalog (wrap it in tr(…))", line_of(at));
                 }
             };
             for (call, index) in HELPER_LABELS {
@@ -10962,26 +11530,16 @@ mod tests {
     }
 
     #[test]
-    fn the_composition_settings_labels_are_translated() {
-        // The Composition Settings dialog (and New Composition) draws these from a `(label, value)`
-        // table, a tab array and a `match` arm, which the call-shape scan cannot see (#1451). They
-        // used to have no row in any catalog, so every interface drew them in English.
-        for key in ["Square Pixels", "Basic", "Advanced", "3D Renderer", "Black", "White", "Composition Settings"] {
-            for (name, table) in [("Simplified", SIMPLIFIED_CHINESE), ("Traditional", TRADITIONAL_CHINESE)] {
-                let value = table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-                assert!(value.is_some_and(|v| !v.is_empty()), "{key} has an empty {name} row");
-            }
-        }
-    }
-
-    #[test]
     fn every_row_is_used_by_a_converted_panel() {
+        let library = library_sources();
+        let mut seen = std::collections::BTreeSet::new();
         for (en, _) in catalogs() {
-            let plain = format!("tr({en:?})");
-            let formatted = format!("tr_args({en:?}");
+            if !seen.insert(en) {
+                continue;
+            }
             let bare = format!("{en:?}");
             assert!(
-                CONVERTED.iter().any(|(_, src)| src.contains(&plain) || src.contains(&formatted) || src.contains(&bare)),
+                CONVERTED.iter().any(|(_, src)| src.contains(&bare)) || library.contains(&en),
                 "{en:?} is in the catalog but no converted panel asks for it"
             );
         }

@@ -32,7 +32,8 @@ struct Plane {
     ints: vec4<u32>,
     // Casts shadows, accepts shadows (0 off, 1 on, 2 only), layer id, stack order.
     ints2: vec4<u32>,
-    // Track matte (index + 1; 0 = none), dissolve seed.
+    // Track matte (index + 1; 0 = none), dissolve seed, motion-blur sub-samples requested
+    // (≥ the geometry count: sub-samples with no geometry still weigh 1 / requested).
     ints3: vec4<u32>,
 }
 
@@ -270,7 +271,7 @@ fn occlusion(c: u32, p: vec3<f32>, l: u32) -> vec3<f32> {
     // loop index without unrolling every loop around the call, and fails (#613).
     var st = vec3<f32>(0.0);
     if (px.w > 0.0) {
-        st = clamp(px.xyz / px.w, vec3<f32>(0.0), vec3<f32>(1.0));
+        st = clamp(unpremul_rgb(px.xyz, px.w), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let through = (1.0 - alpha) + alpha * tr * st;
     return 1.0 - dark * (1.0 - through);
@@ -303,7 +304,7 @@ fn shade_texel(it: u32, g: u32, u: f32, v: f32, t: vec4<f32>) -> vec4<f32> {
     }
     let gm = geos[g];
     let a = t.w;
-    let rgb = t.xyz / a;
+    let rgb = unpremul_rgb(t.xyz, a);
     let p = affine(gm.w0, gm.w1, gm.w2, vec3<f32>(u, v, 0.0));
     var to_viewer: vec3<f32>;
     if (gm.eye.w > 0.5) {
@@ -424,8 +425,10 @@ fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!hit) {
             continue;
         }
-        if (ng > 1u) {
-            acc *= 1.0 / f32(ng);
+        // Normalized by the requested sub-samples, not the ones with geometry (`ng`), as on the CPU.
+        let ns = max(pl.ints3.z, ng);
+        if (ns > 1u) {
+            acc *= 1.0 / f32(ns);
         }
         let m = pl.ints3.x;
         if (m != 0u) {

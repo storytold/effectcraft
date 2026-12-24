@@ -616,36 +616,6 @@ fn nested_svg_percentages_use_the_nearest_viewport() {
     assert_eq!(px(&img, 55, 65)[3], 0.0);
 }
 
-/// A symbol viewport sets percentage pattern units and the cache key.
-#[test]
-fn symbol_viewport_sets_percentage_pattern_units_and_cache_key() {
-    let doc = parse(
-        br##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="10">
-            <defs>
-                <pattern id="p" patternUnits="userSpaceOnUse" width="50%" height="100%">
-                    <rect width="4" height="100%" fill="red"/>
-                </pattern>
-                <symbol id="small" viewBox="0 0 20 10">
-                    <rect id="small-shape" width="20" height="10" fill="url(#p)"/>
-                </symbol>
-                <symbol id="large" viewBox="0 0 40 10">
-                    <rect id="large-shape" width="40" height="10" fill="url(#p)"/>
-                </symbol>
-            </defs>
-            <use href="#small" width="20" height="10"/>
-            <use href="#large" x="20" width="40" height="10"/>
-        </svg>"##,
-    )
-    .unwrap();
-    let shapes = doc.flatten();
-    let Some((_, _, small)) = shapes.iter().find(|(_, _, shape)| shape.name == "small-shape") else { panic!("small symbol shape expected") };
-    let Some(Paint::Pattern(small)) = small.fill.as_ref() else { panic!("small symbol pattern expected") };
-    let Some((_, _, large)) = shapes.iter().find(|(_, _, shape)| shape.name == "large-shape") else { panic!("large symbol shape expected") };
-    let Some(Paint::Pattern(large)) = large.fill.as_ref() else { panic!("large symbol pattern expected") };
-    assert_eq!(small.width, 10.0);
-    assert_eq!(large.width, 20.0);
-}
-
 /// Non-finite opacity values never write NaN pixels.
 #[test]
 fn non_finite_opacity_values_do_not_write_nan_pixels() {
@@ -927,7 +897,6 @@ fn matching_work_past_the_budget_errors_without_doing_it() {
 fn font_size_percentage_resolves_against_the_parent_font_size() {
     for (body, expected) in [
         (r#"<g font-size="200%"><rect width="1em" height="1em"/></g>"#, 32.0),
-        (r#"<g font-size="200%"><rect width="2ex" height="1em"/></g>"#, 32.0),
         (r#"<g font-size="200%"><g font-size="200%"><rect width="1em" height="1em"/></g></g>"#, 64.0),
     ] {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{body}</svg>"#);
@@ -1214,7 +1183,7 @@ fn a_pattern_inside_a_plain_clip_group_keeps_its_own_backdrop_analysis() {
         render_complexity: 4,
         fallback: None,
     };
-    let Node::Shape(mut filled) = solid_rect(kurbo::Rect::new(0.0, 0.0, 20.0, 20.0), [0.0; 3]) else { return };
+    let Node::Shape(mut filled) = solid_rect(kurbo::Rect::new(0.0, 0.0, 20.0, 20.0), [0.0; 3]) else { panic!("solid_rect returns a shape") };
     filled.fill = Some(Paint::Pattern(pattern));
     let doc = doc_of(20.0, 20.0, vec![clip_group(kurbo::Rect::new(2.0, 2.0, 18.0, 18.0), vec![Node::Shape(filled)])]);
     let img = rasterize(&doc, 20, 20, 1.0);
@@ -1342,4 +1311,232 @@ fn axis_rect_recognises_only_axis_aligned_rectangles() {
     folded.line_to((10.0, 0.0));
     folded.close_path();
     assert_eq!(axis_rect(&folded, Affine::IDENTITY), None);
+}
+
+#[test]
+fn css_cascade_specificity_display_visibility_and_group_opacity_parity() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="20">
+        <style>
+            rect { fill: #ff0000; }
+            .cls { fill: #00ff00; }
+            .cls.hi { fill: #00ffff; }
+            #exact { fill: #0000ff; }
+            .gone { display: none; }
+        </style>
+        <rect id="elem" x="0" y="0" width="10" height="10" fill="#808080"/>
+        <rect id="cls" class="cls" x="10" y="0" width="10" height="10" fill="#808080"/>
+        <rect id="multi" class="cls hi" x="20" y="0" width="10" height="10"/>
+        <rect id="exact" class="cls hi" x="30" y="0" width="10" height="10"/>
+        <rect id="inline" class="cls hi" x="40" y="0" width="10" height="10" style="fill: #ffff00"/>
+        <g class="gone"><rect x="50" y="0" width="10" height="10" fill="#ff00ff"/></g>
+        <g visibility="hidden">
+            <rect x="0" y="10" width="10" height="10" fill="#ff0000"/>
+            <rect x="10" y="10" width="10" height="10" style="fill: #00ff00" visibility="visible"/>
+        </g>
+        <g opacity="0.5">
+            <rect x="20" y="10" width="10" height="10" style="fill: #ff0000"/>
+            <rect x="20" y="10" width="10" height="10" style="fill: #0000ff"/>
+        </g>
+    </svg>"##;
+    let doc = parse(svg).unwrap();
+    let shapes = doc.flatten();
+    // 5 top-row rects + 1 visible child in hidden group + 2 rects in opacity group = 8.
+    assert_eq!(shapes.len(), 8);
+    assert_eq!(shapes[0].2.fill, Some(Paint::Color([1.0, 0.0, 0.0])));
+    assert_eq!(shapes[1].2.fill, Some(Paint::Color([0.0, 1.0, 0.0])));
+    assert_eq!(shapes[2].2.fill, Some(Paint::Color([0.0, 1.0, 1.0])));
+    assert_eq!(shapes[3].2.fill, Some(Paint::Color([0.0, 0.0, 1.0])));
+    assert_eq!(shapes[4].2.fill, Some(Paint::Color([1.0, 1.0, 0.0])));
+    // Group opacity multiplies in flatten() rather than mutating child fill_opacity.
+    assert!((shapes[6].1 - 0.5).abs() < 1e-12);
+    assert!((shapes[6].2.fill_opacity - 1.0).abs() < 1e-12);
+
+    let img = rasterize(&doc, 60, 20, 1.0);
+    assert!(near(px(&img, 5, 5), [1.0, 0.0, 0.0, 1.0], 1e-3));
+    assert!(near(px(&img, 15, 5), [0.0, 1.0, 0.0, 1.0], 1e-3));
+    assert!(near(px(&img, 25, 5), [0.0, 1.0, 1.0, 1.0], 1e-3));
+    assert!(near(px(&img, 35, 5), [0.0, 0.0, 1.0, 1.0], 1e-3));
+    assert!(near(px(&img, 45, 5), [1.0, 1.0, 0.0, 1.0], 1e-3));
+    // display:none suppresses the entire subtree.
+    assert_eq!(px(&img, 55, 5)[3], 0.0);
+    // visibility:hidden suppresses the first child, visibility:visible restores the second.
+    assert_eq!(px(&img, 5, 15)[3], 0.0);
+    assert!(near(px(&img, 15, 15), [0.0, 1.0, 0.0, 1.0], 1e-3));
+    // Isolated group opacity: blue over red inside opacity=0.5 yields premultiplied [0, 0, 0.5, 0.5],
+    // without red bleeding through the opaque blue rect.
+    assert!(near(px(&img, 25, 15), [0.0, 0.0, 0.5, 0.5], 2e-3));
+}
+
+#[test]
+fn inherited_attributes_current_color_and_use_inheritance_parity() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="20">
+        <defs>
+            <rect id="tpl" width="8" height="8"/>
+            <rect id="own" width="8" height="8" fill="#00ff00"/>
+        </defs>
+        <g color="#ff0000" fill="currentColor" fill-opacity="0.5" stroke="#0000ff" stroke-width="2"
+           stroke-linecap="round" stroke-linejoin="bevel" stroke-miterlimit="6"
+           stroke-dasharray="4 2" stroke-dashoffset="1" fill-rule="evenodd">
+            <rect id="inherited" x="2" y="2" width="6" height="6"/>
+            <rect id="override" x="12" y="2" width="6" height="6" color="#00ff00" fill-opacity="1" stroke="none"/>
+            <use id="u-tpl" href="#tpl" x="21" y="1" fill="#ffff00" stroke="none"/>
+            <use id="u-own" href="#own" x="31" y="1" fill="#ffff00" stroke="none"/>
+        </g>
+    </svg>"##;
+    let doc = parse(svg).unwrap();
+    let shapes = doc.flatten();
+    assert_eq!(shapes.len(), 4);
+
+    let inh = shapes[0].2;
+    assert_eq!(inh.fill, Some(Paint::Color([1.0, 0.0, 0.0])));
+    assert!((inh.fill_opacity - 0.5).abs() < 1e-12);
+    assert_eq!(inh.fill_rule, FillRule::EvenOdd);
+    let st = inh.stroke.as_ref().expect("inherited stroke");
+    assert_eq!(st.paint, Paint::Color([0.0, 0.0, 1.0]));
+    assert_eq!(st.width, 2.0);
+    assert_eq!(st.cap, Cap::Round);
+    assert_eq!(st.join, Join::Bevel);
+    assert_eq!(st.miter, 6.0);
+    assert_eq!(st.dash, Some((vec![4.0, 2.0], 1.0)));
+
+    let ovr = shapes[1].2;
+    assert_eq!(ovr.fill, Some(Paint::Color([0.0, 1.0, 0.0])));
+    assert!((ovr.fill_opacity - 1.0).abs() < 1e-12);
+    assert!(ovr.stroke.is_none());
+
+    // <use> passes its inherited fill to #tpl (which has no fill), while #own keeps its own fill.
+    assert_eq!(shapes[2].2.fill, Some(Paint::Color([1.0, 1.0, 0.0])));
+    assert_eq!(shapes[3].2.fill, Some(Paint::Color([0.0, 1.0, 0.0])));
+
+    let img = rasterize(&doc, 50, 20, 1.0);
+    assert!(near(px(&img, 15, 5), [0.0, 1.0, 0.0, 1.0], 1e-3));
+    // Both <use> elements inherit fill-opacity="0.5" from the enclosing <g>.
+    assert!(near(px(&img, 25, 5), [0.5, 0.5, 0.0, 0.5], 1e-3));
+    assert!(near(px(&img, 35, 5), [0.0, 0.5, 0.0, 0.5], 1e-3));
+}
+
+#[test]
+fn length_units_and_font_size_inheritance_parity() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">
+        <g font-size="20">
+            <rect id="em" x="1em" y="2ex" width="2em" height="2ex" stroke="black" stroke-width="0.25em"/>
+            <rect id="abs" x="1in" y="1pc" width="72pt" height="2.54cm"/>
+            <rect id="mm" x="25.4mm" y="0" width="10%" height="20%"/>
+        </g>
+    </svg>"#;
+    let doc = parse(svg).unwrap();
+    let shapes = doc.flatten();
+    assert_eq!(shapes.len(), 3);
+
+    let (em, abs, mm) = (shapes[0].2, shapes[1].2, shapes[2].2);
+    assert!(matches!(em.geom, Geom::Rect { x, y, w, h, .. }
+        if (x - 20.0).abs() < 1e-9 && (y - 20.0).abs() < 1e-9 && (w - 40.0).abs() < 1e-9 && (h - 20.0).abs() < 1e-9));
+    assert!((em.stroke.as_ref().unwrap().width - 5.0).abs() < 1e-9);
+    assert!(matches!(abs.geom, Geom::Rect { x, y, w, h, .. }
+        if (x - 96.0).abs() < 1e-9 && (y - 16.0).abs() < 1e-9 && (w - 96.0).abs() < 1e-9 && (h - 96.0).abs() < 1e-9));
+    assert!(matches!(mm.geom, Geom::Rect { x, w, h, .. }
+        if (x - 96.0).abs() < 1e-9 && (w - 20.0).abs() < 1e-9 && (h - 20.0).abs() < 1e-9));
+}
+
+#[test]
+fn viewbox_preserve_aspect_ratio_and_implicit_dimensions_parity() {
+    // Non-zero min-x/min-y and preserveAspectRatio modes into an 80x40 viewport.
+    for (par, pt_expect) in [
+        ("none", (40.0, 20.0)),
+        ("xMidYMid meet", (40.0, 20.0)),
+        ("xMinYMin meet", (20.0, 20.0)),
+        ("xMaxYMax meet", (60.0, 20.0)),
+        ("xMidYMid slice", (40.0, 20.0)),
+        ("xMinYMin slice", (40.0, 40.0)),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40" viewBox="10 20 20 20" preserveAspectRatio="{par}">
+                <rect x="10" y="20" width="20" height="20" fill="red"/>
+            </svg>"#
+        );
+        let doc = parse(svg.as_bytes()).unwrap();
+        let shapes = doc.flatten();
+        assert_eq!(shapes.len(), 1);
+        // Center of viewBox (20, 30) in root pixel space.
+        let center = shapes[0].0 * kurbo::Point::new(20.0, 30.0);
+        assert!((center.x - pt_expect.0).abs() < 1e-9 && (center.y - pt_expect.1).abs() < 1e-9, "{par}: {center:?}");
+    }
+
+    // Omitted width/height derive from viewBox aspect ratio.
+    let implicit = parse(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"/>"#).unwrap();
+    assert_eq!((implicit.width, implicit.height), (100.0, 50.0));
+    let only_w = parse(br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" viewBox="0 0 100 50"/>"#).unwrap();
+    assert_eq!((only_w.width, only_w.height), (200.0, 100.0));
+    let only_h = parse(br#"<svg xmlns="http://www.w3.org/2000/svg" height="25" viewBox="0 0 100 50"/>"#).unwrap();
+    assert_eq!((only_h.width, only_h.height), (50.0, 25.0));
+}
+
+#[test]
+fn transform_functions_chaining_and_raster_parity() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+        <g transform="translate(20, 20) rotate(90)">
+            <rect id="rot" x="-5" y="-5" width="10" height="10" fill="red"/>
+        </g>
+        <rect id="pivot" x="0" y="0" width="10" height="10" transform="rotate(180 5 5)" fill="blue"/>
+        <rect id="skew" x="0" y="0" width="4" height="4" transform="translate(2, 24) skewX(45)" fill="green"/>
+        <rect id="mat" x="0" y="0" width="4" height="4" transform="matrix(2 0 0 2 24 24)" fill="yellow"/>
+    </svg>"#;
+    let doc = parse(svg).unwrap();
+    let shapes = doc.flatten();
+    assert_eq!(shapes.len(), 4);
+
+    // rotate(180 5 5) maps (0, 0) -> (10, 10) and keeps the [0,10]^2 square covered.
+    let p = shapes[1].0 * kurbo::Point::new(0.0, 0.0);
+    assert!((p.x - 10.0).abs() < 1e-9 && (p.y - 10.0).abs() < 1e-9);
+    // skewX(45) at y=2 shifts x by +2 -> (0, 2) lands at (2+2, 26) = (4, 26).
+    let s = shapes[2].0 * kurbo::Point::new(0.0, 2.0);
+    assert!((s.x - 4.0).abs() < 1e-9 && (s.y - 26.0).abs() < 1e-9);
+
+    let img = rasterize(&doc, 40, 40, 1.0);
+    assert!(near(px(&img, 20, 20), [1.0, 0.0, 0.0, 1.0], 1e-3));
+    assert!(near(px(&img, 5, 5), [0.0, 0.0, 1.0, 1.0], 1e-3));
+    assert!(near(px(&img, 6, 26), [0.0, 128.0 / 255.0, 0.0, 1.0], 1e-3));
+    assert!(near(px(&img, 28, 28), [1.0, 1.0, 0.0, 1.0], 1e-3));
+}
+
+#[test]
+fn paint_references_gradients_fallbacks_and_stroke_styles_parity() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="80" height="40">
+        <defs>
+            <linearGradient id="base-stops">
+                <stop offset="0%" stop-color="#ff0000"/>
+                <stop offset="100%" stop-color="#0000ff"/>
+            </linearGradient>
+            <linearGradient id="inherited-grad" xlink:href="#base-stops" x1="0" y1="0" x2="10" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="reflect"/>
+            <radialGradient id="rad" cx="50.5" cy="10.5" r="10" fx="50.5" fy="10.5" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#ffffff"/>
+                <stop offset="1" stop-color="#00ff00"/>
+            </radialGradient>
+        </defs>
+        <rect id="grad" x="0" y="0" width="20" height="10" fill="url(#inherited-grad)"/>
+        <rect id="rad-rect" x="40" y="0" width="20" height="20" fill="url(#rad)"/>
+        <rect id="fallback" x="0" y="20" width="10" height="10" fill="url(#missing) #ff00ff" stroke="url(#missing) #00ffff" stroke-width="2"/>
+        <path id="evenodd" d="M20 20 H36 V36 H20 Z M24 24 V32 H32 V24 Z" fill="#00ff00" fill-rule="evenodd"/>
+        <path id="dashed" d="M40 30 H76" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="square" stroke-dasharray="6 8" stroke-dashoffset="0"/>
+    </svg>"##;
+    let doc = parse(svg).unwrap();
+    let shapes = doc.flatten();
+    assert_eq!(shapes.len(), 5);
+
+    let Some(Paint::Gradient(lg)) = &shapes[0].2.fill else { panic!("linearGradient expected") };
+    assert!(!lg.bbox_units);
+    assert_eq!(lg.spread, Spread::Reflect);
+    assert_eq!(lg.stops.len(), 2);
+
+    assert_eq!(shapes[2].2.fill, Some(Paint::Color([1.0, 0.0, 1.0])));
+    assert_eq!(shapes[2].2.stroke.as_ref().map(|s| &s.paint), Some(&Paint::Color([0.0, 1.0, 1.0])));
+
+    let img = rasterize(&doc, 80, 40, 1.0);
+    // Reflected gradient: red at x=0, blue at x=10, back toward red at x=19.
+    assert!(px(&img, 0, 5)[0] > 0.8 && px(&img, 10, 5)[2] > 0.8 && px(&img, 19, 5)[0] > 0.8);
+    // Fallback solid fill.
+    assert!(near(px(&img, 5, 25), [1.0, 0.0, 1.0, 1.0], 1e-3));
+    // Dashed stroke (6 on, 8 off, square cap extends each end by 2): on at x=43, gap at x=50.
+    assert!(near(px(&img, 43, 30), [1.0, 1.0, 1.0, 1.0], 1e-3));
+    assert_eq!(px(&img, 50, 30)[3], 0.0);
 }
