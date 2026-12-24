@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use effectcraft_project::render_queue::{sequence_frame, sequence_parts};
 
-use super::storage::{Identity, LockedOutput, OwnFile, location, open_regular, ours, parent, sync, unsupported};
+use super::storage::{Identity, LockedOutput, OwnFile, location, open_regular, ours, parent, sync};
 use crate::AllowsWrite;
 
 const PREFIX: &str = "effectcraft-recovery-";
@@ -100,7 +100,7 @@ impl Journal {
         // The names have to survive a power cut too, where the system can sync a folder.
         #[cfg(unix)]
         if let Err(error) = sync(&File::open(place)?)
-            && !unsupported(&error)
+            && !super::storage::unsupported(&error)
         {
             return Err(error);
         }
@@ -502,7 +502,7 @@ mod tests {
         let (_dir, out, _) = folder();
         let output = out.join("a.mov").to_str().unwrap().to_owned();
         let data = killed(with_original(&output, &output, None));
-        fs::set_permissions(&data, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
         assert!(settle(&output, &[], None).unwrap_err().to_string().contains(data.to_str().unwrap()));
     }
 
