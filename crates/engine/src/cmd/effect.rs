@@ -473,7 +473,7 @@ fn press_button(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let g = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
-    let t = super::time_p(s, p, Some(comp));
+    let t = super::time_p(s, p, Some(comp))?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -605,7 +605,7 @@ fn plugin_changes(s: &mut Session, p: &Value) -> Result<Value> {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
         let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
         let index = layer.effects().and_then(|fx| fx.groups().position(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
-        let t = super::time_p(s, p, Some(comp));
+        let t = super::time_p(s, p, Some(comp))?;
         let at = layer.layer_time(t);
         let mut changes = plugin.changes_with(key, &ButtonHost { s, cid, comp, layer, index, time: t });
         // A background job a press started has ended: its closing text.
@@ -633,8 +633,9 @@ struct ButtonHost<'a> {
     time: Tick,
 }
 
-impl effectcraft_effects::plugin::PluginHost for ButtonHost<'_> {
-    fn input_at(&self, layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
+impl ButtonHost<'_> {
+    /// The comp at a time of the effect's layer, and a renderer for it.
+    fn at(&self, layer_time: f64) -> (effectcraft_render::EvalCtx<'_>, effectcraft_render::Renderer<'_>) {
         let s = self.s;
         let ctx = effectcraft_render::EvalCtx {
             project: &s.project,
@@ -650,6 +651,13 @@ impl effectcraft_effects::plugin::PluginHost for ButtonHost<'_> {
         let mut r = effectcraft_render::Renderer::new(&s.project, &*s.footage, effectcraft_render::RenderOpts::default());
         r.expr = s.expr.as_deref();
         r.cache = Some(&s.layer_cache);
+        (ctx, r)
+    }
+}
+
+impl effectcraft_effects::plugin::PluginHost for ButtonHost<'_> {
+    fn input_at(&self, layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
+        let (ctx, r) = self.at(layer_time);
         let b = r.layer_input(&ctx, self.layer, self.index)?;
         Some(effectcraft_effects::plugin::PluginImage {
             width: b.img.width,
@@ -659,8 +667,32 @@ impl effectcraft_effects::plugin::PluginHost for ButtonHost<'_> {
             scale: b.scale,
         })
     }
-    fn layer_input(&self, _: &str, _: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
-        None
+    /// shortcut: the layers are centred on each other as in a render, but Source shows its masks
+    /// too, and a shape layer whose effects run in composition space is not placed; share the
+    /// render's own host (`FxHost`) if a plug-in's button needs those.
+    fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
+        let (ctx, r) = self.at(layer_time);
+        let g = self.layer.effects()?.groups().nth(self.index)?;
+        let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(self.layer, pr));
+        let other = ctx.layer(LayerId(params.get(param_id)?.as_layer()?))?;
+        let source = params.get(&effectcraft_effects::layer_source_id(param_id)).map(effectcraft_keyframe::Value::as_enum);
+        let effects = if matches!(source, Some(0 | 1)) { 0 } else { other.effects().map_or(0, |fx| fx.groups().count()) };
+        // The layer with this very effect on it can't be its own source.
+        if other.id == self.layer.id && effects > 0 {
+            return None;
+        }
+        let own = r.layer_input(&ctx, self.layer, self.index)?;
+        let buf = (*r.layer_input(&ctx, other, effects)?).clone();
+        let fx = effectcraft_effects::EffectCtx {
+            params: &params,
+            time: layer_time,
+            layer_size: ctx.effect_bounds(self.layer).0,
+            seed: 0,
+            adjustment: false,
+            env: Default::default(),
+        };
+        let img = effectcraft_effects::util::fit_layer(&fx, &own, &effectcraft_effects::LayerPixels { buf, size: ctx.effect_bounds(other).0 }, false);
+        Some(effectcraft_effects::plugin::PluginImage { width: img.width, height: img.height, pixels: img.data, origin: own.offset, scale: own.scale })
     }
     fn params_at(&self, _: f64) -> Option<(Vec<f64>, Vec<String>)> {
         None

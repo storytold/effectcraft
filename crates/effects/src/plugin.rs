@@ -487,6 +487,24 @@ pub fn plugin_count() -> usize {
     plugin_specs().read().map(|v| v.len()).unwrap_or(0)
 }
 
+/// A number for which plug-in effects are registered (id, name, version, parameter ids), in any
+/// order: the same in a later run with the same plug-ins, another one when a plug-in was replaced.
+pub fn plugins_fingerprint() -> u64 {
+    fingerprint(SLOTS.iter().filter_map(|s| s.get()).map(|p| p.manifest()))
+}
+
+/// The fingerprint of `manifests` ([`plugins_fingerprint`]).
+pub fn fingerprint<'a>(manifests: impl Iterator<Item = &'a PluginManifest>) -> u64 {
+    manifests.fold(0, |sum, m| {
+        let mut key = format!("{}\0{}\0{}", m.id, m.name, m.version);
+        for p in &m.params {
+            key.push('\0');
+            key.push_str(&p.id);
+        }
+        sum.wrapping_add(crate::analysis_cache::fnv(key.as_bytes()))
+    })
+}
+
 /// The last render error of each plug-in effect (cleared by its next good render), so the UI can
 /// show it on the effect.
 fn render_errors() -> &'static RwLock<std::collections::HashMap<String, String>> {

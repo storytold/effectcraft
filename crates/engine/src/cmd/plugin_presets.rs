@@ -18,6 +18,9 @@ pub type Values = (Vec<(String, Vec<(String, V)>)>, Vec<String>);
 pub struct PresetReader {
     /// Extensions of the preset files the running helpers read.
     pub extensions: fn() -> Vec<String>,
+    /// The running helpers that read presets, with their versions: when these change, every file is
+    /// asked about again.
+    pub readers: fn() -> Vec<String>,
     /// For each path: (effect id, preset name, which preset of a file holding several); `None`
     /// when a helper failed to answer for it.
     pub targets: fn(&[String]) -> Vec<Option<Vec<(String, String, Option<String>)>>>,
@@ -77,8 +80,35 @@ fn by_id<'a>(g: &'a mut PropGroup, id: &str) -> Option<&'a mut Property> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A stand-in helper: `.tp` files whose text is `fx:NAME` hold preset NAME of effect `x`, and
+    /// `at:ID` ones the point `origin` of effect ID, a quarter across and half down the layer.
+    pub(crate) fn fake_helper() {
+        set_reader(PresetReader {
+            extensions: || vec!["tp".into()],
+            readers: || vec!["fake 1: tp".into()],
+            targets: |paths| {
+                paths
+                    .iter()
+                    .map(|p| {
+                        // `fail:` stands for a helper that could not answer.
+                        let t = std::fs::read_to_string(p).unwrap_or_default();
+                        if t.starts_with("fail:") {
+                            return None;
+                        }
+                        Some(t.strip_prefix("fx:").map(|n| vec![("x".into(), n.trim().to_string(), None)]).unwrap_or_default())
+                    })
+                    .collect()
+            },
+            read: |path, _, [w, h]| {
+                let t = std::fs::read_to_string(path).ok()?;
+                let id = t.strip_prefix("at:")?;
+                Some(Ok((vec![(id.into(), vec![("origin".into(), V::Vec2([w * 0.25, h * 0.5]))])], vec![])))
+            },
+        });
+    }
 
     #[test]
     fn values_land_on_the_parameter_id_not_a_same_named_one() {

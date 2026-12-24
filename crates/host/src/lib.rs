@@ -236,6 +236,7 @@ fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
     }
     effectcraft_engine::commands::plugin_presets::set_reader(effectcraft_engine::commands::plugin_presets::PresetReader {
         extensions: hh::preset_extensions,
+        readers: hh::preset_readers,
         targets: hh::preset_targets,
         read: hh::read_preset,
     });

@@ -4,8 +4,9 @@
 //! number of presets per effect, and a full list is read from the file when it is shown.
 //!
 //! The folders come from the helpers (Search for OFX Plug-ins). The list is brought up to date when
-//! the loaded plug-in effects change, on Refresh List, and after a search: a file whose size and
-//! date are unchanged is not read again, new and changed ones are, deleted ones drop out.
+//! the loaded plug-in effects or the helpers that read presets change, on Refresh List, and after a
+//! search: a file whose size and date are unchanged is not read again, new and changed ones are,
+//! deleted ones drop out.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -34,8 +35,8 @@ pub struct Entry {
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
     folders: Vec<String>,
-    /// How many plug-in effects were loaded when it was built.
-    plugins: usize,
+    /// [`loaded`] when it was built.
+    plugins: u64,
     effects: BTreeMap<String, Vec<Entry>>,
     /// Every preset file seen: its date and size, and the (effect id, preset) pairs read from it
     /// (none for a file of no loaded effect, so it isn't read again either).
@@ -43,9 +44,9 @@ struct Index {
     files: BTreeMap<String, ((u64, u64), Vec<(String, Entry)>)>,
 }
 
-/// Presets per effect id, and the plug-in count they were built with.
+/// Presets per effect id, and what was [`loaded`] when they were built.
 struct Counts {
-    plugins: usize,
+    plugins: u64,
     per_effect: Arc<HashMap<String, usize>>,
 }
 
@@ -71,10 +72,29 @@ fn set_counts(ix: &Index) {
     *COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Counts { plugins: ix.plugins, per_effect });
 }
 
+/// Which plug-in effects and preset readers are loaded, as one number. When it differs from the
+/// list's, every file is read again, also when as many plug-ins are loaded as before.
+fn loaded() -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static PLUGINS: Mutex<(usize, u64)> = Mutex::new((0, 0));
+    // The registry only grows while the program runs, so its count tells when to look at it again
+    // (this is asked every frame).
+    let n = effectcraft_effects::plugin::plugin_count();
+    let plugins = {
+        let mut seen = PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.0 != n {
+            *seen = (n, effectcraft_effects::plugin::plugins_fingerprint());
+        }
+        seen.1
+    };
+    let mut h = DefaultHasher::new();
+    (plugins, super::plugin_presets::reader().map(|r| (r.readers)())).hash(&mut h);
+    h.finish()
+}
+
 /// The number of presets per effect id. Cheap: read from disk once, then kept as counts. When the
 /// loaded plug-in effects changed since the list was built, it is built again in the background.
 pub fn counts(store: &Arc<dyn ConfigStore>) -> Arc<HashMap<String, usize>> {
-    let loaded = effectcraft_effects::plugin::plugins().len();
     let (plugins, per_effect) = {
         let mut c = COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let c = c.get_or_insert_with(|| {
@@ -83,7 +103,7 @@ pub fn counts(store: &Arc<dyn ConfigStore>) -> Arc<HashMap<String, usize>> {
         });
         (c.plugins, c.per_effect.clone())
     };
-    if plugins != loaded && loaded > 0 {
+    if effectcraft_effects::plugin::plugin_count() > 0 && plugins != loaded() {
         refresh(store);
     }
     per_effect
@@ -137,8 +157,11 @@ fn stamp(p: &Path) -> (u64, u64) {
 /// or why the list could not be saved (it is then unchanged).
 pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> Result<usize, String> {
     let _one = REBUILD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    rebuild_with(store, add, loaded())
+}
+
+fn rebuild_with(store: &dyn ConfigStore, add: &[String], plugins: u64) -> Result<usize, String> {
     let old = read(store);
-    let plugins = effectcraft_effects::plugin::plugins().len();
     // Which effect a preset belongs to depends on the effects loaded: when they changed, every
     // file is read again.
     let mut seen = if old.plugins == plugins { old.files } else { BTreeMap::new() };
@@ -239,28 +262,7 @@ fn walk(dir: &Path, depth: usize, exts: &[String], out: &mut Vec<std::path::Path
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::plugin_presets::{PresetReader, set_reader};
-
-    /// A stand-in helper: `.tp` files whose text is `fx:NAME` hold preset NAME of effect `x`.
-    fn fake_helper() {
-        set_reader(PresetReader {
-            extensions: || vec!["tp".into()],
-            targets: |paths| {
-                paths
-                    .iter()
-                    .map(|p| {
-                        // `fail:` stands for a helper that could not answer.
-                        let t = std::fs::read_to_string(p).unwrap_or_default();
-                        if t.starts_with("fail:") {
-                            return None;
-                        }
-                        Some(t.strip_prefix("fx:").map(|n| vec![("x".into(), n.trim().to_string(), None)]).unwrap_or_default())
-                    })
-                    .collect()
-            },
-            read: |_, _, _| None,
-        });
-    }
+    use crate::cmd::plugin_presets::tests::fake_helper;
 
     #[test]
     fn the_list_lives_on_disk_and_keeps_its_folders() {
@@ -284,6 +286,8 @@ mod tests {
     #[test]
     fn only_new_or_changed_files_are_read_again_and_deleted_ones_drop_out() {
         fake_helper();
+        // Once for all calls: tests running beside this one register plug-ins.
+        let plugins = loaded();
         let store = crate::config::MemoryConfig::default();
         let dir = std::env::temp_dir().join(format!("ec-plugin-presets-stamp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
@@ -292,17 +296,45 @@ mod tests {
         let (folder, path) = (dir.to_string_lossy().to_string(), file.to_string_lossy().to_string());
         // As if an earlier build had found a preset in it (the helper finds none now).
         let kept = Entry { name: "Kept".into(), path: path.clone(), pick: None };
-        let mut ix = Index { folders: vec![folder.clone()], plugins: effectcraft_effects::plugin::plugins().len(), ..Index::default() };
+        let mut ix = Index { folders: vec![folder.clone()], plugins, ..Index::default() };
         ix.files.insert(path.clone(), (stamp(&file), vec![("x".into(), kept.clone())]));
         store.write(FILE, &serde_json::to_string(&ix).unwrap()).unwrap();
-        assert_eq!(rebuild(&store, &[]).unwrap(), 1, "unchanged: not read again");
+        assert_eq!(rebuild_with(&store, &[], plugins).unwrap(), 1, "unchanged: not read again");
         assert_eq!(list(&store, "x"), vec![kept]);
         std::fs::write(&file, "changed").unwrap();
-        assert_eq!(rebuild(&store, &[]).unwrap(), 0, "changed: read again");
+        assert_eq!(rebuild_with(&store, &[], plugins).unwrap(), 0, "changed: read again");
         std::fs::remove_file(&file).unwrap();
-        rebuild(&store, &[]).unwrap();
+        rebuild_with(&store, &[], plugins).unwrap();
         assert!(read(&store).files.is_empty(), "deleted: dropped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plug-in swapped for another one: as many as before, but the list is read again.
+    #[test]
+    fn as_many_but_other_plug_ins_read_every_file_again() {
+        use effectcraft_effects::plugin::{PluginManifest, fingerprint};
+        fake_helper();
+        let set = |ids: [&str; 2]| {
+            let m = |id: &str| -> PluginManifest { serde_json::from_value(serde_json::json!({"api": 2, "id": id, "name": id, "category": "Test"})).unwrap() };
+            fingerprint(ids.map(m).iter())
+        };
+        let (before, after) = (set(["a", "b"]), set(["a", "c"]));
+        assert_eq!(before, set(["b", "a"]), "the load order doesn't matter");
+        let store = crate::config::MemoryConfig::default();
+        let dir = std::env::temp_dir().join(format!("ec-plugin-presets-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.tp");
+        std::fs::write(&file, "fx:Glow").unwrap();
+        // The unchanged file held a preset of a plug-in that is gone now.
+        let path = file.to_string_lossy().to_string();
+        let mut ix = Index { folders: vec![dir.to_string_lossy().to_string()], plugins: before, ..Index::default() };
+        ix.files.insert(path.clone(), (stamp(&file), vec![("gone".into(), Entry { name: "Old".into(), path, pick: None })]));
+        store.write(FILE, &serde_json::to_string(&ix).unwrap()).unwrap();
+        let same = rebuild_with(&store, &[], before).map(|_| list(&store, "gone").len());
+        let swapped = rebuild_with(&store, &[], after).map(|_| (list(&store, "gone").len(), list(&store, "x").len()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(same, Ok(1), "the same plug-ins: not read again");
+        assert_eq!(swapped, Ok((0, 1)));
     }
 
     /// A list that can't be saved: the refresh says so and the counts stay as they were.
@@ -335,6 +367,8 @@ mod tests {
     #[test]
     fn a_file_the_helper_failed_to_read_keeps_its_presets_and_is_asked_again() {
         fake_helper();
+        // Once for all calls: tests running beside this one register plug-ins.
+        let plugins = loaded();
         let store = crate::config::MemoryConfig::default();
         let dir = std::env::temp_dir().join(format!("ec-plugin-presets-fail-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
@@ -342,13 +376,13 @@ mod tests {
         std::fs::write(&file, "fail:").unwrap();
         let (folder, path) = (dir.to_string_lossy().to_string(), file.to_string_lossy().to_string());
         let kept = Entry { name: "Kept".into(), path: path.clone(), pick: None };
-        let mut ix = Index { folders: vec![folder], plugins: effectcraft_effects::plugin::plugins().len(), ..Index::default() };
+        let mut ix = Index { folders: vec![folder], plugins, ..Index::default() };
         ix.files.insert(path.clone(), ((1, 1), vec![("x".into(), kept.clone())]));
         store.write(FILE, &serde_json::to_string(&ix).unwrap()).unwrap();
-        assert_eq!(rebuild(&store, &[]).unwrap(), 1, "no answer: the earlier presets stay");
+        assert_eq!(rebuild_with(&store, &[], plugins).unwrap(), 1, "no answer: the earlier presets stay");
         assert_eq!(read(&store).files[&path].0, (1, 1), "under the old stamp");
         std::fs::write(&file, "fx:Glow").unwrap();
-        assert_eq!(rebuild(&store, &[]).unwrap(), 1);
+        assert_eq!(rebuild_with(&store, &[], plugins).unwrap(), 1);
         assert_eq!(list(&store, "x")[0].name, "Glow", "asked again");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1583,10 +1583,12 @@ fn a_scan_waits_for_helpers_started_earlier() {
     assert_eq!(LOADS.load(std::sync::atomic::Ordering::SeqCst), 1, "background: no wait");
 }
 
-/// Registers plug-in `id` "Button Fx": sliders A and B and button Go, which sets both to 5.
+/// Registers plug-in `id` "Button Fx": sliders A and B and button Go, which sets both to 5, and
+/// button Place, which sets a point, a 3D point and a color. Its own window sets B to 3, handed
+/// over once, and Tint to the middle pixel of the layer chosen in Clip (At: that image's size).
 fn register_button_plugin(id: &str) {
     use effectcraft_effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginManifest, PluginParams, register_plugin};
-    struct Fx(PluginManifest);
+    struct Fx(PluginManifest, std::sync::atomic::AtomicBool);
     impl EffectPlugin for Fx {
         fn manifest(&self) -> &PluginManifest {
             &self.0
@@ -1594,14 +1596,36 @@ fn register_button_plugin(id: &str) {
         fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
             Ok(())
         }
-        fn press(&self, _: &str, _: &PluginParams, _: f64, _: [f64; 2], _: u64) -> Result<Vec<ParamChange>, String> {
-            Ok(["a", "b"].map(|id| ParamChange { id: id.into(), values: vec![5.0], text: None }).to_vec())
+        fn press(&self, button: &str, _: &PluginParams, _: f64, _: [f64; 2], _: u64) -> Result<Vec<ParamChange>, String> {
+            let set = |id: &str, v: &[f64]| ParamChange { id: id.into(), values: v.to_vec(), text: None };
+            Ok(match button {
+                "place" => vec![set("at", &[12.0, 34.0]), set("at3", &[1.0, 2.0, 3.0]), set("tint", &[0.25, 0.5, 0.75])],
+                _ => vec![set("a", &[5.0]), set("b", &[5.0])],
+            })
+        }
+        fn changes(&self, _: u64) -> Vec<ParamChange> {
+            let first = !self.1.swap(true, std::sync::atomic::Ordering::SeqCst);
+            first.then(|| ParamChange { id: "b".into(), values: vec![3.0], text: None }).into_iter().collect()
+        }
+        fn changes_with(&self, key: u64, host: &dyn effectcraft_effects::plugin::PluginHost) -> Vec<ParamChange> {
+            let mut set = self.changes(key);
+            if let Some(i) = host.layer_input("clip", host.time()) {
+                let middle = i.pixels[(i.height / 2 * i.width + i.width / 2) as usize];
+                set.push(ParamChange { id: "tint".into(), values: middle.map(f64::from).to_vec(), text: None });
+                set.push(ParamChange { id: "at".into(), values: vec![f64::from(i.width), f64::from(i.height)], text: None });
+            }
+            set
         }
     }
     let params = json!([
         {"id": "a", "name": "A", "type": "slider", "default": 0.0, "min": 0.0, "max": 10.0},
         {"id": "b", "name": "B", "type": "slider", "default": 0.0, "min": 0.0, "max": 10.0},
-        {"id": "go", "name": "Go", "type": "button"}
+        {"id": "go", "name": "Go", "type": "button"},
+        {"id": "at", "name": "At", "type": "point", "default": [0.5, 0.5]},
+        {"id": "at3", "name": "At 3D", "type": "point3", "default": [0.5, 0.5, 0.0]},
+        {"id": "tint", "name": "Tint", "type": "color", "default": [1.0, 0.0, 0.0, 0.5]},
+        {"id": "place", "name": "Place", "type": "button"},
+        {"id": "clip", "name": "Clip", "type": "layer"}
     ]);
     let m = PluginManifest {
         api: 2,
@@ -1613,7 +1637,7 @@ fn register_button_plugin(id: &str) {
         description: String::new(),
         params: serde_json::from_value(params).unwrap(),
     };
-    register_plugin(std::sync::Arc::new(Fx(m))).unwrap();
+    register_plugin(std::sync::Arc::new(Fx(m, Default::default()))).unwrap();
 }
 
 /// A saved button with a stopwatch (a project from before, a control shown again) loses it when
@@ -1644,6 +1668,57 @@ fn a_button_keys_an_animated_parameter_at_the_current_time() {
     let key = g.get("a").unwrap().keys.iter().find(|k| (k.time.seconds() - 1.0).abs() < 1e-6).map(|k| k.value.clone());
     assert_eq!(key, Some(KV::Scalar(5.0)), "a key at 1 s");
     assert_eq!(g.get("b").unwrap().value, KV::Scalar(5.0));
+}
+
+/// A button sets values of several numbers: points, and a color, opaque when the plug-in gives no
+/// alpha.
+#[test]
+fn a_button_sets_points_and_a_color() {
+    const ID: &str = "org.test.engine.button-points";
+    register_button_plugin(ID);
+    let (mut s, a, _) = comp_with_two_solids();
+    let uid = apply(&mut s, a, ID);
+    let r = s.execute("effect.pressButton", json!({"layer": a, "effect": uid, "param": "place"})).unwrap();
+    assert_eq!(r["changed"], 3);
+    let g = effect_group(&s, a, uid);
+    assert_eq!(g.get("at").unwrap().value, KV::Vec2([12.0, 34.0]));
+    assert_eq!(g.get("at3").unwrap().value, KV::Vec3([1.0, 2.0, 3.0]));
+    assert_eq!(g.get("tint").unwrap().value, KV::Color([0.25, 0.5, 0.75, 1.0]));
+}
+
+/// A button's window sees the layer chosen in a Layer parameter, as a render does.
+#[test]
+fn a_buttons_window_reads_the_chosen_layer() {
+    const ID: &str = "org.test.engine.button-clip";
+    register_button_plugin(ID);
+    let (mut s, a, b) = comp_with_two_solids();
+    let uid = apply(&mut s, a, ID);
+    let tint = |s: &Session| effect_group(s, a, uid).get("tint").unwrap().value.clone();
+    s.execute("effect.pluginChanges", json!({"layer": a, "effect": uid})).unwrap();
+    assert_eq!(tint(&s), KV::Color([1.0, 0.0, 0.0, 0.5]), "no layer chosen: the default stays");
+    s.execute("prop.set", json!({"layer": a, "path": "effects/#1/clip", "value": b})).unwrap();
+    s.execute("effect.pluginChanges", json!({"layer": a, "effect": uid})).unwrap();
+    assert_eq!(tint(&s), KV::Color([0.0, 1.0, 0.0, 1.0]), "the other layer's color");
+    assert_eq!(effect_group(&s, a, uid).get("at").unwrap().value, KV::Vec2([200.0, 100.0]), "fitted to the effect's own layer");
+}
+
+/// A time that cannot be read is refused before the plug-in is asked: a press sets nothing, and
+/// what the plug-in's own window set is still there for the next call.
+#[test]
+fn an_unreadable_time_reaches_no_plug_in_button() {
+    const ID: &str = "org.test.engine.button-time";
+    register_button_plugin(ID);
+    let (mut s, a, _) = comp_with_two_solids();
+    let uid = apply(&mut s, a, ID);
+    let undo = s.history.undo.len();
+    for cmd in ["effect.pressButton", "effect.pluginChanges"] {
+        let e = s.execute(cmd, json!({"layer": a, "effect": uid, "param": "go", "frame": "x"})).unwrap_err().to_string();
+        assert!(e.contains("`frame`"), "{cmd}: {e}");
+    }
+    let b = |s: &Session| effect_group(s, a, uid).get("b").unwrap().value.clone();
+    assert_eq!((b(&s), s.history.undo.len()), (KV::Scalar(0.0), undo));
+    s.execute("effect.pluginChanges", json!({"layer": a, "effect": uid})).unwrap();
+    assert_eq!(b(&s), KV::Scalar(3.0));
 }
 
 /// A helper plug-in in its newer version: Gain stays, Origin and Mode are new, Retired is gone.
@@ -2072,8 +2147,29 @@ fn a_replacing_preset_with_two_effects_of_that_kind_keeps_both() {
     assert_eq!(fx[0].uid, uid);
 }
 
+/// A preset an effect helper reads sets points in layer pixels: on layers of different sizes each
+/// gets the point at its own size, and a layer gets the same alone as together with others.
+#[test]
+fn a_helper_preset_on_two_layers_uses_each_layers_size() {
+    const ID: &str = "org.test.engine.sized-preset";
+    register_helper_plugin(ID);
+    crate::cmd::plugin_presets::tests::fake_helper();
+    let (mut s, a, b) = comp_with_two_solids();
+    let path = std::env::temp_dir().join(format!("ec-sized-preset-{}.tp", std::process::id()));
+    std::fs::write(&path, format!("at:{ID}")).unwrap();
+    let results = [vec![a, b], vec![b], vec![b, a]].map(|layers| s.execute("anim.applyPreset", json!({"path": path, "layers": layers})));
+    std::fs::remove_file(&path).unwrap();
+    for r in results {
+        r.unwrap();
+    }
+    let points = |id| -> Vec<KV> { layer(&s, id).effects().unwrap().groups().map(|g| g.get("origin").unwrap().value.clone()).collect() };
+    assert_eq!(points(a), vec![KV::Vec2([50.0, 50.0]); 2]);
+    assert_eq!(points(b), vec![KV::Vec2([100.0, 150.0]); 3]);
+}
+
 /// Effect Controls' Presets menu: a preset applied with `replaceEffect` takes that effect's place
-/// (same uid, still one effect) with the preset's values.
+/// (same uid, still one effect) with the preset's values. The uid may be written `5.0`; one that
+/// cannot be read is refused, not taken as left out (which would add a second effect).
 #[test]
 fn a_preset_can_replace_an_effect_in_place() {
     let (mut s, a, b) = comp_with_two_solids();
@@ -2083,8 +2179,10 @@ fn a_preset_can_replace_an_effect_in_place() {
     let path = std::env::temp_dir().join(format!("ec-replace-preset-{}.ecpreset", std::process::id()));
     s.execute("anim.savePreset", json!({"path": path})).unwrap();
     let uid = apply(&mut s, b, "Slider Control");
-    let r = s.execute("anim.applyPreset", json!({"path": path, "layers": [b], "replaceEffect": uid}));
+    let [text, r] =
+        [json!(uid.to_string()), json!(uid as f64)].map(|u| s.execute("anim.applyPreset", json!({"path": path, "layers": [b], "replaceEffect": u})));
     std::fs::remove_file(&path).unwrap();
+    assert!(text.unwrap_err().to_string().contains("`replaceEffect`"));
     r.unwrap();
     let fx: Vec<_> = layer(&s, b).effects().unwrap().groups().cloned().collect();
     assert_eq!(fx.len(), 1);

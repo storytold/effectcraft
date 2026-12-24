@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 
 use super::effect::{effect_time_error, retime_effect};
 use super::text_anim::{per_char_on, set_animator_3d};
-use super::{CommandSpec, bad, frontend, has_comp, has_keys, has_layers, layer_mut, layers_p, match_path_of, resolve_effect_path, selected_leaf_props, str_p};
+use super::{
+    CommandSpec, bad, frontend, has_comp, has_keys, has_layers, layer_mut, layers_p, match_path_of, resolve_effect_path, selected_leaf_props, str_p, uint_p,
+};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 /// Preset file format version tag (`*.ecpreset`, JSON).
@@ -182,12 +184,16 @@ fn preset_animators(doc: &Value) -> Result<Vec<PropGroup>> {
 }
 
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    // Set for a preset an effect helper reads: its path, and the layer size `doc` was read for.
+    let mut helper_preset = None;
     let doc: Value = match (p.get("preset"), str_p(p, "path")) {
         (Some(v), _) => v.clone(),
         (None, Some(path)) => {
-            if let Some(found) = super::plugin_presets::read(path, str_p(p, "presetName"), first_layer_size(s, p)) {
+            let size = first_layer_size(s, p);
+            if let Some(found) = super::plugin_presets::read(path, str_p(p, "presetName"), size) {
                 // A preset an effect helper reads: the plug-in effects it was saved from.
                 let found = found.map_err(|e| bad("anim.applyPreset", e))?;
+                helper_preset = Some((path, size));
                 json!({ PRESET_TAG: PRESET_VERSION, "effects": found.effects, "pluginSkipped": found.skipped })
             } else {
                 let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
@@ -266,12 +272,22 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let sizes: BTreeMap<LayerId, [f64; 2]> =
         ids.iter().filter_map(|lid| comp.layer(*lid).map(|l| (*lid, effectcraft_render::effect_bounds(&s.project, comp, l).0))).collect();
+    // A helper's preset holds points in layer pixels: it is read once for each other layer size.
+    let mut resized: Vec<([f64; 2], Vec<PropGroup>)> = vec![];
+    if let Some((path, first)) = helper_preset {
+        for &size in sizes.values() {
+            if size != first && !resized.iter().any(|(z, _)| *z == size) {
+                let found = super::plugin_presets::read(path, str_p(p, "presetName"), size).unwrap_or_else(|| Err("no effect helper reads it any more".into()));
+                resized.push((size, found.map_err(|e| bad("anim.applyPreset", e))?.effects));
+            }
+        }
+    }
     let mut applied = 0;
     let mut skipped = vec![];
     // Channel selections whose keys or expression the preset had: their first value is kept.
     let mut static_kept: Vec<String> = vec![];
     // Effect Controls' Presets menu: the preset's effect takes the place of this one.
-    let replace = p.get("replaceEffect").and_then(Value::as_u64);
+    let replace = uint_p(p, "replaceEffect")?;
     s.edit("Apply Animation Preset", None, |proj, _| {
         let mut next = proj.next_id;
         for (li, lid) in ids.iter().enumerate() {
@@ -282,7 +298,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(fx) = l.props.sub_mut("effects") {
                 // Only the preset's first effect of that kind takes its place; the rest are added.
                 let mut replace = replace;
-                for g in &effects {
+                for g in resized.iter().find(|(z, _)| *z == size).map_or(&effects, |(_, e)| e) {
                     let mut g = g.clone();
                     // Effects saved by an earlier version get the upgrade a project gets on open.
                     let spec = match &g.kind {
@@ -472,8 +488,7 @@ fn refresh_plugin_presets(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "presets": n }))
 }
 
-/// The size of the first layer `anim.applyPreset` applies to (point values of plug-in presets
-/// scale to it).
+/// The size of the first layer `anim.applyPreset` applies to.
 fn first_layer_size(s: &Session, p: &Value) -> [f64; 2] {
     let size = || {
         let (cid, ids) = layers_p(s, p).ok()?;

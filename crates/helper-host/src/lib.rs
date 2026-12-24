@@ -223,6 +223,16 @@ pub fn preset_extensions() -> Vec<String> {
     v
 }
 
+/// The running helpers that read presets, as "name version: extensions": it changes when a helper is
+/// replaced or updated, so presets are listed again.
+pub fn preset_readers() -> Vec<String> {
+    let running = lock(helpers()).clone();
+    let mut v: Vec<String> =
+        running.iter().map(|h| h.status()).filter(|s| !s.presets.is_empty()).map(|s| format!("{} {}: {}", s.name, s.version, s.presets.join(" "))).collect();
+    v.sort();
+    v
+}
+
 /// For each of `paths`: (effect id, preset name, pick) for the presets it holds, from the helpers
 /// that read its extension; `None` when a helper that reads it failed to answer.
 pub fn preset_targets(paths: &[String]) -> Vec<Option<Vec<(String, String, Option<String>)>>> {
