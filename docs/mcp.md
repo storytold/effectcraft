@@ -44,7 +44,11 @@ between is not caught. A Post-Render Action (import, Import & Replace Usage, Set
 file's run from the output folder when the render ends. Starting the render
 (`renderQueue.render`) is refused while that folder holds a link that leads outside the write
 roots, but a link added during the render is not caught either. Scripts
-(`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
+(`run_script`, `file.runScript`, ScriptUI panels…) and installing them, installing
+plug-ins, the Plug-in Library (apart from `library.list` and `library.missing`),
+starting effect helpers, Watch Folder, Auto-Save Now, Enable Logging (its log goes
+to the settings or temporary folder), Reveal Logging File, Edit Original, Open
+Layer Source, Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Only the deprecated `--bridge`
 without roots leaves file access to the app it drives.
