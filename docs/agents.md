@@ -490,9 +490,7 @@ build real projects through these interfaces; they are worked examples of everyt
   when the active comp would disable it (`essential.exportTemplate {"comp":"Lower Third", …}`).
   A Media Replacement control takes an `item`, footage with a picture by id or name
   (`essential.set {"layer":"#1","control":"Clip","item":"clipB.mp4"}`); every other control takes a
-  `value` and refuses an `item`. `essential.instance` answers the item's id as the control's `value`,
-  which can be given back as `value` if that item has a picture; `essential.revert` returns to the
-  template's own media.
+  `value` and refuses an `item`.
   A template instance also has an identity (`instance`, a number) that the engine never gives to
   another instance in the process: `essential.importTemplate`, `layer.addItem`, `comp.info` (per
   layer) and `essential.instance` answer it, and `essential.set`, `essential.pushToComp`,

@@ -18,7 +18,7 @@ use effectcraft_project::{GroupKind, ItemId, ItemKind, LayerId, LayerSource, Par
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, has_comp, item_p, layer_p, merge_p, selected_leaf_props, str_p, uint_fit, uint_p};
+use super::{CommandSpec, b_p, bad, comp_id, has_comp, item_p, layer_p, selected_leaf_props, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// Format id written into template manifests.
@@ -638,38 +638,32 @@ fn instance_json(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer": lid.0, "instance": s.project.instance_ids.get(cid, lid), "comp": src.0, "name": eg.name, "controls": out}))
 }
 
-/// Set an instance's value for a control: `value`, or the `item` a Media Replacement shows.
+/// Set an instance's value for a control (`value`, or `item` for Media Replacement).
 fn set_override(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.set";
     let (cid, lid, src) = instance(s, p, C)?;
     let control = control_p(s, src, p, C)?;
     let uid = master_uid(s, cid, lid, control).ok_or_else(|| bad(C, format!("no control {control} on this instance")))?;
     let has_item = p.get("item").is_some_and(|i| !i.is_null());
-    let ctl = s.project.comp(src).and_then(|c| c.essential.as_ref()).and_then(|e| e.find(control));
-    let is_media = ctl.is_some_and(|c| matches!(c.kind, EgKind::Media { .. }));
+    let eg = s.project.comp(src).and_then(|c| c.essential.as_ref());
     // Stored as a value, an item's id would replace a text or a colour with a number.
-    if has_item && !is_media {
+    if has_item && !eg.and_then(|e| e.find(control)).is_some_and(|c| matches!(c.kind, EgKind::Media { .. })) {
         return Err(bad(C, format!("control {control} is not a Media Replacement: give it a `value`, not an `item`")));
     }
-    let mut value = p.get("value").cloned();
-    if is_media {
-        let item = item_p(s, p, if has_item { "item" } else { "value" })?.ok_or_else(|| bad(C, "missing `item`: the footage a Media Replacement shows"))?;
+    if let Some(item) = item_p(s, p, "item")? {
         if !matches!(s.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_video) {
             return Err(bad(C, "replacement media must be footage with video"));
         }
-        if has_item {
-            s.edit("Replace Media", merge_p(p), |proj, _| {
-                let pr = super::layer_mut(proj, cid, lid)?.props.find_mut(uid).ok_or_else(|| bad(C, "no such property"))?;
-                pr.value = KV::Scalar(item.0 as f64);
-                Ok(())
-            })?;
-            return Ok(json!({"control": control, "item": item.0}));
-        }
-        // The control holds its item's id, which `essential.instance` answers as the `value`: set like any other.
-        value = Some(json!(item.0));
+        s.edit("Replace Media", None, |proj, _| {
+            let pr = super::layer_mut(proj, cid, lid)?.props.find_mut(uid).ok_or_else(|| bad(C, "no such property"))?;
+            pr.value = KV::Scalar(item.0 as f64);
+            Ok(())
+        })?;
+        return Ok(json!({"control": control, "item": item.0}));
     }
-    let mut value = value.ok_or_else(|| bad(C, "missing `value`"))?;
-    if ctl.and_then(|c| c.as_type) == Some(ControlType::Font) {
+    let mut value = p.get("value").cloned().ok_or_else(|| bad(C, "missing `value` (or `item`)"))?;
+    let as_type = s.project.comp(src).and_then(|c| c.essential.as_ref()).and_then(|e| e.find(control)).and_then(|c| c.as_type);
+    if as_type == Some(ControlType::Font) {
         let cur = s.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.props.find(uid)).map(|pr| pr.value.clone()).unwrap_or(KV::Scalar(0.0));
         value = font_value(&cur, &value).ok_or_else(|| bad(C, "a Font control takes {font?, style?, size?} or a font family name"))?;
     }
