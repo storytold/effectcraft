@@ -414,9 +414,10 @@ fn content_aware_fill_without_files_is_an_error() {
         reference: None,
         dir: "Clip_Fill_1".into(),
     };
-    assert!(crate::commands::content_fill::apply_plan(&mut s, &plan, vec![]).is_err());
+    let comp = s.job_comp(cid);
+    assert!(crate::commands::content_fill::apply_plan(&mut s, comp, &plan, vec![]).is_err());
     let empty = crate::commands::content_fill::FillPlan { times: vec![], ..plan };
-    assert!(crate::commands::content_fill::apply_plan(&mut s, &empty, vec!["Clip_Fill_1/fill_00000.png".into()]).is_err());
+    assert!(crate::commands::content_fill::apply_plan(&mut s, comp, &empty, vec!["Clip_Fill_1/fill_00000.png".into()]).is_err());
     assert_eq!(s.project.comp(cid).unwrap().layers.len(), 1, "no fill layer was added");
 }
 
@@ -459,12 +460,24 @@ fn what_a_job_makes_is_selected_in_the_composition_it_works_in() {
         let selected = s.state.selected_layers.clone();
         params["comp"] = json!(cid.0);
         params["layer"] = json!(clip.0);
-        s.execute(command, params).unwrap();
+        s.execute(command, params.clone()).unwrap();
         s.wait_jobs();
         let made = s.project.comp(cid).unwrap().layers[0].id;
         assert_ne!(made, clip, "{command}");
         assert!(s.state.comp_selections[&cid].layers.contains(&made), "{command}");
         assert_eq!(s.state.selected_layers, selected, "{command}");
+
+        // The composition is gone when the job ends, and another one has its number.
+        s.open_comp(cid);
+        s.execute(command, params).unwrap();
+        let project = std::sync::Arc::make_mut(&mut s.project);
+        project.comp_ids = Default::default();
+        effectcraft_project::assign_comp_ids(None, project);
+        let before = s.project.comp(cid).cloned();
+        s.wait_jobs();
+        assert_eq!(s.project.comp(cid).cloned(), before, "{command}");
+        let end = s.job_log.last().unwrap();
+        assert!(end.message.contains("composition"), "{command}: {end:?}");
     }
     std::fs::remove_dir_all(&out).unwrap();
 }

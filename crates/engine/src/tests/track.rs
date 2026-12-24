@@ -218,26 +218,35 @@ fn a_track_moves_the_current_time_of_its_own_composition() {
     }
 }
 
-/// The frames of a track whose layer is gone move no time: another composition can have the number of
-/// the one it was started in.
+/// The frames of a track whose layer is gone move no time, also when another layer has its number.
 #[test]
 fn a_track_without_its_layer_moves_no_time() {
-    let (mut s, clip, _) = setup(patch_frames(translate_pose));
-    let cid = s.active_comp_id().unwrap();
-    s.execute("track.motion", json!({})).unwrap();
-    s.execute("mask.new", json!({"layer": clip.0, "vertices": [[60, 60], [120, 60], [120, 120]], "closed": true})).unwrap();
-    s.execute("comp.new", json!({"name": "Other", "width": W, "height": H, "frameRate": FPS, "duration": 1})).unwrap();
     for command in ["track.analyze", "track.mask"] {
+        let gate = Arc::new(Mutex::new(()));
+        let frames = patch_frames(translate_pose);
+        let (mut s, clip, solid) = setup({
+            let gate = gate.clone();
+            move |f| {
+                drop((f > 0).then(|| gate.lock().unwrap()));
+                frames(f)
+            }
+        });
+        let cid = s.active_comp_id().unwrap();
+        s.execute("track.motion", json!({})).unwrap();
+        s.execute("mask.new", json!({"layer": clip.0, "vertices": [[60, 60], [120, 60], [120, 120]], "closed": true})).unwrap();
+        s.execute("comp.new", json!({"name": "Other", "width": W, "height": H, "frameRate": FPS, "duration": 1})).unwrap();
+        // No frame after the first is there before the layer is gone.
+        let closed = gate.lock().unwrap();
         s.execute(command, json!({"comp": cid.0, "layer": clip.0})).unwrap();
-        let project = s.project.clone();
-        std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layers.clear();
+        let comp = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+        comp.layers.retain(|l| l.id != clip);
+        comp.layer_mut(solid).unwrap().id = clip;
+        drop(closed);
         while s.is_tracking() || s.is_mask_tracking() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        s.poll_track();
-        s.poll_mask_track();
+        assert!(s.poll_track() || s.poll_mask_track(), "{command}");
         assert_eq!(s.time_of(cid), Tick::ZERO, "{command}");
-        s.project = project;
     }
 }
 

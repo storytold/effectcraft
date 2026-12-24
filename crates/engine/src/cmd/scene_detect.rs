@@ -100,11 +100,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let o = CutOpts { threshold: f_p(p, "threshold").map(|t| (t as f32).clamp(0.01, 1.0)).unwrap_or(CutOpts::default().threshold), ..Default::default() };
     let lf = LayerFrames::new(s, cid, lid);
+    let job_comp = s.job_comp(cid);
     let name = layer.name.clone();
     let wait = b_p(p, "wait").unwrap_or(false);
     s.spawn_task("sceneDetect", format!("Scene Edit Detection: {name}"), wait, move |ctl| {
         let (cut_times, _) = analyse(&lf, &times, &o, &|d, t| ctl.progress(d, t))?;
-        let apply: Apply = Box::new(move |s: &mut Session| s.in_comp(cid, |s| apply(s, cid, lid, mode, &cut_times)));
+        let apply: Apply = Box::new(move |s: &mut Session| s.in_job_comp(job_comp, |s| apply(s, cid, lid, mode, &cut_times)));
         Ok(apply)
     })
 }

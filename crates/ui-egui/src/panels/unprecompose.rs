@@ -40,7 +40,7 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     let mut pinned = params.as_object().cloned().unwrap_or_default();
     let comp = app.session.resolve_comp(params.get("comp")).map_err(|e| e.to_string())?;
     if !pinned.contains_key("layer") && !pinned.contains_key("layers") {
-        pinned.insert("layers".into(), json!(app.session.selected_layers_in(comp).iter().map(|l| l.0).collect::<Vec<_>>()));
+        pinned.insert("layers".into(), json!(app.session.selected_layers_in(comp).iter().map(|l| format!("@{}", l.0)).collect::<Vec<_>>()));
     }
     pinned.insert("comp".into(), json!(comp.0));
     app.dialog_state.unprecompose.command = Some((Value::Object(pinned), warnings));
@@ -166,6 +166,8 @@ mod tests {
         app.session.execute("layer.newSolid", json!({})).unwrap();
         crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"comp": "Main"})).unwrap();
         assert_eq!(app.dialog, Some(Dialog::Unprecompose));
+        // A bare number would mean a place in the stack once the layer is gone.
+        assert_eq!(app.dialog_state.unprecompose.command.as_ref().unwrap().0["layers"], json!([format!("@{pre}")]));
         // Something else is selected there by the time the prompt is answered.
         app.session.execute("layer.newNull", json!({"comp": "Main"})).unwrap();
         finish(&mut app, &ctx, true);

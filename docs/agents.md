@@ -213,7 +213,7 @@ active one does there what it does while that comp is active: it acts on what is
 at that comp's current time when `time` is left out, and what it makes is selected there, also when a
 background job makes it later. The comp is not opened, and the active comp keeps its selection, current
 time and open text editor. Only **Synchronize Time of All Related Items** moves the active comp's time, if
-one of the two comps is in the other. So
+nesting connects the two comps, also through a third one. So
 `edit.clear {"comp": "Main"}` deletes the keyframes, effects, masks or layers selected in `Main`, and
 `engine.batch {"comp": "Main", "steps": [...]}` runs its steps there. A new layer goes above the selected
 layer of its comp, or on top. `shape.newShape` and `shape.newPath` draw into the selected shape layer when

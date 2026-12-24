@@ -1,4 +1,4 @@
-use super::{Comp, CompSelection, Event, ItemId, LayerId, ParkedEditor, Result, Session, Tick, Value, commands};
+use super::{Comp, CompSelection, EngineError, Event, ItemId, LayerId, ParkedEditor, Result, Session, Tick, Value, commands};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
 /// ([`Comp::last_frame_time`]), so a final partial frame stays reachable.
@@ -12,6 +12,14 @@ fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: cra
 
 fn has_tracker(comp: &Comp, layer: LayerId, tracker: crate::Uid) -> bool {
     comp.layer(layer).is_some_and(|l| l.tracker(tracker).is_some())
+}
+
+/// The comp a background job works in. The job can end after an undo, when the number of its comp
+/// may be that of a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JobComp {
+    pub(crate) id: ItemId,
+    identity: Option<u64>,
 }
 
 impl Session {
@@ -260,6 +268,24 @@ impl Session {
         self.state.visits.pop();
     }
 
+    /// The comp `id`, for a background job that works in it.
+    pub(crate) fn job_comp(&self, id: ItemId) -> JobComp {
+        JobComp { id, identity: self.project.comp_ids.get(id) }
+    }
+
+    /// Whether the project still has the comp a job was started in.
+    pub(crate) fn has_job_comp(&self, comp: JobComp) -> bool {
+        self.project.comp(comp.id).is_some() && self.job_comp(comp.id) == comp
+    }
+
+    /// Put the result of a background job into its comp, whichever is active by then.
+    pub(crate) fn in_job_comp<T>(&mut self, comp: JobComp, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        if !self.has_job_comp(comp) {
+            return Err(EngineError::Other("its composition is no longer in the project".into()));
+        }
+        self.in_comp(comp.id, f)
+    }
+
     /// Run `f` with comp `id` active: a command that names it, or the result of a job that was
     /// started in it and ends when another comp is active.
     pub(crate) fn in_comp<T>(&mut self, id: ItemId, f: impl FnOnce(&mut Session) -> T) -> T {
@@ -317,7 +343,8 @@ impl Session {
             props: self.state.selected_props.clone(),
             keys: self.state.selected_keys.clone(),
             vertices: self.state.selected_vertices.clone(),
-            current_track: self.state.current_track,
+            // Opening another comp ends the current track of the one it leaves.
+            current_track: self.state.current_track.filter(|_| !self.state.visits.is_empty()),
         };
         if sel.is_empty() {
             self.state.comp_selections.remove(&id);

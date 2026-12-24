@@ -819,7 +819,7 @@ impl Session {
             self.offloaded_roto().map(|(j, task)| {
                 let p = &j.progress;
                 let object_matte =
-                    self.project.comp(j.comp).and_then(|c| c.layer(j.layer)).and_then(|l| l.props.find_group(j.uid)).is_some_and(is_object_matte);
+                    self.project.comp(j.comp.id).and_then(|c| c.layer(j.layer)).and_then(|l| l.props.find_group(j.uid)).is_some_and(is_object_matte);
                 RotoProgress {
                     task: Some(task),
                     done: p.done,
@@ -835,7 +835,7 @@ impl Session {
 
     /// (comp, layer, effect uid, task) of the running job.
     pub fn roto_target(&self) -> Option<(ItemId, LayerId, Uid, RotoTask)> {
-        self.roto_job.as_ref().map(|j| (j.comp, j.layer, j.effect, j.task)).or_else(|| self.offloaded_roto().map(|(j, task)| (j.comp, j.layer, j.uid, task)))
+        self.roto_job.as_ref().map(|j| (j.comp, j.layer, j.effect, j.task)).or_else(|| self.offloaded_roto().map(|(j, task)| (j.comp.id, j.layer, j.uid, task)))
     }
 
     /// The segmentation chain a propagation of Roto Brush `effect` computes (its frames' cache

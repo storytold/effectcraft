@@ -43,8 +43,8 @@ pub struct VertexRef {
 }
 
 /// One composition's selection. The active comp's copy lives in [`EditorState::selected_layers`]
-/// (and the property, key, and vertex lists, and the current track); every other comp keeps its own
-/// here (#1001).
+/// (and the property, key, and vertex lists); every other comp keeps its own here (#1001). So does
+/// the current track, while a command runs in another comp.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompSelection {
     pub layers: Vec<LayerId>,

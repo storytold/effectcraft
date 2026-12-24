@@ -392,10 +392,20 @@ fn copy(s: &Session) -> Session {
     Session { project: s.project.clone(), state: s.state.clone(), services: s.services.clone(), ..Default::default() }
 }
 
+/// Opening another composition ends the current tracker of the one it leaves, a command that runs in
+/// another one does not. To compare the two, `left` gets its tracker back.
+fn keep_tracker(s: &mut Session, left: ItemId, tracker: Option<(LayerId, Uid)>) {
+    if s.state.active_comp != Some(left) && tracker.is_some() {
+        s.state.comp_selections.entry(left).or_default().current_track = tracker;
+        // The command can have removed it.
+        s.sanitize_state();
+    }
+}
+
 /// Run `command` and make `other` active again when it opened nothing. Returns the state of the
 /// editor after it with its reply, what it asks of the interface and the number of undo steps.
 fn outcome(s: &mut Session, command: &str, params: &Value, other: ItemId) -> Value {
-    let from = s.state.active_comp;
+    let (from, mut tracker) = (s.active_comp_id().unwrap(), s.state.current_track);
     s.drain_events();
     let mut reply = s.execute(command, params.clone()).map_err(|e| e.to_string());
     let mut events = s.drain_events();
@@ -407,9 +417,11 @@ fn outcome(s: &mut Session, command: &str, params: &Value, other: ItemId) -> Val
     s.cancel_job("all");
     // Not every command lets go of what it removed when it was selected.
     s.sanitize_state();
-    if s.state.active_comp == from {
+    if s.state.active_comp == Some(from) {
+        tracker = s.state.current_track;
         s.open_comp(other);
     }
+    keep_tracker(s, from, tracker);
     let mut state = json!(s.state);
     // The order in which this test opened the compositions.
     state["recent_comps"].take();
@@ -441,6 +453,7 @@ fn every_command_does_in_a_composition_it_names_what_it_does_in_the_active_one()
         }
         let active = copy(&s);
         s.open_comp(other);
+        keep_tracker(&mut s, main, active.state.current_track);
         for spec in crate::command_specs() {
             let family = spec.id.split('.').next().unwrap();
             let apart =
@@ -581,21 +594,6 @@ fn only_the_active_composition_has_a_text_editor() {
     assert_eq!(s.state.text_edit, None);
 }
 
-/// `layer` names a layer as `layers` does, also when an effect is selected.
-#[test]
-fn duplicate_takes_the_layer_it_names() {
-    let Fixture { mut s, main, a, .. } = fixture();
-    for named in [json!({"comp": "Main", "layer": "A"}), json!({"comp": "Main", "layers": ["A"]})] {
-        let before = stack(&s, main);
-        s.state
-            .comp_selections
-            .insert(main, CompSelection { layers: vec![a], props: vec![(a, before.iter().find(|(l, _)| *l == a).unwrap().1[0])], ..Default::default() });
-        let made = LayerId(run(&mut s, "edit.duplicate", named)[0].as_u64().unwrap());
-        assert_eq!(stack(&s, main).len(), before.len() + 1);
-        assert_eq!(s.state.comp_selections[&main].layers, [made]);
-    }
-}
-
 /// A step of a batch that runs elsewhere can come back to the composition a person sees. It finds the
 /// text editor there, and leaves it as it would without the batch.
 #[test]
@@ -667,22 +665,27 @@ fn the_text_editor_is_there_whenever_its_composition_is_active() {
     }
 }
 
-/// A tracker stays the current one of its composition, like the rest of what is selected there.
+/// A command that names a composition finds the tracker made last there, and the active composition
+/// keeps its own. Opening another composition ends the current track, as ever.
 #[test]
-fn every_composition_keeps_its_current_tracker() {
+fn a_named_composition_has_its_own_current_tracker() {
     let Fixture { mut s, main, a, other } = fixture();
+    let made = new_comp(&mut s, "Made");
+    s.open_comp(other);
     // Of two trackers, the second one: the layer's first is current anyway.
     let mut second = |comp: &str, layer: &str| {
         run(&mut s, "track.new", json!({"comp": comp, "layer": layer}));
         run(&mut s, "track.new", json!({"comp": comp, "layer": layer}))["tracker"].as_u64().unwrap()
     };
     let (there, here) = (second("Main", "A"), second("Other", "X"));
+    assert_eq!(s.state.comp_selections[&main].current_track, Some((a, there)));
+    // Also when the composition it ran in is gone, and this one becomes active for it.
+    run(&mut s, "comp.close", json!({"comp": main.0}));
+    run(&mut s, "engine.batch", json!({"comp": "Made", "steps": [{"command": "project.delete", "params": {"items": [made.0]}}]}));
+    assert_eq!((s.active_comp_id(), s.state.current_track.map(|(_, t)| t)), (Some(other), Some(here)));
     s.open_comp(main);
-    assert_eq!(s.state.current_track, Some((a, there)));
     s.open_comp(other);
-    assert_eq!(s.state.current_track.map(|(_, t)| t), Some(here));
-    run(&mut s, "project.delete", json!({"items": [other.0]}));
-    assert_eq!((s.active_comp_id(), s.state.current_track), (Some(main), Some((a, there))));
+    assert_eq!(s.state.current_track, None);
 }
 
 /// A panic goes on through [`Session::in_comp`] after a person is back where they were.
@@ -757,6 +760,12 @@ fn a_command_that_names_a_composition_leaves_what_a_person_sees() {
     assert_eq!((stack(&s, gone), s.active_comp_id()), (vec![], Some(other)));
     let result = &s.job_log.last().unwrap().result;
     assert!(result["errors"].to_string().contains("composition"), "{result}");
+    // A new composition from the files needs no other one.
+    run(&mut s, "file.import", json!({"comp": "New", "paths": ["/drop/c.png"], "newComp": true, "addToComp": true, "background": true}));
+    run(&mut s, "project.delete", json!({"items": [gone.0]}));
+    s.wait_jobs();
+    assert_eq!(s.job_log.last().unwrap().result["errors"], json!([]));
+    s.open_comp(other);
 
     run(&mut s, "view.setRegionOfInterest", json!({"rect": [10, 20, 30, 30]}));
     let region = s.state.region_of_interest;

@@ -229,7 +229,7 @@ impl Session {
 
     /// The effect being analysed: (comp, layer, effect uid).
     pub fn warp_target(&self) -> Option<(ItemId, LayerId, Uid)> {
-        self.warp_job.as_ref().map(|j| (j.comp, j.layer, j.effect)).or_else(|| self.offloaded(JobKind::Warp).map(|j| (j.comp, j.layer, j.uid)))
+        self.warp_job.as_ref().map(|j| (j.comp, j.layer, j.effect)).or_else(|| self.offloaded(JobKind::Warp).map(|j| (j.comp.id, j.layer, j.uid)))
     }
 
     /// Cancel the running analysis (nothing is written).

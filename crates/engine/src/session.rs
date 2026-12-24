@@ -8,6 +8,7 @@ mod dispatch;
 mod edit;
 mod render;
 
+pub(crate) use comps::JobComp;
 #[cfg(test)]
 pub(crate) use dispatch::IN_ACTIVE_COMP;
 pub use edit::upgrade_effects;

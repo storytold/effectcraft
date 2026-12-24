@@ -213,13 +213,14 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
 fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // A position that cannot be read is refused before anything is imported. `newComp` comes
     // first and never reads it ([`finish_import`]).
-    if b_p(p, "addToComp").unwrap_or(false) && !b_p(p, "newComp").unwrap_or(false) {
+    let adds_layers = b_p(p, "addToComp").unwrap_or(false) && !b_p(p, "newComp").unwrap_or(false);
+    if adds_layers {
         super::layer::index_p(p, "file.import")?;
     }
     let target = s.active_comp_id();
     // Files that go into a comp that is not the one a person sees don't open it when they arrive.
     let elsewhere = target.filter(|c| s.seen_comp() != Some(*c));
-    let instance = target.and_then(|c| s.project.comp_ids.get(c));
+    let job_comp = target.map(|c| s.job_comp(c));
     let mut pending = prepare_import(s, p)?;
     if b_p(p, "background").unwrap_or(false) && !pending.sources.is_empty() {
         let sources = std::mem::take(&mut pending.sources);
@@ -260,14 +261,13 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(w) = r.get_mut("warnings").and_then(Value::as_array_mut) {
                     w.splice(0..0, job_warnings.into_iter().map(Value::from));
                 }
-                // Its number can name a new comp by now.
-                let still = target.filter(|c| s.project.comp(*c).is_some() && s.project.comp_ids.get(*c) == instance);
+                let still = job_comp.filter(|c| s.has_job_comp(*c)).map(|c| c.id);
                 match elsewhere.and(still) {
                     Some(c) => s.in_comp(c, |s| finish_import(s, &mut r, still, &p)),
                     None => finish_import(s, &mut r, still, &p),
                 }
                 if still != target
-                    && b_p(&p, "addToComp").unwrap_or(false)
+                    && adds_layers
                     && let Some(errors) = r.get_mut("errors").and_then(Value::as_array_mut)
                 {
                     errors.push(json!("no layers were made: their composition is no longer in the project"));

@@ -331,10 +331,11 @@ pub(crate) fn face_effect(p: &mut Project, comp: ItemId, layer: LayerId, id: &st
     Some(uid)
 }
 
-/// Returns whether the layer is still there.
+/// Returns whether the mask is still there: after an undo, another layer can have the layer's number.
 fn write_frames(p: &mut Project, job: &MaskTrackJob, frames: &[MaskFrame]) -> bool {
     let points = if frames.iter().any(|f| f.3.is_some()) { face_points_group(p, job.comp, job.layer) } else { None };
     let Some(layer) = p.comp_mut(job.comp).and_then(|c| c.layer_mut(job.layer)) else { return false };
+    let there = layer.props.find_group(job.mask).is_some();
     if let Some(g) = layer.props.find_group_mut(job.mask)
         && let Some(pr) = g.get_mut("path")
     {
@@ -352,7 +353,7 @@ fn write_frames(p: &mut Project, job: &MaskTrackJob, frames: &[MaskFrame]) -> bo
             }
         }
     }
-    true
+    there
 }
 
 impl Session {

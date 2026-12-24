@@ -294,18 +294,20 @@ pub(crate) fn key(g: &mut PropGroup, m: &str, t: Tick, v: Value) {
 }
 
 /// Write analysed frames into the tracker's points.
-/// Returns whether the layer is still there.
+/// Returns whether the tracker is still there: after an undo, another layer can have the layer's number.
 fn write_frames(p: &mut Project, job: &TrackJob, frames: &[FrameResult]) -> bool {
     let Some(layer) = p.comp_mut(job.comp).and_then(|c| c.layer_mut(job.layer)) else { return false };
+    let mut there = false;
     for f in frames {
         for (uid, r, a) in &f.points {
             let Some(tp) = layer.props.find_group_mut(*uid) else { continue };
             key(tp, "featureCenter", f.layer_time, Value::Vec2(r.center));
             key(tp, "confidence", f.layer_time, Value::Scalar(r.confidence));
             key(tp, "attachPoint", f.layer_time, Value::Vec2(*a));
+            there = true;
         }
     }
-    true
+    there
 }
 
 impl Session {
