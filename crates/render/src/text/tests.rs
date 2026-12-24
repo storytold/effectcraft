@@ -1458,4 +1458,9 @@ fn content_taller_than_the_raster_limit_fits_whole() {
         assert!(s < 1.0 && bottom * s + offset[1] <= f64::from(h), "{clip:?}: {h} at {s}");
     }
     assert_eq!(fit_scale(kurbo::Rect::new(0.0, 0.0, 100.0, 1000.0), 2.0, None), 2.0, "content that fits keeps its scale");
+    // A window of exactly the limit, padding included, still fits; one pixel more does not.
+    let full = kurbo::Rect::new(0.0, 0.0, 16380.0, 100.0);
+    assert_eq!(fit_scale(full, 1.0, None), 1.0);
+    assert_eq!(raster_window(full, 1.0, None).map(|(w, _, _)| w), Some(MAX_RASTER_SIDE));
+    assert!(fit_scale(kurbo::Rect::new(0.0, 0.0, 16381.0, 100.0), 1.0, None) < 1.0);
 }
