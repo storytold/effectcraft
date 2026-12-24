@@ -193,7 +193,7 @@ mod tests {
         assert!(error.contains("offline.mov"), "{error}");
         assert!(Footage::open_trusted(&path, id, &saved).is_err());
         // Not yet marked offline in the saved project: reading the sound fails.
-        crate::proxied_project(dir, original(true, false))?;
+        let (path, id) = crate::proxied_project(dir, original(true, false))?;
         let source = Footage::open_trusted(&path, id, &std::fs::read(&path)?)?;
         assert!(source.has_audio());
         assert!(source.audio(Tick::ZERO, 1024, 48_000).is_err());
