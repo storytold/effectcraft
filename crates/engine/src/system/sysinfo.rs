@@ -33,11 +33,16 @@ impl SysMemory {
     }
 
     /// Still low on memory, given whether it was (`was_low`): a low episode ends only once twice
-    /// the low threshold is available again. Without that margin, halving the caches frees just
+    /// the low threshold (at most three quarters of the total, so a small machine or control
+    /// group can get there) is available again. Without that margin, halving the caches frees just
     /// enough memory to end it, the budgets double again and fill it, and the system is low
     /// again a reading later.
     pub fn still_low(&self, was_low: bool) -> bool {
-        if was_low { self.total > 0 && self.available < self.low_threshold().saturating_mul(2) } else { self.is_low() }
+        if !was_low {
+            return self.is_low();
+        }
+        let recovered = self.low_threshold().saturating_mul(2).min(self.total / 4 * 3).max(self.low_threshold());
+        self.total > 0 && self.available < recovered
     }
 }
 
@@ -130,31 +135,46 @@ pub fn parse_meminfo(text: &str) -> Option<SysMemory> {
 
 /// Cap a reading at the memory limit of the process's control group: inside a container
 /// `/proc/meminfo` still shows the host's memory, and going over the limit gets the process
-/// killed. `cgroups` is `/proc/self/cgroup` and `read` reads a limit file (`memory.max` on v2,
-/// `memory.limit_in_bytes` on v1). The tightest limit of the group and its ancestors counts; a
-/// missing file or `max` is no limit.
-pub fn cap_to_cgroup(mem: SysMemory, cgroups: &str, read: impl Fn(&std::path::Path) -> Option<String>) -> SysMemory {
-    let mut cap = u64::MAX;
+/// killed. `cgroups` is `/proc/self/cgroup`, `mounts` is `/proc/self/mountinfo` (where each
+/// hierarchy is mounted, and which group is at the mount point) and `read` reads a control
+/// file. The tightest limit of the group and its ancestors counts, and `available` is also
+/// capped at what is left under each limit (usage less the inactive file cache, which the
+/// kernel drops first). A missing file or `max` is no limit.
+pub fn cap_to_cgroup(mem: SysMemory, cgroups: &str, mounts: &str, read: impl Fn(&std::path::Path) -> Option<String>) -> SysMemory {
+    let (mut cap, mut free) = (u64::MAX, u64::MAX);
     for line in cgroups.lines() {
         let mut fields = line.splitn(3, ':').skip(1);
         let (Some(controllers), Some(path)) = (fields.next(), fields.next()) else { continue };
-        let (root, file) = if controllers.is_empty() {
-            ("/sys/fs/cgroup", "memory.max")
+        let (fstype, limit_file, usage_file, inactive_key) = if controllers.is_empty() {
+            ("cgroup2", "memory.max", "memory.current", "inactive_file ")
         } else if controllers.split(',').any(|c| c == "memory") {
-            ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+            ("cgroup", "memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file ")
         } else {
             continue;
         };
-        // A container may see its own group at the mount root while `path` names it as the
-        // host does: walking up to the root covers both.
-        let own = std::path::Path::new(root).join(path.trim_start_matches('/'));
-        for dir in own.ancestors().take_while(|d| d.starts_with(root)) {
-            if let Some(limit) = read(&dir.join(file)).and_then(|v| v.trim().parse::<u64>().ok()) {
+        for mount in mounts.lines() {
+            let mut fields = mount.split_whitespace().skip(3);
+            let (Some(root), Some(point)) = (fields.next(), fields.next()) else { continue };
+            let Some((_, tail)) = mount.split_once(" - ") else { continue };
+            let mut tail = tail.split_whitespace();
+            let (Some(kind), Some(options)) = (tail.next(), tail.nth(1)) else { continue };
+            if kind != fstype || (kind == "cgroup" && !options.split(',').any(|o| o == "memory")) {
+                continue;
+            }
+            // The mount shows the groups under `root`: `path` is found relative to it.
+            let Ok(below) = std::path::Path::new(path).strip_prefix(unescape_mount(root)) else { continue };
+            let point = std::path::PathBuf::from(unescape_mount(point));
+            for dir in point.join(below).ancestors().take_while(|d| d.starts_with(&point)) {
+                let number = |file: &str| read(&dir.join(file)).and_then(|v| v.trim().parse::<u64>().ok());
+                let Some(limit) = number(limit_file) else { continue };
+                let inactive = read(&dir.join("memory.stat")).and_then(|s| s.lines().find_map(|l| l.strip_prefix(inactive_key)?.trim().parse::<u64>().ok()));
+                let used = number(usage_file).unwrap_or(0).saturating_sub(inactive.unwrap_or(0));
                 cap = cap.min(limit);
+                free = free.min(limit.saturating_sub(used));
             }
         }
     }
-    SysMemory { total: mem.total.min(cap), available: mem.available.min(cap) }
+    SysMemory { total: mem.total.min(cap), available: mem.available.min(free) }
 }
 
 /// Parse macOS `vm_stat` output: free + inactive + speculative + purgeable pages.
@@ -196,13 +216,14 @@ pub fn process_memory() -> Option<u64> {
 }
 
 /// Total and available physical memory, when the system reports them. On Linux both are capped
-/// at the control group's memory limit ([`cap_to_cgroup`]).
+/// by the control group's memory limit ([`cap_to_cgroup`]).
 pub fn memory() -> Option<SysMemory> {
     #[cfg(target_os = "linux")]
     {
         let host = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
         let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        return Some(cap_to_cgroup(host, &cgroups, |p| std::fs::read_to_string(p).ok()));
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        return Some(cap_to_cgroup(host, &cgroups, &mounts, |p| std::fs::read_to_string(p).ok()));
     }
     #[cfg(target_os = "macos")]
     {
@@ -315,7 +336,6 @@ pub(crate) fn mountinfo_is_memory_backed(mountinfo: &str, path: &std::path::Path
 }
 
 /// Undo mountinfo's octal escapes (`\040` space, `\011` tab, `\012` newline, `\134` backslash).
-#[cfg(target_os = "linux")]
 fn unescape_mount(field: &str) -> String {
     let mut out = String::with_capacity(field.len());
     let mut chars = field.chars().peekable();
@@ -472,16 +492,32 @@ mod tests {
     fn a_cgroup_limit_caps_the_memory_reading() {
         let host = SysMemory { total: 128 << 30, available: 100 << 30 };
         let limited = SysMemory { total: 8 << 30, available: 8 << 30 };
-        let capped = |cgroups: &str, file: &str, value: &str| cap_to_cgroup(host, cgroups, |p| (p == std::path::Path::new(file)).then(|| value.to_string()));
-        // v2 and v1, seen from inside a container.
-        assert_eq!(capped("0::/\n", "/sys/fs/cgroup/memory.max", "8589934592\n"), limited);
-        assert_eq!(capped("5:memory:/docker/abc\n", "/sys/fs/cgroup/memory/memory.limit_in_bytes", "8589934592\n"), limited);
+        let used = SysMemory { total: 8 << 30, available: 2 << 30 };
+        let capped = |cgroups: &str, mounts: &str, files: &[(&str, &str)]| {
+            cap_to_cgroup(host, cgroups, mounts, |p| files.iter().find(|(f, _)| p == std::path::Path::new(f)).map(|(_, v)| v.to_string()))
+        };
+        let v2 = "30 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n";
+        // v1 in a container: its own group is at the mount point.
+        let v1 = "40 35 0:33 /docker/abc /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory\n";
+        let (max, limit) = ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes");
+        assert_eq!(capped("0::/\n", v2, &[(max, "8589934592\n")]), limited);
+        assert_eq!(capped("5:memory:/docker/abc\n", v1, &[(limit, "8589934592\n")]), limited);
+        // A group below the one at the mount point.
+        let worker = "/sys/fs/cgroup/memory/worker/memory.limit_in_bytes";
+        assert_eq!(capped("5:memory:/docker/abc/worker\n", v1, &[(limit, "17179869184\n"), (worker, "8589934592\n")]), limited);
         // A limit set on an ancestor group.
-        assert_eq!(capped("0::/a.slice/b.scope\n", "/sys/fs/cgroup/a.slice/memory.max", "8589934592\n"), limited);
+        assert_eq!(capped("0::/a.slice/b.scope\n", v2, &[("/sys/fs/cgroup/a.slice/memory.max", "8589934592\n")]), limited);
+        // What the group uses is not available, except its inactive file cache.
+        let current = ("/sys/fs/cgroup/memory.current", "7516192768\n");
+        let stat = ("/sys/fs/cgroup/memory.stat", "anon 1\ninactive_file 1073741824\n");
+        assert_eq!(capped("0::/\n", v2, &[(max, "8589934592\n"), current, stat]), used);
+        let usage = ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "7516192768\n");
+        let stat = ("/sys/fs/cgroup/memory/memory.stat", "inactive_file 1\ntotal_inactive_file 1073741824\n");
+        assert_eq!(capped("5:memory:/docker/abc\n", v1, &[(limit, "8589934592\n"), usage, stat]), used);
         // No limit: `max` on v2, a huge number on v1, or no files at all.
-        assert_eq!(capped("0::/\n", "/sys/fs/cgroup/memory.max", "max\n"), host);
-        assert_eq!(capped("5:memory:/\n", "/sys/fs/cgroup/memory/memory.limit_in_bytes", "9223372036854771712\n"), host);
-        assert_eq!(cap_to_cgroup(host, "", |_| None), host);
+        assert_eq!(capped("0::/\n", v2, &[(max, "max\n")]), host);
+        assert_eq!(capped("5:memory:/docker/abc\n", v1, &[(limit, "9223372036854771712\n")]), host);
+        assert_eq!(capped("", "", &[]), host);
     }
 
     /// The default temp folder may be a `tmpfs`; a nested disk mount under `/tmp` or a nested
