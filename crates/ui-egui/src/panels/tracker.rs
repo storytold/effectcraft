@@ -516,8 +516,8 @@ pub fn options_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens)
         });
         ui.add_space(8.0);
         ui.caption(egui::RichText::new(crate::i18n::tr("Channel")).font(Tokens::medium(12.5)));
-        ui.horizontal(|ui| {
-            RadioGroup::new(crate::i18n::tr("Channel"), Bind::bound(&mut d.opts.channel)).show(ui, |ui, _| {
+        RadioGroup::new(crate::i18n::tr("Channel"), Bind::bound(&mut d.opts.channel)).show(ui, |ui, _| {
+            ui.horizontal_wrapped(|ui| {
                 for (c, l) in [(TrackChannel::Rgb, "RGB"), (TrackChannel::Luminance, "Luminance"), (TrackChannel::Saturation, "Saturation")] {
                     let r = crate::controls::radio(ui, Radio::new(c).label(crate::i18n::tr(l)));
                     app.auto.add(&format!("dialog.trackOptions.channel.{}", l.to_ascii_lowercase()), r.rect, l);

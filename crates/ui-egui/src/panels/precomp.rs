@@ -127,28 +127,27 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         ui.add_space(10.0);
         RadioGroup::new(tr("Pre-compose"), Bind::bound(&mut d.leave)).show(ui, |ui, _| {
-ui.add_enabled_ui(d.can_leave, |ui| {
-            let r = crate::controls::radio(ui, Radio::new(true).label(tr_args("Leave all attributes in \"{}\"", &[&d.layer_name])));
-            app.auto.add("dialog.precompose.leave", r.rect, "Leave all attributes");
+            ui.add_enabled_ui(d.can_leave, |ui| {
+                let r = crate::controls::radio(ui, Radio::new(true).label(tr_args("Leave all attributes in \"{}\"", &[&d.layer_name])));
+                app.auto.add("dialog.precompose.leave", r.rect, "Leave all attributes");
+                ui.caption(
+                    egui::RichText::new(format!(
+                        "Use this option to create a new intermediate composition with only \"{}\" in it. The new composition will become the source to the current layer.",
+                        d.layer_name
+                    ))
+                    .color(t.text_dim)
+                    .size(11.0),
+                );
+            });
+            ui.add_space(6.0);
+            let r = crate::controls::radio(ui, Radio::new(false).label(tr("Move all attributes into the new composition")));
+            app.auto.add("dialog.precompose.move", r.rect, "Move all attributes");
             ui.caption(
-                egui::RichText::new(format!(
-                    "Use this option to create a new intermediate composition with only \"{}\" in it. The new composition will become the source to the current layer.",
-                    d.layer_name
-                ))
-                .color(t.text_dim)
-                .size(11.0),
+                egui::RichText::new(tr("Use this option to place the currently selected layers together into a new intermediate composition."))
+                    .color(t.text_dim)
+                    .size(11.0),
             );
         });
-        ui.add_space(6.0);
-        let r = crate::controls::radio(ui, Radio::new(false).label(tr("Move all attributes into the new composition")));
-        app.auto.add("dialog.precompose.move", r.rect, "Move all attributes");
-        ui.caption(
-            egui::RichText::new(tr("Use this option to place the currently selected layers together into a new intermediate composition."))
-                .color(t.text_dim)
-                .size(11.0),
-        );
-
-});
         ui.add_space(4.0);
         ui.add_enabled_ui(!d.leave, |ui| {
             let r = crate::widgets::labelled_checkbox(ui, &mut d.adjust, tr("Adjust composition duration to the time span of the selected layers"));
