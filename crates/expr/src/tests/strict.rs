@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use effectcraft_effects::paint;
 use effectcraft_project::{Footage, FootageKind, styles};
 use effectcraft_render::{FootageSource, Image, LayerCache, StrictFailure};
 
@@ -125,9 +126,9 @@ fn moving_text(p: &mut Project, comp: ItemId) {
     c.layers[0] = text;
 }
 
-/// The key a layer is cached under takes in values nothing draws with: those of an effect, a mask or
-/// a layer style that is off. A movie only their expressions sample neither fails a strict render nor
-/// changes what it draws.
+/// The key a layer is cached under takes in values nothing draws with: those of an effect, a paint
+/// stroke, a mask or a layer style that is off. A movie only their expressions sample neither fails a
+/// strict render nor changes what it draws.
 #[test]
 fn a_strict_render_needs_no_movie_for_what_is_off() {
     let (mut solids, main) = movie_project();
@@ -146,26 +147,30 @@ fn a_strict_render_needs_no_movie_for_what_is_off() {
             let list = styles::layer_styles(ids, &Default::default());
             list.with(styles::style(ids, "colorOverlay").unwrap())
         });
-        for (g, value) in [(&mut blur, "blurriness"), (&mut mask, "opacity"), (&mut style, "opacity")] {
+        let spec = effectcraft_effects::find(paint::ID).unwrap();
+        let paint_fx = group_push(&mut p, |ids| effectcraft_effects::instantiate(spec, ids, "Paint", [4.0, 4.0]));
+        let mut stroke = group_push(&mut p, |ids| {
+            let line = paint::StrokeSpec { points: vec![[0.0, 4.0], [8.0, 4.0]], ..Default::default() };
+            paint::stroke_group(ids, "Brush 1", &line)
+        });
+        for (g, value) in [(&mut blur, "blurriness"), (&mut mask, "opacity"), (&mut style, "opacity"), (&mut stroke, "stroke_options/opacity")] {
             g.prop_mut(value).unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
         }
-        for (list, g) in [("effects", &blur), ("masks", &mask), (styles::GROUP, &style)] {
+        for (list, g) in [("effects", &blur), ("strokes", &stroke), ("masks", &mask), (styles::GROUP, &style)] {
             for (on, switch) in [(true, true), (false, true), (true, false)] {
                 let mut p = p.clone();
                 let layer = &mut p.comp_mut(main).unwrap().layers[0];
                 layer.switches.effects = switch;
                 let g = PropGroup { enabled: on, ..g.clone() };
-                if list == styles::GROUP {
-                    let mut all = all_styles.clone();
-                    all.children.push(g.into());
-                    layer.props.children.push(all.into());
-                } else {
-                    layer.props.sub_mut(list).unwrap().children = vec![g.into()];
+                match list {
+                    "strokes" => layer.props.sub_mut("effects").unwrap().children = vec![paint_fx.clone().with(g).into()],
+                    styles::GROUP => layer.props.children.push(all_styles.clone().with(g).into()),
+                    _ => layer.props.sub_mut(list).unwrap().children = vec![g.into()],
                 }
                 let case = format!("{source}, {list}: on {on}, layer's effects on {switch}");
                 let (failure, cache) = (StrictFailure::default(), LayerCache::default());
                 let strict = frame(&p, main, Some(&cache), Some(&failure));
-                let read = on && (switch || list != "effects");
+                let read = on && (switch || !matches!(list, "effects" | "strokes"));
                 assert_eq!(failure.get().is_some(), read, "{case}");
                 assert!(strict == frame(&p, main, None, None), "{case}: another picture");
             }
