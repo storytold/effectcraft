@@ -1047,12 +1047,13 @@ impl<'a> Cx<'a> {
         file.finish()
     }
 
-    /// Before a strict job opens any file: refuses an output that a killed render may have
-    /// left damaged, with its earlier contents in a recovery file.
+    /// For a strict job: refuses an output that a killed render may have left damaged, with its
+    /// earlier contents in a recovery file.
     pub fn check_leftovers(&self) -> crate::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.sink.is_none() && self.job.options.strict_footage {
-            let overflow = if self.job.settings.storage_overflow { &self.job.options.overflow[..] } else { &[] };
+            // (without a quota no file goes to an overflow folder)
+            let overflow = if self.job.settings.storage_overflow && self.job.options.storage.is_some() { &self.job.options.overflow[..] } else { &[] };
             out::settle_leftovers(self.job.path, overflow, self.job.options.allows_write).map_err(crate::io)?;
         }
         Ok(())
@@ -1060,6 +1061,9 @@ impl<'a> Cx<'a> {
 
     /// All writers have closed and even the last frame passed strict checks.
     pub fn publish_replacements(&self) -> crate::Result<()> {
+        // Again: the render that the first look found running can have been killed since. By now
+        // this job has the output's folders to itself, or found every frame there and has none.
+        self.check_leftovers()?;
         self.written().publish(self.job.options.stop)?;
         if let Some(sink) = self.sink {
             // A receiver cannot recall a download. Commit the entire module

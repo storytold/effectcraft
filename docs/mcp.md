@@ -171,8 +171,8 @@ requests deletion through the original directory handle. A replacement
 at the same path is left alone. A render that is killed leaves its empty
 reservation behind. On macOS and Linux a later strict export to that folder
 removes it once it is more than a week old, as until then it can belong to a
-render on another computer. On Windows it stays; delete it when no render is
-running.
+render on another computer. A running render renews it with each new file. On
+Windows it stays; delete it when no render is running.
 Strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
@@ -184,9 +184,11 @@ An original and its line are on the disk before the exporter overwrites it, and
 the new files are on the disk before it removes the recovery file.
 On macOS and Linux the file is in the folder above the output's,
 so that its path stays valid if the output folder moves. It is in the output
-folder itself if the one above is on another volume, cannot be written or is
-outside the automation write roots, and always on Windows. If the folder it is
-in is moved during the render, an empty file and an empty list stay there.
+folder itself if the one above is on another volume, cannot be written or
+listed, or is outside the automation write roots, and always on Windows. If the
+frame number is in the name of a folder, the folder around the numbered ones
+counts as the output's. If the folder it is in is moved during the render, an
+empty file and an empty list stay there.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
@@ -204,7 +206,9 @@ list has them all.
 If a render is killed or the power fails while it overwrites an original, the
 output can be damaged, and the recovery file holds the original. The next strict
 export to the same output then fails before it writes any output, with the same
-details. It also does so with **Skip Existing Files**. In either case, copy each
+details. It also does so with **Skip Existing Files**. If the killed render was
+still running when the export began, the export fails after rendering, before it
+replaces a file. In either case, copy each
 original to a file of its own. On macOS and Linux, for offset 1234 and length 5678
 (`tail` counts from 1):
 
@@ -218,7 +222,7 @@ holds an original. The next strict export to the output does remove one that a
 killed render left without an original. It leaves the file alone if its render
 is still running, or if the file system has no file locks to tell by. An export
 looks only in the folders where it could put a recovery file itself, so one
-confined to write roots does not find a file above them. On macOS and Linux it
+confined to write roots does not find a file outside them. On macOS and Linux it
 finds only those of the same user. Exports that allow missing footage do not
 look for these files.
 

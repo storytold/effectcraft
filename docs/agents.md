@@ -962,7 +962,7 @@ in an unrendered composition does not); an effect the import did not keep at all
 reported by `render`. `--allow-missing-effects` renders anyway and warns on stderr.
 Only `render` checks this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
 
-`render` also exits 1, without writing to the output, when an earlier render to it was killed while it replaced
+`render` also exits 1, without replacing a file, when an earlier render to it was killed while it replaced
 files. The error says which recovery file holds the earlier files and where in it. [mcp.md](mcp.md#footage-that-cannot-be-read)
 explains how to copy them out. With `--allow-missing` it does not look for one.
 

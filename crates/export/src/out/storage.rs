@@ -48,7 +48,7 @@ struct CleanupDir {
 const CLEANUP: &str = ".effectcraft-cleanup-";
 #[cfg(unix)]
 const RETIRE: &str = ".effectcraft-retire-";
-/// Longer than any render takes.
+/// Longer than a running render makes no new file.
 #[cfg(unix)]
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -529,7 +529,7 @@ pub(super) fn open_regular(path: impl AsRef<Path>, options: &OpenOptions) -> io:
     let path = path.as_ref();
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
-        return Err(io::Error::other(format!("cannot replace a non-regular file: {}", path.display())));
+        return Err(io::Error::other(format!("not a regular file: {}", path.display())));
     }
     let file = options.open(path)?;
     #[cfg(unix)]
@@ -590,14 +590,13 @@ fn lock_folder(dir: &File, strict: bool) -> std::result::Result<(), fs::TryLockE
     if strict { dir.try_lock() } else { dir.try_lock_shared() }
 }
 
-/// The lock call itself says the filesystem cannot lock a directory, as opposed to the
-/// folder being unreadable or held by another export.
+/// The call to lock or flush a file or directory itself says that the file system cannot do that,
+/// as opposed to the directory being unreadable, held by another export or on a failing disk.
 #[cfg(unix)]
-fn lock_unsupported(e: &io::Error) -> bool {
+pub(super) fn unsupported(e: &io::Error) -> bool {
     use rustix::io::Errno;
-    e.kind() == io::ErrorKind::Unsupported
-        || e.raw_os_error()
-            .is_some_and(|code| [Errno::BADF, Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::INVAL].contains(&Errno::from_raw_os_error(code)))
+    const CODES: [Errno; 6] = [Errno::BADF, Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::NOTTY, Errno::INVAL];
+    e.kind() == io::ErrorKind::Unsupported || e.raw_os_error().is_some_and(|code| CODES.contains(&Errno::from_raw_os_error(code)))
 }
 
 impl<'a> Written<'a> {
@@ -649,6 +648,9 @@ impl<'a> Written<'a> {
         let prepare = |e: io::Error| export_io(format!("cannot prepare cleanup for {path}: {e}"));
         if let Some(dir) = self.cleanup.get(folder) {
             dir.verify().map_err(prepare)?;
+            // Seen from another computer, only its age tells that this render is running.
+            #[cfg(unix)]
+            let _ = dir.handle.set_modified(std::time::SystemTime::now());
         } else {
             self.cleanup.insert(folder.to_owned(), reserve(folder).map_err(prepare)?);
         }
@@ -730,7 +732,7 @@ impl<'a> Written<'a> {
                 self.refused_folder = true;
                 return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
             }
-            Err(fs::TryLockError::Error(e)) if strict && !lock_unsupported(&e) => {
+            Err(fs::TryLockError::Error(e)) if strict && !unsupported(&e) => {
                 return Err(export_io(format!("cannot reserve {} for a strict export: {e}. Choose a readable folder that supports locking", folder.display())));
             }
             // An alias of a held folder, or a folder whose filesystem has no directory locks.
@@ -757,7 +759,7 @@ impl<'a> Written<'a> {
                 {
                     // Allocate the recovery name before touching any originals. A failed
                     // restore may leave no space to create another copy.
-                    let (journal, file) = Journal::create(self.output, parent(Path::new(path)), self.allows_write).map_err(export_io)?;
+                    let (journal, file) = Journal::create(self.output, path, self.allows_write).map_err(export_io)?;
                     self.journal = Some(journal);
                     Ok(self.spool.insert(file))
                 }
@@ -1126,13 +1128,8 @@ fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
 pub(super) fn sync(file: &File) -> io::Result<()> {
     let synced = file.sync_all();
     #[cfg(unix)]
-    {
-        use rustix::io::Errno;
-        let refused =
-            |e: &io::Error| e.raw_os_error().is_some_and(|code| [Errno::NOTSUP, Errno::NOTTY, Errno::INVAL].contains(&Errno::from_raw_os_error(code)));
-        if synced.as_ref().is_err_and(refused) {
-            return Ok(rustix::fs::fsync(file)?);
-        }
+    if synced.as_ref().is_err_and(unsupported) {
+        return Ok(rustix::fs::fsync(file)?);
     }
     synced
 }
@@ -1890,14 +1887,19 @@ mod tests {
     #[test]
     fn an_export_on_another_machine_does_not_disturb_one_that_runs_in_the_same_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        let frames = ["first", "second", "third"].map(|name| dir.path().join(name));
         let mut running = Written::default();
-        running.stream(first.to_str().unwrap(), true).unwrap().finish().unwrap();
-        // The other machine gets the lock too: this one's does not reach it.
-        Written::default().reserve_folder_with(dir.path(), true, |_, _| Ok(())).unwrap();
-        running.stream(second.to_str().unwrap(), true).unwrap().finish().unwrap();
+        for frame in &frames {
+            // Weeks since the frame before this one.
+            for reserved in running.cleanup.values() {
+                reserved.handle.set_modified(std::time::SystemTime::now() - ABANDONED * 2).unwrap();
+            }
+            running.stream(frame.to_str().unwrap(), true).unwrap().finish().unwrap();
+            // The other machine gets the lock too: this one's does not reach it.
+            Written::default().reserve_folder_with(dir.path(), true, |_, _| Ok(())).unwrap();
+        }
         assert!(running.remove().is_none());
-        assert!(!first.exists() && !second.exists());
+        assert!(frames.iter().all(|frame| !frame.exists()));
     }
 
     // The disks and shares that refuse the full flush are not at hand, but this device refuses it alike.

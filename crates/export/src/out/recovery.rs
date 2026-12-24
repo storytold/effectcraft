@@ -10,7 +10,9 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use super::storage::{Identity, LockedOutput, OwnFile, location, open_regular, ours, parent, sync};
+use effectcraft_project::render_queue::{sequence_frame, sequence_parts};
+
+use super::storage::{Identity, LockedOutput, OwnFile, location, open_regular, ours, parent, sync, unsupported};
 use crate::AllowsWrite;
 
 const PREFIX: &str = "effectcraft-recovery-";
@@ -64,10 +66,12 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    /// Also returns the open recovery file. `output` is the job's, `folder` that of a file it replaces.
-    pub fn create(output: &str, folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<(Self, File)> {
+    /// Also returns the open recovery file. `output` is the job's, `path` the first file it replaces.
+    pub fn create(output: &str, path: &str, allows_write: Option<AllowsWrite<'_>>) -> io::Result<(Self, File)> {
+        // Not the folder of just this frame, as the next render may start at another one.
+        let folder = if sequence_frame(output, path).is_some() { unnumbered(output) } else { parent(Path::new(path)).to_owned() };
         let mut result = Err(io::Error::other("no folder for a recovery file"));
-        for place in places(folder, allows_write)? {
+        for place in places(&folder, allows_write)? {
             result = Self::create_in(&place, output);
             if result.is_ok() {
                 break;
@@ -77,6 +81,8 @@ impl Journal {
     }
 
     fn create_in(place: &Path, output: &str) -> io::Result<(Self, File)> {
+        // The next render could not find them in a folder that cannot be listed.
+        fs::read_dir(place)?;
         let (list, lines) = OwnFile::new(tempfile::Builder::new().prefix(PREFIX).suffix(LIST).tempfile_in(place)?)?;
         // Waits only for another render that is just looking at the new list.
         lines.lock().map_err(|e| io::Error::other(format!("cannot lock {}: {e}", list.path.display())))?;
@@ -93,7 +99,11 @@ impl Journal {
         let (data, file) = OwnFile::new(tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(path)?))?;
         // The names have to survive a power cut too, where the system can sync a folder.
         #[cfg(unix)]
-        let _ = File::open(place).as_ref().map(sync);
+        if let Err(error) = sync(&File::open(place)?)
+            && !unsupported(&error)
+        {
+            return Err(error);
+        }
         Ok((Self { data, list, lines }, file))
     }
 
@@ -116,6 +126,13 @@ impl Journal {
         self.list.keep();
         how_to_restore(data, &self.data.path, originals)
     }
+}
+
+/// The folder that all frames of `output` are in. If the frame number is in the name of a folder,
+/// that is the one around the numbered folders.
+fn unnumbered(output: &str) -> PathBuf {
+    let (before, ..) = sequence_parts(output);
+    parent(Path::new(&format!("{before}0"))).to_owned()
 }
 
 /// The folders for the recovery file of a job that replaces files in `folder`, best first.
@@ -167,9 +184,12 @@ fn settle_locking(
     try_lock: impl Fn(&File) -> Result<(), fs::TryLockError>,
 ) -> io::Result<()> {
     let head = head(output);
-    let folders = [parent(Path::new(output))].into_iter().chain(overflow.iter().map(Path::new));
-    // (a folder that does not exist yet has nothing to lose)
-    for place in folders.filter_map(|folder| places(folder, allows_write).ok()).flatten() {
+    let mut folders = vec![parent(Path::new(output)).to_owned(), unnumbered(output)];
+    folders.dedup();
+    folders.extend(overflow.iter().map(PathBuf::from));
+    let places = folders.iter().filter_map(|folder| places(folder, allows_write).ok()).flatten();
+    for place in places.filter(|place| allows_write.is_none_or(|allowed| allowed(place))) {
+        // (none is made in a folder that does not exist or cannot be listed)
         for entry in fs::read_dir(&place).into_iter().flatten().flatten() {
             if !entry.file_name().to_str().is_some_and(|name| name.starts_with(PREFIX) && name.ends_with(LIST)) {
                 continue;
@@ -178,24 +198,31 @@ fn settle_locking(
             let Some(left) = Leftover::read(&list, &head, &try_lock) else { continue };
             // Never a path that the list gives.
             let path = list.with_extension("");
-            let data = own_file(&path);
-            // Emptied, it holds nothing: its render was removing it, with every output complete or restored.
-            let emptied = data.as_ref().is_some_and(|data| data.metadata().is_ok_and(|meta| meta.len() == 0));
-            if !emptied && (left.cut_off || !left.originals.is_empty()) {
-                // (a list whose recovery file was taken away is left for whoever took it)
-                if let Some(data) = data {
-                    return Err(io::Error::other(format!(
-                        "an earlier render was interrupted while it replaced files at this output, so this one did not start: {}",
-                        how_to_restore(&data, &path, &left.originals)
+            let holds = left.cut_off || !left.originals.is_empty();
+            let stopped = |why: String| {
+                io::Error::other(format!(
+                    "an earlier render was interrupted while it replaced files at this output, so this one stopped before it replaced any: {why}"
+                ))
+            };
+            let here = match own_file(&path) {
+                // Emptied, it holds nothing: its render was removing it, with every output complete or restored.
+                Ok(data) if holds && !data.metadata().is_ok_and(|meta| meta.len() == 0) => {
+                    return Err(stopped(how_to_restore(&data, &path, &left.originals)));
+                }
+                Ok(_) => true,
+                Err(error) if holds && error.kind() != io::ErrorKind::NotFound => {
+                    let (path, list) = (path.display(), list.display());
+                    return Err(stopped(format!(
+                        "{list} names earlier files in the recovery file {path}, which cannot be read: {error}. Make it readable, or move both files away"
                     )));
                 }
-            } else if left.dead {
-                // Windows removes no file that is open.
-                let here = data.is_some();
-                drop(data);
-                if !here || fs::remove_file(&path).is_ok() {
-                    let _ = fs::remove_file(&list);
-                }
+                Err(error) if !holds && error.kind() == io::ErrorKind::NotFound => false,
+                // (a list whose recovery file was taken away is left for whoever took it)
+                Err(_) => continue,
+            };
+            // (closed by now, as Windows removes no file that is open)
+            if left.dead && (!here || fs::remove_file(&path).is_ok()) {
+                let _ = fs::remove_file(&list);
             }
         }
     }
@@ -204,8 +231,9 @@ fn settle_locking(
 
 /// Opens a file that others may have put there: no link, and on Unix only the user's own.
 /// Only to read it, as the person may have protected it.
-fn own_file(path: &Path) -> Option<File> {
-    open_regular(path, File::options().read(true)).ok().filter(|file| file.metadata().is_ok_and(|meta| ours(&meta)))
+fn own_file(path: &Path) -> io::Result<File> {
+    let file = open_regular(path, File::options().read(true))?;
+    if ours(&file.metadata()?) { Ok(file) } else { Err(io::Error::other("it belongs to another user")) }
 }
 
 /// What a list says that no running render holds.
@@ -219,16 +247,21 @@ struct Leftover {
 
 impl Leftover {
     fn read(list: &Path, head: &str, try_lock: impl Fn(&File) -> Result<(), fs::TryLockError>) -> Option<Self> {
-        let mut file = own_file(list)?;
+        let mut file = own_file(list).ok()?;
         let dead = match try_lock(&file) {
             Ok(()) => true,
             Err(fs::TryLockError::WouldBlock) => return None,
             Err(fs::TryLockError::Error(_)) => false,
         };
-        let mut text = vec![];
+        let mut text = vec![0; head.len()];
+        file.read_exact(&mut text).ok()?;
+        if text != head.as_bytes() {
+            return None;
+        }
+        text.clear();
         let read = file.read_to_end(&mut text);
         let text = String::from_utf8_lossy(&text);
-        let lines = text.strip_prefix(head)?.split_inclusive('\n');
+        let lines = text.split_inclusive('\n');
         let originals: Vec<_> = lines.clone().map_while(Original::parse).collect();
         Some(Self { cut_off: read.is_err() || originals.len() < lines.count(), originals, dead })
     }
@@ -266,10 +299,34 @@ mod tests {
         path
     }
 
-    #[test]
-    fn the_render_after_a_killed_one_says_where_the_earlier_file_is() {
+    /// Renders two small frames to `output`. `during` runs once they are made, before any replaces a file.
+    fn export(output: &str, skip_existing: bool, options: crate::JobOptions<'_>, mut during: impl FnMut()) -> crate::Result<crate::Report> {
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
         use effectcraft_project::{Comp, ItemKind, Project};
+        let mut project = Project::default();
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, effectcraft_time::Tick::from_seconds_f64(0.08));
+        let comp = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = crate::Job {
+            project: &project,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings { skip_existing, ..Default::default() },
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            path: output,
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..options },
+        };
+        crate::export(&job, &mut |_| {
+            during();
+            true
+        })
+    }
+
+    #[test]
+    fn the_render_after_a_killed_one_says_where_the_earlier_file_is() {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
 
@@ -311,28 +368,9 @@ mod tests {
         render.wait().unwrap();
         assert_eq!(fs::read(&first).unwrap(), b"new");
 
-        let mut project = Project::default();
-        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, effectcraft_time::Tick::from_seconds_f64(0.08));
-        let comp = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
-        let export = |skip_existing| {
-            let job = crate::Job {
-                project: &project,
-                footage: &effectcraft_render::NoFootage,
-                expr: None,
-                accel: None,
-                comp,
-                settings: &RenderSettings { skip_existing, ..Default::default() },
-                output: &OutputModule::for_format(OutputFormat::PngSequence),
-                path: &output,
-                sink: None,
-                nested_switches: true,
-                options: crate::JobOptions { strict_footage: true, ..Default::default() },
-            };
-            crate::export(&job, &mut |_| true)
-        };
         // Also a render that would find every frame there, and write none.
         for skip_existing in [true, false] {
-            let error = export(skip_existing).unwrap_err().to_string();
+            let error = export(&output, skip_existing, Default::default(), || panic!("it rendered first")).unwrap_err().to_string();
             let (_, place) = error.split_once(&format!("{} (offset ", full_path(&first))).expect(&error);
             let (offset, rest) = place.split_once(", length ").unwrap();
             let (offset, len): (usize, usize) = (offset.parse().unwrap(), rest.split_once(')').unwrap().0.parse().unwrap());
@@ -347,7 +385,7 @@ mod tests {
                 fs::remove_file(format!("{file}{LIST}")).unwrap();
             }
         }
-        export(false).unwrap();
+        export(&output, false, Default::default(), || ()).unwrap();
         assert!(fs::read(&first).unwrap().starts_with(b"\x89PNG"));
     }
 
@@ -356,7 +394,7 @@ mod tests {
         let (dir, out, place) = folder();
         let output = out.join("a.mov").to_str().unwrap().to_owned();
         let clean = entries(&place);
-        let (journal, data) = Journal::create(&output, &out, None).unwrap();
+        let (journal, data) = Journal::create(&output, &output, None).unwrap();
         let before = entries(&place);
         assert_eq!(before.len(), clean.len() + 2, "the recovery file and its list");
         settle(&output, &[], None).unwrap();
@@ -370,7 +408,7 @@ mod tests {
         #[cfg(unix)]
         settle(&output, &[], Some(&|folder: &Path| folder.ends_with("out"))).unwrap();
         // The recovery files of both folders can be in the one above.
-        let sibling = dir.path().join("sibling");
+        let sibling = dir.path().join("two");
         fs::create_dir(&sibling).unwrap();
         settle(sibling.join("a.mov").to_str().unwrap(), &[], None).unwrap();
         fs::remove_dir(sibling).unwrap();
@@ -383,23 +421,89 @@ mod tests {
     }
 
     #[test]
-    fn the_recovery_file_of_an_overflow_folder_is_looked_for_there() {
+    fn overflow_folders_are_looked_in_only_by_a_job_that_may_put_files_there() {
+        struct Room;
+        impl effectcraft_project::render_queue::StorageQuota for Room {
+            fn has_room(&self, _: &str, _: u64) -> bool {
+                true
+            }
+        }
         let (dir, out, _) = folder();
         let output = out.join("f_[#].png").to_str().unwrap().to_owned();
         let overflow = dir.path().join("other/overflow");
         fs::create_dir_all(&overflow).unwrap();
-        let clean = entries(&place(&overflow));
-        killed(Journal::create(&output, &overflow, None).unwrap().0);
-        settle(&output, &[overflow.to_str().unwrap().to_owned()], None).unwrap();
-        assert_eq!(entries(&place(&overflow)), clean);
+        let beside: AllowsWrite<'_> = &|folder| folder.ends_with("overflow");
+        killed(with_original(&output, overflow.join("f_0.png").to_str().unwrap(), Some(beside)));
+        let export = |storage, allows_write| {
+            let overflow = vec![overflow.to_str().unwrap().to_owned()];
+            export(&output, false, crate::JobOptions { storage, overflow, allows_write, ..Default::default() }, || ())
+        };
+        export(None, None).unwrap();
+        export(Some(&Room), Some(&|folder| !folder.ends_with("overflow"))).unwrap();
+        export(Some(&Room), None).unwrap_err();
     }
 
-    /// A journal with an original of `output` in it, as before an overwrite.
-    fn with_original(output: &str, folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> Journal {
-        let (mut journal, mut data) = Journal::create(output, folder, allows_write).unwrap();
+    /// A journal with an original of `path` in it, as before an overwrite.
+    fn with_original(output: &str, path: &str, allows_write: Option<AllowsWrite<'_>>) -> Journal {
+        let (mut journal, mut data) = Journal::create(output, path, allows_write).unwrap();
         data.write_all(b"earlier").unwrap();
-        journal.save(&data, output, &(0..7)).unwrap();
+        journal.save(&data, path, &(0..7)).unwrap();
         journal
+    }
+
+    #[test]
+    fn a_render_that_is_killed_while_the_next_one_runs_still_stops_it() {
+        // With Skip Existing Files the next one opens no file.
+        for skip_existing in [true, false] {
+            let (_dir, out, _) = folder();
+            let output = out.join("f_[#].png").to_str().unwrap().to_owned();
+            let frames = ["f_0.png", "f_1.png"].map(|name| out.join(name));
+            for path in &frames {
+                fs::write(path, b"damaged").unwrap();
+            }
+            let mut running = Some(with_original(&output, frames[0].to_str().unwrap(), None));
+            let error = export(&output, skip_existing, Default::default(), || drop(running.take().map(killed))).unwrap_err();
+            assert!(running.is_none() && error.to_string().contains("offset 0, length 7"), "{error}");
+            for path in &frames {
+                assert_eq!(fs::read(path).unwrap(), b"damaged");
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_number_in_a_folder_name_does_not_hide_the_recovery_file() {
+        let (_dir, out, _) = folder();
+        let output = out.join("shot_[##]").join("still").join("a.png").to_str().unwrap().to_owned();
+        let frame = output.replace("[##]", "07");
+        fs::create_dir_all(parent(Path::new(&frame))).unwrap();
+        killed(with_original(&output, &frame, None));
+        assert!(settle(&output, &[], None).unwrap_err().to_string().contains(&full_path(&frame)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_recovery_file_is_made_where_the_next_render_could_not_find_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, out, _) = folder();
+        let output = out.join("a.mov").to_str().unwrap().to_owned();
+        let mode = |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        // The folder above takes new files, but cannot be listed.
+        mode(0o300);
+        killed(with_original(&output, &output, None));
+        let result = settle(&output, &[], None);
+        mode(0o700);
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recovery_file_that_cannot_be_read_still_stops_the_next_render() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, out, _) = folder();
+        let output = out.join("a.mov").to_str().unwrap().to_owned();
+        let data = killed(with_original(&output, &output, None));
+        fs::set_permissions(&data, fs::Permissions::from_mode(0)).unwrap();
+        assert!(settle(&output, &[], None).unwrap_err().to_string().contains(data.to_str().unwrap()));
     }
 
     #[test]
@@ -407,7 +511,7 @@ mod tests {
         let (_dir, out, place) = folder();
         let output = out.join("a.mov").to_str().unwrap().to_owned();
         let clean = entries(&place);
-        let data = killed(with_original(&output, &out, None));
+        let data = killed(with_original(&output, &output, None));
         settle(&output, &[], None).unwrap_err();
         OpenOptions::new().write(true).open(data).unwrap().set_len(0).unwrap();
         settle(&output, &[], None).unwrap();
@@ -418,7 +522,7 @@ mod tests {
     fn a_recovery_file_that_a_person_made_read_only_still_stops_the_next_render() {
         let (_dir, out, _) = folder();
         let output = out.join("a.mov").to_str().unwrap().to_owned();
-        let data = killed(with_original(&output, &out, None));
+        let data = killed(with_original(&output, &output, None));
         let list = data.with_extension("txt");
         let writable = list.metadata().unwrap().permissions();
         let mut read_only = writable.clone();
@@ -441,8 +545,9 @@ mod tests {
         let moved = dir.path().join("moved");
         fs::write(out.join("a.mov"), b"earlier").unwrap();
         // The files are beside the output, and move along.
-        let inside: AllowsWrite<'_> = &|_| false;
-        let journal = with_original(out.join("a.mov").to_str().unwrap(), &out, Some(inside));
+        let inside: AllowsWrite<'_> = &|folder| folder.ends_with("out") || folder.ends_with("moved");
+        let output = out.join("a.mov").to_str().unwrap().to_owned();
+        let journal = with_original(&output, &output, Some(inside));
         fs::rename(&out, &moved).unwrap();
         drop(journal);
         let left: Vec<_> = entries(&moved).into_iter().filter(|path| !path.ends_with("a.mov")).collect();
@@ -484,7 +589,7 @@ mod tests {
     fn a_list_that_was_cut_off_counts_as_holding_an_original() {
         let (_dir, out, place) = folder();
         let output = out.join("a.mov").to_str().unwrap().to_owned();
-        let journal = with_original(&output, &out, None);
+        let journal = with_original(&output, &output, None);
         let list = OpenOptions::new().write(true).open(&journal.list.path).unwrap();
         let whole = list.metadata().unwrap().len();
         killed(journal);
@@ -502,7 +607,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let (dir, out, _) = folder();
         let output = out.join("a.mov").to_str().unwrap().to_owned();
-        let (journal, _) = Journal::create(&output, &out, None).unwrap();
+        let (journal, _) = Journal::create(&output, &output, None).unwrap();
         let data = killed(journal);
         // One link in place of a recovery file, and one in place of a list that holds nothing.
         let theirs = dir.path().join("theirs");
