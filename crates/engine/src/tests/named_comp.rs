@@ -23,7 +23,7 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 }
 
 fn new_comp(s: &mut Session, name: &str) -> ItemId {
-    ItemId(run(s, "comp.new", json!({"name": name, "width": 64, "height": 64, "frameRate": 30, "duration": 4}))["comp"].as_u64().unwrap())
+    ItemId(run(s, "comp.new", json!({"name": name, "width": 64, "height": 64, "frameRate": 10, "duration": 4}))["comp"].as_u64().unwrap())
 }
 
 fn new_solid(s: &mut Session, name: &str) -> LayerId {
@@ -421,6 +421,8 @@ fn outcome(s: &mut Session, command: &str, params: &Value, other: ItemId) -> Val
 
 #[test]
 fn every_command_does_in_a_composition_it_names_what_it_does_in_the_active_one() {
+    // One of them purges the caches that every session shares.
+    super::roto::hold_roto_cache_test_lock();
     let samples = samples();
     let mut acted = 0;
     for all_kinds in [false, true] {
