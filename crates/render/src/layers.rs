@@ -262,12 +262,9 @@ impl<'a> Renderer<'a> {
         }
         let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
         let times: Vec<Tick> = (0..n).map(|i| self.outer_at(ctx, sh.offset(i, n)).1).collect();
-        // (compared here, not looked up: a picture that a strict render can't read, and that the
-        // layer may not even need, must not stop its blur)
-        let ctx = EvalCtx { vector_failure: None, ..*ctx };
-        let key = |t: Tick| cache::layer_key(&ctx.at(t), layer, 1.0, false, false);
-        let k0 = key(*times.first()?)?;
-        let moves = [times.get(n / 2), times.last()].into_iter().flatten().any(|t| key(*t) != Some(k0));
+        let state = |t: Tick| cache::content_state(&ctx.at(t), layer);
+        let first = state(*times.first()?)?;
+        let moves = [times.get(n / 2), times.last()].into_iter().flatten().any(|t| state(*t) != Some(first));
         moves.then_some(times)
     }
 

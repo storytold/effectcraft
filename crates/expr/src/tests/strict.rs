@@ -86,7 +86,11 @@ fn a_strict_render_requires_the_movies_its_expressions_sample() {
 
 /// The frame of `comp` from a damaged movie.
 fn frame(p: &Project, comp: ItemId, cache: Option<&LayerCache>, strict: Option<&StrictFailure>) -> Vec<[f32; 4]> {
-    let movie = Movie(AtomicBool::new(true));
+    frame_from(p, comp, true, cache, strict)
+}
+
+fn frame_from(p: &Project, comp: ItemId, damaged: bool, cache: Option<&LayerCache>, strict: Option<&StrictFailure>) -> Vec<[f32; 4]> {
+    let movie = Movie(AtomicBool::new(damaged));
     let mut r = Renderer::new(p, &movie, RenderOpts::default());
     r.expr = Some(&Expressions);
     r.cache = cache;
@@ -175,19 +179,27 @@ fn a_strict_render_takes_no_cached_layer_that_lacks_a_picture() {
     let (mut p, main) = movie_project();
     let blur = effectcraft_effects::find("ec.blur.gaussian").unwrap();
     let mut blur = group_push(&mut p, |ids| effectcraft_effects::instantiate(blur, ids, "Blur", [4.0, 4.0]));
-    blur.prop_mut("blurriness").unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
+    let mut style = group_push(&mut p, |ids| styles::style(ids, "colorOverlay").unwrap());
+    for (g, value) in [(&mut blur, "blurriness"), (&mut style, "opacity")] {
+        g.prop_mut(value).unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
+    }
+    let styles = group_push(&mut p, |ids| styles::layer_styles(ids, &Default::default())).with(style);
     let layers = &mut p.comp_mut(main).unwrap().layers;
     layers.truncate(2);
     layers[1].switches.video = false;
-    layers[0].props.sub_mut("effects").unwrap().children = vec![blur.into()];
-    let cache = LayerCache::default();
-    frame(&p, main, Some(&cache), None);
-    let kept = cache.stats();
-    frame(&p, main, Some(&cache), None);
-    assert!(cache.stats().hits > kept.hits, "the layer is cached");
-    let failure = StrictFailure::default();
-    frame(&p, main, Some(&cache), Some(&failure));
-    assert!(failure.get().is_some_and(|why| why.contains("clip.mov")), "{failure:?}");
+    let mut styled = p.clone();
+    styled.comp_mut(main).unwrap().layers[0].props.children.push(styles.into());
+    p.comp_mut(main).unwrap().layers[0].props.sub_mut("effects").unwrap().children = vec![blur.into()];
+    for (sampled_by, p) in [("effect", p), ("style", styled)] {
+        let cache = LayerCache::default();
+        frame(&p, main, Some(&cache), None);
+        let kept = cache.stats();
+        frame(&p, main, Some(&cache), None);
+        assert!(cache.stats().hits > kept.hits, "{sampled_by}: the layer is cached");
+        let failure = StrictFailure::default();
+        frame(&p, main, Some(&cache), Some(&failure));
+        assert!(failure.get().is_some_and(|why| why.contains("clip.mov")), "{sampled_by}: {failure:?}");
+    }
 }
 
 /// A strict render takes no picture another render sampled: not the empty one of a render that went
@@ -202,5 +214,30 @@ fn a_strict_render_samples_every_picture_itself() {
         let alpha = value(&p, main, &movie, &text, strict.then_some(&failure));
         assert_eq!(alpha, if damaged { 0.0 } else { 100.0 }, "damaged: {damaged}, strict: {strict}");
         assert_eq!(failure.get().is_some(), damaged && strict, "damaged: {damaged}, strict: {strict}");
+    }
+}
+
+/// Nor does it take one to see whether a text moves within a frame, and so whether to blur it.
+#[test]
+fn a_strict_render_blurs_moving_text_by_its_own_samples() {
+    let (mut p, main) = movie_project();
+    moving_text(&mut p, main);
+    let layers = &mut p.comp_mut(main).unwrap().layers;
+    layers.truncate(2);
+    layers[1].switches.video = false;
+    // (a text with an Expression Selector always counts as moving)
+    let animators = layers[0].props.group_mut("text/animators").unwrap();
+    animators.children.truncate(1);
+    let place = animators.children[0].as_group_mut().unwrap().sub_mut("properties").unwrap().prop_mut("position").unwrap();
+    place.keys.clear();
+    place.expr = Some(Expression { text: format!("[{} > 50 ? time * 200 : 0, 4, 0]", alpha_of("Movie")), enabled: true });
+    // (the sampler tells projects apart by their address)
+    let apart = p.clone();
+    let whole = frame_from(&apart, main, false, None, Some(&StrictFailure::default()));
+    for strict in [None, Some(&StrictFailure::default())] {
+        // From the damaged movie the text holds still.
+        assert!(frame(&p, main, None, strict) != whole);
+        let after = frame_from(&p, main, false, None, Some(&StrictFailure::default()));
+        assert!(after == whole, "after a render that was strict: {}", strict.is_some());
     }
 }
