@@ -564,17 +564,11 @@ fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
     if steps == 0 {
         return Err(Error::BadArgs("`steps` must be a whole number of at least 1".into()));
     }
-    let merge = get(a, "merge");
-    // Every command accepts a `merge` key. An app from before undo checked it would ignore the key
-    // and take back whatever step is last.
-    if merge.is_some() && b.exec("command.describe", json!({"command": id}))?["schema"]["properties"]["merge"].is_null() {
-        return Err(Error::Other("this version of the EffectCraft app can't undo by `merge` key; nothing was changed".into()));
-    }
     // One request, so the engine takes all the steps as one command: an edit by the window or by
     // another controller cannot come between two of them, and `expect` guards the whole call. The
     // steps stop early when the history runs out; the engine's answer counts them. Only `undo`
     // accepts `merge`: the history keeps no key for an undone step.
-    let done = b.exec(id, obj(&[("steps", Some(&json!(steps))), ("expect", get(a, "expect")), ("merge", merge)]))?;
+    let done = b.exec(id, obj(&[("steps", Some(&json!(steps))), ("expect", get(a, "expect")), ("merge", get(a, "merge"))]))?;
     let s = b.exec("project.summary", json!({}))?;
     json_reply(json!({"steps": done["steps"], "undoStack": s["undo"]}))
 }

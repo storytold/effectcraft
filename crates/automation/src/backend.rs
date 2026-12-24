@@ -208,6 +208,15 @@ impl Backend {
             }
         }
         refuse_missing_footage(id, &mut params)?;
+        // Every command accepts a `merge` key, so an app from before undo checked it would ignore
+        // the key and take back whatever step is last.
+        if self.is_bridge()
+            && id == "edit.undo"
+            && !params["merge"].is_null()
+            && self.run("command.describe", json!({"command": id}))?["schema"]["properties"]["merge"].is_null()
+        {
+            return Err(Error::Other("this version of the EffectCraft app can't undo by `merge` key; nothing was changed".into()));
+        }
         self.run(id, params)
     }
 

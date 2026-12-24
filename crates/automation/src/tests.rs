@@ -2989,10 +2989,13 @@ fn an_undo_by_merge_key_is_refused_when_the_app_does_not_know_it() {
         asked
     });
     let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
-    let (c, err) = call(&mut s, "undo", json!({"merge": "fade-1"}));
-    assert!(err && c[0]["text"].as_str().unwrap().contains("`merge` key"), "{c:?}");
+    let key = json!({"merge": "fade-1"});
+    for (tool, args) in [("undo", key.clone()), ("execute_command", json!({"command": "edit.undo", "params": key}))] {
+        let (c, err) = call(&mut s, tool, args);
+        assert!(err && c[0]["text"].as_str().unwrap().contains("`merge` key"), "{tool}: {c:?}");
+    }
     drop(s);
-    assert_eq!(app.join().unwrap(), ["command.describe"]);
+    assert_eq!(app.join().unwrap(), ["command.describe", "command.describe"]);
 }
 
 /// The id of the current state in the `history` tool's listing.
