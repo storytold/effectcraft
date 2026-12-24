@@ -84,6 +84,32 @@ fn a_strict_render_requires_the_movies_its_expressions_sample() {
     assert_eq!(failure.get(), None);
 }
 
+/// The key a layer is cached under takes in its values, and an effect that is off has none that
+/// matter: a movie only its expression samples doesn't fail a strict render.
+#[test]
+fn a_strict_render_needs_no_movie_for_an_effect_that_is_off() {
+    let (mut p, main) = movie_project();
+    let blur = effectcraft_effects::find("ec.blur.gaussian").unwrap();
+    let mut blur = group_push(&mut p, |ids| effectcraft_effects::instantiate(blur, ids, "Blur", [4.0, 4.0]));
+    blur.prop_mut("blurriness").unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
+    for (effect, switch) in [(true, true), (false, true), (true, false)] {
+        blur.enabled = effect;
+        let layers = &mut p.comp_mut(main).unwrap().layers;
+        for hidden in 1..layers.len() {
+            layers[hidden].switches.video = false;
+        }
+        layers[0].switches.effects = switch;
+        layers[0].props.sub_mut("effects").unwrap().children = vec![blur.clone().into()];
+        let (failure, cache, movie) = (Arc::new(OnceLock::new()), effectcraft_render::LayerCache::default(), Movie(AtomicBool::new(true)));
+        let mut r = Renderer::new(&p, &movie, RenderOpts::default());
+        r.expr = Some(&Expressions);
+        r.cache = Some(&cache);
+        r.vector_failure = Some(&failure);
+        r.comp_frame(main, Tick::ZERO);
+        assert_eq!(failure.get().is_some(), effect && switch, "effect on: {effect}, layer's effects on: {switch}");
+    }
+}
+
 /// A strict render takes no picture another render sampled: not the empty one of a render that went
 /// on without it or failed for it, and not the one of a movie that has been damaged since.
 #[test]

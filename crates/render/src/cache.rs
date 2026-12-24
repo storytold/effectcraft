@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
-use effectcraft_project::{FootageKind, ItemKind, Layer, LayerSource, Node, PropGroup};
+use effectcraft_project::{FootageKind, GroupKind, ItemKind, Layer, LayerSource, Node, PropGroup};
 
 use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_disk_key};
 use crate::eval::EvalCtx;
@@ -704,7 +704,7 @@ fn time_dependent(layer: &Layer, effects: bool) -> bool {
         && let Some(fx) = layer.effects()
     {
         for g in fx.groups() {
-            if let effectcraft_project::GroupKind::Effect { effect } = &g.kind
+            if let GroupKind::Effect { effect } = &g.kind
                 && g.enabled
                 && effectcraft_effects::is_time_dependent(effect)
             {
@@ -753,8 +753,6 @@ fn hash_blend_spans(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
-/// Feed every property of `g` that can change over time (keyframes or expression) as its value
-/// at the context time. The static structure is hashed separately.
 /// Mix the collapsed-instance overrides that target `layer` into a cache key. They replace values
 /// without editing the layer, so a key without them would reuse another instance's buffer.
 fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
@@ -775,7 +773,12 @@ fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
+/// Feed every property of `g` that can change over time (keyframes or expression) as its value
+/// at the context time. The static structure is hashed separately.
 fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
+    if !reaches_picture(layer, g) {
+        return;
+    }
     for c in &g.children {
         match c {
             Node::Prop(p) => {
@@ -786,6 +789,18 @@ fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
             }
             Node::Group(sub) => hash_values(h, ctx, layer, sub),
         }
+    }
+}
+
+/// Whether values in `g` can change what `layer` draws. Those of an effect, shape, text animator
+/// or selector that is off can't, and evaluating them isn't free of consequence: an expression
+/// there may sample a movie, and a strict render fails for one it can't read. A mask that is off
+/// can: text runs along its path all the same.
+fn reaches_picture(layer: &Layer, g: &PropGroup) -> bool {
+    match g.kind {
+        GroupKind::Effect { .. } => g.enabled && layer.switches.effects,
+        GroupKind::Indexed => g.enabled,
+        _ => true,
     }
 }
 
@@ -824,7 +839,7 @@ fn reads_other_times(layer: &Layer, effects: Option<usize>) -> bool {
         && layer.effects().is_some_and(|fx| {
             fx.groups().take(effects.unwrap_or(usize::MAX)).any(|g| {
                 g.enabled
-                    && matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect }
+                    && matches!(&g.kind, GroupKind::Effect { effect }
                         if effect.starts_with("ec.time.")
                             || effectcraft_effects::reads_param_history(effect)
                             || (!effect.starts_with("ec.") && effectcraft_effects::plugin::reads_other_times(effect)))
@@ -861,7 +876,7 @@ fn cached_footage(ctx: &EvalCtx, item: effectcraft_project::ItemId) -> bool {
 /// Motion Blur switch: a nested comp may follow the switch of the comp it is rendered in
 /// (`Renderer::comp_motion_blur`), which this key does not see, so it stays conservative.
 fn mask_motion_blur(layer: &Layer, blur: bool) -> bool {
-    use effectcraft_project::{GroupKind, MaskMotionBlur};
+    use effectcraft_project::MaskMotionBlur;
     fn animated(g: &PropGroup) -> bool {
         g.children.iter().any(|c| match c {
             Node::Prop(p) => !p.keys.is_empty() || p.has_expression(),
@@ -1075,10 +1090,8 @@ pub(crate) fn reads_layers(ctx: &EvalCtx, layer: &Layer) -> bool {
 fn reads_comp_scene(layer: &Layer) -> bool {
     layer.switches.effects
         && layer.effects().is_some_and(|fx| {
-            fx.groups().any(|g| {
-                g.enabled
-                    && matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effectcraft_effects::READS_COMP_SCENE.contains(&effect.as_str()))
-            })
+            fx.groups()
+                .any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::READS_COMP_SCENE.contains(&effect.as_str())))
         })
 }
 

@@ -2022,6 +2022,44 @@ fn precomp_dependencies_hash_nested_sources_and_evaluated_animation() {
     assert_ne!(before.get(50, 50), fresh.get(50, 50));
 }
 
+/// A layer's key leaves out the values of what is switched off, so a frame at another time takes the
+/// same buffer. Only a mask that is off keeps them: text can run along its path.
+#[test]
+fn values_of_what_is_switched_off_stay_out_of_a_layer_key() {
+    let (mut p, cid, comp) = setup();
+    let keyed = |g: &mut effectcraft_project::PropGroup, name: &str, from: Value, to: Value| {
+        g.prop_mut(name).unwrap().keys = vec![Keyframe::new(Tick::ZERO, from), Keyframe::new(Tick::from_seconds_f64(1.0), to)];
+    };
+    let number = |v| Value::Scalar(v);
+    let mut dot = solid(&mut p, &comp, [1.0; 3], 50, 50);
+    let mut text = build::layer(&mut p, &comp, "Text", LayerSource::Text, (200, 100), None);
+    let mut shape = build::layer(&mut p, &comp, "Shape", LayerSource::Shape, (200, 100), None);
+    let mut ids = Ids(&mut p.next_id);
+    let mut blur = effectcraft_effects::instantiate(effectcraft_effects::find("ec.blur.gaussian").unwrap(), &mut ids, "Blur", [50.0; 2]);
+    keyed(&mut blur, "blurriness", number(0.0), number(10.0));
+    let props = build::text_anim_props(&mut ids, "opacity", false);
+    let mut animator = build::text_animator(&mut ids, "Animator 1", props);
+    keyed(animator.sub_mut("properties").unwrap(), "opacity", number(0.0), number(100.0));
+    let mut rect = build::shape_rect(&mut ids, [60.0, 40.0], [0.0; 2], 0.0);
+    keyed(&mut rect, "roundness", number(0.0), number(10.0));
+    let mut mask = build::mask(&mut ids, "Mask 1", ShapePath::rect([0.0; 2], 20.0, 20.0), MaskMode::Add, [255, 0, 0]);
+    keyed(&mut mask, "opacity", number(0.0), number(100.0));
+    let mut key_changes = |layer: &mut effectcraft_project::Layer, list: &str, g: &effectcraft_project::PropGroup, on: bool| {
+        layer.props.group_mut(list).unwrap().children = vec![effectcraft_project::PropGroup { enabled: on, ..g.clone() }.into()];
+        p.comp_mut(cid).unwrap().layers = vec![layer.clone()].into();
+        let c = p.comp(cid).unwrap();
+        let key = |t| crate::cache::layer_key(&crate::EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(t)), &c.layers[0], 1.0, false, false).unwrap();
+        key(0.0) != key(0.5)
+    };
+    for (layer, list, g) in [(&mut dot, "effects", &blur), (&mut text, "text/animators", &animator), (&mut shape, "contents", &rect)] {
+        assert!(key_changes(layer, list, g, true), "{list}: on");
+        assert!(!key_changes(layer, list, g, false), "{list}: off");
+    }
+    dot.switches.effects = false;
+    assert!(!key_changes(&mut dot, "effects", &blur, true), "the layer's effects are off");
+    assert!(key_changes(&mut dot, "masks", &mask, false), "a mask that is off");
+}
+
 /// #352: a shape layer's bounds (snapping, Align) are its visual edges: a 100×100 rectangle is
 /// exactly ±50, and a 10 px stroke adds half its width, with no anti-aliasing padding.
 #[test]
