@@ -76,7 +76,7 @@ impl Journal {
     pub fn create(output: &str, path: &str, allows_write: Option<AllowsWrite<'_>>) -> io::Result<(Self, File)> {
         // Around numbered folders, as the next render may start at another one. Only if no file can
         // be made there in the frame's own folder: that is not found again, but the job can go on.
-        let around = sequence_frame(output, path).map(|_| unnumbered(output));
+        let around = sequence_frame(output, path).map(|_| unnumbered(output)).filter(|folder| may_write(allows_write, folder));
         let mut result = Err(io::Error::other("no folder for a recovery file"));
         for folder in around.into_iter().chain([parent(Path::new(path)).to_owned()]) {
             for place in places(&folder, allows_write)? {
@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_folders_are_looked_in_only_by_a_job_that_may_put_files_there() {
+    fn overflow_folders_are_looked_in_only_by_a_job_that_can_use_them() {
         struct Room;
         impl effectcraft_project::render_queue::StorageQuota for Room {
             fn has_room(&self, _: &str, _: u64) -> bool {
@@ -456,13 +456,15 @@ mod tests {
         fs::create_dir_all(&overflow).unwrap();
         let beside: AllowsWrite<'_> = &|folder| folder.ends_with("overflow");
         killed(with_original(&output, overflow.join("f_0.png").to_str().unwrap(), Some(beside)));
-        let export = |storage, allows_write| {
+        let export = |skip_existing, storage, allows_write| {
             let overflow = vec![overflow.to_str().unwrap().to_owned()];
-            export(&output, false, crate::JobOptions { storage, overflow, allows_write, ..Default::default() }, || ())
+            export(&output, skip_existing, crate::JobOptions { storage, overflow, allows_write, ..Default::default() }, || ())
         };
-        export(None, None).unwrap();
-        export(Some(&Room), Some(&|folder| !folder.ends_with("overflow"))).unwrap();
-        export(Some(&Room), None).unwrap_err();
+        export(false, None, None).unwrap();
+        export(false, Some(&Room), Some(&|folder| !folder.ends_with("overflow"))).unwrap();
+        export(false, Some(&Room), None).unwrap_err();
+        // It would take the damaged frame there for a finished one.
+        export(true, None, None).unwrap_err();
     }
 
     /// A journal with an original of `path` in it, as before an overwrite.
@@ -540,6 +542,16 @@ mod tests {
         // The list of a render on another computer.
         let _running = with_original(&output, &output, None);
         settle_locking(&output, &[], None, None, |_| Err(fs::TryLockError::Error(io::ErrorKind::PermissionDenied.into()))).unwrap();
+    }
+
+    #[test]
+    fn a_job_confined_to_numbered_folders_makes_no_file_around_them() {
+        let (_dir, out, _) = folder();
+        let output = out.join("shot_[##]").join("a.png").to_str().unwrap().to_owned();
+        let shot = out.join("shot_07");
+        fs::create_dir(&shot).unwrap();
+        let (journal, _data) = Journal::create(&output, shot.join("a.png").to_str().unwrap(), Some(&|folder| folder.ends_with("shot_07"))).unwrap();
+        assert!(parent(&journal.data.path).ends_with("shot_07") && parent(&journal.list.path).ends_with("shot_07"));
     }
 
     #[cfg(unix)]

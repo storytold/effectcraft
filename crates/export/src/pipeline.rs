@@ -1052,8 +1052,10 @@ impl<'a> Cx<'a> {
     pub fn check_leftovers(&self) -> crate::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.sink.is_none() && self.job.options.strict_footage {
-            // (without a quota no file goes to an overflow folder)
-            let overflow = if self.job.settings.storage_overflow && self.job.options.storage.is_some() { &self.job.options.overflow[..] } else { &[] };
+            // Files go to an overflow folder only with a quota, but Skip Existing takes those there anyway.
+            let settings = self.job.settings;
+            let uses_overflow = settings.storage_overflow && (settings.skip_existing || self.job.options.storage.is_some());
+            let overflow = if uses_overflow { &self.job.options.overflow[..] } else { &[] };
             self.written().settle_leftovers(overflow).map_err(crate::io)?;
         }
         Ok(())
