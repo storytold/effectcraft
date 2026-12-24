@@ -272,7 +272,7 @@ fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>,
 
 /// Whether a command with `params` works in the active comp: the one whose selection and Timeline
 /// rows the interface may add to them.
-pub(crate) fn in_active_comp(app: &EffectcraftApp, params: &Value) -> bool {
+fn in_active_comp(app: &EffectcraftApp, params: &Value) -> bool {
     app.session.resolve_comp(params.get("comp")).ok() == app.session.active_comp_id()
 }
 
