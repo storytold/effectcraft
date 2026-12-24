@@ -177,7 +177,8 @@ Each output module keeps both in one recovery file, `effectcraft-recovery-*`,
 until it ends. On macOS and Linux the file is in the folder above the output's,
 so that its path stays valid if the output folder moves. It is in the output
 folder itself if the one above is on another volume, cannot be written or is
-outside the automation write roots, and always on Windows.
+outside the automation write roots, and always on Windows. If the folder it is
+in is moved during the render, an empty file stays there.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
