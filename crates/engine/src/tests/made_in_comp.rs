@@ -124,12 +124,19 @@ fn what_a_command_makes_is_selected_in_the_composition_it_names() {
         ("shape.newShape", json!({"kind": "star", "layer": "Shape"})),
         ("shape.newPath", json!({"vertices": TRIANGLE})),
         ("shape.newPath", json!({"vertices": TRIANGLE, "layer": "Shape"})),
+        ("edit.duplicate", json!({"layers": ["B"]})),
         ("effect.apply", json!({"layers": ["A", "B"], "effect": "Gaussian Blur"})),
         ("effect.duplicate", json!({"layer": "A", "effect": 2})),
         ("effect.paste", json!({"layers": ["A", "B"]})),
     ] {
         acts_as_in_the_active_comp(fixture, command, params);
     }
+    let with_a_layer_copied = || {
+        let mut f = fixture();
+        run(&mut f.s, "edit.copy", json!({"comp": "Main", "layers": ["B"]}));
+        f
+    };
+    acts_as_in_the_active_comp(with_a_layer_copied, "edit.paste", json!({}));
 }
 
 #[test]
@@ -166,6 +173,18 @@ fn a_command_that_names_only_the_composition_takes_what_was_made_there() {
             ("effect.apply", json!({"layers": ["Shape"], "effect": "Tint"})),
             ("roto.clearStrokes", json!({})),
         ],
+        // What is selected in the active composition (a key, a mask and a point of it) stays there.
+        &[("layer.newText", json!({})), ("edit.clear", json!({}))],
+        &[("layer.newText", json!({})), ("edit.cut", json!({})), ("edit.paste", json!({}))],
+        &[("layer.newText", json!({})), ("edit.duplicate", json!({}))],
+        &[("layer.newText", json!({})), ("edit.label", json!({"label": "Blue"}))],
+        &[("layer.newText", json!({})), ("edit.copy", json!({})), ("edit.paste", json!({}))],
+        &[("layer.newText", json!({})), ("edit.copyWithPropertyLinks", json!({})), ("edit.paste", json!({}))],
+        &[("layer.newText", json!({})), ("edit.copyWithRelativePropertyLinks", json!({})), ("edit.paste", json!({}))],
+        // The effect made last goes, not the layer it is on.
+        &[("layer.newSolid", json!({})), ("effect.apply", json!({"effect": "Tint"})), ("edit.clear", json!({}))],
+        &[("effect.apply", json!({"layers": ["A"], "effect": "Tint"})), ("track.property", json!({}))],
+        &[("edit.duplicate", json!({"layers": ["A", "B"]})), ("layer.sequence", json!({}))],
         &[("layer.newText", json!({"text": ""})), ("text.edit", json!({}))],
         &[("anim.reveal", json!({"kind": "keyframes"}))],
         &[("markers.set", json!({"new": true, "time": 1})), ("layer.newNull", json!({})), ("markers.convert", json!({"index": 0}))],
@@ -189,14 +208,16 @@ fn a_command_that_names_only_the_composition_takes_what_was_made_there() {
     for steps in steps {
         let last = steps.last().unwrap().0;
         let (mut active, mut named) = (fixture(), fixture());
+        let untouched = named.s.project.comp(named.other).unwrap().layers.clone();
         active.s.open_comp(active.main);
         for (command, params) in *steps {
             let mut in_main = params.clone();
             in_main["comp"] = json!(named.main.0);
             assert_eq!(run(&mut named.s, command, in_main), run(&mut active.s, command, params.clone()), "{command} before {last}");
         }
-        let layers = |f: &Fixture| f.s.project.comp(f.main).unwrap().layers.clone();
-        assert_eq!(layers(&named), layers(&active), "{last}");
+        let layers = |f: &Fixture, comp: ItemId| f.s.project.comp(comp).unwrap().layers.clone();
+        assert_eq!(layers(&named, named.main), layers(&active, active.main), "{last}");
+        assert_eq!(layers(&named, named.other), untouched, "{last}: the active composition");
     }
 }
 
@@ -226,4 +247,59 @@ fn opening_a_composition_does_not_select_what_was_removed_from_it() {
     run(&mut s, "edit.clear", json!({"comp": "Main", "layers": [made]}));
     s.open_comp(main);
     assert_eq!(live(&s).layers, []);
+}
+
+/// Clear acts in the composition it names, and a person goes on where they were in the active one.
+#[test]
+fn clearing_in_a_named_composition_leaves_the_active_one_as_it_was() {
+    let Fixture { mut s, main, other, .. } = fixture();
+    let tracker = run(&mut s, "track.new", json!({"layer": "X"}))["tracker"].as_u64().unwrap();
+    let text = run(&mut s, "layer.newText", json!({"text": "typing"}))["layer"].as_u64().unwrap();
+    run(&mut s, "text.edit", json!({"layer": text}));
+    let layers = |s: &Session, comp: ItemId| s.project.comp(comp).unwrap().layers.clone();
+    let state = |s: &Session| (s.state.active_comp, live(s), s.state.text_edit.clone(), s.state.current_track, layers(s, other));
+    let (before, main_before) = (state(&s), layers(&s, main));
+    assert!(before.2.is_some() && before.3.is_some_and(|(_, t)| t == tracker), "a text layer is being edited, and a track is current");
+
+    let made = LayerId(run(&mut s, "layer.newNull", json!({"comp": "Main"}))["layer"].as_u64().unwrap());
+    let with_null = layers(&s, main);
+    run(&mut s, "edit.clear", json!({"comp": "Main"}));
+    assert_eq!((layers(&s, main), state(&s)), (main_before, before.clone()));
+    assert!(s.undo());
+    assert_eq!((layers(&s, main), state(&s)), (with_null, before.clone()), "one step");
+
+    // A refused command, and one that panics, go back to the active composition too.
+    let opacity = s.project.comp(main).unwrap().layer(made).unwrap().props.prop("transform/opacity").unwrap().uid;
+    s.state.comp_selections.insert(main, CompSelection { layers: vec![made], props: vec![(made, opacity)], ..Default::default() });
+    assert!(s.execute_checked("edit.cut", json!({"comp": "Main"})).is_err());
+    assert_eq!(state(&s), before);
+    assert!(s.in_comp(main, |_| -> crate::Result<()> { panic!("a fault in a command") }).is_err());
+    assert_eq!(state(&s), before);
+}
+
+/// What was selected in a composition before a command left nothing selected there is not taken.
+#[test]
+fn a_command_that_names_only_the_composition_takes_nothing_when_nothing_is_selected_there() {
+    let steps: &[&[(&str, Value)]] = &[
+        &[("layer.select", json!({"layers": []}))],
+        &[("layer.select", json!({"layers": ["B"]})), ("edit.clear", json!({}))],
+        // The playhead is at the start of the layer: there is nothing to split.
+        &[("edit.splitLayer", json!({"layers": ["B"]}))],
+    ];
+    for steps in steps {
+        let Fixture { mut s, main, .. } = fixture();
+        // Split Layer leaves selected keys selected.
+        s.state.comp_selections.get_mut(&main).unwrap().keys.clear();
+        let named = |params: &Value| {
+            let mut params = params.clone();
+            params["comp"] = json!(main.0);
+            params
+        };
+        for (command, params) in *steps {
+            run(&mut s, command, named(params));
+        }
+        let before = stack(&s, main);
+        assert_eq!(run(&mut s, "edit.clear", named(&json!({}))), json!(0), "after {steps:?}");
+        assert_eq!(stack(&s, main), before, "after {steps:?}");
+    }
 }

@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, has_comp, has_layers, int_p, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p, uint_p};
+use super::{CommandSpec, Run, always, b_p, has_comp, has_layers, int_p, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p, uint_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -123,6 +123,16 @@ fn deselect_all(s: &mut Session, _: &Value) -> Result<Value> {
     s.state.selected_keys.clear();
     s.state.selected_vertices.clear();
     Ok(Value::Null)
+}
+
+/// Run `run` on the selection of the comp `comp` names. These commands act on the keys, property
+/// rows, mask points or layers that are selected, which are the active comp's: without this, one
+/// that names another comp would edit the active one.
+fn in_named_comp(s: &mut Session, p: &Value, run: Run) -> Result<Value> {
+    match super::comp_id(s, p) {
+        Ok(cid) if s.active_comp_id() != Some(cid) => s.in_comp(cid, |s| run(s, p)),
+        _ => run(s, p),
+    }
 }
 
 /// Copied layers keep their parent and track matte: the copy of that layer when it was copied
@@ -717,10 +727,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let clip = s.state.clipboard.clone();
     let new = s.edit("Paste", None, |proj, st| {
         let mut next = proj.next_id;
+        let selected = st.layers_selected_in(proj, cid);
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
         // Above the topmost selected layer (the top of the stack without one), in copy order, as
         // After Effects pastes: with layer 2 selected, three pasted layers become 2, 3 and 4.
-        let at = comp.layers.iter().position(|l| st.selected_layers.contains(&l.id)).unwrap_or(0);
+        let at = comp.layers.iter().position(|l| selected.contains(&l.id)).unwrap_or(0);
         let mut created = vec![];
         let mut map = vec![];
         for (k, mut l) in clip.into_iter().enumerate() {
@@ -733,7 +744,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         relink_copies(comp, &map);
         proj.next_id = next;
-        super::layer::set_layers(st, created.clone());
+        st.with_selection_of(proj, cid, |st| super::layer::set_layers(st, created.clone()));
         Ok(created)
     })?;
     Ok(json!(new.iter().map(|l| l.0).collect::<Vec<_>>()))
@@ -802,7 +813,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         // which is the one alive after the cut; links to layers not split stay as they were.
         relink_copies(comp, &map);
         proj.next_id = next;
-        super::layer::set_layers(st, created.clone());
+        st.with_selection_of(proj, cid, |st| super::layer::set_layers(st, created.clone()));
         Ok(created)
     })?;
     Ok(json!(new.iter().map(|l| l.0).collect::<Vec<_>>()))
@@ -1116,7 +1127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Cmd+X"),
             "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
             layers_or_keys,
-            cut
+            |s, p| in_named_comp(s, p, cut)
         ),
         cmd!(
             "edit.copy",
@@ -1125,7 +1136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Cmd+C"),
             "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
             layers_or_keys,
-            copy
+            |s, p| in_named_comp(s, p, copy)
         ),
         cmd!(
             "edit.copyWithPropertyLinks",
@@ -1134,7 +1145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Cmd+Alt+C"),
             "{layers?} (selected properties, or layers, as expressions linking to the originals)",
             has_props_or_layers,
-            |s, p| copy_links(s, p, false)
+            |s, p| in_named_comp(s, p, |s, p| copy_links(s, p, false))
         ),
         cmd!(
             "edit.copyWithRelativePropertyLinks",
@@ -1143,7 +1154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{layers?} (like Copy with Property Links, using thisComp)",
             has_props_or_layers,
-            |s, p| copy_links(s, p, true)
+            |s, p| in_named_comp(s, p, |s, p| copy_links(s, p, true))
         ),
         cmd!("edit.copyExpressionOnly", "Copy Expression Only", ["Edit"], None, "{}", has_props_or_layers, copy_expression_only),
         cmd!(
@@ -1173,7 +1184,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_key_clip,
             paste_reversed
         ),
-        cmd!("edit.clear", "Clear", ["Edit"], Some("Delete"), "{layers?}", layers_or_keys, delete),
+        cmd!("edit.clear", "Clear", ["Edit"], Some("Delete"), "{layers?}", layers_or_keys, |s, p| in_named_comp(s, p, delete)),
         cmd!(
             "edit.duplicate",
             "Duplicate",
@@ -1181,14 +1192,16 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Cmd+D"),
             "{layers?, merge?} (without layers: during a text edit the edited layer, else the selected effects, shape items or text animators, else the selected layers)",
             layers_or_text_edit,
-            duplicate
+            |s, p| in_named_comp(s, p, duplicate)
         ),
         cmd!("edit.splitLayer", "Split Layer", ["Edit"], Some("Cmd+Shift+D"), "{layers?}", has_layers, split),
         cmd!("edit.liftWorkArea", "Lift Work Area", ["Edit"], None, "{layers?}", has_comp, lift),
         cmd!("edit.extractWorkArea", "Extract Work Area", ["Edit"], None, "{layers?}", has_comp, extract),
         cmd!("edit.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", has_comp, select_all),
         cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always, deselect_all),
-        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
+        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, |s, p| in_named_comp(
+            s, p, label
+        )),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
         cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
         cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot, wait?: bool (until deleted)}", always, purge_caches),

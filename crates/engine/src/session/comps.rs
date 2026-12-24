@@ -1,4 +1,4 @@
-use super::{Comp, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
+use super::{Comp, Event, ItemId, LayerId, Result, Session, Tick, Value, commands, guard};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
 /// ([`Comp::last_frame_time`]), so a final partial frame stays reachable.
@@ -248,6 +248,20 @@ impl Session {
         self.state.switch_selection(None);
         self.state.current_track = None;
         self.state.text_edit = None;
+    }
+
+    /// Run `f` with comp `id` active, for a command that acts on whatever is selected there through
+    /// commands that take the active comp. The comp that was active is again afterwards, with its
+    /// selection, text editor and tracker, also when `f` panics.
+    pub(crate) fn in_comp<T>(&mut self, id: ItemId, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let active = self.state.active_comp;
+        let (text_edit, current_track) = (self.state.text_edit.take(), self.state.current_track.take());
+        self.state.enter_selection_of(&self.project, id);
+        let out = guard::guarded("the command", || f(self));
+        self.state.switch_selection(active);
+        self.state.text_edit = text_edit;
+        self.state.current_track = current_track;
+        out
     }
 
     /// Open a comp in the viewer/timeline and make it active.

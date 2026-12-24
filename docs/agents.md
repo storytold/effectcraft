@@ -208,13 +208,16 @@ example `transform/position`, `transform/opacity`, `effects/#1/blurriness` or `@
 are in seconds. Keyframe times are layer time, which equals comp time unless the layer is offset or
 stretched.
 
-Every comp keeps its own selection. A command that names a `comp` which is not the active one leaves
-that comp closed. What these commands make is selected in the comp it was made in, and the active comp
-keeps its selection: `layer.newText`, `layer.newSolid`, `layer.newNull`, `layer.newShape`,
-`layer.newAdjustment`, `layer.newLight`, `layer.newCamera`, `layer.newModel`, `layer.newPrimitive`,
-`layer.addItem`, `shape.newShape`, `shape.newPath`, `edit.pasteSvg`, `effect.apply`,
-`effect.duplicate` and `effect.paste`. A new layer goes above the selected layer of its comp, or on
-top. Most commands that take a `comp` and are given no `layer` use the layer selected in that comp.
+Every comp keeps its own selection. Naming a `comp` which is not the active one in a command does not
+open it. What these commands make is selected in the comp it was made in, and the active comp keeps its
+selection: `layer.newText`, `layer.newSolid`, `layer.newNull`, `layer.newShape`, `layer.newAdjustment`,
+`layer.newLight`, `layer.newCamera`, `layer.newModel`, `layer.newPrimitive`, `layer.addItem`,
+`shape.newShape`, `shape.newPath`, `edit.pasteSvg`, `edit.duplicate`, `edit.splitLayer`, `effect.apply`,
+`effect.duplicate`, `effect.paste`, and `edit.paste` with layers or effects. A new layer goes above the
+selected layer of its comp, or on top. Most commands that take a `comp` and are given no `layer` use the
+layer selected in that comp. `edit.clear`, `edit.cut`, `edit.copy`, `edit.duplicate` and `edit.label` act on
+whatever is selected there, as in the active comp: `edit.clear {"comp": "Main"}` deletes the keyframes,
+effects, masks or layers selected in `Main`, also while another comp is active.
 
 Use MCP `execute_command` for engine commands `prop.set`, `prop.addKey`, `keys.set` and
 `keys.select` with `timeBase: "layer" | "comp"`; omitted means `layer`. The convenience tools

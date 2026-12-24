@@ -245,16 +245,22 @@ impl EditorState {
     /// comp it is given: what it selects belongs to that comp, and the active comp keeps its own.
     pub(crate) fn with_selection_of<T>(&mut self, project: &Project, cid: ItemId, f: impl FnOnce(&mut Self) -> T) -> T {
         let active = self.active_comp;
-        if self.live_selection_is_of(project, cid) {
-            self.active_comp = Some(cid);
-        } else {
-            self.switch_selection(Some(cid));
-        }
+        self.enter_selection_of(project, cid);
         let out = f(self);
         if active != Some(cid) {
             self.switch_selection(active);
         }
         out
+    }
+
+    /// Make comp `cid` the active one with its selection live, until [`Self::switch_selection`]
+    /// goes back to the comp that was active.
+    pub(crate) fn enter_selection_of(&mut self, project: &Project, cid: ItemId) {
+        if self.live_selection_is_of(project, cid) {
+            self.active_comp = Some(cid);
+        } else {
+            self.switch_selection(Some(cid));
+        }
     }
 
     /// The selection kept for comp `cid`, `None` when the live one is its own or nothing is kept.
