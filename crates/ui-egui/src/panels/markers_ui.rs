@@ -165,10 +165,12 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.add_enabled_ui(d.cue, |ui| {
             ui.horizontal(|ui| {
                 RadioGroup::new(tr("Cue Point"), Bind::bound(&mut d.cue_navigation)).show(ui, |ui, _| {
-                    let r = crate::controls::radio(ui, Radio::new(false).label(tr("Event")));
-                    app.auto.add("dialog.marker.cue.event", r.rect, "Event");
-                    let r = crate::controls::radio(ui, Radio::new(true).label(tr("Navigation")));
-                    app.auto.add("dialog.marker.cue.navigation", r.rect, "Navigation");
+                    ui.horizontal(|ui| {
+                        let r = crate::controls::radio(ui, Radio::new(false).label(tr("Event")));
+                        app.auto.add("dialog.marker.cue.event", r.rect, "Event");
+                        let r = crate::controls::radio(ui, Radio::new(true).label(tr("Navigation")));
+                        app.auto.add("dialog.marker.cue.navigation", r.rect, "Navigation");
+                    });
                 });
                 ui.caption(tr("Name:"));
                 text_field(ui, app, "dialog.marker.cue.name", &mut d.cue_name, 160.0);
