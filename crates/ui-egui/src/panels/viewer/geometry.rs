@@ -51,7 +51,7 @@ fn homogeneous(m: &Mat3, p: [f64; 2]) -> [f64; 3] {
 /// layer, where the divide would put it on the opposite side of the layer.
 pub(super) fn unproject(inv: &Mat3, p: [f64; 2]) -> Option<[f64; 2]> {
     let [x, y, w] = homogeneous(inv, p);
-    (w > 1e-12).then(|| [x / w, y / w])
+    (w > 1e-12).then_some([x / w, y / w])
 }
 
 /// A comp-space vertex step mapped to layer space at its projected position. Perspective
