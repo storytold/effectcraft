@@ -604,6 +604,32 @@ fn a_composition_that_does_not_exist_is_refused() {
     assert_eq!((&s.project, s.time()), (&project, time));
 }
 
+/// The files arrive after the command ended, and the region of interest is drawn on the composition a
+/// person sees.
+#[test]
+fn a_command_that_names_a_composition_leaves_what_a_person_sees() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Stills;
+    impl crate::Importer for Stills {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let Fixture { mut s, main, other, .. } = fixture();
+    s.importer = Some(std::sync::Arc::new(Stills));
+    let selected = live(&s);
+    run(&mut s, "file.import", json!({"comp": "Main", "paths": ["/drop/a.png"], "addToComp": true, "background": true}));
+    s.wait_jobs();
+    let added = s.project.comp(main).unwrap().layers.iter().find(|l| l.name == "a.png").unwrap().id;
+    assert_eq!(s.state.comp_selections[&main].layers, [added]);
+    assert_eq!((s.active_comp_id(), live(&s)), (Some(other), selected));
+
+    run(&mut s, "view.setRegionOfInterest", json!({"rect": [10, 20, 30, 30]}));
+    let region = s.state.region_of_interest;
+    run(&mut s, "comp.scale", json!({"comp": "Main", "factor": 2}));
+    assert_eq!(s.state.region_of_interest, region);
+}
+
 /// These tell about the active composition, or treat one that is not active in a way of their own.
 #[test]
 fn commands_that_stay_in_the_active_composition() {

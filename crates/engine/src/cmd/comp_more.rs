@@ -169,7 +169,8 @@ fn scale_comp(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("the composition would be {w}×{h}: width and height run from 4 to 30,000 px")));
     }
     let (w, h) = (w as u32, h as u32);
-    let active = s.active_comp_id() == Some(cid);
+    // The region of interest is drawn on the comp a person sees.
+    let seen = s.seen_comp() == Some(cid);
     s.edit("Scale Composition", None, |proj, st| {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         // An ancestor's Scale carries its descendants (X and Y only when that ancestor is 2D),
@@ -221,7 +222,7 @@ fn scale_comp(s: &mut Session, p: &Value) -> Result<Value> {
         }
         c.width = w;
         c.height = h;
-        if active && let Some(r) = &mut st.region_of_interest {
+        if seen && let Some(r) = &mut st.region_of_interest {
             *r = r.map(|v| v * f);
         }
         Ok(())

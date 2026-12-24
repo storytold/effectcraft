@@ -278,6 +278,11 @@ impl Session {
         r
     }
 
+    /// The comp a person sees: the active one, except while a command runs in another.
+    pub(crate) fn seen_comp(&self) -> Option<ItemId> {
+        self.state.visits.first().map_or(self.state.active_comp, |v| v.from)
+    }
+
     /// End every visit, for what opens or closes a comp: that starts from the comp a person sees.
     pub(crate) fn end_visits(&mut self) {
         while !self.state.visits.is_empty() {
@@ -373,8 +378,7 @@ impl Session {
             })
             .collect();
         effectcraft_project::SavedView {
-            // The one a person sees, also when a command that runs in another comp saves.
-            active_comp: self.state.visits.first().map_or(self.state.active_comp, |v| v.from),
+            active_comp: self.seen_comp(),
             open_comps: self.state.open_comps.clone(),
             comp_times,
             views3d,
