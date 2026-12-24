@@ -294,9 +294,9 @@ pub(crate) fn key(g: &mut PropGroup, m: &str, t: Tick, v: Value) {
 }
 
 /// Write analysed frames into the tracker's points.
-fn write_frames(p: &mut Project, job: &TrackJob, frames: &[FrameResult]) {
-    let Some(comp) = p.comp_mut(job.comp) else { return };
-    let Some(layer) = comp.layer_mut(job.layer) else { return };
+/// Returns whether the layer is still there.
+fn write_frames(p: &mut Project, job: &TrackJob, frames: &[FrameResult]) -> bool {
+    let Some(layer) = p.comp_mut(job.comp).and_then(|c| c.layer_mut(job.layer)) else { return false };
     for f in frames {
         for (uid, r, a) in &f.points {
             let Some(tp) = layer.props.find_group_mut(*uid) else { continue };
@@ -305,6 +305,7 @@ fn write_frames(p: &mut Project, job: &TrackJob, frames: &[FrameResult]) {
             key(tp, "attachPoint", f.layer_time, Value::Vec2(*a));
         }
     }
+    true
 }
 
 impl Session {
@@ -358,8 +359,9 @@ impl Session {
         let (frames, finished) = job.take_new();
         let changed = !frames.is_empty();
         if changed {
-            write_frames(Arc::make_mut(&mut self.project), job, &frames);
-            if let Some(last) = frames.last() {
+            if write_frames(Arc::make_mut(&mut self.project), job, &frames)
+                && let Some(last) = frames.last()
+            {
                 self.state.times.insert(job.comp, last.comp_time);
             }
             self.bump();

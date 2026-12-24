@@ -153,7 +153,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     // Effects selected → duplicate them (Edit ▸ Duplicate in Effect Controls). An open text edit
     // comes first, as it does for Clear: opening the editor keeps the property selection, but
     // while typing, Duplicate means the edited layer, not an effect or item selected before.
-    if p.get("layers").is_none() && !editing {
+    if !names_layers(p) && !editing {
         let fx = super::effect::selected_effects(s);
         if !fx.is_empty() {
             let mut out = vec![];
@@ -245,8 +245,8 @@ fn delete_layers(s: &mut Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -> 
     Ok(json!(ids.len()))
 }
 
-/// Whether the command names its target layers (`layers`, or its alias `layer`): Delete, Cut and
-/// Copy then act on those, whatever else is selected.
+/// Whether the command names its target layers (`layers`, or its alias `layer`): Delete, Cut, Copy
+/// and Duplicate then act on those, whatever else is selected.
 fn names_layers(p: &Value) -> bool {
     p.get("layers").is_some() || p.get("layer").is_some_and(|v| !v.is_null())
 }

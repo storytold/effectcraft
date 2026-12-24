@@ -38,12 +38,11 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     }
     // The layer the warnings are about, whatever is selected by the time the prompt is answered.
     let mut pinned = params.as_object().cloned().unwrap_or_default();
-    if !pinned.contains_key("layer") && !pinned.contains_key("layers") && crate::menus::in_active_comp(app, params) {
-        pinned.insert("layers".into(), json!(app.session.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>()));
+    let comp = app.session.resolve_comp(params.get("comp")).map_err(|e| e.to_string())?;
+    if !pinned.contains_key("layer") && !pinned.contains_key("layers") {
+        pinned.insert("layers".into(), json!(app.session.selected_layers_in(comp).iter().map(|l| l.0).collect::<Vec<_>>()));
     }
-    if let Some(comp) = app.session.active_comp_id().filter(|_| !pinned.contains_key("comp")) {
-        pinned.insert("comp".into(), json!(comp.0));
-    }
+    pinned.insert("comp".into(), json!(comp.0));
     app.dialog_state.unprecompose.command = Some((Value::Object(pinned), warnings));
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
@@ -167,8 +166,10 @@ mod tests {
         app.session.execute("layer.newSolid", json!({})).unwrap();
         crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"comp": "Main"})).unwrap();
         assert_eq!(app.dialog, Some(Dialog::Unprecompose));
+        // Something else is selected there by the time the prompt is answered.
+        app.session.execute("layer.newNull", json!({"comp": "Main"})).unwrap();
         finish(&mut app, &ctx, true);
-        assert_eq!(app.session.project.comp(main).unwrap().layers.len(), 2);
+        assert_eq!(app.session.project.comp(main).unwrap().layers.len(), 3);
         assert_eq!(layer_count(&app.session), 1);
     }
 

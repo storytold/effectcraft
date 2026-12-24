@@ -1,4 +1,4 @@
-use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, Visit, commands};
+use super::{Comp, CompSelection, Event, ItemId, LayerId, ParkedEditor, Result, Session, Tick, Value, commands};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
 /// ([`Comp::last_frame_time`]), so a final partial frame stays reachable.
@@ -106,7 +106,6 @@ impl Session {
             self.state.active_comp = self.state.open_comps.first().copied();
             if let Some(id) = self.state.active_comp {
                 self.recall_selection(id);
-                self.state.current_track = None;
             }
         }
         if let Some(c) = self.state.active_comp.and_then(|cid| p.comp(cid)) {
@@ -235,7 +234,6 @@ impl Session {
             return;
         }
         self.switch_selection(Some(id));
-        self.state.current_track = None;
         // A text-edit session belongs to the comp that owned it. Switching comps ends it; even
         // a same-numbered layer in the new comp must not inherit the old IME composition.
         self.state.text_edit = None;
@@ -244,26 +242,42 @@ impl Session {
     /// Leave no comp active, keeping the one that was active in [`EditorState::comp_selections`].
     pub fn activate_comp_none(&mut self) {
         self.switch_selection(None);
-        self.state.current_track = None;
         self.state.text_edit = None;
     }
 
     /// Make comp `id` the active one while a command runs in it, until [`Session::end_visit`].
     pub(crate) fn visit_comp(&mut self, id: ItemId) {
-        let edited = commands::text_edit::active_editor_snapshot(self);
-        self.state.visits.push(Visit { from: self.state.active_comp, text_edit: self.state.text_edit.take(), edited });
-        self.switch_selection(Some(id));
+        self.state.visits.push(self.state.active_comp);
+        self.go_to(Some(id));
     }
 
-    /// Make the comp active again that was before [`Session::visit_comp`], with its selection, text
-    /// editor and tracker. Nothing to do when the command opened a comp: that one stays active.
+    /// Make the comp active again that was before [`Session::visit_comp`]. Nothing to do when the
+    /// command opened a comp: that one stays active.
     pub(crate) fn end_visit(&mut self) {
-        let Some(visit) = self.state.visits.pop() else { return };
-        self.switch_selection(visit.from);
-        self.state.text_edit = visit.text_edit;
-        // The command can have changed or removed what this comp had selected or was editing.
+        let Some(&from) = self.state.visits.last() else { return };
+        self.go_to(from);
+        self.state.visits.pop();
+    }
+
+    /// Switch to another comp during a visit. Only the comp a person sees has a text editor. It is
+    /// put away while another comp is active, and is there whenever this one is, also for a command
+    /// that comes back to it from a visit.
+    fn go_to(&mut self, comp: Option<ItemId>) {
+        let seen = self.seen_comp();
+        let edited = commands::text_edit::active_editor_snapshot(self);
+        let text_edit = self.state.text_edit.take();
+        if self.state.active_comp == seen {
+            self.state.parked_editor = text_edit.map(|text_edit| ParkedEditor { text_edit, edited });
+        }
+        self.switch_selection(comp);
+        let back = if comp == seen { self.state.parked_editor.take() } else { None };
+        let edited = back.and_then(|editor| {
+            self.state.text_edit = Some(editor.text_edit);
+            editor.edited
+        });
+        // A command can have changed or removed what this comp had selected or was editing.
         self.sanitize_state();
-        commands::text_edit::after_external_change(self, visit.edited.as_ref());
+        commands::text_edit::after_external_change(self, edited.as_ref());
     }
 
     /// Run `f` with comp `id` active: a command that names it, or the result of a job that was
@@ -273,14 +287,23 @@ impl Session {
             return f(self);
         }
         self.visit_comp(id);
-        let r = f(self);
+        // The caller may catch a panic and go on with this session.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.end_visit();
-        r
+        r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// The comp a person sees: the active one, except while a command runs in another.
     pub(crate) fn seen_comp(&self) -> Option<ItemId> {
-        self.state.visits.first().map_or(self.state.active_comp, |v| v.from)
+        self.state.visits.first().copied().unwrap_or(self.state.active_comp)
+    }
+
+    /// The layers selected in `comp`, whether or not it is the active one.
+    pub fn selected_layers_in(&self, comp: ItemId) -> &[LayerId] {
+        if self.state.active_comp == Some(comp) {
+            return &self.state.selected_layers;
+        }
+        self.state.comp_selections.get(&comp).map_or(&[], |sel| &sel.layers)
     }
 
     /// End every visit, for what opens or closes a comp: that starts from the comp a person sees.

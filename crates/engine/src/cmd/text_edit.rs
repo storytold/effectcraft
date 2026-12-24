@@ -353,9 +353,9 @@ fn state_json(s: &Session) -> Value {
     }
 }
 
-/// [`target`] for a command that leaves an editor open, which only the active comp can have.
+/// [`target`] for a command that leaves an editor open, which only the comp a person sees can have.
 fn editor_target(s: &Session, p: &Value, cmd: &str) -> Result<LayerId> {
-    if s.state.visits.is_empty() { target(s, p, cmd) } else { Err(bad(cmd, "`comp` is not the active composition: open it first")) }
+    if s.seen_comp() == s.state.active_comp { target(s, p, cmd) } else { Err(bad(cmd, "`comp` is not the active composition: open it first")) }
 }
 
 /// `text.edit`: start editing a text layer.

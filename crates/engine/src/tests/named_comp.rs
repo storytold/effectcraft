@@ -398,11 +398,12 @@ fn outcome(s: &mut Session, command: &str, params: &Value, other: ItemId) -> Val
     let from = s.state.active_comp;
     s.drain_events();
     let mut reply = s.execute(command, params.clone()).map_err(|e| e.to_string());
-    // How far a job came by now.
+    let mut events = s.drain_events();
+    // How long a job took is in both.
     if let Ok(Value::Object(reply)) = &mut reply {
         reply.remove("progress");
     }
-    let events = s.drain_events();
+    events.retain(|e| params.get("wait").is_none() || !matches!(e, crate::Event::Toast { .. }));
     s.cancel_job("all");
     // Not every command lets go of what it removed when it was selected.
     s.sanitize_state();
@@ -453,6 +454,10 @@ fn every_command_does_in_a_composition_it_names_what_it_does_in_the_active_one()
                 let bare = with.is_empty();
                 for (k, v) in with {
                     params[*k] = v.clone();
+                }
+                // In the background it would depend on the machine how far a job came by now.
+                if accepted.iter().any(|a| a == "wait") {
+                    params["wait"] = json!(true);
                 }
                 let (mut there, mut named) = (copy(&active), copy(&s));
                 let expected = outcome(&mut there, spec.id, &params, other);
@@ -574,6 +579,82 @@ fn only_the_active_composition_has_a_text_editor() {
     assert_eq!(s.state.text_edit, None);
 }
 
+/// `layer` names a layer as `layers` does, also when an effect is selected.
+#[test]
+fn duplicate_takes_the_layer_it_names() {
+    let Fixture { mut s, main, a, .. } = fixture();
+    for named in [json!({"comp": "Main", "layer": "A"}), json!({"comp": "Main", "layers": ["A"]})] {
+        let before = stack(&s, main);
+        s.state
+            .comp_selections
+            .insert(main, CompSelection { layers: vec![a], props: vec![(a, before.iter().find(|(l, _)| *l == a).unwrap().1[0])], ..Default::default() });
+        let made = LayerId(run(&mut s, "edit.duplicate", named)[0].as_u64().unwrap());
+        assert_eq!(stack(&s, main).len(), before.len() + 1);
+        assert_eq!(s.state.comp_selections[&main].layers, [made]);
+    }
+}
+
+/// A step of a batch that runs elsewhere can come back to the composition a person sees. It finds the
+/// text editor there, and leaves it as it would without the batch.
+#[test]
+fn a_step_back_in_the_active_composition_works_in_its_text_editor() {
+    let Fixture { mut s, main, other, .. } = fixture();
+    run(&mut s, "layer.newText", json!({"text": "hello", "name": "T"}));
+    run(&mut s, "text.edit", json!({"layer": "T"}));
+    run(&mut s, "text.setSelection", json!({"start": 1, "end": 4}));
+    let steps = [
+        ("text.insert", json!({"comp": "Other", "text": "!"})),
+        ("text.setSelection", json!({"comp": "Other", "start": 0, "end": 2})),
+        ("text.moveCaret", json!({"comp": "Other", "to": "end"})),
+        ("text.edit", json!({"comp": "Other", "layer": "T", "caret": 1})),
+    ];
+    let mut direct = copy(&s);
+    for (command, params) in &steps {
+        run(&mut direct, command, params.clone());
+        let step = json!({"command": command, "params": params});
+        run(
+            &mut s,
+            "engine.batch",
+            json!({"comp": "Main", "steps": [{"command": "layer.newNull"}, step, {"command": "layer.rename", "params": {"name": "Zed"}}]}),
+        );
+        let state = |s: &Session| {
+            (s.project.comp(other).unwrap().layers.clone(), live(s), s.active_comp_id(), s.state.text_edit.as_ref().map(|e| (e.layer, e.range())))
+        };
+        assert_eq!(state(&s), state(&direct), "{command}");
+        // The next step is in the composition of the batch again.
+        let [made] = s.selected_layers_in(main) else { panic!("{command}") };
+        assert_eq!(s.project.comp(main).unwrap().layer(*made).unwrap().name, "Zed", "{command}");
+    }
+}
+
+/// A tracker stays the current one of its composition, like the rest of what is selected there.
+#[test]
+fn every_composition_keeps_its_current_tracker() {
+    let Fixture { mut s, main, a, other } = fixture();
+    // Of two trackers, the second one: the layer's first is current anyway.
+    let mut second = |comp: &str, layer: &str| {
+        run(&mut s, "track.new", json!({"comp": comp, "layer": layer}));
+        run(&mut s, "track.new", json!({"comp": comp, "layer": layer}))["tracker"].as_u64().unwrap()
+    };
+    let (there, here) = (second("Main", "A"), second("Other", "X"));
+    s.open_comp(main);
+    assert_eq!(s.state.current_track, Some((a, there)));
+    s.open_comp(other);
+    assert_eq!(s.state.current_track.map(|(_, t)| t), Some(here));
+    run(&mut s, "project.delete", json!({"items": [other.0]}));
+    assert_eq!((s.active_comp_id(), s.state.current_track), (Some(main), Some((a, there))));
+}
+
+/// A panic goes on through [`Session::in_comp`] after a person is back where they were.
+#[test]
+fn a_panic_in_another_composition_goes_back_to_the_active_one() {
+    let Fixture { mut s, main, other, .. } = fixture();
+    let selected = live(&s);
+    let r: crate::Result<()> = crate::guard::guarded("a job's result", || s.in_comp(main, |_| panic!("a panic")));
+    assert!(r.is_err());
+    assert_eq!((s.active_comp_id(), live(&s)), (Some(other), selected));
+}
+
 /// The commands a command runs in the compositions it makes select nothing in the active one.
 #[test]
 fn a_command_that_fills_other_compositions_leaves_the_selection() {
@@ -623,6 +704,19 @@ fn a_command_that_names_a_composition_leaves_what_a_person_sees() {
     let added = s.project.comp(main).unwrap().layers.iter().find(|l| l.name == "a.png").unwrap().id;
     assert_eq!(s.state.comp_selections[&main].layers, [added]);
     assert_eq!((s.active_comp_id(), live(&s)), (Some(other), selected));
+
+    // The composition is gone when the files arrive, and a new one has its number.
+    let gone = new_comp(&mut s, "Gone");
+    s.open_comp(other);
+    run(&mut s, "file.import", json!({"comp": "Gone", "paths": ["/drop/b.png"], "addToComp": true, "background": true}));
+    assert!(s.undo());
+    assert_eq!(new_comp(&mut s, "New"), gone);
+    s.open_comp(other);
+    s.wait_jobs();
+    assert!(s.project.items.values().any(|i| i.name == "b.png"));
+    assert_eq!((stack(&s, gone), s.active_comp_id()), (vec![], Some(other)));
+    let result = &s.job_log.last().unwrap().result;
+    assert!(result["errors"].to_string().contains("composition"), "{result}");
 
     run(&mut s, "view.setRegionOfInterest", json!({"rect": [10, 20, 30, 30]}));
     let region = s.state.region_of_interest;

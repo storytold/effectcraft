@@ -61,13 +61,12 @@ impl CompSelection {
     }
 }
 
-/// The comp that was active when a command began to run in another one ([`crate::Session::visit_comp`]),
-/// and its text editor, which only the active comp has.
+/// The text editor of the comp a person sees, put away while a command runs in another one
+/// ([`crate::Session::visit_comp`]).
 #[derive(Clone, Debug)]
-pub(crate) struct Visit {
-    pub(crate) from: Option<ItemId>,
-    pub(crate) text_edit: Option<commands::text_edit::TextEdit>,
-    /// The document the text editor showed, to see whether the command replaced it.
+pub(crate) struct ParkedEditor {
+    pub(crate) text_edit: commands::text_edit::TextEdit,
+    /// The document it showed, to see whether the command replaced it.
     pub(crate) edited: Option<commands::text_edit::EditorSnapshot>,
 }
 
@@ -75,10 +74,13 @@ pub(crate) struct Visit {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditorState {
     pub active_comp: Option<ItemId>,
-    /// The comps to go back to while a command runs in one that is not active, innermost last. It
-    /// is state, so a batch that rolls its steps back is in the comp again that it began in.
+    /// The comps to go back to while a command runs in one that is not active: first the one a
+    /// person sees, innermost last. It is state, so a batch that rolls its steps back is in the comp
+    /// again that it began in.
     #[serde(skip)]
-    pub(crate) visits: Vec<Visit>,
+    pub(crate) visits: Vec<Option<ItemId>>,
+    #[serde(skip)]
+    pub(crate) parked_editor: Option<ParkedEditor>,
     /// Open compositions (viewer/timeline tabs), in tab order.
     pub open_comps: Vec<ItemId>,
     /// Compositions that were active before the current one, most recent first (Shift+Esc).
