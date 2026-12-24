@@ -97,6 +97,32 @@ fn comp_resolution_is_saved_and_old_projects_load_with_auto() {
     assert_eq!(format!("{:?}", a.pixel_form()), format!("{:?}", b.pixel_form()));
 }
 
+/// Footage without a Dolby Vision configuration is saved without the field, so a project saved
+/// before footage recorded one opens and saves again as the same text, and earlier builds read
+/// what this one writes; footage that has one keeps it through the file.
+#[test]
+fn projects_without_dolby_vision_save_as_before_and_footage_with_it_keeps_it() {
+    use crate::dolby_vision::DolbyVisionSummary;
+    use crate::{Footage, FootageKind};
+    let (mut p, _) = project_with_layer();
+    let movie =
+        Footage { path: "/m/clip.mov".into(), kind: FootageKind::Video, width: 64, height: 36, has_video: true, codec: "HEVC".into(), ..Footage::default() };
+    let plain = p.add_item("clip.mov", effectcraft_color::Label::Aqua, None, ItemKind::Footage(movie.clone()));
+    let text = p.to_file_json().unwrap();
+    assert!(!text.contains("dolby_vision"), "{text}");
+    assert_eq!(Project::from_json(&text).unwrap().to_file_json().unwrap(), text);
+
+    let iphone = DolbyVisionSummary::from_record(&[1, 0, 0x10, 0x25, 0x40]);
+    assert!(iphone.is_some());
+    let with = p.add_item("iphone.mov", effectcraft_color::Label::Aqua, None, ItemKind::Footage(Footage { dolby_vision: iphone, ..movie }));
+    let back = Project::from_json(&p.to_file_json().unwrap()).unwrap();
+    let recorded = |id| match &back.item(id).unwrap().kind {
+        ItemKind::Footage(f) => f.dolby_vision,
+        k => panic!("not footage: {k:?}"),
+    };
+    assert_eq!((recorded(plain), recorded(with)), (None, iphone));
+}
+
 #[test]
 fn resolution_factors_and_scales() {
     use crate::Resolution;
@@ -218,7 +244,13 @@ fn saved_files_reopen_in_pretty_and_compact_form() {
 #[test]
 fn project_files_save_again_byte_for_byte() {
     let (p, cid) = project_with_layer();
-    let view = crate::SavedView { active_comp: Some(cid), open_comps: vec![cid], comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into() };
+    let view = crate::SavedView {
+        active_comp: Some(cid),
+        open_comps: vec![cid],
+        comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into(),
+        views3d: [(cid, serde_json::json!({"current": "Custom1", "panes": ["Left"]}))].into(),
+        view_layout: Some(4),
+    };
     for compact in [false, true] {
         let text = p.to_file_json_with_view(&view, compact).unwrap();
         let prefix = if compact { "{\"savedBy\":\"" } else { "{\n  \"savedBy\": \"" };
@@ -232,9 +264,16 @@ fn project_files_save_again_byte_for_byte() {
 #[test]
 fn project_files_remember_the_open_comps() {
     let (p, cid) = project_with_layer();
-    let view = crate::SavedView { active_comp: Some(cid), open_comps: vec![cid], comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into() };
+    let view = crate::SavedView {
+        active_comp: Some(cid),
+        open_comps: vec![cid],
+        comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into(),
+        views3d: [(cid, serde_json::json!({"current": "Custom1", "panes": ["Left"]}))].into(),
+        view_layout: Some(4),
+    };
     let text = p.to_file_json_with_view(&view, false).unwrap();
     assert_eq!(crate::saved_view(&text), view);
+    // Older versions read the project the same way, so they open the file and ignore the view.
     assert_eq!(Project::from_json(&text).unwrap(), p, "the view is not part of the project");
     // Files from before #748 have no view; a garbled one is ignored, not an error.
     assert_eq!(crate::saved_view(&p.to_file_json().unwrap()), crate::SavedView::default());
@@ -366,6 +405,29 @@ fn cineon_settings_convert_log_code_values() {
     let saved = serde_json::to_string(&dpx).unwrap();
     assert_eq!(serde_json::from_str::<Footage>(&saved).unwrap().cineon, on);
     assert_eq!(serde_json::from_value::<Footage>(plain).unwrap().cineon, CineonSettings::default());
+}
+
+/// Tone Map HDR to SDR applies to Rec. 2100 HLG footage only, and not under Preserve RGB. It is
+/// saved only when on, and footage saved without it (every project from before it existed)
+/// reads as off.
+#[test]
+fn tone_map_hdr_is_hlg_only_and_off_in_older_projects() {
+    use crate::{ColorSpace, Footage};
+    let hlg = Footage { path: "/m/clip.mov".into(), color_profile: Some(ColorSpace::Rec2100Hlg), tone_map_hdr: true, ..Default::default() };
+    assert!(hlg.tone_map_hdr_applies());
+    assert!(!Footage { tone_map_hdr: false, ..hlg.clone() }.tone_map_hdr_applies());
+    assert!(!Footage { preserve_rgb: true, ..hlg.clone() }.tone_map_hdr_applies());
+    for other in [None, Some(ColorSpace::Rec2100Pq), Some(ColorSpace::Rec2020), Some(ColorSpace::Srgb)] {
+        assert!(!Footage { color_profile: other, ..hlg.clone() }.tone_map_hdr_applies(), "{other:?}");
+    }
+    let saved = serde_json::to_value(&hlg).unwrap();
+    assert_eq!(saved["tone_map_hdr"], true, "{saved}");
+    assert!(serde_json::from_value::<Footage>(saved.clone()).unwrap().tone_map_hdr_applies());
+    let mut old = saved;
+    old.as_object_mut().unwrap().remove("tone_map_hdr");
+    let old: Footage = serde_json::from_value(old).unwrap();
+    assert!(!old.tone_map_hdr && old.color_profile == Some(ColorSpace::Rec2100Hlg));
+    assert!(serde_json::to_value(&old).unwrap().get("tone_map_hdr").is_none());
 }
 
 /// A Wiggle Paths 100 000 groups deep gets Spatial Phase on a 2 MiB stack.
@@ -765,4 +827,14 @@ fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
         Value::Enum(0),
     );
     assert_eq!(b.keyframe_spans(&a, true, false), None);
+}
+
+#[test]
+fn creation_metadata_stays_out_of_debug_cache_keys() {
+    use crate::PropGroup;
+    let plain = PropGroup::new(1, "contents/star", "Polystar");
+    let mut tagged = plain.clone();
+    tagged.polystar_created_as_star = Some(true);
+    tagged.merge_created_as_add = Some(true);
+    assert_eq!(format!("{plain:?}"), format!("{tagged:?}"));
 }

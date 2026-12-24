@@ -1,5 +1,7 @@
 //! The property tree: groups and properties with stable uids and match ids, addressed by paths.
 
+use std::fmt;
+
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
@@ -254,7 +256,7 @@ impl MaskMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PropGroup {
     pub uid: Uid,
     #[serde(rename = "match")]
@@ -269,8 +271,32 @@ pub struct PropGroup {
     /// `None` is unlabelled. Absent in older projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<effectcraft_color::Label>,
+    /// Original Type for modified-property comparisons. Older Polystars lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polystar_created_as_star: Option<bool>,
+    /// Original Merge Paths Mode for modified-property comparisons. Scripts start in Merge, the Add menu in Add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_created_as_add: Option<bool>,
     #[serde(default)]
     pub children: Vec<Node>,
+}
+
+impl fmt::Debug for PropGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Roto Brush keys in 0.22–0.24 include the Debug text of mask and effect groups.
+        // Keep their original field order. The Polystar and Merge creation metadata is UI-only
+        // and must not affect Debug-based render and disk cache keys.
+        let Self { uid, match_id, name, kind, enabled, label, polystar_created_as_star: _, merge_created_as_add: _, children } = self;
+        f.debug_struct("PropGroup")
+            .field("uid", uid)
+            .field("match_id", match_id)
+            .field("name", name)
+            .field("kind", kind)
+            .field("enabled", enabled)
+            .field("label", label)
+            .field("children", children)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -346,7 +372,46 @@ pub fn parse_path(s: &str) -> Vec<Seg> {
         .collect()
 }
 
+/// The match id an expression's After Effects attribute name stands for (`anchorPoint` is
+/// `anchor`); any other key is itself.
+pub fn expression_alias(key: &str) -> &str {
+    match key {
+        "anchorPoint" => "anchor",
+        "xRotation" => "rotationX",
+        "yRotation" => "rotationY",
+        "zRotation" => "rotation",
+        "pointOfInterest" => "poi",
+        "maskPath" => "path",
+        "maskOpacity" => "opacity",
+        "maskFeather" => "feather",
+        "maskExpansion" => "expansion",
+        "effect" => "effects",
+        "mask" => "masks",
+        "content" => "contents",
+        "strokeWidth" => "width",
+        k => k,
+    }
+}
+
+/// A name with its spaces dropped and lowercased, as an expression's lookup compares them.
+pub fn compact_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+}
+
 impl PropGroup {
+    /// The child an expression's `group("name")` (or `content("name")`) finds by name, before the
+    /// fallbacks only effects have: by match id (an attribute name through
+    /// [`expression_alias`]), else by name with case aside, else with spaces aside too.
+    pub fn expression_child(&self, name: &str) -> Option<&Node> {
+        let m = expression_alias(name);
+        let c = compact_name(name);
+        self.children
+            .iter()
+            .find(|n| n.match_id() == m)
+            .or_else(|| self.children.iter().find(|n| n.name().eq_ignore_ascii_case(name)))
+            .or_else(|| self.children.iter().find(|n| compact_name(n.name()) == c || compact_name(n.match_id()) == c))
+    }
+
     /// An instance in an indexed list (effect, mask, shape item, text animator, tracker): these
     /// can be renamed, removed, duplicated and reordered; fixed groups (Transform…) can't.
     pub fn is_instance(&self) -> bool {
@@ -354,7 +419,17 @@ impl PropGroup {
     }
 
     pub fn new(uid: Uid, match_id: &str, name: &str) -> PropGroup {
-        PropGroup { uid, match_id: match_id.into(), name: name.into(), kind: GroupKind::Plain, enabled: true, label: None, children: vec![] }
+        PropGroup {
+            uid,
+            match_id: match_id.into(),
+            name: name.into(),
+            kind: GroupKind::Plain,
+            enabled: true,
+            label: None,
+            polystar_created_as_star: None,
+            merge_created_as_add: None,
+            children: vec![],
+        }
     }
     pub fn with(mut self, n: impl Into<Node>) -> PropGroup {
         self.children.push(n.into());

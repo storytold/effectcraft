@@ -253,6 +253,10 @@ page!(Video {
     output_during_playback: bool = true,
     mirror_on_monitor: bool = true,
     disable_when_background: bool = false,
+    /// Where the Video Preview window last was: its outer top-left `[x, y]` in points on the
+    /// desktop (negative left of or above the main display), so it reopens on that monitor
+    /// (#3839). Empty: where the system puts a new window.
+    window_position: Vec<f32> = Vec::new(),
 });
 
 page!(ThreeD {

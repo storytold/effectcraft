@@ -37,10 +37,14 @@ impl Session {
             self.layer_cache.clear();
             self.events.push(crate::Event::PurgeCaches);
         }
-        // Fewer undo levels apply right away.
-        let levels = self.prefs.general.undo_levels.max(1) as usize;
-        let current = self.project.clone();
-        self.history.trim(levels, &current);
+        // Fewer undo levels apply right away, except during a batch: its pre-state is the anchor the
+        // batch folds onto, and `close_batch` applies the limit once the batch closes.
+        if self.history.batch_depth == 0 {
+            let levels = self.prefs.general.undo_levels.max(1) as usize;
+            let current = self.project.clone();
+            self.history.trim(levels, &current);
+            self.state.release_views3d(&self.history, &current);
+        }
         // Settings ▸ Roto Brush / Face Tracking: load (or drop) the chosen trained models.
         self.apply_models();
         self.prefs_revision += 1;
@@ -359,6 +363,8 @@ impl Session {
     /// With [`autosave::AutoSaveState::background`] the project is serialised and written on a
     /// background thread (the path is returned at once; [`Session::autosave_wait`] waits).
     /// Auto-saves are compact JSON (opened like any project); File ▸ Save writes pretty JSON.
+    /// A project whose id counter is past [`effectcraft_project::limits::MAX_NEXT_ID`] (which
+    /// loading refuses) is not written: this returns an error and the previous auto-save stays.
     pub fn autosave_now(&mut self) -> Result<String> {
         self.autosave_write(false)?.ok_or_else(|| EngineError::Other("auto-save skipped".into()))
     }
@@ -369,6 +375,9 @@ impl Session {
     fn autosave_write(&mut self, guard_project: bool) -> Result<Option<String>> {
         // One write at a time: the previous one must land before its slot rotates.
         self.autosave_wait()?;
+        // A snapshot File ▸ Open would refuse is no recovery copy: keep the last good one and
+        // record nothing for this revision.
+        self.project.check_next_id_savable().map_err(|e| EngineError::Other(format!("auto-save failed: {e}")))?;
         let root = self.default_autosave_root();
         let prefs = self.autosave_prefs();
         let fail = |e: std::io::Error| EngineError::Other(format!("auto-save failed: {e}"));

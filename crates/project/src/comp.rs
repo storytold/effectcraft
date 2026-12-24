@@ -1,7 +1,48 @@
-use super::item::LayerId;
+use super::item::{ItemId, LayerId};
 use super::layer::{Layer, LayerSource};
 use super::settings::{Marker, yes};
-use super::{Deserialize, FrameRate, Node, PropGroup, Serialize, Tick, essential, styles};
+use super::{Deserialize, FrameRate, Node, Project, PropGroup, Serialize, Tick, essential, styles};
+
+/// The identities of the compositions of one project state.
+///
+/// A composition's id is given out again after an undo, so the id alone can't tell a comp that
+/// undo, redo or a history jump brought back from a new one that took its number. As with
+/// [`essential::InstanceIds`], the table lives in the project value, so every state of the history
+/// has the identities it was made with. It is not saved, and equality ignores it.
+#[derive(Clone, Debug, Default)]
+pub struct CompIds(std::collections::BTreeMap<ItemId, u64>);
+
+impl PartialEq for CompIds {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl CompIds {
+    /// A number no composition has had in this process.
+    fn mint() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The identity of the composition with the id `comp` in this state.
+    pub fn get(&self, comp: ItemId) -> Option<u64> {
+        self.0.get(&comp).copied()
+    }
+}
+
+/// Give each composition of `project` its identity: one that `before` (the state `project` was
+/// made from) has keeps the identity it had there, any other gets a new one.
+pub fn assign_comp_ids(before: Option<&Project>, project: &mut Project) {
+    let ids = project
+        .comps()
+        .map(|(id, _)| {
+            let kept = before.filter(|b| b.comp(*id).is_some()).and_then(|b| b.comp_ids.get(*id));
+            (*id, kept.unwrap_or_else(CompIds::mint))
+        })
+        .collect();
+    project.comp_ids = CompIds(ids);
+}
 
 /// 3D renderer of a composition.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +294,13 @@ impl Comp {
 
     pub fn frame_duration(&self) -> Tick {
         self.frame_rate.frame_duration()
+    }
+
+    /// When the composition's last frame starts: the last frame that starts before its end, so a
+    /// final partial frame (a duration off the frame grid, after a frame-rate change or of
+    /// footage) is one; on the grid it is `duration - frame_duration`.
+    pub fn last_frame_time(&self) -> Tick {
+        self.frame_rate.snap(self.duration - Tick(1)).max(Tick::ZERO)
     }
 
     /// Any 3D layer present (camera/lights or a 3D switch).

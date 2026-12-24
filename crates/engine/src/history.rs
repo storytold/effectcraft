@@ -36,6 +36,11 @@ pub struct History {
     pub merge_key: Option<String>,
     /// Alternative futures kept when a new step was made after undoing.
     pub branches: Vec<Branch>,
+    /// Open `engine.batch` calls. While a batch runs its steps record without trimming: the
+    /// state before the batch is the anchor the batch folds its steps onto, and the undo limit
+    /// must not trim it away first (a batch larger than the limit would otherwise stay separate
+    /// steps). The batch trims once, when it closes.
+    pub batch_depth: u32,
     /// Id of the current state, which the history does not store (it is the session's project).
     /// It becomes the id of the step the current state turns into, and the state moved to takes
     /// its own id from here. A fresh history starts with id 0, which no other state ever gets.
@@ -327,7 +332,11 @@ impl History {
         self.abandon_redo(&before);
         self.undo.push((label.to_string(), before.clone()));
         self.merge_key = None;
-        self.trim(levels, &before);
+        // An open batch keeps every step it records: its pre-state is the fold anchor, and
+        // trimming here could drop it before the batch closes (see `batch_depth`).
+        if self.batch_depth == 0 {
+            self.trim(levels, &before);
+        }
     }
 
     /// Record a step made from `current`, the session's project, which the caller keeps editing in
@@ -398,9 +407,10 @@ impl History {
     }
 
     /// Drop every state but the current one (Edit ▸ Purge ▸ Undo). The current state keeps its id,
-    /// and no id handed out so far is ever handed out again.
+    /// and no id handed out so far is ever handed out again. An open `engine.batch` stays open
+    /// (`batch_depth` is kept): clearing must not silently end the batch's transaction.
     pub fn clear(&mut self) {
-        *self = History { current_id: self.current_id, ids: self.ids.clone(), ..History::default() };
+        *self = History { current_id: self.current_id, batch_depth: self.batch_depth, ids: self.ids.clone(), ..History::default() };
     }
 
     /// Start over for another project (New / Open Project): [`History::clear`], and the project
@@ -456,8 +466,10 @@ impl Session {
             let Some(parent) = a.parent.get(common).copied().flatten() else { break };
             common = parent;
         }
+        // The same goes for the layer ids of cameras picked in a 3D View menu.
         if let Some(project) = a.state.get(common) {
-            self.retain_mask_reveals_in(project);
+            self.retain_mask_targets_in(project);
+            self.retain_camera_picks_in(project);
         }
         // Continue past the target: the working line where it runs on, else each branch's own
         // continuation (its first child).

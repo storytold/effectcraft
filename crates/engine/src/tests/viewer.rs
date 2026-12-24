@@ -899,6 +899,20 @@ fn vertex_add_delete_convert_on_shape_paths_and_masks_undo() {
 }
 
 #[test]
+fn delete_vertices_with_an_explicit_point_needs_no_selection() {
+    let mut s = comp_640x360();
+    let sol = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let m =
+        s.execute("mask.new", json!({"layer": sol, "vertices": [[0, 0], [100, 0], [100, 100], [0, 100]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    let vertices = |s: &Session| layer(s, sol).masks().unwrap().find_group(m).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone();
+    s.execute("mask.deleteVertices", json!({"vertices": [{"layer": sol, "mask": m, "index": 1}]})).unwrap();
+    assert_eq!(vertices(&s).len(), 3);
+    s.execute("mask.moveVertices", json!({"vertices": [{"layer": sol, "mask": m, "index": 0}], "delta": [5, 5]})).unwrap();
+    assert_ne!(vertices(&s)[0], [0.0, 0.0]);
+}
+
+#[test]
 fn split_segment_keeps_curve_shape() {
     use effectcraft_keyframe::ShapePath;
     let mut sp = ShapePath {

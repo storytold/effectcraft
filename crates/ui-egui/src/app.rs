@@ -87,6 +87,8 @@ impl EffectcraftApp {
             control_budget: CONTROL_BUDGET,
             synthetic: vec![],
             forwarded: ForwardedInput::default(),
+            clipboard_copy_frame: None,
+            pending_svg_paste: None,
             input_waiters: vec![],
             job_waiters: vec![],
             script_waiters: vec![],
@@ -101,6 +103,7 @@ impl EffectcraftApp {
             viewer_native: None,
             video_native: None,
             viewer_shown: None,
+            viewer_shown_render_time: None,
             crypto_probe_busy: Default::default(),
             viewer_image: None,
             viewer_f16: None,
@@ -130,6 +133,7 @@ impl EffectcraftApp {
             file_dialogs: FileDialogsUp::default(),
             command_inbox: None,
             pointer_comp: None,
+            text_hover: Default::default(),
             dialog_state: Default::default(),
             integrated_titlebar: false,
             audio: None,
@@ -190,6 +194,8 @@ impl EffectcraftApp {
 
 impl eframe::App for EffectcraftApp {
     fn on_exit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.discard_timeline_exports();
         // The frame workers must be off the GPU before `main` returns (see `Frames::shutdown`).
         #[cfg(not(target_arch = "wasm32"))]
         while !self.frames.shutdown(std::time::Duration::from_secs(5)) {
@@ -205,8 +211,8 @@ impl eframe::App for EffectcraftApp {
 
     /// Hand the runtime this frame's root values (`before_input`), then feed pending synthetic input into `raw_input`
     /// only once fonts are ready (so a non-drawing pass never consumes
-    /// a batch), then prepare pointer wrapping; ending a numeric scrub clears the history merge key so the next edit
-    /// starts a new undo step.
+    /// a batch), then prepare pointer wrapping; ending a numeric scrub or committing a typed value clears the history
+    /// merge key so the next edit starts a new undo step.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.before_input(ctx);
         raw_input.events.append(&mut self.forwarded.events);
