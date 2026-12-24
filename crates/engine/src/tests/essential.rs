@@ -648,6 +648,57 @@ fn media_replacement_swaps_footage_per_instance() {
     assert!(center(&s, main)[0] > 0.99);
 }
 
+/// `item` is for Media Replacement controls: on any other control it is refused, also beside a
+/// `value`, and the instance keeps its values.
+#[test]
+fn an_item_is_refused_for_a_control_that_is_not_media() {
+    let (mut s, card, _, ids) = card();
+    let photo = s.execute("file.importPlaceholder", json!({})).unwrap()["item"].clone();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": card.0})).unwrap()["layer"].as_u64().unwrap();
+    let before = s.execute("essential.instance", json!({"layer": inst})).unwrap();
+    for (control, value) in [("color", json!("#00ff00")), ("opacity", json!(50)), ("title", json!("Anna Smith"))] {
+        for value in [Value::Null, value] {
+            let r = s.execute("essential.set", json!({"layer": inst, "control": ids[control], "item": photo, "value": value}));
+            assert!(r.is_err(), "{control} {value}: {r:?}");
+            assert_eq!(s.execute("essential.instance", json!({"layer": inst})).unwrap(), before, "{control} {value}");
+        }
+    }
+}
+
+/// A Media Replacement control takes footage with a picture and nothing else, whether it is given
+/// as `item` or as the `value` that `essential.instance` answers for it.
+#[test]
+fn a_media_control_takes_only_footage_with_a_picture() {
+    let mut s = Session::default();
+    let foot = |s: &mut Session| s.execute("file.importPlaceholder", json!({})).unwrap()["item"].clone();
+    let (default, replacement) = (foot(&mut s), foot(&mut s));
+    s.execute("comp.new", json!({"name": "Slot", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let slot = s.active_comp_id().unwrap();
+    let clip = s.execute("layer.addItem", json!({"item": default})).unwrap()["layer"].as_u64().unwrap();
+    let media = s.execute("essential.addMedia", json!({"layer": clip})).unwrap()["control"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": slot.0})).unwrap()["layer"].as_u64().unwrap();
+    let shown = |s: &mut Session| s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"][0].clone();
+    let before = shown(&mut s);
+    for key in ["item", "value"] {
+        // An id no item has, a composition, and what other controls take.
+        for wrong in [json!(9999), json!(slot.0), json!("Anna Smith"), json!([1, 0, 0, 1])] {
+            let r = s.execute("essential.set", json!({"layer": inst, "control": media, key: wrong}));
+            assert!(r.is_err(), "{key} {wrong}: {r:?}");
+            assert_eq!(shown(&mut s), before, "{key} {wrong}");
+        }
+        s.execute("essential.set", json!({"layer": inst, "control": media, key: replacement})).unwrap();
+        let replaced = shown(&mut s);
+        assert_eq!((replaced["value"].as_f64(), &replaced["overridden"]), (replacement.as_f64(), &json!(true)), "{key}");
+        // What the instance answers can be given back.
+        s.execute("essential.set", json!({"layer": inst, "control": media, "value": replaced["value"]})).unwrap();
+        assert_eq!(shown(&mut s), replaced, "{key}");
+        s.execute("essential.revert", json!({"layer": inst})).unwrap();
+        assert_eq!(shown(&mut s), before, "{key}: reverted");
+    }
+}
+
 /// #4129: media only an instance's override names is in use, so cleaning the project keeps it.
 #[test]
 fn cleaning_the_project_keeps_replacement_media() {
