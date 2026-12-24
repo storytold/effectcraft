@@ -127,6 +127,8 @@ struct Scene {
     extent: [u32; 2],
     session: Session,
     desktop: bool,
+    /// One warning per source, however many frames fall back to a live matte.
+    object_matte_warning: std::sync::Once,
 }
 
 impl Scene {
@@ -154,7 +156,7 @@ impl Scene {
             Some(path) => desktop::load(project, &[id], path)?,
             None => media::load(project, id, root).map_err(|e| e.to_string())?,
         };
-        Ok(Self { id, extent, session, desktop: desktop.is_some() })
+        Ok(Self { id, extent, session, desktop: desktop.is_some(), object_matte_warning: std::sync::Once::new() })
     }
 
     fn validate(project: &Project, ids: &[ItemId], limits: &wgpu::Limits, desktop: bool) -> Result<(), String> {
@@ -447,7 +449,7 @@ impl Composition {
             self.scene = next;
             self.revision = revision;
         }
-        let Scene { session, id, extent, .. } = &self.scene;
+        let Scene { session, id, extent, object_matte_warning, .. } = &self.scene;
         if !session.project.comp(*id).is_some_and(|c| c.covers(t)) {
             return Err("outside linked composition duration".into());
         }
@@ -457,6 +459,7 @@ impl Composition {
         renderer.footage = &footage;
         renderer.plugin_error = Some(&footage.error);
         renderer.vector_failure = Some(&footage.error);
+        renderer.object_matte_warning = Some(object_matte_warning);
         renderer.accel = Some(&self.gpu);
         let before = self.gpu.context().transfer_stats();
         let size = self.gpu.render_finished_into(&renderer, *id, t, out);

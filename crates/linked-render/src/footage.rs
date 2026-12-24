@@ -183,13 +183,14 @@ impl Footage {
     /// Render at composition-local time. Returns full-size tightly packed,
     /// premultiplied linear sRGB RGBA, matching the shared GPU buffer.
     pub fn render_cpu(&mut self, time: Tick) -> Result<Vec<f32>, String> {
-        let Scene { session, id, extent, .. } = &self.scene;
+        let Scene { session, id, extent, object_matte_warning, .. } = &self.scene;
         if !session.project.comp(*id).is_some_and(|c| c.covers(time)) {
             return Err("outside linked composition duration".into());
         }
         let footage = super::media::Checked::new(session.footage.as_ref());
         let mut renderer = session.renderer(RenderOpts::default());
         renderer.footage = &footage;
+        renderer.object_matte_warning = Some(object_matte_warning);
         renderer.plugin_error = Some(&footage.error);
         renderer.vector_failure = Some(&footage.error);
         let mut frame = renderer.comp_frame_cpu(*id, time);
