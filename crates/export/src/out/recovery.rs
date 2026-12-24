@@ -131,6 +131,10 @@ impl Journal {
     }
 }
 
+fn may_write(allows_write: Option<AllowsWrite<'_>>, folder: &Path) -> bool {
+    allows_write.is_none_or(|allowed| allowed(folder))
+}
+
 /// The folder that all frames of `output` are in. If the frame number is in the name of a folder,
 /// that is the one around the numbered folders.
 fn unnumbered(output: &str) -> PathBuf {
@@ -148,7 +152,7 @@ fn places(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<Ve
         // require write access above the output folder.
         let folder = fs::canonicalize(folder)?;
         let device = folder.metadata()?.dev();
-        let above = folder.parent().filter(|above| allows_write.is_none_or(|allowed| allowed(above)) && above.metadata().is_ok_and(|m| m.dev() == device));
+        let above = folder.parent().filter(|above| may_write(allows_write, above) && above.metadata().is_ok_and(|m| m.dev() == device));
         Ok(above.map(Path::to_owned).into_iter().chain([folder.clone()]).collect())
     }
     #[cfg(not(unix))]
@@ -184,11 +188,11 @@ pub(super) fn settle_locking(
     try_lock: impl Fn(&File) -> Result<(), fs::TryLockError>,
 ) -> io::Result<()> {
     let head = head(output);
-    let mut folders = vec![parent(Path::new(output)).to_owned(), unnumbered(output)];
+    // The job writes in the folder of its output in any case.
+    let mut folders = vec![parent(Path::new(output)).to_owned()];
+    folders.extend([unnumbered(output)].into_iter().chain(overflow.iter().map(PathBuf::from)).filter(|folder| may_write(allows_write, folder)));
     folders.dedup();
-    folders.extend(overflow.iter().map(PathBuf::from));
-    let places = folders.iter().filter_map(|folder| places(folder, allows_write).ok()).flatten();
-    for place in places.filter(|place| allows_write.is_none_or(|allowed| allowed(place))) {
+    for place in folders.iter().filter_map(|folder| places(folder, allows_write).ok()).flatten() {
         // (none is made in a folder that does not exist or cannot be listed)
         for entry in fs::read_dir(&place).into_iter().flatten().flatten() {
             if !entry.file_name().to_str().is_some_and(|name| name.starts_with(PREFIX) && name.ends_with(LIST)) {
@@ -490,6 +494,22 @@ mod tests {
         fs::create_dir_all(parent(Path::new(&frame))).unwrap();
         killed(with_original(&output, &frame, None));
         assert!(settle(&output, &[], None).unwrap_err().to_string().contains(&full_path(&frame)));
+        // A movie's name is no template, and the folder around `take #7` is not its own.
+        let movie = out.join("take #7").join("a.mov").to_str().unwrap().to_owned();
+        fs::create_dir(parent(Path::new(&movie))).unwrap();
+        killed(with_original(&movie, out.join("a.mov").to_str().unwrap(), Some(&|_| false)));
+        settle(&movie, &[], Some(&|folder| folder.ends_with("take #7"))).unwrap();
+        settle(&movie, &[], None).unwrap_err();
+    }
+
+    #[test]
+    fn the_output_folder_is_looked_in_even_if_no_other_folder_may_be() {
+        let (_dir, out, _) = folder();
+        let output = out.join("a.mov").to_str().unwrap().to_owned();
+        // As for an agent whose project was opened with other write roots.
+        let nowhere: AllowsWrite<'_> = &|_| false;
+        killed(with_original(&output, &output, Some(nowhere)));
+        settle(&output, &[], Some(nowhere)).unwrap_err();
     }
 
     #[test]
