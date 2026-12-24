@@ -2023,7 +2023,7 @@ fn precomp_dependencies_hash_nested_sources_and_evaluated_animation() {
 }
 
 /// A layer's key leaves out the values of what is switched off, so a frame at another time takes the
-/// same buffer. Only a mask that is off keeps them: text can run along its path.
+/// same buffer. Only a mask that is off on a text layer keeps them: the text can run along its path.
 #[test]
 fn values_of_what_is_switched_off_stay_out_of_a_layer_key() {
     let (mut p, cid, comp) = setup();
@@ -2057,7 +2057,8 @@ fn values_of_what_is_switched_off_stay_out_of_a_layer_key() {
     }
     dot.switches.effects = false;
     assert!(!key_changes(&mut dot, "effects", &blur, true), "the layer's effects are off");
-    assert!(key_changes(&mut dot, "masks", &mask, false), "a mask that is off");
+    assert!(!key_changes(&mut dot, "masks", &mask, false), "a mask that is off");
+    assert!(key_changes(&mut text, "masks", &mask, false), "a mask that is off, on text");
 }
 
 /// #352: a shape layer's bounds (snapping, Align) are its visual edges: a 100×100 rectangle is

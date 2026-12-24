@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
-use effectcraft_project::{FootageKind, GroupKind, ItemKind, Layer, LayerSource, Node, PropGroup};
+use effectcraft_project::{FootageKind, GroupKind, ItemKind, Layer, LayerSource, Node, PropGroup, styles};
 
 use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_disk_key};
 use crate::eval::EvalCtx;
@@ -779,6 +779,7 @@ fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
     if !reaches_picture(layer, g) {
         return;
     }
+    let style_list = g.match_id == styles::GROUP;
     for c in &g.children {
         match c {
             Node::Prop(p) => {
@@ -787,19 +788,23 @@ fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
                     hash_debug(h, &ctx.value(layer, p));
                 }
             }
+            // A layer style that is off draws nothing; Blending Options are always read.
+            Node::Group(sub) if style_list && !sub.enabled && sub.match_id != styles::BLENDING => {}
             Node::Group(sub) => hash_values(h, ctx, layer, sub),
         }
     }
 }
 
-/// Whether values in `g` can change what `layer` draws. Those of an effect, shape, text animator
-/// or selector that is off can't, and evaluating them isn't free of consequence: an expression
-/// there may sample a movie, and a strict render fails for one it can't read. A mask that is off
-/// can: text runs along its path all the same.
+/// Whether values in `g` can change what `layer` draws. Those of an effect, shape, text animator,
+/// selector, paint stroke or puppet pin that is off can't, and evaluating them isn't free of
+/// consequence: an expression there may sample a movie, and a strict render fails for one it can't
+/// read. Two exceptions, both on text: it runs along a mask that is off all the same, and an
+/// Expression Selector may read any value for characters whose amount isn't in the key.
 fn reaches_picture(layer: &Layer, g: &PropGroup) -> bool {
     match g.kind {
-        GroupKind::Effect { .. } => g.enabled && layer.switches.effects,
-        GroupKind::Indexed => g.enabled,
+        GroupKind::Mask { .. } => g.enabled || matches!(layer.source, LayerSource::Text),
+        GroupKind::Effect { .. } => (g.enabled && layer.switches.effects) || per_character_expressions(layer),
+        GroupKind::Indexed => g.enabled || per_character_expressions(layer),
         _ => true,
     }
 }
@@ -1007,7 +1012,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     for c in &layer.props.children {
         // Transform is applied later; Layer Styles are keyed separately (see [`styles_key`]).
         if let Node::Group(g) = c
-            && (g.match_id == "transform" || g.match_id == effectcraft_project::styles::GROUP)
+            && (g.match_id == "transform" || g.match_id == styles::GROUP)
         {
             continue;
         }
