@@ -1,11 +1,13 @@
 use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
 
-/// `t` as a current time of `comp`: a frame within its duration. The last frame is the last one
-/// that starts before the end, so a final partial frame (a duration off the frame grid after a
-/// frame-rate change) stays reachable; on the grid it is `duration - frame_duration`.
+/// `t` as a current time of `comp`: a frame within its duration, up to its last
+/// ([`Comp::last_frame_time`]), so a final partial frame stays reachable.
 fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
-    let last = comp.frame_rate.snap(comp.duration - Tick(1)).max(Tick::ZERO);
-    comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
+    comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(comp.last_frame_time())
+}
+
+fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: crate::Uid) -> bool {
+    project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| g.uid == mask))
 }
 
 impl Session {
@@ -26,22 +28,49 @@ impl Session {
     /// unverified document replacement, so it never inherits an old composition.
     pub fn sanitize_after_replacement(&mut self, before: Option<&commands::text_edit::EditorSnapshot>) {
         let project = self.project.clone();
-        self.retain_mask_reveals_in(&project);
+        self.retain_mask_targets_in(&project);
+        self.retain_camera_picks_in(&project);
         self.sanitize_state();
         commands::text_edit::after_replacement(self, before);
     }
 
+    /// Let go of cameras picked in a 3D View menu that the restored state lacks: undo can rewind
+    /// the layer id allocator, and a camera created next with the same id is not the one picked.
+    /// The same goes for the camera a locked viewer keeps; the viewer itself stays.
+    pub(crate) fn retain_camera_picks_in(&mut self, project: &crate::Project) {
+        let is_camera = |comp: ItemId, id: &LayerId| project.comp(comp).and_then(|c| c.layer(*id)).is_some_and(|l| l.is_camera());
+        for (cid, views) in &mut self.state.views3d {
+            views.cameras.retain(|pos, id| *pos < 4 && is_camera(*cid, id));
+        }
+        if let Some(lv) = self.state.locked_viewer.as_mut()
+            && lv.camera.is_some_and(|id| !is_camera(lv.comp, &id))
+        {
+            lv.camera = None;
+        }
+    }
+
+    pub fn track_mask_target(&mut self, comp: ItemId, layer: LayerId, mask: crate::Uid) -> std::sync::Arc<crate::MaskTarget> {
+        let target = std::sync::Arc::new(crate::MaskTarget { comp, layer, mask });
+        self.mask_target = std::sync::Arc::downgrade(&target);
+        target
+    }
+
+    pub fn tracks_mask(&self, target: &std::sync::Arc<crate::MaskTarget>) -> bool {
+        self.mask_target.ptr_eq(&std::sync::Arc::downgrade(target)) && mask_exists(&self.project, target.comp, target.layer, target.mask)
+    }
+
     /// Drop reveals for removed masks before the restored allocator can reuse their IDs.
-    pub(crate) fn retain_mask_reveals_in(&mut self, project: &crate::Project) {
+    pub(crate) fn retain_mask_targets_in(&mut self, project: &crate::Project) {
+        if self.mask_target.upgrade().is_some_and(|t| !mask_exists(project, t.comp, t.layer, t.mask)) {
+            self.mask_target = Default::default();
+        }
         self.events.retain(|event| {
             let Event::Frontend { command, params } = event else { return true };
             if command != "timeline.revealMask" {
                 return true;
             }
-            let comp = params.get("comp").and_then(Value::as_u64).map(ItemId).and_then(|id| project.comp(id));
-            let layer = params.get("layer").and_then(Value::as_u64).map(LayerId).and_then(|id| comp.and_then(|c| c.layer(id)));
-            let mask = params.get("mask").and_then(Value::as_u64);
-            layer.and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| Some(g.uid) == mask))
+            let id = |k: &str| params.get(k).and_then(Value::as_u64);
+            matches!((id("comp"), id("layer"), id("mask")), (Some(c), Some(l), Some(m)) if mask_exists(project, ItemId(c), LayerId(l), m))
         });
     }
 
@@ -49,9 +78,12 @@ impl Session {
     /// counts only inside the comp that owns it, so the active comp never sees another comp's layers.
     /// Validate property UIDs too: undo can remove a control and rewind the allocator, so keeping
     /// its selection could silently select a different property when the UID is reused. Group
-    /// selections remain valid even though groups are not leaf properties.
+    /// selections remain valid even though groups are not leaf properties. The 3D views of a comp
+    /// that is gone stay, for the undo, redo or history jump that brings it back, also while
+    /// another comp has its id (`EditorState::bind_views3d`).
     pub fn sanitize_state(&mut self) {
         let p = self.project.clone();
+        self.state.bind_views3d(&p);
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
         self.state.comp_selections.retain(|cid, sel| {
             let Some(c) = p.comp(*cid) else { return false };
@@ -85,6 +117,17 @@ impl Session {
         }
         self.state.project_selection.retain(|i| p.item(*i).is_some());
         commands::text_edit::sanitize(self);
+    }
+
+    /// Put back editor state kept apart from its project (the web app's last-session snapshot
+    /// stores the two separately), over the project this session holds. The comp identities that
+    /// tell a reused id from a comp that returns are not kept with it, and the history that could
+    /// bring back a comp that is gone is not either, so the 3D views of ids that name no comp are
+    /// dropped: a comp made later with such an id starts at the default views.
+    pub fn restore_editor_state(&mut self, mut state: crate::EditorState) {
+        state.views3d.retain(|id, _| self.project.comp(*id).is_some());
+        self.state = state;
+        self.state.bind_views3d(&self.project);
     }
 
     pub fn active_comp(&self) -> Option<&Comp> {
@@ -261,18 +304,73 @@ impl Session {
         self.events.push(Event::OpenComp(id));
     }
 
-    /// The open compositions and their current times, as a project file records them
-    /// ([`effectcraft_project::SavedView`]).
+    /// The open compositions, their current times and their 3D views, as a project file records
+    /// them ([`effectcraft_project::SavedView`]).
     pub fn saved_view(&self) -> effectcraft_project::SavedView {
         let comp_times = self.state.times.iter().filter(|(id, _)| self.project.comp(**id).is_some()).map(|(id, t)| (*id, *t)).collect();
-        effectcraft_project::SavedView { active_comp: self.state.active_comp, open_comps: self.state.open_comps.clone(), comp_times }
+        // Each comp's 3D views (the view of every view of the layout, the moved view cameras).
+        // Comps still at the default views are left out, and so is a comp whose views would not
+        // read back (a view camera holding a number JSON can't store).
+        let views3d = self
+            .state
+            .views3d
+            .iter()
+            .filter(|(id, v)| self.project.comp(**id).is_some() && **v != effectcraft_render::three_d::Views3D::default())
+            .filter_map(|(id, v)| {
+                let value = serde_json::to_value(v).ok()?;
+                serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone()).ok().filter(|back| back == v)?;
+                Some((*id, value))
+            })
+            .collect();
+        effectcraft_project::SavedView {
+            active_comp: self.state.active_comp,
+            open_comps: self.state.open_comps.clone(),
+            comp_times,
+            views3d,
+            view_layout: Some(self.state.view_layout).filter(|n| matches!(n, 2 | 4)),
+        }
     }
 
     /// Reopen the compositions a project file was saved with (#748), each at its saved current
-    /// time (#1714). Ids that no longer name a comp are skipped; with none left the project stays
-    /// on the comp [`Session::replace_project`] opened (its first), as files from before the view
-    /// was saved do.
-    pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) {
+    /// time (#1714) and with its saved 3D views and view layout. Ids that no longer name a comp
+    /// are skipped, and so are 3D views that don't read. A view camera with a coordinate
+    /// past 1e10, a perspective zoom past 1e6 or an orthographic scale past 3e4 is brought to the limit
+    /// ([`effectcraft_render::three_d::ViewCam::limited`], which the commands that write view
+    /// cameras apply too, so a session's cameras come back as they were saved), as values past
+    /// the limits are corrected on opening (#788). One that can't be drawn at all (a zoom of 0 or
+    /// less, a number that isn't finite) is dropped, so that view opens at its default camera.
+    /// A list of extra panes is cut to the ones a session can set (`Views3D::DEFAULT_PANES`). With no comp left the project
+    /// stays on the comp [`Session::replace_project`] opened (its first), as files from before the
+    /// view was saved do. Returns what it corrected or dropped among the view cameras, one line
+    /// each, for `file.open` to list with the other corrections (`repaired`).
+    pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) -> Vec<String> {
+        use effectcraft_render::three_d::Views3D;
+        let mut corrected = Vec::new();
+        for (id, value) in &view.views3d {
+            if self.project.comp(*id).is_some()
+                && let Ok(mut views) = serde_json::from_value::<Views3D>(value.clone())
+            {
+                let name = self.project.item(*id).map(|item| item.name.clone()).unwrap_or_default();
+                views.panes.truncate(Views3D::DEFAULT_PANES.len());
+                views.cams.retain(|v, cam| match cam.limited() {
+                    Some(limited) => {
+                        if limited != *cam {
+                            corrected.push(format!("{name}: the camera of 3D view {} was brought within the limits of a view camera", v.label()));
+                            *cam = limited;
+                        }
+                        true
+                    }
+                    None => {
+                        corrected.push(format!("{name}: the camera of 3D view {} can't be drawn, so that view opens at its default camera", v.label()));
+                        false
+                    }
+                });
+                self.state.views3d.insert(*id, views);
+            }
+        }
+        if let Some(n) = view.view_layout {
+            self.state.view_layout = n;
+        }
         for (id, t) in &view.comp_times {
             if let Some(comp) = self.project.comp(*id) {
                 let t = comp_frame_at(comp, *t);
@@ -285,18 +383,65 @@ impl Session {
                 open.push(id);
             }
         }
-        let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) else { return };
+        let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) else { return corrected };
         self.state.open_comps = open;
         self.open_comp(active);
+        corrected
     }
 
-    /// The 3D view camera of a comp's viewer (None = the active camera).
+    /// The 3D view camera of a comp's viewer (None = the active camera). A picked camera layer is
+    /// evaluated at the comp's playhead time.
     pub fn view_camera(&self, comp: ItemId) -> Option<effectcraft_render::three_d::CameraState> {
         let c = self.project.comp(comp)?;
         if !c.has_3d() {
             return None;
         }
+        let views = self.state.views3d.get(&comp)?;
+        let t = self.time_of(comp);
+        // A camera layer picked by name looks through that layer; the active camera needs no override.
+        if let Some(layer) = views.through_camera(c, t, views.active()).filter(|l| c.active_camera(t).map(|a| a.id) != Some(l.id)) {
+            let ctx = effectcraft_render::EvalCtx {
+                project: &self.project,
+                comp_id: comp,
+                comp: c,
+                time: t,
+                expr: self.expr.as_deref(),
+                footage: None,
+                property_overrides: &[],
+                media_overrides: &[],
+                reads: None,
+            };
+            return Some(effectcraft_render::three_d::camera::layer_camera(&ctx, layer));
+        }
+        views.override_camera(c.width as f64, c.height as f64)
+    }
+
+    /// The 3D view override of a comp's viewer that does not depend on time: a custom view's
+    /// camera (None = the comp's own camera, or a picked camera layer: see
+    /// [`Session::view_camera_layer`]).
+    pub fn view_override(&self, comp: ItemId) -> Option<effectcraft_render::three_d::CameraState> {
+        let c = self.project.comp(comp)?;
+        if !c.has_3d() {
+            return None;
+        }
         self.state.views3d.get(&comp)?.override_camera(c.width as f64, c.height as f64)
+    }
+
+    /// The camera layer the main view of a comp's viewer looks through when it was picked by name
+    /// in the 3D View menu. It is evaluated at each frame's own time by the renderer
+    /// ([`effectcraft_render::RenderOpts::camera`]), so frames of other times use the camera as
+    /// it is then.
+    pub fn view_camera_layer(&self, comp: ItemId) -> Option<effectcraft_project::LayerId> {
+        let c = self.project.comp(comp)?;
+        if !c.has_3d() {
+            return None;
+        }
+        let views = self.state.views3d.get(&comp)?;
+        let active = views.active();
+        if views.view_at(active) != effectcraft_render::three_d::View3D::ActiveCamera {
+            return None;
+        }
+        views.picked_camera(c, active).map(|l| l.id)
     }
 
     /// Resolve a comp reference (item id number or name; `None`/null = the active comp).

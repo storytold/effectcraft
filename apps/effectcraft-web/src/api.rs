@@ -142,10 +142,11 @@ pub async fn list_stored() -> JsValue {
     to_js(&v)
 }
 
-/// Remove a stored file (media, project, auto-save). Resolves with whether it existed.
+/// Remove a stored file (media, project, auto-save), forgetting its accepted revision with
+/// it so a later job is not sent retained bytes. Resolves with whether it existed.
 #[wasm_bindgen(js_name = removeStored)]
 pub fn remove_stored(path: String) -> bool {
-    crate::files::STORE.remove_file(&path)
+    crate::files::remove_stored(&path)
 }
 
 /// Resolves once every change is written to browser storage; rejects when a write failed (it is

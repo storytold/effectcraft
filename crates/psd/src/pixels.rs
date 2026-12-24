@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::counters;
+use super::descriptor::desc_err;
 use super::limits::{Budget, DECODE_BUDGET, Error, Result, decode_pixels, finite_sample, release_bytes, too_large};
 use super::model::{ColorMode, Layer, Pixels, Rect};
 use super::{Psd, Reader};
@@ -35,7 +36,7 @@ impl Psd {
         let size = rowb.checked_mul(h).ok_or_else(|| too_large(w, h))?;
         let mut stream = self.open_planes(comp, r, 1, 1, (w, h), budget)?;
         Ok(match &mut stream {
-            PlaneStream::Raw { .. } => Cow::Borrowed(stream.next_raw_plane(size).map_err(compression_err)?),
+            PlaneStream::Raw { .. } => Cow::Borrowed(stream.next_raw_plane(size).map_err(desc_err)?),
             PlaneStream::Rle { .. } => Cow::Owned(Self::unpack_plane(&mut stream, 0, rowb, h, budget)?),
             PlaneStream::Zip { data } => {
                 // Single-channel recovery: zero-pad short ZIP streams before un-predicting.
@@ -64,7 +65,7 @@ impl Psd {
             zip_limit,
             |bytes| budget.charge(bytes as u64).map_err(|e| craft_psd::PsdError::Unsupported(e.to_string())),
         )
-        .map_err(compression_err)
+        .map_err(desc_err)
     }
 
     /// The raw bytes (`row_bytes(w)` × `h`, ZIP prediction undone) of plane `c`: raw and RLE
@@ -83,7 +84,7 @@ impl Psd {
         let rowb = self.row_bytes(w);
         let size = rowb.checked_mul(h).ok_or_else(|| too_large(w, h))?;
         Ok(match planes {
-            PlaneStream::Raw { .. } => Cow::Borrowed(planes.next_raw_plane(size).map_err(compression_err)?),
+            PlaneStream::Raw { .. } => Cow::Borrowed(planes.next_raw_plane(size).map_err(desc_err)?),
             PlaneStream::Rle { .. } => Cow::Owned(Self::unpack_plane(planes, c, rowb, h, budget)?),
             PlaneStream::Zip { data } => Cow::Borrowed(self.zip_plane(comp, data, c, w, h, budget)?),
         })
@@ -270,6 +271,27 @@ impl Psd {
         Ok(Pixels { width: w as u32, height: h as u32, data })
     }
 
+    /// Dimensions returned by [`Self::layer_pixels`] without decoding the channel data.
+    pub fn layer_size(&self, index: usize, canvas: bool) -> Option<(u32, u32)> {
+        let (_, out) = self.layer_rects(self.layers.get(index)?, canvas);
+        Some((out.width(), out.height()))
+    }
+
+    fn layer_rects(&self, l: &Layer, canvas: bool) -> (Rect, Rect) {
+        let doc = Rect { top: 0, left: 0, bottom: self.height as i32, right: self.width as i32 };
+        // Fill layers often have no pixel data: they cover the canvas (or the mask).
+        let fill_rect =
+            if l.fill.is_some() && !l.has_pixels() { l.mask.filter(|m| !m.rect.is_empty() && m.default_color == 0).map_or(doc, |m| m.rect) } else { l.rect };
+        let out_rect = if canvas {
+            doc
+        } else if fill_rect.is_empty() {
+            Rect { top: 0, left: 0, bottom: 1, right: 1 }
+        } else {
+            fill_rect
+        };
+        (fill_rect, out_rect)
+    }
+
     /// One layer's pixels with its layer mask (and vector-less fill colour) applied to alpha.
     /// `canvas`: document-sized with the layer in place; otherwise the layer's own bounds.
     pub fn layer_pixels(&self, index: usize, canvas: bool) -> Result<Pixels> {
@@ -282,17 +304,7 @@ impl Psd {
     pub(crate) fn layer_pixels_with_budget(&self, index: usize, canvas: bool, limit: u64) -> Result<Pixels> {
         let mut budget = Budget::new(limit);
         let l = self.layers.get(index).ok_or_else(|| Error::Invalid(format!("no layer {index}")))?;
-        let doc = Rect { top: 0, left: 0, bottom: self.height as i32, right: self.width as i32 };
-        // Fill layers often have no pixel data: they cover the canvas (or the mask).
-        let fill_rect =
-            if l.fill.is_some() && !l.has_pixels() { l.mask.filter(|m| !m.rect.is_empty() && m.default_color == 0).map_or(doc, |m| m.rect) } else { l.rect };
-        let out_rect = if canvas {
-            doc
-        } else if fill_rect.is_empty() {
-            Rect { top: 0, left: 0, bottom: 1, right: 1 }
-        } else {
-            fill_rect
-        };
+        let (fill_rect, out_rect) = self.layer_rects(l, canvas);
         let (ow, oh) = (out_rect.width() as usize, out_rect.height() as usize);
         let n = decode_pixels(ow, oh)?;
         let src = fill_rect;
@@ -453,14 +465,6 @@ impl Psd {
             }
         }
         Ok(())
-    }
-}
-
-fn compression_err(e: craft_psd::PsdError) -> Error {
-    match e {
-        craft_psd::PsdError::UnexpectedEof { .. } => Error::Truncated,
-        craft_psd::PsdError::Unsupported(s) => Error::Unsupported(s),
-        other => Error::Invalid(other.to_string()),
     }
 }
 

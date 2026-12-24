@@ -7,7 +7,10 @@ use crate::{CATEGORIES, registry};
 /// Effects whose implementation is known to fall short of the reference behaviour:
 /// `(effect id, what is missing)`. Everything else in the registry is implemented in full as far
 /// as the public behaviour documentation describes it.
-pub const PARTIAL: &[(&str, &str)] = &[];
+pub const PARTIAL: &[(&str, &str)] = &[(
+    "ec.sim.ccparticleworld",
+    "Rotation Axis X/Y is approximated by narrowing the square sprite as it turns; Texture Time offers only Current and Birth, and Birth keeps at most 120 distinct frames within 512 MiB (older births show the nearest one; a texture frame larger than 512 MiB shows the current texture instead)",
+)];
 
 /// Whether Effect Controls shows parameter (or twirl-down group) `param` (spec id path,
 /// `group/param`) of an instance of effect `effect`, given the instance's current values
@@ -48,6 +51,13 @@ pub fn param_shown(effect: &str, param: &str, value: &dyn Fn(&str) -> Option<eff
             }
             None => true,
         },
+        "ec.vr.converter" => match param {
+            "sourceHorizontalFov" => e("sourceProjection") != crate::vr::FULL_DOME,
+            "targetHorizontalFov" => e("targetProjection") != crate::vr::FULL_DOME,
+            "sourceFullDomeFov" => e("sourceProjection") == crate::vr::FULL_DOME,
+            "targetFullDomeFov" => e("targetProjection") == crate::vr::FULL_DOME,
+            _ => true,
+        },
         "ec.sim.carddance" | "ec.transition.cardwipe" => crate::card3d::shown(param, &e).unwrap_or(true),
         "ec.sim.shatter" => match param {
             "shape/customShatterMap" | "shape/whiteTilesFixed" => e("shape/pattern") == 5,
@@ -82,13 +92,44 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
             "sourceCrops/edgeColourAlpha",
         ],
     ),
-    ("ec.noise.addgrain", &["viewingMode", "preset", "color/redBalance", "color/greenBalance", "color/blueBalance", "previewRegion/"]),
+    (
+        "ec.noise.addgrain",
+        &[
+            "viewingMode",
+            "preset",
+            "color/redBalance",
+            "color/greenBalance",
+            "color/blueBalance",
+            "previewRegion/",
+            "application/channelBalance/",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.blur.cameralens", &["irisProperties/diffractionFringe", "blurMap/blurMapLayer"]),
-    ("ec.noise.removegrain", &["temporalFiltering/enabled"]),
+    (
+        "ec.noise.removegrain",
+        &[
+            "temporalFiltering/enabled",
+            "noiseReductionSettings/channelNoiseReduction/",
+            "fineTuning/chromaSuppression",
+            "fineTuning/noiseSizeBias",
+            "fineTuning/cleanSolidAreas",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.distort.liquify", &["viewFreezeAreaMask", "viewMesh"]),
     ("ec.distort.ccpowerpin", &["unstretch"]),
+    // #4368: Two-Point Bend's Distort = Preserve Length.
+    ("ec.distort.ccbendit", &["distort"]),
     ("ec.matte.refinesoft", &["reduceChatter", "useMotionBlur", "invert"]),
     ("ec.matte.refinehard", &["reduceChatter", "useMotionBlur", "invert"]),
+    // Simulation: controls that read the layer behind the particles, the composition's lights or
+    // shade per pixel beyond the GPU kernels (#4368).
+    ("ec.sim.ccrainfall", &["backgroundReflection/influence"]),
+    ("ec.sim.ccsnowfall", &["backgroundIllumination/influence"]),
+    ("ec.sim.ccdrizzle", &["light/using", "light/lightType", "shading/metal"]),
+    ("ec.sim.ccmrmercury", &["light/using", "light/lightType", "shading/materialOpacity"]),
+    ("ec.sim.ccparticlesystems2", &["particle/sourceAlphaInheritance", "particle/colorMap"]),
 ];
 
 /// Whether the GPU kernel of effect `id` covers the instance's current settings (see

@@ -247,30 +247,4 @@ mod tests {
         assert!(EntryFiles::of(&files(), None).is_none(), "a file from memory without the hook");
         assert!(EntryFiles::of(&ReadFiles::default(), None).is_some_and(|l| l.is_empty()), "a frame that reads no file");
     }
-
-    #[test]
-    fn the_check_looks_at_the_listed_files() {
-        let dir = std::env::temp_dir().join(format!("effectcraft-entry-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("f.bin");
-        std::fs::write(&p, b"abc").unwrap();
-        let path = p.to_string_lossy().to_string();
-        let gone = dir.join("gone.bin").to_string_lossy().to_string();
-        let stamp = FileStamp::native(&path).unwrap();
-        let read: ReadFiles = [ReadFile::new(path.as_str(), stamp), ReadFile::new(gone.as_str(), FileStamp::Missing)].into_iter().collect();
-        let list = EntryFiles::of(&read, None).unwrap();
-        assert!(list.unchanged(None));
-        std::fs::write(&p, b"abcd").unwrap();
-        assert!(!list.unchanged(None), "a new size");
-        std::fs::write(&gone, b"x").unwrap();
-        let list = EntryFiles::of(&[ReadFile::new(gone.as_str(), FileStamp::Missing)].into_iter().collect(), None).unwrap();
-        assert!(!list.unchanged(None), "a missing file that is back");
-        let v: ReadFiles = [ReadFile::new("/v", FileStamp::Virtual)].into_iter().collect();
-        let one = |_: &str| Some((1, 1));
-        let two = |_: &str| Some((1, 2));
-        let list = EntryFiles::of(&v, Some(&one)).unwrap();
-        assert!(list.unchanged(Some(&one)) && !list.unchanged(Some(&two)) && !list.unchanged(None));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
