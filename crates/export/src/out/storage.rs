@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Out;
-use crate::{ExportError, Result, io as export_io};
+use crate::{AllowsWrite, ExportError, Result, io as export_io};
 
 #[derive(Default)]
-pub(crate) struct Written {
+pub(crate) struct Written<'a> {
+    allows_write: Option<AllowsWrite<'a>>,
     direct: Vec<(String, Direct)>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     replacements: Vec<Replacement>,
@@ -490,23 +491,27 @@ fn open_regular(path: &str) -> io::Result<File> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn recovery_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
+fn recovery_file(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("effectcraft-recovery-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         // Keep the recovery path valid if the output folder moves, but never
-        // cross a mount point or require write access above the output folder.
+        // cross a mount point, leave the folders the job may write in or
+        // require write access above the output folder.
         let folder = fs::canonicalize(folder)?;
         let device = folder.metadata()?.dev();
         if let Some(base) = folder.parent()
+            && allows_write.is_none_or(|allowed| allowed(base))
             && base.metadata().is_ok_and(|m| m.dev() == device)
             && let Ok(file) = builder.tempfile_in(base)
         {
             return Ok(file);
         }
     }
+    #[cfg(not(unix))]
+    let _ = allows_write;
     builder.tempfile_in(folder)
 }
 
@@ -525,7 +530,11 @@ fn lock_unsupported(e: &io::Error) -> bool {
             .is_some_and(|code| [Errno::BADF, Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::INVAL].contains(&Errno::from_raw_os_error(code)))
 }
 
-impl Written {
+impl<'a> Written<'a> {
+    pub fn new(allows_write: Option<AllowsWrite<'a>>) -> Self {
+        Self { allows_write, ..Default::default() }
+    }
+
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
     fn open(&mut self, path: &str, strict: bool) -> Result<Option<Out<'static>>> {
@@ -675,13 +684,13 @@ impl Written {
                 {
                     // Allocate the recovery name before touching any originals. A failed
                     // restore may leave no space to create another copy.
-                    let (file, path) = recovery_file(parent(Path::new(path))).map_err(export_io)?.into_parts();
+                    let (file, path) = recovery_file(parent(Path::new(path)), self.allows_write).map_err(export_io)?.into_parts();
                     self.journal = Some(path);
                     Ok(self.spool.insert(file))
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = path;
+                    let _ = (path, self.allows_write);
                     Err(export_io("file replacement requires native storage"))
                 }
             }

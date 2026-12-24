@@ -2782,6 +2782,105 @@ fn a_render_with_footage_outside_the_read_roots_fails_unless_allowed() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The real exporter, noting which folders under `top` hold a recovery file while it runs.
+#[cfg(unix)]
+struct RecoveryWatch {
+    top: std::path::PathBuf,
+    seen: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>>,
+}
+
+#[cfg(unix)]
+impl RecoveryWatch {
+    fn look(&self, folder: &std::path::Path) {
+        for entry in std::fs::read_dir(folder).unwrap().map(Result::unwrap) {
+            if entry.file_type().unwrap().is_dir() {
+                self.look(&entry.path());
+            } else if entry.file_name().to_string_lossy().starts_with("effectcraft-recovery-") {
+                self.seen.lock().unwrap().insert(folder.to_path_buf());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl effectcraft_engine::Exporter for RecoveryWatch {
+    fn formats(&self) -> Vec<effectcraft_engine::project::render_queue::OutputFormat> {
+        effectcraft_host::FileExporter::default().formats()
+    }
+    fn export(&self, job: &effectcraft_engine::ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<effectcraft_engine::ExportResult, String> {
+        effectcraft_host::FileExporter::default().export(job, &mut |done, total| {
+            self.look(&self.top);
+            progress(done, total)
+        })
+    }
+}
+
+/// A render that replaces a file keeps its recovery file inside the write roots: in the folder
+/// above the output only where the session may write there. The same goes for a render an agent
+/// starts in the open window, whose folders come with the request and with the project it opened.
+/// (Windows keeps the file beside the output in every case.)
+#[cfg(unix)]
+#[test]
+fn a_confined_render_keeps_its_recovery_file_inside_the_write_roots() {
+    use crate::confine::{ConfinedServices, Confinement};
+    use effectcraft_engine::FootageWrap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let above = dir.path().canonicalize().unwrap();
+    let (root, links) = (above.join("out"), above.join("links"));
+    let (nested, alias) = (root.join("shots"), links.join("alias"));
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(&links).unwrap();
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+
+    let roots = |root: &PathBuf| Confinement::new(&[], std::slice::from_ref(root)).unwrap();
+    let agent = |root: &PathBuf| {
+        let confinement = roots(root);
+        FootageWrap { source: Arc::new(|footage| footage), recovery: Arc::new(move |inner| Arc::new(ConfinedServices::new(inner, confinement.clone()))) }
+    };
+    let headless = |session| McpServer::new(Backend::headless(session));
+    let confined = |root: &PathBuf, session| {
+        let mut server = headless(session);
+        server.backend().confine(roots(root));
+        server
+    };
+    type Start<'a> = &'a dyn Fn(Session) -> McpServer;
+    let without_roots: Start = &headless;
+    let without_window: Start = &|session| confined(&root, session);
+    let through_link: Start = &|session| confined(&alias, session);
+    let in_window: Start = &|session| headless(Session { agent_footage: Some(agent(&root)), ..session });
+    let in_narrower_project: Start =
+        &|session| headless(Session { project_recovery: Some(agent(&root).recovery), agent_footage: Some(agent(&above)), ..session });
+
+    let mut found = vec![];
+    let mut expected = vec![];
+    for (name, start, output, folder) in [
+        ("no roots", without_roots, &root, &above),
+        ("roots", without_window, &root, &root),
+        ("roots, output in a subfolder", without_window, &nested, &root),
+        ("roots, output through a link", without_window, &alias, &root),
+        ("roots given through a link", through_link, &root, &root),
+        ("agent in the window", in_window, &root, &root),
+        ("agent in the window, project opened with fewer roots", in_narrower_project, &root, &root),
+    ] {
+        // (a GIF opens its file before the first frame, so every progress call finds the recovery file)
+        let output = output.join("clip.gif");
+        std::fs::write(&output, b"earlier").unwrap();
+        let seen = Arc::<std::sync::Mutex<_>>::default();
+        let exporter = RecoveryWatch { top: above.clone(), seen: Arc::clone(&seen) };
+        let mut s = start(Session { exporter: Some(Arc::new(exporter)), ..effectcraft_host::session() });
+        call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "C", "width": 16, "height": 16, "duration": 0.2}}));
+        queue_comp(&mut s, &output);
+        call_json(&mut s, "execute_command", json!({"command": "renderQueue.render"}));
+        assert_ne!(std::fs::read(&output).unwrap(), b"earlier", "{name}: the render replaced the file");
+        found.push((name, seen.lock().unwrap().iter().cloned().collect::<Vec<_>>()));
+        expected.push((name, vec![folder.clone()]));
+    }
+    assert_eq!(found, expected);
+}
+
 /// #4365: the missing-footage default also holds when a batch step takes its params from an earlier
 /// result (refused: the default cannot be set on what is not known yet) and when `allowMissing`
 /// is `null` (unset, so off); a value that is neither is the engine's to refuse.

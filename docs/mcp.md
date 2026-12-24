@@ -50,7 +50,9 @@ in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, 
 without roots leaves file access to the app it drives.
 
 When you supply automation roots and MCP reaches a desktop window (including via `--bridge`),
-the window cannot enforce those extra roots on footage paths it discovers itself.
+the window cannot enforce those extra roots on footage paths it discovers itself, nor on
+the recovery file of a render that replaces a file: it keeps that inside its own agent
+folders, if it has any.
 Use `--headless` to open, import or revert a project, or to check, relink, replace or
 reload footage. Remove `--bridge PORT` if present. The bridge refuses these commands
 even inside a batch. Importing an EffectCraft or After Effects project checks its
@@ -171,6 +173,11 @@ Strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
 Allow temporary space for both the replacements and the original contents.
+Each output module keeps both in one recovery file, `effectcraft-recovery-*`,
+until it ends. On macOS and Linux the file is in the folder above the output's,
+so that its path stays valid if the output folder moves. It is in the output
+folder itself if the one above is on another volume, cannot be written or is
+outside the automation write roots, and always on Windows.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
@@ -180,10 +187,9 @@ and reports the conflict. Before restoring a fully published file it also
 checks that the contents still match what it wrote. Avoid editing destinations
 during export. On Unix, applications that ignore file locks can still write
 during a copy. The exporter reports each file it could not restore or remove.
-If restoration fails, the error gives a temporary recovery file and each
-original's byte offset and length. Copy those ranges to separate files before
-the system cleans the temporary folder. Verify the copies before deleting the
-recovery file.
+If restoration fails, the error gives the path of the recovery file and each
+original's byte offset and length. Copy those ranges to separate files. Verify
+the copies before deleting the recovery file.
 
 Check every reported path, including any moved output folder. Before retrying
 with **Skip Existing Files**, restore each damaged destination from its saved

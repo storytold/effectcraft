@@ -67,6 +67,9 @@ pub struct ExportJob<'a> {
     /// What each of a one-off export's own two layer caches may hold
     /// ([`Session::export_cache_budget`], #3941); `None`: the exporter's default.
     pub cache_budget: Option<usize>,
+    /// Whether the job may make a file of its own in this folder ([`crate::Services::allows_write`]);
+    /// only a strict job asks. `None`: in any.
+    pub allows_write: Option<&'a (dyn Fn(&std::path::Path) -> bool + Sync)>,
 }
 
 /// What the jobs of one Render Queue run keep between them (#3335): a layer cache per
@@ -375,6 +378,8 @@ struct Work {
     accel: Option<Arc<dyn effectcraft_render::Accelerator>>,
     exporter: Arc<dyn Exporter>,
     storage: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
+    /// The file access of whoever started the render, who may be gone when it asks.
+    services: Arc<dyn crate::Services>,
     /// Per queue item: one (item with that output module, resolved path) per output module
     /// (and per segment, see [`Session::segments`]).
     items: Vec<Vec<(RenderQueueItem, String)>>,
@@ -384,6 +389,25 @@ struct Work {
     gpu_frames: Option<usize>,
     /// What each of the run's two layer caches may hold ([`Session::export_cache_budget`]).
     cache_budget: usize,
+}
+
+impl Work {
+    fn new(s: &Session, strict_footage: bool, exporter: Arc<dyn Exporter>, items: Vec<Vec<(RenderQueueItem, String)>>) -> Self {
+        Self {
+            strict_footage,
+            project: s.project.clone(),
+            footage: s.footage.clone(),
+            expr: s.expr.clone(),
+            accel: s.accel.clone(),
+            exporter,
+            storage: s.storage_quota.clone(),
+            services: s.recovery_services(),
+            items,
+            nested_switches: s.prefs.general.switches_affect_nested_comps,
+            gpu_frames: s.prefs.memory.gpu_frames(),
+            cache_budget: s.export_cache_budget(),
+        }
+    }
 }
 
 /// Where a relative render output goes when there is no default folder and the project is unsaved:
@@ -471,20 +495,7 @@ pub(crate) async fn run_items(
     shared: &JobShared,
     notify: &mut dyn FnMut(&JobShared),
 ) {
-    let work = Work {
-        strict_footage,
-        project: s.project.clone(),
-        footage: s.footage.clone(),
-        expr: s.expr.clone(),
-        accel: s.accel.clone(),
-        exporter,
-        storage: s.storage_quota.clone(),
-        items,
-        nested_switches: s.prefs.general.switches_affect_nested_comps,
-        gpu_frames: s.prefs.memory.gpu_frames(),
-        cache_budget: s.export_cache_budget(),
-    };
-    run_work(work, shared, notify).await;
+    run_work(Work::new(s, strict_footage, exporter, items), shared, notify).await;
 }
 
 async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
@@ -494,6 +505,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         s.items_total = w.items.len();
     }
     let caches = RunCaches::new(w.cache_budget);
+    // (a folder whose name is not text can't be checked)
+    let allows_write = |folder: &std::path::Path| folder.to_str().is_some_and(|folder| w.services.allows_write(folder));
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
         let Some((item, output)) = modules.first() else { continue };
@@ -560,6 +573,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 object_matte_warning: Some(&object_matte_warning),
                 gpu_frames: w.gpu_frames,
                 cache_budget: Some(w.cache_budget),
+                allows_write: Some(&allows_write),
             };
             let rr = w
                 .exporter
@@ -1006,19 +1020,7 @@ impl Session {
             self.poll_render();
             return Ok(ids);
         }
-        let work = Work {
-            strict_footage: !allow_missing,
-            project: self.project.clone(),
-            footage: self.footage.clone(),
-            expr: self.expr.clone(),
-            accel: self.accel.clone(),
-            exporter,
-            storage: self.storage_quota.clone(),
-            items,
-            nested_switches: self.prefs.general.switches_affect_nested_comps,
-            gpu_frames: self.prefs.memory.gpu_frames(),
-            cache_budget: self.export_cache_budget(),
-        };
+        let work = Work::new(self, !allow_missing, exporter, items);
         let shared = Arc::new(JobShared::default());
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));

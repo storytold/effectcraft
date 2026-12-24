@@ -115,6 +115,9 @@ pub struct Job<'a> {
     pub options: JobOptions<'a>,
 }
 
+/// Whether a job may make a file of its own in a folder that its output path doesn't name.
+pub type AllowsWrite<'a> = &'a (dyn Fn(&std::path::Path) -> bool + Sync);
+
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
@@ -171,6 +174,9 @@ pub struct JobOptions<'a> {
     /// delivered. If rendering already failed, a diagnostic that does not fit is omitted
     /// without replacing that error. File-system jobs ignore the budget.
     pub sink_budget: Option<&'a SinkBudget>,
+    /// Asked before a strict job makes its recovery file in the folder above the output's; where
+    /// the answer is no, the file goes beside the output. `None`: any folder will do.
+    pub allows_write: Option<AllowsWrite<'a>>,
 }
 
 /// The layer caches of a Render Queue run (see [`JobOptions::caches`]): one per compositor,

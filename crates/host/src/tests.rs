@@ -709,6 +709,7 @@ fn staged_timeline_movie_fits_its_exact_size_and_fails_one_byte_under() {
         object_matte_warning: None,
         gpu_frames: None,
         cache_budget: None,
+        allows_write: None,
     };
     let exporter = super::FileExporter::default();
     let movie = |budget: u64| exporter.staged_movie(&job, budget, &mut |_, _| true);
@@ -747,6 +748,7 @@ fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
         object_matte_warning: None,
         gpu_frames: None,
         cache_budget: None,
+        allows_write: None,
     };
     let exporter = super::FileExporter::default();
     let err = exporter.staged_movie(&job, 8, &mut |_, _| true).unwrap_err();
