@@ -445,6 +445,13 @@ fn content_aware_fill_runs_in_the_background() {
     std::fs::remove_dir_all(&out).unwrap();
 }
 
+/// Every composition is another one now, with the number of the old one: as after an undo and new ones.
+fn replace_comps(s: &mut Session) {
+    let project = Arc::make_mut(&mut s.project);
+    project.comp_ids = Default::default();
+    effectcraft_project::assign_comp_ids(None, project);
+}
+
 /// What a job makes is selected in the composition the job was started in. The one that is active
 /// when it ends keeps its selection.
 #[test]
@@ -470,9 +477,7 @@ fn what_a_job_makes_is_selected_in_the_composition_it_works_in() {
         // The composition is gone when the job ends, and another one has its number.
         s.open_comp(cid);
         s.execute(command, params).unwrap();
-        let project = std::sync::Arc::make_mut(&mut s.project);
-        project.comp_ids = Default::default();
-        effectcraft_project::assign_comp_ids(None, project);
+        replace_comps(&mut s);
         let before = s.project.comp(cid).cloned();
         s.wait_jobs();
         assert_eq!(s.project.comp(cid).cloned(), before, "{command}");
@@ -531,6 +536,21 @@ fn content_aware_fill_runs_in_a_job_worker() {
     // One undo step.
     assert!(s.undo());
     assert_eq!(s.project.comp(cid).unwrap().layers.len(), comp.layers.len() - 1);
+
+    // A fill that finds no composition to go to is a failed job, for who waits for it too.
+    s.execute("layer.select", json!({"layer": clip.0})).unwrap();
+    s.execute("contentFill.generate", json!({"method": "edgeBlend", "outputDir": out.to_string_lossy()})).unwrap();
+    let (req, inbox) = off.0.lock().unwrap().pop().unwrap();
+    let post: crate::offload::Post = std::rc::Rc::new(move |r| inbox.push(r));
+    crate::offload::run_request(&mut w, req, &post);
+    replace_comps(&mut s);
+    s.drain_events();
+    s.poll_offload();
+    assert_eq!(s.project.comp(cid).unwrap().layers.len(), comp.layers.len() - 1);
+    let (kind, error) = s.offload_log.last().unwrap();
+    assert!(*kind == crate::offload::JobKind::ContentFill && error.as_ref().is_some_and(|e| e.contains("composition")), "{error:?}");
+    let errors = s.drain_events().into_iter().filter(|e| matches!(e, crate::Event::Toast { error: true, .. })).count();
+    assert_eq!(errors, 1, "one message");
     std::fs::remove_dir_all(&out).unwrap();
 }
 
