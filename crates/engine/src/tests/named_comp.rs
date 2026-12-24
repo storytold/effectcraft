@@ -627,6 +627,44 @@ fn a_step_back_in_the_active_composition_works_in_its_text_editor() {
     }
 }
 
+/// However a command comes back to the composition a person sees, its text editor is there: also when
+/// the composition the command ran in is gone, or when a script goes to and fro.
+#[test]
+fn the_text_editor_is_there_whenever_its_composition_is_active() {
+    let delete = |made: ItemId| json!({"command": "project.delete", "params": {"items": [made.0]}});
+    let insert = json!({"command": "text.insert", "params": {"comp": "Other", "text": "!"}});
+    type Case<'a> = (&'a str, &'a dyn Fn(&mut Session, ItemId), std::ops::Range<usize>);
+    let cases: [Case; 4] = [
+        ("deleted", &|s, made| drop(run(s, "engine.batch", json!({"comp": "Made", "steps": [delete(made)]}))), 1..4),
+        ("deleted, then typed", &|s, made| drop(run(s, "engine.batch", json!({"comp": "Made", "steps": [delete(made), insert]}))), 2..2),
+        ("undone", &|s, _| drop(run(s, "edit.undo", json!({"comp": "Made"}))), 1..4),
+        (
+            "a script",
+            &|s, made| {
+                let other = s.active_comp_id().unwrap();
+                s.in_comp(made, |s| {
+                    s.activate_comp(other);
+                    run(s, "text.insert", json!({"text": "!"}));
+                    s.activate_comp(made);
+                });
+            },
+            2..2,
+        ),
+    ];
+    for (name, command, range) in cases {
+        let Fixture { mut s, main, other, .. } = fixture();
+        run(&mut s, "layer.newText", json!({"text": "hello", "name": "T"}));
+        // The next composition in the tabs becomes active when the active one is gone.
+        run(&mut s, "comp.close", json!({"comp": main.0}));
+        let made = new_comp(&mut s, "Made");
+        s.open_comp(other);
+        run(&mut s, "text.edit", json!({"layer": "T"}));
+        run(&mut s, "text.setSelection", json!({"start": 1, "end": 4}));
+        command(&mut s, made);
+        assert_eq!((s.active_comp_id(), s.state.text_edit.as_ref().map(|e| e.range())), (Some(other), Some(range)), "{name}");
+    }
+}
+
 /// A tracker stays the current one of its composition, like the rest of what is selected there.
 #[test]
 fn every_composition_keeps_its_current_tracker() {

@@ -229,55 +229,35 @@ impl Session {
     }
 
     /// Make `id` the active comp, parking the previous comp's selection and restoring this one's.
+    /// A text-edit session belongs to the comp that owned it, so opening another comp ends it; even
+    /// a same-numbered layer in the new comp must not inherit the old IME composition.
     pub fn activate_comp(&mut self, id: ItemId) {
         if self.project.comp(id).is_none() || self.state.active_comp == Some(id) {
             return;
         }
         self.switch_selection(Some(id));
-        // A text-edit session belongs to the comp that owned it. Switching comps ends it; even
-        // a same-numbered layer in the new comp must not inherit the old IME composition.
-        self.state.text_edit = None;
     }
 
     /// Leave no comp active, keeping the one that was active in [`EditorState::comp_selections`].
     pub fn activate_comp_none(&mut self) {
         self.switch_selection(None);
-        self.state.text_edit = None;
     }
 
     /// Make comp `id` the active one while a command runs in it, until [`Session::end_visit`].
     pub(crate) fn visit_comp(&mut self, id: ItemId) {
         self.state.visits.push(self.state.active_comp);
-        self.go_to(Some(id));
+        self.switch_selection(Some(id));
+        self.sanitize_state();
     }
 
     /// Make the comp active again that was before [`Session::visit_comp`]. Nothing to do when the
     /// command opened a comp: that one stays active.
     pub(crate) fn end_visit(&mut self) {
         let Some(&from) = self.state.visits.last() else { return };
-        self.go_to(from);
-        self.state.visits.pop();
-    }
-
-    /// Switch to another comp during a visit. Only the comp a person sees has a text editor. It is
-    /// put away while another comp is active, and is there whenever this one is, also for a command
-    /// that comes back to it from a visit.
-    fn go_to(&mut self, comp: Option<ItemId>) {
-        let seen = self.seen_comp();
-        let edited = commands::text_edit::active_editor_snapshot(self);
-        let text_edit = self.state.text_edit.take();
-        if self.state.active_comp == seen {
-            self.state.parked_editor = text_edit.map(|text_edit| ParkedEditor { text_edit, edited });
-        }
-        self.switch_selection(comp);
-        let back = if comp == seen { self.state.parked_editor.take() } else { None };
-        let edited = back.and_then(|editor| {
-            self.state.text_edit = Some(editor.text_edit);
-            editor.edited
-        });
-        // A command can have changed or removed what this comp had selected or was editing.
+        self.switch_selection(from);
+        // The command can have changed or removed what this comp had selected or was editing.
         self.sanitize_state();
-        commands::text_edit::after_external_change(self, edited.as_ref());
+        self.state.visits.pop();
     }
 
     /// Run `f` with comp `id` active: a command that names it, or the result of a job that was
@@ -325,6 +305,12 @@ impl Session {
     }
 
     fn remember_selection(&mut self) {
+        // Only the comp a person sees has a text editor, and it stays open during a visit.
+        let edited = commands::text_edit::active_editor_snapshot(self);
+        let text_edit = self.state.text_edit.take();
+        if !self.state.visits.is_empty() && self.state.active_comp == self.seen_comp() {
+            self.state.parked_editor = text_edit.map(|text_edit| ParkedEditor { text_edit, edited });
+        }
         let Some(id) = self.state.active_comp else { return };
         let sel = CompSelection {
             layers: self.state.selected_layers.clone(),
@@ -350,6 +336,12 @@ impl Session {
                 self.state.current_track = sel.current_track;
             }
             None => self.clear_live_selection(),
+        }
+        if self.seen_comp() == Some(id)
+            && let Some(editor) = self.state.parked_editor.take()
+        {
+            self.state.text_edit = Some(editor.text_edit);
+            commands::text_edit::after_external_change(self, editor.edited.as_ref());
         }
     }
 
