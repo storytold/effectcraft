@@ -324,7 +324,9 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
             Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),
             None => fx.groups().find(|g| &g.name == name || g.match_id == *name),
         },
-        _ => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
+        None | Some(Value::Null) => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
+        // Any other value names no effect: never read as omitted.
+        Some(_) => None,
     }
     .ok_or_else(|| match p.get("effect") {
         Some(v) => bad(cmd, format!("no such effect {v}")),

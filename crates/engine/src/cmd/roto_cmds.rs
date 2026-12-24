@@ -101,10 +101,18 @@ fn is_running(s: &Session) -> std::result::Result<(), String> {
     if s.is_roto_running() { Ok(()) } else { Err("no Roto Brush job is running".into()) }
 }
 
+/// The `effect` param; `None` when it is omitted (or null), which keeps the default target.
+fn effect_ref(p: &Value) -> Option<&Value> {
+    p.get("effect").filter(|v| !v.is_null())
+}
+
 /// The Roto Brush instance targeted by `p`: `layer` / `effect` (uid, name or 1-based index),
 /// else a selected one, else the first on the selected (or any) layer.
 pub(crate) fn roto_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
-    instance_lookup(s, p, cmd, is_roto)?.ok_or_else(|| bad(cmd, "no Roto Brush & Refine Edge effect found (paint a stroke with the Roto Brush tool first)"))
+    instance_lookup(s, p, cmd, is_roto)?.ok_or_else(|| match effect_ref(p) {
+        Some(v) => bad(cmd, format!("no Roto Brush & Refine Edge effect {v}")),
+        None => bad(cmd, "no Roto Brush & Refine Edge effect found (paint a stroke with the Roto Brush tool first)"),
+    })
 }
 
 /// The Object Matte instance targeted by `p` (as [`roto_p`]).
@@ -127,13 +135,15 @@ pub(super) fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGro
     };
     for lid in candidates {
         let Some(fxg) = comp.layer(lid).and_then(Layer::effects) else { continue };
-        let g = match p.get("effect") {
+        let g = match effect_ref(p) {
             Some(Value::Number(n)) => {
                 let n = n.as_u64().unwrap_or(0);
                 fxg.groups().find(|g| g.uid == n).or_else(|| fxg.groups().nth((n as usize).checked_sub(1)?))
             }
             Some(Value::String(name)) => fxg.groups().find(|g| &g.name == name),
-            _ => s
+            // Any other value names no effect: never read as omitted.
+            Some(_) => None,
+            None => s
                 .state
                 .selected_props
                 .iter()
@@ -206,9 +216,15 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "roto.stroke";
     // A model unloaded for being idle comes back before the stroke is segmented with it.
     s.reload_roto_model();
-    let (cid, lid) = match roto_p(s, p, cmd) {
-        Ok((c, l, _)) => (c, l),
-        Err(_) => layer_p(s, p, cmd)?,
+    // The instance: the requested / first one, else a new one. An `effect` that names none is
+    // refused: only leaving it out makes a new one.
+    let (cid, lid, existing) = match roto_p(s, p, cmd) {
+        Ok((c, l, uid)) => (c, l, Some(uid)),
+        Err(e) if effect_ref(p).is_some() => return Err(e),
+        Err(_) => {
+            let (c, l) = layer_p(s, p, cmd)?;
+            (c, l, None)
+        }
     };
     let kind = match str_p(p, "kind") {
         Some(k) => StrokeKind::from_name(k).ok_or_else(|| bad(cmd, format!("unknown kind `{k}` (fg | bg | refine | refineErase)")))?,
@@ -229,8 +245,6 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let def_r = if matches!(kind, StrokeKind::Refine | StrokeKind::RefineErase) { o.refine_diameter / 2.0 } else { o.diameter / 2.0 };
     let radius = f_p(p, "radius").unwrap_or(def_r).clamp(0.5, 2500.0);
     let size = rt::layer_size(&s.project, comp, layer);
-    // The instance: the requested / first one, else a new one.
-    let existing = roto_p(s, p, cmd).ok().filter(|(c, l, _)| *c == cid && *l == lid).map(|x| x.2);
     if let Some(uid) = existing {
         let (_, g) = group(s, cid, lid, uid)?;
         if frozen_of(g) {
@@ -539,7 +553,7 @@ fn object_matte_apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "Object Matte works on footage, solid and composition layers"));
     }
     // Re-prompt an existing instance (the Object Matte tool on a layer that has one).
-    let existing = match p.get("effect").filter(|v| !v.is_null()) {
+    let existing = match effect_ref(p) {
         Some(v) => {
             let uid = v.as_u64().ok_or_else(|| bad(cmd, "`effect` is an Object Matte effect's uid"))?;
             let g = layer

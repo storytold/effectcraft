@@ -215,6 +215,70 @@ fn place_zero_names_no_effect_or_mask_never_the_first() {
 }
 
 #[test]
+fn roto_stroke_refuses_an_effect_that_names_no_roto_brush_and_makes_one_only_when_omitted() {
+    let (mut s, ids) = comp_of(1);
+    let layer = ids[0];
+    s.execute("effect.apply", json!({"layer": layer, "effect": "Gaussian Blur"})).unwrap();
+    let stroke = json!({"layer": layer, "points": [[32, 32]], "radius": 4});
+    // `1` is the blur: an effect, but not a Roto Brush.
+    let bad_refs = [json!(0), json!(1), json!(9), json!(1.5), json!(-1), json!(true), json!([1]), json!("Nope")];
+    for bad in &bad_refs {
+        let mut p = stroke.clone();
+        p["effect"] = bad.clone();
+        assert!(refusal(&mut s, "roto.stroke", p).contains(&bad.to_string()), "{bad}");
+        assert_eq!(effect_count(&s, layer), 1, "{bad}");
+    }
+    let uid = s.execute("roto.stroke", stroke.clone()).unwrap()["effect"].as_u64().unwrap();
+    assert_eq!(effect_count(&s, layer), 2);
+    // With a Roto Brush on the layer the same references still name nothing, never that one.
+    let before = s.project.to_json();
+    for bad in &bad_refs {
+        let mut p = stroke.clone();
+        p["effect"] = bad.clone();
+        assert!(s.execute("roto.stroke", p).is_err(), "{bad}");
+        for id in ["roto.span", "roto.clearStrokes", "roto.unfreeze"] {
+            assert!(s.execute(id, json!({"layer": layer, "effect": bad})).is_err(), "{id} {bad}");
+        }
+        assert_eq!(s.project.to_json(), before, "{bad}");
+    }
+    // Its place names it, and omitted (or null) keeps the default target.
+    for good in [json!(2), Value::Null] {
+        let mut p = stroke.clone();
+        p["effect"] = good.clone();
+        assert_eq!(s.execute("roto.stroke", p).unwrap()["effect"].as_u64(), Some(uid), "{good}");
+    }
+    assert_eq!(effect_count(&s, layer), 2);
+}
+
+#[test]
+fn an_effect_that_is_no_number_or_text_is_refused_never_read_as_the_selected_one() {
+    let (mut s, ids) = comp_of(1);
+    let layer = ids[0];
+    let uid = s.execute("effect.apply", json!({"layer": layer, "effect": "Gaussian Blur"})).unwrap()["effects"][0].as_u64().unwrap();
+    s.execute("prop.select", json!({"layer": layer, "prop": uid})).unwrap();
+    for bad in [json!(true), json!([1]), json!({"uid": 1})] {
+        assert!(s.execute("effect.remove", json!({"layer": layer, "effect": bad})).is_err(), "{bad}");
+        assert_eq!(effect_count(&s, layer), 1, "{bad}");
+    }
+    s.execute("effect.remove", json!({"layer": layer})).unwrap();
+    assert_eq!(effect_count(&s, layer), 0);
+}
+
+#[test]
+fn a_mask_that_can_name_nothing_is_refused_not_answered_as_done() {
+    let (mut s, ids) = comp_of(1);
+    let layer = ids[0];
+    s.execute("layer.addMask", json!({"layer": layer})).unwrap();
+    let before = s.project.to_json();
+    for bad in [json!(0), json!(1.5), json!(true), json!([1])] {
+        for id in ["mask.remove", "layer.mask.remove", "layer.mask.lockOthers"] {
+            assert!(refusal(&mut s, id, json!({"layer": layer, "mask": bad})).contains(&bad.to_string()), "{id} {bad}");
+            assert_eq!(s.project.to_json(), before, "{id} {bad}");
+        }
+    }
+}
+
+#[test]
 fn an_id_past_u64_is_refused_for_layers_effects_masks_and_animators_never_read_as_a_name() {
     let (mut s, ids) = comp_of(2);
     let (layer, other) = (ids[0], ids[1]);
