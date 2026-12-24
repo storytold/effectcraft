@@ -1,10 +1,10 @@
 //! Movies that expressions sample in a strict render ([`Renderer::vector_failure`]).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use effectcraft_project::{Footage, FootageKind, styles};
-use effectcraft_render::{FootageSource, Image};
+use effectcraft_render::{FootageSource, Image, LayerCache, StrictFailure};
 
 use super::*;
 
@@ -56,7 +56,7 @@ fn alpha_of(layer: &str) -> String {
 
 /// What `text` gives on the first layer of `comp` in a render from `footage`: a strict one, which
 /// notes a picture it could not read in `strict`, or one that goes on without it.
-fn value(p: &Project, comp: ItemId, footage: &dyn FootageSource, text: &str, strict: Option<&Arc<OnceLock<String>>>) -> f64 {
+fn value(p: &Project, comp: ItemId, footage: &dyn FootageSource, text: &str, strict: Option<&StrictFailure>) -> f64 {
     let mut r = Renderer::new(p, footage, RenderOpts::default());
     r.expr = Some(&Expressions);
     r.vector_failure = strict;
@@ -73,60 +73,121 @@ fn a_strict_render_requires_the_movies_its_expressions_sample() {
     let other_comp = "comp(\"Inner\").layer(\"Probe\").transform.opacity.value";
     for text in [&alpha_of("Movie"), &alpha_of("Nested"), other_comp] {
         for damaged in [false, true] {
-            let failure = Arc::new(OnceLock::new());
+            let failure = StrictFailure::default();
             let alpha = value(&p, main, &Movie(AtomicBool::new(damaged)), text, Some(&failure));
             assert_eq!(alpha, if damaged { 0.0 } else { 100.0 }, "{text}");
             assert_eq!(failure.get().is_some_and(|why| why.contains("clip.mov")), damaged, "{text}: {failure:?}");
         }
     }
-    let failure = Arc::new(OnceLock::new());
+    let failure = StrictFailure::default();
     value(&p, main, &Movie(AtomicBool::new(true)), "thisComp.layer(\"Movie\").width", Some(&failure));
     assert_eq!(failure.get(), None);
 }
 
-/// The key a layer is cached under takes in its values, and an effect, a mask or a layer style that is
-/// off has none that matter: a movie only its expression samples doesn't fail a strict render.
+/// The frame of `comp` from a damaged movie.
+fn frame(p: &Project, comp: ItemId, cache: Option<&LayerCache>, strict: Option<&StrictFailure>) -> Vec<[f32; 4]> {
+    let movie = Movie(AtomicBool::new(true));
+    let mut r = Renderer::new(p, &movie, RenderOpts::default());
+    r.expr = Some(&Expressions);
+    r.cache = cache;
+    r.vector_failure = strict;
+    r.comp_frame(comp, Tick::ZERO).data
+}
+
+/// A layer that is drawn alone, moving within its frame, with an Expression Selector in a text
+/// animator that is off.
+fn moving_text(p: &mut Project, comp: ItemId) {
+    let c = p.comp(comp).unwrap().clone();
+    let mut text = build::layer(p, &c, "Text", LayerSource::Text, (8, 8), None);
+    let doc = TextDoc { text: "HH".into(), size: 8.0, ..Default::default() };
+    text.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
+    let mut animator = |name: &str, prop: &str| {
+        group_push(p, |ids| {
+            let props = build::text_anim_props(ids, prop, false);
+            build::text_animator(ids, name, props)
+        })
+    };
+    let mut slide = animator("Slide", "position");
+    let place = |x: f64| Value::Vec3([x, 4.0, 0.0]);
+    slide.sub_mut("properties").unwrap().prop_mut("position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, place(0.0)), Keyframe::new(secs(0.1), place(20.0))];
+    let mut off = animator("Off", "opacity");
+    off.enabled = false;
+    off.sub_mut("selectors").unwrap().children = vec![group_push(p, |ids| build::expression_selector(ids, "Expression Selector 1")).into()];
+    text.props.group_mut("text/animators").unwrap().children = vec![slide.into(), off.into()];
+    text.switches.motion_blur = true;
+    let c = p.comp_mut(comp).unwrap();
+    c.enable_motion_blur = true;
+    c.layers[0] = text;
+}
+
+/// The key a layer is cached under takes in values nothing draws with: those of an effect, a mask or
+/// a layer style that is off. A movie only their expressions sample neither fails a strict render nor
+/// changes what it draws.
 #[test]
 fn a_strict_render_needs_no_movie_for_what_is_off() {
+    let (mut solids, main) = movie_project();
+    for layer in solids.comp_mut(main).unwrap().layers.iter_mut().skip(1) {
+        layer.switches.video = false;
+    }
+    let mut texts = solids.clone();
+    moving_text(&mut texts, main);
+    let blur = effectcraft_effects::find("ec.blur.gaussian").unwrap();
+    for (source, mut p) in [("solid", solids), ("text", texts)] {
+        let mut blur = group_push(&mut p, |ids| effectcraft_effects::instantiate(blur, ids, "Blur", [4.0, 4.0]));
+        let mut mask = group_push(&mut p, |ids| build::mask(ids, "Mask 1", ShapePath::rect([0.0; 2], 8.0, 8.0), MaskMode::Add, [255, 0, 0]));
+        let mut style = group_push(&mut p, |ids| styles::style(ids, "dropShadow").unwrap());
+        // The styles are only drawn, and their values read, while one of them is on.
+        let all_styles = group_push(&mut p, |ids| {
+            let list = styles::layer_styles(ids, &Default::default());
+            list.with(styles::style(ids, "colorOverlay").unwrap())
+        });
+        for (g, value) in [(&mut blur, "blurriness"), (&mut mask, "opacity"), (&mut style, "opacity")] {
+            g.prop_mut(value).unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
+        }
+        for (list, g) in [("effects", &blur), ("masks", &mask), (styles::GROUP, &style)] {
+            for (on, switch) in [(true, true), (false, true), (true, false)] {
+                let mut p = p.clone();
+                let layer = &mut p.comp_mut(main).unwrap().layers[0];
+                layer.switches.effects = switch;
+                let g = PropGroup { enabled: on, ..g.clone() };
+                if list == styles::GROUP {
+                    let mut all = all_styles.clone();
+                    all.children.push(g.into());
+                    layer.props.children.push(all.into());
+                } else {
+                    layer.props.sub_mut(list).unwrap().children = vec![g.into()];
+                }
+                let case = format!("{source}, {list}: on {on}, layer's effects on {switch}");
+                let (failure, cache) = (StrictFailure::default(), LayerCache::default());
+                let strict = frame(&p, main, Some(&cache), Some(&failure));
+                let read = on && (switch || list != "effects");
+                assert_eq!(failure.get().is_some(), read, "{case}");
+                assert!(strict == frame(&p, main, None, None), "{case}: another picture");
+            }
+        }
+    }
+}
+
+/// A layer that a render cached without a picture it could not read is no layer for a strict one.
+#[test]
+fn a_strict_render_takes_no_cached_layer_that_lacks_a_picture() {
     let (mut p, main) = movie_project();
     let blur = effectcraft_effects::find("ec.blur.gaussian").unwrap();
     let mut blur = group_push(&mut p, |ids| effectcraft_effects::instantiate(blur, ids, "Blur", [4.0, 4.0]));
-    let mut mask = group_push(&mut p, |ids| build::mask(ids, "Mask 1", ShapePath::rect([0.0; 2], 8.0, 8.0), MaskMode::Add, [255, 0, 0]));
-    let mut style = group_push(&mut p, |ids| styles::style(ids, "dropShadow").unwrap());
-    // The styles are only drawn, and their values read, while one of them is on.
-    let all_styles = group_push(&mut p, |ids| {
-        let list = styles::layer_styles(ids, &Default::default());
-        list.with(styles::style(ids, "colorOverlay").unwrap())
-    });
-    for (g, value) in [(&mut blur, "blurriness"), (&mut mask, "opacity"), (&mut style, "opacity")] {
-        g.prop_mut(value).unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
-    }
-    for (list, g) in [("effects", &blur), ("masks", &mask), (styles::GROUP, &style)] {
-        for (on, switch) in [(true, true), (false, true), (true, false)] {
-            let mut p = p.clone();
-            let layers = &mut p.comp_mut(main).unwrap().layers;
-            for hidden in 1..layers.len() {
-                layers[hidden].switches.video = false;
-            }
-            layers[0].switches.effects = switch;
-            let g = PropGroup { enabled: on, ..g.clone() };
-            if list == styles::GROUP {
-                let mut all = all_styles.clone();
-                all.children.push(g.into());
-                layers[0].props.children.push(all.into());
-            } else {
-                layers[0].props.sub_mut(list).unwrap().children = vec![g.into()];
-            }
-            let (failure, cache, movie) = (Arc::new(OnceLock::new()), effectcraft_render::LayerCache::default(), Movie(AtomicBool::new(true)));
-            let mut r = Renderer::new(&p, &movie, RenderOpts::default());
-            r.expr = Some(&Expressions);
-            r.cache = Some(&cache);
-            r.vector_failure = Some(&failure);
-            r.comp_frame(main, Tick::ZERO);
-            let read = on && (switch || list != "effects");
-            assert_eq!(failure.get().is_some(), read, "{list}: on {on}, layer's effects on {switch}");
-        }
-    }
+    blur.prop_mut("blurriness").unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
+    let layers = &mut p.comp_mut(main).unwrap().layers;
+    layers.truncate(2);
+    layers[1].switches.video = false;
+    layers[0].props.sub_mut("effects").unwrap().children = vec![blur.into()];
+    let cache = LayerCache::default();
+    frame(&p, main, Some(&cache), None);
+    let kept = cache.stats();
+    frame(&p, main, Some(&cache), None);
+    assert!(cache.stats().hits > kept.hits, "the layer is cached");
+    let failure = StrictFailure::default();
+    frame(&p, main, Some(&cache), Some(&failure));
+    assert!(failure.get().is_some_and(|why| why.contains("clip.mov")), "{failure:?}");
 }
 
 /// A strict render takes no picture another render sampled: not the empty one of a render that went
@@ -137,7 +198,7 @@ fn a_strict_render_samples_every_picture_itself() {
     let (movie, text) = (Movie::default(), alpha_of("Movie"));
     for (damaged, strict) in [(true, false), (true, true), (true, true), (false, true), (true, true)] {
         movie.0.store(damaged, Ordering::Relaxed);
-        let failure = Arc::new(OnceLock::new());
+        let failure = StrictFailure::default();
         let alpha = value(&p, main, &movie, &text, strict.then_some(&failure));
         assert_eq!(alpha, if damaged { 0.0 } else { 100.0 }, "damaged: {damaged}, strict: {strict}");
         assert_eq!(failure.get().is_some(), damaged && strict, "damaged: {damaged}, strict: {strict}");

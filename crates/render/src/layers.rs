@@ -73,7 +73,7 @@ impl<'a> Renderer<'a> {
             return Some(StyledLayer { passes: vec![], body: content.clone(), content, key: ckey, ckey, plain: true, files });
         }
         let modes = styles::pass_blends(ctx, layer);
-        let key = ckey.map(|k| cache::styles_key(ctx, layer, k));
+        let key = ckey.and_then(|k| cache::styles_key(ctx, layer, k));
         // (a cached body or pass may have been made of other files than the content: another
         // worker's, or one from disk; the styled layer lists the files of every buffer it holds)
         if let Some((body, body_files)) = self.cached(key) {
@@ -262,6 +262,9 @@ impl<'a> Renderer<'a> {
         }
         let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
         let times: Vec<Tick> = (0..n).map(|i| self.outer_at(ctx, sh.offset(i, n)).1).collect();
+        // (compared here, not looked up: a picture that a strict render can't read, and that the
+        // layer may not even need, must not stop its blur)
+        let ctx = EvalCtx { vector_failure: None, ..*ctx };
         let key = |t: Tick| cache::layer_key(&ctx.at(t), layer, 1.0, false, false);
         let k0 = key(*times.first()?)?;
         let moves = [times.get(n / 2), times.last()].into_iter().flatten().any(|t| key(*t) != Some(k0));

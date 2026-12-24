@@ -40,6 +40,7 @@ pub use eval::{EvalCtx, ExprHost, effect_bounds, source_effect_bounds, source_si
 use rayon::prelude::*;
 
 mod accel;
+mod failure;
 mod footage;
 mod footage_view;
 mod frames;
@@ -49,6 +50,7 @@ mod opts;
 mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
+pub use failure::StrictFailure;
 pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
     missing_item_problem, vector_fit,
@@ -78,7 +80,7 @@ pub struct Renderer<'a> {
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
     /// renderers of a strict export, those of its expressions included
     /// ([`EvalCtx::vector_failure`]). Preview leaves this unset.
-    pub vector_failure: Option<&'a std::sync::Arc<std::sync::OnceLock<String>>>,
+    pub vector_failure: Option<&'a StrictFailure>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,

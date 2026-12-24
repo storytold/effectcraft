@@ -374,7 +374,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     Ok(report)
 }
 
-fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
+fn check_vector_draw(failure: &effectcraft_render::StrictFailure) -> Result<()> {
     match failure.get() {
         Some(why) => Err(ExportError::Unsupported(why.clone())),
         None => Ok(()),
@@ -382,7 +382,7 @@ fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
 }
 
 pub(crate) struct State<'p> {
-    vector_failure: &'p std::sync::OnceLock<String>,
+    vector_failure: &'p effectcraft_render::StrictFailure,
     t0: Instant,
     total: u64,
     done: u64,

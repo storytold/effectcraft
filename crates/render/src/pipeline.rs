@@ -1239,7 +1239,7 @@ impl<'a> Renderer<'a> {
                         && let Some(failure) = self.vector_failure
                         && !self.footage.called_off()
                     {
-                        failure.get_or_init(|| match self.proxy_for(item) {
+                        failure.note(|| match self.proxy_for(item) {
                             Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
                             None => format!("Could not draw or decode {}", f.path),
                         });
@@ -1288,7 +1288,7 @@ impl<'a> Renderer<'a> {
         if !f.has_video || self.footage.called_off() || (f.kind != FootageKind::Video && !crate::is_vector_footage(f)) {
             return;
         }
-        failure.get_or_init(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
+        failure.note(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
             Some(why) => format!("Could not decode {}: {why}", f.path),
             None => format!("Could not decode {}", f.path),
         });

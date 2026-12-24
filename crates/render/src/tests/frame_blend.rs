@@ -344,7 +344,7 @@ fn check_failed_sample(rate: FrameRate, frame: i64) {
     let mut renderer = Renderer::new(&p, &MissingSecond, RenderOpts::default());
     // Preview can still display the available picture.
     assert_eq!(renderer.comp_frame(cid, time).get(4, 4)[0], 1.0);
-    let problem = Arc::new(std::sync::OnceLock::new());
+    let problem = crate::StrictFailure::default();
     renderer.vector_failure = Some(&problem);
     let _ = renderer.comp_frame(cid, time);
     assert!(problem.get().is_some_and(|message| message.contains("clip.mov")), "{problem:?}");
@@ -389,7 +389,7 @@ fn strict_movie_read_latches_only_a_failure_that_persists() {
             let (p, cid) = setup_rated(mode, (16, 8), rate, None);
             let time = FrameRate::FPS_30.tick_of(frame);
             let src = FailsFirst { fails: std::sync::Mutex::new(fails) };
-            let problem = Arc::new(std::sync::OnceLock::new());
+            let problem = crate::StrictFailure::default();
             // The probe hits the failures; its frame is thrown away.
             let mut probe = Renderer::new(&p, &src, RenderOpts::default());
             probe.vector_failure = Some(&problem);
@@ -472,7 +472,7 @@ fn a_called_off_vector_draw_latches_no_failure() {
         (f.path, f.codec, f.kind) = ("art.svg".into(), "SVG".into(), FootageKind::Still);
         p.comp_mut(cid).unwrap().layers[0].switches.collapse = true;
         let src = crate::CancellableFootage { inner: &crate::NoFootage, cancel: Arc::new(AtomicBool::new(cancelled)), pictured: None };
-        let problem = Arc::new(std::sync::OnceLock::new());
+        let problem = crate::StrictFailure::default();
         let mut r = Renderer::new(&p, &src, RenderOpts::default());
         r.vector_failure = Some(&problem);
         let _ = r.comp_frame(cid, Tick::ZERO);
@@ -503,7 +503,7 @@ fn strict_vector_draw_requires_the_selected_ordinary_picture() {
         }
         for cancelled in [false, true] {
             let src = crate::CancellableFootage { inner: &crate::NoFootage, cancel: Arc::new(std::sync::atomic::AtomicBool::new(cancelled)), pictured: None };
-            let problem = Arc::new(std::sync::OnceLock::new());
+            let problem = crate::StrictFailure::default();
             let mut r = Renderer::new(&p, &src, RenderOpts::default());
             r.vector_failure = Some(&problem);
             let _ = r.comp_frame(cid, Tick::ZERO);
@@ -533,7 +533,7 @@ fn strict_vector_draw_retries_at_render_scale_when_ordinary_size_is_unavailable(
     }
     p.comp_mut(cid).unwrap().layers[0].switches.collapse = true;
     let src = Transient(AtomicBool::new(false));
-    let problem = Arc::new(std::sync::OnceLock::new());
+    let problem = crate::StrictFailure::default();
     let mut r = Renderer::new(&p, &src, RenderOpts::default());
     r.vector_failure = Some(&problem);
     assert!(r.comp_frame(cid, Tick::ZERO).get(4, 4)[3] > 0.0);

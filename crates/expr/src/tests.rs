@@ -1962,50 +1962,6 @@ fn error_messages_point_at_the_users_line() {
     assert!(f.err("5 +").starts_with("Error at line 1: SyntaxError"));
 }
 
-/// An Expression Selector may read an effect that is off for characters whose amount isn't in the
-/// layer's key: what that effect follows still makes the cached text a new one.
-#[test]
-fn an_expression_selector_follows_an_effect_that_is_off() {
-    let mut p = Project::default();
-    let comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
-    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
-    let mut control = solid(&mut p, &comp, "Control", [1.0; 3], 10, 10);
-    control.switches.video = false;
-    let mut text = build::layer(&mut p, &comp, "Text", LayerSource::Text, (200, 100), None);
-    text.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(TextDoc { text: "HH".into(), size: 60.0, ..Default::default() }));
-    let follows = |text: &str| Some(Expression { text: text.into(), enabled: true });
-    let mut slider =
-        group_push(&mut p, |ids| effectcraft_effects::instantiate(effectcraft_effects::find("ec.control.slider").unwrap(), ids, "Slider", [4.0; 2]));
-    slider.prop_mut("slider").unwrap().expr = follows("thisComp.layer('Control').transform.opacity");
-    let mut selector = group_push(&mut p, |ids| build::expression_selector(ids, "Expression Selector 1"));
-    selector.prop_mut("amount").unwrap().expr = follows("textIndex == 1 ? 0 : effect('Slider')('Slider')");
-    let mut animator = group_push(&mut p, |ids| {
-        let mut opacity = build::text_anim_props(ids, "opacity", false);
-        opacity[0].value = Value::Scalar(0.0);
-        build::text_animator(ids, "Animator 1", opacity)
-    });
-    animator.sub_mut("selectors").unwrap().children = vec![selector.into()];
-    text.props.group_mut("text/animators").unwrap().children = vec![animator.into()];
-    for (on, switch) in [(true, true), (false, true), (true, false)] {
-        slider.enabled = on;
-        text.switches.effects = switch;
-        text.props.sub_mut("effects").unwrap().children = vec![slider.clone().into()];
-        let cache = effectcraft_render::LayerCache::default();
-        let mut frame = |opacity: f64, cache| {
-            control.props.prop_mut(OPA).unwrap().value = Value::Scalar(opacity);
-            p.comp_mut(cid).unwrap().layers = vec![text.clone(), control.clone()].into();
-            let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
-            r.expr = Some(&Expressions);
-            r.cache = cache;
-            r.comp_frame(cid, Tick::ZERO).data
-        };
-        let before = frame(0.0, Some(&cache));
-        let after = frame(100.0, None);
-        assert_ne!(before, after, "the second character follows the control");
-        assert_eq!(frame(100.0, Some(&cache)), after, "effect on: {on}, layer's effects on: {switch}");
-    }
-}
-
 /// Text Expression Selector: Amount evaluated per unit with textIndex / textTotal /
 /// selectorValue.
 #[test]

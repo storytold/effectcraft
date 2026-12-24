@@ -12,12 +12,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use effectcraft_geom::{Mat3, vec2};
 use effectcraft_project::{ItemId, Layer};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
-use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer};
+use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer, StrictFailure};
 use effectcraft_time::Tick;
 
 /// A rendered layer buffer: straight-from-the-renderer premultiplied pixels with the layer
@@ -33,14 +33,13 @@ struct Sampled {
 }
 
 /// The project, comp, layer, time, whether after effects, the layer's fingerprint, and the strict
-/// render ([`EvalCtx::vector_failure`]; 0: none) that sampled it. A strict render takes only what it
+/// job ([`EvalCtx::vector_failure`]) that sampled it, if one did. A strict job takes only what it
 /// sampled itself: another render may have gone on without the picture, or read the movie before its
 /// file was damaged.
-type Key = (usize, u64, u64, u64, bool, u64, usize);
+type Key = (usize, u64, u64, u64, bool, u64, Option<u64>);
 
-/// A sampled buffer, the source files it was made of, and the strict render that sampled it, held
-/// so that no later one gets the address it has in the [`Key`].
-type Entry = (Option<Sampled>, Arc<ReadFiles>, Option<Arc<OnceLock<String>>>);
+/// A sampled buffer, the source files it was made of, and why it is not whole in a strict job.
+type Entry = (Option<Sampled>, Arc<ReadFiles>, Option<String>);
 
 thread_local! {
     static CACHE: RefCell<HashMap<Key, Entry>> = RefCell::new(HashMap::new());
@@ -84,16 +83,19 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     if depth >= MAX_DEPTH {
         return None;
     }
-    let strict = ctx.vector_failure.map_or(0, |failure| Arc::as_ptr(failure) as usize);
+    let strict = ctx.vector_failure.map(StrictFailure::job);
     let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post), strict);
-    let note = |files: &ReadFiles| {
+    let used = |(out, files, unread): Entry| {
         if let Some(log) = ctx.reads {
-            log.note_all(files);
+            log.note_all(&files);
         }
+        if let (Some(failure), Some(why)) = (ctx.vector_failure, unread) {
+            failure.note(|| why);
+        }
+        out
     };
-    if let Some((hit, files, _)) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        note(&files);
-        return hit;
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return used(hit);
     }
     DEPTH.with(|d| *d.borrow_mut() += 1);
     struct Pop;
@@ -108,7 +110,9 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     let mut r = Renderer::new(ctx.project, footage, RenderOpts { motion_blur: false, ..Default::default() });
     r.expr = ctx.expr;
     r.reads = Some(&log);
-    r.vector_failure = ctx.vector_failure;
+    // (noted wherever the buffer is used, as its files are)
+    let failure = ctx.vector_failure.map(StrictFailure::apart);
+    r.vector_failure = failure.as_ref();
     let ectx = r.eval_ctx(comp, Tick::from_seconds_f64(t))?;
     let out = if post {
         r.layer_content(&ectx, layer).map(|b| {
@@ -126,16 +130,15 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     } else {
         r.layer_source(&ectx, layer).map(|b| Sampled { img: Arc::new(b.img), offset: b.offset, scale: b.scale, mapping: Mat3::IDENTITY })
     };
-    let files = Arc::new(log.into_files());
-    note(&files);
+    let entry: Entry = (out, Arc::new(log.into_files()), failure.and_then(StrictFailure::into_inner));
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= MAX_CACHE {
             c.clear();
         }
-        c.insert(key, (out.clone(), files, ctx.vector_failure.cloned()));
+        c.insert(key, entry.clone());
     });
-    out
+    used(entry)
 }
 
 /// The average colour (straight RGBA, 0..1) of `layer`'s pixels in the box `point ± radius`

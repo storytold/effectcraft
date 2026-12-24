@@ -4,7 +4,6 @@
 //! property at comp time `t` first maps `t` through the layer's start time and stretch.
 
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
 
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec2, vec3};
 use effectcraft_keyframe::{Value, evaluate, evaluate_orientation};
@@ -60,7 +59,7 @@ pub struct EvalCtx<'a> {
     /// Where a strict render notes a picture it could not read: the renderer's
     /// [`Renderer::vector_failure`](crate::Renderer::vector_failure) while rendering, so that a
     /// movie only an expression reads (`sampleImage`) fails it as one that is drawn does.
-    pub vector_failure: Option<&'a Arc<OnceLock<String>>>,
+    pub vector_failure: Option<&'a crate::StrictFailure>,
 }
 
 impl<'a> EvalCtx<'a> {

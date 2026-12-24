@@ -24,8 +24,9 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
-use effectcraft_project::{FootageKind, GroupKind, ItemKind, Layer, LayerSource, Node, PropGroup, styles};
+use effectcraft_project::{FootageKind, ItemKind, Layer, LayerSource, Node, PropGroup};
 
+use crate::StrictFailure;
 use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_disk_key};
 use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
@@ -704,7 +705,7 @@ fn time_dependent(layer: &Layer, effects: bool) -> bool {
         && let Some(fx) = layer.effects()
     {
         for g in fx.groups() {
-            if let GroupKind::Effect { effect } = &g.kind
+            if let effectcraft_project::GroupKind::Effect { effect } = &g.kind
                 && g.enabled
                 && effectcraft_effects::is_time_dependent(effect)
             {
@@ -753,6 +754,8 @@ fn hash_blend_spans(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
+/// Feed every property of `g` that can change over time (keyframes or expression) as its value
+/// at the context time. The static structure is hashed separately.
 /// Mix the collapsed-instance overrides that target `layer` into a cache key. They replace values
 /// without editing the layer, so a key without them would reuse another instance's buffer.
 fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
@@ -773,13 +776,7 @@ fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
-/// Feed every property of `g` that can change over time (keyframes or expression) as its value
-/// at the context time. The static structure is hashed separately.
 fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
-    if !reaches_picture(layer, g) {
-        return;
-    }
-    let style_list = g.match_id == styles::GROUP;
     for c in &g.children {
         match c {
             Node::Prop(p) => {
@@ -788,24 +785,8 @@ fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
                     hash_debug(h, &ctx.value(layer, p));
                 }
             }
-            // A layer style that is off draws nothing; Blending Options are always read.
-            Node::Group(sub) if style_list && !sub.enabled && sub.match_id != styles::BLENDING => {}
             Node::Group(sub) => hash_values(h, ctx, layer, sub),
         }
-    }
-}
-
-/// Whether values in `g` can change what `layer` draws. Those of an effect, shape, text animator,
-/// selector, paint stroke or puppet pin that is off can't, and evaluating them isn't free of
-/// consequence: an expression there may sample a movie, and a strict render fails for one it can't
-/// read. Two exceptions, both on text: it runs along a mask that is off all the same, and an
-/// Expression Selector may read any value for characters whose amount isn't in the key.
-fn reaches_picture(layer: &Layer, g: &PropGroup) -> bool {
-    match g.kind {
-        GroupKind::Mask { .. } => g.enabled || matches!(layer.source, LayerSource::Text),
-        GroupKind::Effect { .. } => (g.enabled && layer.switches.effects) || per_character_expressions(layer),
-        GroupKind::Indexed => g.enabled || per_character_expressions(layer),
-        _ => true,
     }
 }
 
@@ -844,7 +825,7 @@ fn reads_other_times(layer: &Layer, effects: Option<usize>) -> bool {
         && layer.effects().is_some_and(|fx| {
             fx.groups().take(effects.unwrap_or(usize::MAX)).any(|g| {
                 g.enabled
-                    && matches!(&g.kind, GroupKind::Effect { effect }
+                    && matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect }
                         if effect.starts_with("ec.time.")
                             || effectcraft_effects::reads_param_history(effect)
                             || (!effect.starts_with("ec.") && effectcraft_effects::plugin::reads_other_times(effect)))
@@ -881,7 +862,7 @@ fn cached_footage(ctx: &EvalCtx, item: effectcraft_project::ItemId) -> bool {
 /// Motion Blur switch: a nested comp may follow the switch of the comp it is rendered in
 /// (`Renderer::comp_motion_blur`), which this key does not see, so it stays conservative.
 fn mask_motion_blur(layer: &Layer, blur: bool) -> bool {
-    use effectcraft_project::MaskMotionBlur;
+    use effectcraft_project::{GroupKind, MaskMotionBlur};
     fn animated(g: &PropGroup) -> bool {
         g.children.iter().any(|c| match c {
             Node::Prop(p) => !p.keys.is_empty() || p.has_expression(),
@@ -933,9 +914,24 @@ fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, f
     key_any(ctx, layer, scale, draft, blur, footage, EffectScope::All)
 }
 
+/// `key` worked out from the values at `ctx`; none if an expression among them samples a picture
+/// that a strict render can't read. That alone is no reason for the render to fail: a key also
+/// takes in values that nothing draws with (an effect that is off). Without a key the layer is
+/// drawn, which fails the render if it needs the picture.
+fn unless_unread(ctx: &EvalCtx, key: impl FnOnce(&EvalCtx) -> Option<u64>) -> Option<u64> {
+    let failure = ctx.vector_failure.map(StrictFailure::apart);
+    let ctx: EvalCtx = *ctx;
+    let key = key(&EvalCtx { vector_failure: failure.as_ref(), ..ctx })?;
+    failure.is_none_or(|failure| failure.get().is_none()).then_some(key)
+}
+
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
 /// the effect stack reaches into the key (see [`EffectScope`]).
 fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
+    unless_unread(ctx, |ctx| key_of(ctx, layer, scale, draft, blur, footage, effects))
+}
+
+fn key_of(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
     let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
     ctx.comp.frame_rate.as_f64().to_bits().hash(&mut h);
     ctx.comp.enable_frame_blending.hash(&mut h);
@@ -1012,7 +1008,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     for c in &layer.props.children {
         // Transform is applied later; Layer Styles are keyed separately (see [`styles_key`]).
         if let Node::Group(g) = c
-            && (g.match_id == "transform" || g.match_id == styles::GROUP)
+            && (g.match_id == "transform" || g.match_id == effectcraft_project::styles::GROUP)
         {
             continue;
         }
@@ -1095,8 +1091,10 @@ pub(crate) fn reads_layers(ctx: &EvalCtx, layer: &Layer) -> bool {
 fn reads_comp_scene(layer: &Layer) -> bool {
     layer.switches.effects
         && layer.effects().is_some_and(|fx| {
-            fx.groups()
-                .any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::READS_COMP_SCENE.contains(&effect.as_str())))
+            fx.groups().any(|g| {
+                g.enabled
+                    && matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effectcraft_effects::READS_COMP_SCENE.contains(&effect.as_str()))
+            })
         })
 }
 
@@ -1104,14 +1102,16 @@ fn reads_comp_scene(layer: &Layer) -> bool {
 /// the outside of a Stroke is in the body or a pass + the Layer Styles group: structure, eye
 /// switches, values, keyframes, expressions and their values at the context time — Global Light
 /// included, as every layer mirrors it in its Blending Options).
-pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
-    let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
-    layer.blend_mode.hash(&mut h);
-    if let Some(g) = layer.layer_styles() {
-        hash_debug(&mut h, g);
-        hash_values(&mut h, ctx, layer, g);
-    }
-    h.finish()
+pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> Option<u64> {
+    unless_unread(ctx, |ctx| {
+        let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
+        layer.blend_mode.hash(&mut h);
+        if let Some(g) = layer.layer_styles() {
+            hash_debug(&mut h, g);
+            hash_values(&mut h, ctx, layer, g);
+        }
+        Some(h.finish())
+    })
 }
 
 /// A sub-key of `key` (styled layer passes, flattened buffer).
