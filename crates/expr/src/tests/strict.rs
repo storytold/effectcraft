@@ -187,10 +187,22 @@ fn a_strict_render_takes_no_cached_layer_that_lacks_a_picture() {
     let layers = &mut p.comp_mut(main).unwrap().layers;
     layers.truncate(2);
     layers[1].switches.video = false;
+    let mut text = p.clone();
+    moving_text(&mut text, main);
+    let c = text.comp_mut(main).unwrap();
+    c.enable_motion_blur = false;
+    let animators = c.layers[0].props.group_mut("text/animators").unwrap();
+    animators.children.remove(0);
+    let animator = animators.children[0].as_group_mut().unwrap();
+    animator.enabled = true;
+    // The layer's key holds the first character's amount only, but the text is measured with all of
+    // them before its buffer is looked up.
+    let amount = animator.sub_mut("selectors").unwrap().children[0].as_group_mut().unwrap().prop_mut("amount").unwrap();
+    amount.expr = Some(Expression { text: format!("textIndex == 1 ? 0 : {}", alpha_of("Movie")), enabled: true });
     let mut styled = p.clone();
     styled.comp_mut(main).unwrap().layers[0].props.children.push(styles.into());
     p.comp_mut(main).unwrap().layers[0].props.sub_mut("effects").unwrap().children = vec![blur.into()];
-    for (sampled_by, p) in [("effect", p), ("style", styled)] {
+    for (sampled_by, p) in [("effect", p), ("style", styled), ("second character", text)] {
         let cache = LayerCache::default();
         frame(&p, main, Some(&cache), None);
         let kept = cache.stats();
@@ -215,6 +227,28 @@ fn a_strict_render_samples_every_picture_itself() {
         assert_eq!(alpha, if damaged { 0.0 } else { 100.0 }, "damaged: {damaged}, strict: {strict}");
         assert_eq!(failure.get().is_some(), damaged && strict, "damaged: {damaged}, strict: {strict}");
     }
+}
+
+/// Samples nest up to a limit, past which nothing is read. What a sample needed further out doesn't
+/// fail a strict render that needs it only at the limit.
+#[test]
+fn a_strict_render_needs_no_movie_past_the_nesting_limit() {
+    let (mut p, main) = movie_project();
+    let c = p.comp(main).unwrap().clone();
+    let blur = effectcraft_effects::find("ec.blur.gaussian").unwrap();
+    for (name, sampled) in [("Far", "Movie"), ("Near", "Far")] {
+        let mut layer = solid(&mut p, &c, name, [1.0; 3], 8, 8);
+        let mut blur = group_push(&mut p, |ids| effectcraft_effects::instantiate(blur, ids, "Blur", [4.0, 4.0]));
+        blur.prop_mut("blurriness").unwrap().expr = Some(Expression { text: alpha_of(sampled), enabled: true });
+        layer.props.sub_mut("effects").unwrap().children = vec![blur.into()];
+        p.comp_mut(main).unwrap().layers.push(layer);
+    }
+    let (movie, job) = (Movie(AtomicBool::new(true)), StrictFailure::default());
+    let apart = job.apart();
+    value(&p, main, &movie, &alpha_of("Far"), Some(&apart));
+    assert!(apart.get().is_some());
+    value(&p, main, &movie, &alpha_of("Near"), Some(&job));
+    assert_eq!(job.get(), None);
 }
 
 /// Nor does it take one to see whether a text moves within a frame, and so whether to blur it.

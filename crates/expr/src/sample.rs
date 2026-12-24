@@ -32,11 +32,12 @@ struct Sampled {
     mapping: Mat3,
 }
 
-/// The project, comp, layer, time, whether after effects, the layer's fingerprint, and the strict
-/// job ([`EvalCtx::vector_failure`]) that sampled it, if one did. A strict job takes only what it
-/// sampled itself: another render may have gone on without the picture, or read the movie before its
-/// file was damaged.
-type Key = (usize, u64, u64, u64, bool, u64, Option<u64>);
+/// The project, comp, layer, time, whether after effects, the layer's fingerprint, the nesting depth
+/// (the layer's own expressions sample nothing at the limit), and the strict job
+/// ([`EvalCtx::vector_failure`]) that sampled it, if one did. A strict job takes only what it sampled
+/// itself: another render may have gone on without the picture, or read the movie before its file was
+/// damaged.
+type Key = (usize, u64, u64, u64, bool, u64, usize, Option<u64>);
 
 /// A sampled buffer, the source files it was made of, and why it is not whole in a strict job.
 type Entry = (Option<Sampled>, Arc<ReadFiles>, Option<String>);
@@ -84,7 +85,7 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
         return None;
     }
     let strict = ctx.vector_failure.map(StrictFailure::job);
-    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post), strict);
+    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post), depth, strict);
     let used = |(out, files, unread): Entry| {
         if let Some(log) = ctx.reads {
             log.note_all(&files);
