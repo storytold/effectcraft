@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_effects::paint;
-use effectcraft_project::{Footage, FootageKind, styles};
+use effectcraft_project::render_queue::ProxyUse;
+use effectcraft_project::{Footage, FootageKind, Proxy, styles};
 use effectcraft_render::{FootageSource, Image, LayerCache, StrictFailure};
 
 use super::*;
@@ -307,5 +308,31 @@ fn a_strict_render_samples_the_movie_its_instance_shows() {
         let alpha = crate::evaluate(&Expressions, &ctx, layer, layer.props.prop(OPA).unwrap(), &Value::Scalar(0.0), &alpha_of("Movie")).unwrap();
         assert_eq!(alpha.as_f64(), if replaced { 100.0 } else { 0.0 });
         assert_eq!(failure.get().is_none(), replaced, "{failure:?}");
+    }
+}
+
+/// An expression samples the original or the proxy as the render draws it (Render Settings ▸ Proxy
+/// Use), so a render without proxies needs none.
+#[test]
+fn a_strict_render_samples_what_its_proxy_use_says() {
+    let (mut p, main) = movie_project();
+    let LayerSource::Footage { item } = p.comp(main).unwrap().layers[1].source else { panic!() };
+    let item = p.item_mut(item).unwrap();
+    let ItemKind::Footage(original) = &mut item.kind else { panic!() };
+    item.proxy = Some(Box::new(Proxy { footage: original.clone(), enabled: true }));
+    original.path = "other.mov".into();
+    let movie = Movie(AtomicBool::new(true));
+    let job = StrictFailure::default();
+    for proxy in [ProxyUse::CurrentSettings, ProxyUse::UseNone, ProxyUse::UseAll, ProxyUse::UseCompOnly] {
+        let failure = job.apart();
+        let mut r = Renderer::new(&p, &movie, RenderOpts { proxy, ..Default::default() });
+        r.expr = Some(&Expressions);
+        r.vector_failure = Some(&failure);
+        let ctx = r.eval_ctx(main, Tick::ZERO).unwrap();
+        let layer = &ctx.comp.layers[0];
+        let alpha = crate::evaluate(&Expressions, &ctx, layer, layer.props.prop(OPA).unwrap(), &Value::Scalar(0.0), &alpha_of("Movie")).unwrap();
+        let original = matches!(proxy, ProxyUse::UseNone | ProxyUse::UseCompOnly);
+        assert_eq!(alpha.as_f64(), if original { 100.0 } else { 0.0 }, "{proxy:?}");
+        assert_eq!(failure.get().is_none(), original, "{proxy:?}: {failure:?}");
     }
 }

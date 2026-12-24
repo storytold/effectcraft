@@ -1735,6 +1735,7 @@ fn convert_one_expr(s: &mut Session, cid: ItemId, lid: LayerId, uid: Uid) -> Res
             media_overrides: &[],
             reads: None,
             vector_failure: None,
+            proxy: Default::default(),
         };
         keys.push(Keyframe::new(layer.layer_time(t), ctx.value(&layer, &pr)));
         t += fd;

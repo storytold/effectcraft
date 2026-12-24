@@ -225,6 +225,7 @@ fn rendered_matte_and_scale(s: &mut Session, x: f64, y: f64, scale: f64) -> (Str
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     let buf = s.renderer(effectcraft_render::RenderOpts { scale, ..Default::default() }).content_buf(&ctx, layer).unwrap();
     let (px, py) = buf.to_px([x, y]);

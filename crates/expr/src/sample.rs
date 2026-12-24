@@ -59,12 +59,12 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
 const MAX_CACHE: usize = 32;
 const MAX_DEPTH: usize = 2;
 
-/// A fingerprint of the layer's definition and of what this instance of its comp replaces (so
-/// neither edits nor other instances reuse stale pixels).
+/// A fingerprint of the layer's definition, of what this instance of its comp replaces and of the
+/// proxies in use (so neither edits nor other instances or renders reuse stale pixels).
 fn fingerprint(ctx: EvalCtx, layer: &Layer, post: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{layer:?}{:?}{:?}", ctx.property_overrides, ctx.media_overrides).hash(&mut h);
+    format!("{layer:?}{:?}{:?}{:?}", ctx.property_overrides, ctx.media_overrides, ctx.proxy).hash(&mut h);
     if post && ctx.effects_in_comp(layer) {
         ctx.project.comp(ctx.comp_id).map(|comp| (comp.width, comp.height, comp.pixel_aspect.to_bits())).hash(&mut h);
         let mut parent = layer.parent;
@@ -108,7 +108,7 @@ fn render(ctx: EvalCtx, layer: &Layer, post: bool) -> Option<Sampled> {
     let _pop = Pop;
     let footage: &dyn effectcraft_render::FootageSource = ctx.footage.unwrap_or(&NoFootage);
     let log = ReadLog::new();
-    let mut r = Renderer::new(ctx.project, footage, RenderOpts { motion_blur: false, ..Default::default() });
+    let mut r = Renderer::new(ctx.project, footage, RenderOpts { motion_blur: false, proxy: ctx.proxy, ..Default::default() });
     r.expr = ctx.expr;
     r.reads = Some(&log);
     // (noted wherever the buffer is used, as its files are)

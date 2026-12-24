@@ -51,6 +51,7 @@ fn frame(s: &Session, id: u64) -> (Vec3, Vec3) {
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     let (e, f, _) = layer_frame(&ctx, comp.layer(LayerId(id)).unwrap());
     (e, f)
@@ -258,6 +259,7 @@ fn frame_at(s: &Session, id: u64, t: Tick) -> (Vec3, Vec3, Vec3) {
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     layer_frame(&ctx, comp.layer(LayerId(id)).unwrap())
 }

@@ -60,6 +60,7 @@ impl Env {
             media_overrides: &[],
             reads: None,
             vector_failure: None,
+            proxy: Default::default(),
         }
     }
 }

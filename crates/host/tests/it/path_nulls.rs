@@ -55,6 +55,7 @@ fn drawn(s: &Session, l: u64) -> Vec<[f64; 2]> {
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     effectcraft_engine::viewer::layer_vertices(&ctx, comp.layer(effectcraft_project::LayerId(l)).unwrap())
 }

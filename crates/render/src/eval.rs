@@ -60,13 +60,28 @@ pub struct EvalCtx<'a> {
     /// [`Renderer::vector_failure`](crate::Renderer::vector_failure) while rendering, so that a
     /// movie only an expression reads (`sampleImage`) fails it as one that is drawn does.
     pub vector_failure: Option<&'a crate::StrictFailure>,
+    /// Which proxies an expression samples (`sampleImage`): those that the renderer draws
+    /// ([`RenderOpts::proxy`](crate::RenderOpts::proxy)).
+    pub proxy: effectcraft_project::render_queue::ProxyUse,
 }
 
 impl<'a> EvalCtx<'a> {
     /// A context for `comp` at `time` with no expressions, footage, overrides, read log or place
-    /// to note a failure.
+    /// to note a failure, in which each item's own switch chooses its proxy.
     pub fn new(project: &'a Project, comp_id: ItemId, comp: &'a Comp, time: Tick) -> EvalCtx<'a> {
-        EvalCtx { project, comp_id, comp, time, expr: None, footage: None, property_overrides: &[], media_overrides: &[], reads: None, vector_failure: None }
+        EvalCtx {
+            project,
+            comp_id,
+            comp,
+            time,
+            expr: None,
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+            vector_failure: None,
+            proxy: Default::default(),
+        }
     }
     pub fn at(&self, time: Tick) -> EvalCtx<'a> {
         EvalCtx { time, ..*self }

@@ -101,7 +101,7 @@ fn picture_layers(comp: &Comp) -> BTreeSet<LayerId> {
 impl Session {
     /// `sampleImage` can name a layer in another comp dynamically. In that case preserve preflight's
     /// conservative layer traversal instead of trying to infer read targets without evaluating it.
-    pub(crate) fn has_picture_expressions(&self) -> bool {
+    fn has_picture_expressions(&self) -> bool {
         self.project.comps().any(|(_, comp)| {
             comp.layers.iter().any(|layer| {
                 let mut found = false;

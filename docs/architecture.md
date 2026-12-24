@@ -729,8 +729,8 @@ comp background) with BT.601 / BT.709 / BT.2020 luma and colour-difference coeff
 Expressions are JavaScript, run by boa, with After Effects' object model (`thisComp`, `thisLayer`,
 `time`, `value`, `wiggle`, `loopOut`, vector maths on arrays, and so on). A syntax error keeps the
 text, disables the expression and shows a warning, like After Effects. `sampleImage` renders the
-sampled layer through the evaluating renderer's footage source (`EvalCtx::footage`), cached per
-thread and frame; a strict render (`EvalCtx::vector_failure`) takes only what it sampled itself, and
+sampled layer through the evaluating renderer's footage source (`EvalCtx::footage`) and with its choice
+of proxies (`EvalCtx::proxy`), cached per thread and frame; a strict render (`EvalCtx::vector_failure`) takes only what it sampled itself, and
 fails when it cannot decode a movie it samples as when it draws one. `footage(name)` reads data
 footage (JSON, CSV, TSV imported with File ▸ Import, text kept in the project) through `sourceData`, `sourceText` and `dataValue`. `expr.errors`
 lists failing expressions on demand. The viewer's error bar uses the same checks against an

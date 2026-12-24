@@ -992,11 +992,7 @@ impl Session {
         if let Some(off) = offload {
             let id = crate::offload::next_id();
             let inbox = Arc::new(crate::offload::Inbox::default());
-            let mut modes: Vec<_> = items.iter().flatten().map(|(item, _)| item.settings.proxy_use).collect();
-            // `sampleImage` follows the items' own proxy switches.
-            if self.has_picture_expressions() {
-                modes.push(ProxyUse::CurrentSettings);
-            }
+            let modes: Vec<_> = items.iter().flatten().map(|(item, _)| item.settings.proxy_use).collect();
             let req = crate::offload::WorkerRequest {
                 id,
                 project: self.project.to_json(),

@@ -229,10 +229,6 @@ opened or decoded. This includes a selected movie proxy, and a movie on a hidden
 layer that an expression reads with `sampleImage`. It leaves the previous
 output in place. Use `allowMissing` only if a missing picture is acceptable.
 
-`sampleImage` doesn't follow Proxy Use. It reads an item's proxy while that proxy is
-switched on for the item, also with `proxyUse: none`. To sample the original, switch the
-item's proxy off.
-
 A strict render stages a replacement and does not write through links. It fails an item whose
 existing output is a symbolic link, is not a regular file, or has other hard links, and leaves
 that output as it was. Point the item's Output To at the real file, or remove the link. With

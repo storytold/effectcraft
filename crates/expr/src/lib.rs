@@ -231,6 +231,7 @@ fn evaluate_out(
         media_overrides: ctx.media_overrides,
         reads: ctx.reads,
         vector_failure: ctx.vector_failure,
+        proxy: ctx.proxy,
     };
     let comp = ctx.comp_id.0;
     let path = layer.props.path_of(prop.uid).unwrap_or_else(|| format!("@{}", prop.uid));

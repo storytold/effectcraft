@@ -721,6 +721,7 @@ fn active_cam(s: &Session) -> effectcraft_render::three_d::CameraState {
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     effectcraft_render::three_d::camera::active_camera(&ctx)
 }

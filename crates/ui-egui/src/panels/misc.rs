@@ -421,6 +421,7 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
                 media_overrides: &[],
                 reads: None,
                 vector_failure: None,
+                proxy: Default::default(),
             };
             // The keyframed value before the expression: what `prop.set` writes and scrubs from.
             let raw = pr.value_at(layer.layer_time(ectx.time)).as_vec2();

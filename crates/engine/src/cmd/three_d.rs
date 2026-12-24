@@ -566,6 +566,7 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     let through = vs.through_camera(comp, t, vs.active());
     let cam = match through.filter(|l| comp.active_camera(t).map(|a| a.id) != Some(l.id)) {
@@ -675,6 +676,7 @@ fn layer_quads(s: &Session, cid: ItemId, ids: &[LayerId], t: Tick) -> Vec<[Vec3;
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     comp.layers
         .iter()
@@ -770,6 +772,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
                 media_overrides: &[],
                 reads: None,
                 vector_failure: None,
+                proxy: Default::default(),
             };
             let state = camera::layer_camera(&ctx, l);
             let pw = camera::parent_world(&ctx, l);
@@ -887,6 +890,7 @@ fn layer_points(s: &Session, cid: ItemId, ids: &[LayerId], t: Tick) -> Vec<Vec3>
         media_overrides: &[],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     let mut out = vec![];
     for l in comp.layers.iter().filter(|l| ids.contains(&l.id)) {

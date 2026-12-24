@@ -342,36 +342,3 @@ fn worker_proxy_files_follow_queue_settings_and_include_sequence_frames() {
     assert_eq!(files.iter().filter(|p| *p == "proxy1.png").count(), 1);
     assert!(files.contains(&"proxy2.png".into()));
 }
-
-/// `sampleImage` reads the proxy that is switched on for an item, whatever the queue item's Proxy Use
-/// says. Without the file, a strict render in the worker would fail.
-#[test]
-fn a_render_worker_gets_the_proxies_that_expressions_can_sample() {
-    use effectcraft_project::{Footage, Proxy};
-    /// Keeps the files of the job it is given.
-    #[derive(Default)]
-    struct Files(Mutex<Vec<String>>);
-    impl Offload for Files {
-        fn start(&self, req: WorkerRequest, _: Arc<Inbox>) -> Result<(), String> {
-            *self.0.lock().unwrap() = req.files;
-            Ok(())
-        }
-        fn cancel(&self, _: u64) {}
-    }
-    let mut s = Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), ..Default::default() };
-    s.execute("comp.new", serde_json::json!({"width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
-    let comp = s.active_comp_id().unwrap();
-    let solid = s.execute("layer.newSolid", serde_json::json!({})).unwrap()["layer"].clone();
-    let footage = Footage { path: "proxy.mov".into(), has_video: true, ..Default::default() };
-    Arc::make_mut(&mut s.project).items.get_mut(&comp).unwrap().proxy = Some(Box::new(Proxy { footage, enabled: true }));
-    for (expression, expected) in [("", vec![]), ("thisLayer.sampleImage([8, 8])[3] * 100", vec!["proxy.mov".to_string()])] {
-        s.execute("prop.setExpression", serde_json::json!({"layer": solid, "path": "transform/opacity", "expression": expression})).unwrap();
-        s.execute("renderQueue.add", serde_json::json!({"output": "/x.gif"})).unwrap();
-        let files = Arc::new(Files::default());
-        s.offload = Some(files.clone());
-        s.start_render(false).unwrap();
-        assert_eq!(*files.0.lock().unwrap(), expected, "{expression}");
-        s.stop_render();
-        s.poll_render();
-    }
-}

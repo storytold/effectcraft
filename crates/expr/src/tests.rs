@@ -1788,6 +1788,7 @@ fn source_dimensions_follow_media_replacement() {
         media_overrides: &[media],
         reads: None,
         vector_failure: None,
+        proxy: Default::default(),
     };
     assert_eq!(ctx.value(l, l.props.prop(ROT).unwrap()), Value::Scalar(130.0));
 }
@@ -1995,6 +1996,7 @@ fn text_expression_selector_values() {
             media_overrides: &[],
             reads: None,
             vector_failure: None,
+            proxy: Default::default(),
         };
         let doc = effectcraft_render::text::source_text(&ctx, l).unwrap();
         let lay = effectcraft_text::layout_doc(&doc);
