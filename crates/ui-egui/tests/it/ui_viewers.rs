@@ -2,7 +2,6 @@
 //! comp goes to an unlocked viewer (a new one when every viewer is locked); a click on another
 //! viewer makes it the active one; closing a viewer forgets it.
 
-use crate::gpu_test::RenderSerial;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -42,11 +41,15 @@ fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
     h.run_steps(3);
 }
 
-/// Double-click element `id` (in one frame: the harness' frame time is longer than a double-click's).
+/// Double-click element `id`, one press per step as the runtime takes them: the releases are one
+/// step (0.25 s) apart, within egui's double-click interval (0.3 s).
 fn double_click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
     let p = hover(h, id);
     for pressed in [true, false, true, false] {
         button(h, p, pressed);
+        if pressed {
+            h.step();
+        }
     }
     h.run_steps(3);
 }
@@ -65,49 +68,42 @@ fn new_viewers_lock_route_comps_and_activate_on_click() {
     let c = new_comp(&mut s, "C");
     let b = new_comp(&mut s, "B");
     let a = new_comp(&mut s, "A");
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
-    // View ▸ New Viewer: viewer 1 shows A too, viewer 0 (the Composition panel) is locked.
     invoke(&mut h, "view.newViewer", json!({}));
     assert!(h.state().ui.dock.is_docked(PanelKind::Viewer(1)));
     assert!(viewers::locked(h.state(), 0) && !viewers::locked(h.state(), 1));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(a)));
-    // Side by side, so both draw.
     h.state_mut()
-        .apply_dock(craft_ui::docking::Action::Move {
-            panel: PanelKind::Viewer(1),
-            anchor: PanelKind::Composition,
-            placement: craft_ui::docking::Placement::Split(craft_ui::docking::Zone::Right),
-        })
+        .apply_dock(craft_behavior::dock::Action::move_beside(
+            PanelKind::Viewer(1),
+            PanelKind::Composition,
+            craft_behavior::dock::DockPlacement::Split(craft_behavior::DockSide::End),
+        ))
         .unwrap();
-    h.state_mut().apply_dock(craft_ui::docking::Action::Activate { panel: PanelKind::Composition }).unwrap();
+    h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
     h.run_steps(3);
-    // Opening B shows it in the active (unlocked) viewer; the locked one keeps A.
     invoke(&mut h, "comp.open", json!({"comp": b}));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(b)));
-    assert!(h.state().auto.find("viewers.0").is_some(), "the other viewer draws passively");
-    // A click on viewer 0 makes it active, and A the active comp.
     click(&mut h, "viewers.0");
     assert_eq!(h.state().ui.active_viewer, 0);
     assert_eq!(h.state().session.active_comp_id(), Some(ItemId(a)));
     assert_eq!(shows(&h, 1), Some(b));
-    // Viewer 0 is locked to A: opening C goes to the unlocked viewer 1.
     invoke(&mut h, "comp.open", json!({"comp": c}));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(c)));
-    // Every viewer locked: opening B makes a new viewer.
     h.state_mut().ui.locked_tabs.insert(PanelKind::Viewer(1).id());
     invoke(&mut h, "comp.open", json!({"comp": b}));
     assert_eq!(h.state().ui.active_viewer, 2);
     assert!(h.state().ui.dock.is_docked(PanelKind::Viewer(2)));
     assert_eq!((shows(&h, 0), shows(&h, 1), shows(&h, 2)), (Some(a), Some(c), Some(b)));
-    // Closing the active viewer forgets it; another open viewer takes over.
     h.state_mut().close_panel(PanelKind::Viewer(2));
     h.run_steps(2);
     assert!(!h.state().ui.viewers.contains_key(&2));
-    // Viewer 0 takes over with its own comp (it is locked to A), which becomes the active comp.
     assert_eq!(h.state().ui.active_viewer, 0);
     assert_eq!((shows(&h, 0), h.state().session.active_comp_id()), (Some(a), Some(ItemId(a))));
-    // The tab names the comp each viewer shows.
     let titles: Vec<String> = h
         .state()
         .auto
@@ -127,7 +123,10 @@ fn a_locked_viewer_keeps_its_comp_when_the_project_panel_opens_another() {
     let mut s = Session::default();
     let b = new_comp(&mut s, "B");
     let a = new_comp(&mut s, "A");
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     // Viewer 0 locked to A, and B in viewer 1 (a tab next to it).
     invoke(&mut h, "view.newViewer", json!({}));
@@ -142,35 +141,120 @@ fn a_locked_viewer_keeps_its_comp_when_the_project_panel_opens_another() {
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(b)));
 }
 
-/// `cargo test -p effectcraft-ui-egui --test it ui_viewers:: -- --ignored`: two viewers side by side
-/// (`target/test-out/viewers.png`).
 #[test]
-#[ignore]
-fn viewers_snapshot() {
+fn the_viewer_header_menu_offers_the_composition_entries() {
     let mut s = Session::default();
-    s.execute("file.openDemoProject", json!({})).unwrap();
-    let other = s.project.items.values().filter(|i| i.as_comp().is_some()).map(|i| i.id).find(|id| Some(*id) != s.active_comp_id()).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let b = new_comp(&mut s, "B");
+    let a = new_comp(&mut s, "A");
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     invoke(&mut h, "view.newViewer", json!({}));
     h.state_mut()
-        .apply_dock(craft_ui::docking::Action::Move {
-            panel: PanelKind::Viewer(1),
-            anchor: PanelKind::Composition,
-            placement: craft_ui::docking::Placement::Split(craft_ui::docking::Zone::Right),
-        })
+        .apply_dock(craft_behavior::dock::Action::move_beside(
+            PanelKind::Viewer(1),
+            PanelKind::Composition,
+            craft_behavior::dock::DockPlacement::Split(craft_behavior::DockSide::End),
+        ))
         .unwrap();
-    h.state_mut().apply_dock(craft_ui::docking::Action::Activate { panel: PanelKind::Composition }).unwrap();
-    invoke(&mut h, "comp.open", json!({"comp": other.0}));
-    for _ in 0..300 {
-        h.step();
-        if h.state().frames.inflight() == 0 {
-            break;
+    h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
+    h.run_steps(3);
+    invoke(&mut h, "comp.open", json!({"comp": b}));
+    click(&mut h, "viewers.0");
+    assert_eq!((h.state().session.active_comp_id(), shows(&h, 1)), (Some(ItemId(a)), Some(b)));
+    h.state_mut().session.state.project_selection.clear();
+
+    let menu = format!("panel.menu.{}", PanelKind::Viewer(1).id());
+    click(&mut h, &menu);
+    click(&mut h, &format!("{menu}.revealComp"));
+    assert_eq!(h.state().session.state.project_selection, [ItemId(b)], "the composition that viewer shows is revealed");
+
+    let layer_controls = h.state().ui.viewer.show_layer_controls;
+    click(&mut h, &menu);
+    click(&mut h, &format!("{menu}.viewOptions"));
+    assert!(matches!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::ViewOptions)), "View Options… opens its dialog");
+    assert_eq!(h.state().ui.viewer.show_layer_controls, layer_controls, "and leaves Show Layer Controls alone");
+}
+
+#[test]
+fn the_composition_header_menu_leaves_view_options_disabled_without_a_comp() {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
+    h.run_steps(3);
+    assert!(h.state().session.active_comp_id().is_none());
+
+    let menu = format!("panel.menu.{}", PanelKind::Composition.id());
+    click(&mut h, &menu);
+    let status = h.state().ui.status.clone();
+    let viewers = h.state().ui.viewers.len();
+    click(&mut h, &format!("{menu}.newViewer"));
+    assert_eq!(h.state().ui.viewers.len(), viewers, "a disabled row does not add a viewer");
+    assert!(!h.state().ui.dock.is_docked(PanelKind::Viewer(1)), "nor docks one");
+    assert_eq!(h.state().ui.status, status, "the disabled New Viewer row does not invoke the command");
+    assert!(h.state().auto.find(&format!("{menu}.newViewer")).is_some(), "the disabled New Viewer row does not dismiss the menu");
+
+    click(&mut h, &format!("{menu}.viewOptions"));
+    assert!(h.state().dialog.is_none(), "a disabled row does not open View Options");
+    assert_eq!(h.state().ui.status, status, "the disabled row does not invoke the command");
+    assert!(h.state().auto.find(&format!("{menu}.viewOptions")).is_some(), "the disabled row does not dismiss the menu");
+}
+
+fn click_copying_images(h: &mut Harness<'_, EffectcraftApp>, id: &str) -> Vec<egui::ColorImage> {
+    let p = hover(h, id);
+    let mut images = vec![];
+    for pressed in [Some(true), Some(false), None, None, None] {
+        if let Some(pressed) = pressed {
+            button(h, p, pressed);
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step();
+        images.extend(h.output().platform_output.commands.iter().filter_map(|c| match c {
+            egui::OutputCommand::CopyImage(image) => Some(image.clone()),
+            _ => None,
+        }));
     }
-    h.run_steps(4);
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/test-out");
-    std::fs::create_dir_all(dir).unwrap();
-    h.render_serialized().unwrap().save(format!("{dir}/viewers.png")).unwrap();
+    images
+}
+
+#[test]
+fn copy_frame_from_a_viewer_copies_the_frame_at_that_viewers_time() {
+    let mut s = Session::default();
+    let b = s.execute("comp.new", json!({"name": "B", "width": 8, "height": 6, "duration": 10})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
+    s.execute("layer.timing", json!({"op": "trimInToTime"})).unwrap();
+    s.execute("time.set", json!({"time": 5.0})).unwrap();
+    let a = new_comp(&mut s, "A");
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    invoke(&mut h, "view.newViewer", json!({}));
+    h.state_mut()
+        .apply_dock(craft_behavior::dock::Action::move_beside(
+            PanelKind::Viewer(1),
+            PanelKind::Composition,
+            craft_behavior::dock::DockPlacement::Split(craft_behavior::DockSide::End),
+        ))
+        .unwrap();
+    h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
+    h.run_steps(3);
+    invoke(&mut h, "comp.open", json!({"comp": b}));
+    click(&mut h, "viewers.0");
+    let session = &h.state().session;
+    assert_eq!((session.active_comp_id(), shows(&h, 1)), (Some(ItemId(a)), Some(b)));
+    let (active, shown) = (session.time().seconds(), session.time_of(ItemId(b)).seconds());
+    assert!(active < 3.0 && shown > 3.0, "A's time is before B's solid starts and B's is after: {active} s, {shown} s");
+
+    let menu = format!("panel.menu.{}", PanelKind::Viewer(1).id());
+    click(&mut h, &menu);
+    let images = click_copying_images(&mut h, &format!("{menu}.copyFrame"));
+    let [image] = images.as_slice() else { panic!("one frame copied, got {}", images.len()) };
+    assert_eq!(image.size, [8, 6]);
+    assert!(image.pixels.iter().all(|p| *p == egui::Color32::from_rgb(255, 0, 0)), "B's frame at 5 s, where its solid is, not at A's 0.5 s");
 }

@@ -15,10 +15,9 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 
 | Layer | Crate (`effectcraft-…`) | Responsibility |
 |---|---|---|
-| L0 | `time` | `Tick` (254 016 000 000 per second), rational frame rates incl. NTSC, SMPTE and drop-frame timecode |
+| L0 | `time` (craft-libs `craft-time`, as `effectcraft_time`) | `Tick` (254 016 000 000 per second), rational frame rates incl. NTSC, SMPTE and drop-frame timecode |
 | L0 | `geom` | Vectors, matrices, quaternions, the layer transform (anchor, position, scale, orientation, rotation) |
 | L0 | `color` | sRGB and linear, HSL/HSV, luminance, the 38 blend modes, label colors |
-| L0 | `opusenc` | Opus encoder: RFC 6716 SILK (NB/MB/WB), hybrid (SWB/FB) and CELT (FB) modes chosen by bitrate and application (audio / voice), 48 kHz 20 ms packets, mono/stereo, and the RFC 7845 `OpusHead`, for WebM export audio |
 | L1 | `raster` | Premultiplied float images, sampling, affine and projective warps, blurs, compositing (parallel with rayon) |
 | L1 | `keyframe` | Animated values, keyframes with temporal ease and spatial Bezier, roving, hold, velocity |
 | L1 | `segment` | Swappable trained models for Roto Brush and face tracking: the `MaskModel` and `FaceModel` interfaces, a registry of open-licensed models (authors, licence, URL, size, SHA-256), PyTorch checkpoint and TensorFlow Lite readers (with an interpreter), SHA-256, MobileSAM (TinyViT + Segment Anything decoder) and MediaPipe Face Landmarker (BlazeFace + Face Mesh V2) on rayon and ndarray's safe GEMM |
@@ -49,7 +48,7 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 | L5 | `automation` | The MCP server, headless or bridged to the running app |
 | L6 | apps `effectcraft`, `effectcraft-cli`, `effectcraft-web` | Desktop app; command-line tool (render, exec, get/set, MCP); the browser app (wasm32, [web.md](web.md)) |
 
-Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`,
+Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`, `track → project` (the tracker options),
 `media / expr / export / gpu → render`, `export → media`, `lottie → format`, `host → engine, script`,
 `script → engine`.
 
@@ -72,8 +71,9 @@ All time is an integer `Tick`, 254 016 000 000 per second, the least common mult
 broadcast frame rate (×1001) and audio sample rate, so frame and sample positions are exact.
 Keyframe times are in **layer time**; `layer_time = (comp_time - start_time) / stretch`, and a
 Time Remap property overrides the source time. Commands snap layer times, keyframe times and
-comp durations to whole frames, as After Effects does, except Quick Offset (`layer.quickOffset`,
-`keys.quickOffset`), which staggers layers and keys onto subframes, as After Effects 25.4 does.
+comp durations to whole frames by default. Quick Offset (`layer.quickOffset`, `keys.quickOffset`)
+can stagger layers and keys onto subframes. Scripted property methods use `prop.addKey` with
+`snapToFrame: false` to preserve subframe key times.
 Timecode is only a display.
 
 ## 3. Document model
@@ -98,9 +98,10 @@ anything is written (JSON can't hold NaN or infinity), and files are written ato
 a file that a newer EffectCraft saved shows a warning: fields this version doesn't know are
 dropped if it saves the project. Save, Save As, Save a Copy and Increment and Save keep the
 file's format (`.ecprojx` stays XML). Next to `savedBy` the file records the active comp and the
-open comp tabs (`activeComp`, `openComps`), which opening restores; they are editor state, not
-part of `Project`, so older files (and ids that no longer name a comp) open on the first comp and
-older versions ignore them.
+open comp tabs (`activeComp`, `openComps`), and each comp's 3D views with the view layout
+(`views3d`, `viewLayout`), which opening restores; they are editor state, not part of `Project`,
+so older files (and ids that no longer name a comp) open on the first comp and older versions
+ignore them.
 
 `schema` changes when a saved value changes meaning; a project from an older schema is converted
 when it is opened (`effectcraft_engine::upgrade_effects`, which also refreshes effect instances
@@ -120,6 +121,44 @@ bounds (edge pinning, wipes, Offset, generators) now cover the whole comp-sized 
 their bottom-right quarter. Tracking data of effects that analyse footage (Warp Stabilizer, 3D
 Camera Tracker, Tracked Shape Matte) is left as it is: footage has a source rectangle, whose effect space
 did not change.
+
+Cineon Converter has a hidden Version parameter (`version`). In version 2, Log to Linear raises
+the exposure to `1 / gamma` before subtracting the black offset and normalizing at the white
+point. Highlight Rolloff then limits highlights. Linear to Log reverses those operations. Log to
+Log raises the normalized code value to `1 / gamma` at the default black and white points. Custom
+points use a Gamma 1 conversion before that power. In version 1, Log to Linear raises the
+black-offset normalized value to `1.7 / gamma`, and Log to Log uses its original reference curve.
+A new instance is version 2 with
+Gamma 1.7. An instance saved before the parameter existed opens as version 1
+(`migrate::legacy_default`), with its Gamma, keyframes and expressions unchanged, and renders as
+it did. A whole Cineon Converter applied from an animation preset saved before the parameter
+existed is also version 1. Opening a project does not change any expression or the project schema.
+Reset keeps an instance's Version and sets Gamma to 1.7.
+
+A project saved with the Version parameter opens in an earlier build, since its schema is still 2.
+That build keeps the Version parameter it does not know and reads every Gamma on version 1's
+scale. A version 1 instance renders there as it did before. A version 2 instance's Gamma is read
+there as a version 1 Gamma, so its default Gamma 1.7 renders as linear. It renders lighter in this
+build. Earlier builds apply format 4 animation presets the same way and ignore
+`cineonVersion`.
+
+Animation presets are format 4 (`effectcraftAnimationPreset: 4`). A saved property that is a
+Cineon Converter's Gamma records that instance's version at the current time in `cineonVersion`.
+So does an Essential Properties value whose control drives only Cineon Converter Gammas of one
+version, directly or through nested comps. A keyframed Version counts there only when its keys
+that play hold one value without easing between them. A Version that an expression sets has no
+version to record. The Gamma properties of format 1 to 3 presets are version 1 Gammas. Applying a
+Gamma to a Cineon Converter on the layer sets that instance's Version to the recorded one. When
+that Version is keyframed, its keys stay and the Gamma is converted to the one version they hold;
+the Gamma is skipped when the keys hold several versions or an expression sets the Version. A
+preset that also holds the Version sets it from that property.
+Applying it to an Essential Properties value converts the value, its keyframes and their speeds to
+the version of the Gammas that the control drives (dividing by 1.7 from version 1 to version 2).
+That conversion aligns the linear points, but the two versions use different curves at other
+Gamma values. Interpret Footage Cineon Settings continues to apply Gamma after black-offset
+normalization, so its output agrees with version 2 Converter at Gamma 1.
+Expressions in a preset are applied as saved, and an Essential Properties Gamma with an enabled
+expression that was saved on another version is skipped.
 
 ## 4. Rendering
 
@@ -205,8 +244,9 @@ and undo can reuse earlier content. During rapid edits at the same time and view
 shows the newest completed revision while the exact requested revision renders; out-of-order
 completions cannot move it backwards. This avoids freezing until a slider or layer drag stops.
 Frames at other times or with other render options are never substituted. Obsolete queued jobs
-are dropped; running jobs finish into the cache. When the budget (Settings ▸ Memory & CPU) is
-full the least recently shown frames go first. The timeline's green bar counts cached frames
+are dropped; running jobs finish into the cache. The frames share one memory budget with
+the other big caches (Settings ▸ Memory & CPU); when it is full the memory accountant frees the
+least valuable data first, by cost to make again per byte and time since last use. The timeline's green bar counts cached frames
 of the current content and viewer settings.
 Resolution Auto renders the pixels the magnification needs, as in After Effects (Full above
 50 %, Half down to 33.3 %, Third down to 25 %, then Quarter). The Resolution is the comp's
@@ -217,7 +257,7 @@ instead of skipping pixels (Viewer Zoom Quality More Accurate): GPU frames carry
 sampled trilinearly, CPU frames go up averaged down by the whole factor that leaves about one
 texel per screen pixel.
 
-32 bpc projects keep **half-float frames** on the desktop (`frames::F16Frame`, 8 bytes a pixel:
+32 bpc projects keep **half-float frames** (`frames::F16Frame`, 8 bytes a pixel:
 the RAM preview holds half as many as of 8-bit frames). They are rendered without Project
 Settings ▸ HDR (`RenderOpts::skip_hdr_step`), so the values above 1.0 stay. The viewer's
 **display pass** (`engine::viewer::DisplayPass`; on the GPU `ui-egui/src/display_gpu.rs` +
@@ -234,7 +274,13 @@ stay 8-bit with the HDR step applied when rendered; they go through the same pas
 a channel view or a display conversion applies, else they are drawn as they are. Panels that
 read the viewer's pixels as 8-bit (Video Preview, keyers, thumbnails) get the half-float frame
 converted on demand with the HDR step and without the exposure; the Info panel shows the
-frame's float values. The browser keeps 8-bit frames for now (its frame workers send RGBA8).
+frame's float values. The browser keeps 8-bit frames while the viewer draws plainly (no
+exposure, channel view, region of interest or Extended Viewer;
+`EffectcraftApp::f16_viewer_frames`): its GPU compositor then keeps frames on the GPU, finished
+with the HDR step. Otherwise its frame workers
+send half floats (`FrameReply::Frame` `half`), the Origin Private File System keeps them as
+half-float entries, and the pass runs on the page's device (WebGPU or WebGL2: a render pass);
+its 8-bit frames keep the CPU pass, byte for byte as before.
 
 A persistent **disk cache** (`render::disk_cache`, Settings ▸ Media & Disk Cache) backs both
 the layer cache and the viewer's RAM preview: layer buffers that were slow to render, every
@@ -270,8 +316,33 @@ checksummed) and survive restarts. The design (#3184):
 
 Frame entries are 8-bit RGBA, or for 32 bpc viewer frames half floats with their bytes shuffled
 into planes before LZ4 (the entry header's format byte tells them apart; the render options in
-the key keep the two kinds apart). LRU eviction keeps the cache under the size limit; Edit ▸
-Purge empties it, `cache.diskStats` reports it, and the timeline draws disk-only frames in blue.
+the key keep the two kinds apart). LRU eviction keeps the cache under the size limit.
+`cache.diskStats` reports usage and the timeline draws disk-only frames in blue.
+
+Edit ▸ Purge clears the index and sets the entry folders aside. Window ▸ Progress tracks
+deletion across project changes. The cleanup job returns a report and cannot apply an edit
+to the next project. Cancel stops it between folders. When a folder can't be set aside (its
+rename, its ownership record or its inspection fails), the cache first writes a pending record
+`pending-<kind>` in the version folder, synced, then deletes the folder in place before allowing
+writes again. While the record stands the kind takes no writes and its entries are not indexed,
+so a deletion stopped half-way (the app quit) never serves a stale entry. The next open deletes
+what is left and removes the record once the folder is gone; a record that can't be read counts as
+standing. A folder whose record can't be written is not deleted in place: it stays, counted in
+`left`. Where a purge leaves files, the record stands until a later purge or open deletes them.
+The browser keeps no such folder, so it writes no records. A later purge or reopening the cache
+recovers unfinished folders using their ownership records. Before a rename, the cache creates a
+sibling `.owner` file containing the exact destination name and holds an exclusive lock on it
+through the rename. Recovery skips
+records still being written and folders that lack a matching record; it removes an empty record
+a crash left behind once it is old. The record is removed after deletion succeeds.
+
+A failed cleanup records `failed` and a nonzero `left` in the job log. A cancelled cleanup records
+`cancelled`, or `failed` with its `left` when files are already known to be left. The count
+includes unreadable folders when the exact number of files is unknown. On the desktop, both
+`edit.purge {wait: true}` and the script method `app.purge()` wait for deletion and raise an error
+on incomplete cleanup. In the browser the purge returns before the origin-private files are
+deleted: a failed deletion is logged, not raised.
+
 In the browser the frames live in the Origin Private File System: frame workers write them, the
 page keeps the index (`DiskIndex`) and reads hits ([web.md](web.md#disk-cache)).
 
@@ -298,9 +369,9 @@ switches that don't change pixels (Audio, Lock, Shy, Hide Shy Layers: `Switches:
 `Comp::same_pixels`), so toggling them keeps the cached frames.
 
 **Layer styles** (Layer ▸ Layer Styles; `crates/render/src/styles.rs`) render in layer space and
-may grow the layer's bounds. Drop Shadow and Outer Glow become separate passes composited below the
-layer with their own blend modes; the interior styles, Stroke and Bevel and Emboss are baked into
-the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
+may grow the layer's bounds. Drop Shadow, Outer Glow and the part of Stroke outside the layer (unless the Stroke and the layer
+are both Normal, or the layer is a stencil or silhouette, whose coverage includes the whole Stroke) become separate passes composited with their own blend modes, Drop Shadow and Outer Glow below the layer. The Stroke pass holds only the coverage the body leaves open, so the two share each pixel without overlap (bicubic ringing is scaled back to full coverage when the shares are resampled apart); at each motion blur sub-sample the compositor blends the stroke and the body against the same backdrop, each in its own mode, and combines the two shares, so the body never blends over its own stroke. A Dissolve body is averaged over the sub-samples and dissolved once, keeping its grain. Bevel and Emboss blends over that pass's pixels in its own modes, as it does over a Stroke in the body. The interior styles, the part
+of Stroke inside the layer and Bevel and Emboss are baked into the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
 shape and keep its alpha, so an anti-aliased edge mixes the style and the background only. Layer
 opacity fades the whole stack; Knockout and the R/G/B channel switches apply at composite time. Styled pixels are cached separately from the layer content, so editing a style
 reuses the cached source/masks/effects. Global Light is one setting per comp, mirrored into every
@@ -370,7 +441,7 @@ Preserve Transparency / blend kernels (a 3D track matte renders solo through the
 Environment Light Background layers draw their sky in a kernel (`adv_sky`, from
 `Renderer::sky_draw`) before the rest of the run, in Classic and Advanced 3D comps. Wireframe
 outlines draw on the GPU from the CPU's pixel list (`Renderer::wireframe_pixels`). GPU effects
-(`effects::GPU_EFFECTS`, 280 of them: blurs, colour correction, keying incl. Screen Color Key, mattes,
+(`effects::gpu_ids`, 280 of them: blurs, colour correction, keying incl. Screen Color Key, mattes,
 channel, stylize, distortion and warps (Warp, Bezier Warp, Smear, Reshape, Two-Point Bend, CC Page
 Turn, Flexible Bend, Organic Displacement), Cartoon, bevels, shapes, the transitions (CC light family, CC
 transitions, Block Dissolve), perspective (Radial Shadow, Cylinder Wrap / Sphere / Spotlight /
@@ -443,12 +514,14 @@ Playground cannons without interacting forces evolve every particle independentl
 backend (reached through `EffectHost::particles` when the GPU compositor is active) simulates one
 particle per invocation from the CPU's birth schedule and keeps per-key state checkpoints on the
 GPU, like `SimCache`; the CPU simulation stays the oracle (tests compare ids and positions).
-Particle Emitter 3D, Particle Emitter 2D and Liquid Particles sample their Birth Rate at every
-step (`EffectHost::param_at`, #1373), so a keyed rate only decides the births of its own time;
-the rate is left out of the simulation key, and a checkpoint is resumed only with the same rate history (the CPU state's `hist`, the GPU
-checkpoint's births). The rate's keyframes are read at the step's exact layer time
+Particle Emitter 3D, Particle Emitter 2D and Liquid Particles sample their Birth Rate and producer
+position at every step (`EffectHost::param_at`, #1373), so a keyed rate only decides the births of
+its own time and a particle is born where its producer was during that step. The rate and producer
+are left out of the simulation key; a checkpoint is resumed only with the same rate and producer
+histories (the CPU state's `hist` and `producer_hist`, the GPU checkpoint's births and producer
+fingerprint). The values are read at the step's exact layer time
 (`EvalCtx::value_at_layer_time`; mapping it to comp time and back rounds under a fractional
-stretch), a rate without keyframes or an expression isn't sampled, and a layer of one of them with
+stretch), a value without keyframes or an expression isn't sampled, and a layer of one of them with
 expressions isn't layer cached (its key can't see what an expression returned at earlier times).
 `effectcraft-cli bench --gpu` reports CPU vs GPU ms/frame, speed-up, Auto's ms/frame, pixel
 agreement and the steady-state upload / readback MB per frame for every comp plus an
@@ -460,7 +533,17 @@ after every effect, and the comp after every layer (16 bpc uses 0..32768), so ov
 (Add, Screen, Exposure…) only survive in 32 bpc; blend modes without HDR support clamp their
 inputs in 32 bpc. With a working space (sRGB, Rec. 709, Rec. 2020, Display P3; matrices derived
 from the published primaries), footage is converted from its colour profile (stream metadata or
-Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Linearize
+Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Rec. 2100
+HLG footage with Interpret Footage ▸ Tone Map HDR to SDR (on for HLG imports) is converted as an
+SDR display shows it (`Conversion::hlg_to_sdr`: craft-libs' BT.2100 OOTF for 100 cd/m²,
+`craft_color_transform::hlg::Ootf`, HLG 100% at SDR white; the GPU kernel takes its weights and
+exponent), unless Interpret Footage ▸ Preserve RGB is on too: that passes the file's values
+through unconverted and wins (`Footage::tone_map_hdr_applies`). Without Preserve RGB and without
+a working space it always is, into the Working Gamma's encoding: nothing converts to the output
+space then, so an HDR output space doesn't stop it. With one it is
+converted into the working space while the working and output spaces are both SDR; an HDR
+working or output space (Rec. 2100 PQ or HLG) keeps the BT.2408 scene-light mapping
+(`Pipe::hlg_to_sdr`). Linearize
 Working Space runs everything in linear light; Blend Colors Using 1.0 Gamma linearises only for
 blending. Layer cache keys include these settings. Project Settings ▸ HDR (compand / tone
 mapping) is the last top-level step, for standard-dynamic-range displays and outputs; OpenEXR
@@ -500,8 +583,10 @@ one with **Preserve resolution when nested** renders at full size inside a comp 
 resolution (the buffer's scale places it).
 
 **Motion blur** has one gate, `Renderer::mb_on`: the render options (Render Settings ▸ Motion
-Blur, previews), the comp's switch and the layer's switch, limited by the precomp layers above
-when switches affect nested comps. Layer motion, mask motion blur (the comp's Samples Per Frame,
+Blur, previews), the comp's Enable Motion Blur switch in effect and the layer's own switch. When
+switches affect nested comps, a nested comp follows the containing comp's switch (recursively)
+instead of its own; the precomp layer's switch blurs only the precomp's own motion, never gates
+the nested layers. Layer motion, mask motion blur (the comp's Samples Per Frame,
 four in Draft), effects that read the shutter and Advanced 3D all follow it, and the layer cache
 key of a layer with masks or effects records it.
 
@@ -613,8 +698,10 @@ frame starting from the previous result warped along the flow; Surface carries o
 fill through the range; Edge Blend is the membrane fill alone. The frames are written as a PNG
 sequence and imported into a "Fill" layer above the source. It runs as a generic **background
 task** (`engine::jobs`: a closure with progress and cancel on a thread, inline on wasm32 or
-with `wait`, whose result is applied on the UI thread as one undo step); the Progress panel and
-`jobs.list` / `jobs.cancel` show these tasks together with the render queue and the analyses.
+with `wait`, whose result is applied on the UI thread as one undo step; a cache-scope task, such
+as the disk-cache purge, edits no project and makes no undo step, it returns only its report);
+the Progress panel and `jobs.list` / `jobs.cancel` show these tasks together with the render
+queue and the analyses.
 
 **Scene Edit Detection** (`raster::cuts`) compares consecutive frames by colour-histogram
 distance and motion-compensated (block-flow warped) luma error, takes their geometric mean and
@@ -678,7 +765,7 @@ into a thread-local the natives borrow (nothing borrowed enters the JS heap); th
 targets is made active for that command only. `app.beginUndoGroup`/`endUndoGroup` fold the undo
 steps in between into one named step. Match names (`ADBE Transform Group`, `ADBE Position`,
 `ADBE Gaussian Blur 2`, `ADBE Vector Shape - Rect`…) come from a table in `matchnames.rs`; effect
-parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder, and
+parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder and what the user picked in the script's file dialogs, and
 writes and the network are refused, unless Preferences ▸ Scripting & Expressions ▸ Allow Scripts
 to Write Files and Access Network is on. Entry points: the `script.run` command
 (`Session::script`, set by the host), File ▸ Scripts ▸ Run Script File… (`.jsx`/`.js`; `.json`
@@ -710,7 +797,8 @@ The shortcut dispatcher and the menus read the active preset. See
 
 ## 6a. Premiere Pro interop (timeline interchange)
 
-After Effects' File ▸ Import / Export ▸ Adobe Premiere Pro Project… go through the public
+After Effects' File ▸ Import / Export ▸ Adobe Premiere Pro Project… (EffectCraft's File ▸ Import ▸
+Timeline Interchange File… and File ▸ Export ▸ Adobe Premiere Pro Project…) go through the public
 interchange formats Premiere Pro itself reads and writes, not the native `.prproj` file (it has no
 public specification; supporting it awaits a decision). `crates/interchange` (L3, no file I/O)
 maps FilmCraft's timeline model (`filmcraft-project`, parsed and written by `filmcraft-interchange`,

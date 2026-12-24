@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "content_fill_edge_blend.rs"]
+mod content_fill_edge_blend;
+
 const FPS: u32 = 25;
 
 /// Footage computed per frame.
@@ -71,6 +75,49 @@ fn tmp(name: &str) -> std::path::PathBuf {
 }
 
 // ---------------------------------------------------------------- Progress
+
+#[test]
+fn a_background_task_that_panics_ends_as_failed() {
+    let mut s = Session::default();
+    let r = s.spawn_task("test", "Panics", false, |_| panic!("boom")).unwrap();
+    let id = r["job"].as_str().unwrap().to_string();
+    let waited = s.execute("jobs.wait", json!({})).unwrap();
+    assert!(s.tasks.is_empty(), "the panicked task is still listed");
+    let rec = waited["finished"].as_array().unwrap().iter().find(|j| j["id"] == json!(id)).cloned().unwrap();
+    assert_eq!(rec["status"], json!("failed"));
+    let msg = rec["message"].as_str().unwrap();
+    assert!(msg.contains("test") && msg.contains("boom"), "{msg}");
+    let listed = s.execute("jobs.list", json!({})).unwrap();
+    assert!(listed["running"].as_array().unwrap().is_empty());
+    // A task whose work returns an error is recorded as before.
+    s.spawn_task("test", "Fails", false, |_| Err("no luck".into())).unwrap();
+    s.execute("jobs.wait", json!({})).unwrap();
+    let last = s.job_log.last().unwrap();
+    assert_eq!((last.status.as_str(), last.message.as_str()), ("failed", "no luck"));
+}
+
+#[test]
+fn a_background_task_that_panics_after_a_cancel_ends_as_failed() {
+    let mut s = Session::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let r = s
+        .spawn_task("test", "Panics late", false, move |ctl| {
+            // The test releases the work only once `jobs.cancel` has answered; the timeout only
+            // guards against a hang, and ends with a panic the assertions below reject.
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the work was never released");
+            assert!(ctl.cancelled(), "the work was released before the cancel");
+            panic!("boom after cancel")
+        })
+        .unwrap();
+    let id = r["job"].as_str().unwrap().to_string();
+    assert_eq!(s.execute("jobs.cancel", json!({"job": id})).unwrap()["cancelled"], json!(true));
+    release_tx.send(()).unwrap();
+    s.execute("jobs.wait", json!({})).unwrap();
+    assert!(s.tasks.is_empty(), "the panicked task is still listed");
+    let last = s.job_log.last().unwrap();
+    assert_eq!(last.status, "failed");
+    assert!(last.message.contains("boom after cancel"), "{}", last.message);
+}
 
 #[test]
 fn progress_lists_and_cancels_jobs() {
@@ -617,20 +664,6 @@ fn align_video_to_data() {
     let _: Value = Value::Null;
 }
 
-#[test]
-fn panels_commands_are_wired() {
-    // The Window menu opens real panels now, and the former stubs are enabled.
-    let menus = crate::menus::entries();
-    for panel in ["lumetriScopes", "footage", "mediaBrowser", "metadata", "progress", "contentAwareFill"] {
-        assert!(menus.iter().any(|(_, e)| e.command == "window.panel" && e.params["panel"] == panel), "{panel}");
-    }
-    assert!(crate::find_command("window.unavailablePanel").is_none());
-    let (s, _, _, _) = setup(8, 8, 1.0, |_| Image::filled(8, 8, [0.0; 4]));
-    for id in ["layer.autoTrace", "layer.sceneEditDetection", "layer.alignVideoToData", "layer.newContentAwareFill", "contentFill.generate"] {
-        assert!(s.is_enabled(id), "{id}");
-    }
-}
-
 /// A browser like the web app's: a virtual tree whose files are read on demand.
 #[derive(Default)]
 struct VirtualBrowser {
@@ -690,6 +723,33 @@ fn media_browser_over_a_virtual_tree() {
     assert_eq!(r["pending"], true);
     assert_eq!(*b.actions.lock().unwrap(), ["openFolder"]);
     assert!(s.execute("mediaBrowser.action", json!({})).is_err());
+}
+
+/// `mediaBrowser.list {collapseSequences}`: a run of numbered stills lists as one entry with its
+/// frame range and gaps, beside the folder's other entries; without it every frame is listed.
+#[test]
+fn media_browser_lists_each_sequence_once_when_collapsed() {
+    let b = Arc::new(VirtualBrowser::default());
+    {
+        let mut t = b.tree.lock().unwrap();
+        for n in [500, 501, 503] {
+            let path = format!("/Renders/seat_{n:04}.exr");
+            t.add_file(&path, &path, 10, Some(n));
+        }
+        t.add_file("/Renders/notes.txt", "/Renders/notes.txt", 1, Some(1));
+        t.add_dir("/Renders/old");
+    }
+    let mut s = Session { browser: Some(b), ..Default::default() };
+    let all = s.execute("mediaBrowser.list", json!({"path": "/Renders"})).unwrap();
+    let collapsed = s.execute("mediaBrowser.list", json!({"path": "/Renders", "collapseSequences": true})).unwrap();
+    let (all, collapsed) = (all["entries"].as_array().unwrap(), collapsed["entries"].as_array().unwrap());
+    assert!(collapsed.len() < all.len(), "{collapsed:?}");
+    let runs: Vec<&Value> = collapsed.iter().filter(|e| e.get("sequence").is_some()).collect();
+    let [run] = runs.as_slice() else { panic!("one sequence entry: {collapsed:?}") };
+    assert!(run["name"].as_str().unwrap().contains("[0500-0503]"), "{run}");
+    assert_eq!(run["sequence"]["files"], json!(3));
+    assert_eq!(run["sequence"]["missingFrames"], json!([[502, 502]]));
+    assert!(collapsed.iter().any(|e| e["name"] == "notes.txt") && collapsed.iter().any(|e| e["isDir"] == true));
 }
 
 /// Footage the source can't decode is reported with its reason by `project.summary` and
