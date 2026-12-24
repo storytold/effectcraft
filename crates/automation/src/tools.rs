@@ -924,7 +924,7 @@ static TOOLS: &[ToolDef] = &[
                 json!({
                     "steps": {"type": "integer", "minimum": 1},
                     "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."},
-                    "merge": {"type": "string", "description": "Merge key of the edit to take back; refused, changing nothing, when the last step does not have it, and with `steps` above 1."}
+                    "merge": {"type": "string", "description": "Merge key of the edit to take back (one no other edit uses); refused, changing nothing, when the last step does not have it, and with `steps` above 1."}
                 }),
                 &[],
             )

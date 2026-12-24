@@ -530,10 +530,12 @@ build real projects through these interfaces; they are worked examples of everyt
   it with a `merge` key you use for no other edit (`prop.set {…, "merge": "fade-1"}`, the same key
   for every edit of a drag) and undo it by that key: `undo {"merge": "fade-1"}` (`edit.undo`)
   takes back the last step when it has that key, with all the edits folded into it, and otherwise
-  refuses, changing nothing. It names one step (`steps` above 1 is refused): a drag that another
-  controller's step cut in two is two steps. Only the last step has a key, and it loses it at an
-  undo, a redo or a jump, and in the desktop app also when the user ends a drag or a typed value;
-  the step of a `batch` has none. `get_state` reports `dirty` (unsaved changes); it follows undo,
+  refuses, changing nothing. It names one step (`steps` above 1 is refused). Only the last step
+  has a key (the step of a `batch` has none), and it can lose it with no new step on top: at an
+  undo, a redo or a jump, at some commands that change nothing, and in the desktop app when the
+  user ends a drag or a typed value. The undo is then refused, and the next edit of a drag starts
+  a new step: a drag cut in two like that, or by another controller's step, is two steps, and the
+  undo takes back only the second. `get_state` reports `dirty` (unsaved changes); it follows undo,
   so undoing back to the saved state clears it.
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the
   desktop app, `ui.menu.invoke` of a command that closes a modified project (`file.open`,
@@ -901,7 +903,7 @@ in the Plug-in Library: [publishing-plugins.md](publishing-plugins.md).
   them. MCP: the `history` tool. A listed id names that state for the whole session; `edit.undo`,
   `edit.redo`, `edit.history` and `edit.history.goto` take an optional `expect` (the id of the
   state the caller thinks is current) and refuse, changing nothing, when it is not. `edit.undo`
-  also takes `merge` and refuses when the last step was not made with that merge key.
+  also takes `merge` and refuses, changing nothing, when the last step does not have that merge key.
 * `puppet.recordPin {"layer": "#1", "pin": "Puppet Pin 1", "samples": [[t, x, y]…]}` records a
   drag (t = seconds since it began, effect space) into Position keys at the comp frame rate from the
   current time; `puppet.recordOptions {speed, smoothing, useDraftDeformation, showMesh}`.

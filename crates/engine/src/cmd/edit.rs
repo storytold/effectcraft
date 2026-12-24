@@ -1107,7 +1107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Undo",
             ["Edit"],
             Some("Cmd+Z"),
-            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state), merge?: merge key of the edit to take back (refused, changing nothing, when the last step does not have it; not with steps above 1)}",
+            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state), merge?: merge key of the edit to take back (one no other edit uses; refused, changing nothing, when the last step does not have it, and with steps above 1)}",
             can_undo,
             undo
         ),
