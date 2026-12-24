@@ -941,8 +941,7 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
     let replace_link = match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_symlink() => true,
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
-            let mut file =
-                options().open(target).map_err(|e| io::Error::new(e.kind(), format!("cannot open existing render log for backup and update: {e}")))?;
+            let file = options().open(target).map_err(|e| io::Error::new(e.kind(), format!("cannot open existing render log for backup and update: {e}")))?;
             let id = Identity::capture(&file)?;
             #[cfg(unix)]
             if id != Identity::from_meta(&meta) {
@@ -951,13 +950,14 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
             still_named(&id, path)?;
             if !has_other_links(&file)? {
                 file.try_lock().map_err(io::Error::other)?;
+                let mut file = LockedOutput(file);
                 still_named(&id, path)?;
-                single_link(&file)?;
+                single_link(&file.0)?;
                 // A partial in-place write would mix old and new contents.
                 // Keep a private copy first; restore through this handle so
                 // recovery preserves the original inode, owner, group and ACL.
                 let mut backup = tempfile::NamedTempFile::new_in(dir)?;
-                update_log(&id, path, &mut file, &mut backup, data, |file, bytes| file.write_all(bytes))?;
+                update_log(&id, path, &mut file.0, &mut backup, data, |file, bytes| file.write_all(bytes))?;
                 return Ok(());
             }
             keep_mode = Some(meta.permissions());
