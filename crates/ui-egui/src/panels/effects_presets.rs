@@ -20,6 +20,16 @@ const ROW_H: f32 = 21.0;
 const RECENT_MAX: usize = 8;
 pub(crate) const REVEAL_PRESETS_ID: &str = "fx-reveal-presets";
 
+fn report_preset_warnings(app: &mut EffectcraftApp, result: &serde_json::Value) {
+    let warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    if warnings.is_empty() {
+        return;
+    }
+    let message = warnings.join("; ");
+    app.ui.status = message.clone();
+    app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
+}
+
 /// A user animation preset file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresetFile {
@@ -1015,6 +1025,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     match app.session.execute(cmd, params) {
         Err(e) => app.ui.status = e.to_string(),
         Ok(applied) => {
+            if matches!(&apply, Apply::Preset(_)) {
+                report_preset_warnings(app, &applied);
+            }
             if let Apply::Effect(id) = &apply {
                 push_recent(&mut app.ui.effects_recent, id);
                 app.show_panel(crate::dock::PanelKind::EffectControls);
@@ -1028,6 +1041,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_panel_surfaces_warnings_from_successful_presets() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        report_preset_warnings(&mut app, &serde_json::json!({"warnings": ["Enable the Source Text expression"]}));
+        assert_eq!(app.ui.status, "Enable the Source Text expression");
+        assert_eq!(app.error_toasts.front().map(|toast| toast.message.as_str()), Some("Enable the Source Text expression"));
+    }
 
     #[test]
     fn search_match_ranges() {

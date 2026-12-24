@@ -437,6 +437,79 @@ fn render_frame_writes_png() {
 }
 
 #[test]
+fn render_frame_reports_when_object_matte_needs_refreezing() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::effects::{flatten_params, object_matte, roto};
+    use effectcraft_engine::keyframe::Value as PropertyValue;
+    use effectcraft_engine::project::LayerId;
+
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Matte", "width": 24, "height": 18, "frameRate": 25, "duration": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let layer = LayerId(s.execute("layer.newSolid", json!({"name": "Source", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap());
+    let effect = s.execute("objectMatte.apply", json!({"layer": layer.0, "point": [12, 9], "frame": 0})).unwrap()["effect"].as_u64().unwrap();
+    let g = s.active_comp().unwrap().layer(layer).unwrap().props.find_group(effect).unwrap();
+    let params = flatten_params(g, &mut |p| p.value.clone());
+    let mut cache = roto::FrozenCache { key: object_matte::frozen_key(&params, [24.0, 18.0], 25.0, None), size: [24, 18], ..Default::default() };
+    cache.frames.insert(0, roto::freeze_frame(&[1.0; 24 * 18], &[]));
+    let g = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(effect).unwrap();
+    g.get_mut(roto::FROZEN).unwrap().value = PropertyValue::Str(cache.to_json());
+
+    let project = tmp("object-matte-refreeze.ecproj");
+    let png = tmp("object-matte-refreeze.png");
+    let config = tmp("object-matte-refreeze-config");
+    let path = project.to_str().unwrap();
+    let warning = "Object Matte is using a live matte";
+    let render = |frame: &str| {
+        let out = bin()
+            .env("EFFECTCRAFT_CONFIG_DIR", &config)
+            .env("RUST_LOG", "warn")
+            .args(["render-frame", path, "--frame", frame, "--transparent", "--out", png.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        stderr.contains(warning)
+    };
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert!(!render("0"), "a matching freeze does not warn");
+    assert!(!render("1"), "a missing frame does not make the freeze stale");
+
+    s.execute("prop.set", json!({"layer": layer.0, "path": "effects/#1/objectMatte/feather", "value": 1})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    assert!(render("0"), "an edit to Feather should warn that the saved matte cannot be used");
+    let params = json!({"layer": layer.0, "effect": effect}).to_string();
+    let status = ok_json(&["exec", "objectMatte.status", &params, path]);
+    assert_eq!(status["frozen"], true, "the saved payload is still present");
+    assert_eq!(status["needsRefreeze"], true);
+    assert_eq!(status["animatedMismatch"], false);
+
+    // Every command that hands out a frame reports it, once per command. A layered frame export
+    // renders the composite and then each layer alone: still one warning for the whole export.
+    for (command, file) in
+        [("comp.saveFrameAs", "refreeze-frame.png"), ("comp.copyFrame", ""), ("comp.saveFrameAsPsd", "refreeze.psd"), ("comp.saveFrameAsExr", "refreeze.exr")]
+    {
+        let params = if file.is_empty() { json!({"time": 0}) } else { json!({"path": tmp(file), "time": 0}) }.to_string();
+        let out = bin().env("EFFECTCRAFT_CONFIG_DIR", &config).env("RUST_LOG", "warn").args(["exec", command, &params, path]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {stderr}");
+        assert_eq!(stderr.matches(warning).count(), 1, "{command}: {stderr}");
+    }
+
+    // Two jobs render the same frames with a shared layer cache. Each reports the fallback
+    // once, even when the next job reuses those pixels or an item has two output modules.
+    for name in ["refreeze-one.png", "refreeze-two.png"] {
+        s.execute("renderQueue.add", json!({"output": tmp(name), "format": "png", "start": 0.0, "end": 0.12})).unwrap();
+    }
+    s.execute("render.addOutputModule", json!({"index": 1, "format": "png", "output": tmp("refreeze-one-extra.png")})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    let out = bin().env("EFFECTCRAFT_CONFIG_DIR", &config).env("RUST_LOG", "warn").args(["render", "--queue", "--project", path]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stderr.matches(warning).count(), 2, "{stderr}");
+}
+
+#[test]
 fn render_errors_name_the_cli_command_and_keep_the_format_choices() {
     let out = tmp("bad-format.mp4");
     let args = ["render", "--demo", "--format", "bogus", "--out", out.to_str().unwrap()];
@@ -619,6 +692,26 @@ fn script_file_and_eval() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains(".jsxbin scripts are not supported: run the .jsx source") && !err.contains("SyntaxError"), "{err}");
+}
+
+/// A save through a symlink edits the file the link points to, and the link stays (#2873).
+#[cfg(unix)]
+#[test]
+fn a_save_through_a_symlink_edits_the_file_it_points_to() {
+    let real = tmp("through-link.ecproj");
+    let r = real.to_str().unwrap();
+    ok_json(&["exec", "project.newFolder", r#"{"name":"start"}"#, "--empty", "--save-as", r]);
+    let link = tmp("through-link-alias.ecproj");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink("through-link.ecproj", &link).unwrap();
+    let l = link.to_str().unwrap();
+    ok_json(&["exec", "project.newFolder", r#"{"name":"via-save"}"#, "--project", l, "--save"]);
+    ok_json(&["exec", "project.newFolder", r#"{"name":"via-save-as"}"#, "--project", l, "--save-as", l]);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the save replaced the link");
+    let saved = std::fs::read_to_string(&real).unwrap();
+    for name in ["via-save", "via-save-as"] {
+        assert!(saved.contains(&format!("\"{name}\"")), "{r} lost {name}");
+    }
 }
 
 /// `render --out` (#300): a relative path is relative to the working directory like `--project`,
@@ -924,6 +1017,10 @@ fn mcp_autosave_is_opt_in_and_rejects_invalid_combinations() {
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains("--autosave"));
     }
+    // Read roots alone leave the checkpoints nowhere to go inside the roots (#4364).
+    let out = bin().args(["mcp", "--autosave", "--automation-read-root"]).arg(&config).env("EFFECTCRAFT_CONFIG_DIR", &config).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--automation-write-root"));
     let blocked = config.join("file-not-directory");
     std::fs::write(&blocked, "file").unwrap();
     let out = bin().args(["mcp", "--autosave"]).env("EFFECTCRAFT_CONFIG_DIR", blocked).output().unwrap();
@@ -1392,13 +1489,16 @@ mod gpu_adapter {
 }
 
 fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
-    let out = tmp(name);
+    // Strict renders reserve the destination folder, even for distinct files.
+    let dir = tmp(name).with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join(name);
     let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", end, "--resolution", "quarter", "--out", out.to_str().unwrap()];
     args.extend_from_slice(extra);
     let o = bin().args(&args).output().unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(o.status.success(), "{args:?}: {stderr}");
-    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_dir_all(&dir);
     stderr
 }
 

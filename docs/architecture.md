@@ -15,7 +15,7 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 
 | Layer | Crate (`effectcraft-…`) | Responsibility |
 |---|---|---|
-| L0 | `time` | `Tick` (254 016 000 000 per second), rational frame rates incl. NTSC, SMPTE and drop-frame timecode |
+| L0 | `time` (craft-libs `craft-time`, as `effectcraft_time`) | `Tick` (254 016 000 000 per second), rational frame rates incl. NTSC, SMPTE and drop-frame timecode |
 | L0 | `geom` | Vectors, matrices, quaternions, the layer transform (anchor, position, scale, orientation, rotation) |
 | L0 | `color` | sRGB and linear, HSL/HSV, luminance, the 38 blend modes, label colors |
 | L1 | `raster` | Premultiplied float images, sampling, affine and projective warps, blurs, compositing (parallel with rayon) |
@@ -98,9 +98,10 @@ anything is written (JSON can't hold NaN or infinity), and files are written ato
 a file that a newer EffectCraft saved shows a warning: fields this version doesn't know are
 dropped if it saves the project. Save, Save As, Save a Copy and Increment and Save keep the
 file's format (`.ecprojx` stays XML). Next to `savedBy` the file records the active comp and the
-open comp tabs (`activeComp`, `openComps`), which opening restores; they are editor state, not
-part of `Project`, so older files (and ids that no longer name a comp) open on the first comp and
-older versions ignore them.
+open comp tabs (`activeComp`, `openComps`), and each comp's 3D views with the view layout
+(`views3d`, `viewLayout`), which opening restores; they are editor state, not part of `Project`,
+so older files (and ids that no longer name a comp) open on the first comp and older versions
+ignore them.
 
 `schema` changes when a saved value changes meaning; a project from an older schema is converted
 when it is opened (`effectcraft_engine::upgrade_effects`, which also refreshes effect instances
@@ -315,8 +316,33 @@ checksummed) and survive restarts. The design (#3184):
 
 Frame entries are 8-bit RGBA, or for 32 bpc viewer frames half floats with their bytes shuffled
 into planes before LZ4 (the entry header's format byte tells them apart; the render options in
-the key keep the two kinds apart). LRU eviction keeps the cache under the size limit; Edit ▸
-Purge empties it, `cache.diskStats` reports it, and the timeline draws disk-only frames in blue.
+the key keep the two kinds apart). LRU eviction keeps the cache under the size limit.
+`cache.diskStats` reports usage and the timeline draws disk-only frames in blue.
+
+Edit ▸ Purge clears the index and sets the entry folders aside. Window ▸ Progress tracks
+deletion across project changes. The cleanup job returns a report and cannot apply an edit
+to the next project. Cancel stops it between folders. When a folder can't be set aside (its
+rename, its ownership record or its inspection fails), the cache first writes a pending record
+`pending-<kind>` in the version folder, synced, then deletes the folder in place before allowing
+writes again. While the record stands the kind takes no writes and its entries are not indexed,
+so a deletion stopped half-way (the app quit) never serves a stale entry. The next open deletes
+what is left and removes the record once the folder is gone; a record that can't be read counts as
+standing. A folder whose record can't be written is not deleted in place: it stays, counted in
+`left`. Where a purge leaves files, the record stands until a later purge or open deletes them.
+The browser keeps no such folder, so it writes no records. A later purge or reopening the cache
+recovers unfinished folders using their ownership records. Before a rename, the cache creates a
+sibling `.owner` file containing the exact destination name and holds an exclusive lock on it
+through the rename. Recovery skips
+records still being written and folders that lack a matching record; it removes an empty record
+a crash left behind once it is old. The record is removed after deletion succeeds.
+
+A failed cleanup records `failed` and a nonzero `left` in the job log. A cancelled cleanup records
+`cancelled`, or `failed` with its `left` when files are already known to be left. The count
+includes unreadable folders when the exact number of files is unknown. On the desktop, both
+`edit.purge {wait: true}` and the script method `app.purge()` wait for deletion and raise an error
+on incomplete cleanup. In the browser the purge returns before the origin-private files are
+deleted: a failed deletion is logged, not raised.
+
 In the browser the frames live in the Origin Private File System: frame workers write them, the
 page keeps the index (`DiskIndex`) and reads hits ([web.md](web.md#disk-cache)).
 
@@ -343,9 +369,9 @@ switches that don't change pixels (Audio, Lock, Shy, Hide Shy Layers: `Switches:
 `Comp::same_pixels`), so toggling them keeps the cached frames.
 
 **Layer styles** (Layer ▸ Layer Styles; `crates/render/src/styles.rs`) render in layer space and
-may grow the layer's bounds. Drop Shadow and Outer Glow become separate passes composited below the
-layer with their own blend modes; the interior styles, Stroke and Bevel and Emboss are baked into
-the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
+may grow the layer's bounds. Drop Shadow, Outer Glow and the part of Stroke outside the layer (unless the Stroke and the layer
+are both Normal, or the layer is a stencil or silhouette, whose coverage includes the whole Stroke) become separate passes composited with their own blend modes, Drop Shadow and Outer Glow below the layer. The Stroke pass holds only the coverage the body leaves open, so the two share each pixel without overlap (bicubic ringing is scaled back to full coverage when the shares are resampled apart); at each motion blur sub-sample the compositor blends the stroke and the body against the same backdrop, each in its own mode, and combines the two shares, so the body never blends over its own stroke. A Dissolve body is averaged over the sub-samples and dissolved once, keeping its grain. Bevel and Emboss blends over that pass's pixels in its own modes, as it does over a Stroke in the body. The interior styles, the part
+of Stroke inside the layer and Bevel and Emboss are baked into the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
 shape and keep its alpha, so an anti-aliased edge mixes the style and the background only. Layer
 opacity fades the whole stack; Knockout and the R/G/B channel switches apply at composite time. Styled pixels are cached separately from the layer content, so editing a style
 reuses the cached source/masks/effects. Global Light is one setting per comp, mirrored into every
@@ -507,7 +533,17 @@ after every effect, and the comp after every layer (16 bpc uses 0..32768), so ov
 (Add, Screen, Exposure…) only survive in 32 bpc; blend modes without HDR support clamp their
 inputs in 32 bpc. With a working space (sRGB, Rec. 709, Rec. 2020, Display P3; matrices derived
 from the published primaries), footage is converted from its colour profile (stream metadata or
-Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Linearize
+Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Rec. 2100
+HLG footage with Interpret Footage ▸ Tone Map HDR to SDR (on for HLG imports) is converted as an
+SDR display shows it (`Conversion::hlg_to_sdr`: craft-libs' BT.2100 OOTF for 100 cd/m²,
+`craft_color_transform::hlg::Ootf`, HLG 100% at SDR white; the GPU kernel takes its weights and
+exponent), unless Interpret Footage ▸ Preserve RGB is on too: that passes the file's values
+through unconverted and wins (`Footage::tone_map_hdr_applies`). Without Preserve RGB and without
+a working space it always is, into the Working Gamma's encoding: nothing converts to the output
+space then, so an HDR output space doesn't stop it. With one it is
+converted into the working space while the working and output spaces are both SDR; an HDR
+working or output space (Rec. 2100 PQ or HLG) keeps the BT.2408 scene-light mapping
+(`Pipe::hlg_to_sdr`). Linearize
 Working Space runs everything in linear light; Blend Colors Using 1.0 Gamma linearises only for
 blending. Layer cache keys include these settings. Project Settings ▸ HDR (compand / tone
 mapping) is the last top-level step, for standard-dynamic-range displays and outputs; OpenEXR
@@ -547,8 +583,10 @@ one with **Preserve resolution when nested** renders at full size inside a comp 
 resolution (the buffer's scale places it).
 
 **Motion blur** has one gate, `Renderer::mb_on`: the render options (Render Settings ▸ Motion
-Blur, previews), the comp's switch and the layer's switch, limited by the precomp layers above
-when switches affect nested comps. Layer motion, mask motion blur (the comp's Samples Per Frame,
+Blur, previews), the comp's Enable Motion Blur switch in effect and the layer's own switch. When
+switches affect nested comps, a nested comp follows the containing comp's switch (recursively)
+instead of its own; the precomp layer's switch blurs only the precomp's own motion, never gates
+the nested layers. Layer motion, mask motion blur (the comp's Samples Per Frame,
 four in Draft), effects that read the shutter and Advanced 3D all follow it, and the layer cache
 key of a layer with masks or effects records it.
 
@@ -660,8 +698,10 @@ frame starting from the previous result warped along the flow; Surface carries o
 fill through the range; Edge Blend is the membrane fill alone. The frames are written as a PNG
 sequence and imported into a "Fill" layer above the source. It runs as a generic **background
 task** (`engine::jobs`: a closure with progress and cancel on a thread, inline on wasm32 or
-with `wait`, whose result is applied on the UI thread as one undo step); the Progress panel and
-`jobs.list` / `jobs.cancel` show these tasks together with the render queue and the analyses.
+with `wait`, whose result is applied on the UI thread as one undo step; a cache-scope task, such
+as the disk-cache purge, edits no project and makes no undo step, it returns only its report);
+the Progress panel and `jobs.list` / `jobs.cancel` show these tasks together with the render
+queue and the analyses.
 
 **Scene Edit Detection** (`raster::cuts`) compares consecutive frames by colour-histogram
 distance and motion-compensated (block-flow warped) luma error, takes their geometric mean and

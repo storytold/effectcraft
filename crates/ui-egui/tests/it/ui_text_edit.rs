@@ -842,6 +842,109 @@ fn type_tool_selected_text_preference_skips_ineligible_layers_and_falls_back_to_
     }
 }
 
+/// "ABCDEF" run down a vertical mask path at comp x = 320, away from where its line sits without
+/// the path (comp x 0 to 150, around y = 100): the harness with the Type tool, the layer, and the
+/// screen centre of each drawn character.
+fn text_on_a_path() -> (Harness<'static, EffectcraftApp>, u64, Vec<Pos2>) {
+    use effectcraft_engine::render::EvalCtx;
+    use effectcraft_engine::text::kurbo::Shape;
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "ABCDEF", "size": 40, "position": [0, 100], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    s.execute("mask.new", json!({"layer": lid, "vertices": [[320, -80], [320, 240]], "closed": false})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/path", "value": 1})).unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    let ctx = EvalCtx::new(&s.project, cid, comp, effectcraft_engine::time::Tick::ZERO);
+    let glyphs = effectcraft_engine::render::text::glyph_paths(&ctx, comp.layer(LayerId(lid)).unwrap());
+    let centres: Vec<[f64; 2]> = glyphs.iter().map(|g| g.0.bounding_box().center()).map(|c| [c.x, c.y + 100.0]).collect();
+    assert!(centres.len() == 6 && centres.iter().all(|c| (c[0] - 320.0).abs() < 40.0), "the characters run down the path: {centres:?}");
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let k = comp.width() / 640.0;
+    let at = centres.iter().map(|c| comp.min + egui::vec2(c[0] as f32, c[1] as f32) * k).collect();
+    (h, lid, at)
+}
+
+#[test]
+fn dragging_over_text_on_a_path_selects_the_characters_under_the_pointer() {
+    let (mut h, lid, at) = text_on_a_path();
+    h.state_mut().session.execute("text.edit", json!({"layer": lid})).unwrap();
+    h.run_steps(2);
+    let (from, to) = (at[1] + (at[0] - at[1]) * 0.3, at[4] + (at[5] - at[4]) * 0.3);
+    drag(&mut h, from, to);
+    assert_eq!(edited(&h), (lid, "ABCDEF".to_owned(), 1, 5), "B to E selected");
+    assert_eq!(layer_ids(&h).len(), 1);
+}
+
+#[test]
+fn type_tool_click_on_text_on_a_path_puts_the_caret_at_the_clicked_character() {
+    let (mut h, lid, at) = text_on_a_path();
+    click(&mut h, at[2] + (at[1] - at[2]) * 0.3, Modifiers::NONE);
+    assert_eq!(layer_ids(&h).len(), 1, "no new layer");
+    assert_eq!(edited(&h), (lid, "ABCDEF".to_owned(), 2, 2), "the caret before C");
+    type_text(&mut h, "x");
+    assert_eq!(edited(&h).1, "ABxCDEF");
+}
+
+#[test]
+fn type_tool_click_where_text_on_a_path_would_sit_straight_makes_a_new_layer() {
+    let (mut h, lid, _) = text_on_a_path();
+    let comp = rect(&h, "viewer.comp");
+    click(&mut h, comp.min + egui::vec2(60.0, 90.0) * (comp.width() / 640.0), Modifiers::NONE);
+    assert_eq!(layer_ids(&h).len(), 2);
+    assert_ne!(edited(&h).0, lid);
+}
+
+#[test]
+fn type_tool_pointer_turns_with_text_on_a_path_only() {
+    let (mut h, _, at) = text_on_a_path();
+    let hover = |h: &mut Harness<'_, EffectcraftApp>, p: Pos2| {
+        h.input_mut().events.push(Event::PointerMoved(p));
+        h.run_steps(2);
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(hover(&mut h, at[2]), egui::CursorIcon::None, "the app draws an I-beam turned with the path");
+    let comp = rect(&h, "viewer.comp");
+    assert_eq!(hover(&mut h, comp.min + egui::vec2(560.0, 300.0) * (comp.width() / 640.0)), egui::CursorIcon::Text, "empty canvas");
+    let mut a = app();
+    a.session.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap();
+    a.ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    let mut h = harness(a);
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    assert_eq!(hover(&mut h, comp.min + egui::vec2(180.0, 180.0) * (comp.width() / 640.0)), egui::CursorIcon::Text, "straight text");
+}
+
+#[test]
+fn the_published_edit_region_of_text_round_a_loop_is_centred_on_the_text() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid =
+        s.execute("layer.newText", json!({"text": "ABCDEFGHIJKL", "size": 30, "position": [0, 0], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    let ring: Vec<[f64; 2]> =
+        (0..72).map(|i| f64::from(i) * std::f64::consts::TAU / 72.0).map(|a| [320.0 + 130.0 * a.cos(), 180.0 + 130.0 * a.sin()]).collect();
+    s.execute("mask.new", json!({"layer": lid, "vertices": ring, "closed": true})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/path", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/forceAlignment", "value": true})).unwrap();
+    s.execute("text.edit", json!({"layer": lid, "caret": 0})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let centre = rect(&h, "viewer.textEdit").center();
+    let comp = rect(&h, "viewer.comp");
+    let ring_centre = comp.min + egui::vec2(320.0, 180.0) * (comp.width() / 640.0);
+    assert!(centre.distance(ring_centre) > 60.0 * comp.width() / 640.0, "the centre sits on the ring of text, not inside it: {centre:?}");
+    click(&mut h, centre, Modifiers::NONE);
+    assert_eq!(layer_ids(&h).len(), 1, "no new layer");
+    assert_eq!(edited(&h).0, lid, "the click lands on the edited text");
+}
+
 /// Opens a fresh Type-tool edit holding `text` and returns the harness with the new layer id,
 /// so the Deselect All and Duplicate tests start from the same state.
 fn type_tool_edit(a: EffectcraftApp, text: &str) -> (Harness<'static, EffectcraftApp>, u64) {

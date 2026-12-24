@@ -1078,6 +1078,7 @@ Animation
   Browse Presets... | anim.browsePresets
   Text Animation Presets
     Typewriter | layer.applyTextPreset {"preset":"typewriter"}
+    Typewriter with Blinking Cursor | layer.applyTextPreset {"preset":"typewriterCursor"}
     Fade Up Characters | layer.applyTextPreset {"preset":"fadeUpCharacters"}
     Bounce In Words | layer.applyTextPreset {"preset":"bounceInWords"}
     Tracking In | layer.applyTextPreset {"preset":"trackingIn"}

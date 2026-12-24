@@ -100,7 +100,9 @@ pub use error::{EngineError, Result};
 pub use event::Event;
 pub use fonts::{FontRow, font_features, font_menu, font_preview, font_styles, text_families};
 pub use output_guard::OutputGuard;
-pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, Services, pcraft_too_large};
+#[cfg(windows)]
+pub use services::windows_file_id;
+pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, PictureInput, Services, pcraft_too_large};
 pub use session::upgrade_effects;
 
 #[derive(Debug)]
@@ -141,6 +143,11 @@ pub struct Session {
     /// A save whose post-write check failed: the first observation of this path must be reported
     /// as an external change, never adopted as the baseline.
     pub project_stamp_unverified: bool,
+    /// `path` as last opened or saved, with the file it led to then (as the footage paths are
+    /// resolved against): itself, or the file at the end of its symbolic links. Save refuses to write that path
+    /// when it now leads to another file (#2873): the project would replace a file it never
+    /// came from. `None` for a project that has no file yet.
+    pub project_document: Option<(String, String)>,
     pub state: EditorState,
     pub services: Arc<dyn Services>,
     pub footage: Arc<dyn FootageSource>,
@@ -309,6 +316,10 @@ pub struct Session {
     /// Footage reloaded so far ([`Session::forget_decoded`]): part of the Project panel's
     /// thumbnail keys ([`Session::thumbnail_key`]), which otherwise look at no file.
     pub footage_reloads: std::sync::atomic::AtomicU64,
+    /// The footage paths forgotten since the frontend last took them
+    /// ([`Session::take_reloaded_paths`]), so a purge after a reload can tell which clips'
+    /// files were actually reloaded.
+    pub reloaded_paths: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The footage files effects read the channels of, as last given to the footage source
     /// ([`Session::refresh_aux_footage`]); `None` = not given yet.
     pub aux_footage: Option<Vec<String>>,
@@ -335,13 +346,65 @@ pub struct Session {
     pub agent_footage: Option<FootageWrap>,
     /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
     pub unconfined_footage: Option<Arc<dyn FootageSource>>,
+    /// Recovery follows the same project lifetime as the wrapped footage source.
+    pub project_recovery: Option<ReadWrap<dyn Services>>,
     /// Set while `file.revert` reopens the open project from its own file (also the reload after
     /// it changed on disk): an agent's project keeps the agent's footage limits then.
     pub reverting: bool,
 }
 
-/// Wraps the session's footage source for a project an agent opened ([`Session::agent_footage`]).
-pub type FootageWrap = Arc<dyn Fn(Arc<dyn FootageSource>) -> Arc<dyn FootageSource> + Send + Sync>;
+/// Apply a folder policy to a host resource.
+pub type ReadWrap<T> = Arc<dyn Fn(Arc<T>) -> Arc<T> + Send + Sync>;
+
+/// Keep the playback and recovery policies together for requests and queued input.
+#[derive(Clone)]
+pub struct FootageWrap {
+    pub source: ReadWrap<dyn FootageSource>,
+    pub recovery: ReadWrap<dyn Services>,
+}
+
+impl Session {
+    /// A person can choose a file directly even in a project opened by an
+    /// agent. Inferred companions always go through recovery_services.
+    pub(crate) fn selected_services(&self) -> Arc<dyn Services> {
+        if self.agent_footage.is_some() { self.recovery_services() } else { self.services.clone() }
+    }
+
+    /// A direct choice does not lift the project's existing playback limits.
+    pub(crate) fn check_selected_playback(&self, f: &effectcraft_project::Footage) -> Result<()> {
+        if self.agent_footage.is_none()
+            && self.project_recovery.is_some()
+            && !self.selected_inside_project(f)
+            && let Some(reason) = self.footage.problem(f)
+        {
+            return Err(EngineError::Other(format!(
+                "This project cannot play the selected footage. {reason}. Reopen the project directly and select the file again."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the project's policy allows the footage's path and every sequence frame.
+    fn selected_inside_project(&self, f: &effectcraft_project::Footage) -> bool {
+        let services = self.recovery_services();
+        services.exists(&f.path) && f.sequence.iter().all(|p| services.exists(p))
+    }
+
+    /// Capture both the project's policy and that of the request starting a
+    /// recovery job. The job may finish after the request leaves the window.
+    pub(crate) fn recovery_services(&self) -> Arc<dyn Services> {
+        let mut services = self.services.clone();
+        if let Some(project) = &self.project_recovery {
+            services = project(services);
+        }
+        if let Some(scope) = &self.agent_footage
+            && !self.project_recovery.as_ref().is_some_and(|p| Arc::ptr_eq(p, &scope.recovery))
+        {
+            services = (scope.recovery)(services);
+        }
+        services
+    }
+}
 
 /// A check run before a command (id, params), with the session to look things up in: `Err` refuses
 /// the command with that reason. While it runs, the session has no gate, so the commands it runs
@@ -410,6 +473,7 @@ impl Default for Session {
             path: None,
             project_stamp: None,
             project_stamp_unverified: false,
+            project_document: None,
             state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
@@ -480,6 +544,7 @@ impl Default for Session {
             stored_paths: Default::default(),
             footage_stamps: Default::default(),
             footage_reloads: Default::default(),
+            reloaded_paths: Default::default(),
             aux_footage: None,
             aux_needs: None,
             script_calls: ScriptCalls::default(),
@@ -488,6 +553,7 @@ impl Default for Session {
             running_gate: None,
             agent_footage: None,
             unconfined_footage: None,
+            project_recovery: None,
             reverting: false,
         }
     }

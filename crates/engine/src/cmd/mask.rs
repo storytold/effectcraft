@@ -9,7 +9,7 @@ use effectcraft_project::{Layer, MaskMode, PropGroup, Uid};
 use serde_json::{Value, json};
 
 use super::paint::pt;
-use super::{CommandSpec, b_p, bad, has_comp, has_layers, layer_mut, layer_p, merge_p, resolve_layer, str_p};
+use super::{CommandSpec, b_p, bad, fit, has_comp, has_layers, layer_mut, layer_p, merge_p, resolve_layer, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, VertexRef, cmd};
 
 fn pts(v: Option<&Value>) -> Vec<[f64; 2]> {
@@ -184,7 +184,7 @@ fn add_vertex(s: &mut Session, p: &Value) -> Result<Value> {
     let point = pt(p.get("point")).ok_or_else(|| bad("mask.addVertex", "missing `point` [x,y]"))?;
     let tin = pt(p.get("in")).unwrap_or([0.0; 2]);
     let tout = pt(p.get("out")).unwrap_or([0.0; 2]);
-    let at = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let at = uint_fit::<usize>(p, "index")?;
     let (_, lid) = layer_p(s, p, "mask.addVertex")?;
     let (uid, i) = edit_path_counted(s, p, "mask.addVertex", |sp| {
         let i = at.unwrap_or(sp.vertices.len()).min(sp.vertices.len());
@@ -199,7 +199,7 @@ fn add_vertex(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn set_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad("mask.setVertex", "missing `index`"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad("mask.setVertex", "missing `index`"))?;
     let (point, tin, tout) = (pt(p.get("point")), pt(p.get("in")), pt(p.get("out")));
     edit_path(s, p, "mask.setVertex", |sp| {
         if i >= sp.vertices.len() {
@@ -356,9 +356,9 @@ fn vertex_groups(s: &Session, p: &Value) -> Result<std::collections::BTreeMap<(u
     if let Some(Value::Array(a)) = p.get("vertices") {
         for v in a {
             let l = v.get("layer").and_then(|x| resolve_layer(comp, x)).ok_or_else(|| bad("mask", "vertex needs `layer`"))?;
-            let m = v.get("mask").and_then(Value::as_u64).ok_or_else(|| bad("mask", "vertex needs `mask` uid"))?;
-            let i = v.get("index").and_then(Value::as_u64).ok_or_else(|| bad("mask", "vertex needs `index`"))?;
-            g.entry((l.0, m)).or_default().push(i as usize);
+            let m = uint_p(v, "mask")?.ok_or_else(|| bad("mask", "vertex needs `mask` uid"))?;
+            let i = uint_p(v, "index")?.ok_or_else(|| bad("mask", "vertex needs `index`"))?;
+            g.entry((l.0, m)).or_default().push(fit::<usize>(i, "index")?);
         }
     } else {
         for v in &s.state.selected_vertices {
@@ -465,7 +465,7 @@ fn delete_vertices(s: &mut Session, p: &Value) -> Result<Value> {
 /// Convert Vertex tool: a corner vertex becomes smooth (tangents along its neighbours, a sixth
 /// of their distance each way), a smooth one becomes a corner (no tangents). `smooth` forces one.
 fn convert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad("mask.convertVertex", "missing `index`"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad("mask.convertVertex", "missing `index`"))?;
     let force = b_p(p, "smooth");
     let (_, smooth) = edit_path(s, p, "Convert Vertex", |sp| {
         let n = sp.vertices.len();
@@ -512,9 +512,10 @@ fn convert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
 /// Split cubic segment `i` (vertex i → i+1) at parameter `t`; the path keeps its shape.
 pub(crate) fn split_segment(sp: &mut ShapePath, seg: usize, t: f64) -> Option<usize> {
     let n = sp.vertices.len();
-    let j = if seg + 1 < n {
-        seg + 1
-    } else if sp.closed && seg + 1 == n {
+    let next = seg.checked_add(1)?;
+    let j = if next < n {
+        next
+    } else if sp.closed && next == n {
         0
     } else {
         return None;
@@ -531,7 +532,7 @@ pub(crate) fn split_segment(sp: &mut ShapePath, seg: usize, t: f64) -> Option<us
     let m = lerp(d, e);
     sp.out_tangents[seg] = [a[0] - p0[0], a[1] - p0[1]];
     sp.in_tangents[j] = [c[0] - p3[0], c[1] - p3[1]];
-    let at = seg + 1;
+    let at = next;
     sp.vertices.insert(at, m);
     sp.in_tangents.insert(at, [d[0] - m[0], d[1] - m[1]]);
     sp.out_tangents.insert(at, [e[0] - m[0], e[1] - m[1]]);
@@ -617,7 +618,7 @@ fn point_on(sp: &ShapePath, seg: usize, t: f64) -> Option<[f64; 2]> {
 }
 
 fn feather_index(p: &Value, sp: &ShapePath, c: &str) -> Result<usize> {
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(c, "missing `index` (feather point, 0-based)"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(c, "missing `index` (feather point, 0-based)"))?;
     if i >= sp.feather.len() {
         return Err(bad(c, format!("no feather point {i} (the mask has {})", sp.feather.len())));
     }
@@ -629,7 +630,7 @@ fn feather_index(p: &Value, sp: &ShapePath, c: &str) -> Result<usize> {
 /// distance (outside the mask = outer feather, inside = inner).
 fn feather_add(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "mask.featherPoint.add";
-    let seg = p.get("segment").and_then(Value::as_u64).map(|v| v as usize);
+    let seg = uint_fit::<usize>(p, "segment")?;
     let t = super::f_p(p, "t").map(|v| v.clamp(0.0, 1.0));
     let q = pt(p.get("point"));
     let radius = super::f_p(p, "radius");
@@ -658,7 +659,7 @@ fn feather_add(s: &mut Session, p: &Value) -> Result<Value> {
 /// its `radius` (signed: negative = inner) and `tension` (%).
 fn feather_set(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "mask.featherPoint.set";
-    let seg = p.get("segment").and_then(Value::as_u64).map(|v| v as usize);
+    let seg = uint_fit::<usize>(p, "segment")?;
     let t = super::f_p(p, "t").map(|v| v.clamp(0.0, 1.0));
     let q = pt(p.get("point"));
     let radius = super::f_p(p, "radius");
@@ -730,8 +731,7 @@ fn feather_list(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Add Vertex tool: insert a vertex on segment `segment` at parameter `t` (default 0.5).
 fn insert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let seg =
-        p.get("segment").and_then(Value::as_u64).ok_or_else(|| bad("mask.insertVertex", "missing `segment` (index of the segment's first vertex)"))? as usize;
+    let seg = uint_fit::<usize>(p, "segment")?.ok_or_else(|| bad("mask.insertVertex", "missing `segment` (index of the segment's first vertex)"))?;
     let t = super::f_p(p, "t").unwrap_or(0.5).clamp(0.0, 1.0);
     let (_, lid) = layer_p(s, p, "mask.insertVertex")?;
     let (uid, i) = edit_path_counted(s, p, "Add Vertex", |sp| {

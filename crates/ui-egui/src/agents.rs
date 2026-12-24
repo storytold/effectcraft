@@ -182,7 +182,12 @@ mod tests {
 
     fn scope(_: &AgentFolders) -> Result<AgentScope, String> {
         let gate: effectcraft_engine::CommandGate = Arc::new(|_: &mut effectcraft_engine::Session, _: &str, _: &Value| Ok(()));
-        Ok(AgentScope { gate, check_write: Box::new(|_| Ok(())), folders: json!({}), footage: Arc::new(|f| f) })
+        Ok(AgentScope {
+            gate,
+            check_write: Box::new(|_| Ok(())),
+            folders: json!({}),
+            footage: effectcraft_engine::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|s| s) },
+        })
     }
 
     fn agents(dir: &std::path::Path, switch: AgentSwitch) -> Agents {

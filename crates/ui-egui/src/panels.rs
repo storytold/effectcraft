@@ -45,6 +45,7 @@ pub mod primitive_dialog;
 pub mod project;
 pub mod properties;
 pub mod puppet_tool;
+pub mod purge_confirm;
 pub mod render_queue;
 pub mod roto_tool;
 pub mod rq_templates;
@@ -267,6 +268,22 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
     ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified }
 }
 
+/// A panel of options laid out top-down from `rect.min`, which returns where they end: they
+/// scroll while they are taller than the dock gives the panel, so a large neighbour cannot push
+/// them out of reach (#271). The rect it gets starts `offset` above the content and ends at its
+/// bottom, so painters clipped to it still clip at the panel's edges.
+fn scrolled(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect, body: fn(&mut EffectcraftApp, &mut egui::Ui, Rect) -> f32) {
+    let scroll = crate::widgets::PanelScroll::begin(ui, egui::Id::unique(("panel-scroll", p.id())), rect);
+    let mut rows = scroll.content;
+    rows.min.y -= scroll.offset;
+    let bottom = body(app, ui, rows);
+    let t = app.tokens;
+    // (Automation ids are lowerCamel: `tracker.scroll`.)
+    let id = p.id();
+    let key = format!("{}{}.scroll", id[..1].to_ascii_lowercase(), &id[1..]);
+    scroll.end(ui, &mut app.auto, &key, bottom + 10.0 - rows.min.y, &t);
+}
+
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect) {
     match p {
         PanelKind::Composition => viewers::show(app, ui, 0, rect),
@@ -279,32 +296,32 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rec
         PanelKind::Preview => misc::preview(app, ui, rect),
         PanelKind::Character => text_panels::character(app, ui, rect),
         PanelKind::Paragraph => text_panels::paragraph(app, ui, rect),
-        PanelKind::Align => text_panels::align(app, ui, rect),
+        PanelKind::Align => scrolled(app, ui, p, rect, text_panels::align),
         PanelKind::Properties => properties::show(app, ui, rect),
         PanelKind::Audio => misc::audio(app, ui, rect),
         PanelKind::History => misc::history(app, ui, rect),
         PanelKind::Markers => misc::markers(app, ui, rect),
-        PanelKind::MaskInterpolation => anim_tools::mask_interpolation(app, ui, rect),
+        PanelKind::MaskInterpolation => scrolled(app, ui, p, rect, anim_tools::mask_interpolation),
         PanelKind::ScriptConsole => script_console::show(app, ui, rect),
-        PanelKind::Wiggler => anim_tools::wiggler(app, ui, rect),
-        PanelKind::Smoother => anim_tools::smoother(app, ui, rect),
-        PanelKind::MotionSketch => anim_tools::motion_sketch(app, ui, rect),
+        PanelKind::Wiggler => scrolled(app, ui, p, rect, anim_tools::wiggler),
+        PanelKind::Smoother => scrolled(app, ui, p, rect, anim_tools::smoother),
+        PanelKind::MotionSketch => scrolled(app, ui, p, rect, anim_tools::motion_sketch),
         PanelKind::RenderQueue => render_queue::show(app, ui, rect),
-        PanelKind::Tracker => tracker::show(app, ui, rect),
+        PanelKind::Tracker => scrolled(app, ui, p, rect, tracker::show),
         PanelKind::Layer => layer_panel::show(app, ui, rect),
-        PanelKind::Paint => paint_panels::paint(app, ui, rect),
-        PanelKind::Brushes => paint_panels::brushes(app, ui, rect),
+        PanelKind::Paint => scrolled(app, ui, p, rect, paint_panels::paint),
+        PanelKind::Brushes => scrolled(app, ui, p, rect, paint_panels::brushes),
         PanelKind::EssentialGraphics => essential::show(app, ui, rect),
         PanelKind::ScriptPanel(id) => scriptui_view::panel(app, ui, rect, id),
         PanelKind::Flowchart => flowchart::show(app, ui, rect),
         PanelKind::LumetriScopes => scopes_panel::show(app, ui, rect),
         PanelKind::Footage => footage_panel::show(app, ui, rect),
         PanelKind::MediaBrowser => media_panels::media_browser(app, ui, rect),
-        PanelKind::Metadata => media_panels::metadata(app, ui, rect),
+        PanelKind::Metadata => scrolled(app, ui, p, rect, media_panels::metadata),
         PanelKind::Progress => media_panels::progress(app, ui, rect),
-        PanelKind::ContentAwareFill => content_fill_panel::show(app, ui, rect),
-        PanelKind::CreateNullsFromPaths => path_vr_panels::create_nulls(app, ui, rect),
-        PanelKind::VrCompEditor => path_vr_panels::vr_editor(app, ui, rect),
+        PanelKind::ContentAwareFill => scrolled(app, ui, p, rect, content_fill_panel::show),
+        PanelKind::CreateNullsFromPaths => scrolled(app, ui, p, rect, path_vr_panels::create_nulls),
+        PanelKind::VrCompEditor => scrolled(app, ui, p, rect, path_vr_panels::vr_editor),
     }
 }
 

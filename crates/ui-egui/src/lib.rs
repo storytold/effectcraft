@@ -75,7 +75,7 @@ pub use app::{GPU_PREPARING, GpuBuild};
 #[cfg(test)]
 use app::{MAX_PENDING_SHOTS, SCREENSHOT_SETTLE_PASSES, SCREENSHOT_SETTLE_S, SCREENSHOT_TIMEOUT_S};
 pub use clock::AppClock;
-pub use hooks::{DialogDone, FileDialog, Hooks, SystemThemeFn};
+pub use hooks::{ClipboardSvgOffer, ClipboardSvgRead, DialogDone, FileDialog, Hooks, SystemThemeFn};
 pub use state::ShotTarget;
 
 /// The root surface geometry of the last completed (non-discarded) UI pass.
@@ -127,6 +127,8 @@ pub enum Dialog {
     CommandPalette,
     /// Settings (Preferences) on `dialog_state.settings_page`.
     Settings,
+    /// Empty the caches? (`panels::purge_confirm`).
+    PurgeCaches,
     /// Edit ▸ Keyboard Shortcuts.
     Shortcuts,
     /// A generic parameter form for a command (`dialog_state.form`).
@@ -447,6 +449,8 @@ pub struct EffectcraftApp {
     pub(crate) synthetic: Vec<egui::Event>,
     /// Input from floating panels' own OS windows for the main window's next frame.
     pub(crate) forwarded: ForwardedInput,
+    clipboard_copy_frame: Option<u64>,
+    pending_svg_paste: Option<menus::clipboard::PendingSvgPaste>,
     input_waiters: Vec<InputWaiter>,
     /// Control requests waiting for an offloaded job (`wait: true` in the browser).
     pub(crate) job_waiters: Vec<(control::JobWaiter, Sender<serde_json::Value>)>,
@@ -535,6 +539,8 @@ pub struct EffectcraftApp {
     pub command_inbox: Option<Receiver<String>>,
     /// Pointer position in comp pixels (Info panel).
     pub(crate) pointer_comp: Option<[f32; 2]>,
+    /// The Type tool's text layouts while the pointer moves ([`panels::viewer_text`]).
+    pub(crate) text_hover: std::cell::RefCell<panels::viewer_text::HoverLayouts>,
     pub(crate) dialog_state: panels::dialogs::DialogState,
     pub integrated_titlebar: bool,
     /// Audio preview while playing (audio clock drives playback).
