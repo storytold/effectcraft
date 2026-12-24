@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Out;
 #[cfg(not(target_arch = "wasm32"))]
-use super::recovery::{Journal, Original};
+use super::recovery::{self, Journal, Original};
 use crate::{AllowsWrite, ExportError, Result, io as export_io};
 
 #[derive(Default)]
@@ -602,6 +602,13 @@ pub(super) fn unsupported(e: &io::Error) -> bool {
 impl<'a> Written<'a> {
     pub fn new(output: &'a str, allows_write: Option<AllowsWrite<'a>>) -> Self {
         Self { output, allows_write, ..Default::default() }
+    }
+
+    /// Refuses the job if a killed render left an original of its output ([`recovery::settle_locking`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn settle_leftovers(&self, overflow: &[String]) -> io::Result<()> {
+        // Shared: two renders that look at the same time must not take each other for the owner.
+        recovery::settle_locking(self.output, overflow, self.allows_write, self.journal.as_ref(), File::try_lock_shared)
     }
 
     /// None means the writer should use the spool. No descriptor for the

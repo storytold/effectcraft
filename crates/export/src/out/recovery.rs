@@ -172,15 +172,12 @@ fn how_to_restore(data: &File, path: &Path, originals: &[Original]) -> String {
 /// Looks for the recovery files that killed renders to `output` left, before a job writes there.
 /// One that holds no original is removed. One that holds an original, or may hold one, is left
 /// alone and is an error: the output may be damaged, and only a person can say what to keep.
-pub(crate) fn settle(output: &str, overflow: &[String], allows_write: Option<AllowsWrite<'_>>) -> io::Result<()> {
-    settle_locking(output, overflow, allows_write, File::try_lock_shared)
-}
-
-// Shared: two renders that look at the same time must not take each other for the owner.
-fn settle_locking(
+/// `own` is the job's, if it has one by now.
+pub(super) fn settle_locking(
     output: &str,
     overflow: &[String],
     allows_write: Option<AllowsWrite<'_>>,
+    own: Option<&Journal>,
     try_lock: impl Fn(&File) -> Result<(), fs::TryLockError>,
 ) -> io::Result<()> {
     let head = head(output);
@@ -195,6 +192,11 @@ fn settle_locking(
                 continue;
             }
             let list = entry.path();
+            // Not even opened: on a share, macOS gives a process a lock it already has, and closing
+            // the file then ends that lock.
+            if own.is_some_and(|own| *own.list.path == *list) {
+                continue;
+            }
             let Some(left) = Leftover::read(&list, &head, &try_lock) else { continue };
             // Never a path that the list gives.
             let path = list.with_extension("");
@@ -251,6 +253,8 @@ impl Leftover {
         let dead = match try_lock(&file) {
             Ok(()) => true,
             Err(fs::TryLockError::WouldBlock) => return None,
+            // How a share says that another computer holds the lock.
+            Err(fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::PermissionDenied => return None,
             Err(fs::TryLockError::Error(_)) => false,
         };
         let mut text = vec![0; head.len()];
@@ -297,6 +301,11 @@ mod tests {
         let path = journal.data.path.to_path_buf();
         journal.keep(&File::open(&path).unwrap(), &[]);
         path
+    }
+
+    /// The look before a job has a recovery file of its own.
+    fn settle(output: &str, overflow: &[String], allows_write: Option<AllowsWrite<'_>>) -> io::Result<()> {
+        settle_locking(output, overflow, allows_write, None, File::try_lock_shared)
     }
 
     /// Renders two small frames to `output`. `during` runs once they are made, before any replaces a file.
@@ -413,7 +422,7 @@ mod tests {
         settle(sibling.join("a.mov").to_str().unwrap(), &[], None).unwrap();
         fs::remove_dir(sibling).unwrap();
         // Without locks nobody can tell that its render is dead.
-        settle_locking(&output, &[], None, |_| Err(fs::TryLockError::Error(io::ErrorKind::Unsupported.into()))).unwrap();
+        settle_locking(&output, &[], None, None, |_| Err(fs::TryLockError::Error(io::ErrorKind::Unsupported.into()))).unwrap();
         assert_eq!(entries(&place), before);
 
         settle(&output, &[], None).unwrap();
@@ -478,6 +487,21 @@ mod tests {
         fs::create_dir_all(parent(Path::new(&frame))).unwrap();
         killed(with_original(&output, &frame, None));
         assert!(settle(&output, &[], None).unwrap_err().to_string().contains(&full_path(&frame)));
+    }
+
+    #[test]
+    fn the_locks_of_a_share_make_no_running_render_a_killed_one() {
+        let (_dir, out, place) = folder();
+        let output = out.join("a.mov").to_str().unwrap().to_owned();
+        // A second lock on the job's own list is no error there.
+        let (own, _data) = Journal::create(&output, &output, None).unwrap();
+        let before = entries(&place);
+        settle_locking(&output, &[], None, Some(&own), |_| Ok(())).unwrap();
+        assert_eq!(entries(&place), before);
+        drop(own);
+        // The list of a render on another computer.
+        let _running = with_original(&output, &output, None);
+        settle_locking(&output, &[], None, None, |_| Err(fs::TryLockError::Error(io::ErrorKind::PermissionDenied.into()))).unwrap();
     }
 
     #[cfg(unix)]

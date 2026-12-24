@@ -139,8 +139,6 @@ pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> 
 #[cfg(not(target_arch = "wasm32"))]
 mod recovery;
 mod storage;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use recovery::settle as settle_leftovers;
 pub(crate) use storage::Written;
 
 /// Whether `path` already exists (never for a sink: it has no memory of earlier jobs).

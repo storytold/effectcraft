@@ -1054,7 +1054,7 @@ impl<'a> Cx<'a> {
         if self.sink.is_none() && self.job.options.strict_footage {
             // (without a quota no file goes to an overflow folder)
             let overflow = if self.job.settings.storage_overflow && self.job.options.storage.is_some() { &self.job.options.overflow[..] } else { &[] };
-            out::settle_leftovers(self.job.path, overflow, self.job.options.allows_write).map_err(crate::io)?;
+            self.written().settle_leftovers(overflow).map_err(crate::io)?;
         }
         Ok(())
     }
