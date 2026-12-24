@@ -291,10 +291,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let sel_name = draft.order[draft.selected].clone();
         let is_builtin = crate::dock::WORKSPACES.contains(&sel_name.as_str());
         ui.horizontal(|ui| {
-            ui.label(tr("Name:"));
+            ui.label(tr("Rename to"));
             let r = ui.add_enabled(!is_builtin, egui::TextEdit::singleline(&mut draft.rename_text).id(rename_id).desired_width(210.0));
-            a11y::text_input(&r, tr("Name"), &draft.rename_text);
-            app.auto.add("dialog.editWorkspaces.renameInput", r.rect, "Name");
+            a11y::text_input(&r, tr("Rename to"), &draft.rename_text);
+            app.auto.add("dialog.editWorkspaces.renameInput", r.rect, "Rename to");
 
             let trimmed = draft.rename_text.trim().to_string();
             let can_rename = !is_builtin && !trimmed.is_empty() && trimmed != sel_name && !draft.order.iter().any(|w| w == &trimmed);
