@@ -14,7 +14,7 @@ use crate::{EngineError, Result, Session, cmd};
 fn refs(s: &Session, p: &Value, cmd: &str, need_target: bool) -> Result<(ItemId, LayerId, Option<LayerId>)> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let sel: Vec<LayerId> = s.state.selected_layers.iter().copied().filter(|l| comp.layer(*l).is_some()).collect();
+    let sel: Vec<LayerId> = s.state.layers_selected_in(&s.project, cid).iter().copied().filter(|l| comp.layer(*l).is_some()).collect();
     let is_cam = |c: &Comp, l: LayerId| c.layer(l).is_some_and(|l| l.is_camera());
     let cam = match p.get("camera") {
         Some(v) => resolve_layer(comp, v).ok_or_else(|| bad(cmd, format!("no layer {v}")))?,

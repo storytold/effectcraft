@@ -47,7 +47,7 @@ pub(crate) fn show_span(s: &mut Session, comp: ItemId, span: Option<(Tick, Tick)
     }
 }
 
-/// Insert a new layer above the selection (or at the top) and select it.
+/// Insert a new layer above the selection of comp `cid` (or at the top) and select it there.
 pub(crate) fn insert_layer(proj: &mut Project, st: &mut crate::EditorState, cid: ItemId, layer: Layer) -> Result<LayerId> {
     insert_layer_at(proj, st, cid, layer, None)
 }
@@ -96,16 +96,18 @@ pub(crate) fn insert_layer_at(proj: &mut Project, st: &mut crate::EditorState, c
     if proj.comp(cid).is_some_and(|c| c.renderer == effectcraft_project::Renderer::Advanced3D) {
         crate::cmd::model3d::add_geometry_options(&mut proj.next_id, &mut layer);
     }
-    let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+    let comp = proj.comp(cid).ok_or(EngineError::NoComp)?;
     let at = match at {
         Some(i) => i.min(comp.layers.len()),
-        None => st.selected_layers.first().and_then(|id| comp.layers.iter().position(|l| l.id == *id)).unwrap_or(0),
+        None => st.layers_selected_in(proj, cid).first().and_then(|id| comp.layers.iter().position(|l| l.id == *id)).unwrap_or(0),
     };
     let id = layer.id;
-    comp.layers.insert(at, layer);
-    st.selected_layers = vec![id];
-    st.selected_props.clear();
-    st.selected_keys.clear();
+    proj.comp_mut(cid).ok_or(EngineError::NoComp)?.layers.insert(at, layer);
+    st.with_selection_of(proj, cid, |st| {
+        st.selected_layers = vec![id];
+        st.selected_props.clear();
+        st.selected_keys.clear();
+    });
     Ok(id)
 }
 

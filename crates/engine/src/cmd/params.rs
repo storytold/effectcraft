@@ -284,7 +284,7 @@ pub(crate) fn resolve_layers_skipping(comp: &Comp, v: &Value) -> Result<Vec<Laye
     }
 }
 
-/// `layer` param or the first selected layer.
+/// `layer` param or the first layer selected in the comp.
 pub(crate) fn layer_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId)> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -292,7 +292,7 @@ pub(crate) fn layer_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, Laye
         return resolve_layer(comp, v).map(|l| (cid, l)).ok_or_else(|| bad(cmd, format!("no layer {v}")));
     }
     s.state
-        .selected_layers
+        .layers_selected_in(&s.project, cid)
         .first()
         .copied()
         .filter(|l| comp.layer(*l).is_some())
@@ -300,9 +300,9 @@ pub(crate) fn layer_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, Laye
         .ok_or_else(|| bad(cmd, "no `layer` given and no layer selected"))
 }
 
-/// `layers` param (array) or the selection.
+/// `layers` param (array) or the selection of the comp.
 pub(crate) fn layers_p(s: &Session, p: &Value) -> Result<(ItemId, Vec<LayerId>)> {
-    layers_or(s, p, &s.state.selected_layers)
+    layers_or(s, p, s.state.layers_selected_in(&s.project, comp_id(s, p)?))
 }
 
 /// `layers` param (array), else `layer`, else those of `fallback` still in the comp.

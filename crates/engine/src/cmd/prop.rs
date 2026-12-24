@@ -121,13 +121,10 @@ pub(super) fn sync_polystar_property(
     let layer = layer_mut(proj, cid, lid)?;
     let removed = sync_polystar_type(layer, uid, layer.layer_time(time), &mut next)?;
     if !removed.is_empty() {
-        if state.active_comp == Some(cid) {
+        state.with_selection_of(proj, cid, |state| {
             state.selected_props.retain(|(layer, prop)| *layer != lid || !removed.contains(prop));
             state.selected_keys.retain(|key| key.layer != lid || !removed.contains(&key.prop));
-        } else if let Some(selection) = state.comp_selections.get_mut(&cid) {
-            selection.props.retain(|(layer, prop)| *layer != lid || !removed.contains(prop));
-            selection.keys.retain(|key| key.layer != lid || !removed.contains(&key.prop));
-        }
+        });
     }
     proj.next_id = next;
     Ok(())
@@ -1088,11 +1085,6 @@ fn named_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(ItemId, Vec
     Ok(Some((cid, named_keys(comp, keys, base, cmd)?)))
 }
 
-/// The key selection of comp `cid`: the live one of the active comp, or the one kept for another.
-fn comp_key_selection(st: &mut crate::EditorState, cid: ItemId) -> Option<&mut Vec<KeyRef>> {
-    if st.active_comp == Some(cid) { Some(&mut st.selected_keys) } else { st.comp_selections.get_mut(&cid).map(|sel| &mut sel.keys) }
-}
-
 fn select_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let base = KeyTimeBase::from_params(p, "keys.select")?;
     // The selection belongs to the active comp, so a `comp` naming another one would have the
@@ -1212,15 +1204,15 @@ fn edit_keys_inner(
         None => (s.active_comp_id().ok_or(EngineError::NoComp)?, s.state.selected_keys.clone()),
     };
     s.edit(label, merge, |proj, st| {
+        // Keys selected in the comp that the call does not name: roving can retime them too, and
+        // the selection follows them. The edit itself never touches them.
+        let others: Vec<KeyRef> = if by_name { st.with_selection_of(proj, cid, |st| st.selected_keys.clone()) } else { vec![] };
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut remapped: std::collections::HashMap<KeyRef, KeyRef> = Default::default();
         let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
         for k in &sel {
             groups.entry((k.layer, k.prop)).or_default().push(k.time);
         }
-        // Keys selected in the comp that the call does not name: roving can retime them too, and
-        // the selection follows them. The edit itself never touches them.
-        let others: Vec<KeyRef> = if by_name { comp_key_selection(st, cid).map(|selected| selected.clone()).unwrap_or_default() } else { vec![] };
         for ((lid, uid), times) in groups {
             let Some(layer) = comp.layer_mut(lid) else { continue };
             // A locked layer's keys stay as they are, and stay selected.
@@ -1281,11 +1273,12 @@ fn edit_keys_inner(
         if by_name {
             // The selection is not this call's: a selected key it moved is followed (or is gone,
             // where another key took its place), nothing else changes.
-            if let Some(selected) = comp_key_selection(st, cid) {
-                let exists = |k: &KeyRef| comp.layer(k.layer).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| key_at(&pr.keys, k.time).is_some());
-                let mut seen = std::collections::HashSet::new();
-                *selected = selected.iter().map(|k| remapped.get(k).copied().unwrap_or(*k)).filter(|k| exists(k) && seen.insert(*k)).collect();
-            }
+            let comp = proj.comp(cid).ok_or(EngineError::NoComp)?;
+            let exists = |k: &KeyRef| comp.layer(k.layer).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| key_at(&pr.keys, k.time).is_some());
+            let mut seen = std::collections::HashSet::new();
+            st.with_selection_of(proj, cid, |st| {
+                st.selected_keys = st.selected_keys.iter().map(|k| remapped.get(k).copied().unwrap_or(*k)).filter(|k| exists(k) && seen.insert(*k)).collect();
+            });
             return Ok(json!(kept.len()));
         }
         st.selected_keys = kept;
@@ -1426,12 +1419,7 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if by_name {
             // The selection of the comp stays as it was, minus the keys that are gone.
-            if let Some(selected) = comp_key_selection(st, cid) {
-                selected.retain(|k| !gone.contains(k));
-            }
-            if st.active_comp != Some(cid) && st.comp_selections.get(&cid).is_some_and(|sel| sel.is_empty()) {
-                st.comp_selections.remove(&cid);
-            }
+            st.with_selection_of(proj, cid, |st| st.selected_keys.retain(|k| !gone.contains(k)));
         } else {
             st.selected_keys.retain(|k| comp.layer(k.layer).is_some_and(|l| l.switches.locked));
         }

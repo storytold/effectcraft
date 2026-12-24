@@ -293,7 +293,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             out.push(g.uid);
             fx.children.push(g.into());
             proj.next_id = next;
-            st.selected_props = vec![(*lid, *out.last().unwrap_or(&0))];
+            st.with_selection_of(proj, cid, |st| st.selected_props = vec![(*lid, *out.last().unwrap_or(&0))]);
         }
         st.last_effect = Some(spec.id.to_string());
         Ok(out)
@@ -324,7 +324,7 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
             Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),
             None => fx.groups().find(|g| &g.name == name || g.match_id == *name),
         },
-        _ => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
+        _ => s.state.props_selected_in(&s.project, cid).iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
     }
     .ok_or_else(|| match p.get("effect") {
         Some(v) => bad(cmd, format!("no such effect {v}")),
@@ -952,7 +952,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         let u = g.uid;
         fx.children.insert(i + 1, g.into());
         proj.next_id = next + 1;
-        st.selected_props = vec![(lid, u)];
+        st.with_selection_of(proj, cid, |st| st.selected_props = vec![(lid, u)]);
         Ok(u)
     })?;
     Ok(json!(r))
@@ -1141,10 +1141,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("effect.paste", "select a layer to paste effects onto"));
     }
     let cleared_layer_references = s.state.effect_clipboard_cleared_layer_references;
-    let sel = selected_effects(s);
     let cti = s.time_of(cid);
     let label = if clip.len() == 1 { format!("Paste {}", clip[0].name) } else { "Paste Effects".to_string() };
     let uids = s.edit(&label, None, |proj, st| {
+        let sel = st.props_selected_in(proj, cid).to_vec();
         let mut out = vec![];
         let mut next = proj.next_id;
         let mut new_sel = vec![];
@@ -1174,7 +1174,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         proj.next_id = next + 1;
-        st.selected_props = new_sel;
+        st.with_selection_of(proj, cid, |st| st.selected_props = new_sel);
         Ok(out)
     })?;
     if cleared_layer_references > 0 {

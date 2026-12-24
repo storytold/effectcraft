@@ -1,4 +1,4 @@
-use super::doc_state::{CompSelection, EditorState};
+use super::doc_state::EditorState;
 use super::error::{EngineError, Result};
 use super::event::Event;
 use super::{Arc, Comp, Image, ItemId, LayerId, Project, RenderOpts, Renderer, Session, ThumbnailJob, Tick, Value, camera_track, commands, guard, roto, warp};

@@ -208,6 +208,14 @@ example `transform/position`, `transform/opacity`, `effects/#1/blurriness` or `@
 are in seconds. Keyframe times are layer time, which equals comp time unless the layer is offset or
 stretched.
 
+Every comp keeps its own selection. A command that names a `comp` which is not the active one leaves
+that comp closed. What these commands make is selected in the comp it was made in, and the active comp
+keeps its selection: `layer.newText`, `layer.newSolid`, `layer.newNull`, `layer.newShape`,
+`layer.newAdjustment`, `layer.newLight`, `layer.newCamera`, `layer.newModel`, `layer.newPrimitive`,
+`layer.addItem`, `shape.newShape`, `shape.newPath`, `edit.pasteSvg`, `effect.apply`,
+`effect.duplicate` and `effect.paste`. A new layer goes above the selected layer of its comp, or on
+top. Most commands that take a `comp` and are given no `layer` use the layer selected in that comp.
+
 Use MCP `execute_command` for engine commands `prop.set`, `prop.addKey`, `keys.set` and
 `keys.select` with `timeBase: "layer" | "comp"`; omitted means `layer`. The convenience tools
 `set_property` and `add_keyframe` take the same `timeBase` (layer time when omitted). The input base applies to

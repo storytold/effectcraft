@@ -116,11 +116,12 @@ fn object_matte_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId,
 pub(super) fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGroup) -> bool) -> Result<Option<(ItemId, LayerId, Uid)>> {
     let cid = super::comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let selected = s.state.props_selected_in(&s.project, cid);
     let candidates: Vec<LayerId> = match p.get("layer") {
         Some(v) => vec![super::resolve_layer(comp, v).ok_or_else(|| bad(cmd, format!("no layer {v}")))?],
         None => {
-            let mut v: Vec<LayerId> = s.state.selected_props.iter().map(|(l, _)| *l).collect();
-            v.extend(s.state.selected_layers.iter().copied());
+            let mut v: Vec<LayerId> = selected.iter().map(|(l, _)| *l).collect();
+            v.extend(s.state.layers_selected_in(&s.project, cid));
             v.extend(comp.layers.iter().map(|l| l.id));
             v
         }
@@ -133,9 +134,7 @@ pub(super) fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGro
                 fxg.groups().find(|g| g.uid == n).or_else(|| fxg.groups().nth((n as usize).saturating_sub(1)))
             }
             Some(Value::String(name)) => fxg.groups().find(|g| &g.name == name),
-            _ => s
-                .state
-                .selected_props
+            _ => selected
                 .iter()
                 .find_map(|(l, u)| (*l == lid).then(|| fxg.groups().find(|g| g.uid == *u && is(g))).flatten())
                 .or_else(|| fxg.groups().find(|g| is(g))),

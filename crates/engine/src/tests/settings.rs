@@ -472,7 +472,8 @@ fn fitted_layers_in_another_comp_move_that_comps_playhead() {
         ("shape.newPath", json!({"comp": other.0, "vertices": [[0, 0], [10, 0], [10, 10]]})),
     ] {
         s.set_time_of(other, effectcraft_time::Tick::from_seconds_f64(7.0));
-        s.state.selected_layers.clear();
+        // With a shape layer selected in the target comp, the Pen draws into it and makes no layer.
+        s.state.comp_selections.remove(&other);
         s.state.text_edit = None;
         s.execute(cmd, p).unwrap();
         assert_eq!(s.time_of(other).seconds().round(), 2.0, "{cmd}: the target comp's playhead");

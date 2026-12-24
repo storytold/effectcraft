@@ -1,4 +1,4 @@
-use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
+use super::{Comp, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
 /// ([`Comp::last_frame_time`]), so a final partial frame stays reachable.
@@ -95,21 +95,13 @@ impl Session {
             !sel.is_empty()
         });
         if self.state.active_comp.is_some_and(|c| p.comp(c).is_none()) {
-            self.clear_live_selection();
             // A matching layer id in the fallback comp is not the document being edited.
             self.state.text_edit = None;
-            self.state.active_comp = self.state.open_comps.first().copied();
-            if let Some(id) = self.state.active_comp {
-                self.recall_selection(id);
-            }
+            // The selection goes with its comp.
+            self.state.active_comp = None;
+            self.state.switch_selection(self.state.open_comps.first().copied());
         }
-        if let Some(c) = self.state.active_comp.and_then(|cid| p.comp(cid)) {
-            let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
-            self.state.selected_layers.retain(|l| ids.contains(l));
-            self.state.selected_props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
-            self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
-            self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
-        }
+        self.sanitize_live_selection();
         if let Some((l, t)) = self.state.current_track
             && self.active_comp().and_then(|c| c.layer(l)).and_then(|l| l.tracker(t)).is_none()
         {
@@ -117,6 +109,16 @@ impl Session {
         }
         self.state.project_selection.retain(|i| p.item(*i).is_some());
         commands::text_edit::sanitize(self);
+    }
+
+    /// Drop from the live selection what the active comp does not have.
+    fn sanitize_live_selection(&mut self) {
+        let Some(c) = self.state.active_comp.and_then(|cid| self.project.comp(cid)) else { return };
+        let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
+        self.state.selected_layers.retain(|l| ids.contains(l));
+        self.state.selected_props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
+        self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
+        self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
     }
 
     /// Put back editor state kept apart from its project (the web app's last-session snapshot
@@ -232,9 +234,9 @@ impl Session {
         if self.project.comp(id).is_none() || self.state.active_comp == Some(id) {
             return;
         }
-        self.remember_selection();
-        self.state.active_comp = Some(id);
-        self.recall_selection(id);
+        self.state.switch_selection(Some(id));
+        // A command can remove what is selected in a comp while another one is active.
+        self.sanitize_live_selection();
         self.state.current_track = None;
         // A text-edit session belongs to the comp that owned it. Switching comps ends it; even
         // a same-numbered layer in the new comp must not inherit the old IME composition.
@@ -243,45 +245,9 @@ impl Session {
 
     /// Leave no comp active, keeping the one that was active in [`EditorState::comp_selections`].
     pub fn activate_comp_none(&mut self) {
-        self.remember_selection();
-        self.state.active_comp = None;
-        self.clear_live_selection();
+        self.state.switch_selection(None);
         self.state.current_track = None;
         self.state.text_edit = None;
-    }
-
-    fn remember_selection(&mut self) {
-        let Some(id) = self.state.active_comp else { return };
-        let sel = CompSelection {
-            layers: self.state.selected_layers.clone(),
-            props: self.state.selected_props.clone(),
-            keys: self.state.selected_keys.clone(),
-            vertices: self.state.selected_vertices.clone(),
-        };
-        if sel.is_empty() {
-            self.state.comp_selections.remove(&id);
-        } else {
-            self.state.comp_selections.insert(id, sel);
-        }
-    }
-
-    fn recall_selection(&mut self, id: ItemId) {
-        match self.state.comp_selections.remove(&id) {
-            Some(sel) => {
-                self.state.selected_layers = sel.layers;
-                self.state.selected_props = sel.props;
-                self.state.selected_keys = sel.keys;
-                self.state.selected_vertices = sel.vertices;
-            }
-            None => self.clear_live_selection(),
-        }
-    }
-
-    fn clear_live_selection(&mut self) {
-        self.state.selected_layers.clear();
-        self.state.selected_props.clear();
-        self.state.selected_keys.clear();
-        self.state.selected_vertices.clear();
     }
 
     /// Open a comp in the viewer/timeline and make it active.

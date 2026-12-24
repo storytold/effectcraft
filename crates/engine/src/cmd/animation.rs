@@ -753,7 +753,8 @@ fn reveal(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = str_p(p, "kind").unwrap_or("keyframes").to_string();
     let cid = super::comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let layers: Vec<LayerId> = if s.state.selected_layers.is_empty() { comp.layers.iter().map(|l| l.id).collect() } else { s.state.selected_layers.clone() };
+    let selected = s.state.layers_selected_in(&s.project, cid);
+    let layers: Vec<LayerId> = if selected.is_empty() { comp.layers.iter().map(|l| l.id).collect() } else { selected.to_vec() };
     let mut out = vec![];
     for lid in &layers {
         let Some(l) = comp.layer(*lid) else { continue };

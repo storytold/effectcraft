@@ -262,7 +262,7 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<LayerId> {
             Some(e) => e.layer,
             None => s
                 .state
-                .selected_layers
+                .layers_selected_in(&s.project, cid)
                 .iter()
                 .copied()
                 .find(|id| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Text)))

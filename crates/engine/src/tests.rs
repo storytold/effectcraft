@@ -45,6 +45,7 @@ mod lottie;
 mod lut_files;
 mod m137;
 mod m145;
+mod made_in_comp;
 mod markers;
 mod mask_reveal;
 mod mask_warp;
