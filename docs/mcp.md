@@ -187,7 +187,9 @@ so that its path stays valid if the output folder moves. It is in the output
 folder itself if the one above is on another volume, cannot be written or
 listed, or is outside the automation write roots, and always on Windows. If the
 frame number is in the name of a folder, the folder around the numbered ones
-counts as the output's. If the folder it is in is moved during the render, an
+counts as the output's. If no file can be made for it there or above, the file is
+in the folder of the first replaced frame, where the next export does not look.
+If the folder it is in is moved during the render, an
 empty file and an empty list stay there.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
