@@ -416,7 +416,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::new(out::Written::new(job.options.allows_write)),
+            written: Mutex::new(out::Written::new(job.path, job.options.allows_write)),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
@@ -1045,6 +1045,17 @@ impl<'a> Cx<'a> {
         };
         file.write_all(data).map_err(crate::io)?;
         file.finish()
+    }
+
+    /// Before a strict job opens any file: refuses an output that a killed render may have
+    /// left damaged, with its earlier contents in a recovery file.
+    pub fn check_leftovers(&self) -> crate::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sink.is_none() && self.job.options.strict_footage {
+            let overflow = if self.job.settings.storage_overflow { &self.job.options.overflow[..] } else { &[] };
+            out::settle_leftovers(self.job.path, overflow, self.job.options.allows_write).map_err(crate::io)?;
+        }
+        Ok(())
     }
 
     /// All writers have closed and even the last frame passed strict checks.

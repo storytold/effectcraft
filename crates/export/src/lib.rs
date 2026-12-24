@@ -273,7 +273,10 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
-    let mut r = export_with(&cx, progress, t0).await;
+    let mut r = match cx.check_leftovers() {
+        Ok(()) => export_with(&cx, progress, t0).await,
+        Err(error) => Err(error),
+    };
     if let Err(error) = check_vector_draw(&cx.vector_failure) {
         // A parent composition or effect may have cached a partial frame.
         if let Some(caches) = &job.options.caches {

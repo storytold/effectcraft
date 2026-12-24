@@ -10,17 +10,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Out;
+#[cfg(not(target_arch = "wasm32"))]
+use super::recovery::{Journal, Original};
 use crate::{AllowsWrite, ExportError, Result, io as export_io};
 
 #[derive(Default)]
 pub(crate) struct Written<'a> {
+    /// The job's output path, which its recovery file is found by.
+    output: &'a str,
     allows_write: Option<AllowsWrite<'a>>,
     direct: Vec<(String, Direct)>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     replacements: Vec<Replacement>,
     spool: Option<File>,
     #[cfg(not(target_arch = "wasm32"))]
-    journal: Option<OwnFile>,
+    journal: Option<Journal>,
     #[cfg(unix)]
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
@@ -39,8 +43,26 @@ struct CleanupDir {
     identity: same_file::Handle,
 }
 
-fn parent(path: &Path) -> &Path {
+/// A render's private cleanup directory, and the name it has while it is removed.
+#[cfg(not(target_arch = "wasm32"))]
+const CLEANUP: &str = ".effectcraft-cleanup-";
+#[cfg(unix)]
+const RETIRE: &str = ".effectcraft-retire-";
+
+pub(super) fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+/// Whether the entry belongs to this user, where that can be asked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn ours(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::uid(meta) == rustix::process::geteuid().as_raw();
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 impl CleanupDir {
@@ -52,19 +74,22 @@ impl CleanupDir {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let dir = builder.prefix(".effectcraft-cleanup-").tempdir_in(parent)?;
+        let dir = builder.prefix(CLEANUP).tempdir_in(parent)?;
         // Disable recursive removal before doing anything fallible by name.
         let path = dir.keep();
         #[cfg(unix)]
-        {
-            use rustix::fs::{Mode, OFlags, open};
-            let handle = File::from(open(&path, OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY, Mode::empty())?);
-            let reserved = Self { path, handle };
-            reserved.verify()?;
-            Ok(reserved)
-        }
+        return Self::open(path);
         #[cfg(not(unix))]
         Ok(Self { identity: same_file::Handle::from_path(&path)?, path })
+    }
+
+    #[cfg(unix)]
+    fn open(path: PathBuf) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+        let handle = File::from(open(&path, OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY, Mode::empty())?);
+        let dir = Self { path, handle };
+        dir.verify()?;
+        Ok(dir)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -139,6 +164,27 @@ impl CleanupDir {
     }
 }
 
+/// The one cleanup directory that stays in a shared output folder, for this user's later renders.
+#[cfg(unix)]
+fn shared_root() -> String {
+    format!("{CLEANUP}{}", rustix::process::geteuid().as_raw())
+}
+
+/// Every export holds a lock on its output folder. One that holds it alone finds there only the
+/// cleanup directories of exports that were killed, and removes the empty ones.
+#[cfg(unix)]
+fn retire_leftovers(folder: &Path) {
+    let keep = shared_root();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let leftover = name.to_str().is_some_and(|name| name != keep && (name.starts_with(CLEANUP) || name.starts_with(RETIRE)));
+        if leftover && entry.metadata().is_ok_and(|meta| meta.is_dir() && ours(&meta)) {
+            // Dropped, it is removed with the same care as a render's own.
+            drop(CleanupDir::open(entry.path()));
+        }
+    }
+}
+
 #[cfg(unix)]
 impl CleanupDir {
     // rmdir cannot condition removal on an inode. Never issue it against
@@ -163,7 +209,7 @@ impl CleanupDir {
         };
         let private = |dir: &File| -> io::Result<bool> {
             let meta = dir.metadata()?;
-            Ok(meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0)
+            Ok(ours(&meta) && meta.mode() & 0o022 == 0)
         };
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
         {
@@ -182,7 +228,7 @@ impl CleanupDir {
             let (dest, dest_path) = if private(base)? {
                 (base, base_path)
             } else {
-                let root = format!(".effectcraft-cleanup-{}", rustix::process::geteuid().as_raw());
+                let root = shared_root();
                 match at::mkdirat(base, root.as_str(), Mode::RWXU) {
                     Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                     Err(e) => return Err(e.into()),
@@ -196,12 +242,11 @@ impl CleanupDir {
             // Take the name exclusively, then check what actually moved.
             // The temporary name must never get tempfile's automatic unlink.
             before_move();
-            let held =
-                tempfile::Builder::new().prefix(".effectcraft-retire-").rand_bytes(16).disable_cleanup(true).make_in(parent(&self.path), |candidate| {
-                    let slot = candidate.file_name().ok_or_else(|| io::Error::other("missing retirement name"))?;
-                    at::renameat_with(&folder, name, dest, slot, at::RenameFlags::NOREPLACE)?;
-                    Ok(slot.to_owned())
-                })?;
+            let held = tempfile::Builder::new().prefix(RETIRE).rand_bytes(16).disable_cleanup(true).make_in(parent(&self.path), |candidate| {
+                let slot = candidate.file_name().ok_or_else(|| io::Error::other("missing retirement name"))?;
+                at::renameat_with(&folder, name, dest, slot, at::RenameFlags::NOREPLACE)?;
+                Ok(slot.to_owned())
+            })?;
             let slot = held.as_file().as_os_str();
             if is_reservation(dest, slot) && at::unlinkat(dest, slot, AtFlags::REMOVEDIR).is_ok() {
                 return Ok(());
@@ -397,7 +442,7 @@ fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion
 // ones allow a rename so cleanup can check identity after taking the name.
 #[cfg(unix)]
 #[derive(PartialEq, Eq, Hash)]
-struct Identity(u64, u64, Option<std::time::SystemTime>);
+pub(super) struct Identity(u64, u64, Option<std::time::SystemTime>);
 
 #[cfg(unix)]
 impl Identity {
@@ -406,11 +451,11 @@ impl Identity {
         Self(meta.dev(), meta.ino(), meta.created().ok())
     }
 
-    fn capture(file: &File) -> io::Result<Self> {
+    pub(super) fn capture(file: &File) -> io::Result<Self> {
         file.metadata().map(|m| Self::from_meta(&m))
     }
 
-    fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
+    pub(super) fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
         Ok(*self == Self::from_meta(&fs::symlink_metadata(path)?))
     }
 
@@ -426,16 +471,16 @@ impl Identity {
 }
 
 #[cfg(not(unix))]
-struct Identity(File);
+pub(super) struct Identity(File);
 
 #[cfg(not(unix))]
 impl Identity {
-    fn capture(file: &File) -> io::Result<Self> {
+    pub(super) fn capture(file: &File) -> io::Result<Self> {
         file.try_clone().map(Self)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
+    pub(super) fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
         use same_file::Handle;
         Ok(fs::symlink_metadata(path)?.is_file() && Handle::from_file(self.0.try_clone()?)? == Handle::from_path(path)?)
     }
@@ -477,10 +522,11 @@ fn options() -> OpenOptions {
     opts
 }
 
-fn open_regular(path: &str) -> io::Result<File> {
+pub(super) fn open_regular(path: impl AsRef<Path>) -> io::Result<File> {
+    let path = path.as_ref();
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
-        return Err(io::Error::other(format!("cannot replace a non-regular file: {path}")));
+        return Err(io::Error::other(format!("cannot replace a non-regular file: {}", path.display())));
     }
     let file = options().open(path)?;
     #[cfg(unix)]
@@ -490,35 +536,10 @@ fn open_regular(path: &str) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn recovery_file(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("effectcraft-recovery-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // Keep the recovery path valid if the output folder moves, but never
-        // cross a mount point, leave the folders the job may write in or
-        // require write access above the output folder.
-        let folder = fs::canonicalize(folder)?;
-        let device = folder.metadata()?.dev();
-        if let Some(base) = folder.parent()
-            && allows_write.is_none_or(|allowed| allowed(base))
-            && base.metadata().is_ok_and(|m| m.dev() == device)
-            && let Ok(file) = builder.tempfile_in(base)
-        {
-            return Ok(file);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = allows_write;
-    builder.tempfile_in(folder)
-}
-
 /// A file a job made for itself, removed when this is dropped.
 #[cfg(not(target_arch = "wasm32"))]
-struct OwnFile {
-    path: tempfile::TempPath,
+pub(super) struct OwnFile {
+    pub path: tempfile::TempPath,
     /// To empty the file first: its path doesn't lead to it any more once a folder above has moved.
     contents: Option<File>,
 }
@@ -526,13 +547,13 @@ struct OwnFile {
 #[cfg(not(target_arch = "wasm32"))]
 impl OwnFile {
     /// Also returns the open file.
-    fn new(file: tempfile::NamedTempFile) -> io::Result<(Self, File)> {
+    pub fn new(file: tempfile::NamedTempFile) -> io::Result<(Self, File)> {
         let (file, path) = file.into_parts();
         Ok((Self { path, contents: Some(file.try_clone()?) }, file))
     }
 
     /// Leaves the file for the person.
-    fn keep(&mut self) {
+    pub fn keep(&mut self) {
         self.path.disable_cleanup(true);
         self.contents = None;
     }
@@ -552,7 +573,7 @@ impl Drop for OwnFile {
 /// Where a file left for the person is: at `path` if that still names it, as its folder can have
 /// moved. `here` goes before the path, `what` names the file when only its name is known.
 #[cfg(not(target_arch = "wasm32"))]
-fn location(file: &File, path: &Path, here: &str, what: &str) -> String {
+pub(super) fn location(file: &File, path: &Path, here: &str, what: &str) -> String {
     if Identity::capture(file).and_then(|id| id.matches(path)).unwrap_or(false) {
         format!("{here}{}", path.display())
     } else {
@@ -577,8 +598,8 @@ fn lock_unsupported(e: &io::Error) -> bool {
 }
 
 impl<'a> Written<'a> {
-    pub fn new(allows_write: Option<AllowsWrite<'a>>) -> Self {
-        Self { allows_write, ..Default::default() }
+    pub fn new(output: &'a str, allows_write: Option<AllowsWrite<'a>>) -> Self {
+        Self { output, allows_write, ..Default::default() }
     }
 
     /// None means the writer should use the spool. No descriptor for the
@@ -698,6 +719,9 @@ impl<'a> Written<'a> {
         match lock() {
             Ok(Some((id, dir))) => {
                 self.folder_locks.insert(id, LockedOutput(dir));
+                if strict {
+                    retire_leftovers(folder);
+                }
             }
             Err(fs::TryLockError::WouldBlock) => {
                 self.refused_folder = true;
@@ -730,7 +754,7 @@ impl<'a> Written<'a> {
                 {
                     // Allocate the recovery name before touching any originals. A failed
                     // restore may leave no space to create another copy.
-                    let (journal, file) = recovery_file(parent(Path::new(path)), self.allows_write).and_then(OwnFile::new).map_err(export_io)?;
+                    let (journal, file) = Journal::create(self.output, parent(Path::new(path)), self.allows_write).map_err(export_io)?;
                     self.journal = Some(journal);
                     Ok(self.spool.insert(file))
                 }
@@ -762,14 +786,14 @@ impl<'a> Written<'a> {
         self.publish_with(stop, |_| {})
     }
 
-    fn publish_with(&mut self, stop: Option<&AtomicBool>, mut before_write: impl FnMut(&str)) -> Result<()> {
+    pub(super) fn publish_with(&mut self, stop: Option<&AtomicBool>, mut before_write: impl FnMut(&str)) -> Result<()> {
         let check_stop = || {
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
         };
         check_stop()?;
         let Some(mut spool) = self.spool.take() else { return Ok(()) };
         #[cfg(not(target_arch = "wasm32"))]
-        let journal = self.journal.take();
+        let mut journal = self.journal.take();
         let end = spool.metadata().map_err(export_io)?.len();
         // On Unix only a partial write keeps a descriptor. Do not release its lock
         // and reopen a possibly changed file for an unconditional restore.
@@ -797,10 +821,13 @@ impl<'a> Written<'a> {
                 if saved != output.version {
                     return Err(failed(io::Error::other("output changed since staging, left in place")));
                 }
-                let len = saved.len;
+                let original = start..start + saved.len;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(journal) = &mut journal {
+                    journal.save(&spool, &output.path, &original).map_err(failed)?;
+                }
                 // Backing up a long movie can outlast the final progress callback.
                 check_stop()?;
-                let original = start..start + len;
                 // Another process can rename the locked file during the backup.
                 // Never write into a displaced output or report it published.
                 still_named(&output.identity, &output.path).map_err(failed)?;
@@ -821,6 +848,8 @@ impl<'a> Written<'a> {
             };
             if let Err(error) = publish() {
                 let mut failures = String::new();
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut originals = vec![];
                 for (prior, bytes, write) in undo.into_iter().rev() {
                     let restore = match write {
                         Undo::Partial(mut dst) => restore(&mut dst.0, &mut spool, bytes.clone(), None),
@@ -829,15 +858,16 @@ impl<'a> Written<'a> {
                             .and_then(|mut dst| restore(&mut dst.0, &mut spool, bytes.clone(), Some(published))),
                     };
                     if let Err(err) = restore {
-                        failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
+                        failures.push_str(&format!("; cannot restore {}: {err}", prior.path));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        originals.push(Original::new(&prior.path, &bytes));
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if !failures.is_empty()
-                    && let Some(mut journal) = journal
+                    && let Some(journal) = journal
                 {
-                    journal.keep();
-                    failures.push_str(&format!("; {}", location(&spool, &journal.path, "recovery file: ", "recovery file")));
+                    failures.push_str(&format!("; {}", journal.keep(&spool, &originals)));
                 }
                 return Err(match error {
                     ExportError::Io(reason) => export_io(format!("{reason}{failures}")),
@@ -1017,7 +1047,7 @@ fn update_log(
     let original_len = file.metadata()?.len();
     file.rewind()?;
     io::copy(file, backup)?;
-    backup.as_file().sync_all()?;
+    sync(backup.as_file())?;
     file.rewind()?;
 
     let written = write(file, data).and_then(|()| file.set_len(data.len() as u64));
@@ -1088,6 +1118,17 @@ fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
     Ok(before.len() == after.len() && before.modified()? == after.modified()?)
 }
 
+/// Flushes a file to the disk itself, or as far as its file system can: some network
+/// shares refuse the full flush of macOS.
+pub(super) fn sync(file: &File) -> io::Result<()> {
+    let synced = file.sync_all();
+    #[cfg(unix)]
+    if synced.as_ref().is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error())) {
+        return Ok(rustix::fs::fsync(file)?);
+    }
+    synced
+}
+
 fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<()> {
     spool.seek(SeekFrom::Start(bytes.start))?;
     dst.rewind()?;
@@ -1095,7 +1136,9 @@ fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
     if io::copy(&mut spool.take(len), dst)? != len {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short export spool"));
     }
-    dst.set_len(len)
+    dst.set_len(len)?;
+    // The recovery file goes once all outputs are written, so a power cut after that must not undo one.
+    sync(dst)
 }
 
 #[test]
@@ -1139,6 +1182,8 @@ impl Retained {
 impl Drop for Retained {
     fn drop(&mut self) {
         let _ = if self.0.is_dir() { fs::remove_dir_all(&self.0) } else { fs::remove_file(&self.0) };
+        // A recovery file has its list beside it.
+        let _ = fs::remove_file(self.0.with_extension("txt"));
     }
 }
 
@@ -1596,7 +1641,7 @@ mod tests {
         let frames = dir.join("frames");
         let moved = dir.join("moved");
         fs::create_dir(&frames)?;
-        let mut files = Written::new(allows_write);
+        let mut files = Written::new("", allows_write);
         for name in ["one", "two"] {
             let path = frames.join(name);
             fs::write(&path, b"original frame")?;
@@ -1645,10 +1690,19 @@ mod tests {
             fs::create_dir(&frames).unwrap();
             let path = frames.join("one");
             fs::write(&path, b"prior").unwrap();
-            let mut files = Written::new(Some(&|_| false));
+            let mut files = Written::new("", Some(&|_| false));
             files.frame(path.to_str().unwrap(), true, b"new").unwrap();
             fs::rename(&frames, &moved).unwrap();
-            let recovery = || fs::read_dir(&moved).unwrap().map(|e| e.unwrap()).find(|e| e.file_name() != "one").unwrap().metadata().unwrap().len();
+            let recovery = || {
+                fs::read_dir(&moved)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.extension().is_none() && !p.ends_with("one"))
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .len()
+            };
             assert_eq!(recovery(), 3);
             if publish {
                 files.publish(None).unwrap_err();
@@ -1799,6 +1853,26 @@ mod tests {
         drop(owner);
         assert!(!other.reserve_log(path, true));
         assert!(Written::default().reserve_log(path, true));
+    }
+
+    #[test]
+    fn a_strict_job_removes_the_empty_cleanup_directories_of_killed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [format!("{CLEANUP}killed"), format!("{RETIRE}killed"), format!("{CLEANUP}holding")];
+        let [cleanup, retired, holding] = names.map(|name| dir.path().join(name));
+        for path in [&cleanup, &retired, &holding] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(holding.join("frame-0"), b"theirs").unwrap();
+        // Neither has the folder to itself: another export may be running there.
+        Written::default().reserve_folder(dir.path(), false).unwrap();
+        let unsupported = |_: &File, _: bool| Err(fs::TryLockError::Error(io::ErrorKind::Unsupported.into()));
+        Written::default().reserve_folder_with(dir.path(), true, unsupported).unwrap();
+        assert!(cleanup.is_dir() && retired.is_dir());
+
+        Written::default().reserve_folder(dir.path(), true).unwrap();
+        assert!(!cleanup.exists() && !retired.exists());
+        assert_eq!(fs::read(holding.join("frame-0")).unwrap(), b"theirs");
     }
 
     // A strict job reached through a symlink to its own folder must reuse

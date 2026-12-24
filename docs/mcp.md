@@ -168,17 +168,23 @@ reuse. If cleanup cannot safely move a reservation, it leaves it in place.
 If another entry took its name and cannot be put back, the warning gives
 the full path where that entry was retained. On Windows, final cleanup
 requests deletion through the original directory handle. A replacement
-at the same path is left alone.
+at the same path is left alone. A render that is killed leaves its empty
+reservation behind. On macOS and Linux the next strict export to that folder
+removes it. On Windows it stays; delete it when no render is running.
 Strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
 Allow temporary space for both the replacements and the original contents.
 Each output module keeps both in one recovery file, `effectcraft-recovery-*`,
-until it ends. On macOS and Linux the file is in the folder above the output's,
+until it ends. A list beside it, with the same name and `.txt`, names the output
+and has one line for each original in the file: byte offset, length and path.
+An original and its line are on the disk before the exporter overwrites it, and
+the new files are on the disk before it removes the recovery file.
+On macOS and Linux the file is in the folder above the output's,
 so that its path stays valid if the output folder moves. It is in the output
 folder itself if the one above is on another volume, cannot be written or is
 outside the automation write roots, and always on Windows. If the folder it is
-in is moved during the render, an empty file stays there.
+in is moved during the render, an empty file and an empty list stay there.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
@@ -188,10 +194,30 @@ and reports the conflict. Before restoring a fully published file it also
 checks that the contents still match what it wrote. Avoid editing destinations
 during export. On Unix, applications that ignore file locks can still write
 during a copy. The exporter reports each file it could not restore or remove.
-If restoration fails, the error gives the path of the recovery file (only its
-name if its folder was moved meanwhile) and each original's byte offset and
-length. Copy those ranges to separate files. Verify the copies before deleting
-the recovery file.
+If restoration fails, the recovery file and its list stay. The error gives the
+path of the recovery file (only its name if its folder was moved meanwhile), and
+the byte offset and length of the first few originals it could not restore. The
+list has them all.
+
+If a render is killed or the power fails while it overwrites an original, the
+output can be damaged, and the recovery file holds the original. The next strict
+export to the same output then fails before it writes anything, with the same
+details. It also does so with **Skip Existing Files**. In either case, copy each
+original to a file of its own. On macOS and Linux, for offset 1234 and length 5678
+(`tail` counts from 1):
+
+```sh
+tail -c +1235 effectcraft-recovery-Ab12Cd | head -c 5678 > movie.mov
+```
+
+Verify the copies, then move or delete the recovery file and its list. After
+that, exports to the output run again. No export removes a recovery file that
+holds an original. The next strict export to the output does remove one that a
+killed render left without an original. It leaves the file alone if its render
+is still running, or if the file system has no file locks to tell by. An export
+looks only in the folders where it could put a recovery file itself, so one
+confined to write roots does not find a file above them. Exports that allow
+missing footage do not look for these files.
 
 Check every reported path, including any moved output folder. Before retrying
 with **Skip Existing Files**, restore each damaged destination from its saved
