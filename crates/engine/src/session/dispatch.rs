@@ -16,14 +16,14 @@ pub(crate) const IN_ACTIVE_COMP: &[&str] = &[
 ];
 
 impl Session {
-    /// The comp a command has to run in: the one `comp` names, when that is not the active one.
-    fn comp_to_visit(&self, spec: &commands::CommandSpec, params: &Value) -> Result<Option<ItemId>> {
+    /// The comp a command has to run in when `comp` names one.
+    fn named_comp(&self, spec: &commands::CommandSpec, params: &Value) -> Result<Option<ItemId>> {
         let named = params.get("comp").is_some_and(|c| c.is_number() || c.is_string());
         if !named || IN_ACTIVE_COMP.contains(&spec.id) {
             return Ok(None);
         }
         match commands::comp_id(self, params) {
-            Ok(comp) => Ok(Some(comp).filter(|c| self.active_comp_id() != Some(*c))),
+            Ok(comp) => Ok(Some(comp)),
             // A command that takes `comp` says itself what is wrong with it. One that does not would
             // go on in the active comp.
             Err(e) => match commands::accepted_params(spec.params) {
@@ -74,25 +74,25 @@ impl Session {
             }
         }
         // A command does the same in a comp whether that comp is active or `comp` names it.
-        let visit = self.comp_to_visit(spec, &params)?;
+        let named = self.named_comp(spec, &params)?;
         // Last-resort guard: a panicking command reports an error instead of crashing the app.
         let nesting = crate::replay::Nesting::enter(spec.journal);
         let caught = guard::caught();
-        if let Some(comp) = visit {
-            self.visit_comp(comp);
+        let run = |s: &mut Session| {
+            guard::guarded(&format!("command `{id}`"), || {
+                let r = (spec.run)(s, &params);
+                // Helpers and plug-ins register their effects after a project opened (Scan for Effect
+                // Helpers, Load Effect Plug-in): the instances the project already has get their
+                // parameters.
+                s.upgrade_new_plugin_effects();
+                r
+            })
+        };
+        let r = match named {
+            Some(comp) => self.in_comp(comp, run),
+            None => run(self),
         }
-        let r = guard::guarded(&format!("command `{id}`"), || {
-            let r = (spec.run)(self, &params);
-            // Helpers and plug-ins register their effects after a project opened (Scan for Effect
-            // Helpers, Load Effect Plug-in): the instances the project already has get their
-            // parameters.
-            self.upgrade_new_plugin_effects();
-            r
-        })
         .map_err(|e| e.in_command(id));
-        if visit.is_some() {
-            self.end_visit();
-        }
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {

@@ -266,6 +266,18 @@ impl Session {
         commands::text_edit::after_external_change(self, visit.edited.as_ref());
     }
 
+    /// Run `f` with comp `id` active: a command that names it, or the result of a job that was
+    /// started in it and ends when another comp is active.
+    pub(crate) fn in_comp<T>(&mut self, id: ItemId, f: impl FnOnce(&mut Session) -> T) -> T {
+        if self.state.active_comp == Some(id) || self.project.comp(id).is_none() {
+            return f(self);
+        }
+        self.visit_comp(id);
+        let r = f(self);
+        self.end_visit();
+        r
+    }
+
     /// End every visit, for what opens or closes a comp: that starts from the comp a person sees.
     pub(crate) fn end_visits(&mut self) {
         while !self.state.visits.is_empty() {

@@ -196,6 +196,28 @@ fn track_motion_analyze_apply_transform_undo_redo() {
     assert_eq!(l.props.children[0].match_id(), "motionTrackers");
 }
 
+/// A track that runs in the background moves the current time of the composition it is in, so the
+/// next one goes on from there, whichever composition is active.
+#[test]
+fn a_track_moves_the_current_time_of_its_own_composition() {
+    let (mut s, clip, _) = setup(patch_frames(translate_pose));
+    let cid = s.active_comp_id().unwrap();
+    s.execute("track.motion", json!({})).unwrap();
+    s.execute("mask.new", json!({"layer": clip.0, "vertices": [[60, 60], [120, 60], [120, 120]], "closed": true})).unwrap();
+    s.execute("comp.new", json!({"name": "Other", "width": W, "height": H, "frameRate": FPS, "duration": 1})).unwrap();
+    for (command, end) in [("track.analyze", 3), ("track.mask", 6)] {
+        s.execute(command, json!({"comp": cid.0, "layer": clip.0, "end": frame_time(end).seconds()})).unwrap();
+        while s.is_tracking() || s.is_mask_tracking() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            s.poll_track();
+            s.poll_mask_track();
+        }
+        s.poll_track();
+        s.poll_mask_track();
+        assert_eq!((s.time_of(cid), s.time()), (frame_time(end), Tick::ZERO), "{command}");
+    }
+}
+
 #[test]
 fn stabilize_keeps_the_feature_fixed() {
     let (mut s, clip, _) = setup(patch_frames(translate_pose));

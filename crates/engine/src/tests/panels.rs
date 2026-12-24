@@ -444,6 +444,31 @@ fn content_aware_fill_runs_in_the_background() {
     std::fs::remove_dir_all(&out).unwrap();
 }
 
+/// What a job makes is selected in the composition the job was started in. The one that is active
+/// when it ends keeps its selection.
+#[test]
+fn what_a_job_makes_is_selected_in_the_composition_it_works_in() {
+    let out = tmp("cafnamed");
+    for (command, mut params) in
+        [("layer.sceneEditDetection", json!({"mode": "split"})), ("contentFill.generate", json!({"method": "edgeBlend", "outputDir": out.to_string_lossy()}))]
+    {
+        let (mut s, cid, clip, _) = setup(80, 48, 1.0, shot_frame);
+        s.execute("layer.addMask", json!({"rect": [20.0, 10.0, 8.0, 8.0], "mode": "subtract"})).unwrap();
+        s.execute("comp.new", json!({"name": "Other", "width": 80, "height": 48, "frameRate": FPS, "duration": 1})).unwrap();
+        s.execute("layer.newSolid", json!({})).unwrap();
+        let selected = s.state.selected_layers.clone();
+        params["comp"] = json!(cid.0);
+        params["layer"] = json!(clip.0);
+        s.execute(command, params).unwrap();
+        s.wait_jobs();
+        let made = s.project.comp(cid).unwrap().layers[0].id;
+        assert_ne!(made, clip, "{command}");
+        assert!(s.state.comp_selections[&cid].layers.contains(&made), "{command}");
+        assert_eq!(s.state.selected_layers, selected, "{command}");
+    }
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
 /// The browser: Content-Aware Fill goes to a job worker (its files written through the
 /// worker's services), and the page adds the fill layer when the plan comes back.
 #[test]

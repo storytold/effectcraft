@@ -403,9 +403,7 @@ impl Session {
         let changed = !frames.is_empty();
         if changed {
             write_frames(Arc::make_mut(&mut self.project), job, &frames);
-            if self.state.active_comp == Some(job.comp)
-                && let Some(last) = frames.last()
-            {
+            if let Some(last) = frames.last() {
                 self.state.times.insert(job.comp, last.1);
             }
             self.bump();

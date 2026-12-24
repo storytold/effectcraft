@@ -104,7 +104,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let wait = b_p(p, "wait").unwrap_or(false);
     s.spawn_task("sceneDetect", format!("Scene Edit Detection: {name}"), wait, move |ctl| {
         let (cut_times, _) = analyse(&lf, &times, &o, &|d, t| ctl.progress(d, t))?;
-        let apply: Apply = Box::new(move |s: &mut Session| apply(s, cid, lid, mode, &cut_times));
+        let apply: Apply = Box::new(move |s: &mut Session| s.in_comp(cid, |s| apply(s, cid, lid, mode, &cut_times)));
         Ok(apply)
     })
 }
