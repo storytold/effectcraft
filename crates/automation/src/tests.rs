@@ -2824,6 +2824,7 @@ impl effectcraft_engine::Exporter for RecoveryWatch {
 fn a_confined_render_keeps_its_recovery_file_inside_the_write_roots() {
     use crate::confine::{ConfinedServices, Confinement};
     use effectcraft_engine::FootageWrap;
+    use effectcraft_engine::Services;
     use std::path::PathBuf;
     use std::sync::Arc;
 

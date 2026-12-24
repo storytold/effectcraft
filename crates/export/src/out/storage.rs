@@ -1594,34 +1594,36 @@ mod tests {
 
     /// Publishes two frames whose folder moves in between, so that the first can't be restored:
     /// the error, and where the folder is now.
-    fn publish_into_moved_folder(dir: &Path, allows_write: Option<AllowsWrite<'_>>) -> (String, PathBuf) {
+    fn publish_into_moved_folder(dir: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<(String, PathBuf)> {
         let frames = dir.join("frames");
         let moved = dir.join("moved");
-        fs::create_dir(&frames).unwrap();
+        fs::create_dir(&frames)?;
         let mut files = Written::new(allows_write);
         for name in ["one", "two"] {
             let path = frames.join(name);
-            fs::write(&path, b"original frame").unwrap();
-            files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+            fs::write(&path, b"original frame")?;
+            files.frame(&path.to_string_lossy(), true, b"new").map_err(|error| io::Error::other(error.to_string()))?;
         }
+        let mut renamed = Ok(());
         let result = files.publish_with(None, |path| {
             if path.ends_with("two") {
-                fs::rename(&frames, &moved).unwrap();
+                renamed = fs::rename(&frames, &moved);
             }
         });
-        let reason = result.unwrap_err().to_string();
+        renamed?;
+        let reason = result.err().map(|error| error.to_string()).unwrap_or_default();
         assert!(reason.contains("cannot publish") && reason.contains("cannot restore"), "{reason}");
         files.remove();
         drop(files);
-        assert_eq!(fs::read(moved.join("one")).unwrap(), b"new");
+        assert_eq!(fs::read(moved.join("one"))?, b"new");
         assert!(reason.contains("offset 6, length 14"), "{reason}");
-        (reason, moved)
+        Ok((reason, moved))
     }
 
     #[test]
     fn failed_rollback_keeps_the_original_bytes_after_output_directory_moves() {
         let dir = tempfile::tempdir().unwrap();
-        let (reason, _) = publish_into_moved_folder(dir.path(), None);
+        let (reason, _) = publish_into_moved_folder(dir.path(), None).unwrap();
         let recovery = Retained::after(&reason, "recovery file: ");
         let bytes = fs::read(&recovery.expect("recovery file named").0).unwrap();
         assert_eq!(&bytes[6..20], b"original frame");
@@ -1631,7 +1633,7 @@ mod tests {
     #[test]
     fn failed_rollback_names_a_recovery_file_that_moved_with_the_output() {
         let dir = tempfile::tempdir().unwrap();
-        let (reason, moved) = publish_into_moved_folder(dir.path(), Some(&|_| false));
+        let (reason, moved) = publish_into_moved_folder(dir.path(), Some(&|_| false)).unwrap();
         let (_, name) = reason.split_once("current location unknown for recovery file (search for filename ").expect(&reason);
         let bytes = fs::read(moved.join(name.trim_end_matches(')'))).unwrap();
         assert_eq!(&bytes[6..20], b"original frame");
