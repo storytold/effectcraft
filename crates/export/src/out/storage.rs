@@ -1703,6 +1703,21 @@ mod tests {
         assert!(old.exists() && moved.join(&name).exists());
     }
 
+    #[test]
+    fn a_recovery_file_goes_from_a_folder_that_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        fs::create_dir_all(top.join("frames")).unwrap();
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o300)).unwrap();
+        let (own, _file) = recovery_file(&top.join("frames"), None).unwrap();
+        let path = own.path.to_path_buf();
+        let made = path.exists();
+        drop(own);
+        let left = path.exists();
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(made && !left);
+    }
+
     /// Its folder can be replaced while the file is made: it would be looked for in the wrong one.
     #[test]
     fn a_recovery_file_has_to_be_in_the_folder_that_was_opened() {
