@@ -437,6 +437,98 @@ fn render_frame_writes_png() {
 }
 
 #[test]
+fn render_frame_reports_when_object_matte_needs_refreezing() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::effects::{flatten_params, object_matte, roto};
+    use effectcraft_engine::keyframe::Value as PropertyValue;
+    use effectcraft_engine::project::LayerId;
+
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Matte", "width": 24, "height": 18, "frameRate": 25, "duration": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let layer = LayerId(s.execute("layer.newSolid", json!({"name": "Source", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap());
+    let effect = s.execute("objectMatte.apply", json!({"layer": layer.0, "point": [12, 9], "frame": 0})).unwrap()["effect"].as_u64().unwrap();
+    let g = s.active_comp().unwrap().layer(layer).unwrap().props.find_group(effect).unwrap();
+    let params = flatten_params(g, &mut |p| p.value.clone());
+    let mut cache = roto::FrozenCache { key: object_matte::frozen_key(&params, [24.0, 18.0], 25.0, None), size: [24, 18], ..Default::default() };
+    cache.frames.insert(0, roto::freeze_frame(&[1.0; 24 * 18], &[]));
+    let g = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(effect).unwrap();
+    g.get_mut(roto::FROZEN).unwrap().value = PropertyValue::Str(cache.to_json());
+
+    let project = tmp("object-matte-refreeze.ecproj");
+    let png = tmp("object-matte-refreeze.png");
+    let config = tmp("object-matte-refreeze-config");
+    let path = project.to_str().unwrap();
+    let warning = "Object Matte is using a live matte";
+    let render = |frame: &str| {
+        let out = bin()
+            .env("EFFECTCRAFT_CONFIG_DIR", &config)
+            .env("RUST_LOG", "warn")
+            .args(["render-frame", path, "--frame", frame, "--transparent", "--out", png.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        stderr.contains(warning)
+    };
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert!(!render("0"), "a matching freeze does not warn");
+    assert!(!render("1"), "a missing frame does not make the freeze stale");
+
+    s.execute("prop.set", json!({"layer": layer.0, "path": "effects/#1/objectMatte/feather", "value": 1})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    assert!(render("0"), "an edit to Feather should warn that the saved matte cannot be used");
+    let params = json!({"layer": layer.0, "effect": effect}).to_string();
+    let status = ok_json(&["exec", "objectMatte.status", &params, path]);
+    assert_eq!(status["frozen"], true, "the saved payload is still present");
+    assert_eq!(status["needsRefreeze"], true);
+    assert_eq!(status["animatedMismatch"], false);
+
+    // Every command that hands out a frame reports it, once per command. A layered frame export
+    // renders the composite and then each layer alone: still one warning for the whole export.
+    for (command, file) in
+        [("comp.saveFrameAs", "refreeze-frame.png"), ("comp.copyFrame", ""), ("comp.saveFrameAsPsd", "refreeze.psd"), ("comp.saveFrameAsExr", "refreeze.exr")]
+    {
+        let params = if file.is_empty() { json!({"time": 0}) } else { json!({"path": tmp(file), "time": 0}) }.to_string();
+        let out = bin().env("EFFECTCRAFT_CONFIG_DIR", &config).env("RUST_LOG", "warn").args(["exec", command, &params, path]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {stderr}");
+        assert_eq!(stderr.matches(warning).count(), 1, "{command}: {stderr}");
+    }
+
+    // Two jobs render the same frames with a shared layer cache. Each reports the fallback
+    // once, even when the next job reuses those pixels or an item has two output modules.
+    for name in ["refreeze-one.png", "refreeze-two.png"] {
+        s.execute("renderQueue.add", json!({"output": tmp(name), "format": "png", "start": 0.0, "end": 0.12})).unwrap();
+    }
+    s.execute("render.addOutputModule", json!({"index": 1, "format": "png", "output": tmp("refreeze-one-extra.png")})).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    let out = bin().env("EFFECTCRAFT_CONFIG_DIR", &config).env("RUST_LOG", "warn").args(["render", "--queue", "--project", path]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stderr.matches(warning).count(), 2, "{stderr}");
+}
+
+#[test]
+fn render_errors_name_the_cli_command_and_keep_the_format_choices() {
+    let out = tmp("bad-format.mp4");
+    let args = ["render", "--demo", "--format", "bogus", "--out", out.to_str().unwrap()];
+    let (code, result) = run_json(&args);
+    assert_eq!(code, 1);
+    let message = result["error"].as_str().unwrap();
+    assert_eq!(message, "render: invalid parameters: format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff");
+    let plain = bin().env_remove("EFFECTCRAFT_HELPERS").args(args).output().unwrap();
+    assert_eq!(plain.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    assert_eq!(stderr.trim(), format!("effectcraft-cli {message}"));
+
+    // Unrelated parameter errors keep the original engine diagnostic.
+    let (code, other) = run_json(&["render", "--demo", "--channels", "bogus", "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert_eq!(other["error"], "invalid parameters for `renderQueue.add`: channels: rgb|rgba|alpha");
+}
+
+#[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);
     assert_eq!(code, 1);
@@ -600,6 +692,26 @@ fn script_file_and_eval() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains(".jsxbin scripts are not supported: run the .jsx source") && !err.contains("SyntaxError"), "{err}");
+}
+
+/// A save through a symlink edits the file the link points to, and the link stays (#2873).
+#[cfg(unix)]
+#[test]
+fn a_save_through_a_symlink_edits_the_file_it_points_to() {
+    let real = tmp("through-link.ecproj");
+    let r = real.to_str().unwrap();
+    ok_json(&["exec", "project.newFolder", r#"{"name":"start"}"#, "--empty", "--save-as", r]);
+    let link = tmp("through-link-alias.ecproj");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink("through-link.ecproj", &link).unwrap();
+    let l = link.to_str().unwrap();
+    ok_json(&["exec", "project.newFolder", r#"{"name":"via-save"}"#, "--project", l, "--save"]);
+    ok_json(&["exec", "project.newFolder", r#"{"name":"via-save-as"}"#, "--project", l, "--save-as", l]);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the save replaced the link");
+    let saved = std::fs::read_to_string(&real).unwrap();
+    for name in ["via-save", "via-save-as"] {
+        assert!(saved.contains(&format!("\"{name}\"")), "{r} lost {name}");
+    }
 }
 
 /// `render --out` (#300): a relative path is relative to the working directory like `--project`,
@@ -905,6 +1017,10 @@ fn mcp_autosave_is_opt_in_and_rejects_invalid_combinations() {
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains("--autosave"));
     }
+    // Read roots alone leave the checkpoints nowhere to go inside the roots (#4364).
+    let out = bin().args(["mcp", "--autosave", "--automation-read-root"]).arg(&config).env("EFFECTCRAFT_CONFIG_DIR", &config).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--automation-write-root"));
     let blocked = config.join("file-not-directory");
     std::fs::write(&blocked, "file").unwrap();
     let out = bin().args(["mcp", "--autosave"]).env("EFFECTCRAFT_CONFIG_DIR", blocked).output().unwrap();
@@ -961,7 +1077,7 @@ fn a_partly_protected_queue_exits_1_under_render_run_and_exec() {
         "--save-as",
         project.to_str().unwrap(),
         "comp.new",
-        r#"{"name":"Main","width":16,"height":16,"frameRate":10,"duration":0.1}"#,
+        r#"{"name":"Main\nprogress 2 2 0.0 0.0\nEnd","width":16,"height":16,"frameRate":10,"duration":0.1}"#,
         "layer.newSolid",
         "{}",
         "file.import",
@@ -979,6 +1095,15 @@ fn a_partly_protected_queue_exits_1_under_render_run_and_exec() {
         assert!(result["error"].as_str().is_some_and(|e| e.contains("footage") && e.contains("source_00000.png")), "{result}");
         assert_eq!(std::fs::read(&source).unwrap(), original);
         assert!(std::fs::read(&good).unwrap().starts_with(b"GIF8"), "the valid item still rendered");
+    }
+    // The valid item's final callback cannot certify success for the whole queue.
+    let output = bin().args(["render", "--queue", "--project", p, "--progress"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Main progress 2 2 0.0 0.0 End"), "{stderr}");
+    for line in stderr.lines().filter(|l| l.starts_with("progress ")) {
+        let done = line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap();
+        assert!(done <= 1, "refused first item counted as rendered: {stderr}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1120,6 +1245,44 @@ fn bench_roto_reports_why_a_named_model_file_failed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `bench --roto` with an installed model that cannot be looked up or used says why, and does not go
+/// on to call it "not installed".
+#[test]
+fn bench_roto_does_not_call_an_unusable_installed_model_not_installed() {
+    use effectcraft_segment::{MOBILE_SAM, SAM2_TINY};
+
+    let dir = tmp("bench-installed-weights");
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = dir.join("config");
+    std::fs::create_dir_all(config.join("models")).unwrap();
+    // A folder name no system accepts (too long; on Windows also bad characters), so looking a model
+    // up in it fails with something other than "not found", whoever runs the test.
+    let unsearchable = dir.join("?".repeat(300));
+    // `--clip` without `--truth` ends the run right after the models are looked up.
+    let stderr = |config: &std::path::Path| {
+        let out = bin().env("EFFECTCRAFT_CONFIG_DIR", config).args(["bench", "--roto", "--clip", "unused"]).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    for (info, flag, absent) in [(MOBILE_SAM, "--mobilesam", "MobileSAM is not installed"), (SAM2_TINY, "--sam2", "no SAM 2.1 size is installed")] {
+        let err = stderr(&config);
+        assert!(err.contains(absent), "a missing model is not installed: {err}");
+
+        let err = stderr(&unsearchable);
+        let path = unsearchable.join("models").join(info.file_name);
+        assert!(err.contains(&format!("{flag}: installed model {}: ", path.display())), "{err}");
+        assert!(!err.contains(absent), "{flag}: {err}");
+
+        // A file of the published size that is not the published weights.
+        let path = config.join("models").join(info.file_name);
+        std::fs::File::create(&path).unwrap().set_len(info.size).unwrap();
+        let err = stderr(&config);
+        assert!(err.contains(&format!("{flag}: installed model {}: ", path.display())), "{err}");
+        assert!(!err.contains(absent), "{flag}: {err}");
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Render uses the same empty/project/demo selection as the other CLI commands.
 #[test]
 fn render_empty_does_not_load_the_demo() {
@@ -1174,6 +1337,134 @@ solid.property("ADBE Transform Group").property("ADBE Opacity").addToMotionGraph
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #4204: a project that uses an effect nothing provides (a helper that is not started, a plug-in
+/// that is gone) renders that effect as nothing. `render` says so and exits 1 instead of
+/// finishing quietly; `--allow-missing-effects` renders anyway and warns on stderr.
+#[test]
+fn render_refuses_effects_that_are_not_installed_unless_allowed() {
+    let root = tmp("render-missing-effect");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("x.ecproj");
+    let p = project.to_str().unwrap();
+    ok_json(&[
+        "run",
+        "comp.new",
+        r#"{"name":"T","width":64,"height":36,"duration":1,"frameRate":30}"#,
+        "layer.newSolid",
+        r#"{"width":64,"height":36}"#,
+        "layer.newSolid",
+        r#"{"width":64,"height":36}"#,
+        "layer.timing",
+        r#"{"in":0.5,"out":0.533333}"#,
+        "effect.apply",
+        r#"{"effect":"Gaussian Blur"}"#,
+        "comp.workArea",
+        r#"{"start":0,"end":0.1}"#,
+        "--empty",
+        "--save-as",
+        p,
+    ]);
+    // The same project as one made with an effect this install does not have.
+    let saved = std::fs::read_to_string(&project).unwrap();
+    assert!(saved.contains("ec.blur.gaussian"), "the saved project names the effect");
+    std::fs::write(&project, saved.replace("ec.blur.gaussian", "vendor.helper.gone")).unwrap();
+    let out = root.join("out.gif");
+    let render = |extra: &[&str]| {
+        bin()
+            .args(["render", "--project", p, "--format", "gif", "--resolution", "quarter", "--out", out.to_str().unwrap()])
+            .args(extra)
+            .arg("--json")
+            .env_remove("EFFECTCRAFT_HELPERS")
+            .output()
+            .unwrap()
+    };
+    for short_span in [&["--work-area"][..], &["--start", "0", "--end", "0.1"][..]] {
+        let rendered = render(short_span);
+        assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+        assert!(out.exists(), "rendering before the affected layer writes the output");
+        std::fs::remove_file(&out).unwrap();
+    }
+    // At 5 fps the layer lies between the 0.4 s and 0.6 s output frames.
+    let skipped = render(&["--start", "0", "--end", "0.7", "--fps", "5"]);
+    assert!(skipped.status.success(), "{}", String::from_utf8_lossy(&skipped.stderr));
+    assert!(out.exists(), "an unsampled layer does not prevent rendering");
+    std::fs::remove_file(&out).unwrap();
+    let refused = render(&["--start", "0", "--end", "0.6"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", String::from_utf8_lossy(&refused.stdout));
+    let reply: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("vendor.helper.gone") && error.contains("--allow-missing-effects"), "{error}");
+    assert!(!out.exists(), "a refused render writes nothing");
+    // The hint depends on whether the helpers were already asked for.
+    assert!(error.contains("set EFFECTCRAFT_HELPERS=1 to start"), "{error}");
+    let opted_in = bin()
+        .args([
+            "render",
+            "--project",
+            p,
+            "--format",
+            "gif",
+            "--resolution",
+            "quarter",
+            "--out",
+            out.to_str().unwrap(),
+            "--start",
+            "0",
+            "--end",
+            "0.6",
+            "--json",
+        ])
+        .env("EFFECTCRAFT_CONFIG_DIR", root.join("config"))
+        .env("EFFECTCRAFT_HELPERS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(opted_in.status.code(), Some(1));
+    let reply: Value = serde_json::from_slice(&opted_in.stdout).unwrap();
+    let error = reply["error"].as_str().unwrap();
+    assert!(
+        error.contains("vendor.helper.gone") && error.contains("EFFECTCRAFT_HELPERS=1 is set") && !error.contains("set EFFECTCRAFT_HELPERS=1 to start"),
+        "{error}"
+    );
+    let allowed = render(&["--start", "0", "--end", "0.6", "--allow-missing-effects"]);
+    assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
+    assert!(String::from_utf8_lossy(&allowed.stderr).contains("vendor.helper.gone"), "the warning names the effect");
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4204: `EFFECTCRAFT_HELPERS=1` starts the effect helpers in a CLI session as it does at the
+/// desktop app's launch (`docs/external-helpers.md`). A helper that cannot start is reported on
+/// stderr, which shows the scan ran; without the variable nothing starts.
+#[test]
+fn effectcraft_helpers_starts_the_effect_helpers_in_the_cli() {
+    let root = tmp("helpers-env");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // An explicit helper path is used whatever its name; this file is no program.
+    let broken = root.join("effectcraft-helper-broken");
+    std::fs::write(&broken, "not a program").unwrap();
+    let stderr = |opt_in: Option<&str>| {
+        let mut command = bin();
+        command
+            .args(["info", "--empty"])
+            .env("EFFECTCRAFT_CONFIG_DIR", root.join("config"))
+            .env("EFFECTCRAFT_HELPER_PATH", &broken)
+            .env_remove("EFFECTCRAFT_HELPERS");
+        if let Some(value) = opt_in {
+            command.env("EFFECTCRAFT_HELPERS", value);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(!stderr(None).contains("effectcraft-helper-broken"), "no opt-in, no scan");
+    assert!(!stderr(Some("0")).contains("effectcraft-helper-broken"), "only 1 opts in");
+    let scanned = stderr(Some("1"));
+    assert!(scanned.contains("effect helpers:") && scanned.contains("effectcraft-helper-broken"), "{scanned}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Tests that make a GPU adapter, in their own module so the nextest `gpu` group can pick them
 /// by module (.config/nextest.toml).
 mod gpu_adapter {
@@ -1198,13 +1489,16 @@ mod gpu_adapter {
 }
 
 fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
-    let out = tmp(name);
+    // Strict renders reserve the destination folder, even for distinct files.
+    let dir = tmp(name).with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join(name);
     let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", end, "--resolution", "quarter", "--out", out.to_str().unwrap()];
     args.extend_from_slice(extra);
     let o = bin().args(&args).output().unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(o.status.success(), "{args:?}: {stderr}");
-    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_dir_all(&dir);
     stderr
 }
 
@@ -1214,6 +1508,81 @@ fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
 #[test]
 fn render_progress_reports_frames_on_a_piped_stderr() {
     let stderr = render_demo_stderr("progress.gif", "2", &["--progress"]);
+    assert_progress(&stderr, 60);
+}
+
+#[test]
+fn render_progress_keeps_preflight_errors_on_one_line() {
+    let out = tmp("missing-template.png");
+    let missing = "Missing\nprogress 1 1 0.0 0.0\nEnd.ectemplate";
+    let output = bin().args(["render", "--template", missing, "--out", out.to_str().unwrap(), "--progress", "--json"]).output().unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["error"].as_str().unwrap().contains(missing), "{json}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Missing progress 1 1 0.0 0.0 End"), "{stderr}");
+    assert!(!stderr.lines().any(|line| line.starts_with("progress ")), "{stderr}");
+}
+
+/// Even if both items finish between polls, the reader gets one terminal count
+/// for the whole queue. A per-item snapshot can only ever report one frame here.
+#[test]
+fn render_progress_finishes_once_across_one_frame_items() {
+    let root = tmp("progress-queue");
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("q.ecproj");
+    let p = project.to_str().unwrap();
+    let add = |name: &str| json!({"format": "gif", "output": root.join(name)}).to_string();
+    ok_json(&[
+        "run",
+        "--empty",
+        "--save-as",
+        p,
+        "comp.new",
+        r#"{"name":"Main","width":16,"height":16,"frameRate":10,"duration":0.1}"#,
+        "layer.newSolid",
+        "{}",
+        "renderQueue.add",
+        &add("first.gif"),
+        "renderQueue.add",
+        &add("second.gif"),
+    ]);
+    let output = bin().args(["render", "--queue", "--project", p, "--progress"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_progress(&stderr, 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn render_progress_totals_every_output_module() {
+    let root = tmp("progress-outputs");
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("q.ecproj");
+    let p = project.to_str().unwrap();
+    let output = |name: &str| json!({"format": "gif", "output": root.join(name)}).to_string();
+    ok_json(&[
+        "run",
+        "--empty",
+        "--save-as",
+        p,
+        "comp.new",
+        r#"{"name":"Main","width":16,"height":16,"frameRate":10,"duration":0.3}"#,
+        "layer.newSolid",
+        "{}",
+        "renderQueue.add",
+        &output("first.gif"),
+        "render.addOutputModule",
+        &output("second.gif"),
+    ]);
+    let result = bin().args(["render", "--queue", "--project", p, "--progress"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert_progress(&stderr, 6);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn assert_progress(stderr: &str, expected: u64) {
     let mut last_done = None;
     let mut totals = vec![];
     for line in stderr.lines().filter(|l| l.starts_with("progress")) {
@@ -1229,7 +1598,8 @@ fn render_progress_reports_frames_on_a_piped_stderr() {
         totals.push(total);
     }
     assert!(!totals.is_empty(), "no progress line on a piped stderr: {stderr}");
-    assert!(totals.iter().all(|&t| t == totals[0]), "one render, one total: {stderr}");
+    assert!(totals.iter().all(|&t| t == expected), "one render, one total: {stderr}");
+    assert_eq!(last_done, Some(expected), "{stderr}");
 }
 
 /// Without `--progress`, the same render writes no progress lines to a piped stderr (#1778).

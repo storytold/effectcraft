@@ -36,7 +36,10 @@ mod import;
 #[cfg(test)]
 mod tests;
 
-pub use export::{ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, plan_prerender, prerender_reason};
+pub use export::{
+    ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, instance_overrides, override_carriers, plan_prerender, prerender_reason,
+    try_plan_prerender,
+};
 pub use import::{ImportOptions, ImportResult, import};
 
 pub use filmcraft_geom as fc_geom;
@@ -118,13 +121,13 @@ impl TimelineFormat {
         if ext.contains('/') || ext.contains('\\') {
             return None;
         }
-        filmcraft_interchange::Format::from_extension(ext).map(TimelineFormat::from_fc)
+        filmcraft_interchange::Format::from_extension(ext).and_then(TimelineFormat::from_fc)
     }
 
     /// Sniff a document (bytes first, the extension as a hint for ambiguous `.xml`).
     pub fn detect(bytes: &[u8], path: Option<&str>) -> Option<TimelineFormat> {
         let ext = path.and_then(|p| p.rsplit_once('.')).map(|(_, e)| e);
-        filmcraft_interchange::detect(bytes, ext).map(TimelineFormat::from_fc)
+        filmcraft_interchange::detect(bytes, ext).and_then(TimelineFormat::from_fc)
     }
 
     pub(crate) fn fc(self) -> filmcraft_interchange::Format {
@@ -138,15 +141,16 @@ impl TimelineFormat {
         }
     }
 
-    pub(crate) fn from_fc(f: filmcraft_interchange::Format) -> TimelineFormat {
-        match f {
+    pub(crate) fn from_fc(f: filmcraft_interchange::Format) -> Option<TimelineFormat> {
+        Some(match f {
             filmcraft_interchange::Format::Fcp7Xml => TimelineFormat::Fcp7Xml,
             filmcraft_interchange::Format::Fcpxml => TimelineFormat::Fcpxml,
             filmcraft_interchange::Format::Otio => TimelineFormat::Otio,
             filmcraft_interchange::Format::Edl => TimelineFormat::Edl,
             filmcraft_interchange::Format::Aaf => TimelineFormat::Aaf,
             filmcraft_interchange::Format::Omf => TimelineFormat::Omf,
-        }
+            filmcraft_interchange::Format::Prproj => return None,
+        })
     }
 }
 
@@ -160,6 +164,8 @@ pub enum Error {
     NoComp(u64),
     #[error("the timeline document nests more than {0} levels deep")]
     TooDeep(usize),
+    #[error("too many nested timeline trims, export a smaller composition")]
+    TooManyTrims,
     #[error("the timeline document declares XML entities, which timeline files don't use and which can expand without bound")]
     XmlEntities,
 }

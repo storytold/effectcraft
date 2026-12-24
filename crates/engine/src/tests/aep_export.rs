@@ -2,14 +2,8 @@
 
 use serde_json::json;
 
+use super::tmp;
 use crate::Session;
-
-/// A path `name` in a folder of its own that is removed with the returned guard.
-fn tmp(name: &str) -> (tempfile::TempDir, String) {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join(name).to_string_lossy().to_string();
-    (d, path)
-}
 
 fn session() -> Session {
     let mut s = Session::default();
