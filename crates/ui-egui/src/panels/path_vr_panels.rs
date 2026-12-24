@@ -12,6 +12,7 @@
 //! `createNulls.tracePath`, `createNulls.loop`, `vrEditor.env.<output id>`, `vrEditor.pan`,
 //! `vrEditor.tilt`, `vrEditor.roll`, `vrEditor.reset`, `vrEditor.open`.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use egui::{Rect, RichText};
 use serde_json::{Value, json};
@@ -39,7 +40,7 @@ pub fn create_nulls(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> 
     let loop_id = egui::Id::unique("createNulls.loop");
     let mut looping: bool = ui.data(|d| d.get_temp(loop_id)).unwrap_or(false);
     let ready = app.session.is_enabled("paths.nullsFollowPoints") && !app.session.state.selected_layers.is_empty();
-    ui.label(RichText::new(tr("Select a layer with a mask or shape path (or the path property), or Puppet pins.")).color(t.text_dim).small());
+    ui.caption(RichText::new(tr("Select a layer with a mask or shape path (or the path property), or Puppet pins.")).color(t.text_dim).small());
     ui.add_space(6.0);
     let mut acts = vec![];
     for (id, label, tip) in [
@@ -47,7 +48,7 @@ pub fn create_nulls(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> 
         ("paths.nullsFollowPoints", "Nulls Follow Points", "A null on each vertex that follows the (animated) path"),
         ("paths.tracePath", "Trace Path", "A null moving along the path, driven by its Progress slider"),
     ] {
-        let r = ui.add_enabled(ready, egui::Button::new(label).min_size(egui::vec2(170.0, 24.0))).on_hover_text(tip);
+        let r = ui.add_enabled(ready, crate::controls::Action::new(label).min_size(egui::vec2(170.0, 24.0))).on_hover_text(tip);
         let auto = format!("createNulls.{}", id.trim_start_matches("paths."));
         app.auto.add(&auto, r.rect, label);
         if r.clicked() {
@@ -68,7 +69,7 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32
     let mut ui = area(ui, rect);
     let envs = app.session.execute("comp.vr.environments", json!({})).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
     if envs.is_empty() {
-        ui.label(RichText::new(tr("No VR environments yet. Create one with Composition ▸ VR ▸ Create VR Environment…")).color(t.text_faint));
+        ui.caption(RichText::new(tr("No VR environments yet. Create one with Composition ▸ VR ▸ Create VR Environment…")).color(t.text_faint));
         return ui.min_rect().max.y;
     }
     let sel_id = egui::Id::unique("vrEditor.selected");
@@ -80,10 +81,10 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32
         sel = active.and_then(|c| envs.iter().find(|e| owns(e, c))).or(envs.first()).and_then(|e| e["output"].as_u64()).unwrap_or(0);
     }
     let mut acts = vec![];
-    ui.label(RichText::new(tr("VR Environments")).strong());
+    ui.caption(RichText::new(tr("VR Environments")).strong());
     for e in &envs {
         let out = e["output"].as_u64().unwrap_or(0);
-        let r = ui.selectable_label(out == sel, e["name"].as_str().unwrap_or(""));
+        let r = ui.choice(out == sel, e["name"].as_str().unwrap_or(""));
         app.auto.add(&format!("vrEditor.env.{out}"), r.rect, e["name"].as_str().unwrap_or(""));
         if r.clicked() {
             sel = out;
@@ -91,8 +92,8 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32
     }
     ui.data_mut(|d| d.insert_temp(sel_id, sel));
     let Some(env) = envs.iter().find(|e| e["output"] == sel) else { return ui.min_rect().max.y };
-    ui.separator();
-    ui.label(RichText::new(tr("360 View Orientation")).strong());
+    ui.rule();
+    ui.caption(RichText::new(tr("360 View Orientation")).strong());
     let view: Vec<f64> = env["view"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
     let signed = |a: f64| if a > 180.0 { a - 360.0 } else { a };
     let (mut tilt, mut pan, mut roll) =
@@ -100,7 +101,7 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32
     let mut changed = false;
     for (label, auto, v) in [("Pan", "vrEditor.pan", &mut pan), ("Tilt", "vrEditor.tilt", &mut tilt), ("Roll", "vrEditor.roll", &mut roll)] {
         ui.horizontal(|ui| {
-            ui.label(label);
+            ui.caption(label);
             let r = ui.add(egui::Slider::new(v, -180.0..=180.0).suffix("°").max_decimals(1));
             app.auto.add(auto, r.rect, label);
             changed |= r.changed();
@@ -110,18 +111,18 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32
         acts.push(("comp.vr.setView", json!({"comp": sel, "pan": pan, "tilt": tilt, "roll": roll})));
     }
     ui.horizontal(|ui| {
-        let r = ui.button(tr("Reset"));
+        let r = ui.action(tr("Reset"));
         app.auto.add("vrEditor.reset", r.rect, "Reset");
         if r.clicked() {
             acts.push(("comp.vr.setView", json!({"comp": sel, "orientation": [0.0, 0.0, 0.0]})));
         }
-        let r = ui.button(tr("Open Output"));
+        let r = ui.action(tr("Open Output"));
         app.auto.add("vrEditor.open", r.rect, "Open Output");
         if r.clicked() {
             acts.push(("comp.open", json!({"comp": sel})));
         }
     });
-    ui.label(RichText::new(tr("All six face cameras turn together; the scene is not changed.")).color(t.text_faint).small());
+    ui.caption(RichText::new(tr("All six face cameras turn together; the scene is not changed.")).color(t.text_faint).small());
     run(app, &ctx, acts);
     ui.min_rect().max.y
 }

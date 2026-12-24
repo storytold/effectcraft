@@ -1,0 +1,469 @@
+//! Control styles shared by the inspectors, dialogs, command menus and timeline.
+//! EffectCraft's rows wrap and its dock can get very narrow. Allocate in the host
+//! layout, then give Craft that rectangle for painting, input and accessibility.
+mod palette;
+use craft_ui::buttons::{ActiveLook, Button, ToggleButton};
+use craft_ui::choice::Checkbox;
+use craft_ui::contract::{Bind, Props, Show};
+use craft_ui::display::{Divider, Elide, Text};
+use craft_ui::fonts::FontRef;
+use craft_ui::menu::MenuItem;
+use craft_ui::primitives::DocRun;
+use egui::{Color32, Response, TextStyle, TextWrapMode, Ui, Vec2, Widget, WidgetText};
+pub(super) use palette::environment;
+
+/// The editor registers the entire labelled choice as an automation target.
+/// The Craft radio's own response only measures its indicator.
+pub fn radio<T: craft_behavior::Value>(ui: &mut Ui, choice: craft_ui::choice::Radio<T>) -> Response {
+    let row = ui.scope(|ui| choice.show(ui));
+    let mut response = row.inner;
+    response.rect = row.response.rect;
+    response.interact_rect = response.rect.intersect(ui.clip_rect());
+    if response.enabled() && !response.clicked() && ui.ctx().read_response(response.id).is_some_and(|r| r.clicked()) {
+        response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+    }
+    response
+}
+
+pub trait EditorUi {
+    fn caption(&mut self, text: impl Into<WidgetText>) -> Response;
+    fn action(&mut self, text: impl Into<WidgetText>) -> Response;
+    fn compact_action(&mut self, text: impl Into<WidgetText>) -> Response;
+    fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response;
+    fn choose<V: PartialEq>(&mut self, current: &mut V, value: V, text: impl Into<WidgetText>) -> Response;
+    fn check(&mut self, on: &mut bool, text: impl Into<WidgetText>) -> Response;
+    fn rule(&mut self) -> Response;
+}
+
+impl EditorUi for Ui {
+    fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
+        caption(self, text.into(), self.wrap_mode())
+    }
+
+    fn action(&mut self, text: impl Into<WidgetText>) -> Response {
+        self.add(Action::new(text))
+    }
+
+    fn compact_action(&mut self, text: impl Into<WidgetText>) -> Response {
+        self.add(Action::new(text).small())
+    }
+
+    fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response {
+        self.add(Action::choice(selected, text))
+    }
+
+    fn choose<V: PartialEq>(&mut self, current: &mut V, value: V, text: impl Into<WidgetText>) -> Response {
+        let mut response = self.choice(*current == value, text);
+        if response.clicked() && *current != value {
+            *current = value;
+            response.mark_changed();
+        }
+        response
+    }
+
+    fn check(&mut self, on: &mut bool, text: impl Into<WidgetText>) -> Response {
+        let was = *on;
+        let label = text.into().text().to_owned();
+        let height = self.spacing().interact_size.y;
+        let side = self.spacing().icon_width;
+        let check = Checkbox::new(Bind::bound(on));
+        let mut response = if label.is_empty() {
+            let (id, rect) = self.allocate_space(egui::vec2(side, height));
+            check.id(id).show_at(self, rect).response
+        } else {
+            // A Craft label has its own layout. Bound it to the text instead of
+            // letting it consume the rest of the inspector or the footer.
+            let text = self.painter().layout_no_wrap(label.clone(), TextStyle::Body.resolve(self.style()), self.visuals().text_color());
+            // The square and the label are separate components. Leave their
+            // inter-item gap even if the host icon gap is smaller. Otherwise the
+            // last letter wraps and the footer grows a scroll bar.
+            let width = side + self.spacing().icon_spacing.max(self.spacing().item_spacing.x) + text.size().x.ceil();
+            let outer = self.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_height(height);
+                check.label(label).show(ui).response
+            });
+            let mut response = outer.inner;
+            response.rect = outer.response.rect;
+            response.interact_rect = response.rect.intersect(self.clip_rect());
+            use craft_ui::runtime::memory::sub;
+            let caption = sub(sub(response.id, "field"), "label");
+            self.ctx().accesskit_node_builder(caption, |node| node.clear_label());
+            response
+        };
+        if was != *on {
+            response.mark_changed();
+        }
+        response
+    }
+
+    fn rule(&mut self) -> Response {
+        let horizontal = self.layout().is_horizontal();
+        let room = if self.is_sizing_pass() { Vec2::ZERO } else { self.available_size_before_wrap() };
+        let (divider, size) = if horizontal { (Divider::vertical(), egui::vec2(6., room.y)) } else { (Divider::horizontal(), egui::vec2(room.x, 6.)) };
+        let (id, rect) = self.allocate_space(size);
+        divider.id(id).show_at(self, rect)
+    }
+}
+
+/// Resolve existing typography roles, including font overrides and coloured
+/// document runs, without flattening data and prose to the same face.
+pub struct Caption(WidgetText, Option<TextWrapMode>);
+impl Caption {
+    pub fn new(text: impl Into<WidgetText>) -> Self {
+        Self(text.into(), None)
+    }
+    pub fn truncate(self) -> Self {
+        Self(self.0, Some(TextWrapMode::Truncate))
+    }
+    pub fn wrap(self) -> Self {
+        Self(self.0, Some(TextWrapMode::Wrap))
+    }
+}
+impl Widget for Caption {
+    fn ui(self, ui: &mut Ui) -> Response {
+        caption(ui, self.0, self.1.unwrap_or_else(|| ui.wrap_mode()))
+    }
+}
+
+fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
+    let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
+    let runs: Vec<_> = galley
+        .job
+        .sections
+        .iter()
+        .map(|section| {
+            let f = &section.format;
+            let face = match &f.font_id.family {
+                egui::FontFamily::Monospace => FontRef::monospace(),
+                egui::FontFamily::Proportional => FontRef::proportional(),
+                egui::FontFamily::Name(name) => FontRef::named(name),
+            };
+            let ink = if f.color == Color32::PLACEHOLDER { ui.visuals().text_color() } else { f.color };
+            let mut span = DocRun::new(&galley.job.text[section.byte_range.start.0..section.byte_range.end.0], face, f.font_id.size, ink.into());
+            span.italic = f.italics;
+            span.underline = !f.underline.is_empty();
+            span.strikethrough = !f.strikethrough.is_empty();
+            span
+        })
+        .collect();
+    let (id, rect) = ui.allocate_space(galley.size());
+    let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
+    let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
+    // A label exposes its text as the value. Reserve the accessible name
+    // for the control it describes and for explicit Named::named overrides.
+    ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
+    response
+}
+
+pub struct Action {
+    label: WidgetText,
+    selected: Option<bool>,
+    fill: Option<Color32>,
+    swatch: Option<craft_ui::primitives::IconSpec<'static>>,
+    minimum: Vec2,
+    key: Option<WidgetText>,
+    small: bool,
+    gutter: bool,
+    frame: bool,
+    wrap: bool,
+}
+
+impl Action {
+    pub fn new(label: impl Into<WidgetText>) -> Self {
+        Self {
+            label: label.into(),
+            selected: None,
+            fill: None,
+            swatch: None,
+            minimum: Vec2::ZERO,
+            key: None,
+            small: false,
+            gutter: false,
+            frame: true,
+            wrap: false,
+        }
+    }
+    pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
+        Self { selected: Some(selected), ..Self::new(label) }
+    }
+    pub fn menu(label: impl Into<WidgetText>, checked: Option<bool>) -> Self {
+        Self { gutter: true, selected: checked, ..Self::new(label) }
+    }
+    pub fn label_color(mut self, label: effectcraft_engine::color::Label, t: &crate::theme::Tokens) -> Self {
+        use craft_ui::primitives::IconSpec;
+        self.swatch = Some(if label == effectcraft_engine::color::Label::None { IconSpec::empty_swatch() } else { IconSpec::swatch(t.label(label).into()) });
+        self
+    }
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = Some(selected);
+        self
+    }
+    pub fn frame(mut self, frame: bool) -> Self {
+        self.frame = frame;
+        self
+    }
+    pub fn wrap(mut self) -> Self {
+        self.wrap = true;
+        self
+    }
+    pub fn min_size(mut self, size: Vec2) -> Self {
+        self.minimum = size;
+        self
+    }
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+    pub fn fill(mut self, ink: Color32) -> Self {
+        self.fill = Some(ink);
+        self
+    }
+    pub fn shortcut_text(mut self, key: impl Into<WidgetText>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+}
+
+impl Widget for Action {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let mut pad = ui.spacing().button_padding;
+        if self.small {
+            pad.y = 0.;
+        }
+        let label = self.label.text().to_owned();
+        let in_menu = egui::containers::menu::is_in_menu(ui);
+        let menu = self.gutter
+            || self.swatch.is_some()
+            || (!ui.layout().is_horizontal() && (in_menu || (ui.layout().horizontal_justify() && ui.layout().horizontal_align() == egui::Align::LEFT)))
+            || self.key.is_some();
+        // Menus reduce egui's padding to almost zero. Their inline controls
+        // still need room for Craft's button face on both sides of the text.
+        if in_menu && !menu {
+            pad.x = pad.x.max(ui.spacing().item_spacing.x);
+        }
+        let available = (ui.available_width() - 2. * pad.x).max(1.);
+        let text = self.label.into_galley(
+            ui,
+            Some(if self.wrap { TextWrapMode::Wrap } else { TextWrapMode::Extend }),
+            available,
+            if self.small { TextStyle::Small } else { TextStyle::Button },
+        );
+        let mut size = text.size() + 2. * pad;
+        if !self.small {
+            size.y = size.y.max(ui.spacing().interact_size.y);
+        }
+        if self.swatch.is_some() {
+            size.x += ui.spacing().icon_width + ui.spacing().icon_spacing;
+        }
+        if self.gutter {
+            size.x += ui.spacing().icon_width + ui.spacing().item_spacing.x;
+        }
+        if let Some(k) = &self.key
+            && !k.text().is_empty()
+        {
+            size.x += ui.painter().layout_no_wrap(k.text().to_owned(), TextStyle::Button.resolve(ui.style()), ui.visuals().weak_text_color()).size().x
+                + 2. * ui.spacing().item_spacing.x;
+        }
+        if menu {
+            if !self.gutter {
+                size.x += if in_menu { 2. * ui.spacing().item_spacing.x } else { 0. };
+            }
+            if !in_menu || ui.wrap_mode() != TextWrapMode::Extend {
+                size.x = size.x.min(ui.available_width()).min(ui.max_rect().width());
+            }
+        }
+        // A floating panel can open its menu in a window narrower than a title.
+        // Justification is suspended while measuring that window on the first pass.
+        if ui.wrap_mode() == TextWrapMode::Truncate {
+            size.x = size.x.min(ui.available_width());
+        }
+        let (id, rect) = ui.allocate_space(size.max(self.minimum));
+        if menu && ui.memory(|m| m.has_focus(id)) && self.selected.is_some() && !self.gutter {
+            for (_, event) in craft_ui::runtime::keys::pass_events(ui.ctx()) {
+                if let egui::Event::Key { key, pressed: true, .. } = event {
+                    match key {
+                        egui::Key::ArrowDown => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down)),
+                        egui::Key::ArrowUp => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Up)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if menu {
+            let mut row = MenuItem::new(craft_keymap::mnemonic::literal(&label)).id(id).no_icon(!self.gutter && self.swatch.is_none());
+            if let Some(swatch) = self.swatch {
+                row = row.size(craft_theme::ControlSize::Sm).icon(swatch);
+            }
+            if let Some(selected) = self.selected {
+                row = row.entry_checked(selected);
+            }
+            // EffectCraft manages the focused item of an egui menu (F10, Alt and
+            // mnemonics), so activation need not come from a Craft menu level.
+            let focused = ui.memory(|m| m.has_focus(id));
+            if ui.is_enabled() && (focused || ui.rect_contains_pointer(rect)) {
+                ui.painter().rect_filled(rect, ui.visuals().widgets.hovered.corner_radius, ui.visuals().widgets.hovered.bg_fill);
+            }
+            let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+            if let Some(key) = self.key {
+                row = row.shortcut(key.text().to_owned());
+            }
+            let output = row.show_at(ui, rect);
+            let mut response = output.response;
+            response.rect = rect;
+            // Automation and assistive clients include the bar's check column in the name.
+            if self.gutter {
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_label(format!("{} {label}", if self.selected == Some(true) { "✔" } else { "" }));
+                });
+            }
+            // Standalone popup lists expose toggle buttons. Keep the same
+            // role and checked state as the toggles in the rest of the editor.
+            if let Some(checked) = self.selected
+                && !self.gutter
+            {
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_role(egui::accesskit::Role::Button);
+                    node.set_toggled(checked.into());
+                });
+            }
+            if (keyed || output.ran || ui.ctx().read_response(response.id).is_some_and(|r| r.clicked())) && response.enabled() && !response.clicked() {
+                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
+            response
+        } else if let Some(selected) = self.selected {
+            ToggleButton::new(label.trim().to_owned(), Bind::given(selected)).active_look(ActiveLook::Solid).id(id).show_at(ui, rect).edit.response
+        } else {
+            let mut button = Button::new(label).painted(text.text().trim().to_owned()).tight().id(id);
+            if in_menu || !self.frame {
+                button = button.variant(craft_theme::Variant::GHOST);
+            }
+            if let Some(fill) = self.fill {
+                button = button.tint(craft_theme::Rgba(fill.to_srgba_unmultiplied()));
+            }
+            if self.small {
+                button = button.size(craft_theme::ControlSize::Sm);
+            }
+            let mut response = button.show_at(ui, rect).response;
+            if response.enabled() && !response.clicked() && ui.ctx().read_response(response.id).is_some_and(|r| r.clicked()) {
+                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
+            response
+        }
+    }
+}
+
+/// Inspector pickers can contain commands, live previews and filter fields as
+/// well as choices. Keep the popup in the same stack as EffectCraft's menus so
+/// that opening one dismisses the other and focus loss closes both.
+pub struct Picker {
+    widget_key: egui::IdSalt,
+    value: WidgetText,
+    width: Option<f32>,
+    truncate: bool,
+}
+
+impl Picker {
+    pub fn new(widget_key: impl egui::AsIdSalt) -> Self {
+        Self { widget_key: egui::IdSalt::new(widget_key), value: WidgetText::default(), width: None, truncate: false }
+    }
+    pub fn selected_text(mut self, value: impl Into<WidgetText>) -> Self {
+        self.value = value.into();
+        self
+    }
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+    pub fn truncate(mut self) -> Self {
+        self.truncate = true;
+        self
+    }
+    pub fn show_ui<R>(self, ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+        let id = ui.make_persistent_id(self.widget_key);
+        let list = id.with("popup");
+        let value = self.value.text().to_owned();
+        let mut width = self.width.unwrap_or(ui.spacing().combo_width);
+        if !self.truncate {
+            let text = self.value.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
+            width = width.max(text.size().x + ui.spacing().icon_width + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x);
+        }
+        let size = egui::vec2(width, ui.spacing().interact_size.y);
+        let (_, rect) = ui.allocate_space(size);
+        let response = Button::new(value.clone())
+            .id(id)
+            .frame(craft_ui::buttons::ButtonFrame::Dropdown)
+            .align(craft_ui::primitives::HAlign::Start)
+            .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
+            .popup(craft_ui::contract::PopupKind::Listbox)
+            .expanded(egui::Popup::is_id_open(ui.ctx(), list))
+            .show_at(ui, rect)
+            .response;
+        let height = ui.spacing().combo_height;
+        let inner = egui::Popup::menu(&response)
+            .id(list)
+            .width(rect.width())
+            .max_height_from_constrain(true)
+            .style(egui::style::StyleModifier::default())
+            .show(|ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                        contents(ui)
+                    })
+                    .inner
+            })
+            .map(|outer| outer.inner);
+        if inner.is_some() {
+            ui.ctx().accesskit_node_builder(list, |node| node.set_role(egui::accesskit::Role::ListBox));
+        }
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::ComboBox);
+            node.set_value(value);
+            node.set_expanded(inner.is_some());
+        });
+        egui::InnerResponse { response, inner }
+    }
+}
+
+/// Single-line form fields that don't require a custom selection or shortcut handling.
+pub struct Input<'a> {
+    field: craft_ui::text::TextField<'a>,
+    width: Option<f32>,
+}
+impl<'a> Input<'a> {
+    pub fn new(value: &'a mut String) -> Self {
+        Self { field: craft_ui::text::TextField::new("", Bind::bound(value)).limit(None).keeps_on_escape().submits(), width: None }
+    }
+    pub fn desired_width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+    pub fn hint_text(mut self, hint: impl Into<WidgetText>) -> Self {
+        let text = hint.into().text().to_owned();
+        self.field = self.field.label(text.clone()).placeholder(text);
+        self
+    }
+}
+impl Widget for Input<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        use craft_ui::runtime::focus;
+        let width = self.width.unwrap_or(ui.spacing().text_edit_width).min(ui.available_width()).max(ui.spacing().interact_size.x);
+        let (id, rect) = ui.allocate_space(egui::vec2(width, ui.spacing().interact_size.y));
+        let field = self.field;
+        let edit = field.id(id).show_at(ui, rect);
+        let mut response = edit.response;
+        if edit.events.landed().is_some() {
+            response.mark_changed();
+        }
+        if edit.submitted && focus::is_focused(ui.ctx(), id) {
+            ui.memory_mut(|m| {
+                if let Some(part) = m.focused() {
+                    m.surrender_focus(part)
+                }
+            });
+        }
+        response
+    }
+}

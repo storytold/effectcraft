@@ -8,7 +8,13 @@
 //! `settings.cancel`, `settings.previous`, `settings.next`, `settings.disk.cacheLimit` (the disk
 //! cache's limit in effect, a label).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
+use craft_ui::{buttons::Link, contract::Show};
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use effectcraft_engine::prefs::{APPEARANCE_MODES, DARK_THEMES, Item, Kind, LIGHT_THEMES, Page, pages};
 use effectcraft_engine::segment::Task;
 use egui::{Color32, RichText, vec2};
@@ -58,14 +64,14 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
         match *item {
             Item::Section(title) => {
                 ui.add_space(6.0);
-                ui.label(RichText::new(tr(title)).font(Tokens::semibold(12.5)).color(t.tab_text_active));
-                ui.separator();
+                ui.caption(RichText::new(tr(title)).font(Tokens::semibold(12.5)).color(t.tab_text_active));
+                ui.rule();
             }
             Item::Note(text) => {
-                ui.label(RichText::new(tr(text)).color(t.text_dim));
+                ui.caption(RichText::new(tr(text)).color(t.text_dim));
             }
             Item::Button { label, command, params } => {
-                let r = ui.button(tr(label));
+                let r = ui.action(tr(label));
                 reg(app, &format!("settings.button.{}", label.trim_end_matches('.')), &r, label);
                 if r.clicked() {
                     acts.push(Act::Run(command.into(), serde_json::from_str(params).unwrap_or(json!({}))));
@@ -80,15 +86,15 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                 let devices: Vec<String> = app.hooks.audio_devices.as_ref().map(|f| f()).unwrap_or_default();
                 let sel = get(key).as_str().unwrap_or("").to_string();
                 ui.horizontal(|ui| {
-                    ui.add_sized(vec2(label_w, 18.0), egui::Label::new(tr("Default Output:")));
+                    ui.add_sized(vec2(label_w, 18.0), crate::controls::Caption::new(tr("Default Output:")));
                     let shown = if sel.is_empty() { tr("System Default").to_string() } else { sel.clone() };
                     let shown_name = shown.clone();
-                    let r = egui::ComboBox::from_id_salt(("settings", key)).selected_text(shown).width(260.0).show_ui(ui, |ui| {
-                        if ui.selectable_label(sel.is_empty(), tr("System Default")).clicked() {
+                    let r = crate::controls::Picker::new(("settings", key)).selected_text(shown).width(260.0).show_ui(ui, |ui| {
+                        if ui.choice(sel.is_empty(), tr("System Default")).clicked() {
                             acts.push(Act::Set(key.into(), json!("")));
                         }
                         for d in &devices {
-                            if ui.selectable_label(*d == sel, d).clicked() {
+                            if ui.choice(*d == sel, d).clicked() {
                                 acts.push(Act::Set(key.into(), json!(d)));
                             }
                         }
@@ -97,7 +103,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                     reg(app, &format!("settings.{key}"), &r.response, "Default Output");
                 });
                 if devices.is_empty() {
-                    ui.label(RichText::new(tr("No device list from this host; the system default output is used.")).color(t.text_dim));
+                    ui.caption(RichText::new(tr("No device list from this host; the system default output is used.")).color(t.text_dim));
                 }
             }
             // Appearance Mode with the light and dark theme cards (the per-mode themes are
@@ -124,7 +130,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                     }
                     _ => {
                         ui.horizontal(|ui| {
-                            ui.add_sized(vec2(label_w, 18.0), egui::Label::new(format!("{}:", tr(label))).truncate());
+                            ui.add_sized(vec2(label_w, 18.0), crate::controls::Caption::new(format!("{}:", tr(label))).truncate());
                             let r = match kind {
                                 Kind::Int(lo, hi, unit) => {
                                     // A dragged value applies on release, and a typed one once
@@ -135,7 +141,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     let drag = egui::DragValue::new(&mut x).range(lo..=hi).speed(0.25).update_while_editing(false);
                                     let r = ui.add(crate::widgets::drag_value(drag));
                                     if !unit.is_empty() {
-                                        ui.label(RichText::new(tr(unit)).color(t.text_dim));
+                                        ui.caption(RichText::new(tr(unit)).color(t.text_dim));
                                     }
                                     if r.dragged() {
                                         ui.data_mut(|d| d.insert_temp(held, x));
@@ -149,7 +155,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     let mut x = v.as_f64().unwrap_or(0.0);
                                     let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut x).range(lo..=hi).speed(0.1).max_decimals(3)));
                                     if !unit.is_empty() {
-                                        ui.label(RichText::new(tr(unit)).color(t.text_dim));
+                                        ui.caption(RichText::new(tr(unit)).color(t.text_dim));
                                     }
                                     if r.changed() {
                                         acts.push(Act::Set(key.into(), json!(x)));
@@ -158,10 +164,10 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                 }
                                 Kind::Slider(lo, hi) => {
                                     let mut x = v.as_f64().unwrap_or(0.0);
-                                    ui.label(RichText::new(tr("Darker")).color(t.text_dim));
+                                    ui.caption(RichText::new(tr("Darker")).color(t.text_dim));
                                     let r = ui.add(egui::Slider::new(&mut x, lo..=hi).show_value(false));
-                                    ui.label(RichText::new(tr("Lighter")).color(t.text_dim));
-                                    if ui.small_button(tr("Default")).clicked() {
+                                    ui.caption(RichText::new(tr("Lighter")).color(t.text_dim));
+                                    if ui.compact_action(tr("Default")).clicked() {
                                         acts.push(Act::Set(key.into(), json!(0.0)));
                                     }
                                     if r.changed() {
@@ -177,7 +183,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                         shown = crate::i18n::language_choice_text(&curv, &shown, cfg!(target_arch = "wasm32")).to_string();
                                     }
                                     value_text = tr(&shown).to_string();
-                                    egui::ComboBox::from_id_salt(("settings", key))
+                                    crate::controls::Picker::new(("settings", key))
                                         .selected_text(tr(&shown))
                                         .width(220.0)
                                         .show_ui(ui, |ui| {
@@ -188,7 +194,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                                 {
                                                     continue;
                                                 }
-                                                if ui.selectable_label(*val == curv, tr(l)).clicked() {
+                                                if ui.choice(*val == curv, tr(l)).clicked() {
                                                     acts.push(Act::Set(key.into(), json!(val)));
                                                 }
                                             }
@@ -197,7 +203,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                 }
                                 Kind::Text | Kind::Path => {
                                     let mut s = v.as_str().unwrap_or("").to_string();
-                                    let mut edit = egui::TextEdit::singleline(&mut s).desired_width(if kind == Kind::Path { 230.0 } else { 260.0 });
+                                    let mut edit = crate::controls::Input::new(&mut s).desired_width(if kind == Kind::Path { 230.0 } else { 260.0 });
                                     if key == "disk.networkFootageLocations" {
                                         edit = edit.hint_text(tr(LOCATIONS_HINT));
                                     }
@@ -207,7 +213,7 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                         acts.push(Act::Set(key.into(), json!(s)));
                                     }
                                     if kind == Kind::Path {
-                                        let b = ui.button(tr("Choose..."));
+                                        let b = ui.action(tr("Choose..."));
                                         reg(app, &format!("{id}.choose"), &b, "Choose...");
                                         if b.clicked() {
                                             acts.push(if key.ends_with("Path") { Act::PickProject(key.into()) } else { Act::PickFolder(key.into()) });
@@ -221,14 +227,14 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     let r = crate::widgets::srgb_color_button(ui, &mut f);
                                     let rgb = if r.changed() { srgb_bytes(f) } else { c };
                                     value_text = hex(rgb);
-                                    ui.label(RichText::new(hex(rgb)).monospace().color(t.text_dim));
+                                    ui.caption(RichText::new(hex(rgb)).monospace().color(t.text_dim));
                                     if rgb != c {
                                         acts.push(Act::Set(key.into(), json!(hex(rgb))));
                                     }
                                     r
                                 }
                                 // Checkboxes are drawn above; nothing to edit here.
-                                Kind::Bool => ui.label(""),
+                                Kind::Bool => ui.caption(""),
                             };
                             resp = Some(r);
                         });
@@ -299,7 +305,7 @@ fn localize_status_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, s
     let r = ui
         .vertical(|ui| {
             for line in &lines {
-                ui.label(RichText::new(line).color(t.text_dim));
+                ui.caption(RichText::new(line).color(t.text_dim));
             }
         })
         .response;
@@ -313,7 +319,7 @@ fn localize_status_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, s
 /// in every interface language; `installedMb=unknown` without a reading).
 fn memory_use_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let b = app.session.memory_budget();
-    let r = ui.label(RichText::new(memory_use_line(b.bytes as u64, b.installed)).color(t.text_dim));
+    let r = ui.caption(RichText::new(memory_use_line(b.bytes as u64, b.installed)).color(t.text_dim));
     let installed = b.installed.map_or_else(|| "unknown".to_string(), |i| (i >> 20).to_string());
     app.auto.add("settings.memory.use", r.rect, &format!("budgetMb={} installedMb={installed} reduced={}", b.bytes >> 20, b.reduced));
 }
@@ -341,7 +347,7 @@ fn disk_cache_limit_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) 
     let r = ui
         .vertical(|ui| {
             for line in &lines {
-                ui.label(RichText::new(line).color(color));
+                ui.caption(RichText::new(line).color(color));
             }
         })
         .response;
@@ -484,50 +490,54 @@ fn theme_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, fam: Them
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).font(Tokens::semibold(12.5)).color(t.text));
+                ui.caption(RichText::new(title).font(Tokens::semibold(12.5)).color(t.text));
                 if active {
-                    ui.label(RichText::new(tr("Active")).color(t.accent).small());
+                    ui.caption(RichText::new(tr("Active")).color(t.accent).small());
                 }
             });
             ui.add_space(4.0);
             let kind = ThemeKind::from_name(cur).unwrap_or(if key.ends_with("lightTheme") { ThemeKind::Light } else { ThemeKind::Dark });
             theme_preview(ui, kind, ui.available_width());
             ui.add_space(4.0);
-            for (label, value) in options {
-                let row = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 24.0));
-                let hovered = ui.ctx().pointer_hover_pos().is_some_and(|p| row.contains(p));
-                ui.horizontal(|ui| {
-                    let r = ui.radio(cur == *value, tr(label));
-                    reg(app, &format!("settings.{key}.{value}"), &r, label);
-                    if r.clicked() && cur != *value {
-                        acts.push(Act::Set(key.into(), json!(value)));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut favorites = app.session.prefs.appearance.favorite_themes.clone();
-                        let favorite = favorites.iter().any(|id| id == value);
-                        let tip = tr(if favorite { "Remove from favorites" } else { "Add to favorites" });
-                        let r = ui.add_visible(favorite || hovered, egui::Button::new("").min_size(vec2(24.0, 24.0)).frame(false)).on_hover_text(tip);
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {}", tip, tr(label))));
-                        reg(app, &format!("settings.appearance.favoriteThemes.{value}"), &r, tip);
-                        if favorite || hovered {
-                            crate::icons::paint(
-                                ui.painter(),
-                                r.rect.shrink(4.0),
-                                if favorite { crate::icons::Icon::StarFilled } else { crate::icons::Icon::Star },
-                                if favorite { t.accent } else { t.text_dim },
-                            );
+            RadioGroup::new(title.to_owned(), Bind::given(cur.to_owned())).show(ui, |ui, _| {
+                for (label, value) in options {
+                    let row = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 24.0));
+                    let hovered = ui.ctx().pointer_hover_pos().is_some_and(|p| row.contains(p));
+                    ui.horizontal(|ui| {
+                        let r = crate::controls::radio(ui, Radio::new((*value).to_owned()).label(tr(label).to_owned()));
+                        reg(app, &format!("settings.{key}.{value}"), &r, label);
+                        if r.clicked() && cur != *value {
+                            acts.push(Act::Set(key.into(), json!(value)));
                         }
-                        if r.clicked() {
-                            if favorite {
-                                favorites.retain(|id| id != value);
-                            } else {
-                                favorites.push((*value).into());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut favorites = app.session.prefs.appearance.favorite_themes.clone();
+                            let favorite = favorites.iter().any(|id| id == value);
+                            let tip = tr(if favorite { "Remove from favorites" } else { "Add to favorites" });
+                            let r = ui
+                                .add_visible(favorite || hovered, crate::controls::Action::new("").min_size(vec2(24.0, 24.0)).frame(false))
+                                .on_hover_text(tip);
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {}", tip, tr(label))));
+                            reg(app, &format!("settings.appearance.favoriteThemes.{value}"), &r, tip);
+                            if favorite || hovered {
+                                crate::icons::paint(
+                                    ui.painter(),
+                                    r.rect.shrink(4.0),
+                                    if favorite { crate::icons::Icon::StarFilled } else { crate::icons::Icon::Star },
+                                    if favorite { t.accent } else { t.text_dim },
+                                );
                             }
-                            acts.push(Act::Set("appearance.favoriteThemes".into(), json!(favorites)));
-                        }
+                            if r.clicked() {
+                                if favorite {
+                                    favorites.retain(|id| id != value);
+                                } else {
+                                    favorites.push((*value).into());
+                                }
+                                acts.push(Act::Set("appearance.favoriteThemes".into(), json!(favorites)));
+                            }
+                        });
                     });
-                });
-            }
+                }
+            });
         });
 }
 
@@ -537,14 +547,14 @@ fn appearance_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, t: &T
     let get = |key: &str| cur.pointer(&format!("/appearance/{key}")).and_then(Value::as_str).unwrap_or_default().to_string();
     let (mode, light, dark) = (get("appearanceMode"), get("lightTheme"), get("darkTheme"));
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(250.0, 18.0), egui::Label::new(format!("{}:", tr("Appearance Mode"))).truncate());
+        ui.add_sized(vec2(250.0, 18.0), crate::controls::Caption::new(format!("{}:", tr("Appearance Mode"))).truncate());
         let shown = APPEARANCE_MODES.iter().find(|(_, v)| *v == mode).map_or(mode.as_str(), |(l, _)| *l);
-        let r = egui::ComboBox::from_id_salt(("settings", "appearance.appearanceMode"))
+        let r = crate::controls::Picker::new(("settings", "appearance.appearanceMode"))
             .selected_text(tr(shown))
             .width(220.0)
             .show_ui(ui, |ui| {
                 for (l, v) in APPEARANCE_MODES {
-                    if ui.selectable_label(*v == mode, tr(l)).clicked() {
+                    if ui.choice(*v == mode, tr(l)).clicked() {
                         acts.push(Act::Set("appearance.appearanceMode".into(), json!(v)));
                     }
                 }
@@ -599,101 +609,109 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
     let Ok(info) = app.session.execute(&format!("{prefix}.models"), json!({})) else { return };
     let web = cfg!(target_arch = "wasm32");
     let busy = info["busy"].as_str().map(str::to_string);
-    for m in info["models"].as_array().into_iter().flatten() {
-        let id = m["id"].as_str().unwrap_or_default().to_string();
-        let name = m["name"].as_str().unwrap_or_default();
-        let classic = id == effectcraft_engine::segment::CLASSICAL;
-        let (installed, selected, active) =
-            (m["installed"].as_bool().unwrap_or(false), m["selected"].as_bool().unwrap_or(false), m["active"].as_bool().unwrap_or(false));
-        ui.add_space(6.0);
-        egui::Frame::new().fill(t.field_bg).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let r = ui.radio(selected, RichText::new(name).font(Tokens::semibold(12.5)));
-                reg(app, &format!("settings.{prefix}.model.{id}"), &r, name);
-                if r.clicked() && !selected {
-                    acts.push(Act::Run(format!("{prefix}.model.select"), json!({"id": id})));
+    RadioGroup::new(
+        tr(user),
+        Bind::given(
+            info["models"].as_array().into_iter().flatten().find(|m| m["selected"] == true).and_then(|m| m["id"].as_str()).unwrap_or_default().to_owned(),
+        ),
+    )
+    .show(ui, |ui, _| {
+        for m in info["models"].as_array().into_iter().flatten() {
+            let id = m["id"].as_str().unwrap_or_default().to_string();
+            let name = m["name"].as_str().unwrap_or_default();
+            let classic = id == effectcraft_engine::segment::CLASSICAL;
+            let (installed, selected, active) =
+                (m["installed"].as_bool().unwrap_or(false), m["selected"].as_bool().unwrap_or(false), m["active"].as_bool().unwrap_or(false));
+            ui.add_space(6.0);
+            egui::Frame::new().fill(t.field_bg).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let r = crate::controls::radio(ui, Radio::new(id.clone()).label(name.to_owned()));
+                    reg(app, &format!("settings.{prefix}.model.{id}"), &r, name);
+                    if r.clicked() && !selected {
+                        acts.push(Act::Run(format!("{prefix}.model.select"), json!({"id": id})));
+                    }
+                    let state = match (active, installed, selected) {
+                        (true, _, _) => "In use".to_string(),
+                        _ if classic => "Built in".to_string(),
+                        (false, true, true) if busy.is_some() => "Loading…".to_string(),
+                        (false, true, _) => "Installed".to_string(),
+                        (false, false, true) => format!("Not installed: {user} uses the classic engine"),
+                        _ => "Not installed".to_string(),
+                    };
+                    ui.caption(RichText::new(state).color(if active { t.accent } else { t.text_dim }));
+                });
+                ui.caption(RichText::new(m["description"].as_str().unwrap_or_default()).color(t.text_dim));
+                if let Some(hint) = m["hint"].as_str() {
+                    ui.caption(RichText::new(hint).color(if m["recommended"].as_bool().unwrap_or(false) { t.accent } else { t.text_dim }));
                 }
-                let state = match (active, installed, selected) {
-                    (true, _, _) => "In use".to_string(),
-                    _ if classic => "Built in".to_string(),
-                    (false, true, true) if busy.is_some() => "Loading…".to_string(),
-                    (false, true, _) => "Installed".to_string(),
-                    (false, false, true) => format!("Not installed: {user} uses the classic engine"),
-                    _ => "Not installed".to_string(),
-                };
-                ui.label(RichText::new(state).color(if active { t.accent } else { t.text_dim }));
-            });
-            ui.label(RichText::new(m["description"].as_str().unwrap_or_default()).color(t.text_dim));
-            if let Some(hint) = m["hint"].as_str() {
-                ui.label(RichText::new(hint).color(if m["recommended"].as_bool().unwrap_or(false) { t.accent } else { t.text_dim }));
-            }
-            if let Some(by) = m["authors"].as_str() {
-                ui.label(RichText::new(format!("By {by}")).color(t.text_dim));
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(tr_args("Licence: {}", &[&(m["licence"].as_str().unwrap_or_default())])).color(t.text_dim));
-                if let Some(size) = m["size"].as_u64() {
-                    ui.label(RichText::new(format!("·  {}", human_bytes(size))).color(t.text_dim));
+                if let Some(by) = m["authors"].as_str() {
+                    ui.caption(RichText::new(format!("By {by}")).color(t.text_dim));
                 }
-                for (label, key) in [("Project page", "homepage"), ("Licence", "licenceUrl")] {
-                    if let Some(url) = m[key].as_str() {
-                        let r = ui.link(label);
-                        if r.clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                ui.horizontal_wrapped(|ui| {
+                    ui.caption(RichText::new(tr_args("Licence: {}", &[&(m["licence"].as_str().unwrap_or_default())])).color(t.text_dim));
+                    if let Some(size) = m["size"].as_u64() {
+                        ui.caption(RichText::new(format!("·  {}", human_bytes(size))).color(t.text_dim));
+                    }
+                    for (label, key) in [("Project page", "homepage"), ("Licence", "licenceUrl")] {
+                        if let Some(url) = m[key].as_str() {
+                            let r = Link::new(label).show(ui).response;
+                            if r.clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
                         }
                     }
-                }
-                if let (Some(source), Some(file)) = (m["source"].as_str(), m["sourceFile"].as_str()) {
-                    let response = ui.link(file).on_hover_text(crate::i18n::tr("Source"));
-                    reg(app, &format!("settings.{prefix}.source.{id}"), &response, file);
-                    if response.clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(source));
+                    if let (Some(source), Some(file)) = (m["source"].as_str(), m["sourceFile"].as_str()) {
+                        let response = Link::new(file.to_owned()).show(ui).response.on_hover_text(crate::i18n::tr("Source"));
+                        reg(app, &format!("settings.{prefix}.source.{id}"), &response, file);
+                        if response.clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(source));
+                        }
                     }
+                });
+                if classic {
+                    return;
                 }
+                ui.horizontal(|ui| {
+                    if !installed && !web && m["url"].as_str().is_some_and(|url| !url.is_empty()) {
+                        let r = ui.add_enabled(busy.is_none(), crate::controls::Action::new(tr("Download")));
+                        reg(app, &format!("settings.{prefix}.download.{id}"), &r, "Download");
+                        if r.clicked() {
+                            acts.push(Act::Run(format!("{prefix}.model.download"), json!({"id": id})));
+                        }
+                    }
+                    if !web {
+                        let r = ui.add_enabled(busy.is_none(), crate::controls::Action::new(tr("Install from File…")));
+                        reg(app, &format!("settings.{prefix}.install.{id}"), &r, "Install from File");
+                        if r.clicked() {
+                            acts.push(Act::PickModel(task));
+                        }
+                    }
+                    if installed {
+                        let r = ui.add_enabled(busy.is_none(), crate::controls::Action::new(tr("Remove")));
+                        reg(app, &format!("settings.{prefix}.remove.{id}"), &r, "Remove");
+                        if r.clicked() {
+                            acts.push(Act::Run(format!("{prefix}.model.remove"), json!({"id": id})));
+                        }
+                    }
+                });
             });
-            if classic {
-                return;
-            }
-            ui.horizontal(|ui| {
-                if !installed && !web && m["url"].as_str().is_some_and(|url| !url.is_empty()) {
-                    let r = ui.add_enabled(busy.is_none(), egui::Button::new(tr("Download")));
-                    reg(app, &format!("settings.{prefix}.download.{id}"), &r, "Download");
-                    if r.clicked() {
-                        acts.push(Act::Run(format!("{prefix}.model.download"), json!({"id": id})));
-                    }
-                }
-                if !web {
-                    let r = ui.add_enabled(busy.is_none(), egui::Button::new(tr("Install from File…")));
-                    reg(app, &format!("settings.{prefix}.install.{id}"), &r, "Install from File");
-                    if r.clicked() {
-                        acts.push(Act::PickModel(task));
-                    }
-                }
-                if installed {
-                    let r = ui.add_enabled(busy.is_none(), egui::Button::new(tr("Remove")));
-                    reg(app, &format!("settings.{prefix}.remove.{id}"), &r, "Remove");
-                    if r.clicked() {
-                        acts.push(Act::Run(format!("{prefix}.model.remove"), json!({"id": id})));
-                    }
-                }
-            });
-        });
-    }
+        }
+    });
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(b);
+            ui.caption(b);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(e) = info["error"].as_str() {
-        ui.label(RichText::new(e).color(t.danger));
+        ui.caption(RichText::new(e).color(t.danger));
     }
     if web {
-        ui.label(RichText::new(tr("Trained models are available in the desktop app; the browser uses the classic engine.")).color(t.text_dim));
+        ui.caption(RichText::new(tr("Trained models are available in the desktop app; the browser uses the classic engine.")).color(t.text_dim));
     } else if let Some(f) = info["folder"].as_str() {
-        ui.label(RichText::new(tr_args("Models folder: {}", &[&f])).color(t.text_faint));
+        ui.caption(RichText::new(tr_args("Models folder: {}", &[&f])).color(t.text_faint));
     }
 }
 
@@ -704,7 +722,7 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
     let query = app.dialog_state.library_query.clone();
     let Ok(info) = app.session.execute("library.list", json!({"query": query})) else { return };
     if !info["available"].as_bool().unwrap_or(false) {
-        ui.label(RichText::new(tr("The Plug-in Library is available in the desktop app.")).color(t.text_dim));
+        ui.caption(RichText::new(tr("The Plug-in Library is available in the desktop app.")).color(t.text_dim));
         return;
     }
     let busy = info["busy"].as_str().map(str::to_string);
@@ -714,14 +732,14 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
     library_toolbar_ui(app, ui, &query, &packages, has_catalog, busy.is_none(), acts);
     if let Some(when) = info["fetched"].as_str() {
         let when = when.get(..16).unwrap_or(when).replace('T', " ");
-        ui.label(RichText::new(tr_args("Catalog fetched {} (UTC)", &[&when])).color(t.text_faint));
+        ui.caption(RichText::new(tr_args("Catalog fetched {} (UTC)", &[&when])).color(t.text_faint));
     }
     // A plug-in author's test catalog stays in use until Refresh fetches the community one.
     if let Some(url) = info["catalog"].as_str().filter(|u| *u != effectcraft_engine::library::CATALOG_URL) {
-        ui.label(RichText::new(tr_args("Test catalog: {} (Refresh returns to the community catalog)", &[&url])).color(t.warning));
+        ui.caption(RichText::new(tr_args("Test catalog: {} (Refresh returns to the community catalog)", &[&url])).color(t.warning));
     }
     if !has_catalog {
-        ui.label(RichText::new(tr("Nothing is downloaded until you fetch the catalog.")).color(t.text_dim));
+        ui.caption(RichText::new(tr("Nothing is downloaded until you fetch the catalog.")).color(t.text_dim));
     }
     for p in &packages {
         ui.add_space(6.0);
@@ -729,21 +747,21 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
     }
     if has_catalog && packages.is_empty() {
         let note = if query.is_empty() { tr("The catalog lists no plug-ins yet.") } else { tr("No plug-ins match the search.") };
-        ui.label(RichText::new(note).color(t.text_dim));
+        ui.caption(RichText::new(note).color(t.text_dim));
     }
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(b);
+            ui.caption(b);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(e) = info["error"].as_str() {
         let message = crate::i18n::catalog_unavailable_message(app, e).unwrap_or_else(|| tr(e).into());
-        ui.label(RichText::new(message).color(t.danger));
+        ui.caption(RichText::new(message).color(t.danger));
     }
     if let Some(f) = info["folder"].as_str() {
-        ui.label(RichText::new(tr_args("Plug-ins folder: {}", &[&f])).color(t.text_faint));
+        ui.caption(RichText::new(tr_args("Plug-ins folder: {}", &[&f])).color(t.text_faint));
     }
 }
 
@@ -751,20 +769,20 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
 fn library_toolbar_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, query: &str, packages: &[Value], has_catalog: bool, idle: bool, acts: &mut Vec<Act>) {
     ui.horizontal(|ui| {
         let mut q = query.to_string();
-        let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tr("Search plug-ins and effects")).desired_width(260.0));
+        let r = ui.add(crate::controls::Input::new(&mut q).hint_text(tr("Search plug-ins and effects")).desired_width(260.0));
         reg(app, "settings.library.query", &r, "Search");
         if q != query {
             app.dialog_state.library_query = q;
         }
         let label = if has_catalog { tr("Refresh") } else { tr("Fetch Catalog") };
-        let r = ui.add_enabled(idle, egui::Button::new(label));
+        let r = ui.add_enabled(idle, crate::controls::Action::new(label));
         reg(app, "settings.library.refresh", &r, "Refresh");
         if r.clicked() {
             acts.push(Act::Run("library.refresh".into(), json!({})));
         }
         let updates = packages.iter().filter(|p| p["updateAvailable"].as_bool().unwrap_or(false)).count();
         if updates > 0 {
-            let r = ui.add_enabled(idle, egui::Button::new(tr_args("Update All ({})", &[&updates])));
+            let r = ui.add_enabled(idle, crate::controls::Action::new(tr_args("Update All ({})", &[&updates])));
             reg(app, "settings.library.updateAll", &r, "Update All");
             if r.clicked() {
                 acts.push(Act::Run("library.update".into(), json!({})));
@@ -784,9 +802,9 @@ fn library_card_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &
     egui::Frame::new().fill(t.field_bg).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(s("name")).font(Tokens::semibold(12.5)));
+            ui.caption(RichText::new(s("name")).font(Tokens::semibold(12.5)));
             if let Some(v) = p["latest"].as_str() {
-                ui.label(RichText::new(v).color(t.text_dim));
+                ui.caption(RichText::new(v).color(t.text_dim));
             }
             let state = match (&installed, restart, update) {
                 (_, true, _) => tr("Restart EffectCraft to finish").to_string(),
@@ -795,15 +813,15 @@ fn library_card_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &
                 (None, _, _) if newer_app && p["latest"].is_null() => tr("Needs a newer EffectCraft").to_string(),
                 _ => String::new(),
             };
-            ui.label(RichText::new(state).color(if installed.is_some() { t.accent } else { t.text_dim }));
+            ui.caption(RichText::new(state).color(if installed.is_some() { t.accent } else { t.text_dim }));
         });
         if !s("description").is_empty() {
-            ui.label(RichText::new(s("description")).color(t.text_dim));
+            ui.caption(RichText::new(s("description")).color(t.text_dim));
         }
         library_links_ui(app, ui, t, p, &id);
         let effects: Vec<&str> = p["effects"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !effects.is_empty() {
-            ui.label(RichText::new(tr_args("Effects: {}", &[&effects.join(", ")])).color(t.text_faint));
+            ui.caption(RichText::new(tr_args("Effects: {}", &[&effects.join(", ")])).color(t.text_faint));
         }
         library_actions_ui(app, ui, p, &id, idle, acts);
         if app.dialog_state.library_preview.as_deref() == Some(id.as_str()) {
@@ -817,18 +835,18 @@ fn library_links_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, p: 
     let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
     ui.horizontal_wrapped(|ui| {
         if !s("author").is_empty() {
-            ui.label(RichText::new(tr_args("By {}", &[&s("author")])).color(t.text_dim));
+            ui.caption(RichText::new(tr_args("By {}", &[&s("author")])).color(t.text_dim));
         }
         if !s("license").is_empty() {
-            ui.label(RichText::new(tr_args("Licence: {}", &[&s("license")])).color(t.text_dim));
+            ui.caption(RichText::new(tr_args("Licence: {}", &[&s("license")])).color(t.text_dim));
         }
         if let Some(size) = p["size"].as_u64() {
-            ui.label(RichText::new(format!("·  {}", human_bytes(size))).color(t.text_dim));
+            ui.caption(RichText::new(format!("·  {}", human_bytes(size))).color(t.text_dim));
         }
         let repo = s("repo");
         if repo.starts_with("https://") {
             let label = if repo.starts_with("https://github.com/") { tr("Open on GitHub") } else { tr("Source") };
-            let r = ui.link(label);
+            let r = Link::new(label).show(ui).response;
             reg(app, &format!("settings.library.repo.{id}"), &r, "Source");
             if r.clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(repo));
@@ -836,7 +854,7 @@ fn library_links_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, p: 
         }
         let video = s("video");
         if video.starts_with("https://") {
-            let r = ui.link(tr("Watch video"));
+            let r = Link::new(tr("Watch video")).show(ui).response;
             reg(app, &format!("settings.library.video.{id}"), &r, "Watch video");
             if r.clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(video));
@@ -852,7 +870,7 @@ fn library_actions_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &Value, id
     let showing = app.dialog_state.library_preview.as_deref() == Some(id);
     ui.horizontal(|ui| {
         if available {
-            let r = ui.add_enabled(idle || showing, egui::Button::new(if showing { tr("Hide Preview") } else { tr("Preview") }).selected(showing));
+            let r = ui.add_enabled(idle || showing, crate::controls::Action::new(if showing { tr("Hide Preview") } else { tr("Preview") }).selected(showing));
             reg(app, &format!("settings.library.preview.{id}"), &r, "Preview");
             if r.clicked() {
                 if showing {
@@ -873,7 +891,7 @@ fn library_actions_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &Value, id
             if !shown {
                 continue;
             }
-            let r = ui.add_enabled(idle, egui::Button::new(label));
+            let r = ui.add_enabled(idle, crate::controls::Action::new(label));
             reg(app, &format!("settings.library.{key}.{id}"), &r, name);
             if r.clicked() {
                 acts.push(Act::Run(command.into(), json!({"id": id})));
@@ -894,7 +912,7 @@ fn library_preview_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, i
         }
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new(tr("Rendering a preview in the sandbox…")).color(t.text_dim));
+            ui.caption(RichText::new(tr("Rendering a preview in the sandbox…")).color(t.text_dim));
         });
         return;
     };
@@ -955,9 +973,9 @@ fn library_preview_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, i
     if !params.is_empty() {
         line = format!("{line} · {}", tr_args("Parameters: {}", &[&params.join(", ")]));
     }
-    ui.label(RichText::new(line).color(t.text_faint));
+    ui.caption(RichText::new(line).color(t.text_faint));
     if unchanged {
-        ui.label(RichText::new(tr("At its default settings this effect leaves the sample frame unchanged.")).color(t.text_dim));
+        ui.caption(RichText::new(tr("At its default settings this effect leaves the sample frame unchanged.")).color(t.text_dim));
     }
 }
 
@@ -968,8 +986,8 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
     let info = host.info();
     let u = |v: &Value| v.as_u64().unwrap_or(0);
     ui.add_space(6.0);
-    ui.label(RichText::new(tr("Browser Storage")).font(Tokens::semibold(12.5)).color(t.tab_text_active));
-    ui.separator();
+    ui.caption(RichText::new(tr("Browser Storage")).font(Tokens::semibold(12.5)).color(t.tab_text_active));
+    ui.rule();
     let backend = match info["backend"].as_str().unwrap_or("") {
         "opfs" => "Origin Private File System",
         "indexeddb" => "IndexedDB",
@@ -977,7 +995,7 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
         "" => "Unknown",
         other => other,
     };
-    let r = ui.label(tr_args("Stored in: {}", &[&backend]));
+    let r = ui.caption(tr_args("Stored in: {}", &[&backend]));
     reg(app, "settings.storage.backend", &r, backend);
     let (usage, quota) = (u(&info["usage"]), u(&info["quota"]));
     let frac = if quota > 0 { usage as f32 / quota as f32 } else { 0.0 };
@@ -985,13 +1003,13 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
     let r = ui
         .horizontal(|ui| {
             ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(220.0).desired_height(8.0));
-            ui.label(&text);
+            ui.caption(&text);
         })
         .response;
     reg(app, "settings.storage.usage", &r, &text);
     let f = &info["files"];
     let row = |what: &str, k: &str| format!("{what}: {} ({})", u(&f[k]["count"]), human_bytes(u(&f[k]["bytes"])));
-    ui.label(
+    ui.caption(
         RichText::new(format!("{} · {} · {}", row(tr("Projects"), "projects"), row(tr("Imported media"), "media"), row(tr("Auto-saves"), "autoSaves")))
             .color(t.text_dim),
     );
@@ -1008,14 +1026,14 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
     } else {
         "Disk cache: off".into()
     };
-    let r = ui.label(RichText::new(&dc).color(t.text_dim));
+    let r = ui.caption(RichText::new(&dc).color(t.text_dim));
     reg(app, "settings.storage.diskCache", &r, &dc);
     ui.horizontal(|ui| {
         let persisted = info["persisted"].as_bool().unwrap_or(false);
         let state = if persisted { "Persistent storage: granted" } else { "Persistent storage: not granted (the browser may clear it when space runs low)" };
-        ui.label(state);
+        ui.caption(state);
         if !persisted {
-            let r = ui.button(tr("Request Persistent Storage"));
+            let r = ui.action(tr("Request Persistent Storage"));
             reg(app, "settings.storage.persist", &r, "Request Persistent Storage");
             if r.clicked() {
                 acts.push(Act::Run("storage.persist".into(), json!({})));
@@ -1026,7 +1044,7 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
         for (what, label) in
             [("diskCache", "Clear Disk Cache"), ("media", "Clear Imported Media"), ("autoSaves", "Clear Auto-Saves"), ("projects", "Clear Saved Projects")]
         {
-            let r = ui.button(label);
+            let r = ui.action(label);
             reg(app, &format!("settings.storage.clear.{what}"), &r, label);
             if r.clicked() {
                 acts.push(Act::Run("storage.clear".into(), json!({"what": what})));
@@ -1039,7 +1057,7 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
 
 /// Draw the editable label colors and names in Settings.
 fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mut Vec<Act>) {
-    ui.label(tr("Label Colors and Names:"));
+    ui.caption(tr("Label Colors and Names:"));
     ui.add_space(4.0);
     let labels = cur.get("labels").and_then(Value::as_array).cloned().unwrap_or_default();
     egui::Grid::new("settings-labels").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
@@ -1054,7 +1072,7 @@ fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mu
                 acts.push(Act::Set(format!("labels.{i}.color"), json!(hex(rgb))));
             }
             let mut name = l["name"].as_str().unwrap_or("").to_string();
-            let r = ui.add_sized(vec2(160.0, 20.0), egui::TextEdit::singleline(&mut name));
+            let r = ui.add_sized(vec2(160.0, 20.0), crate::controls::Input::new(&mut name));
             a11y::text_input(&r, &tr_args("Label {} name", &[&(i + 1)]), &name);
             app.auto.add(&format!("settings.labels.{i}.name"), r.rect, "label name");
             if r.changed() {
@@ -1066,7 +1084,7 @@ fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mu
         }
     });
     ui.add_space(8.0);
-    let r = ui.button(tr("Reset Labels"));
+    let r = ui.action(tr("Reset Labels"));
     app.auto.add("settings.button.Reset Labels", r.rect, "Reset Labels");
     if r.clicked() {
         acts.push(Act::Run("prefs.reset".into(), json!({"page": "labels"})));
@@ -1088,7 +1106,7 @@ fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &m
     const KEY: &str = "integrations";
     let Some(agents) = app.agents() else { return };
     let (settings, status) = (agents.settings().clone(), agents.status().clone());
-    ui.label(RichText::new(tr("These settings are saved as you change them; Cancel doesn't undo them.")).color(t.text_dim));
+    ui.caption(RichText::new(tr("These settings are saved as you change them; Cancel doesn't undo them.")).color(t.text_dim));
     ui.add_space(4.0);
     let mut draft = SettingsDraft::default();
     if draft.replace(&json!({ KEY: &settings })).is_err() {
@@ -1135,21 +1153,21 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         // pages scroll and the buttons stay in view.
         let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
             foot.horizontal(|ui| {
-                let r = ui.add_enabled(idx > 0, egui::Button::new(tr("Previous")));
+                let r = ui.add_enabled(idx > 0, crate::controls::Action::new(tr("Previous")));
                 app.auto.add("settings.previous", r.rect, "Previous");
                 if r.clicked() {
                     page = all[idx - 1].id.to_string();
                 }
-                let r = ui.add_enabled(idx + 1 < all.len(), egui::Button::new(tr("Next")));
+                let r = ui.add_enabled(idx + 1 < all.len(), crate::controls::Action::new(tr("Next")));
                 app.auto.add("settings.next", r.rect, "Next");
                 if r.clicked() {
                     page = all[idx + 1].id.to_string();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let r = ui.add(egui::Button::new(RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+                    let r = ui.add(crate::controls::Action::new(RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
                     app.auto.add("settings.ok", r.rect, "OK");
                     ok |= r.clicked();
-                    let r = ui.button(tr("Cancel"));
+                    let r = ui.action(tr("Cancel"));
                     app.auto.add("settings.cancel", r.rect, "Cancel");
                     cancel |= r.clicked();
                 });
@@ -1237,13 +1255,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                 });
             });
-            ui.separator();
+            ui.rule();
             ui.vertical(|ui| {
                 // The rest of the dialog's width: a fixed width ran past it, so the whole
                 // dialog scrolled sideways a little (#284).
                 ui.set_width(ui.available_width());
                 let p = &all[idx];
-                ui.label(RichText::new(crate::i18n::settings_page_title(p.title)).font(Tokens::semibold(14.0)).color(t.tab_text_active));
+                ui.caption(RichText::new(crate::i18n::settings_page_title(p.title)).font(Tokens::semibold(14.0)).color(t.tab_text_active));
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height((body_h - 30.0).max(0.0)).auto_shrink([false, false]).show(ui, |ui| {
                     if p.id == AGENTS_PAGE {
@@ -1324,10 +1342,10 @@ pub fn recovery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     };
     let mut choice: Option<&str> = None;
     super::dialogs::modal(ctx, "Recover Project", vec2(560.0, 230.0), t, |ui| {
-        ui.label(tr("EffectCraft didn't quit normally last time."));
+        ui.caption(tr("EffectCraft didn't quit normally last time."));
         ui.add_space(6.0);
         if let Some(p) = &r.project {
-            ui.label(tr_args("Project: {}", &[&p]));
+            ui.caption(tr_args("Project: {}", &[&p]));
         }
         if let Some(a) = &r.autosave {
             let when = std::fs::metadata(a).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|d| {
@@ -1340,26 +1358,26 @@ pub fn recovery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     tr_args("{} hours ago", &[&(m / 60)])
                 }
             });
-            ui.label(tr_args("Latest auto-save: {}", &[&a]));
+            ui.caption(tr_args("Latest auto-save: {}", &[&a]));
             if let Some(w) = when {
-                ui.label(RichText::new(tr_args("Saved {}", &[&w])).color(t.text_dim));
+                ui.caption(RichText::new(tr_args("Saved {}", &[&w])).color(t.text_dim));
             }
         }
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let b = ui.add(egui::Button::new(RichText::new(tr(" Open Auto-Save ")).color(Color32::WHITE)).fill(t.accent));
+            let b = ui.add(crate::controls::Action::new(RichText::new(tr(" Open Auto-Save ")).color(Color32::WHITE)).fill(t.accent));
             app.auto.add("recovery.openAutoSave", b.rect, "Open Auto-Save");
             if b.clicked() {
                 choice = Some("autosave");
             }
             if r.project.is_some() {
-                let b = ui.button(tr("Open Last Saved Project"));
+                let b = ui.action(tr("Open Last Saved Project"));
                 app.auto.add("recovery.openProject", b.rect, "Open Last Saved Project");
                 if b.clicked() {
                     choice = Some("project");
                 }
             }
-            let b = ui.button(tr("Don't Recover"));
+            let b = ui.action(tr("Don't Recover"));
             app.auto.add("recovery.dismiss", b.rect, "Don't Recover");
             if b.clicked() {
                 choice = Some("none");

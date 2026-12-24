@@ -6,6 +6,11 @@
 //! Colours are sRGB components (0–1), as the project stores them. Changes apply as they are made
 //! (After Effects' Preview); Cancel or Escape goes back to the colour the picker opened with.
 
+use crate::controls::EditorUi as _;
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use egui::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::i18n::tr;
@@ -426,10 +431,10 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if ui.add_sized(vec2(72.0, 20.0), egui::Button::new(tr("OK"))).clicked() {
+                if ui.add_sized(vec2(72.0, 20.0), crate::controls::Action::new(tr("OK"))).clicked() {
                     out.close = Some(true);
                 }
-                if ui.add_sized(vec2(72.0, 20.0), egui::Button::new(tr("Cancel"))).clicked() {
+                if ui.add_sized(vec2(72.0, 20.0), crate::controls::Action::new(tr("Cancel"))).clicked() {
                     out.close = Some(false);
                 }
             });
@@ -440,38 +445,55 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
                 pick = Pick { hsv: keep_hue(rgb_to_hsv(original), pick.hsv), rgb: original };
             }
             ui.add_space(4.0);
-            let mut field = |ui: &mut Ui, ch: Chan, name: &str, scale: f32, suffix: &str| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let radio = ui.radio(chan == ch, format!("{name}:"));
-                    // Line the fields up whatever each label's width.
-                    ui.add_space((40.0 - radio.rect.width()).max(0.0));
-                    if radio.clicked() {
-                        chan = ch;
-                    }
-                    // Rounded as the hex code rounds, and 360° shows as 0°.
-                    let mut v = (pick.get(ch) * scale).round();
-                    if ch == Chan::H && v >= 360.0 {
-                        v = 0.0;
-                    }
-                    let drag = egui::DragValue::new(&mut v)
-                        .range(0.0..=scale)
-                        .fixed_decimals(0)
-                        .suffix(suffix)
-                        .speed(scale / 255.0)
-                        .custom_parser(|text| crate::num_math::calc(text, None));
-                    if ui.add_sized(vec2(56.0, 18.0), drag).labelled_by(radio.id).changed() {
-                        pick = pick.set(ch, v.round() / scale);
-                    }
-                });
-            };
-            field(ui, Chan::H, "H", 360.0, "°");
-            field(ui, Chan::S, "S", 100.0, "%");
-            field(ui, Chan::V, "B", 100.0, "%");
-            ui.add_space(4.0);
-            field(ui, Chan::R, "R", 255.0, "");
-            field(ui, Chan::G, "G", 255.0, "");
-            field(ui, Chan::B, "B", 255.0, "");
+            // The number editors have their own focus and gesture state. Give the
+            // channel group its six rows up front so it runs them only once.
+            let row_height = ui.spacing().interact_size.y.max(20.0);
+            let channels = Rect::from_min_size(ui.next_widget_position(), vec2(98., 6. * row_height + 5. * ui.spacing().item_spacing.y + 4.));
+            let mut clicked = None;
+            RadioGroup::new(tr("Channel"), Bind::bound(&mut chan)).show_at_taking_room(ui, channels, |ui, _| {
+                if craft_ui::runtime::measure::active(ui.ctx()) {
+                    ui.allocate_space(channels.size());
+                    return;
+                }
+                let mut field = |ui: &mut Ui, ch: Chan, name: &str, scale: f32, suffix: &str| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let radio = crate::controls::radio(ui, Radio::new(ch).label(format!("{name}:")).size(craft_theme::ControlSize::Sm));
+                        // Standalone colour wells also run without the window's
+                        // command dispatcher. In that host the group has no activation queue.
+                        if radio.clicked() || (radio.enabled() && ui.rect_contains_pointer(radio.interact_rect) && ui.input(|i| i.pointer.primary_clicked())) {
+                            clicked = Some(ch);
+                        }
+                        // Line the fields up whatever each label's width.
+                        ui.add_space((40.0 - radio.rect.width()).max(0.0));
+
+                        // Rounded as the hex code rounds, and 360° shows as 0°.
+                        let mut v = (pick.get(ch) * scale).round();
+                        if ch == Chan::H && v >= 360.0 {
+                            v = 0.0;
+                        }
+                        let drag = egui::DragValue::new(&mut v)
+                            .range(0.0..=scale)
+                            .fixed_decimals(0)
+                            .suffix(suffix)
+                            .speed(scale / 255.0)
+                            .custom_parser(|text| crate::num_math::calc(text, None));
+                        if ui.add_sized(vec2(56.0, 18.0), drag).labelled_by(radio.id).changed() {
+                            pick = pick.set(ch, v.round() / scale);
+                        }
+                    });
+                };
+                field(ui, Chan::H, "H", 360.0, "°");
+                field(ui, Chan::S, "S", 100.0, "%");
+                field(ui, Chan::V, "B", 100.0, "%");
+                ui.add_space(4.0);
+                field(ui, Chan::R, "R", 255.0, "");
+                field(ui, Chan::G, "G", 255.0, "");
+                field(ui, Chan::B, "B", 255.0, "");
+            });
+            if let Some(channel) = clicked {
+                chan = channel;
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -593,7 +615,7 @@ fn keep_hue(mut hsv: [f32; 3], old: [f32; 3]) -> [f32; 3] {
 fn hex_field(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3]) -> bool {
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| srgb_hex(*c).trim_start_matches('#').to_string());
     let mut changed = false;
-    let label = ui.label("#");
+    let label = ui.caption("#");
     let resp = ui
         .add(egui::TextEdit::singleline(&mut text).id(id.with("edit")).desired_width(62.0).char_limit(7).font(egui::TextStyle::Monospace))
         .labelled_by(label.id);

@@ -4,6 +4,7 @@
 //! Keyboard Shortcuts: `shortcut_editor`). Every form runs an engine command with the collected parameters, so whatever a
 //! dialog does an agent can do with one `engine.execute`.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use egui::{Color32, vec2};
 use serde_json::{Map, Value, json};
@@ -1057,7 +1058,7 @@ fn string_list(
                 let row = i + 1;
                 crate::a11y::name(&edit, &tr_args("Item {}", &[&row]));
                 let mut button = |action: &str, symbol: &str, label: &str, enabled: bool| {
-                    let b = ui.add_enabled(enabled, egui::Button::new(symbol)).on_hover_text(tr(label));
+                    let b = ui.add_enabled(enabled, crate::controls::Action::new(symbol)).on_hover_text(tr(label));
                     // The glyph stays first (WCAG 2.5.3); the row says which item the action is for.
                     crate::a11y::button(&b, &tr_args("{} {}, item {}", &[&symbol, &tr(label), &row]), enabled);
                     regs.push((format!("{prefix}.{action}.{i}"), b.rect, label.into()));
@@ -1081,7 +1082,7 @@ fn string_list(
         } else if let Some((from, to)) = swap {
             items.swap(from, to);
         }
-        let add = ui.button(tr("Add Item"));
+        let add = ui.action(tr("Add Item"));
         regs.push((format!("{prefix}.add"), add.rect, "Add Item".into()));
         if add.clicked() {
             items.push(StringListItem::new(String::new()));
@@ -1102,7 +1103,7 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                 continue;
             }
             let fl = &mut f.fields[i];
-            ui.label(tr(&fl.label));
+            ui.caption(tr(&fl.label));
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
                     let dec = if *speed < 0.01 { 5 } else { 3 };
@@ -1124,8 +1125,8 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                 FieldKind::StringList { items, next_editor } => string_list(ui, &fl.key, items, next_editor, regs),
                 FieldKind::Path { value, .. } => {
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0)).rect;
-                        let b = ui.button(tr("Browse…"));
+                        let r = ui.add(crate::controls::Input::new(value).desired_width(150.0)).rect;
+                        let b = ui.action(tr("Browse…"));
                         regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
                         if b.clicked() {
                             *browse = Some(i);
@@ -1136,8 +1137,8 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                 }
                 FieldKind::SavePath(value) => {
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0)).rect;
-                        let b = ui.button(tr("Browse…"));
+                        let r = ui.add(crate::controls::Input::new(value).desired_width(150.0)).rect;
+                        let b = ui.action(tr("Browse…"));
                         regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
                         if b.clicked() {
                             *browse = Some(i);
@@ -1151,7 +1152,7 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                 FieldKind::Note(text) => {
                     ui.scope(|ui| {
                         ui.set_width(220.0);
-                        ui.add(egui::Label::new(egui::RichText::new(tr(text.as_str())).small()).wrap())
+                        ui.add(crate::controls::Caption::new(egui::RichText::new(tr(text.as_str())).small()).wrap())
                     })
                     .inner
                     .rect
@@ -1167,13 +1168,13 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     let cur = options.get(*sel).map(|o| o.0.clone()).unwrap_or_default();
                     // The column keeps its width: a long choice (a GPU adapter's name) ends in an
                     // ellipsis instead of widening the form past the dialog (#978).
-                    egui::ComboBox::from_id_salt(("form", fl.key.as_str()))
+                    crate::controls::Picker::new(("form", fl.key.as_str()))
                         .selected_text(tr(&cur))
                         .width(240.0)
                         .truncate()
                         .show_ui(ui, |ui| {
                             for (i, (l, _)) in options.iter().enumerate() {
-                                ui.selectable_value(sel, i, tr(l));
+                                ui.choose(sel, i, tr(l));
                             }
                         })
                         .response
@@ -1228,7 +1229,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         // Check the fields as this frame shows them, so the message and OK's state are not a frame behind.
         f.error = f.check.and_then(|check| check(&app.session, &f.params()).err()).map(|e| e.to_string());
         if f.check.is_some() {
-            let r = ui.colored_label(t.danger, f.error.as_deref().map(tr).unwrap_or_default());
+            let r = ui.caption(egui::RichText::new(f.error.as_deref().map(tr).unwrap_or_default()).color(t.danger));
             if let Some(error) = &f.error {
                 regs.push(("form.error".into(), r.rect, error.clone()));
             }
@@ -1241,12 +1242,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let b = ui.add_enabled(valid, egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+            let b = ui.add_enabled(valid, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             regs.push(("form.ok".into(), b.rect, "OK".into()));
             if b.clicked() {
                 ok = true;
             }
-            let c = ui.button(tr("Cancel"));
+            let c = ui.action(tr("Cancel"));
             regs.push(("form.cancel".into(), c.rect, "Cancel".into()));
             if c.clicked() {
                 close = true;
@@ -1335,10 +1336,10 @@ pub fn show_info(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut close = !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     // The text wraps within this small dialog; avoid a horizontal scrollbar changing its height.
     super::dialogs::modal_vertical(ctx, &title, vec2(440.0, 160.0), t, |ui| {
-        ui.label(tr(&body));
+        ui.caption(tr(&body));
         ui.add_space(16.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent)).clicked() {
+            if ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent)).clicked() {
                 close = true;
             }
         });
@@ -1361,7 +1362,7 @@ pub fn show_view_options(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Toke
         crate::widgets::labelled_checkbox(ui, &mut v.transparency_grid, tr("Transparency grid"));
         ui.add_space(12.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent)).clicked() {
+            if ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent)).clicked() {
                 close = true;
             }
         });

@@ -8,6 +8,7 @@
 //!
 //! Automation ids: `dialog.purge.purge`, `dialog.purge.cancel`.
 
+use crate::controls::EditorUi as _;
 use std::sync::{Arc, Weak};
 
 use effectcraft_engine::Session;
@@ -181,12 +182,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
             foot.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let r = ui.add(egui::Button::new(egui::RichText::new(tr("Purge")).color(t.on_danger)).fill(t.danger).min_size(vec2(72.0, 0.0)));
+                    let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("Purge")).color(t.on_danger)).fill(t.danger).min_size(vec2(72.0, 0.0)));
                     app.auto.add("dialog.purge.purge", r.rect, "Purge");
                     if r.clicked() {
                         answer = Some(true);
                     }
-                    let r = ui.button(tr("Cancel"));
+                    let r = ui.action(tr("Cancel"));
                     app.auto.add("dialog.purge.cancel", r.rect, "Cancel");
                     if opening || reconfirm {
                         r.request_focus();
@@ -199,9 +200,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         let text = what_is_lost(what, disk);
         egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, true]).show(&mut body, |ui| {
-            ui.label(egui::RichText::new(text).color(t.tab_text_active));
+            ui.caption(egui::RichText::new(text).color(t.tab_text_active));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
+            ui.caption(egui::RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
         });
     });
     if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
