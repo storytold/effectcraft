@@ -29,9 +29,15 @@ fn head(output: &str) -> String {
 /// `path` for a list and for messages: whole, however its folder was spelled, and on one line.
 fn full_path(path: &str) -> String {
     let path = Path::new(path);
-    let folder = parent(path);
-    let folder = fs::canonicalize(folder).or_else(|_| std::path::absolute(folder)).unwrap_or_else(|_| folder.to_owned());
-    folder.join(path.file_name().unwrap_or_default()).display().to_string().replace(char::is_control, "\u{fffd}")
+    resolved(parent(path)).join(path.file_name().unwrap_or_default()).display().to_string().replace(char::is_control, "\u{fffd}")
+}
+
+/// The same whether `folder` exists or not, as the log of a refused render can make a `shot_[##]`.
+fn resolved(folder: &Path) -> PathBuf {
+    fs::canonicalize(folder).unwrap_or_else(|_| match folder.file_name() {
+        Some(name) => resolved(parent(folder)).join(name),
+        None => std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned()),
+    })
 }
 
 /// Where a recovery file holds the contents a file had before the render.
@@ -489,11 +495,20 @@ mod tests {
     #[test]
     fn a_frame_number_in_a_folder_name_does_not_hide_the_recovery_file() {
         let (_dir, out, _) = folder();
+        #[cfg(unix)]
+        let out = {
+            let link = out.join("link");
+            std::os::unix::fs::symlink(&out, &link).unwrap();
+            link
+        };
         let output = out.join("shot_[##]").join("still").join("a.png").to_str().unwrap().to_owned();
         let frame = output.replace("[##]", "07");
         fs::create_dir_all(parent(Path::new(&frame))).unwrap();
         killed(with_original(&output, &frame, None));
         assert!(settle(&output, &[], None).unwrap_err().to_string().contains(&full_path(&frame)));
+        // As the log of the refused render makes it.
+        fs::create_dir_all(parent(Path::new(&output))).unwrap();
+        settle(&output, &[], None).unwrap_err();
         // A movie's name is no template, and the folder around `take #7` is not its own.
         let movie = out.join("take #7").join("a.mov").to_str().unwrap().to_owned();
         fs::create_dir(parent(Path::new(&movie))).unwrap();
