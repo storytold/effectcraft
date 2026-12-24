@@ -233,6 +233,7 @@ key, pass its `layerTime` as `time` to `keys.set` with `timeBase: "layer"`. In a
 use `setValueAtKey(i, value)` with the key's one-based index.
 
 Set offsets with `layer.timing {layer, start: 10.5}`; `in`, `out` and `delta` also use comp seconds; `inDelta` / `outDelta` trim each layer from its own in/out point.
+It returns `{layers: [{layer, start, in, out}]}`, the times each layer has now, as in `comp.info`. They can differ from what you asked for: a time lands on a frame, a layer keeps at least one frame, and `inDelta` / `outDelta` stop at the comp's start and end.
 For an unstretched layer starting at 10.5 s in a 30 fps comp,
 `prop.addKey {layer: "A", path: "transform/opacity", time: 15.3,
 timeBase: "comp", value: 0}` writes a key at comp 15.3 s (layer 4.8 s), matching

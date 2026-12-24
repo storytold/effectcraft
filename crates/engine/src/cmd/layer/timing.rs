@@ -5,6 +5,9 @@ use super::{
     resolve_layer, str_p, unlocked, with,
 };
 
+/// Moves and trims layers. A time may land elsewhere than asked (on a frame, one frame short of the
+/// other point, at the comp's start or end), so the result gives each layer's times after the edit,
+/// named as in `comp.info`.
 pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let t = s.time();
@@ -16,10 +19,11 @@ pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
     // Relative trims: each layer moves its own in/out point by the same amount, so dragging an
     // edge of several selected layers trims them all together (as in AE).
     let (in_delta, out_delta) = (snap("inDelta"), snap("outDelta"));
-    s.edit("Layer Timing", merge_p(p), |proj, _| {
+    let layers = s.edit("Layer Timing", merge_p(p), |proj, _| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let fd = comp.frame_duration();
         let comp_dur = comp.duration;
+        let mut layers = Vec::with_capacity(ids.len());
         for l in comp.layers.iter_mut_where(|l| ids.contains(&l.id)) {
             let shift = |l: &mut Layer, d: Tick| {
                 l.start_time += d;
@@ -80,10 +84,11 @@ pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            layers.push(json!({"layer": l.id.0, "start": l.start_time.seconds(), "in": l.in_point.seconds(), "out": l.out_point.seconds()}));
         }
-        Ok(())
+        Ok(layers)
     })?;
-    Ok(Value::Null)
+    Ok(json!({ "layers": layers }))
 }
 
 /// Keeps at least one frame between the In and Out point after the given point(s) were moved. When
