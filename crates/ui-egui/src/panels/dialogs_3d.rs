@@ -204,8 +204,9 @@ pub fn camera(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
             ui.end_row();
             ui.caption(tr("Name"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(240.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+            let (_, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(240.0).name(ui);
+            ok |= submitted;
+            close |= escaped;
             ui.end_row();
             ui.caption(tr("Preset"));
             let focal = focal_for_zoom(w, d.zoom);
@@ -310,8 +311,9 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     super::dialogs::modal_placed(ctx, "Light Settings", vec2(480.0, 470.0), t, place, |ui| {
         egui::Grid::new("light-grid").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
             ui.caption(tr("Name"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(220.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+            let (_, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(220.0).name(ui);
+            ok |= submitted;
+            close |= escaped;
             ui.end_row();
             ui.caption(tr("Light Type"));
             let combo = crate::controls::Picker::new("light-type").selected_text(tr(d.kind.label())).show_ui(ui, |ui| {

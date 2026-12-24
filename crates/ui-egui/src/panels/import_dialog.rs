@@ -354,9 +354,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             foot.add_space(6.0);
             foot.horizontal(|ui| {
                 let label = ui.caption(tr("File name:"));
-                let field = ui.add(egui::TextEdit::singleline(&mut d.file_name).desired_width(ui.available_width())).labelled_by(label.id);
+                let (field, submitted) = crate::controls::Input::new(&mut d.file_name).desired_width(ui.available_width()).edit(ui);
+                let field = field.labelled_by(label.id);
                 regs.push(("importDialog.fileName".into(), field.rect, d.file_name.clone()));
-                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if submitted {
                     acts.push(Act::Import);
                 }
             });
@@ -371,9 +372,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 }
                 let label = ui.caption(tr("Folder:"));
                 let width = (ui.available_width() - 160.0).max(120.0);
-                let path = ui.add(egui::TextEdit::singleline(&mut d.folder_text).desired_width(width)).labelled_by(label.id);
+                let (path, submitted) = crate::controls::Input::new(&mut d.folder_text).desired_width(width).edit(ui);
+                let path = path.labelled_by(label.id);
                 regs.push(("importDialog.path".into(), path.rect, d.folder_text.clone()));
-                if path.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if submitted {
                     acts.push(Act::Go(d.folder_text.trim().to_string()));
                 }
             });

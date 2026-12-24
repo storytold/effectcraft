@@ -121,8 +121,9 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     super::dialogs::modal(ctx, "Pre-compose", vec2(520.0, 360.0), t, |ui| {
         ui.horizontal(|ui| {
             ui.caption(tr("New composition name:"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(260.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+            let (r, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(260.0).name(ui);
+            ok |= submitted;
+            cancel |= escaped;
             app.auto.add("dialog.precompose.name", r.rect, "New composition name");
         });
         ui.add_space(10.0);
@@ -160,10 +161,10 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             app.auto.add("dialog.precompose.ok", r.rect, "OK");
-            ok = r.clicked();
+            ok |= r.clicked();
             let r = ui.action(tr("Cancel"));
             app.auto.add("dialog.precompose.cancel", r.rect, "Cancel");
-            cancel = r.clicked();
+            cancel |= r.clicked();
         });
     });
     app.dialog_state.precompose = d.clone();
