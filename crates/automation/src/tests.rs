@@ -2944,28 +2944,55 @@ fn undo_redo_and_history_tools_refuse_a_wrong_expect() {
 }
 
 /// The `undo` tool passes `merge` on: it takes back the step made under that key, and refuses when
-/// the last step is another one, as after an edit that changed nothing.
+/// the last step is another one, as after an edit that changed nothing. The same through the app.
 #[test]
 fn undo_tool_takes_back_only_the_step_its_merge_key_names() {
-    let mut s = server();
-    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
-    new_solid(&mut s, "A");
-    let fade = |s: &mut McpServer, value: f64| {
-        let params = json!({"layer": "A", "path": "transform/opacity", "value": value, "merge": "fade-1"});
-        call_json(s, "execute_command", json!({"command": "prop.set", "params": params}));
-    };
-    let a = current_state(&mut s);
-    fade(&mut s, 100.0);
-    assert_eq!(current_state(&mut s), a, "the value was the same already");
-    new_solid(&mut s, "B");
-    let b = current_state(&mut s);
-    let (c, err) = call(&mut s, "undo", json!({"merge": "fade-1"}));
-    assert!(err && c[0]["text"].as_str().unwrap().contains("`fade-1`"), "{c:?}");
-    assert_eq!(current_state(&mut s), b, "a refused undo changes nothing");
+    let bridged = McpServer::new(Backend::bridge(&fake_app().to_string(), crate::SignIn::None).unwrap());
+    for mut s in [server(), bridged] {
+        call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+        new_solid(&mut s, "A");
+        let fade = |s: &mut McpServer, value: f64| {
+            let params = json!({"layer": "A", "path": "transform/opacity", "value": value, "merge": "fade-1"});
+            call_json(s, "execute_command", json!({"command": "prop.set", "params": params}));
+        };
+        let a = current_state(&mut s);
+        fade(&mut s, 100.0);
+        assert_eq!(current_state(&mut s), a, "the value was the same already");
+        new_solid(&mut s, "B");
+        let b = current_state(&mut s);
+        let (c, err) = call(&mut s, "undo", json!({"merge": "fade-1"}));
+        assert!(err && c[0]["text"].as_str().unwrap().contains("`fade-1`"), "{c:?}");
+        assert_eq!(current_state(&mut s), b, "a refused undo changes nothing");
 
-    fade(&mut s, 50.0);
-    call_json(&mut s, "undo", json!({"merge": "fade-1"}));
-    assert_eq!(current_state(&mut s), b);
+        fade(&mut s, 50.0);
+        call_json(&mut s, "undo", json!({"merge": "fade-1"}));
+        assert_eq!(current_state(&mut s), b);
+    }
+}
+
+/// An app from before `edit.undo` checked `merge` would ignore the key and undo any step, so it is
+/// asked first and gets no undo.
+#[test]
+fn an_undo_by_merge_key_is_refused_when_the_app_does_not_know_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        let mut asked = vec![];
+        for line in BufReader::new(stream).lines() {
+            let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            asked.push(msg["params"]["command"].clone());
+            let result = json!({"id": "edit.undo", "schema": {"properties": {"steps": {}, "expect": {}}}});
+            writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": result})).unwrap();
+        }
+        asked
+    });
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
+    let (c, err) = call(&mut s, "undo", json!({"merge": "fade-1"}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains("`merge` key"), "{c:?}");
+    drop(s);
+    assert_eq!(app.join().unwrap(), ["command.describe"]);
 }
 
 /// The id of the current state in the `history` tool's listing.

@@ -535,8 +535,9 @@ build real projects through these interfaces; they are worked examples of everyt
   undo, a redo or a jump, at some commands that change nothing, and in the desktop app when the
   user ends a drag or a typed value. The undo is then refused, and the next edit of a drag starts
   a new step: a drag cut in two like that, or by another controller's step, is two steps, and the
-  undo takes back only the second. `get_state` reports `dirty` (unsaved changes); it follows undo,
-  so undoing back to the saved state clears it.
+  undo takes back only the second. A repro script does not record the end of the user's drag, so
+  its replay can fold both halves into one step and take back both. `get_state` reports `dirty`
+  (unsaved changes); it follows undo, so undoing back to the saved state clears it.
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the
   desktop app, `ui.menu.invoke` of a command that closes a modified project (`file.open`,
   `file.newProject`, `file.closeProject`, `file.revert`…) and the window's close button show the
