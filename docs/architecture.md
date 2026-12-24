@@ -481,8 +481,9 @@ Playground cannons without interacting forces evolve every particle independentl
 backend (reached through `EffectHost::particles` when the GPU compositor is active) simulates one
 particle per invocation from the CPU's birth schedule and keeps per-key state checkpoints on the
 GPU, like `SimCache`; the CPU simulation stays the oracle (tests compare ids and positions).
-The GPU backend has no floor, so an emitter whose Floor Action is set (not None) is always simulated
-on the CPU, even while the GPU compositor is active.
+The GPU backend has no floor, so an emitter with Render Animation on and Floor Action set (not None)
+is simulated on the CPU, even while the GPU compositor is active; with Render Animation off the floor
+does nothing and does not keep the emitter off the GPU.
 Particle Emitter 3D, Particle Emitter 2D and Liquid Particles sample their Birth Rate and producer
 position at every step (`EffectHost::param_at`, #1373), so a keyed rate only decides the births of
 its own time and a particle is born where its producer was during that step. The rate and producer
