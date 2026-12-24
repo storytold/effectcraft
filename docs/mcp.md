@@ -187,9 +187,10 @@ and reports the conflict. Before restoring a fully published file it also
 checks that the contents still match what it wrote. Avoid editing destinations
 during export. On Unix, applications that ignore file locks can still write
 during a copy. The exporter reports each file it could not restore or remove.
-If restoration fails, the error gives the path of the recovery file and each
-original's byte offset and length. Copy those ranges to separate files. Verify
-the copies before deleting the recovery file.
+If restoration fails, the error gives the path of the recovery file (only its
+name if its folder was moved meanwhile) and each original's byte offset and
+length. Copy those ranges to separate files. Verify the copies before deleting
+the recovery file.
 
 Check every reported path, including any moved output folder. Before retrying
 with **Skip Existing Files**, restore each damaged destination from its saved

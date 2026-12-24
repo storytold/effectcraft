@@ -1071,8 +1071,9 @@ impl Services for ConfinedServices {
     fn allows(&self, path: &str) -> bool {
         self.inside(path) && self.inner.allows(path)
     }
-    fn allows_write(&self, path: &str) -> bool {
-        self.confinement.check(path, Access::Write).is_ok() && self.inner.allows_write(path)
+    fn allows_write(&self, path: &Path) -> bool {
+        // (a path that is not text can't be checked)
+        path.to_str().is_some_and(|path| self.confinement.check(path, Access::Write).is_ok()) && self.inner.allows_write(path)
     }
     fn exists(&self, path: &str) -> bool {
         self.inside(path) && self.inner.exists(path)

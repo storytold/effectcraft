@@ -20,7 +20,7 @@ pub(crate) struct Written<'a> {
     replacements: Vec<Replacement>,
     spool: Option<File>,
     #[cfg(not(target_arch = "wasm32"))]
-    journal: Option<tempfile::TempPath>,
+    journal: Option<Journal>,
     #[cfg(unix)]
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
@@ -515,6 +515,55 @@ fn recovery_file(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Re
     builder.tempfile_in(folder)
 }
 
+/// The recovery file's name, removed when this is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct Journal {
+    path: tempfile::TempPath,
+    /// Its folder, if it could be opened: the file is removed there even if the folder has moved.
+    #[cfg(unix)]
+    folder: Option<File>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Journal {
+    fn new(path: tempfile::TempPath) -> Self {
+        Self {
+            #[cfg(unix)]
+            folder: File::open(parent(&path)).ok(),
+            path,
+        }
+    }
+
+    /// Leaves the file for the person and says where it is.
+    fn keep(mut self, spool: &File) -> String {
+        self.path.disable_cleanup(true);
+        #[cfg(unix)]
+        self.folder.take();
+        location(spool, &self.path, "recovery file: ", "recovery file")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if let (Some(folder), Some(name)) = (&self.folder, self.path.file_name()) {
+            let _ = rustix::fs::unlinkat(folder, name, rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
+/// Where a file left for the person is: at `path` if that still names it, as its folder can have
+/// moved. `here` goes before the path, `what` names the file when only its name is known.
+#[cfg(not(target_arch = "wasm32"))]
+fn location(file: &File, path: &Path, here: &str, what: &str) -> String {
+    if Identity::capture(file).and_then(|id| id.matches(path)).unwrap_or(false) {
+        format!("{here}{}", path.display())
+    } else {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        format!("current location unknown for {what} (search for filename {name})")
+    }
+}
+
 #[cfg(unix)]
 fn lock_folder(dir: &File, strict: bool) -> std::result::Result<(), fs::TryLockError> {
     if strict { dir.try_lock() } else { dir.try_lock_shared() }
@@ -685,7 +734,7 @@ impl<'a> Written<'a> {
                     // Allocate the recovery name before touching any originals. A failed
                     // restore may leave no space to create another copy.
                     let (file, path) = recovery_file(parent(Path::new(path)), self.allows_write).map_err(export_io)?.into_parts();
-                    self.journal = Some(path);
+                    self.journal = Some(Journal::new(path));
                     Ok(self.spool.insert(file))
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -788,10 +837,9 @@ impl<'a> Written<'a> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if !failures.is_empty()
-                    && let Some(mut path) = journal
+                    && let Some(journal) = journal
                 {
-                    path.disable_cleanup(true);
-                    failures.push_str(&format!("; recovery file: {}", path.display()));
+                    failures.push_str(&format!("; {}", journal.keep(&spool)));
                 }
                 return Err(match error {
                     ExportError::Io(reason) => export_io(format!("{reason}{failures}")),
@@ -980,13 +1028,7 @@ fn update_log(
         if let Err(restore_error) = restored {
             // Do not let a failed identity check discard the only remaining copy.
             backup.disable_cleanup(true);
-            let backup_path = backup.path();
-            let location = if Identity::capture(backup.as_file()).and_then(|id| id.matches(backup_path)).unwrap_or(false) {
-                format!("private backup retained at {}", backup_path.display())
-            } else {
-                let name = backup_path.file_name().unwrap_or_default().to_string_lossy();
-                format!("current location unknown for private backup (search for filename {name})")
-            };
+            let location = location(backup.as_file(), backup.path(), "private backup retained at ", "private backup");
             return Err(io::Error::other(format!("cannot update render log: {write_error}; cannot restore original log: {restore_error}; {location}")));
         }
         return Err(write_error);
@@ -1550,13 +1592,13 @@ mod tests {
         assert_eq!(fs::metadata(&recovery.0).unwrap().mode() & 0o077, 0);
     }
 
-    #[test]
-    fn failed_rollback_keeps_the_original_bytes_after_output_directory_moves() {
-        let dir = tempfile::tempdir().unwrap();
-        let frames = dir.path().join("frames");
-        let moved = dir.path().join("moved");
+    /// Publishes two frames whose folder moves in between, so that the first can't be restored:
+    /// the error, and where the folder is now.
+    fn publish_into_moved_folder(dir: &Path, allows_write: Option<AllowsWrite<'_>>) -> (String, PathBuf) {
+        let frames = dir.join("frames");
+        let moved = dir.join("moved");
         fs::create_dir(&frames).unwrap();
-        let mut files = Written::default();
+        let mut files = Written::new(allows_write);
         for name in ["one", "two"] {
             let path = frames.join(name);
             fs::write(&path, b"original frame").unwrap();
@@ -1568,14 +1610,51 @@ mod tests {
             }
         });
         let reason = result.unwrap_err().to_string();
-        let recovery = Retained::after(&reason, "recovery file: ");
         assert!(reason.contains("cannot publish") && reason.contains("cannot restore"), "{reason}");
         files.remove();
         drop(files);
         assert_eq!(fs::read(moved.join("one")).unwrap(), b"new");
         assert!(reason.contains("offset 6, length 14"), "{reason}");
+        (reason, moved)
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_original_bytes_after_output_directory_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reason, _) = publish_into_moved_folder(dir.path(), None);
+        let recovery = Retained::after(&reason, "recovery file: ");
         let bytes = fs::read(&recovery.expect("recovery file named").0).unwrap();
         assert_eq!(&bytes[6..20], b"original frame");
+    }
+
+    /// Beside the output the recovery file moves along, so the error can't give its path.
+    #[test]
+    fn failed_rollback_names_a_recovery_file_that_moved_with_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reason, moved) = publish_into_moved_folder(dir.path(), Some(&|_| false));
+        let (_, name) = reason.split_once("current location unknown for recovery file (search for filename ").expect(&reason);
+        let bytes = fs::read(moved.join(name.trim_end_matches(')'))).unwrap();
+        assert_eq!(&bytes[6..20], b"original frame");
+    }
+
+    #[test]
+    fn a_recovery_file_is_removed_from_a_folder_that_moved_during_the_render() {
+        for above in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (top, moved) = (dir.path().join("top"), dir.path().join("moved"));
+            fs::create_dir_all(top.join("frames")).unwrap();
+            let path = top.join("frames/one");
+            fs::write(&path, b"prior").unwrap();
+            let allows_write = move |_: &Path| above;
+            let mut files = Written::new(Some(&allows_write));
+            files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+            let folder = if above { &moved } else { &moved.join("frames") };
+            let entries = || fs::read_dir(folder).unwrap().count();
+            fs::rename(&top, &moved).unwrap();
+            assert_eq!(entries(), 2, "the recovery file is in {}", folder.display());
+            files.remove();
+            assert_eq!(entries(), 1, "the recovery file stayed in {}", folder.display());
+        }
     }
 
     #[test]

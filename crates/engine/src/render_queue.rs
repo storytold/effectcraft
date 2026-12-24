@@ -505,8 +505,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         s.items_total = w.items.len();
     }
     let caches = RunCaches::new(w.cache_budget);
-    // (a folder whose name is not text can't be checked)
-    let allows_write = |folder: &std::path::Path| folder.to_str().is_some_and(|folder| w.services.allows_write(folder));
+    let allows_write = |folder: &std::path::Path| w.services.allows_write(folder);
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
         let Some((item, output)) = modules.first() else { continue };

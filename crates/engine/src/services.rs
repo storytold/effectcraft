@@ -80,8 +80,9 @@ pub trait Services: Send + Sync {
         true
     }
     /// Whether this service's write policy permits a file at `path`: asked before a file is made
-    /// in a folder that no command names. Hosts without a folder policy permit every path.
-    fn allows_write(&self, _path: &str) -> bool {
+    /// in a folder that no command names, whose name need not be text. Hosts without a folder
+    /// policy permit every path.
+    fn allows_write(&self, _path: &std::path::Path) -> bool {
         true
     }
     /// Offer the timeline and its staged media together, after every required picture succeeded.

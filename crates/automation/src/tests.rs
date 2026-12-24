@@ -2882,6 +2882,12 @@ fn a_confined_render_keeps_its_recovery_file_inside_the_write_roots() {
         expected.push((name, vec![folder.clone()]));
     }
     assert_eq!(found, expected);
+
+    // A name that is not text can't be checked: only a session without roots may write there.
+    let odd = root.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff"));
+    let services = effectcraft_host::session().services;
+    assert!(services.allows_write(&odd));
+    assert!(!ConfinedServices::new(services, roots(&root)).allows_write(&odd));
 }
 
 /// #4365: the missing-footage default also holds when a batch step takes its params from an earlier
