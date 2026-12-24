@@ -566,8 +566,9 @@ fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
     }
     // One request, so the engine takes all the steps as one command: an edit by the window or by
     // another controller cannot come between two of them, and `expect` guards the whole call. The
-    // steps stop early when the history runs out; the engine's answer counts them.
-    let done = b.exec(id, obj(&[("steps", Some(&json!(steps))), ("expect", get(a, "expect"))]))?;
+    // steps stop early when the history runs out; the engine's answer counts them. Only `undo`
+    // accepts `merge`: the history keeps no key for an undone step.
+    let done = b.exec(id, obj(&[("steps", Some(&json!(steps))), ("expect", get(a, "expect")), ("merge", get(a, "merge"))]))?;
     let s = b.exec("project.summary", json!({}))?;
     json_reply(json!({"steps": done["steps"], "undoStack": s["undo"]}))
 }
@@ -916,11 +917,15 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "undo",
-        description: "Undo the last `steps` edits (default 1) in one engine command. Returns {steps (how many were undone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one, so an edit another controller made meanwhile is not taken back; it is checked once, before the first step, and no edit can come between the steps.",
+        description: "Undo the last `steps` edits (default 1) in one engine command. Returns {steps (how many were undone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one, so an edit another controller made meanwhile is not taken back; it is checked once, before the first step, and no edit can come between the steps. With `merge` (the `merge` key the edit was made with) one step is taken back, and only when it has that key: an edit that changed nothing made no step, so the last one may be another controller's.",
         bridge_only: false,
         schema: || {
             schema(
-                json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}),
+                json!({
+                    "steps": {"type": "integer", "minimum": 1},
+                    "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."},
+                    "merge": {"type": "string", "description": "Merge key of the edit to take back; refused, changing nothing, when the last step does not have it, and with `steps` above 1."}
+                }),
                 &[],
             )
         },
