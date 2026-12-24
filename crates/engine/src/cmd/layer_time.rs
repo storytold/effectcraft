@@ -202,6 +202,7 @@ fn freeze(s: &mut Session, p: &Value, last: bool) -> Result<Value> {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let now: Vec<(effectcraft_project::LayerId, f64)> = comp
         .layers

@@ -730,8 +730,9 @@ Expressions are JavaScript, run by boa, with After Effects' object model (`thisC
 `time`, `value`, `wiggle`, `loopOut`, vector maths on arrays, and so on). A syntax error keeps the
 text, disables the expression and shows a warning, like After Effects. `sampleImage` renders the
 sampled layer through the evaluating renderer's footage source (`EvalCtx::footage`), cached per
-thread and frame; `footage(name)` reads data footage (JSON, CSV, TSV imported with File ▸ Import,
-text kept in the project) through `sourceData`, `sourceText` and `dataValue`. `expr.errors`
+thread and frame; a strict render (`EvalCtx::vector_failure`) takes only what it sampled itself, and
+fails when it cannot decode a movie it samples as when it draws one. `footage(name)` reads data
+footage (JSON, CSV, TSV imported with File ▸ Import, text kept in the project) through `sourceData`, `sourceText` and `dataValue`. `expr.errors`
 lists failing expressions on demand. The viewer's error bar uses the same checks against an
 immutable project snapshot, after 150 ms without editing, pointer interaction or playback.
 Native builds run these automatic checks on one persistent worker; layout and paint only read

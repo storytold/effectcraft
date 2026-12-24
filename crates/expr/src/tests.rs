@@ -2,6 +2,7 @@ use std::time::Instant;
 
 mod deep_nesting;
 mod fuzz;
+mod strict;
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Keyframe, ShapePath, TextDoc, Value};
@@ -1786,6 +1787,7 @@ fn source_dimensions_follow_media_replacement() {
         property_overrides: &[],
         media_overrides: &[media],
         reads: None,
+        vector_failure: None,
     };
     assert_eq!(ctx.value(l, l.props.prop(ROT).unwrap()), Value::Scalar(130.0));
 }
@@ -1992,6 +1994,7 @@ fn text_expression_selector_values() {
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
+            vector_failure: None,
         };
         let doc = effectcraft_render::text::source_text(&ctx, l).unwrap();
         let lay = effectcraft_text::layout_doc(&doc);

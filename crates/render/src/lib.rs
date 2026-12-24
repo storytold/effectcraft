@@ -76,8 +76,9 @@ pub const MAX_COLLAPSE_DEPTH: usize = 12;
 pub struct Renderer<'a> {
     /// First failed vector draw with no usable fallback, or required movie (footage, movie
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
-    /// renderers of a strict export. Preview leaves this unset.
-    pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
+    /// renderers of a strict export, those of its expressions included
+    /// ([`EvalCtx::vector_failure`]). Preview leaves this unset.
+    pub vector_failure: Option<&'a std::sync::Arc<std::sync::OnceLock<String>>>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,

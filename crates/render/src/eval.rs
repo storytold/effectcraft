@@ -4,6 +4,7 @@
 //! property at comp time `t` first maps `t` through the layer's start time and stretch.
 
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec2, vec3};
 use effectcraft_keyframe::{Value, evaluate, evaluate_orientation};
@@ -56,12 +57,17 @@ pub struct EvalCtx<'a> {
     /// Where the source files of what expressions render (`sampleImage`) are noted: the
     /// renderer's [`Renderer::reads`](crate::Renderer::reads) while rendering.
     pub reads: Option<&'a crate::reads::ReadLog>,
+    /// Where a strict render notes a picture it could not read: the renderer's
+    /// [`Renderer::vector_failure`](crate::Renderer::vector_failure) while rendering, so that a
+    /// movie only an expression reads (`sampleImage`) fails it as one that is drawn does.
+    pub vector_failure: Option<&'a Arc<OnceLock<String>>>,
 }
 
 impl<'a> EvalCtx<'a> {
-    /// A context for `comp` at `time` with no expressions, footage, overrides or read log.
+    /// A context for `comp` at `time` with no expressions, footage, overrides, read log or place
+    /// to note a failure.
     pub fn new(project: &'a Project, comp_id: ItemId, comp: &'a Comp, time: Tick) -> EvalCtx<'a> {
-        EvalCtx { project, comp_id, comp, time, expr: None, footage: None, property_overrides: &[], media_overrides: &[], reads: None }
+        EvalCtx { project, comp_id, comp, time, expr: None, footage: None, property_overrides: &[], media_overrides: &[], reads: None, vector_failure: None }
     }
     pub fn at(&self, time: Tick) -> EvalCtx<'a> {
         EvalCtx { time, ..*self }

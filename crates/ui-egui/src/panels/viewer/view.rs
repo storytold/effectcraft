@@ -61,6 +61,7 @@ pub(super) fn aux_views(
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let selected = app.session.state.selected_layers.clone();
     let mut picked: Option<(usize, View3D, Option<effectcraft_engine::project::LayerId>)> = None;

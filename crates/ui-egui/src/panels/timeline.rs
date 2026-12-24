@@ -2491,6 +2491,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let rows = timeline_rows(app, &comp, &g.ctx, Some(&ectx));
     // Only property, group and expression rows need room for values; the next frame's outline

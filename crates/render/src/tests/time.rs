@@ -147,6 +147,7 @@ fn input_keys_ignore_later_effects() {
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
+            vector_failure: None,
         };
         let l = &comp.layers[0];
         (crate::cache::input_key(&ctx, l, 1.0, false, false, 1), crate::cache::input_key(&ctx, l, 1.0, false, false, 2))
@@ -226,6 +227,7 @@ fn abi2_plugin_layers_key_on_layer_time() {
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
+            vector_failure: None,
         };
         crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false)
     }

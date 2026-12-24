@@ -225,7 +225,8 @@ placeholder, as After Effects does. `render_frame` and `render_preview` still re
 with that footage left out.
 
 A strict render also fails when a movie needed for a visible picture cannot be
-opened or decoded. This includes a selected movie proxy. It leaves the previous
+opened or decoded. This includes a selected movie proxy, and a movie on a hidden
+layer that an expression reads with `sampleImage`. It leaves the previous
 output in place. Use `allowMissing` only if a missing picture is acceptable.
 
 A strict render stages a replacement and does not write through links. It fails an item whose

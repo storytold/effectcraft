@@ -751,7 +751,8 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// The evaluation context of `comp` at `t`, carrying this renderer's expressions, footage and read log.
+    /// The evaluation context of `comp` at `t`, carrying this renderer's expressions, footage,
+    /// read log and place to note a failure.
     pub(crate) fn ctx(&self, comp_id: ItemId, comp: &'a Comp, t: Tick) -> EvalCtx<'a> {
         EvalCtx {
             project: self.project,
@@ -763,6 +764,7 @@ impl<'a> Renderer<'a> {
             property_overrides: &[],
             media_overrides: &[],
             reads: self.reads,
+            vector_failure: self.vector_failure,
         }
     }
 

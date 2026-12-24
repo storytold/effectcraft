@@ -7,11 +7,12 @@
 //! are cached per thread for the frame, so many expressions sampling the same layer at the same
 //! time render it once. The source files a sampled render reads are kept with its buffer and
 //! noted in the evaluating render's log ([`EvalCtx::reads`]) on every use, so a frame whose
-//! expressions sample footage lists that footage too (#3184).
+//! expressions sample footage lists that footage too (#3184). A strict render that can't read a
+//! movie it samples fails ([`EvalCtx::vector_failure`]).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use effectcraft_geom::{Mat3, vec2};
 use effectcraft_project::{ItemId, Layer};
@@ -31,11 +32,18 @@ struct Sampled {
     mapping: Mat3,
 }
 
-type Key = (usize, u64, u64, u64, bool, u64);
+/// The project, comp, layer, time, whether after effects, the layer's fingerprint, and the strict
+/// render ([`EvalCtx::vector_failure`]; 0: none) that sampled it. A strict render takes only what it
+/// sampled itself: another render may have gone on without the picture, or read the movie before its
+/// file was damaged.
+type Key = (usize, u64, u64, u64, bool, u64, usize);
+
+/// A sampled buffer, the source files it was made of, and the strict render that sampled it, held
+/// so that no later one gets the address it has in the [`Key`].
+type Entry = (Option<Sampled>, Arc<ReadFiles>, Option<Arc<OnceLock<String>>>);
 
 thread_local! {
-    /// The sampled buffers and the source files each was made of.
-    static CACHE: RefCell<HashMap<Key, (Option<Sampled>, Arc<ReadFiles>)>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<Key, Entry>> = RefCell::new(HashMap::new());
     /// Nested sampleImage renders (a sampled layer whose expressions sample again).
     static DEPTH: RefCell<usize> = const { RefCell::new(0) };
 }
@@ -76,13 +84,14 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     if depth >= MAX_DEPTH {
         return None;
     }
-    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post));
+    let strict = ctx.vector_failure.map_or(0, |failure| Arc::as_ptr(failure) as usize);
+    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post), strict);
     let note = |files: &ReadFiles| {
         if let Some(log) = ctx.reads {
             log.note_all(files);
         }
     };
-    if let Some((hit, files)) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some((hit, files, _)) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         note(&files);
         return hit;
     }
@@ -99,6 +108,7 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     let mut r = Renderer::new(ctx.project, footage, RenderOpts { motion_blur: false, ..Default::default() });
     r.expr = ctx.expr;
     r.reads = Some(&log);
+    r.vector_failure = ctx.vector_failure;
     let ectx = r.eval_ctx(comp, Tick::from_seconds_f64(t))?;
     let out = if post {
         r.layer_content(&ectx, layer).map(|b| {
@@ -123,7 +133,7 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
         if c.len() >= MAX_CACHE {
             c.clear();
         }
-        c.insert(key, (out.clone(), files));
+        c.insert(key, (out.clone(), files, ctx.vector_failure.cloned()));
     });
     out
 }

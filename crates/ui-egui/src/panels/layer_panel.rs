@@ -190,7 +190,7 @@ fn render_tex(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, comp: &Arc
 /// cheap). Pure CPU work: the texture is uploaded by the caller, on the UI thread.
 fn render_image(src: Source<'_>, view: usize, scale: f64, time: Tick) -> Render {
     let Source { project, footage, expr, cache, comp_id, comp, layer } = src;
-    let ectx = EvalCtx { project, comp_id, comp, time, expr, footage: None, property_overrides: &[], media_overrides: &[], reads: None };
+    let ectx = EvalCtx { project, comp_id, comp, time, expr, footage: None, property_overrides: &[], media_overrides: &[], reads: None, vector_failure: None };
     let mut r = Renderer::new(project, footage, RenderOpts { scale, ..Default::default() });
     r.expr = expr;
     r.cache = Some(cache);

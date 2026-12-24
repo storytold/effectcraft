@@ -923,6 +923,7 @@ fn extruded_text_renders_as_a_mesh() {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let l = &ctx.comp.layers[0];
     let params = scene::extrusion_params(&ctx, l).unwrap();
@@ -972,6 +973,7 @@ fn shape_surface_items_colour_the_extruded_surfaces() {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let l = &ctx.comp.layers[0];
     let params = scene::extrusion_params(&ctx, l).unwrap();
@@ -1018,6 +1020,7 @@ fn text_animators_colour_the_extruded_surfaces() {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let l = &ctx.comp.layers[0];
     let params = scene::extrusion_params(&ctx, l).unwrap();
@@ -1226,6 +1229,7 @@ fn extruded_strokes_render_as_bevelled_meshes() {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let l = &ctx.comp.layers[0];
     let params = scene::extrusion_params(&ctx, l).unwrap();

@@ -347,9 +347,18 @@ fn movie_project(dir: &std::path::Path) -> ItemId {
 }
 
 fn render_movie(dir: &std::path::Path, comp: ItemId, proxy_use: &str, allow_missing: bool, visible: bool) -> RenderStatus {
+    render_changed_movie(dir, comp, proxy_use, allow_missing, |s| show_movie(s, comp, visible))
+}
+
+fn show_movie(s: &mut Session, comp: ItemId, visible: bool) {
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layers[0].switches.video = visible;
+}
+
+/// The movie project after `change`, exported.
+fn render_changed_movie(dir: &std::path::Path, comp: ItemId, proxy_use: &str, allow_missing: bool, change: impl FnOnce(&mut Session)) -> RenderStatus {
     let mut s = effectcraft_host::session();
     s.execute("file.open", json!({"path":dir.join("movie.ecproj")})).unwrap();
-    std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layers[0].switches.video = visible;
+    change(&mut s);
     let params = json!({"comp":comp.0,"format":"gif","output":dir.join("out.gif"),"proxyUse":proxy_use,"timeSpan":"custom","start":0,"duration":1.0/30.0});
     s.execute("renderQueue.add", params).unwrap();
     // Reopen the saved queue so no live probe or cached frame can supply the picture.
@@ -399,4 +408,32 @@ fn strict_movie_export_requires_only_the_visible_selected_picture() {
     std::fs::write(proxy, b"plain text").unwrap();
     let status = render_movie(dir, comp, "all", false, true);
     assert!(matches!(&status, RenderStatus::Failed(why) if why.contains("proxy.webm")), "{status:?}");
+}
+
+/// A movie that only an expression samples shapes the picture as one that is drawn does: a strict
+/// export that can't decode it fails and leaves the earlier output. One that can goes on, also at
+/// times when the movie has no picture (before its start and after its end).
+#[test]
+fn strict_movie_export_requires_the_picture_an_expression_samples() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let comp = movie_project(dir);
+    let export = |time: &str, allow_missing: bool| {
+        render_changed_movie(dir, comp, "none", allow_missing, |s| {
+            show_movie(s, comp, false);
+            s.execute("layer.newSolid", json!({"name":"Dot","color":"#ffffff"})).unwrap();
+            let sample = format!("thisComp.layer(thisComp.numLayers).sampleImage([32, 24], [2, 2], true, {time})[3] * 100");
+            s.execute("prop.setExpression", json!({"layer":"Dot","path":"transform/opacity","expression":sample})).unwrap();
+        })
+    };
+    for time in ["time", "time - 5", "time + 5"] {
+        assert_eq!(export(time, false), RenderStatus::Done, "{time}: the movie is whole");
+    }
+    let out = dir.join("out.gif");
+    std::fs::write(dir.join("original.webm"), b"plain text replaced the movie file.").unwrap();
+    std::fs::write(&out, b"prior deliverable").unwrap();
+    let status = export("time", false);
+    assert!(matches!(&status, RenderStatus::Failed(why) if why.contains("original.webm")), "{status:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"prior deliverable");
+    assert_eq!(export("time", true), RenderStatus::Done);
 }

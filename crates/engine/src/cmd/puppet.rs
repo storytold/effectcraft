@@ -100,6 +100,7 @@ impl PuppetSource<'_> {
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
+            vector_failure: None,
         };
         let mut r = Renderer::new(self.project, self.footage, RenderOpts::default());
         r.expr = self.expr;

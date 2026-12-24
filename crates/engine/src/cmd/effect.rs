@@ -353,6 +353,7 @@ fn warning(s: &mut Session, p: &Value) -> Result<Value> {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     Ok(json!({"effect": uid, "warning": effectcraft_effects::warning(g, &mut |pr| ctx.value(layer, pr))}))
 }
@@ -387,6 +388,7 @@ fn pick_color(s: &mut Session, p: &Value) -> Result<Value> {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let mut r = effectcraft_render::Renderer::new(&s.project, &*s.footage, effectcraft_render::RenderOpts::default());
     r.expr = s.expr.as_deref();
@@ -525,6 +527,7 @@ impl CryptoProbe {
                 property_overrides: &[],
                 media_overrides: &[],
                 reads: None,
+                vector_failure: None,
             };
             let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr));
             // The channels the layer's effects read and this effect's (it may be switched off).
@@ -603,6 +606,7 @@ fn probe_key<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<(ProbeKey, Tick
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let frame = probe_frame(&ctx, layer, pos);
     let o = s.render_opts(Default::default());
@@ -798,6 +802,7 @@ fn crypto_hit(s: &Session, p: &Value, cmd: &str) -> Result<Hit> {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
     };
     let selection = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr)).s("selection").to_string();
     let driven = prop.expr.as_ref().is_some_and(|e| e.enabled);

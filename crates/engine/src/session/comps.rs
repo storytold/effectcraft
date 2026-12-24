@@ -410,6 +410,7 @@ impl Session {
                 property_overrides: &[],
                 media_overrides: &[],
                 reads: None,
+                vector_failure: None,
             };
             return Some(effectcraft_render::three_d::camera::layer_camera(&ctx, layer));
         }

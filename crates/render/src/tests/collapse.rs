@@ -309,6 +309,7 @@ fn referenced_layer_overrides_change_the_owner_cache_key() {
             property_overrides: overrides,
             media_overrides: &[],
             reads: None,
+            vector_failure: None,
         };
         crate::cache::layer_key(&ctx, b, 1.0, false, false)
     };

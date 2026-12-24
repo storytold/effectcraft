@@ -255,7 +255,7 @@ impl Beside {
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
-    pub vector_failure: std::sync::OnceLock<String>,
+    pub vector_failure: std::sync::Arc<std::sync::OnceLock<String>>,
     pub job: &'a Job<'a>,
     pub project: Project,
     object_matte_warning: std::sync::Once,

@@ -1,0 +1,100 @@
+//! Movies that expressions sample in a strict render ([`Renderer::vector_failure`]).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use effectcraft_project::{Footage, FootageKind};
+use effectcraft_render::{FootageSource, Image};
+
+use super::*;
+
+/// A movie whose file is damaged while the flag is set: it gives no picture then, else a white one.
+#[derive(Default)]
+struct Movie(AtomicBool);
+
+impl FootageSource for Movie {
+    fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
+        (!self.0.load(Ordering::Relaxed)).then(|| Arc::new(Image::filled(f.width, f.height, [1.0; 4])))
+    }
+}
+
+/// Comp "Main" with a solid, the layer "Movie" and the layer "Nested": comp "Inner", which holds the
+/// movie too, and a hidden solid "Probe" whose opacity follows it.
+fn movie_project() -> (Project, ItemId) {
+    let mut p = Project::default();
+    let movie = Footage {
+        path: "clip.mov".into(),
+        kind: FootageKind::Video,
+        width: 8,
+        height: 8,
+        has_video: true,
+        frame_rate: FrameRate::FPS_30,
+        duration: secs(1.0),
+        ..Default::default()
+    };
+    let item = p.add_item("clip.mov", Label::Aqua, None, ItemKind::Footage(movie));
+    let comp = Comp::new(8, 8, FrameRate::FPS_30, secs(1.0));
+    let mut add = |name: &str, first: &str, nested: Option<ItemId>| {
+        let cid = p.add_item(name, Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+        let mut layers = vec![solid(&mut p, &comp, first, [1.0; 3], 8, 8), build::layer(&mut p, &comp, "Movie", LayerSource::Footage { item }, (8, 8), None)];
+        layers.extend(nested.map(|item| build::layer(&mut p, &comp, "Nested", LayerSource::Comp { item }, (8, 8), None)));
+        p.comp_mut(cid).unwrap().layers = layers.into();
+        cid
+    };
+    let inner = add("Inner", "Probe", None);
+    let main = add("Main", "Dot", Some(inner));
+    let probe = &mut p.comp_mut(inner).unwrap().layers[0];
+    probe.switches.video = false;
+    probe.props.prop_mut(OPA).unwrap().expr = Some(Expression { text: alpha_of("Movie"), enabled: true });
+    (p, main)
+}
+
+/// The alpha (percent) an expression samples at the centre of `layer`.
+fn alpha_of(layer: &str) -> String {
+    format!("thisComp.layer(\"{layer}\").sampleImage([4, 4])[3] * 100")
+}
+
+/// What `text` gives on the first layer of `comp` in a render from `footage`: a strict one, which
+/// notes a picture it could not read in `strict`, or one that goes on without it.
+fn value(p: &Project, comp: ItemId, footage: &dyn FootageSource, text: &str, strict: Option<&Arc<OnceLock<String>>>) -> f64 {
+    let mut r = Renderer::new(p, footage, RenderOpts::default());
+    r.expr = Some(&Expressions);
+    r.vector_failure = strict;
+    let ctx = r.eval_ctx(comp, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    crate::evaluate(&Expressions, &ctx, layer, layer.props.prop(OPA).unwrap(), &Value::Scalar(0.0), text).unwrap().as_f64()
+}
+
+/// However an expression comes to sample a movie, a strict render that can't decode it fails, and
+/// only then: not one whose expressions don't read it.
+#[test]
+fn a_strict_render_requires_the_movies_its_expressions_sample() {
+    let (p, main) = movie_project();
+    let other_comp = "comp(\"Inner\").layer(\"Probe\").transform.opacity.value";
+    for text in [&alpha_of("Movie"), &alpha_of("Nested"), other_comp] {
+        for damaged in [false, true] {
+            let failure = Arc::new(OnceLock::new());
+            let alpha = value(&p, main, &Movie(AtomicBool::new(damaged)), text, Some(&failure));
+            assert_eq!(alpha, if damaged { 0.0 } else { 100.0 }, "{text}");
+            assert_eq!(failure.get().is_some_and(|why| why.contains("clip.mov")), damaged, "{text}: {failure:?}");
+        }
+    }
+    let failure = Arc::new(OnceLock::new());
+    value(&p, main, &Movie(AtomicBool::new(true)), "thisComp.layer(\"Movie\").width", Some(&failure));
+    assert_eq!(failure.get(), None);
+}
+
+/// A strict render takes no picture another render sampled: not the empty one of a render that went
+/// on without it or failed for it, and not the one of a movie that has been damaged since.
+#[test]
+fn a_strict_render_samples_every_picture_itself() {
+    let (p, main) = movie_project();
+    let (movie, text) = (Movie::default(), alpha_of("Movie"));
+    for (damaged, strict) in [(true, false), (true, true), (true, true), (false, true), (true, true)] {
+        movie.0.store(damaged, Ordering::Relaxed);
+        let failure = Arc::new(OnceLock::new());
+        let alpha = value(&p, main, &movie, &text, strict.then_some(&failure));
+        assert_eq!(alpha, if damaged { 0.0 } else { 100.0 }, "damaged: {damaged}, strict: {strict}");
+        assert_eq!(failure.get().is_some(), damaged && strict, "damaged: {damaged}, strict: {strict}");
+    }
+}
