@@ -181,7 +181,9 @@ Each output module keeps both in one recovery file, `effectcraft-recovery-*`,
 until it ends. A list beside it, with the same name and `.txt`, names the output
 and has one line for each original in the file: byte offset, length and path.
 An original and its line are on the disk before the exporter overwrites it, and
-the new files are on the disk before it removes the recovery file.
+the new files are on the disk before it removes the recovery file. Windows and
+some file systems cannot make sure that a file's name is on the disk too, so
+after a power failure the recovery file can be missing there.
 On macOS and Linux the file is in the folder above the output's,
 so that its path stays valid if the output folder moves. It is in the output
 folder itself if the one above is on another volume, cannot be written or
@@ -210,8 +212,11 @@ output can be damaged, and the recovery file holds the original. The next strict
 export to the same output then fails before it writes any output, with the same
 details. It also does so with **Skip Existing Files**. If the killed render was
 still running when the export began, the export fails after rendering, before it
-replaces a file. In either case, copy each
-original to a file of its own. On macOS and Linux, for offset 1234 and length 5678
+replaces a file. An export with **Skip Existing Files** that finds every frame
+there does not wait for a render that is still replacing them, and says nothing
+if that one is killed later.
+
+To restore the originals, copy each one to a file of its own. On macOS and Linux, for offset 1234 and length 5678
 (`tail` counts from 1):
 
 ```sh
