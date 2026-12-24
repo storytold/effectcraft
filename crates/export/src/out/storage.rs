@@ -541,8 +541,10 @@ impl OwnFile {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for OwnFile {
     fn drop(&mut self) {
-        if let Some(contents) = self.contents.take() {
-            let _ = contents.set_len(0);
+        if let Some(contents) = self.contents.take()
+            && let Err(e) = contents.set_len(0)
+        {
+            log::warn!("Could not empty {}: {e}", self.path.display());
         }
     }
 }
