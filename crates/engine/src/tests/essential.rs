@@ -688,7 +688,9 @@ fn a_media_control_takes_only_footage_with_a_picture() {
             assert!(r.is_err(), "{key} {wrong}: {r:?}");
             assert_eq!(shown(&mut s), before, "{key} {wrong}");
         }
-        s.execute("essential.set", json!({"layer": inst, "control": media, key: replacement})).unwrap();
+        let answer = s.execute("essential.set", json!({"layer": inst, "control": media, key: replacement})).unwrap();
+        // A `value` is answered as on any other control.
+        assert_eq!(if key == "item" { &answer["item"] } else { &answer }.as_f64(), replacement.as_f64(), "{key}: {answer}");
         let replaced = shown(&mut s);
         assert_eq!((replaced["value"].as_f64(), &replaced["overridden"]), (replacement.as_f64(), &json!(true)), "{key}");
         // What the instance answers can be given back.
