@@ -907,7 +907,7 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "framesDone": p.done,
             "framesTotal": p.total,
             "percent": p.frame_fraction() * 100.0,
-            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then(|| p.done as f64 / p.output_elapsed),
+            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then_some(p.done as f64 / p.output_elapsed),
             "elapsed": p.elapsed,
             "itemElapsed": p.item_elapsed,
             "remaining": p.remaining,

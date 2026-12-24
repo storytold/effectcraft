@@ -316,7 +316,7 @@ impl FrameSeg {
                 n += 1.0;
             }
         }
-        (n > 0.0).then(|| [sx / n, sy / n])
+        (n > 0.0).then_some([sx / n, sy / n])
     }
 
     /// A compact binary form (to ship a segmentation between engine instances, e.g. from a Web
