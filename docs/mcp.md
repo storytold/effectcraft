@@ -169,8 +169,10 @@ If another entry took its name and cannot be put back, the warning gives
 the full path where that entry was retained. On Windows, final cleanup
 requests deletion through the original directory handle. A replacement
 at the same path is left alone. A render that is killed leaves its empty
-reservation behind. On macOS and Linux the next strict export to that folder
-removes it. On Windows it stays; delete it when no render is running.
+reservation behind. On macOS and Linux a later strict export to that folder
+removes it once it is more than a week old, as until then it can belong to a
+render on another computer. On Windows it stays; delete it when no render is
+running.
 Strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
@@ -201,7 +203,7 @@ list has them all.
 
 If a render is killed or the power fails while it overwrites an original, the
 output can be damaged, and the recovery file holds the original. The next strict
-export to the same output then fails before it writes anything, with the same
+export to the same output then fails before it writes any output, with the same
 details. It also does so with **Skip Existing Files**. In either case, copy each
 original to a file of its own. On macOS and Linux, for offset 1234 and length 5678
 (`tail` counts from 1):
@@ -216,8 +218,9 @@ holds an original. The next strict export to the output does remove one that a
 killed render left without an original. It leaves the file alone if its render
 is still running, or if the file system has no file locks to tell by. An export
 looks only in the folders where it could put a recovery file itself, so one
-confined to write roots does not find a file above them. Exports that allow
-missing footage do not look for these files.
+confined to write roots does not find a file above them. On macOS and Linux it
+finds only those of the same user. Exports that allow missing footage do not
+look for these files.
 
 Check every reported path, including any moved output folder. Before retrying
 with **Skip Existing Files**, restore each damaged destination from its saved

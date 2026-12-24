@@ -48,6 +48,9 @@ struct CleanupDir {
 const CLEANUP: &str = ".effectcraft-cleanup-";
 #[cfg(unix)]
 const RETIRE: &str = ".effectcraft-retire-";
+/// Longer than any render takes.
+#[cfg(unix)]
+const ABANDONED: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(super) fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
@@ -78,18 +81,15 @@ impl CleanupDir {
         // Disable recursive removal before doing anything fallible by name.
         let path = dir.keep();
         #[cfg(unix)]
-        return Self::open(path);
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            let handle = File::from(open(&path, OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY, Mode::empty())?);
+            let reserved = Self { path, handle };
+            reserved.verify()?;
+            Ok(reserved)
+        }
         #[cfg(not(unix))]
         Ok(Self { identity: same_file::Handle::from_path(&path)?, path })
-    }
-
-    #[cfg(unix)]
-    fn open(path: PathBuf) -> io::Result<Self> {
-        use rustix::fs::{Mode, OFlags, open};
-        let handle = File::from(open(&path, OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY, Mode::empty())?);
-        let dir = Self { path, handle };
-        dir.verify()?;
-        Ok(dir)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -170,17 +170,20 @@ fn shared_root() -> String {
     format!("{CLEANUP}{}", rustix::process::geteuid().as_raw())
 }
 
-/// Every export holds a lock on its output folder. One that holds it alone finds there only the
-/// cleanup directories of exports that were killed, and removes the empty ones.
+/// Removes the empty cleanup directories that killed exports left in `folder`, which the caller
+/// has locked for itself alone. That keeps out the other exports of this machine only: Linux
+/// doesn't pass a directory's lock on to an SMB server. So a recent one can still be in use.
 #[cfg(unix)]
 fn retire_leftovers(folder: &Path) {
     let keep = shared_root();
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let leftover = name.to_str().is_some_and(|name| name != keep && (name.starts_with(CLEANUP) || name.starts_with(RETIRE)));
-        if leftover && entry.metadata().is_ok_and(|meta| meta.is_dir() && ours(&meta)) {
-            // Dropped, it is removed with the same care as a render's own.
-            drop(CleanupDir::open(entry.path()));
+        let abandoned = |meta: &fs::Metadata| meta.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > ABANDONED));
+        if leftover && entry.metadata().is_ok_and(|meta| meta.is_dir() && ours(&meta) && abandoned(&meta)) {
+            // By name: at worst that is another directory with nothing in it. Unlike `retire`,
+            // it also works where the file system has no exclusive rename.
+            let _ = fs::remove_dir(entry.path());
         }
     }
 }
@@ -461,7 +464,7 @@ impl Identity {
 
     fn open(&self, path: &str) -> io::Result<File> {
         if self.matches(path.as_ref())? {
-            let file = open_regular(path)?;
+            let file = open_regular(path, &options())?;
             if *self == Self::capture(&file)? {
                 return Ok(file);
             }
@@ -490,8 +493,8 @@ impl Identity {
     }
 }
 
-// Explicitly release an output file or folder lock when its owner ends.
-struct LockedOutput(File);
+// Explicitly release a file or folder lock when its owner ends.
+pub(super) struct LockedOutput(pub File);
 
 impl Identity {
     // A competing exporter must leave this frame alone from the first read
@@ -522,13 +525,13 @@ fn options() -> OpenOptions {
     opts
 }
 
-pub(super) fn open_regular(path: impl AsRef<Path>) -> io::Result<File> {
+pub(super) fn open_regular(path: impl AsRef<Path>, options: &OpenOptions) -> io::Result<File> {
     let path = path.as_ref();
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::other(format!("cannot replace a non-regular file: {}", path.display())));
     }
-    let file = options().open(path)?;
+    let file = options.open(path)?;
     #[cfg(unix)]
     if Identity::from_meta(&meta) != Identity::capture(&file)? {
         return Err(io::Error::other("output changed while opening"));
@@ -737,7 +740,7 @@ impl<'a> Written<'a> {
     }
 
     fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
-        let mut original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
+        let mut original = open_regular(path, &options()).map_err(|e| export_io(format!("{path}: {e}")))?;
         single_link(&original).map_err(|e| export_io(format!("{path}: {e}")))?;
         let identity = Identity::capture(&original).map_err(export_io)?;
         let version = snapshot(&mut original, io::sink()).map_err(|e| export_io(format!("{path}: {e}")))?;
@@ -760,7 +763,7 @@ impl<'a> Written<'a> {
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = (path, self.allows_write);
+                    let _ = (path, self.output, self.allows_write);
                     Err(export_io("file replacement requires native storage"))
                 }
             }
@@ -1118,13 +1121,18 @@ fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
     Ok(before.len() == after.len() && before.modified()? == after.modified()?)
 }
 
-/// Flushes a file to the disk itself, or as far as its file system can: some network
-/// shares refuse the full flush of macOS.
+/// Flushes a file to the disk itself, or as far as its file system can: some network shares
+/// and external disks refuse the full flush of macOS, each with an error of its own.
 pub(super) fn sync(file: &File) -> io::Result<()> {
     let synced = file.sync_all();
     #[cfg(unix)]
-    if synced.as_ref().is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error())) {
-        return Ok(rustix::fs::fsync(file)?);
+    {
+        use rustix::io::Errno;
+        let refused =
+            |e: &io::Error| e.raw_os_error().is_some_and(|code| [Errno::NOTSUP, Errno::NOTTY, Errno::INVAL].contains(&Errno::from_raw_os_error(code)));
+        if synced.as_ref().is_err_and(refused) {
+            return Ok(rustix::fs::fsync(file)?);
+        }
     }
     synced
 }
@@ -1856,14 +1864,17 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_job_removes_the_empty_cleanup_directories_of_killed_ones() {
+    fn a_strict_job_removes_the_empty_cleanup_directories_that_killed_ones_left_long_ago() {
         let dir = tempfile::tempdir().unwrap();
-        let names = [format!("{CLEANUP}killed"), format!("{RETIRE}killed"), format!("{CLEANUP}holding")];
-        let [cleanup, retired, holding] = names.map(|name| dir.path().join(name));
-        for path in [&cleanup, &retired, &holding] {
+        let names = [format!("{CLEANUP}killed"), format!("{RETIRE}killed"), format!("{CLEANUP}holding"), format!("{CLEANUP}recent")];
+        let [cleanup, retired, holding, recent] = names.map(|name| dir.path().join(name));
+        for path in [&cleanup, &retired, &holding, &recent] {
             fs::create_dir(path).unwrap();
         }
         fs::write(holding.join("frame-0"), b"theirs").unwrap();
+        for path in [&cleanup, &retired, &holding] {
+            File::open(path).unwrap().set_modified(std::time::SystemTime::now() - ABANDONED * 2).unwrap();
+        }
         // Neither has the folder to itself: another export may be running there.
         Written::default().reserve_folder(dir.path(), false).unwrap();
         let unsupported = |_: &File, _: bool| Err(fs::TryLockError::Error(io::ErrorKind::Unsupported.into()));
@@ -1872,7 +1883,30 @@ mod tests {
 
         Written::default().reserve_folder(dir.path(), true).unwrap();
         assert!(!cleanup.exists() && !retired.exists());
+        assert!(recent.is_dir());
         assert_eq!(fs::read(holding.join("frame-0")).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn an_export_on_another_machine_does_not_disturb_one_that_runs_in_the_same_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        let mut running = Written::default();
+        running.stream(first.to_str().unwrap(), true).unwrap().finish().unwrap();
+        // The other machine gets the lock too: this one's does not reach it.
+        Written::default().reserve_folder_with(dir.path(), true, |_, _| Ok(())).unwrap();
+        running.stream(second.to_str().unwrap(), true).unwrap().finish().unwrap();
+        assert!(running.remove().is_none());
+        assert!(!first.exists() && !second.exists());
+    }
+
+    // The disks and shares that refuse the full flush are not at hand, but this device refuses it alike.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_file_whose_file_system_has_no_full_flush_is_flushed_as_far_as_it_goes() {
+        let file = File::open("/dev/ptmx").unwrap();
+        assert_eq!(file.sync_all().unwrap_err().raw_os_error(), Some(rustix::io::Errno::NOTTY.raw_os_error()));
+        sync(&file).unwrap();
     }
 
     // A strict job reached through a symlink to its own folder must reuse

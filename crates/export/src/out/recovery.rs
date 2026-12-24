@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use super::storage::{Identity, OwnFile, location, open_regular, ours, parent, sync};
+use super::storage::{Identity, LockedOutput, OwnFile, location, open_regular, ours, parent, sync};
 use crate::AllowsWrite;
 
 const PREFIX: &str = "effectcraft-recovery-";
@@ -60,7 +60,7 @@ impl Original {
 pub(super) struct Journal {
     data: OwnFile,
     list: OwnFile,
-    lines: File,
+    lines: LockedOutput,
 }
 
 impl Journal {
@@ -77,12 +77,13 @@ impl Journal {
     }
 
     fn create_in(place: &Path, output: &str) -> io::Result<(Self, File)> {
-        let (list, mut lines) = OwnFile::new(tempfile::Builder::new().prefix(PREFIX).suffix(LIST).tempfile_in(place)?)?;
+        let (list, lines) = OwnFile::new(tempfile::Builder::new().prefix(PREFIX).suffix(LIST).tempfile_in(place)?)?;
         // Waits only for another render that is just looking at the new list.
-        lines.lock()?;
-        lines.write_all(head(output).as_bytes())?;
+        lines.lock().map_err(|e| io::Error::other(format!("cannot lock {}: {e}", list.path.display())))?;
+        let mut lines = LockedOutput(lines);
+        lines.0.write_all(head(output).as_bytes())?;
         // The recovery file comes second, so there is none whose list cannot be recognised.
-        sync(&lines)?;
+        sync(&lines.0)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -99,14 +100,14 @@ impl Journal {
     /// Only after this may `path` be overwritten: its contents, at `bytes` of the recovery
     /// file, and their place in the list are on the disk.
     pub fn save(&mut self, data: &File, path: &str, bytes: &Range<u64>) -> io::Result<()> {
-        for (file, name) in [(data, &self.data.path), (&self.lines, &self.list.path)] {
+        for (file, name) in [(data, &self.data.path), (&self.lines.0, &self.list.path)] {
             if !Identity::capture(file)?.matches(name).unwrap_or(false) {
                 return Err(io::Error::other(format!("{} was moved or removed during the render", name.display())));
             }
         }
         sync(data)?;
-        self.lines.write_all(Original::new(path, bytes).line().as_bytes())?;
-        sync(&self.lines)
+        self.lines.0.write_all(Original::new(path, bytes).line().as_bytes())?;
+        sync(&self.lines.0)
     }
 
     /// Leaves both files for the person, and says how to get back what could not be restored.
@@ -202,8 +203,9 @@ fn settle_locking(
 }
 
 /// Opens a file that others may have put there: no link, and on Unix only the user's own.
+/// Only to read it, as the person may have protected it.
 fn own_file(path: &Path) -> Option<File> {
-    open_regular(path).ok().filter(|file| file.metadata().is_ok_and(|meta| ours(&meta)))
+    open_regular(path, File::options().read(true)).ok().filter(|file| file.metadata().is_ok_and(|meta| ours(&meta)))
 }
 
 /// What a list says that no running render holds.
@@ -360,6 +362,8 @@ mod tests {
         settle(&output, &[], None).unwrap();
         assert_eq!(entries(&place), before, "its render is running");
         drop(data);
+        // As a process that is just being started has one.
+        let _duplicate = journal.lines.0.try_clone().unwrap();
         killed(journal);
 
         // The folder above is out of bounds for this one.
@@ -408,6 +412,26 @@ mod tests {
         OpenOptions::new().write(true).open(data).unwrap().set_len(0).unwrap();
         settle(&output, &[], None).unwrap();
         assert_eq!(entries(&place), clean);
+    }
+
+    #[test]
+    fn a_recovery_file_that_a_person_made_read_only_still_stops_the_next_render() {
+        let (_dir, out, _) = folder();
+        let output = out.join("a.mov").to_str().unwrap().to_owned();
+        let data = killed(with_original(&output, &out, None));
+        let list = data.with_extension("txt");
+        let writable = list.metadata().unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        for path in [&data, &list] {
+            fs::set_permissions(path, read_only.clone()).unwrap();
+        }
+        let result = settle(&output, &[], None);
+        // (Windows deletes no read-only file with the test's folder)
+        for path in [&data, &list] {
+            fs::set_permissions(path, writable.clone()).unwrap();
+        }
+        assert!(result.unwrap_err().to_string().contains("offset 0, length 7"));
     }
 
     #[cfg(unix)]
