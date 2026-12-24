@@ -266,8 +266,8 @@ fn stored(conv: Conv, kind: PKind, v: &Value, size: (f64, f64), ui: &ParamUi) ->
             let at = items.iter().position(|f| f.trim() != "(-" && popup_keys_match(f, name))?;
             vec![f64::from(u32::try_from(at).ok()?.checked_add(1)?)]
         }
-        // Not a value record (layer parameters, histograms).
-        Conv::LayerRef { .. } | Conv::Skip => return None,
+        // Not a value record (layer/mask references, histograms).
+        Conv::LayerRef { .. } | Conv::MaskRef | Conv::Skip => return None,
     })
 }
 
@@ -348,6 +348,13 @@ pub(crate) fn plan_effects(layer: &Layer, size: (u32, u32), cp: &CompPlan, comp_
             if let Conv::LayerRef { own } = pm.conv {
                 if let Some(pick) = plan_layer_param(layer, g, pm.target, own, prop, &here, col) {
                     layers.push((index, pick));
+                }
+                continue;
+            }
+            if pm.conv == Conv::MaskRef {
+                let non_default = !prop.keys.is_empty() || prop.has_expression() || prop.value.as_f64().round() != 0.0;
+                if non_default {
+                    col.lose(LossCategory::Effects, format!("{here}: parameter '{}' (mask path reference) is not written", prop.name));
                 }
                 continue;
             }

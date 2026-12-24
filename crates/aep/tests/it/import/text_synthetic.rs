@@ -212,3 +212,344 @@ fn text_property(values: &[f64], expression: Option<&str>) -> Chunk<'static> {
     children.extend(expression.map(utf8));
     Chunk::list(*b"tdbs", children)
 }
+
+/// Reads the composition timescale (`cdta` bytes 8..12) from `file`.
+fn comp_timescale(file: &AepFile<'_>) -> u32 {
+    let mut ts = 0u32;
+    for c in &file.chunks {
+        let mut stack = vec![c];
+        while let Some(node) = stack.pop() {
+            if node.is(b"cdta")
+                && let Some(b) = node.bytes()
+                && b.len() >= 12
+            {
+                ts = u32::from_be_bytes(b[8..12].try_into().unwrap());
+                return ts;
+            }
+            stack.extend(node.children());
+        }
+    }
+    ts
+}
+
+/// Builds a `LIST list` holding keyframe records at `times` (48-byte plain records).
+fn source_text_key_list(times: &[i32]) -> Chunk<'static> {
+    let mut lhd3 = vec![0u8; 52];
+    lhd3[0..4].copy_from_slice(&0x00d0_0beeu32.to_be_bytes());
+    lhd3[8..12].copy_from_slice(&(times.len() as u32).to_be_bytes());
+    lhd3[16..20].copy_from_slice(&48u32.to_be_bytes());
+    let mut ldat = Vec::new();
+    for &t in times {
+        let mut rec = vec![0u8; 48];
+        rec[0..4].copy_from_slice(&t.to_be_bytes());
+        rec[4] = 3;
+        rec[5] = 3;
+        ldat.extend(rec);
+    }
+    Chunk::list(*b"list", vec![Chunk::data(*b"lhd3", lhd3), Chunk::data(*b"ldat", ldat)])
+}
+
+/// Replaces the first matching UTF-16BE substring in `body` (same length).
+fn replace_utf16(body: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut out = body.to_vec();
+    let pos = out.windows(from.len()).position(|w| w == from).expect("UTF-16BE text present in btdk");
+    out[pos..pos + to.len()].copy_from_slice(to);
+    out
+}
+
+/// Replaces `tdbs`'s static value with a keyframe list at `times`.
+fn animate_btds_tdbs(btds: &mut Chunk<'_>, times: &[i32]) {
+    if let Some(tdbs) = btds.children_mut().iter_mut().find(|c| c.is_list(b"tdbs"))
+        && let Body::List { children, .. } = &mut tdbs.body
+    {
+        children.retain(|c| !c.is(b"cdat") && !c.is_list(b"list"));
+        children.push(source_text_key_list(times));
+    }
+}
+
+/// Two `LIST btdk` chunks inside layer `T`'s `btds` import as two Hold keyframes.
+#[test]
+fn source_text_multiple_btdk_chunks_import_as_hold_keyframes() {
+    let mut file: AepFile<'_> = parse(TEXT_SYNTHETIC).expect("parse");
+    let ts = comp_timescale(&file);
+    let mut patched = false;
+    visit(&mut file.chunks, &mut |c| {
+        if patched || !c.is_list(b"btds") {
+            return;
+        }
+        let Some(btdk) = c.children().iter().find(|k| k.is_list(b"btdk")) else { return };
+        let Some(raw) = btdk.bytes() else { return };
+        if !raw.windows(4).any(|w| w == [0, b'H', 0, b'i']) {
+            return;
+        }
+        let second = Chunk {
+            id: *b"LIST",
+            body: Body::OpaqueList { list_type: *b"btdk", data: replace_utf16(raw, &[0, b'H', 0, b'i'], &[0, b'B', 0, b'y']).into() },
+            pad: None,
+        };
+        if let Body::List { children, .. } = &mut c.body {
+            children.push(second);
+        }
+        animate_btds_tdbs(c, &[0, ts as i32]);
+        patched = true;
+    });
+    assert!(patched, "layer T btds found");
+    let (p, r) = run(&write(&file).expect("write"));
+    let text_losses = losses(&r, LossCategory::TextLayers);
+    assert!(!text_losses.iter().any(|d| d.contains("Source Text keyframes")), "{text_losses:?}");
+    let prop = layer(&p, &r, "T").props.prop("text/sourceText").expect("Source Text");
+    assert_eq!(prop.keys.len(), 2);
+    let got: Vec<_> = prop
+        .keys
+        .iter()
+        .map(|k| {
+            let Value::Text(doc) = &k.value else { panic!("{:?}", k.value) };
+            (k.time, doc.text.clone(), k.in_interp, k.out_interp)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (Tick::ZERO, "Hi".into(), effectcraft_keyframe::Interp::Hold, effectcraft_keyframe::Interp::Hold),
+            (Tick(TICKS_PER_SECOND), "By".into(), effectcraft_keyframe::Interp::Hold, effectcraft_keyframe::Interp::Hold),
+        ]
+    );
+}
+
+/// Multiple entries inside one `LIST btdk`'s `/1/1 [ ... ]` array import as Hold keyframes.
+#[test]
+fn source_text_multi_entry_btdk_array_imports_as_hold_keyframes() {
+    let mut file: AepFile<'_> = parse(TEXT_SYNTHETIC).expect("parse");
+    let ts = comp_timescale(&file);
+    let mut patched = false;
+    visit(&mut file.chunks, &mut |c| {
+        if patched || !c.is_list(b"btds") {
+            return;
+        }
+        let Some(btdk_idx) = c.children().iter().position(|k| k.is_list(b"btdk")) else { return };
+        let Some(raw) = c.children()[btdk_idx].bytes() else { return };
+        if !raw.windows(4).any(|w| w == [0, b'H', 0, b'i']) {
+            return;
+        }
+        // Real `btdk` bodies store top-level `/key value` pairs without outer `<< >>`.
+        let mut cursor = 0usize;
+        let find_key_value = |buf: &[u8], mut i: usize, key: &[u8]| -> usize {
+            loop {
+                while buf[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if buf[i..].starts_with(key) && (buf[i + key.len()].is_ascii_whitespace() || buf[i + key.len()] == b'<' || buf[i + key.len()] == b'[') {
+                    i += key.len();
+                    while buf[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    return i;
+                }
+                // Skip token or nested container.
+                match buf[i] {
+                    b'(' => {
+                        i += 1;
+                        let mut d = 1usize;
+                        while d > 0 {
+                            if buf[i] == b'\\' {
+                                i += 2;
+                            } else {
+                                if buf[i] == b'(' {
+                                    d += 1;
+                                } else if buf[i] == b')' {
+                                    d -= 1;
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                    b'<' if buf[i + 1] == b'<' => {
+                        i += 2;
+                        let mut d = 1usize;
+                        while d > 0 {
+                            if buf[i] == b'(' {
+                                i += 1;
+                                let mut sd = 1usize;
+                                while sd > 0 {
+                                    if buf[i] == b'\\' {
+                                        i += 2;
+                                    } else {
+                                        if buf[i] == b'(' {
+                                            sd += 1;
+                                        } else if buf[i] == b')' {
+                                            sd -= 1;
+                                        }
+                                        i += 1;
+                                    }
+                                }
+                            } else if buf[i] == b'<' && buf[i + 1] == b'<' {
+                                d += 1;
+                                i += 2;
+                            } else if buf[i] == b'>' && buf[i + 1] == b'>' {
+                                d -= 1;
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                    b'[' => {
+                        i += 1;
+                        let mut d = 1usize;
+                        while d > 0 {
+                            if buf[i] == b'(' {
+                                i += 1;
+                                let mut sd = 1usize;
+                                while sd > 0 {
+                                    if buf[i] == b'\\' {
+                                        i += 2;
+                                    } else {
+                                        if buf[i] == b'(' {
+                                            sd += 1;
+                                        } else if buf[i] == b')' {
+                                            sd -= 1;
+                                        }
+                                        i += 1;
+                                    }
+                                }
+                            } else {
+                                if buf[i] == b'[' {
+                                    d += 1;
+                                } else if buf[i] == b']' {
+                                    d -= 1;
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        };
+        cursor = find_key_value(raw, cursor, b"/1");
+        assert!(raw[cursor..].starts_with(b"<<"));
+        let arr_start = find_key_value(raw, cursor + 2, b"/1");
+        assert_eq!(raw[arr_start], b'[');
+        // Scan to the matching `]` of the `/1/1` array.
+        let mut arr_end = arr_start + 1;
+        let mut depth = 1usize;
+        while depth > 0 {
+            if raw[arr_end] == b'(' {
+                arr_end += 1;
+                let mut sd = 1usize;
+                while sd > 0 {
+                    if raw[arr_end] == b'\\' {
+                        arr_end += 2;
+                    } else {
+                        if raw[arr_end] == b'(' {
+                            sd += 1;
+                        } else if raw[arr_end] == b')' {
+                            sd -= 1;
+                        }
+                        arr_end += 1;
+                    }
+                }
+            } else {
+                if raw[arr_end] == b'[' {
+                    depth += 1;
+                } else if raw[arr_end] == b']' {
+                    depth -= 1;
+                }
+                arr_end += 1;
+            }
+        }
+        let elem = &raw[arr_start + 1..arr_end - 1];
+        let elem2 = replace_utf16(elem, &[0, b'H', 0, b'i'], &[0, b'Y', 0, b'o']);
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&raw[..arr_end - 1]);
+        combined.push(b' ');
+        combined.extend_from_slice(&elem2);
+        combined.extend_from_slice(&raw[arr_end - 1..]);
+        c.children_mut()[btdk_idx] = Chunk { id: *b"LIST", body: Body::OpaqueList { list_type: *b"btdk", data: combined.into() }, pad: None };
+        animate_btds_tdbs(c, &[0, ts as i32]);
+        patched = true;
+    });
+    assert!(patched, "layer T btdk array patched");
+    let (p, r) = run(&write(&file).expect("write"));
+    let text_losses = losses(&r, LossCategory::TextLayers);
+    assert!(!text_losses.iter().any(|d| d.contains("Source Text keyframes")), "{text_losses:?}");
+    let prop = layer(&p, &r, "T").props.prop("text/sourceText").expect("Source Text");
+    assert_eq!(prop.keys.len(), 2);
+    let got: Vec<_> = prop
+        .keys
+        .iter()
+        .map(|k| {
+            let Value::Text(doc) = &k.value else { panic!("{:?}", k.value) };
+            (k.time, doc.text.clone(), k.in_interp, k.out_interp)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (Tick::ZERO, "Hi".into(), effectcraft_keyframe::Interp::Hold, effectcraft_keyframe::Interp::Hold),
+            (Tick(TICKS_PER_SECOND), "Yo".into(), effectcraft_keyframe::Interp::Hold, effectcraft_keyframe::Interp::Hold),
+        ]
+    );
+}
+
+/// A single `LIST btdk` holding two `/1/1` entries while `tdbs` has only one keyframe time must
+/// NOT take the single-key shortcut; it must report the mismatch under `TextLayers`.
+#[test]
+fn source_text_single_key_with_multiple_btdk_entries_reports_mismatch() {
+    let mut file: AepFile<'_> = parse(TEXT_SYNTHETIC).expect("parse");
+    let mut patched = false;
+    visit(&mut file.chunks, &mut |c| {
+        if patched || !c.is_list(b"btds") {
+            return;
+        }
+        let Some(btdk_idx) = c.children().iter().position(|k| k.is_list(b"btdk")) else { return };
+        let Some(raw) = c.children()[btdk_idx].bytes() else { return };
+        let Some(elem_pos) = raw.windows(4).position(|w| w == [0, b'H', 0, b'i']) else { return };
+        let _ = elem_pos;
+        // Locate `/1 << /1 [ <elem> ] >>` right before `Hi\r`.
+        let hi_arr = raw.windows(20).position(|w| w.starts_with(b"/1 [ << /0 << /0 (\xfe\xff")).expect("text array");
+        let arr_start = hi_arr + 3;
+        let mut arr_end = arr_start + 1;
+        let mut depth = 1usize;
+        while depth > 0 {
+            if raw[arr_end] == b'(' {
+                arr_end += 1;
+                let mut sd = 1usize;
+                while sd > 0 {
+                    if raw[arr_end] == b'\\' {
+                        arr_end += 2;
+                    } else {
+                        if raw[arr_end] == b'(' {
+                            sd += 1;
+                        } else if raw[arr_end] == b')' {
+                            sd -= 1;
+                        }
+                        arr_end += 1;
+                    }
+                }
+            } else {
+                if raw[arr_end] == b'[' {
+                    depth += 1;
+                } else if raw[arr_end] == b']' {
+                    depth -= 1;
+                }
+                arr_end += 1;
+            }
+        }
+        let elem = &raw[arr_start + 1..arr_end - 1];
+        let elem2 = replace_utf16(elem, &[0, b'H', 0, b'i'], &[0, b'Y', 0, b'o']);
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&raw[..arr_end - 1]);
+        combined.push(b' ');
+        combined.extend_from_slice(&elem2);
+        combined.extend_from_slice(&raw[arr_end - 1..]);
+        c.children_mut()[btdk_idx] = Chunk { id: *b"LIST", body: Body::OpaqueList { list_type: *b"btdk", data: combined.into() }, pad: None };
+        animate_btds_tdbs(c, &[0]);
+        patched = true;
+    });
+    assert!(patched, "layer T btdk array patched");
+    let (_p, r) = run(&write(&file).expect("write"));
+    let text_losses = losses(&r, LossCategory::TextLayers);
+    assert!(text_losses.iter().any(|d| d.contains("Source Text keyframes are not imported")), "{text_losses:?}");
+}

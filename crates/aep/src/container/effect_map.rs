@@ -34,6 +34,8 @@ pub enum Conv {
     /// 320, 321). `own` says what the owning layer itself becomes: itself (Layer Control) or
     /// EffectCraft's unset layer (effects whose unset layer means "this layer").
     LayerRef { own: bool },
+    /// A mask path reference (`ParamKind::Path`): 0 = None, 1+ = 1-based mask index.
+    MaskRef,
     /// A parameter that holds no value to import (Levels (Individual Controls)' histogram).
     Skip,
 }
@@ -142,6 +144,9 @@ pub struct ParamMap {
     /// accepts (the effect limits the value there): a stored value or key outside it is imported
     /// as it is and reported. `None`: no narrower range.
     pub limit: Option<(f64, f64)>,
+    /// Additional `valid_max` values accepted for the same scale across After Effects versions
+    /// (for example, Brightness & Contrast 2 uses 100 in CC 2017 and 150 in newer releases).
+    pub alt_max: &'static [f64],
 }
 
 /// Values of an effect that are not ordinary parameters.
@@ -184,12 +189,17 @@ pub struct EffectMap {
 }
 
 const fn pm(index: usize, kind: ParamKind, target: &'static str, conv: Conv) -> ParamMap {
-    ParamMap { index, kind, target, conv, limit: None }
+    ParamMap { index, kind, target, conv, limit: None, alt_max: &[] }
 }
 
 /// [`pm`] for a parameter EffectCraft's effect limits to `lo..=hi` (see [`ParamMap::limit`]).
 const fn pm_limited(index: usize, kind: ParamKind, target: &'static str, conv: Conv, lo: f64, hi: f64) -> ParamMap {
-    ParamMap { index, kind, target, conv, limit: Some((lo, hi)) }
+    ParamMap { index, kind, target, conv, limit: Some((lo, hi)), alt_max: &[] }
+}
+
+/// [`pm`] with alternate accepted `valid_max` values from other After Effects versions.
+const fn pm_alt(index: usize, kind: ParamKind, target: &'static str, conv: Conv, alt_max: &'static [f64]) -> ParamMap {
+    ParamMap { index, kind, target, conv, limit: None, alt_max }
 }
 
 const fn fx(match_name: &'static str, effect: &'static str, params: &'static [ParamMap]) -> EffectMap {
@@ -715,12 +725,12 @@ pub const EFFECTS: &[EffectMap] = &[
             pm(12, K::Popup, "sampling", Conv::Popup { default: 1, items: SAMPLING }),
         ],
     ),
-    // Brightness & Contrast (903, 904 E01).
+    // Brightness & Contrast (903, 904 E01); CC 2017 writes valid max 100 for Brightness.
     fx(
         "ADBE Brightness & Contrast 2",
         "ec.color.brightnesscontrast",
         &[
-            pm(1, K::FixedSlider, "brightness", Conv::Plain { valid_max: 150.0 }),
+            pm_alt(1, K::FixedSlider, "brightness", Conv::Plain { valid_max: 150.0 }, &[100.0]),
             pm(2, K::FixedSlider, "contrast", Conv::Plain { valid_max: 100.0 }),
             pm(3, K::Checkbox, "useLegacy", Conv::Checkbox),
         ],

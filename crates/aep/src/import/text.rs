@@ -361,9 +361,303 @@ pub(crate) fn import_source_text_expression(layer: &AepLayer<'_, '_>, target: Op
     }
 }
 
+/// The Source Text record `LIST btds` (`Layr/tdgp/tdgp/btds`), matching `craft-aep`'s lookup.
+fn source_text_record<'f, 'a>(layer: &AepLayer<'f, 'a>) -> Option<crate::container::Node<'f, 'a>> {
+    let root = layer.chunk().child_list(b"tdgp")?;
+    root.children().filter(|g| g.is_list(b"tdgp")).find_map(|g| g.child_list(b"btds"))
+}
+
+fn is_cos_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn skip_cos_ws(b: &[u8], mut i: usize) -> usize {
+    while let Some(&c) = b.get(i) {
+        if c.is_ascii_whitespace() {
+            i = i.saturating_add(1);
+        } else if c == b'%' {
+            while let Some(&k) = b.get(i) {
+                i = i.saturating_add(1);
+                if k == b'\n' || k == b'\r' {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Returns the end offset of a `(...)` Cos string starting at `start` (`b[start] == b'('`).
+fn skip_cos_string(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start.checked_add(1)?;
+    let mut depth = 1usize;
+    while let Some(&c) = b.get(i) {
+        i = i.saturating_add(1);
+        match c {
+            b'\\' => i = i.checked_add(1)?,
+            b'(' => depth = depth.saturating_add(1),
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns the end offset of a `<<...>>` dict or `[...]` array starting at `start`.
+fn skip_cos_container(b: &[u8], start: usize, dict: bool) -> Option<usize> {
+    let mut i = start.checked_add(if dict { 2 } else { 1 })?;
+    let mut depth = 1usize;
+    while i < b.len() {
+        i = skip_cos_ws(b, i);
+        let c = *b.get(i)?;
+        if c == b'(' {
+            i = skip_cos_string(b, i)?;
+        } else if dict && b.get(i..i.saturating_add(2)) == Some(b"<<") {
+            depth = depth.saturating_add(1);
+            i = i.saturating_add(2);
+        } else if dict && b.get(i..i.saturating_add(2)) == Some(b">>") {
+            depth = depth.saturating_sub(1);
+            i = i.saturating_add(2);
+            if depth == 0 {
+                return Some(i);
+            }
+        } else if !dict && c == b'[' {
+            depth = depth.saturating_add(1);
+            i = i.saturating_add(1);
+        } else if !dict && c == b']' {
+            depth = depth.saturating_sub(1);
+            i = i.saturating_add(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// Scans one Cos value starting at `start` (after skipping whitespace) and returns `(start, end)`.
+fn scan_cos_value(b: &[u8], start: usize) -> Option<(usize, usize)> {
+    let i = skip_cos_ws(b, start);
+    let c = *b.get(i)?;
+    let end = if c == b'(' {
+        skip_cos_string(b, i)?
+    } else if b.get(i..i.saturating_add(2)) == Some(b"<<") {
+        skip_cos_container(b, i, true)?
+    } else if c == b'[' {
+        skip_cos_container(b, i, false)?
+    } else if c == b'<' {
+        let mut j = i.checked_add(1)?;
+        while let Some(&k) = b.get(j) {
+            j = j.saturating_add(1);
+            if k == b'>' {
+                break;
+            }
+        }
+        j
+    } else if c == b'/' {
+        let mut j = i.checked_add(1)?;
+        while b.get(j).is_some_and(|k| !is_cos_delim(*k)) {
+            j = j.saturating_add(1);
+        }
+        j
+    } else {
+        let mut j = i.checked_add(1)?;
+        while b.get(j).is_some_and(|k| !is_cos_delim(*k)) {
+            j = j.saturating_add(1);
+        }
+        j
+    };
+    Some((i, end))
+}
+
+/// Finds the last value span for `key` (e.g. `b"/1"`) inside a dict body `inner_start..inner_end`.
+fn find_cos_dict_value(b: &[u8], inner_start: usize, inner_end: usize, key: &[u8]) -> Option<(usize, usize)> {
+    let mut i = inner_start;
+    let mut found = None;
+    while i < inner_end {
+        let next = skip_cos_ws(b, i);
+        if next >= inner_end {
+            break;
+        }
+        let (ks, ke) = scan_cos_value(b, next)?;
+        let (vs, ve) = scan_cos_value(b, ke)?;
+        if ve > inner_end {
+            return None;
+        }
+        if b.get(ks..ke) == Some(key) {
+            found = Some((vs, ve));
+        }
+        i = ve;
+    }
+    found
+}
+
+/// Locates the `/1/1 [ ... ]` array inside a `LIST btdk` body and returns `(trimmed, inner_start,
+/// inner_end, element_spans)`.
+fn btdk_array_elements(body: &[u8]) -> Option<(&[u8], usize, usize, Vec<(usize, usize)>)> {
+    // Real `btdk` bodies store top-level `/key value` pairs without outer `<< >>` and may end
+    // with NUL padding. Also accept an outer `<< ... >>` wrapper if present.
+    let trimmed = body.strip_suffix(&[0]).unwrap_or(body);
+    let trimmed_end = trimmed.iter().rposition(|b| *b != 0).map_or(0, |i| i.saturating_add(1));
+    let start = skip_cos_ws(trimmed, 0);
+    let (top_start, top_end) = if trimmed.get(start..start.saturating_add(2)) == Some(b"<<") {
+        let (ts, te) = scan_cos_value(trimmed, start)?;
+        if trimmed.get(te.checked_sub(2)?..te) != Some(b">>") {
+            return None;
+        }
+        (ts + 2, te - 2)
+    } else {
+        (0, trimmed_end)
+    };
+    let (d1s, d1e) = find_cos_dict_value(trimmed, top_start, top_end, b"/1")?;
+    if trimmed.get(d1s..d1s.saturating_add(2)) != Some(b"<<") || trimmed.get(d1e.checked_sub(2)?..d1e) != Some(b">>") {
+        return None;
+    }
+    let (as_, ae) = find_cos_dict_value(trimmed, d1s + 2, d1e - 2, b"/1")?;
+    if trimmed.get(as_) != Some(&b'[') || trimmed.get(ae.checked_sub(1)?) != Some(&b']') {
+        return None;
+    }
+    let (inner_start, inner_end) = (as_ + 1, ae - 1);
+    let mut elems = Vec::new();
+    let mut i = inner_start;
+    while i < inner_end {
+        let next = skip_cos_ws(trimmed, i);
+        if next >= inner_end {
+            break;
+        }
+        let (es, ee) = scan_cos_value(trimmed, next)?;
+        if ee > inner_end {
+            return None;
+        }
+        elems.push((es, ee));
+        i = ee;
+    }
+    Some((trimmed, inner_start, inner_end, elems))
+}
+
+/// Counts the entries in a `LIST btdk` body's `/1/1` array; `None` if the array cannot be parsed.
+fn btdk_entry_count(body: &[u8]) -> Option<usize> {
+    btdk_array_elements(body).map(|(_, _, _, elems)| elems.len())
+}
+
+/// Splits a `LIST btdk` body whose `/1/1` array contains multiple entries into one
+/// [`TextDocument`] per entry by splicing each element as a single-element `[ elem_k ]` array.
+/// Returns `None` when the array cannot be located or has fewer than two elements.
+fn split_btdk_documents(body: &[u8]) -> Option<Vec<TextDocument>> {
+    let (_, inner_start, inner_end, elems) = btdk_array_elements(body)?;
+    if elems.len() <= 1 {
+        return None;
+    }
+    let prefix = body.get(..inner_start)?;
+    let suffix = body.get(inner_end..)?;
+    let mut docs = Vec::with_capacity(elems.len());
+    for (es, ee) in elems {
+        let elem = body.get(es..ee)?;
+        let mut rebuilt = Vec::with_capacity(prefix.len().saturating_add(elem.len()).saturating_add(suffix.len()));
+        rebuilt.extend_from_slice(prefix);
+        rebuilt.extend_from_slice(elem);
+        rebuilt.extend_from_slice(suffix);
+        docs.push(TextDocument::parse(&rebuilt)?);
+    }
+    Some(docs)
+}
+
+fn docs_to_values(
+    docs: &[TextDocument],
+    first_value: &effectcraft_keyframe::Value,
+    what: &str,
+    has_font: &dyn Fn(&str) -> bool,
+    col: &mut Collector,
+) -> Vec<effectcraft_keyframe::Value> {
+    let mut out = Vec::with_capacity(docs.len());
+    for (i, doc) in docs.iter().enumerate() {
+        if i == 0 {
+            out.push(first_value.clone());
+        } else {
+            out.push(effectcraft_keyframe::Value::Text(Box::new(text_doc(doc, what, has_font, col))));
+        }
+    }
+    out
+}
+
+/// Imports Source Text keyframes from `btds` (either multiple `LIST btdk` chunks or multiple
+/// entries in a single `btdk`'s `/1/1` array) as Hold keyframes on `text/sourceText`. Returns
+/// `true` when every keyframe was imported without dropping documents.
+pub(crate) fn import_source_text_keys(
+    layer: &AepLayer<'_, '_>,
+    target: Option<&mut Property>,
+    what: &str,
+    tm: &crate::import::time::TimeMap,
+    has_font: &dyn Fn(&str) -> bool,
+    col: &mut Collector,
+) -> bool {
+    let Some(st) = layer.source_text_property() else { return false };
+    if !st.is_animated() {
+        return false;
+    }
+    let Some(prop) = target else { return false };
+    let Some(list) = st.keys() else { return false };
+    let scale = st.time_scale().filter(|s| *s != 0).unwrap_or(tm.timescale);
+    let times: Vec<i32> = list.keyframes().filter_map(|rec| rec.time_units()).collect();
+    if times.is_empty() || times.len() != list.len() {
+        return false;
+    }
+    let Some(btds) = source_text_record(layer) else { return false };
+    let btdk_bodies: Vec<&[u8]> = btds.descendants().filter(|(_, c)| c.is_list(b"btdk")).filter_map(|(_, c)| c.bytes()).collect();
+    if btdk_bodies.is_empty() {
+        return false;
+    }
+    let values = if btdk_bodies.len() == 1 && times.len() == 1 && btdk_bodies.first().and_then(|b| btdk_entry_count(b)) == Some(1) {
+        vec![prop.value.clone()]
+    } else if btdk_bodies.len() > 1 {
+        let Some(docs): Option<Vec<TextDocument>> = btdk_bodies.iter().map(|b| TextDocument::parse(b)).collect() else {
+            return false;
+        };
+        if docs.len() != times.len() {
+            return false;
+        }
+        docs_to_values(&docs, &prop.value, what, has_font, col)
+    } else if let Some(first_body) = btdk_bodies.first()
+        && let Some(docs) = split_btdk_documents(first_body)
+        && docs.len() == times.len()
+    {
+        docs_to_values(&docs, &prop.value, what, has_font, col)
+    } else {
+        return false;
+    };
+
+    let mut keys: Vec<effectcraft_keyframe::Keyframe> = times
+        .into_iter()
+        .zip(values)
+        .map(|(units, value)| {
+            let mut key = effectcraft_keyframe::Keyframe::new(tm.units(i64::from(units), scale), value);
+            key.in_interp = effectcraft_keyframe::Interp::Hold;
+            key.out_interp = effectcraft_keyframe::Interp::Hold;
+            key
+        })
+        .collect();
+    crate::import::props::sort_unique(&mut keys, what, "Source Text keyframes", col);
+    if let Some(first) = keys.first() {
+        prop.value = first.value.clone();
+    }
+    col.imported.keyframes = col.imported.keyframes.saturating_add(keys.len());
+    prop.keys = keys;
+    true
+}
+
 /// The parts of a text layer besides its first text document that are not imported.
-pub(crate) fn report_text_extras(layer: &AepLayer<'_, '_>, what: &str, col: &mut Collector) {
-    if let Some(st) = layer.source_text_property()
+pub(crate) fn report_text_extras(layer: &AepLayer<'_, '_>, what: &str, keys_handled: bool, col: &mut Collector) {
+    if !keys_handled
+        && let Some(st) = layer.source_text_property()
         && (st.is_animated() || layer.text_document_count() > 1)
     {
         col.lose(LossCategory::TextLayers, format!("{what}: Source Text keyframes are not imported (the first text document is)"));
