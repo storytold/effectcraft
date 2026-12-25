@@ -284,3 +284,30 @@ fn sixteen_bit_sequences_are_opt_in_and_independent_of_render_depth() {
         assert!(s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"format":format,"stillBitDepth":depth})).is_err());
     }
 }
+
+#[test]
+fn queue_reports_the_depth_tagged_destinations_the_writer_uses() {
+    let mut s = session();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    let a = s.execute("renderQueue.add", json!({"format":"hevc","profile":"main10","log":"plusSettings"})).unwrap();
+    s.execute("render.addOutputModule", json!({"item":a["item"],"format":"tiff","stillBitDepth":16})).unwrap();
+    let list = s.execute("renderQueue.list", json!({})).unwrap();
+    let item = &list["items"][0];
+    let paths = s.outputs_of(&s.project.render_queue[0], None).unwrap();
+    assert_eq!(item["outputPath"], paths[0].1);
+    assert_eq!(item["extraOutputs"][0]["outputPath"], paths[1].1);
+    assert_eq!(item["logPath"], effectcraft_project::render_queue::log_path(&paths[0].1));
+}
+
+#[test]
+fn queued_frames_and_proxies_report_the_tag_without_changing_the_template() {
+    let mut s = session();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    for (command, params) in [("comp.saveFrameAs", json!({"queue":true})), ("file.createProxy", json!({"kind":"movie"}))] {
+        let result = s.execute(command, params).unwrap();
+        let item = s.project.render_queue.last().unwrap();
+        let destination = &s.outputs_of(item, None).unwrap()[0].1;
+        assert_eq!(result["output"], *destination, "{command}");
+        assert_ne!(s.resolve_output(item).as_ref(), Some(destination), "{command}");
+    }
+}

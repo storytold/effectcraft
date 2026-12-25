@@ -674,13 +674,24 @@ impl Session {
     /// the project's folder (an unsaved project's against ~/Movies or home). `None` when the comp is gone or the
     /// output is empty ("Needs Output").
     pub fn resolve_output(&self, item: &RenderQueueItem) -> Option<String> {
+        self.resolve_module(item, &item.output)
+    }
+
+    /// The path used for rendering and command results, before splitting into segments.
+    /// Keep the editable Output To name free of preference-derived suffixes.
+    pub(crate) fn render_output_path(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
+        let path = self.resolve_module(item, module)?;
+        Some(self.prefs.output_name(&path, module.output_bits()))
+    }
+
+    fn resolve_module(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
         let comp = self.project.comp(item.comp)?;
         let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
-        let tpl = item.output.output.trim();
+        let tpl = module.output.trim();
         if tpl.is_empty() {
             return None;
         }
-        let (w, h) = item.output.output_size(comp, &item.settings);
+        let (w, h) = module.output_size(comp, &item.settings);
         let rate = item.settings.rate(comp);
         let n = item.settings.frame_count(comp) as i64;
         let f0 = item.settings.first_frame(comp);
@@ -688,7 +699,7 @@ impl Session {
         let vars =
             TemplateVars { comp_name: &name, project_name: &pname, width: w, height: h, frame_rate: rate.as_f64(), start_frame: f0, end_frame: f0 + n - 1 };
         // The format's extension exactly once, whatever the name or a save dialog added (#293).
-        let p = item.output.format.with_extension(&expand_template(tpl, item.output.format, &vars));
+        let p = module.format.with_extension(&expand_template(tpl, module.format, &vars));
         let path = std::path::Path::new(&p);
         if path.is_absolute() {
             return Some(p);
@@ -779,13 +790,10 @@ impl Session {
     pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<(RenderQueueItem, String)>, RenderStatus> {
         let mut modules = vec![];
         for om in it.output_modules() {
-            let mut m = it.clone();
-            m.output = om.clone();
-            match self.resolve_output(&m) {
+            match self.render_output_path(it, om) {
                 Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
-                    // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
-                    // Movie Files.
-                    let p = self.prefs.output_name(&p, om.output_bits());
+                    let mut m = it.clone();
+                    m.output = om.clone();
                     modules.extend(self.segments(&m, &p));
                 }
                 Some(_) => return Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),

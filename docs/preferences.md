@@ -208,6 +208,8 @@ Commands (CLI, MCP, control channel):
   depth or, for audio-only files, its sample width. The render depth can differ.
   `renderQueue.formats` lists `bitDepths` across codecs and `webmBitDepths` for VP9 and AV1. Queue items
   report `renderBits` and `outputBits`, with a separate `outputBits` for each extra output.
+  The reported `outputPath` and `logPath` include the suffix before any segment numbering.
+  Turning the preference off restores the original name because the saved template stays unchanged.
   ProRes 422 uses 10-bit colour. The 4444 profiles use 12-bit colour, including when
   RGB + Alpha selects 4444 automatically. An 8 bpc render still has only 8 bits of source precision.
   PNG and TIFF default to 8 bits. Set `stillBitDepth` to `16` in `renderQueue.add`,

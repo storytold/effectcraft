@@ -603,7 +603,8 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("index".into(), json!(index + 1));
         o.insert("compName".into(), json!(name));
         o.insert("statusLabel".into(), json!(it.status.label()));
-        o.insert("outputPath".into(), json!(s.resolve_output(it)));
+        let output_path = s.render_output_path(it, &it.output);
+        o.insert("outputPath".into(), json!(output_path));
         o.insert("renderBits".into(), json!(it.settings.color_depth.resolve(s.project.settings.bit_depth).bits()));
         o.insert("outputBits".into(), json!(it.output.output_bits()));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
@@ -611,18 +612,14 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         let extra: Vec<Value> = it
             .extra_outputs
             .iter()
-            .map(|om| {
-                let mut c = it.clone();
-                c.output = om.clone();
-                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c), "outputBits": om.output_bits()})
-            })
+            .map(|om| json!({"summary": om.summary(), "outputPath": s.render_output_path(it, om), "outputBits": om.output_bits()}))
             .collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
         o.insert("extraOutputs".into(), json!(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
-        if let Some(p) = s.resolve_output(it) {
+        if let Some(p) = output_path {
             let log = effectcraft_project::render_queue::log_path(&p);
             if it.log != RenderLog::ErrorsOnly || s.services.exists(&log) {
                 o.insert("logPath".into(), json!(log));
