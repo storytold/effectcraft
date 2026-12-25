@@ -248,6 +248,9 @@ fn queue_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let mut it = RenderQueueItem::new(0, cid);
     it.settings = s.project.render_templates.default_render_settings(TemplateSlot::Still);
     it.settings.time_span = TimeSpan::Custom { start: t, end: t + comp.frame_duration() };
+    // One composition frame is one output frame: a Frame Rate saved in the template (a project
+    // can hold any) would otherwise count that interval in its own, finer, steps.
+    it.settings.frame_rate = None;
     it.output = s.project.render_templates.default_output_module(TemplateSlot::Still);
     if b_p(p, "transparent") == Some(false) {
         it.output.channels = Channels::Rgb;

@@ -369,3 +369,21 @@ fn proexr_writes_the_output_spaces_chromaticities() {
     s.execute("file.projectSettings", json!({"workingSpace": "none", "outputSpace": "p3"})).unwrap();
     assert_eq!(proexr_chromaticities(&mut s, "frame-exr-chroma-unmanaged"), Some([[0.64, 0.33], [0.30, 0.60], [0.15, 0.06], d65]));
 }
+
+#[test]
+fn queued_save_frame_ignores_the_template_frame_rate_override() {
+    use effectcraft_project::render_templates::{TemplateKind, TemplateSlot};
+    use effectcraft_time::FrameRate;
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Comp", "width": 32, "height": 32, "frameRate": 24, "duration": 1})).unwrap();
+    let mut project = (*s.project).clone();
+    let mut template = project.render_templates.default_render_settings(TemplateSlot::Still);
+    template.frame_rate = Some(FrameRate::new(1_000_000, 1));
+    project.render_templates.save_render_settings("Fast", template);
+    project.render_templates.set_default(TemplateKind::RenderSettings, TemplateSlot::Still, "Fast").unwrap();
+    s.project = project.into();
+    s.execute_checked("comp.saveFrameAs", json!({"queue": true})).unwrap();
+    let it = s.project.render_queue.last().unwrap();
+    let comp = s.project.comp(it.comp).unwrap();
+    assert_eq!(it.settings.frame_count(comp), 1);
+}
