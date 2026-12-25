@@ -12,6 +12,25 @@ fn session() -> Session {
 }
 
 #[test]
+fn h264_preset_checks_the_final_output_format() {
+    use effectcraft_project::render_queue::H264Preset;
+    let mut s = session();
+    let item = s.execute("renderQueue.add", json!({"format":"prores"})).unwrap();
+    let id = &item["item"];
+    let set = "renderQueue.setOutputModule";
+    s.execute(set, json!({"item":id, "output":"clip.mp4", "h264Preset":"speed"})).unwrap();
+    let output = &s.project.render_queue[0].output;
+    assert_eq!(output.format, OutputFormat::H264);
+    assert_eq!(output.h264_preset, H264Preset::Speed);
+
+    assert!(s.execute(set, json!({"item":id, "output":"clip.mov", "h264Preset":"quality"})).is_err());
+    assert_eq!(s.project.render_queue[0].output.format, OutputFormat::H264);
+    assert!(s.execute(set, json!({"item":id, "format":"hevc", "output":"clip.mp4", "h264Preset":"speed"})).is_err());
+    s.execute(set, json!({"item":id, "format":"h264", "output":"clip.mov", "h264Preset":"quality"})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Quality);
+}
+
+#[test]
 fn h264_preset_survives_edits_and_rejects_invalid_options() {
     use effectcraft_project::render_queue::H264Preset;
     let mut s = session();

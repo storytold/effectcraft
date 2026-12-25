@@ -461,6 +461,21 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
         // The format's extension exactly once (`Comp 2.mov.mov` → `Comp 2.mov`).
         om.output = om.format.with_extension(&om.output);
     }
+    // The output path can switch the module to or from H.264.
+    use effectcraft_project::render_queue::H264Preset;
+    let preset = |s: &str| match s.to_ascii_lowercase().as_str() {
+        "speed" => Some(H264Preset::Speed),
+        "balanced" => Some(H264Preset::Balanced),
+        "quality" => Some(H264Preset::Quality),
+        _ => None,
+    };
+    if let Some(value) = enum_p(p, "h264Preset", cmd, preset, "speed|balanced|quality")? {
+        if om.format != OutputFormat::H264 {
+            return Err(bad(cmd, "h264Preset requires H.264 output"));
+        }
+        om.h264_preset = value;
+        any = true;
+    }
     if *om != before {
         // Output To alone doesn't make the module custom.
         let mut o = om.clone();
@@ -475,21 +490,8 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
 
 /// H.264 / HEVC / AV1 codec options, the WebM video codec and the Opus audio options.
 fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bool> {
-    use effectcraft_project::render_queue::{CodecProfile, H264Preset, OpusApplication, RateControlMode, VideoCodecOptions, WebmVideoCodec};
+    use effectcraft_project::render_queue::{CodecProfile, OpusApplication, RateControlMode, VideoCodecOptions, WebmVideoCodec};
     let mut any = false;
-    let preset = |s: &str| match s.to_ascii_lowercase().as_str() {
-        "speed" => Some(H264Preset::Speed),
-        "balanced" => Some(H264Preset::Balanced),
-        "quality" => Some(H264Preset::Quality),
-        _ => None,
-    };
-    if let Some(value) = enum_p(p, "h264Preset", cmd, preset, "speed|balanced|quality")? {
-        if om.format != OutputFormat::H264 {
-            return Err(bad(cmd, "h264Preset requires H.264 output"));
-        }
-        om.h264_preset = value;
-        any = true;
-    }
     if let Some(c) = str_p(p, "webmCodec") {
         om.webm_codec = match c.to_ascii_lowercase().as_str() {
             "vp9" => WebmVideoCodec::Vp9,
