@@ -10,9 +10,8 @@
 //! layers. The raster / render pass runs here: items are binned into 16 × 16 tiles on the CPU
 //! and `fxm_raster` composites each pixel's items in the CPU's order with the CPU's shading
 //! (colours that depend on the layer's own pixels — refracting rain, star-burst and hair-root
-//! colours, bubble refraction — are sampled per pixel from the layer texture). Piece plans read
-//! the layer's pixels on the CPU (gradient maps and textures default to the layer), so those
-//! effects read the frame back once. Shatter's wireframe views draw their lines as sprites
+//! colours, bubble refraction — are sampled per pixel from the layer texture). Piece plans with
+//! gradient maps or CPU texture samples read the frame back once. Shatter's wireframe views draw their lines as sprites
 //! (`effects::pixel_plan`); Foam's User Defined texture, Environment Map and flow-map preview
 //! are drawn by `fx_particles` over the bubble sprites (`effects::foam_full_plan`). Sprite
 //! layers and back-less piece plans too large for one item table are drawn in several passes
@@ -347,8 +346,13 @@ fn wave_height(e: &mut Enc, ctx: &EffectCtx, b: GBuf, st: &effectcraft_effects::
 }
 
 fn pieces(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    // Planning reads the layer (gradient maps and textures default to it).
-    let img = e.download(&b.img)?;
+    // Only Gradient order can sample the input during Card Wipe planning. Keep the
+    // dimensions for fitting a back layer. The raster pass samples the original texture.
+    let img = if id == "ec.transition.cardwipe" && ctx.params.e("flipOrder") != 8 {
+        Image { width: b.img.width, height: b.img.height, data: Vec::new() }
+    } else {
+        e.download(&b.img)?
+    };
     let cpu = effectcraft_effects::Buf { img, offset: b.offset, scale: b.scale };
     if id == "ec.sim.shatter" {
         // The rendered pieces or the wireframe views' lines.
