@@ -25,6 +25,9 @@ pub fn round_pos(v: f32) -> f32 {
 /// BT.709 limited-range 8-bit 4:2:0 from RGBA8 (2×2 chroma average; alpha ignored).
 pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    // Limited-range codes are in 16..=240. Here adding half then truncating
+    // is exact for rounding, unlike for arbitrary inputs below 1.
+    let code = |v: f32| (v + 0.5).clamp(1.0, 254.0) as u8;
     y.resize(w * h, 0);
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
@@ -35,7 +38,7 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
             for (x, (s, yo)) in src.as_chunks::<4>().0.iter().zip(yrow.iter_mut()).enumerate() {
                 let (r, g, b) = (UNIT8[s[0] as usize], UNIT8[s[1] as usize], UNIT8[s[2] as usize]);
                 let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                *yo = round_pos(16.0 + 219.0 * l).clamp(1.0, 254.0) as u8;
+                *yo = code(16.0 + 219.0 * l);
                 let a = &mut acc[x / 2];
                 a.0 += (b - l) / 1.8556;
                 a.1 += (r - l) / 1.5748;
@@ -43,8 +46,8 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
             }
         }
         for (cx, a) in acc.iter().enumerate() {
-            ur[cx] = round_pos(128.0 + 224.0 * a.0 / a.2).clamp(1.0, 254.0) as u8;
-            vr[cx] = round_pos(128.0 + 224.0 * a.1 / a.2).clamp(1.0, 254.0) as u8;
+            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
+            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
         }
     });
 }
@@ -57,4 +60,15 @@ pub fn yuv420_over(img: &crate::Image, bg: [f32; 3]) -> Vec<u8> {
     y.extend_from_slice(&u);
     y.extend_from_slice(&v);
     y
+}
+
+#[test]
+fn yuv_rounds_half_codes_up_on_single_pixel_edges() {
+    // Each RGB triple puts one channel exactly on a half-code boundary.
+    let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
+    for (rgb, channel, half) in [([166, 168, 0], 0, 149.5f32), ([127, 60, 56], 1, 119.5), ([77, 76, 0], 2, 131.5)] {
+        let [r, g, b] = rgb;
+        rgba_to_yuv420(&[r, g, b, 255], 1, 1, &mut y, &mut u, &mut v);
+        assert_eq!([y[0], u[0], v[0]][channel], half.round() as u8);
+    }
 }
