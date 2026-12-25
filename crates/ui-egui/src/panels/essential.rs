@@ -104,12 +104,13 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
     let shown_name = if eg.name.is_empty() { comp_name.clone() } else { eg.name.clone() };
     let name_id = egui::Id::unique("eg-name-buf");
     let mut name: String = ctx.data(|d| d.get_temp(name_id)).unwrap_or_else(|| shown_name.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tr("Template name")).desired_width(f32::INFINITY));
+    let edit = crate::controls::Input::new(&mut name).hint_text(tr("Template name")).desired_width(f32::INFINITY).render(ui, false);
+    let r = edit.response;
     app.auto.add("essential.name", r.rect, &shown_name);
-    if r.has_focus() {
+    if edit.focused {
         ctx.data_mut(|d| d.insert_temp(name_id, name.clone()));
     } else {
-        if r.lost_focus() && name.trim() != shown_name {
+        if edit.finished && name.trim() != shown_name {
             actions.push(("essential.setName".into(), json!({"comp": cid.0, "name": name.trim()})));
         }
         ctx.data_mut(|d| d.remove::<String>(name_id));
@@ -309,15 +310,15 @@ fn name_label(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, c: &EgCo
     let editing: Option<String> = ui.ctx().data(|d| d.get_temp(edit_id));
     match editing {
         Some(mut buf) => {
-            let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(120.0));
+            let edit = crate::controls::Input::new(&mut buf).desired_width(120.0).render(ui, true);
+            let r = edit.response;
             app.auto.add(&format!("essential.control.{}.rename", c.id), r.rect, &c.name);
-            if r.lost_focus() {
-                if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !buf.trim().is_empty() && buf.trim() != c.name {
+            if edit.finished {
+                if !edit.escaped && !buf.trim().is_empty() && buf.trim() != c.name {
                     actions.push(("essential.rename".into(), json!({"comp": cid.0, "control": c.id, "name": buf.trim()})));
                 }
                 ui.ctx().data_mut(|d| d.remove::<String>(edit_id));
             } else {
-                widgets::keep_focus(ui.ctx(), &r, &buf);
                 ui.ctx().data_mut(|d| d.insert_temp(edit_id, buf));
             }
         }
@@ -346,11 +347,12 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             };
             let id = egui::Id::unique(("eg-text", auto));
             let mut buf: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_else(|| cur.clone());
-            let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(140.0));
-            if r.has_focus() {
+            let edit = crate::controls::Input::new(&mut buf).desired_width(140.0).render(ui, false);
+            let r = edit.response;
+            if edit.focused {
                 ui.ctx().data_mut(|d| d.insert_temp(id, buf));
             } else {
-                if r.lost_focus() && buf != cur {
+                if edit.finished && buf != cur {
                     out = Some(json!(buf));
                 }
                 ui.ctx().data_mut(|d| d.remove::<String>(id));
@@ -423,8 +425,8 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
         }
         ControlType::Point => {
             let mut a = v.as_vec2();
-            let r1 = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut a[0]).speed(1.0).max_decimals(1)));
-            let r2 = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut a[1]).speed(1.0).max_decimals(1)));
+            let r1 = ui.add(crate::controls::Number::new(&mut a[0]).step(1.0).precision(1));
+            let r2 = ui.add(crate::controls::Number::new(&mut a[1]).step(1.0).precision(1));
             if r1.changed() || r2.changed() {
                 out = Some(json!(a));
             }
@@ -461,7 +463,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
                     }
                 }
             });
-            let r3 = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.size).speed(0.5).range(1.0..=2000.0).suffix(" px").max_decimals(1)));
+            let r3 = ui.add(crate::controls::Number::new(&mut d.size).step(0.5).range(1.0..=2000.0).unit(" px").precision(1));
             app.auto.add(&format!("{auto}.font"), r1.response.rect, "Font");
             app.auto.add(&format!("{auto}.style"), r2.response.rect, "Style");
             app.auto.add(&format!("{auto}.size"), r3.rect, "Size");
@@ -474,7 +476,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             // One percentage for every axis.
             let comps = v.components();
             let mut x = comps.first().copied().unwrap_or(100.0);
-            let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut x).speed(0.5).suffix("%").max_decimals(1)));
+            let r = ui.add(crate::controls::Number::new(&mut x).step(0.5).unit("%").precision(1));
             if r.changed() {
                 out = Some(json!(vec![x; comps.len().max(1)]));
             }
@@ -483,8 +485,8 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
         ControlType::Slider | ControlType::Media => {
             let mut x = v.as_f64();
             let r = match p.ui {
-                ParamUi::Slider { slider_min, slider_max, .. } => ui.add(egui::Slider::new(&mut x, slider_min..=slider_max).max_decimals(2)),
-                _ => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut x).speed(0.5).max_decimals(2))),
+                ParamUi::Slider { slider_min, slider_max, .. } => crate::controls::slider(ui, &mut x, slider_min..=slider_max, 2, "", &p.name, true),
+                _ => ui.add(crate::controls::Number::new(&mut x).step(0.5).precision(2)),
             };
             if r.changed() {
                 out = Some(json!(x));

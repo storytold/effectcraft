@@ -1,6 +1,6 @@
 //! Small custom widgets in the motion-graphics app visual language.
 
-use crate::controls::EditorUi as _;
+pub use crate::controls::EditorUi;
 use egui::{Align2, Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use effectcraft_project::ParamUi;
@@ -430,39 +430,29 @@ pub fn text_fit(p: &egui::Painter, pos: egui::Pos2, align: Align2, text: &str, f
 
 /// Rounded search field with a magnifier icon.
 pub fn search_field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens) -> Response {
-    field(ui, rect, text, hint, t, true)
+    field(ui, rect, text, hint, t, true).response
 }
 
 /// Rounded text field.
 pub fn text_field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens) -> Response {
-    field(ui, rect, text, hint, t, false)
+    field(ui, rect, text, hint, t, false).response
 }
 
-/// The shared body of [`text_field`] and [`search_field`]: paints the rounded field (and, for
-/// `search`, a magnifier), places a single-line `TextEdit` on `text` filling the inner rect,
-/// and returns its response.
-fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens, search: bool) -> Response {
+/// Keep the editor events for callers that commit drafts on blur.
+pub(crate) fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens, search: bool) -> crate::controls::Editor {
     let h = rect.height();
     ui.painter().rect_filled(rect, h / 2.0, t.field_bg);
     ui.painter().rect_stroke(rect, h / 2.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     if search {
         icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(12.0, 12.0)), Icon::Search, t.text_dim);
     }
-    let inner = Rect::from_min_max(pos2(rect.min.x + if search { 22.0 } else { 9.0 }, rect.min.y + 1.0), pos2(rect.max.x - 8.0, rect.max.y - 1.0));
+    // The compact inline field supplies six points of the inset on each side.
+    let inner = Rect::from_min_max(pos2(rect.min.x + if search { 16.0 } else { 3.0 }, rect.min.y + 1.0), pos2(rect.max.x - 2.0, rect.max.y - 1.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    let resp = child.add(
-        egui::TextEdit::singleline(text)
-            .hint_text(hint)
-            .frame(egui::Frame::NONE)
-            .desired_width(inner.width())
-            // As tall as the field, so the text and the hint sit on its middle (they sat high, #581).
-            .min_size(inner.size())
-            .font(Tokens::ui(12.0))
-            .align(egui::Align2::LEFT_CENTER),
-    );
-    // The hint is the field's visible name (the caller can give it a better one).
-    crate::a11y::name(&resp, hint);
-    resp
+    let id = child.next_auto_id();
+    let edit = crate::controls::Input::new(text).inline().hint_text(hint).at(&mut child, id, inner, false);
+    crate::a11y::name(&edit.response, hint);
+    edit
 }
 
 /// Dropdown-looking control ("Full ▾").

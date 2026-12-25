@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use effectcraft_engine::Services;
 use effectcraft_engine::project::{Footage, Project};
 use effectcraft_ui_egui::i18n::{tr, tr_args};
+use effectcraft_ui_egui::widgets::EditorUi as _;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
@@ -868,14 +869,14 @@ pub fn downloads_window(ctx: &egui::Context) {
         let retained = d.retained_bytes();
         let title = tr("Render Downloads");
         egui::Window::new(title).id(egui::Id::unique("render_downloads")).show(ctx, |ui| {
-            ui.label(tr_args("Download each part before leaving this page. Pending files use {}.", &[&mib(retained)]));
+            ui.caption(tr_args("Download each part before leaving this page. Pending files use {}.", &[&mib(retained)]));
             egui::ScrollArea::vertical().vertical_scroll_bar_label(title).max_height(280.0).show(ui, |ui| {
                 for batch in d.batches() {
-                    ui.separator();
+                    ui.rule();
                     ui.push_id(batch.id, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(tr_args("Render {} · {}", &[&batch.id, &batch.stem]));
-                            if ui.button(tr("Dismiss")).on_hover_text(tr("Forget this render’s remaining parts")).clicked() {
+                            ui.caption(egui::RichText::new(tr_args("Render {} · {}", &[&batch.id, &batch.stem])).strong());
+                            if ui.action(tr("Dismiss")).on_hover_text(tr("Forget this render’s remaining parts")).clicked() {
                                 act = Some(Act::Dismiss(batch.id));
                             }
                         });
@@ -883,26 +884,26 @@ pub fn downloads_window(ctx: &egui::Context) {
                             ui.horizontal_wrapped(|ui| {
                                 match &part.state {
                                     PartState::Delivered => {
-                                        ui.label(tr_args("Sent to browser · {}", &[&part.name]));
+                                        ui.caption(tr_args("Sent to browser · {}", &[&part.name]));
                                     }
                                     state => {
                                         let label = match state {
                                             PartState::Offered | PartState::Failed(_) => tr_args("Retry {}", &[&part.name]),
                                             _ => tr_args("Download {}", &[&part.name]),
                                         };
-                                        if ui.button(label).clicked() {
+                                        if ui.action(label).clicked() {
                                             act = Some(Act::Deliver(batch.id, k));
                                         }
                                     }
                                 }
                                 if part.files == 1 {
-                                    ui.label(mib(part.bytes));
+                                    ui.caption(mib(part.bytes));
                                 } else {
-                                    ui.label(tr_args("{} files · {}", &[&part.files, &mib(part.bytes)]));
+                                    ui.caption(tr_args("{} files · {}", &[&part.files, &mib(part.bytes)]));
                                 }
                             });
                             if let PartState::Failed(reason) = &part.state {
-                                ui.label(tr_args("Download failed. {}", &[reason]));
+                                ui.caption(tr_args("Download failed. {}", &[reason]));
                             }
                         }
                     });

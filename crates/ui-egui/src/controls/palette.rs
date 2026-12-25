@@ -28,6 +28,8 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
             (C::SurfaceControl, t.field_bg),
             (C::SurfaceSunken, t.field_bg),
             (C::TextNormal, t.text),
+            (C::TextMuted, t.text_dim),
+            (C::TextFaint, t.text_faint),
             (C::TextOnSelected, t.text),
             (C::LineFocus, t.focus),
             (C::LineControlEdge, t.field_border),

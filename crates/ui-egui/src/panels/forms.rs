@@ -1047,13 +1047,12 @@ fn string_list(
         for (i, item) in items.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 let id = *item.editor.get_or_insert_with(|| {
-                    // Reuse IDs between dialogs, but never their previous text edit state.
-                    let id = egui::Id::unique(("form-string-list", key, *next_editor));
+                    // Keep the editor with the item across reorders, but start fresh when the dialog reopens.
+                    let id = egui::Id::unique(("form-string-list", key, *next_editor, ui.ctx().cumulative_pass_nr()));
                     *next_editor = next_editor.saturating_add(1);
-                    ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
                     id
                 });
-                let edit = ui.add(egui::TextEdit::multiline(&mut item.text).id(id).desired_rows(1).desired_width(160.0).hint_text(tr("Item name")));
+                let edit = ui.add(crate::controls::Input::new(&mut item.text).id(id).multiline(1).desired_width(160.0).hint_text(tr("Item name")));
                 regs.push((format!("{prefix}.{i}"), edit.rect, item.text.clone()));
                 let row = i + 1;
                 crate::a11y::name(&edit, &tr_args("Item {}", &[&row]));
@@ -1076,9 +1075,7 @@ fn string_list(
             });
         }
         if let Some(i) = remove {
-            if let Some(id) = items.remove(i).editor {
-                ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
-            }
+            items.remove(i);
         } else if let Some((from, to)) = swap {
             items.swap(from, to);
         }
@@ -1093,7 +1090,13 @@ fn string_list(
 }
 
 /// The label and control rows of a form: the part of [`show_form`] that scrolls.
-fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, focused: &mut bool) {
+#[derive(Default)]
+struct FormKeys {
+    focused: bool,
+    accept: bool,
+    cancel: bool,
+}
+fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, keys: &mut FormKeys) {
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
         // A field that does not show gets no row at all: no label, no control, no automation id,
         // and no place in the keyboard order.
@@ -1107,20 +1110,17 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
                     let dec = if *speed < 0.01 { 5 } else { 3 };
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(value).speed(*speed).max_decimals(dec)));
-                    // The first field takes the keyboard when the form opens. (A number edits
-                    // as text once focused; the selection is clamped to what it shows.)
-                    if !std::mem::replace(focused, true) {
-                        crate::widgets::focus_on_open(ui.ctx(), &r, &" ".repeat(64));
-                    }
+                    let (r, submitted, escaped) =
+                        crate::controls::Number::new(value).step(*speed).precision(dec).render(ui, !std::mem::replace(&mut keys.focused, true));
+                    keys.accept |= submitted;
+                    keys.cancel |= escaped;
                     r.rect
                 }
                 FieldKind::Text(s) => {
-                    let r = ui.add(egui::TextEdit::singleline(s).desired_width(220.0));
-                    if !std::mem::replace(focused, true) {
-                        crate::widgets::focus_on_open(ui.ctx(), &r, s);
-                    }
-                    r.rect
+                    let edit = crate::controls::Input::new(s).desired_width(220.).render(ui, !std::mem::replace(&mut keys.focused, true));
+                    keys.accept |= edit.submitted;
+                    keys.cancel |= edit.escaped;
+                    edit.response.rect
                 }
                 FieldKind::StringList { items, next_editor } => string_list(ui, &fl.key, items, next_editor, regs),
                 FieldKind::Path { value, .. } => {
@@ -1198,7 +1198,8 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let previewing = f.preview.is_some();
     let place = if previewing { super::live_preview::PLACE } else { super::dialogs::Placement::default() };
     let mut preview_on = f.preview.as_ref().is_some_and(|p| p.on);
-    let (mut ok, mut close) = (false, false);
+    let (mut ok, mut close) =
+        (false, !crate::widgets::any_menu_open(ctx) && !crate::color_picker::open_recently(ctx) && craft_ui::runtime::keys::escape_mods(ctx).is_some());
     let mut valid = true;
     // Rows are 30 px; a note wraps at about 40 characters a line, so OK and Cancel stay in view.
     let rows: f32 = f
@@ -1214,14 +1215,14 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 } + if f.check.is_some() { 24.0 } else { 0.0 };
     let mut regs: Vec<(String, egui::Rect, String)> = vec![];
     let mut browse: Option<usize> = None;
-    let mut focused = false;
+    let mut keys = FormKeys::default();
     // Wide enough for a label column and a 240 px popup. Only the fields scroll, and only
     // vertically: OK and Cancel sit under the scroll area, so they are always in view (#978).
     super::dialogs::modal_fit_placed(ctx, &f.title.clone(), vec2(480.0, h), t, place, |ui, _| {
         let footer = 14.0 + ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
         let max_height = (super::dialogs::modal_space(ctx).y - 84.0 - footer).max(40.0);
         egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
-            form_grid(ui, &mut f, &mut regs, &mut browse, &mut focused);
+            form_grid(ui, &mut f, &mut regs, &mut browse, &mut keys);
         });
         if previewing {
             super::live_preview::checkbox(ui, &mut app.auto, &mut preview_on, "form.preview");
@@ -1279,6 +1280,8 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             None => app.ui.status = "no file dialog available: type the path".into(),
         }
     }
+    ok |= keys.accept;
+    close |= keys.cancel;
     let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     if browse.is_some() {
         // A picked path changed the fields after the dialog was drawn; draw the new check next frame.

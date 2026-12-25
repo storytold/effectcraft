@@ -958,18 +958,14 @@ fn cell_edit(
     let ctx = ui.ctx().clone();
     let Some((eid, ef, mut buf)) = editing.clone().filter(|(e, f, _)| *e == id && f == field) else { return false };
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
-    // The field keeps Tab (egui would move the keyboard to the next widget, where Enter no
-    // longer renames, #881): Tab commits like Enter and gives the keyboard back to the panel.
-    let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
-    let resp = child.add(egui::TextEdit::singleline(&mut buf).desired_width(cell.width()).font(Tokens::ui(12.0)).event_filter(filter));
+    let edit = crate::controls::Input::new(&mut buf).desired_width(cell.width()).render(&mut child, true);
     app.auto.add(&format!("project.item.{}.{field}Edit", id), cell, field);
-    let tab = resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Tab));
-    if tab {
-        resp.surrender_focus();
-    }
-    if resp.lost_focus() || tab {
+    if edit.finished {
+        if edit.tab.is_some() {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
         ctx.data_mut(|d| d.remove::<Editing>(edit_id()));
-        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !edit.escaped {
             let (cmd, params) = if ef == "name" {
                 ("project.rename", json!({"item": eid, "name": buf}))
             } else {
@@ -978,7 +974,6 @@ fn cell_edit(
             actions.push((cmd.into(), params));
         }
     } else {
-        widgets::keep_focus(&ctx, &resp, &buf);
         ctx.data_mut(|d| d.insert_temp::<Editing>(edit_id(), (eid, ef, buf)));
     }
     true

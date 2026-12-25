@@ -858,16 +858,7 @@ pub(crate) fn bottom_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect,
 /// The exposure drag field (stops) at `er`; a change runs `view.exposure`.
 fn exposure_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, er: Rect, stops: f64) {
     let mut ev = stops;
-    let resp = ui.put(
-        er,
-        crate::widgets::drag_value(
-            egui::DragValue::new(&mut ev)
-                .speed(0.05)
-                .range(-40.0..=40.0)
-                .fixed_decimals(1)
-                .custom_formatter(|v, _| if v == 0.0 { "0.0".into() } else { format!("{v:+.1}") }),
-        ),
-    );
+    let resp = ui.put(er, crate::controls::Number::new(&mut ev).step(0.05).range(-40.0..=40.0).precision(1).signed());
     let resp = resp.on_hover_text(crate::i18n::tr("Adjust Exposure (stops)"));
     app.auto.add_response("viewer.exposure", &resp, "Adjust Exposure");
     if resp.changed() {
