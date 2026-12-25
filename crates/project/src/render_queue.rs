@@ -345,7 +345,7 @@ pub struct RenderSettings {
     pub pulldown: Pulldown,
     /// For a split render only, the original span start and the number of output frames
     /// preceding this segment. The film grid and cadence both start at the original span.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pulldown_origin: Option<(Tick, u64)>,
     /// Effects: Current Settings / All On / All Off.
     pub effects: EffectsMode,
@@ -1744,7 +1744,9 @@ pub fn payload_bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64, with
         },
         OutputFormat::ProRes => {
             // Published ProRes target rates at 1080p29.97, scaled by frame size.
-            let rate = match om.prores_profile {
+            // The encoder promotes alpha modules to 4444; estimate that profile.
+            let profile = if om.channels == Channels::Rgba && !om.prores_profile.is_4444() { P4444 } else { om.prores_profile };
+            let rate = match profile {
                 Proxy => 45.0,
                 Lt => 102.0,
                 Standard => 147.0,
