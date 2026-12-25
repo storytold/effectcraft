@@ -395,8 +395,8 @@ fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
         ])
     });
     // A rejected handle must not leave the earlier handles changed.
-    let mut invalid = frames[0].clone();
-    invalid[1]["side"] = json!("invalid");
+    let mut invalid = vec![frames[0][0].clone(); 4096];
+    invalid.last_mut().unwrap()["side"] = json!("invalid");
     assert!(s.execute("keys.setEase", json!({"updates": invalid})).is_err());
     assert!(s.project.same_content(&before));
 
@@ -412,7 +412,7 @@ fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
 
     for updates in frames {
         let revision = s.revision;
-        s.execute("keys.setEase", json!({"updates": updates, "merge": "drag"})).unwrap();
+        s.execute_checked("keys.setEase", json!({"updates": updates, "merge": "drag"})).unwrap();
         assert_eq!(s.revision, revision + 1);
     }
     let k = &prop(&s, l, path).keys[1];

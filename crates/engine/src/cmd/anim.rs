@@ -631,7 +631,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Keyframe Ease",
             [],
             None,
-            "{layer?, path|prop, time (layer s), side: in|out, dim?, speed?, influence? %, merge?} or {updates: [same fields without merge], merge?}",
+            "{layer?, path|prop, time? (layer s), side?: in|out, dim?, speed?, influence? %, updates?: [object], merge?} \
+             Supply path or prop, time and side for one handle, or a non-empty updates array of such handles. Merge applies to the whole edit.",
             has_comp,
             set_ease
         ),
