@@ -3,7 +3,7 @@
 //! expressions and masks (pen tool). Every command is checked with undo/redo.
 
 use effectcraft_keyframe::{Interp, Value as KV};
-use effectcraft_project::Property;
+use effectcraft_project::{LayerId, Property};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -1468,6 +1468,23 @@ fn time_remap_enable_freeze_and_disable() {
     // Solids can't be remapped.
     let r = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
     assert!(s.execute("layer.enableTimeRemap", json!({"layers": [r["layer"]]})).is_err());
+}
+
+#[test]
+fn disabling_time_remap_leaves_the_layer_ready_for_delete() {
+    let (mut s, l) = precomp_setup();
+    s.execute("layer.enableTimeRemap", json!({})).unwrap();
+    let uid = prop(&s, l, "timeRemap").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.0}], "selectProperties": true})).unwrap();
+    assert_eq!(s.state.selected_props, [(LayerId(l), uid)]);
+    assert!(!s.state.selected_keys.is_empty());
+
+    s.execute("layer.enableTimeRemap", json!({})).unwrap();
+    assert_eq!(s.state.selected_layers, [LayerId(l)]);
+    assert!(s.state.selected_props.is_empty(), "the removed property is still selected");
+    assert!(s.state.selected_keys.is_empty(), "keys of the removed property are still selected");
+    s.execute("edit.clear", json!({})).unwrap();
+    assert!(s.active_comp().unwrap().layer(LayerId(l)).is_none());
 }
 
 /// Edit ▸ Clear with Time Remap selected (clicking its name selects all its keys) turns time
