@@ -22,9 +22,12 @@ pub fn round_pos(v: f32) -> f32 {
     if v - t >= 0.5 { t + 1.0 } else { t }
 }
 
-/// Two full, even-width RGBA8 rows. Accumulate each chroma cell in raster
-/// order: regrouping the sums can change which way a half-step rounds.
-fn row_pair<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
+/// Convert two full, even-width RGBA8 rows to limited-range BT.709.
+/// Supply two rows of Y and one half-width row each of U and V.
+/// `quantize` takes a code in 8-bit units before rounding and scaling.
+/// Accumulate each chroma cell in raster order. Regrouping the sums
+/// can change which way a half-step rounds.
+pub fn yuv420_row_pair<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
     let (top, bottom) = rgba.split_at(rgba.len() / 2);
     let (yt, yb) = y.split_at_mut(y.len() / 2);
     let src = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
@@ -55,7 +58,7 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
         if w.is_multiple_of(2) && h.is_multiple_of(2) {
             // Limited-range codes are in [16, 240], so adding half and truncating
             // rounds exactly as round_pos without needing the safety clamp.
-            row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| (x + 0.5) as u8);
+            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| (x + 0.5) as u8);
             return;
         }
         let mut acc = vec![(0f32, 0f32, 0f32); cw];
