@@ -59,6 +59,8 @@ impl Env {
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
+            vector_failure: None,
+            proxy: Default::default(),
         }
     }
 }

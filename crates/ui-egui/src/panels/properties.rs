@@ -80,6 +80,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
+        proxy: Default::default(),
     };
     let scroll = widgets::PanelScroll::begin(ui, egui::Id::unique("props-scroll"), rect);
     let rect = scroll.content;

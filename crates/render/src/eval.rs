@@ -56,12 +56,32 @@ pub struct EvalCtx<'a> {
     /// Where the source files of what expressions render (`sampleImage`) are noted: the
     /// renderer's [`Renderer::reads`](crate::Renderer::reads) while rendering.
     pub reads: Option<&'a crate::reads::ReadLog>,
+    /// Where a strict render notes a picture it could not read: the renderer's
+    /// [`Renderer::vector_failure`](crate::Renderer::vector_failure) while rendering, so that a
+    /// movie only an expression reads (`sampleImage`) fails it as one that is drawn does.
+    pub vector_failure: Option<&'a crate::StrictFailure>,
+    /// Which proxies an expression samples (`sampleImage`): those that the renderer draws
+    /// ([`RenderOpts::proxy`](crate::RenderOpts::proxy)).
+    pub proxy: effectcraft_project::render_queue::ProxyUse,
 }
 
 impl<'a> EvalCtx<'a> {
-    /// A context for `comp` at `time` with no expressions, footage, overrides or read log.
+    /// A context for `comp` at `time` with no expressions, footage, overrides, read log or place
+    /// to note a failure, in which each item's own switch chooses its proxy.
     pub fn new(project: &'a Project, comp_id: ItemId, comp: &'a Comp, time: Tick) -> EvalCtx<'a> {
-        EvalCtx { project, comp_id, comp, time, expr: None, footage: None, property_overrides: &[], media_overrides: &[], reads: None }
+        EvalCtx {
+            project,
+            comp_id,
+            comp,
+            time,
+            expr: None,
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+            vector_failure: None,
+            proxy: Default::default(),
+        }
     }
     pub fn at(&self, time: Tick) -> EvalCtx<'a> {
         EvalCtx { time, ..*self }

@@ -4,7 +4,8 @@
 //   node apps/effectcraft-web/tests/workers.mjs
 //
 // - A reused worker is sent a file again when it was replaced, even by one of the same size
-//   (#218), and not when it is unchanged.
+//   (#218), and not when it is unchanged. A worker that holds a file the page no longer has is not
+//   reused for a job that names it.
 // - A worker whose start fails fails its job and is terminated, instead of the job waiting for
 //   "ready" forever (#216): host.js on the worker's error, worker.js re-raising the failed start.
 // - A `new Worker` that throws (a sandboxed iframe's opaque origin, #1586) fails the job, and a
@@ -130,6 +131,16 @@ assert.equal(dead.index, frameCall, "the dead worker keeps its index");
 assert.match(dead.error, /SecurityError/);
 host.frameWorkerPost(frameCall, { type: "frame" }); // no worker behind it: ignored
 globalThis.Worker = RealWorker;
+
+// A file that is gone from the page: a worker that never had it is reused, and one that did is not.
+const first = workers.length;
+assert.equal((await run(20, [["/gone.mov", new Uint8Array([3]), 1]])).kind, "reply");
+assert.equal((await run(21, [["/never.mov", null, null], ["/gone.mov", new Uint8Array([3]), 1]])).kind, "reply");
+assert.equal(workers.length, first + 1);
+assert.equal((await run(22, [["/gone.mov", null, null]])).kind, "reply");
+assert.equal(workers.length, first + 2);
+assert.ok(workers[first].terminated);
+assert.deepEqual([sent(workers[first]), sent(workers[first + 1])], [[3], []]);
 
 // #216, worker side: a rejected start is re-raised where the page's `onerror` sees it.
 const dir = mkdtempSync(join(tmpdir(), "ec-worker-"));

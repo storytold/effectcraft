@@ -344,6 +344,8 @@ fn value(s: &effectcraft_engine::Session, l: u64, path: &str) -> effectcraft_eng
         property_overrides: &[],
         media_overrides: &[],
         reads: None,
+        vector_failure: None,
+        proxy: Default::default(),
     };
     ctx.value(layer, layer.props.prop(path).unwrap())
 }
@@ -604,6 +606,8 @@ fn stereo_rig_expressions_follow_the_master_camera() {
             property_overrides: &[],
             media_overrides: &[],
             reads: None,
+            vector_failure: None,
+            proxy: Default::default(),
         };
         ctx.value(layer, layer.props.prop(path).unwrap()).as_vec3()
     };

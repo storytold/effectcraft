@@ -348,13 +348,19 @@ function spawn(base) {
 }
 
 /// Run a job in a worker. `files`: [[path, Uint8Array, version]] the job reads (`version`
-/// changes with every write of the file); `onMessage(type, json,
+/// changes with every write of the file; no bytes: the page no longer has it); `onMessage(type, json,
 /// path, bytes)` receives "reply" (json), "file" (path, bytes: a rendered file to download),
 /// "store" (path, bytes: a file to keep in browser storage) and "error" (json = message).
 export function workerRun(id, json, files, base, onMessage) {
   let w;
   try {
-    w = idle.pop() ?? spawn(base);
+    w = idle.pop();
+    // The job would read the copy this worker keeps of a file that is gone from the page.
+    if (w && files.some(([path, bytes]) => !bytes && w.files.has(path))) {
+      w.worker.terminate();
+      w = null;
+    }
+    w ??= spawn(base);
   } catch (e) {
     // `new Worker` throws at once when the page's origin is opaque (a sandboxed iframe): the job
     // fails like one whose worker didn't start.
@@ -400,8 +406,8 @@ export function workerRun(id, json, files, base, onMessage) {
       w.worker.terminate();
     };
     for (const [path, bytes, version] of files) {
-      const tag = version ?? bytes.length;
-      if (w.files.get(path) === tag) continue;
+      const tag = version ?? bytes?.length;
+      if (!bytes || w.files.get(path) === tag) continue;
       w.files.set(path, tag);
       w.worker.postMessage({ type: "file", path, bytes });
     }

@@ -237,7 +237,9 @@ impl Params {
 /// `{pre}#{i}/`, its properties `{pre}#{i}/{match}`, and metadata keys `@match`, `@name`
 /// (`Value::Str`), `@enabled` (`Value::Bool`) and `@uid` (`Value::Scalar`). Nested properties
 /// are also keyed by their match path (`group/sub/param`, the first group with each match id),
-/// which is how effects with twirl-down groups declare and read them.
+/// which is how effects with twirl-down groups declare and read them. In a stroke, mesh or pin that is
+/// off, which effects skip, properties keep their stored value: a movie that only their expressions
+/// sample is not needed.
 pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -> Params {
     let helper = match &g.kind {
         GroupKind::Effect { effect }
@@ -272,6 +274,8 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
                     out.insert(format!("{sp}@name"), Value::Str(sg.name.clone()));
                     out.insert(format!("{sp}@enabled"), Value::Bool(sg.enabled));
                     out.insert(format!("{sp}@uid"), Value::Scalar(sg.uid as f64));
+                    let skipped = !sg.enabled && matches!(sg.kind, GroupKind::Indexed);
+                    let eval: &mut dyn FnMut(&Property) -> Value = if skipped { &mut |p| p.value.clone() } else { &mut *eval };
                     walk(sg, &sp, &format!("{mpre}{}/", sg.match_id), eval, out, None);
                 }
             }

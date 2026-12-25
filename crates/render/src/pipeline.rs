@@ -751,7 +751,8 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// The evaluation context of `comp` at `t`, carrying this renderer's expressions, footage and read log.
+    /// The evaluation context of `comp` at `t`, carrying this renderer's expressions, footage,
+    /// read log, place to note a failure and choice of proxies.
     pub(crate) fn ctx(&self, comp_id: ItemId, comp: &'a Comp, t: Tick) -> EvalCtx<'a> {
         EvalCtx {
             project: self.project,
@@ -763,6 +764,8 @@ impl<'a> Renderer<'a> {
             property_overrides: &[],
             media_overrides: &[],
             reads: self.reads,
+            vector_failure: self.vector_failure,
+            proxy: self.opts.proxy,
         }
     }
 
@@ -1237,7 +1240,7 @@ impl<'a> Renderer<'a> {
                         && let Some(failure) = self.vector_failure
                         && !self.footage.called_off()
                     {
-                        failure.get_or_init(|| match self.proxy_for(item) {
+                        failure.note(|| match self.proxy_for(item) {
                             Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
                             None => format!("Could not draw or decode {}", f.path),
                         });
@@ -1286,7 +1289,7 @@ impl<'a> Renderer<'a> {
         if !f.has_video || self.footage.called_off() || (f.kind != FootageKind::Video && !crate::is_vector_footage(f)) {
             return;
         }
-        failure.get_or_init(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
+        failure.note(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
             Some(why) => format!("Could not decode {}: {why}", f.path),
             None => format!("Could not decode {}", f.path),
         });

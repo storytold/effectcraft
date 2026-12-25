@@ -353,6 +353,8 @@ impl<'a> Resolver<'a> {
             property_overrides: if same_comp { self.ctx.property_overrides } else { &[] },
             media_overrides: if same_comp { self.ctx.media_overrides } else { &[] },
             reads: self.ctx.reads,
+            vector_failure: self.ctx.vector_failure,
+            proxy: self.ctx.proxy,
         })
     }
     fn prop(&self, c: u64, l: u64, path: &str) -> Option<(&'a Layer, &'a Property)> {
@@ -621,7 +623,8 @@ impl<'a> Resolver<'a> {
             Req::Sample { comp, layer, x, y, rx, ry, post, t } => {
                 let l = self.layer(*comp, *layer)?;
                 let f = |b: &Secs| f64::from_bits(*b);
-                Resp::nums(crate::sample::sample_image(self.ctx, ItemId(*comp), l, [f(x), f(y)], [f(rx), f(ry)], *post, f(t))?.map(|v| v as f64))
+                let ctx = self.ctx_at(*comp, f(t))?;
+                Resp::nums(crate::sample::sample_image(ctx, l, [f(x), f(y)], [f(rx), f(ry)], *post)?.map(|v| v as f64))
             }
             Req::Markers { comp, layer } => {
                 let marks: Vec<(f64, &effectcraft_project::Marker)> = match layer {

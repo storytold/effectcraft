@@ -26,6 +26,7 @@ use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
 use effectcraft_project::{FootageKind, ItemKind, Layer, LayerSource, Node, PropGroup};
 
+use crate::StrictFailure;
 use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_disk_key};
 use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
@@ -803,6 +804,15 @@ pub fn layer_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bo
     key_with(ctx, layer, scale, draft, blur, false)
 }
 
+/// A [`layer_key`] only to compare a layer's content at two times: there also when an expression
+/// samples a picture that a strict render can't read.
+pub(crate) fn content_state(ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+    if layer.switches.adjustment || history_unkeyable(layer, None) {
+        return None;
+    }
+    noted_apart(ctx, |ctx| key_of(ctx, layer, 1.0, false, false, false, EffectScope::All)).0
+}
+
 /// Cache key for a layer's *input* at the context time: source → masks → its first `effects`
 /// effects (see `Renderer::layer_input`). Unlike [`layer_key`], footage layers are cached here
 /// (keyed by item and source time), since Time effects read many neighbouring frames.
@@ -913,9 +923,30 @@ fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, f
     key_any(ctx, layer, scale, draft, blur, footage, EffectScope::All)
 }
 
+/// `key` worked out from the values at `ctx`; none if an expression among them samples a picture
+/// that a strict render can't read. That alone is no reason for the render to fail: a key also
+/// takes in values that nothing draws with (an effect that is off). Without a key the layer is
+/// drawn, which fails the render if it needs the picture.
+fn unless_unread(ctx: &EvalCtx, key: impl FnOnce(&EvalCtx) -> Option<u64>) -> Option<u64> {
+    let (key, unread) = noted_apart(ctx, key);
+    key.filter(|_| !unread)
+}
+
+/// What `values` gives, and whether an expression in it samples a picture that a strict render can't
+/// read, which doesn't fail the render.
+fn noted_apart<T>(ctx: &EvalCtx, values: impl FnOnce(&EvalCtx) -> T) -> (T, bool) {
+    let failure = ctx.vector_failure.map(StrictFailure::apart);
+    let out = values(&EvalCtx { vector_failure: failure.as_ref(), ..*ctx });
+    (out, failure.is_some_and(|failure| failure.get().is_some()))
+}
+
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
 /// the effect stack reaches into the key (see [`EffectScope`]).
 fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
+    unless_unread(ctx, |ctx| key_of(ctx, layer, scale, draft, blur, footage, effects))
+}
+
+fn key_of(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
     let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
     ctx.comp.frame_rate.as_f64().to_bits().hash(&mut h);
     ctx.comp.enable_frame_blending.hash(&mut h);
@@ -1086,14 +1117,16 @@ fn reads_comp_scene(layer: &Layer) -> bool {
 /// the outside of a Stroke is in the body or a pass + the Layer Styles group: structure, eye
 /// switches, values, keyframes, expressions and their values at the context time — Global Light
 /// included, as every layer mirrors it in its Blending Options).
-pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
-    let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
-    layer.blend_mode.hash(&mut h);
-    if let Some(g) = layer.layer_styles() {
-        hash_debug(&mut h, g);
-        hash_values(&mut h, ctx, layer, g);
-    }
-    h.finish()
+pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> Option<u64> {
+    unless_unread(ctx, |ctx| {
+        let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
+        layer.blend_mode.hash(&mut h);
+        if let Some(g) = layer.layer_styles() {
+            hash_debug(&mut h, g);
+            hash_values(&mut h, ctx, layer, g);
+        }
+        Some(h.finish())
+    })
 }
 
 /// A sub-key of `key` (styled layer passes, flattened buffer).
