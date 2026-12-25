@@ -1000,8 +1000,60 @@ fn file_covers(f: &Face, c: char) -> bool {
         return f.has_char(c);
     }
     let FaceData::File(p) = &f.info.data else { return f.has_char(c) };
+    let key = (std::path::PathBuf::from(p), f.info.index);
+    let known = file_ranges().read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
+    if let Some(ranges) = &known
+        && !ranges_contain(ranges, c)
+    {
+        return false;
+    }
+    // A file is read once to learn which characters its cmap maps (a miss costs nothing after
+    // that), and once more for a character it maps, to see that the glyph draws.
     let Ok(data) = std::fs::read(p) else { return false };
-    FontRef::from_index(&data, f.info.index).ok().is_some_and(|font| covers(&font, c))
+    let Ok(font) = FontRef::from_index(&data, f.info.index) else { return false };
+    if known.is_none() {
+        let ranges = Arc::new(cmap_ranges(&font));
+        let mut cache = file_ranges().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() < MAX_COVERAGE_FILES {
+            cache.insert(key, ranges.clone());
+        }
+        if !ranges_contain(&ranges, c) {
+            return false;
+        }
+    }
+    covers(&font, c)
+}
+
+/// Most files whose character ranges are remembered (an inventory is a few thousand at most).
+const MAX_COVERAGE_FILES: usize = 16_384;
+
+type FileRanges = RwLock<std::collections::HashMap<(std::path::PathBuf, u32), Arc<Vec<(u32, u32)>>>>;
+
+/// The characters each unloaded font file's cmap maps, as sorted inclusive ranges: the last-resort
+/// search for each new block of characters would otherwise read every installed file again.
+fn file_ranges() -> &'static FileRanges {
+    static RANGES: OnceLock<FileRanges> = OnceLock::new();
+    RANGES.get_or_init(Default::default)
+}
+
+fn cmap_ranges(font: &FontRef) -> Vec<(u32, u32)> {
+    let mut points: Vec<u32> = font.charmap().mappings().filter(|(_, g)| g.to_u32() != 0).map(|(c, _)| c).collect();
+    points.sort_unstable();
+    points.dedup();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for c in points {
+        match out.last_mut() {
+            Some(last) if last.1 + 1 == c => last.1 = c,
+            _ => out.push((c, c)),
+        }
+    }
+    out
+}
+
+fn ranges_contain(ranges: &[(u32, u32)], c: char) -> bool {
+    let c = c as u32;
+    let i = ranges.partition_point(|r| r.1 < c);
+    ranges.get(i).is_some_and(|r| r.0 <= c)
 }
 
 /// Characters that legitimately draw nothing: whitespace and the default-ignorable code points
