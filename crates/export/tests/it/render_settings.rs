@@ -1115,3 +1115,14 @@ fn budgeted_render_log_refusal_on_a_successful_render_is_reported() {
     assert!(result.unwrap().log.is_some());
     assert_eq!(files.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn low_memory_limits_software_batches_before_the_first_cancel() {
+    let (p, cid) = project(FrameRate::FPS_25, |_, _| {});
+    let settings = custom(0., 0.4);
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let options = JobOptions { free_memory: Some(&|| Some(0)), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, "low_[#####].png", options, true);
+    assert_eq!(result.unwrap_err(), "cancelled");
+    assert_eq!(files.lock().unwrap().len(), 1, "only the first frame should have been admitted");
+}

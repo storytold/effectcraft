@@ -1,0 +1,116 @@
+//! Host memory for export batches. A GPU render cap alone doesn't limit the
+//! completed images waiting for conversion or the next batch beside the encoder.
+
+use std::sync::{Mutex, PoisonError};
+
+use effectcraft_project::Comp;
+use effectcraft_project::render_queue::{FieldRender, OutputFormat, OutputModule, RenderSettings};
+
+/// Reserve before spawning work. Never wait for another job: a progress
+/// callback or a nested Rayon task can run one.
+static RESERVED: Mutex<u128> = Mutex::new(0);
+
+/// Held through rendering and encoding, including overlapping batches.
+pub(crate) struct Window<'a> {
+    reserved: &'a Mutex<u128>,
+    bytes: u128,
+    pub frames: u64,
+}
+
+impl Drop for Window<'_> {
+    fn drop(&mut self) {
+        *self.reserved.lock().unwrap_or_else(PoisonError::into_inner) -= self.bytes;
+    }
+}
+
+fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64) -> Window<'_> {
+    let mut used = reserved.lock().unwrap_or_else(PoisonError::into_inner);
+    let room = u128::from(limit).saturating_sub(*used);
+    // One frame must make progress even if it alone exceeds the estimate.
+    // Charge that frame too until the job ends.
+    let frames = (room / u128::from(frame.max(1))).min(u128::from(requested)).max(1) as u64;
+    let bytes = u128::from(frames) * u128::from(frame);
+    *used += bytes;
+    Window { reserved, bytes, frames }
+}
+
+/// Estimate full-frame buffers, not the content-dependent cost of effects,
+/// decoders or codec internals. Allow for full float readback even on the
+/// packed H.264 path: any frame can fall back.
+fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) -> u64 {
+    let (w, h) = settings.output_size(comp);
+    let scale = settings.effective_scale(comp);
+    let (t, l, b, r) = output.crop.edges(w, h, scale);
+    let cropped = |side: u32, a: i32, b: i32| (i64::from(side) - i64::from(a) - i64::from(b)).max(1) as u64;
+    let crop = cropped(w, l, r).saturating_mul(cropped(h, t, b));
+    let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let size = output.frame_size(w, h, scale);
+    let resized = pixels(size);
+    let coded = pixels(output.format.coded_size(size.0, size.1));
+    // Source and destination (including pad before a downsize), or two
+    // fields and their woven result.
+    let source = pixels((w, h));
+    let surfaces = source.max(crop).max(resized).saturating_mul(2);
+    let surfaces = if settings.field_render == FieldRender::Off { surfaces } else { surfaces.max(source.saturating_mul(3)) };
+    // RGBA conversion, plus the previous batch and its pending packets in
+    // MP4/MOV. Use the larger footprint across codec rounding.
+    let overlap = matches!(output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::Uncompressed);
+    surfaces.saturating_mul(16).saturating_add(coded.max(resized).saturating_mul(if overlap { 12 } else { 4 }))
+}
+
+pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
+    let frame = frame_bytes(comp, job.settings, job.output);
+    let requested = crate::batch_size().min(total);
+    // A system query can start a subprocess. A single frame must run anyway.
+    let free = if requested > 1 { job.free_memory() } else { None };
+    // Free RAM already excludes resident caches. Leave half for their growth
+    // and unmeasured allocations. Respect a smaller session budget too.
+    let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
+    let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
+    let window = reserve(&RESERVED, limit, frame, requested);
+    if window.frames < requested {
+        log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {limit} shared bytes)", job.options.label, window.frames);
+    }
+    window
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effectcraft_time::{FrameRate, Tick};
+
+    #[test]
+    fn simultaneous_jobs_share_bytes_and_return_them_on_drop() {
+        let used = Mutex::new(0);
+        let first = reserve(&used, 100, 30, 2);
+        let second = reserve(&used, 100, 20, 8);
+        assert_eq!(first.bytes + second.bytes, 100);
+        let oversized = reserve(&used, 100, u64::MAX, 8);
+        assert_eq!(oversized.frames, 1);
+        drop(first);
+        assert_eq!(reserve(&used, 100, 20, 8).frames, 1);
+        drop(oversized);
+        assert_eq!(reserve(&used, 100, 20, 8).frames, 3);
+        drop(second);
+        assert_eq!(reserve(&used, 100, 20, 8).frames, 5);
+        assert_eq!(reserve(&used, 0, u64::MAX, 8).frames, 1);
+        assert_eq!(used.into_inner().unwrap(), 0);
+    }
+
+    #[test]
+    fn downsizing_does_not_hide_the_source_or_padded_canvas() {
+        let comp = Comp::new(1920, 1080, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let settings = RenderSettings::default();
+        let mut output = OutputModule::for_format(OutputFormat::PngSequence);
+        output.resize.enabled = true;
+        output.resize.width = 320;
+        output.resize.height = 180;
+        let down = frame_bytes(&comp, &settings, &output);
+        assert!(down >= 1920 * 1080 * 16);
+        let fields = RenderSettings { field_render: FieldRender::UpperFirst, ..settings.clone() };
+        assert!(frame_bytes(&comp, &fields, &output) > down);
+        output.crop.enabled = true;
+        output.crop.left = -1024;
+        assert!(frame_bytes(&comp, &settings, &output) > down);
+    }
+}

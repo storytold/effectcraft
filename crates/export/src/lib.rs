@@ -33,6 +33,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod admission;
 mod encode;
 pub mod exr_out;
 mod hevc_av1;
@@ -152,10 +153,8 @@ pub struct JobOptions<'a> {
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: 1 to 3, or `None` for Auto (from
     /// the device memory a frame measured, #3335). `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     pub gpu_frames: Option<usize>,
-    /// Reads the bytes of memory the system can hand out now (`None`: unknown), for Auto's CPU
-    /// frames in flight (#1615): read at most once per job, when a job renders on the CPU after
-    /// a GPU frame measured a frame's working memory. `None`: CPU frames are capped only by
-    /// `EFFECTCRAFT_CPU_INFLIGHT`.
+    /// Available system RAM in bytes. Sampled at most once for batch admission and
+    /// reused for CPU fallback. Unknown memory uses a conservative batch budget.
     pub free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// What each of the job's own two layer caches (one per compositor) may hold when it has no
     /// Render Queue run's caches (#3941): the session's budget for an export's caches. Both are
@@ -432,11 +431,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
-    let batch = batch_size();
+    let window = admission::admit(cx, comp, st.total);
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        let end = (i + batch).min(st.total);
+        let end = (i + window.frames).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
@@ -590,10 +589,10 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     let cs_per_frame = 100.0 * rate.den as f64 / rate.num as f64;
     let mut clock = 0.0f64;
     let mut emitted = 0u64;
-    let batch = batch_size();
+    let window = admission::admit(job, comp, st.total);
     let mut i = 0;
     while i < st.total {
-        let end = (i + batch).min(st.total);
+        let end = (i + window.frames).min(st.total);
         let frames: Vec<std::result::Result<PreparedFrame, craft_gif::write::Error>> = job
             .frames(comp, (i..end).collect(), |_, img| craft_gif::write::prepare_frame(w, h, job.pixels_with(&img, comp, job.output.channels, w, h, false), 10))
             .await;

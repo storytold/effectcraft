@@ -117,10 +117,9 @@ pub(crate) struct Choice {
     pub why: &'static str,
 }
 
-/// Caps CPU frames in flight (#1615): a whole number of frames, at least 1. Unset, CPU renders
-/// keep one frame per thread in flight as before. A heavy comp can need gigabytes of working
-/// memory per frame, so 16 threads at once can get the process OOM-killed; the headless CLI
-/// reads no `memory.*` preferences, so this is how a render there is held to fewer frames.
+/// Caps CPU frames in flight (#1615): a whole number of frames, at least 1. Within a batch,
+/// CPU renders can otherwise keep one frame per thread in flight. Heavy effects can need
+/// gigabytes per frame beyond the full-frame buffers estimated at batch admission.
 pub(crate) const CPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_CPU_INFLIGHT";
 
 /// CPU frames in flight from the `EFFECTCRAFT_CPU_INFLIGHT` value: `None` (no cap) when unset or
@@ -275,6 +274,7 @@ pub(crate) struct Cx<'a> {
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
+    free: std::sync::OnceLock<Option<u64>>,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -414,6 +414,7 @@ impl<'a> Cx<'a> {
             gpu_rendered: Default::default(),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
+            free: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -601,6 +602,10 @@ impl<'a> Cx<'a> {
     /// Whether frames render in passes (an accelerator with deferred readbacks).
     pub fn deferred(&self) -> bool {
         effectcraft_render::passes::is_deferred(self.job.accel)
+    }
+
+    pub(crate) fn free_memory(&self) -> Option<u64> {
+        *self.free.get_or_init(|| self.job.options.free_memory.and_then(|read| read()))
     }
 
     /// Output frames `ks`, each mapped by `f` (encoding): rendered in parallel batches, or one
@@ -831,7 +836,7 @@ impl<'a> Cx<'a> {
         // Read outside the lock: the allocator report walks every allocation, and reading the
         // system's memory can take a second (PowerShell on Windows).
         let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
-        let free = self.job.options.free_memory.and_then(|read| read());
+        let free = self.free_memory();
         let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
         let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot.get_or_insert_with(|| {
