@@ -18,9 +18,11 @@
 //! with the start at the out point (After Effects' layout) it is the exact mirror of the
 //! layer's span. Backwards on a reversed layer plays it forwards again.
 
+use std::collections::HashMap;
+
 use effectcraft_effects::Params;
 use effectcraft_effects::audio_fx;
-use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, Project};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, Project, Value, essential};
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
 
 use crate::{EvalCtx, ExprHost, FootageSource};
@@ -49,7 +51,7 @@ const MAX_PEAK_SECONDS: i64 = 24 * 3600;
 /// interleaved (L R L R …).
 pub fn mix_comp(project: &Project, footage: &dyn FootageSource, expr: Option<&dyn ExprHost>, comp: ItemId, start: Tick, frames: usize, rate: u32) -> Vec<f32> {
     let mut out = vec![0.0f32; frames * 2];
-    mix_into(&AudioSources { project, footage, expr, rate }, comp, start, &mut out, 0);
+    mix_into(&mut AudioSources { project, footage, expr, rate, silent: HashMap::new() }, comp, start, &mut out, 0);
     out
 }
 
@@ -148,27 +150,25 @@ fn sample_tick(i: i64, rate: u32) -> Tick {
     if t.to_units_floor(i64::from(rate)) < i { Tick(t.0.saturating_add(1)) } else { t }
 }
 
-struct MixEnv<'a> {
-    project: &'a Project,
-    footage: &'a dyn FootageSource,
-    expr: Option<&'a dyn ExprHost>,
+struct MixEnv<'a, 'p> {
+    sources: &'a mut AudioSources<'p>,
     comp_id: ItemId,
-    comp: &'a Comp,
+    comp: &'p Comp,
     rate: u32,
     depth: usize,
 }
 
-impl MixEnv<'_> {
+impl MixEnv<'_, '_> {
     fn ctx(&self, t: Tick) -> EvalCtx<'_> {
-        let mut ctx = EvalCtx::new(self.project, self.comp_id, self.comp, t);
-        ctx.expr = self.expr;
+        let mut ctx = EvalCtx::new(self.sources.project, self.comp_id, self.comp, t);
+        ctx.expr = self.sources.expr;
         ctx
     }
 
     /// The layer's own (pre-effect) audio for comp sample indices `i0 .. i0 + n`, silent
     /// outside its [in, out) span. Comp sample index `k` maps to `in + out − 1 − k` when
     /// `reversed` (the Backwards effect).
-    fn layer_raw(&self, l: &Layer, i0: i64, n: usize, reversed: bool) -> Vec<f32> {
+    fn layer_raw(&mut self, l: &Layer, i0: i64, n: usize, reversed: bool) -> Vec<f32> {
         let rate = self.rate;
         let mut out = vec![0.0f32; n * 2];
         let (in_i, out_i) = (units_ceil(l.in_point, rate), units_ceil(l.out_point, rate));
@@ -234,7 +234,7 @@ impl MixEnv<'_> {
     /// Sources deliver samples on their sample grid (from the sample at or before the time asked
     /// for), so a resampled run reads from that grid sample and starts `x` at `lt`'s exact
     /// position past it: a run then continues where the previous block or piece left off.
-    fn source_run(&self, l: &Layer, lt: Tick, m: usize, speed: f64) -> Option<Vec<f32>> {
+    fn source_run(&mut self, l: &Layer, lt: Tick, m: usize, speed: f64) -> Option<Vec<f32>> {
         let rate = self.rate;
         let same = (speed - 1.0).abs() < 1e-9;
         let s0 = lt.to_units_floor(i64::from(rate));
@@ -245,16 +245,18 @@ impl MixEnv<'_> {
         // Resampled, one more source sample than the run covers: the last sample blends with it.
         let src_n = ((frac + m as f64 * speed).ceil() as usize).saturating_add(usize::from(!same)).max(1);
         let buf = match &l.source {
-            LayerSource::Footage { item } => match self.project.item(*item).map(|i| &i.kind) {
-                Some(ItemKind::Footage(f)) if f.has_audio => self.footage.audio(*item, f, from, src_n, rate).unwrap_or_else(|| vec![0.0; src_n * 2]),
+            LayerSource::Footage { item } => match self.sources.project.item(*item).map(|i| &i.kind) {
+                Some(ItemKind::Footage(f)) if f.has_audio => self.sources.footage.audio(*item, f, from, src_n, rate).unwrap_or_else(|| vec![0.0; src_n * 2]),
                 _ => return None,
             },
             LayerSource::Comp { item } => {
-                if self.project.comp_contains(*item, self.comp_id) {
+                if self.sources.project.comp_contains(*item, self.comp_id) {
                     return None;
                 }
+                #[cfg(test)]
+                tests::CHILD_MIXES.set(tests::CHILD_MIXES.get() + 1);
                 let mut sub = vec![0.0f32; src_n * 2];
-                mix_into(&AudioSources { project: self.project, footage: self.footage, expr: self.expr, rate }, *item, from, &mut sub, self.depth + 1);
+                mix_into(self.sources, *item, from, &mut sub, self.depth + 1);
                 sub
             }
             _ => return None,
@@ -290,7 +292,7 @@ impl MixEnv<'_> {
 
     /// The layer's processed audio (effects applied, levels not) for comp sample indices
     /// `i0 .. i0 + n`.
-    fn layer_audio(&self, l: &Layer, i0: i64, n: usize) -> Vec<f32> {
+    fn layer_audio(&mut self, l: &Layer, i0: i64, n: usize) -> Vec<f32> {
         let t = sample_tick(i0, self.rate);
         let fx: Vec<(&str, &effectcraft_project::PropGroup, Params)> = audio_effect_groups(l).map(|(id, g)| (id, g, self.params(l, g, t))).collect();
         if fx.is_empty() {
@@ -364,15 +366,54 @@ struct AudioSources<'a> {
     footage: &'a dyn FootageSource,
     expr: Option<&'a dyn ExprHost>,
     rate: u32,
+    silent: HashMap<(ItemId, usize), bool>,
 }
 
-fn mix_into(sources: &AudioSources<'_>, comp_id: ItemId, start: Tick, out: &mut [f32], depth: usize) {
-    let AudioSources { project, footage, expr, rate } = *sources;
+impl AudioSources<'_> {
+    /// Prove silence at every sample time. Unlike discovery, mixing can read even missing
+    /// footage. Check each instance's effects and levels before reusing its source's result.
+    fn silent_layer(&mut self, l: &Layer, depth: usize) -> bool {
+        if l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
+            return false;
+        }
+        let item = match l.source {
+            LayerSource::Shape | LayerSource::Text => return true,
+            LayerSource::Solid { item } => return self.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_))),
+            LayerSource::Comp { item } => item,
+            _ => return false,
+        };
+        // An expression may report an error even on silence, and 0 * infinite gain is NaN.
+        let Some(levels) = l.props.sub("audio").and_then(|g| g.get("levels")) else { return false };
+        if levels.is_animated() || levels.has_expression() || levels.value != Value::Vec2([0.0; 2]) || l.props.sub(essential::GROUP).is_some() {
+            return false;
+        }
+        // Every edge consumes one level, so cycles and over-deep paths fail the proof.
+        // A shared child reached at a different depth has a different remaining budget.
+        let depth = depth + 1;
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        if let Some(&silent) = self.silent.get(&(item, depth)) {
+            return silent;
+        }
+        let silent = self
+            .project
+            .item(item)
+            .filter(|i| i.proxy.is_none())
+            .and_then(|i| i.as_comp())
+            .is_some_and(|c| c.layers.iter().filter(|l| l.switches.audio).all(|l| self.silent_layer(l, depth)));
+        self.silent.insert((item, depth), silent);
+        silent
+    }
+}
+
+fn mix_into(sources: &mut AudioSources<'_>, comp_id: ItemId, start: Tick, out: &mut [f32], depth: usize) {
+    let AudioSources { project, rate, .. } = *sources;
     let Some(comp) = project.comp(comp_id) else { return };
     if depth >= MAX_DEPTH || rate == 0 {
         return;
     }
-    let env = MixEnv { project, footage, expr, comp_id, comp, rate, depth };
+    let mut env = MixEnv { sources, comp_id, comp, rate, depth };
     let frames = out.len() / 2;
     let any_solo = comp.layers.iter().any(|l| l.switches.solo && audible(project, l));
     let s0 = start.to_units_floor(rate as i64);
@@ -386,6 +427,10 @@ fn mix_into(sources: &AudioSources<'_>, comp_id: ItemId, start: Tick, out: &mut 
         let a = (units_ceil(l.in_point, rate) - s0).clamp(0, frames as i64) as usize;
         let b = (units_ceil(l.out_point, rate) - s0).clamp(0, frames as i64) as usize;
         if a >= b {
+            continue;
+        }
+        // Even a silent precomp counts for solo above.
+        if matches!(l.source, LayerSource::Comp { .. }) && env.sources.silent_layer(l, depth) {
             continue;
         }
         let gains = env.level_gains(l, s0 + a as i64, b - a);
@@ -620,9 +665,38 @@ mod tests {
         p.add_item("C", effectcraft_color::Label::Red, None, ItemKind::Comp(c.into()))
     }
 
+    thread_local! {
+        pub(super) static CHILD_MIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn soundtrack_does_not_trigger_mixing_a_shared_silent_tree() {
+        let mut p = Project::default();
+        let base = Comp::new(8, 8, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+        let mut leaf = base.clone();
+        leaf.layers.push(build::layer(&mut p, &base, "Shape", LayerSource::Shape, (8, 8), None));
+        let mut child = p.add_item("Leaf", effectcraft_color::Label::Red, None, ItemKind::Comp(leaf.into()));
+        for _ in 0..4 {
+            child = nest(&mut p, &base, child, 3);
+        }
+        let root = nest(&mut p, &base, child, 1);
+        let f = Footage { kind: FootageKind::Audio, has_audio: true, ..Default::default() };
+        let item = p.add_item("Music", effectcraft_color::Label::Red, None, ItemKind::Footage(f));
+        let music = build::layer(&mut p, &base, "Music", LayerSource::Footage { item }, (0, 0), None);
+        p.comp_mut(root).unwrap().layers.push(music);
+
+        CHILD_MIXES.set(0);
+        let mixed = mix_comp(&p, &Tone, None, root, Tick::ZERO, 128, 48000);
+        assert!(mixed.iter().any(|&s| s != 0.0));
+        p.comp_mut(root).unwrap().layers.remove(0);
+        let direct = mix_comp(&p, &Tone, None, root, Tick::ZERO, 128, 48000);
+        assert!(mixed.iter().map(|s| s.to_bits()).eq(direct.iter().map(|s| s.to_bits())));
+        assert_eq!(CHILD_MIXES.get(), 0);
+    }
+
     #[test]
     fn silent_source_still_evaluates_nested_levels() {
-        use effectcraft_project::{Expression, Property, Value};
+        use effectcraft_project::{Expression, Property};
 
         struct Levels;
         impl ExprHost for Levels {
