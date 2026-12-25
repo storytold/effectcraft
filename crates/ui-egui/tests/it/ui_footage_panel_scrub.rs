@@ -49,6 +49,8 @@ struct State {
     /// Gated reads in progress now, and the most there ever were at once.
     in_flight: usize,
     max_in_flight: usize,
+    /// A frame whose read panics off the UI thread, as a decoder can on a damaged file.
+    panics_at: Option<i64>,
 }
 
 /// A source whose frames are a flat colour naming their index. Reads past time zero made off
@@ -86,6 +88,9 @@ impl Probe {
         }
         s.reads[n].done = true;
         self.changed.notify_all();
+        let panics = thread != self.ui && s.panics_at == Some(index_of(t));
+        drop(s);
+        assert!(!panics, "the decoder panics on frame {}", index_of(t));
         if called_off() {
             return None;
         }
@@ -339,4 +344,19 @@ fn scrubbing_footage_that_reads_to_the_end_keeps_one_read_in_flight() {
     p.until(|p| p.shown() == Some(last));
     let max = p.probe.state.lock().unwrap().max_in_flight;
     assert!(max <= 1, "{max} frame reads ran at once while scrubbing to frame {last}: reads that can't be called off piled up");
+}
+
+#[test]
+fn a_read_that_panics_does_not_stop_later_reads() {
+    let mut p = panel();
+    p.probe.open();
+    p.probe.state.lock().unwrap().panics_at = Some(20);
+    let at = p.at(20);
+    crate::support::click_at(&mut p.h, at);
+    assert_eq!(index_of(p.time()), 20, "the click didn't land on frame 20");
+    p.until(|p| p.probe.reads().iter().any(|r| index_of(r.t) == 20 && r.done));
+    let at = p.at(35);
+    crate::support::click_at(&mut p.h, at);
+    let next = index_of(p.time());
+    p.until(|p| p.shown() == Some(next));
 }
