@@ -358,6 +358,31 @@ fn path_operators_roundtrip() {
     compare_renders(&p, cid, &q, nc, 2.0 / 255.0);
 }
 
+/// A Repeater's `m` as lottie-web draws it: 1 keeps the original in front of its copies, 2 puts
+/// the last copy in front. Export writes the same number back (#4751).
+#[test]
+fn repeater_composite_draws_copies_in_the_lottie_order() {
+    let (mut p, cid) = setup();
+    // Two red squares with a green outline, 20 px apart.
+    let l = shape_layer(&mut p, cid, |ids| {
+        let r = build::shape_rect(ids, [40.0, 40.0], [0.0, 0.0], 0.0);
+        let (st, f) = (build::shape_stroke(ids, [0.0, 1.0, 0.0, 1.0], 8.0), build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]));
+        vec![r, st, f, build::shape_repeater(ids, 2.0, [20.0, 0.0])]
+    });
+    push(&mut p, cid, l);
+    let (_, _, _, mut doc) = roundtrip(&p, cid, &ExportOptions::default());
+    for (m, original_in_front) in [(1, true), (2, false)] {
+        doc["layers"][0]["shapes"][3]["m"] = json!(m);
+        let mut q = Project::default();
+        let nc = import(&mut q, doc.to_string().as_bytes(), "Imported", "", &mut |_| None).unwrap().comp;
+        // The original's right edge, inside the copy.
+        let px = render_frame(&q, nc, Tick::ZERO, 1.0).get(120, 60);
+        assert_eq!(px[1] > px[0], original_in_front, "m={m}: {px:?}");
+        let (_, _, _, again) = roundtrip(&q, nc, &ExportOptions::default());
+        assert_eq!(again["layers"][0]["shapes"][3]["m"], json!(m));
+    }
+}
+
 #[test]
 fn offset_paths_miter_uses_animatable_lottie_value() {
     let (mut p, cid) = setup();

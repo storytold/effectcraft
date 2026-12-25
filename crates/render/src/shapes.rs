@@ -520,9 +520,11 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     live.extend(base_live.iter().map(|s| map[s]));
                     copy_maps.push(map);
                 }
+                // The first draw is in front: Composite Below keeps the original there, each copy
+                // behind the one before it, and Above puts the last copy in front.
                 let above = ctx.e(layer, g, "composite") == 1;
                 let mut order: Vec<usize> = (0..n).collect();
-                if !above {
+                if above {
                     order.reverse();
                 }
                 for i in order {

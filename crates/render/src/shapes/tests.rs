@@ -215,6 +215,28 @@ fn stroke_composite_preserves_existing_repeater_copy_order() {
     assert_eq!(second, draw(1, true));
 }
 
+/// Repeater Composite: Below puts each copy behind the one before it, Above in front of it (#4751).
+#[test]
+fn repeater_composite_stacks_each_copy_below_or_above_the_one_before() {
+    // Three red squares with a green outline, 15 px apart: an outline shows inside a neighbouring
+    // copy only where its own copy is in front.
+    let outline_shows = |composite: u32, x: i64| {
+        let (p, cid) = shape_comp_sized(100, 100, |ids| {
+            let mut repeater = build::shape_repeater(ids, 3.0, [15.0, 0.0]);
+            set(&mut repeater, "composite", Value::Enum(composite));
+            vec![build::shape_rect(ids, [40.0, 40.0], [-15.0, 0.0], 0.0), build::shape_stroke(ids, GREEN, 6.0), build::shape_fill(ids, RED), repeater]
+        });
+        let px = frame(&p, cid).get(x, 50);
+        px[1] > px[0]
+    };
+    // The right edges of copies 1 and 2 lie inside the next copy, the left edges of copies 2 and 3
+    // inside the one before.
+    for (x, earlier_copy) in [(55, true), (70, true), (30, false), (45, false)] {
+        assert_eq!(outline_shows(0, x), earlier_copy, "Below, x={x}");
+        assert_eq!(outline_shows(1, x), !earlier_copy, "Above, x={x}");
+    }
+}
+
 #[test]
 fn stroke_composite_keeps_group_and_layer_transforms() {
     let draw = |above: bool, moved: bool| {
