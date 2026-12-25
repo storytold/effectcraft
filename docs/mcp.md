@@ -233,6 +233,21 @@ existing output is a symbolic link, is not a regular file, or has other hard lin
 that output as it was. Point the item's Output To at the real file, or remove the link. With
 `allowMissing: true` the output is written as before.
 
+## Checking a render before starting
+
+Call `renderQueue.preflight {}` to check the queued items without dispatching an
+export. The default requires readable footage. Use `{"allowMissing": true}` only
+if missing footage is acceptable, and pass the same policy to `renderQueue.render`.
+A dry run does not reserve paths, grant overwrite permission or test the encoder.
+Dispatch repeats the checks against the current project and files.
+
+`ready` is true when at least one output is planned and no item has a problem.
+`outputs` lists each runnable item's resolved path, one-based module and segment,
+frame count and, for sequences, `firstFrame`. The path keeps the frame pattern.
+`problems` lists refused items and their statuses. A collision between runnable
+outputs rejects the whole request. Other refusals can leave a partial plan.
+Poll `renderQueue.progress` to finish applying the previous job before checking again.
+
 ## Progress and cancellation
 
 Headless `command_run` / `execute_command` calls to `renderQueue.render` (unless `wait: false`)
@@ -240,7 +255,8 @@ run the existing background job while the MCP server keeps reading stdin. A
 `params._meta.progressToken` string or number opts into `notifications/progress`, at most ten
 per second, strictly increasing with a queue-item total. No token means no notifications.
 `ping`, inspection and other requests are served while rendering. Closing stdin lets the
-pending render finish and reply.
+pending render finish and reply unless a pause is pending or acknowledged. In that
+case the server stops the render because it can no longer receive a resume request.
 
 ### Requests during a render
 
@@ -267,3 +283,21 @@ output module's frame counts, percentage, frames per second and estimated second
 without fetching the full queue. Once the job finishes, the same command returns the latest item's
 status and time in `lastItem`. Use `renderQueue.stop` to stop it. Use a direct blocking command call
 for an MCP-cancellable render.
+
+For native background renders, `renderQueue.pause {}` requests a pause at the
+next output boundary or exporter progress callback. Poll `renderQueue.progress`
+for `stage`, `module` and `segment`. The stage changes from `Pausing` to `Paused`
+when the worker waits. A job can finish before reaching another checkpoint.
+`FramesComplete` means the exporter reported all frames. Publication can still fail.
+`renderQueue.resume {}` withdraws a pending pause or continues the same open
+export. Stop also wakes a paused worker. Remote workers and inline renders do
+not support pausing.
+
+`renderQueue.list` and render replies include `last_outputs` in dispatch order.
+Each entry describes one module segment. `NotRun` means the exporter did not
+start it. Check `state` for `Done`, `UserStopped` or a `Failed` message.
+Frame counts alone do not confirm publication. Saving a project preserves the
+recorded outcomes. Reopening a running or paused snapshot marks the interrupted
+work failed and keeps completed results. Use `renderQueue.setRender` with
+`{"item": 1, "render": true}` (substitute the queue id) to restart the entire
+item. A saved outcome never authorizes skipping an output.
