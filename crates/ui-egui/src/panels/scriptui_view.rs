@@ -54,6 +54,7 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
             let hr = Rect::from_min_size(pos2(x, r.min.y), vec2(tw, 22.0));
             let active = i == w.active_tab;
             let resp = ui.interact(hr, egui::Id::unique(("sui-tab", win, tab.id)), Sense::click());
+            scroll_to_focus(&resp);
             ui.painter().rect_filled(
                 hr,
                 3.0,
@@ -94,7 +95,12 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     let rect = rect_of(origin, w.bounds);
     register(app, win, w, rect);
     let id = egui::Id::unique(("sui", win, w.id));
-    let tip = |r: egui::Response| if w.help_tip.is_empty() { r } else { r.on_hover_text(&w.help_tip) };
+    // A control the keyboard moves to is scrolled into view (a docked panel taller than its dock
+    // scrolls), and shows its help tip on hover.
+    let tip = |r: egui::Response| {
+        scroll_to_focus(&r);
+        if w.help_tip.is_empty() { r } else { r.on_hover_text(&w.help_tip) }
+    };
     // onDraw: the script paints the control. Without drawOSControl() its paint replaces the
     // default look (buttons and toggles still respond to clicks); with it, it goes on top.
     let custom = w.handlers.iter().any(|h| h == "onDraw");
@@ -222,7 +228,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             let mut pick: Option<usize> = None;
             ui.add_enabled_ui(w.enabled, |ui| {
                 ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                    egui::ComboBox::from_id_salt(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
                         for (i, it) in w.items.iter().enumerate() {
                             if it == "-" {
                                 ui.separator();
@@ -231,6 +237,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                             }
                         }
                     });
+                    tip(r.response);
                 });
             });
             if let Some(i) = pick
@@ -241,19 +248,59 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         }
         WidgetKind::ListBox => {
             let mut pick: Option<usize> = None;
+            let mut focused: Option<Rect> = None;
+            // Where the list's content starts on screen this frame (its top less its offset).
+            let mut content_top = rect.min.y;
+            // The list's own scroll offset to apply this frame (set when an item gained focus).
+            let pending = id.with("scroll-to-focus");
+            let offset = ui.data_mut(|d| d.remove_temp::<f32>(pending));
             ui.painter().rect_filled(rect, 2.0, t.field_bg);
-            ui.add_enabled_ui(w.enabled, |ui| {
-                ui.scope_builder(UiBuilder::new().max_rect(rect.shrink(2.0)), |ui| {
-                    egui::ScrollArea::vertical().id_salt(id).max_height(rect.height() - 4.0).show(ui, |ui| {
-                        ui.set_width(rect.width() - 8.0);
-                        for (i, it) in w.items.iter().enumerate() {
-                            if ui.selectable_label(w.selection.contains(&i), it).clicked() {
-                                pick = Some(i);
-                            }
+            let out = ui
+                .add_enabled_ui(w.enabled, |ui| {
+                    ui.scope_builder(UiBuilder::new().max_rect(rect.shrink(2.0)), |ui| {
+                        let mut area = egui::ScrollArea::vertical().id_salt(id).max_height(rect.height() - 4.0);
+                        if let Some(y) = offset {
+                            area = area.vertical_scroll_offset(y);
                         }
-                    });
-                });
-            });
+                        area.show(ui, |ui| {
+                            content_top = ui.min_rect().min.y;
+                            ui.set_width(rect.width() - 8.0);
+                            for (i, it) in w.items.iter().enumerate() {
+                                let r = ui.selectable_label(w.selection.contains(&i), it);
+                                if r.gained_focus() {
+                                    focused = Some(r.rect);
+                                }
+                                if r.clicked() {
+                                    pick = Some(i);
+                                }
+                            }
+                        })
+                    })
+                    .inner
+                })
+                .inner;
+            // A focused item scrolls into view once: the list scrolls just enough to show it
+            // within the list's whole rect (next frame), and the dock scrolls to where the item
+            // then is. Scrolling to the item in the list's scroll area would also move it within
+            // the part of the list on screen, and the dock would move it a second time.
+            if let Some(r) = focused {
+                let view = out.inner_rect;
+                let now = view.min.y - content_top;
+                let top = r.min.y - content_top;
+                let to = if top < now {
+                    top
+                } else if top + r.height() > now + view.height() {
+                    top + r.height() - view.height()
+                } else {
+                    now
+                };
+                // Set even when unchanged: an offset given to the scroll area also stops any
+                // momentum the list still has, which would carry the item away again.
+                ui.data_mut(|d| d.insert_temp(pending, to));
+                ui.ctx().request_repaint();
+                let shown = Rect::from_min_size(pos2(r.min.x, view.min.y + top - to), r.size());
+                ui.scroll_to_rect(shown, None);
+            }
             if let Some(i) = pick {
                 acts.push(Act::Set(win, w.id, json!(i)));
             }
@@ -716,9 +763,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
         return;
     };
     // Docked panels fill their frame (ScriptUI lays them out at the panel's size).
-    let (pw, ph) = (rect.width() as f64, rect.height() as f64);
-    w.root.fixed_bounds = Some([0.0, 0.0, pw.max(w.root.bounds[2]), ph.max(w.root.bounds[3])]);
-    layout(&mut w);
+    fit_panel(&mut w, rect.size(), ui.spacing().scroll.allocated_width());
     // A modal script dialog blocks the panels too.
     let modal = modal_window_open(app);
     let mut acts = vec![];
@@ -754,6 +799,54 @@ fn panel_scroll<R>(
         let (r, _) = ui.allocate_exact_size(window, Sense::hover());
         body(ui, r)
     })
+}
+
+/// A control the keyboard moves to is scrolled into view (a docked panel taller than its dock
+/// scrolls, as does a list box).
+fn scroll_to_focus(r: &egui::Response) {
+    if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
+}
+
+/// The size a docked panel's `window` (its laid-out [width, height]) fills in `dock`: at least the
+/// dock. A window taller than its dock (which scrolls down like a page) and no wider than it
+/// fills only the width its vertical scroll bar, `bar` wide, leaves, so the bar doesn't add a
+/// horizontal one; a window wider than its dock keeps its width and scrolls both ways.
+fn panel_fill(dock: egui::Vec2, window: [f64; 2], bar: f32) -> [f64; 2] {
+    let tall = window[1] > f64::from(dock.y.ceil());
+    let wide = window[0] > f64::from(dock.x.ceil());
+    let width = if wide {
+        window[0]
+    } else if tall {
+        f64::from((dock.x - bar).max(1.0))
+    } else {
+        f64::from(dock.x).max(window[0])
+    };
+    [width, f64::from(dock.y).max(window[1])]
+}
+
+/// Lay out a docked panel's window `w` to fill `dock` ([`panel_fill`]), with a vertical scroll
+/// bar `bar` wide. onResize tells the script its dock's whole width, so a control it places with
+/// explicit bounds can reach past a window narrowed for that bar: then the window keeps the
+/// dock's width (or the control's) and scrolls both ways, so that strip stays reachable.
+fn fit_panel(w: &mut ScriptWindow, dock: egui::Vec2, bar: f32) {
+    let fill = panel_fill(dock, [w.root.bounds[2], w.root.bounds[3]], bar);
+    w.root.fixed_bounds = Some([0.0, 0.0, fill[0], fill[1]]);
+    layout(w);
+    let right = controls_right(&w.root);
+    if fill[0] < f64::from(dock.x) && right > w.root.bounds[2] + 0.5 {
+        w.root.fixed_bounds = Some([0.0, 0.0, f64::from(dock.x).max(right), fill[1]]);
+        layout(w);
+    }
+}
+
+/// The right edge of the furthest-reaching control shown in `w` (window coordinates): the
+/// visible ones, and of a tabbed panel the active tab's.
+fn controls_right(w: &Widget) -> f64 {
+    let shown: Box<dyn Iterator<Item = &Widget>> =
+        if w.kind == WidgetKind::TabbedPanel { Box::new(w.children.get(w.active_tab).into_iter()) } else { Box::new(w.children.iter()) };
+    shown.filter(|c| c.visible).map(|c| (c.bounds[0] + c.bounds[2]).max(controls_right(c))).fold(0.0, f64::max)
 }
 
 /// Whether a docked panel's scroll bars may show: never while its window fits the dock.
@@ -845,6 +938,57 @@ mod tests {
         let bar = egui::style::ScrollStyle::solid().allocated_width();
         assert_eq!(viewport.size(), DOCK - vec2(bar, bar), "solid bars on both axes");
         assert_eq!(content, big, "the whole window is scrollable");
+    }
+
+    /// A window taller than its dock but no wider (a panel that scrolls down like a page) fills
+    /// the width left by its vertical bar, so it doesn't also get a horizontal one.
+    #[test]
+    fn a_tall_panel_scrolls_only_down() {
+        let bar = egui::style::ScrollStyle::solid().allocated_width();
+        // A window narrower than the dock and one exactly as wide (the size a script is told).
+        for width in [f64::from(DOCK.x) - 20.0, f64::from(DOCK.x)] {
+            let fill = panel_fill(DOCK, [width, 500.0], bar);
+            let window = vec2(fill[0] as f32, fill[1] as f32);
+            let (viewport, content) = panel_frames(DOCK, window, window);
+            assert_eq!(viewport.height(), DOCK.y, "no horizontal bar takes height (window {width} wide)");
+            assert!(viewport.width() < DOCK.x && content.y > DOCK.y, "a vertical bar scrolls the page ({viewport:?}, {content:?})");
+        }
+        // A window wider than its dock keeps its width, and scrolls both ways.
+        let wide = panel_fill(DOCK, [f64::from(DOCK.x) + 50.0, 500.0], bar);
+        assert_eq!(wide[0], f64::from(DOCK.x) + 50.0);
+        // A window that fits fills the whole dock, as before.
+        assert_eq!(panel_fill(DOCK, [100.0, 100.0], bar), [f64::from(DOCK.x), f64::from(DOCK.y)]);
+    }
+
+    /// A tall panel whose script placed a control with explicit bounds out to the dock's right
+    /// edge (the width onResize reports) keeps a window that wide, so horizontal scrolling still
+    /// reaches the strip the vertical bar covers. A tall panel of flexible controls is narrowed
+    /// to the room the bar leaves, frame after frame.
+    #[test]
+    fn a_tall_panel_keeps_an_explicitly_placed_control_reachable() {
+        let bar = egui::style::ScrollStyle::solid().allocated_width();
+        let dock_w = f64::from(DOCK.x);
+        let button = |id: u32| Widget { id, kind: WidgetKind::Button, visible: true, preferred_size: Some([80.0, 30.0]), ..Default::default() };
+        let tall = |edge: bool| {
+            let mut children: Vec<Widget> = (1..=30).map(button).collect();
+            if edge {
+                children.push(Widget { fixed_bounds: Some([dock_w - 80.0, 10.0, dock_w, 40.0]), ..button(99) });
+            }
+            // As a script's onResize sizes it: the dock's width, taller than the dock.
+            let root =
+                Widget { visible: true, align_children: vec!["fill".into(), "top".into()], bounds: [0.0, 0.0, dock_w, 1200.0], children, ..Default::default() };
+            ScriptWindow { visible: true, root, ..Default::default() }
+        };
+        let right = |w: &ScriptWindow| w.root.children.iter().map(|c| c.bounds[0] + c.bounds[2]).fold(0.0, f64::max);
+        let (mut edge, mut flex) = (tall(true), tall(false));
+        for frame in 0..3 {
+            fit_panel(&mut edge, DOCK, bar);
+            fit_panel(&mut flex, DOCK, bar);
+            assert!(edge.root.bounds[3] > f64::from(DOCK.y), "frame {frame}: the panel is taller than its dock");
+            assert!(right(&edge) >= dock_w - 0.5, "frame {frame}: the control stays at the dock's edge");
+            assert!(edge.root.bounds[2] >= right(&edge), "frame {frame}: the window reaches the control: {:?}", edge.root.bounds);
+            assert!(flex.root.bounds[2] < dock_w && right(&flex) <= flex.root.bounds[2], "frame {frame}: narrowed: {:?}", flex.root.bounds);
+        }
     }
 
     #[test]
