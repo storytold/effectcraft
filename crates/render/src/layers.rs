@@ -736,8 +736,33 @@ impl<'a> Renderer<'a> {
         if matte || layer.preserve_transparency {
             // Render in isolation, then matte / preserve transparency, then blend.
             let mut iso = Image::new(canvas.width, canvas.height);
-            self.place(ctx, layer, buf, &mut iso, BlendMode::Normal, 1.0);
-            self.composite_iso(ctx, layer, iso, canvas, opacity);
+            let drawn =
+                Self::place_changed(self.placement(ctx, layer, buf), buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
+            if matte && layer.blend_mode == BlendMode::Normal && let Some(bounds) = drawn
+                // Zero times a nonfinite alpha can change even untouched pixels.
+                && (!layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite()))
+            {
+                let bounds = self.apply_track_matte(ctx, layer, &mut iso, None, Some(bounds));
+                zip_rect(canvas, &iso, bounds, |dst, src| {
+                    let mut sp = *src;
+                    if layer.preserve_transparency {
+                        for c in &mut sp {
+                            *c *= dst[3];
+                        }
+                    }
+                    if sp[3] <= 0.0 {
+                        return;
+                    }
+                    for c in &mut sp {
+                        *c *= opacity;
+                    }
+                    // Opacity is applied once, above. The last argument is the Dissolve noise, which
+                    // Normal ignores; `Image::blend_from` passes the same 0.5 for non-Dissolve modes.
+                    *dst = effectcraft_color::blend_pixel(BlendMode::Normal, *dst, sp, 0.5);
+                });
+            } else {
+                self.composite_iso(ctx, layer, iso, canvas, opacity);
+            }
             return footprint;
         }
         let pl = placement.unwrap_or_else(|| self.placement(ctx, layer, buf));
