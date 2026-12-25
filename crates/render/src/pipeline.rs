@@ -1,5 +1,6 @@
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static ADJUSTMENT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static MASKED_SOURCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -917,13 +918,55 @@ impl<'a> Renderer<'a> {
         canvas
     }
 
+    /// A Normal, effect-free adjustment mixes the canvas with itself. Only elide
+    /// that arithmetic for a known quantised, finite stack: subtracting infinities,
+    /// adding zero to -0 and round-tripping through blend space can all change bits.
+    fn identity_adjustments(&self, ctx: &EvalCtx, visible: &[&Layer]) -> bool {
+        self.depth == 0
+            && self.pipe.levels.is_some()
+            && !self.pipe.linear
+            && !self.pipe.linear_blend
+            && self.opts.scale == 1.0
+            && self.opts.roi.is_none()
+            && visible.iter().all(|layer| {
+                let LayerSource::Solid { item } = layer.source else { return false };
+                let Some(ItemKind::Solid(s)) = self.project.item(item).map(|it| &it.kind) else { return false };
+                if !self.independent_2d(ctx, layer)
+                    || layer.switches.motion_blur
+                    || layer.switches.collapse
+                    || self.quality(layer) != Quality::Best
+                    || layer.blend_mode != BlendMode::Normal
+                    || layer.track_matte.is_some()
+                    || layer.preserve_transparency
+                    || layer.layer_styles().is_some()
+                    || layer.masks().is_some_and(|m| !m.children.is_empty())
+                    || layer.effects().is_some_and(|fx| !fx.children.is_empty())
+                    || layer.props.any_animated()
+                    || !s.color.iter().all(|v| v.to_bits() <= 1.0f32.to_bits())
+                    || !(0.0..=1.0).contains(&ctx.opacity(layer))
+                {
+                    return false;
+                }
+                // Only pixel-aligned translations of full-resolution solids.
+                let [[a, b, x], [c, d, y], _] = ctx.layer_to_comp(layer).0.0;
+                [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] && x.fract() == 0.0 && y.fract() == 0.0 && solid_size(s.width, s.height, 1.0).0 == 1.0
+            })
+    }
+
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
     fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
+        let blank_start = blank;
+        let mut skip_adjustments = None;
         let mut i = 0;
         while i < visible.len() {
+            if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, &visible)) {
+                blank = false;
+                i += 1;
+                continue;
+            }
             if visible[i].is_3d() {
                 let mut j = i;
                 while j < visible.len() && visible[j].is_3d() {

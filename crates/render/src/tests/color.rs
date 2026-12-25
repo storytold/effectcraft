@@ -492,3 +492,31 @@ fn hlg_footage_converts_on_every_footage_path() {
         }
     }
 }
+
+#[test]
+fn empty_adjustments_elide_only_integer_normal_solid_passes() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+    let draw = |depth, color, linear, mode| {
+        let (mut p, cid, _) = setup(depth);
+        p.settings.blend_linear = linear;
+        add_solid(&mut p, cid, [color; 3], BlendMode::Normal, 38.0);
+        let before = px(&p, cid);
+        add_solid(&mut p, cid, [1.0; 3], mode, 100.0);
+        p.comp_mut(cid).unwrap().layers[0].switches.adjustment = true;
+        ADJUSTMENT_PASSES.set(0);
+        let after = px(&p, cid);
+        (before, after, ADJUSTMENT_PASSES.get())
+    };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        let (before, after, passes) = draw(depth, 0.3, false, BlendMode::Normal);
+        assert_eq!(before.map(f32::to_bits), after.map(f32::to_bits));
+        assert_eq!(passes, 0);
+        let (before, after, passes) = draw(depth, 0.3, false, BlendMode::Screen);
+        assert!(passes > 0 && after[0] > before[0]);
+        for color in [-0.0, 1.5, f32::NAN] {
+            assert!(draw(depth, color, false, BlendMode::Normal).2 > 0);
+        }
+        assert!(draw(depth, 0.3, true, BlendMode::Normal).2 > 0);
+    }
+    assert!(draw(BitDepth::Bpc32, 0.3, false, BlendMode::Normal).2 > 0);
+}

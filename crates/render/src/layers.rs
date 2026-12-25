@@ -468,7 +468,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// No inherited motion or instance-specific values outside this layer's properties.
-    fn independent_2d(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+    pub(super) fn independent_2d(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
         !layer.is_3d()
             && layer.parent.is_none()
             && layer.auto_orient == effectcraft_project::AutoOrient::Off
@@ -836,6 +836,8 @@ impl<'a> Renderer<'a> {
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
     fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, opacity: f32) {
+        #[cfg(test)]
+        super::pipeline::ADJUSTMENT_PASSES.with(|n| n.set(n.get() + 1));
         let Some(mut foot) = self.source(ctx, layer) else { return };
         let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
         let mut matte = Image::new(canvas.width, canvas.height);
