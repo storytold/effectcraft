@@ -49,6 +49,10 @@ fn eval_file_evaluates_relative_to_the_calling_script() {
     write(&dir.join("bad.jsx"), "throw new Error('bad file');");
     write(&dir.join("main.jsx"), "var m; try { $.evalFile('bad.jsx'); } catch (e) { m = e.message; } m");
     assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("bad file"));
+    // $.fileName names the file being evaluated while it runs; $.os names the system.
+    write(&dir.join("lib/name.jsx"), "File($.fileName).name");
+    write(&dir.join("main.jsx"), "[$.evalFile('lib/name.jsx'), File($.fileName).name, /^(Windows|Macintosh|linux)/.test($.os)].join('|')");
+    assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("name.jsx|main.jsx|true"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

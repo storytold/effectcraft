@@ -185,6 +185,24 @@ fn essential_graphics_scripting_hooks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What the disk refuses answers false, so a script can show its own message; the file setting still stops it.
+#[test]
+fn files_and_folders_the_disk_refuses_answer_false() {
+    let mut s = session();
+    let dir = std::env::temp_dir().join(format!("ec-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("file"), "x").unwrap();
+    let code = format!(
+        "var d = {:?}; [new Folder(d + '/file/sub').create(), new File(d + '/file/a.txt').open('w'), new File(d + '/none.txt').copy(d + '/b.txt'), new Folder(d + '/new').create(), new File(d + '/a.txt').open('w'), new File(d + '/file').copy(d + '/c.txt')].join()",
+        dir.to_string_lossy()
+    );
+    assert!(run_code(&mut s, &code, "x.jsx").error.is_some());
+    s.prefs.scripting.allow_scripts_write_files = true;
+    let o = run_code(&mut s, &code, "x.jsx");
+    assert_eq!(o.result, json!("false,false,false,true,true,true"), "{:?}", o.error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn create_nulls_from_paths_expressions_evaluate() {
     let mut s = session();
@@ -452,4 +470,25 @@ fn socket_edge_cases() {
     );
     assert_eq!(o.result, json!(0), "{:?}", o.error);
     assert!(t.elapsed().as_secs_f64() < 5.0);
+}
+
+/// `rename` keeps the folder, moves the object along, and answers false instead of overwriting,
+/// leaving the folder or renaming what isn't there.
+#[test]
+fn files_and_folders_can_be_renamed() {
+    let mut s = session();
+    let dir = std::env::temp_dir().join(format!("ec-rename-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "x").unwrap();
+    std::fs::write(dir.join("b.txt"), "keep").unwrap();
+    let code = format!(
+        "var d = {:?}, f = new File(d + '/a.txt'), g = new Folder(d + '/sub'); [f.rename('b.txt'), f.rename('../c.txt'), new File(d + '/none.txt').rename('e.txt'), f.rename('c.txt'), f.name, f.exists, g.rename('new'), g.name, g.exists].join()",
+        dir.to_string_lossy()
+    );
+    assert!(run_code(&mut s, &code, "x.jsx").error.is_some());
+    s.prefs.scripting.allow_scripts_write_files = true;
+    let o = run_code(&mut s, &code, "x.jsx");
+    assert_eq!(o.result, json!("false,false,false,true,c.txt,true,true,new,true"), "{:?}", o.error);
+    assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "keep");
+    let _ = std::fs::remove_dir_all(&dir);
 }

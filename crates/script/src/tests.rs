@@ -933,6 +933,8 @@ fn a_script_cannot_confirm_executing_a_file_for_itself() {
         assert!(!o.result.to_string().contains("opened") || o.result == json!(false), "{code}: {:?}", o.result);
         assert!(!opened(&mut s), "{code} opened the file without asking");
     }
+    let o = ok(&mut s, r#"var f = new File(""); [f.exists, f.open("r"), new Folder("").exists]"#);
+    assert_eq!(o.result, json!([false, false, false]), "an empty path is no file");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2593,4 +2595,59 @@ fn script_collection_queries_follow_mutations_and_report_bounds() {
             0
         ])
     );
+}
+
+/// Expected values measured in After Effects 2027.
+#[test]
+fn program_folder_file_system_and_a_file_that_is_not_open() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var f = new File(Folder.startup.fsName + "/not_open.txt"); [Folder.appPackage.fsName === Folder.startup.fsName, Folder.fs === File.fs, ["Windows", "Macintosh", "Unix"].indexOf(File.fs) >= 0, f.write("x"), f.writeln("x"), f.error !== ""]"#,
+    );
+    assert_eq!(o.result, json!([true, true, true, false, false, true]), "{:?}", o.error);
+}
+
+/// A file name without a folder is one in the folder the script made current.
+#[test]
+fn a_relative_file_is_in_the_current_folder() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var plain = new File("a.txt").fsName; Folder.current = new Folder("/x/y");
+        [plain, new File("a.txt").fsName, new Folder("sub").fsName, new File("/z/b.txt").fsName, new File("C:/z/b.txt").fsName, new File("").fsName]
+        "#,
+    );
+    assert_eq!(o.result, json!(["a.txt", "/x/y/a.txt", "/x/y/sub", "/z/b.txt", "C:/z/b.txt", ""]));
+}
+
+#[test]
+fn folder_current_system_os_name() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var before = Folder.current; Folder.current = Folder.startup; var set = Folder.current.fsName == Folder.startup.fsName;
+        [before === null || before instanceof Folder, set, typeof system.osName, system.osName.length > 0]
+        "#,
+    );
+    assert_eq!(o.result, json!([true, true, "string", true]));
+}
+
+#[test]
+fn listing_a_missing_folder_gives_null() {
+    let mut s = session();
+    let o = ok(&mut s, r#"new Folder("C:/no such folder 7f3a/inner").getFiles() === null"#);
+    assert_eq!(o.result, json!(true));
+}
+
+#[test]
+fn paths_use_forward_slashes_like_ae() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var f = new Folder("C:\\A b\\Glyphs_icons\\Mo-1"); [f.toString().split("Glyphs_icons/")[1], f.fullName, f.absoluteURI, f.fsName, new File("C:\\x\\y.txt").fullName]"#,
+    );
+    assert_eq!(o.result, json!(["Mo-1", "C:/A b/Glyphs_icons/Mo-1", "C:/A b/Glyphs_icons/Mo-1", "C:\\A b\\Glyphs_icons\\Mo-1", "C:/x/y.txt"]));
 }
