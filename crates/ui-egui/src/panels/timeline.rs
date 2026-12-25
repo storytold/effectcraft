@@ -141,13 +141,19 @@ fn expr_buf_id(prop: u64) -> egui::Id {
 }
 
 /// Match PropGroup::find's first depth-first hit, even when it has no expression.
-fn index_properties<'a>(group: &'a PropGroup, index: &mut std::collections::HashMap<u64, &'a Property>) {
+/// Only requested UIDs are indexed, and traversal stops once all are resolved, so a
+/// sparsely expanded layer never pays to index its closed tail.
+fn index_properties<'a>(group: &'a PropGroup, wanted: &std::collections::HashSet<u64>, index: &mut std::collections::HashMap<u64, &'a Property>) {
     for node in &group.children {
+        if index.len() == wanted.len() {
+            return;
+        }
         match node {
-            Node::Group(g) => index_properties(g, index),
-            Node::Prop(p) => {
+            Node::Group(g) => index_properties(g, wanted, index),
+            Node::Prop(p) if wanted.contains(&p.uid) => {
                 index.entry(p.uid).or_insert(p);
             }
+            Node::Prop(_) => {}
         }
     }
 }
@@ -160,9 +166,17 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
     // Rows come grouped by layer: look each layer up once (a linear search per property row
     // made twirling open many layers of a big comp quadratic).
     // build_rows emits a subsequence of comp order, including for shy and filtered layers.
+    // Requested UIDs per layer, so a bounded index never walks a closed tail.
+    let mut wanted: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
+    for r in &rows {
+        if let RowKind::Prop { uid } = r.kind
+            && !tl.expr_closed.contains(&uid)
+        {
+            wanted.entry(r.layer).or_default().insert(uid);
+        }
+    }
     let mut layers = comp.layers.iter();
     let mut cur: Option<&Layer> = None;
-    let mut lookups = 0usize;
     let mut index = None;
     for r in rows {
         let mut extra = None;
@@ -171,18 +185,16 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
         {
             if cur.is_none_or(|l| l.id != r.layer) {
                 cur = layers.find(|l| l.id == r.layer);
-                lookups = 0;
                 index = None;
             }
             let prop = cur.and_then(|l| {
-                // Avoid indexing a whole layer for a few revealed properties.
-                lookups += 1;
-                if lookups < 32 {
+                // Avoid indexing a layer for a few revealed properties.
+                let Some(want) = wanted.get(&r.layer).filter(|w| w.len() >= 32) else {
                     return l.props.find(uid);
-                }
+                };
                 let props = index.get_or_insert_with(|| {
-                    let mut props = std::collections::HashMap::new();
-                    index_properties(&l.props, &mut props);
+                    let mut props = std::collections::HashMap::with_capacity(want.len());
+                    index_properties(&l.props, want, &mut props);
                     props
                 });
                 props.get(&uid).copied()
