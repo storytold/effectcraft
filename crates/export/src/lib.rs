@@ -40,6 +40,9 @@ mod gop;
 mod hevc_av1;
 mod out;
 mod pipeline;
+mod reuse;
+#[doc(hidden)]
+pub use reuse::REUSE_HITS;
 mod uncompressed;
 mod webm;
 mod webm_av1;
@@ -438,11 +441,18 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         c => c,
     };
     let batch = batch_size();
+    // All frames in a batch borrow the same previous PNG. Budget a second
+    // pair until every write has succeeded and the replacement can take over.
+    let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total);
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
         let end = (i + batch).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        let last = ks.last().copied();
+        let hit = std::sync::atomic::AtomicBool::new(false);
+        // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
+        let staged = std::sync::OnceLock::new();
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
                 // Do not open a file for a failed draw.
@@ -458,6 +468,23 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     }
                     return file.finish();
                 }
+                if let Some(slot) = &reuse {
+                    let rgba = cx.pixels(&img, comp, channels, w, h);
+                    let write = |data: &[u8]| cx.write_frame(&cx.place(&path, data.len() as u64), data);
+                    if let Some(data) = slot.lookup(&rgba) {
+                        let n = write(data)?;
+                        hit.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(n);
+                    }
+                    let mut data = Vec::new();
+                    write_png(&mut data, &rgba, w, h, image::ExtendedColorType::Rgba8)?;
+                    let n = write(&data)?;
+                    if Some(k) == last {
+                        let fits = reuse::Reuse::<Vec<u8>>::fits(rgba.capacity(), data.capacity());
+                        let _ = staged.set(fits.then_some((rgba, data)));
+                    }
+                    return Ok(n);
+                }
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
                 write_still(cx, &mut buf, &img, comp, output)?;
@@ -468,6 +495,20 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             .await;
         for r in written {
             bytes += r?;
+        }
+        // A hit on any frame of the batch ends a run of misses, so record it before replacing
+        // the stored frame. Only a miss at the last scheduled frame replaces it: otherwise (a
+        // hit there, or an entirely skipped batch) it stays.
+        if let Some(slot) = &mut reuse
+            && hit.into_inner()
+        {
+            slot.hit();
+        }
+        if let Some(pair) = staged.into_inner() {
+            reuse = reuse.zip(pair).and_then(|(slot, (rgba, data))| {
+                let capacity = data.capacity();
+                slot.replacement(rgba, data, capacity)
+            });
         }
         st.advance(end - i)?;
         i = end;
@@ -491,6 +532,11 @@ struct StillOutput {
     channels: Channels,
     size: (u32, u32),
     quality: u8,
+}
+
+fn write_png(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Result<()> {
+    use image::ImageEncoder;
+    image::codecs::png::PngEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string()))
 }
 
 fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &Image, comp: &Comp, output: StillOutput) -> Result<()> {
@@ -549,7 +595,7 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
                 Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
             };
             match fmt {
-                OutputFormat::PngSequence => image::codecs::png::PngEncoder::new(file).write_image(&data, w, h, ct),
+                OutputFormat::PngSequence => return write_png(file, &data, w, h, ct),
                 // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
                 // image descriptor: 8 for RGB + Alpha, 0 otherwise.
                 OutputFormat::TargaSequence => {

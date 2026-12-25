@@ -4,6 +4,8 @@ mod av1_encoder;
 mod banding;
 mod export_timing;
 mod exr_scene_linear;
+#[cfg(not(target_arch = "wasm32"))]
+mod frame_reuse;
 mod h264_gpu_yuv;
 mod hevc_av1_roundtrip;
 mod hevc_encoder;
