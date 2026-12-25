@@ -1145,12 +1145,40 @@ MarkerProperty.prototype = {
   get canVaryOverTime() { return true; },
   get isTimeVarying() { return this.numKeys > 0; },
   get parentProperty() { return this.__layerRef || null; },
+  // `i`: the marker's index or, for reading, its comment.
   __at: function (i) {
     var l = this.__list();
+    if (typeof i === "string") {
+      for (var j = 0; j < l.length; j++) if (l[j].comment === i) return l[j];
+      throw __err("there is no marker with the comment \"" + i + "\"");
+    }
     if (i < 1 || i > l.length) throw __err("marker index " + i + " is out of range 1.." + l.length);
     return l[i - 1];
   },
   keyTime: function (i) { return this.__at(i).time; },
+  __time: function (t) {
+    t = __num(t, "time");
+    if (!isFinite(t)) throw __err("time must be a finite number");
+    return t;
+  },
+  // The 1-based index of the marker at `t`, or else of the first one on its frame; 0 for none.
+  __indexAt: function (t) {
+    var l = __get("markers", this.__p({ time: t }));
+    var i = l.findIndex(function (m) { return m.time === t; });
+    return (i < 0 ? l.findIndex(function (m) { return m.onFrame; }) : i) + 1;
+  },
+  // The marker that a value for `t` replaces. A new one can't be before 0, so it would be there.
+  __target: function (t) { return this.__indexAt(t) || (t < 0 ? this.__indexAt(0) : 0); },
+  // null where there is no marker, like `value`.
+  valueAtTime: function (t) {
+    var i = this.__indexAt(__num(t, "time"));
+    return i ? this.keyValue(i) : null;
+  },
+  addKey: function (t) {
+    t = this.__time(t);
+    if (!this.__target(t)) this.setValueAtTime(t, new MarkerValue(""));
+    return this.__target(t);
+  },
   keyValue: function (i) {
     var m = this.__at(i);
     var v = new MarkerValue(m.comment, m.chapter, m.url, m.frameTarget, m.cuePointName);
@@ -1168,18 +1196,32 @@ MarkerProperty.prototype = {
     return best;
   },
   setValueAtTime: function (t, mv) {
-    t = __num(t, "time");
+    t = this.__time(t);
+    var p = this.__fields(t, mv);
+    this.__write(p, this.__target(t));
+  },
+  __fields: function (t, mv) {
     if (!(mv instanceof MarkerValue)) throw __err("value must be a MarkerValue");
     var p = this.__p({ time: t, duration: mv.duration || 0, comment: mv.comment, chapter: mv.chapter, url: mv.url, frameTarget: mv.frameTarget, protected: !!mv.protectedRegion, label: mv.label || 0 });
     p.cuePoint = (mv.cuePointName || mv.__params.length) ? { name: mv.cuePointName, navigation: !mv.eventCuePoint, params: mv.__params } : null;
-    var l = this.__list(), at = -1;
-    for (var i = 0; i < l.length; i++) if (Math.abs(l[i].time - t) < 1e-6) at = i;
-    if (at >= 0) p.index = at;
-    else p["new"] = true;
+    return JSON.parse(JSON.stringify(p));
+  },
+  // `at`: the 1-based index of the marker to replace, 0 to add one. Look it up after `__fields`: a
+  // getter or `toJSON()` of the script's can change the list.
+  __write: function (p, at) {
+    if (at) {
+      p.index = at - 1;
+      // It stays where it is: the command would move a layer marker from before 0 to 0.
+      delete p.time;
+    } else p["new"] = true;
     __call("markers.set", p);
   },
-  setValueAtKey: function (i, mv) { this.setValueAtTime(this.keyTime(i), mv); },
-  removeKey: function (i) { this.__at(i); __call("markers.delete", this.__p({ index: i - 1 })); },
+  setValueAtKey: function (i, mv) {
+    i = __num(i, "marker index");
+    var t = this.__at(i).time, p = this.__fields(t, mv), now = this.__list()[i - 1];
+    this.__write(p, now && now.time === t ? i : this.__target(t));
+  },
+  removeKey: function (i) { i = __num(i, "marker index"); this.__at(i); __call("markers.delete", this.__p({ index: i - 1 })); },
   toString: function () { return "[object Property]"; },
 };
 
