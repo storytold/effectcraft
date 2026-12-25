@@ -7,7 +7,7 @@
 
 use effectcraft_engine::KeyRef;
 use effectcraft_engine::keyframe::{Interp, Value, side_ease};
-use effectcraft_engine::project::{Comp, Layer, LayerId, Property};
+use effectcraft_engine::project::{Comp, ItemId, Layer, LayerId, Property};
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -643,11 +643,18 @@ fn value_grid(pc: &egui::Painter, plot: Rect, (lo, hi): (f64, f64), pal: &GraphP
 }
 
 /// Just opened, or the graph type changed (value and speed have different units): frame the
-/// graphs (Fit Selection to View, else Fit All Graphs to View).
-fn fit_on_open(app: &mut EffectcraftApp, ctx: &egui::Context, cs: &[Curve], tm: TMap, plot: Rect, speed: bool) {
+/// graphs (Fit Selection to View, else Fit All Graphs to View). A switch to comp `cid` whose graph
+/// is of the other type fits only the values: the comp keeps its time zoom.
+fn fit_on_open(app: &mut EffectcraftApp, ctx: &egui::Context, cid: ItemId, cs: &[Curve], tm: TMap, plot: Rect, speed: bool) {
     let was_speed_id = egui::Id::unique("graph-was-speed");
-    let type_changed = ctx.data(|d| d.get_temp::<bool>(was_speed_id)).is_some_and(|was| was != speed);
-    ctx.data_mut(|d| d.insert_temp(was_speed_id, speed));
+    // (the next project uses the comp ids again)
+    let comp = (app.session.script_ui.project_epoch, cid);
+    let other_type = ctx.data(|d| d.get_temp::<((u64, ItemId), bool)>(was_speed_id)).filter(|(_, was)| *was != speed);
+    ctx.data_mut(|d| d.insert_temp(was_speed_id, (comp, speed)));
+    let type_changed = other_type.is_some_and(|(was, _)| was == comp);
+    if other_type.is_some() && !type_changed {
+        app.ui.timeline.graph_auto_zoom = true;
+    }
     if ctx.data_mut(|d| d.remove_temp::<bool>(fit_pending_id())).unwrap_or(false) || type_changed {
         if cs.iter().any(|c| c.keys.iter().any(|k| k.sel)) {
             fit_selection(app, cs, tm, plot, speed);
@@ -673,7 +680,7 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     app.auto.add("timeline.graph", plot, &app.ui.timeline.graph_mode.clone());
     let speed = speed_graph(app, comp);
     let cs = curves(app, comp, ectx, tm, plot, speed, &pal);
-    fit_on_open(app, &ctx, &cs, tm, plot, speed);
+    fit_on_open(app, &ctx, ectx.comp_id, &cs, tm, plot, speed);
 
     // Vertical range: auto-zoom to the curves + handles, or the stored manual range.
     let auto = auto_range(&cs, speed);

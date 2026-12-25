@@ -965,8 +965,17 @@ pub(crate) fn set_zoom(tl: &mut crate::state::TimelineState, comp: &Comp, pps: f
     tl.pps = Some(npps);
 }
 
+/// The Timeline's zoom and scroll are the active comp's: after a comp switch, however it came
+/// about, that comp's own come out now. Every tick does this; what sets or clamps them does it
+/// first too, for a comp opened since that tick.
+pub(crate) fn sync_view(app: &mut EffectcraftApp) {
+    let comp = app.session.active_comp_id();
+    app.ui.timeline.show_view_of(&app.session.project, app.session.script_ui.project_epoch, comp);
+}
+
 /// `;`: from the whole comp, zoom in to frame level around the CTI; otherwise show the whole comp.
 pub fn toggle_frame_zoom(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    sync_view(app);
     let Some((_, w)) = ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::unique("timeline-graph-area"))) else { return };
     let Some(comp) = app.session.active_comp_arc() else { return };
     let fit = fit_pps(w, &comp);
@@ -980,6 +989,7 @@ pub fn toggle_frame_zoom(app: &mut EffectcraftApp, ctx: &egui::Context) {
 
 /// `Shift+;`: show the whole comp; from there, go back to the span it was pressed in.
 pub fn toggle_fit_zoom(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    sync_view(app);
     let tl = &mut app.ui.timeline;
     if let Some(pps) = tl.pps {
         tl.before_fit = Some((tl.start, pps));
@@ -995,6 +1005,7 @@ pub fn toggle_fit_zoom(app: &mut EffectcraftApp, ctx: &egui::Context) {
 
 /// Zoom the time ruler around the CTI.
 pub fn zoom(app: &mut EffectcraftApp, ctx: &egui::Context, k: f64) {
+    sync_view(app);
     let Some((_, w)) = ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::unique("timeline-graph-area"))) else { return };
     let Some(comp) = app.session.active_comp_arc() else { return };
     let fit = fit_pps(w, &comp);
@@ -2301,8 +2312,9 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     let pps = app.ui.timeline.pps.unwrap_or(fit_pps);
     if app.ui.timeline.pps.is_none() {
         app.ui.timeline.start = 0.0;
-    } else if app.playback.playing {
-        // During playback the view pages to keep the CTI in sight (After Effects).
+    } else if app.playback.playing && app.last_active_comp.is_none_or(|c| c == cid) {
+        // During playback the view pages to keep the CTI in sight. A preview of the comp just
+        // switched from, which the next tick stops, leaves this comp's view alone.
         let span = ((graph_x1 - graph_x0 - 6.0) as f64 / pps).max(0.0);
         app.ui.timeline.start = page_to_cti(app.ui.timeline.start, span, comp.duration.seconds(), app.session.time().seconds());
     }
@@ -2456,6 +2468,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
 /// `app.ui.timeline` and egui's temp data.
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ignore_middle_press(ui, rect);
+    sync_view(app);
     let Some(cid) = app.session.active_comp_id() else {
         empty_timeline(app, ui, rect);
         return;

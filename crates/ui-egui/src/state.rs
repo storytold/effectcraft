@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use effectcraft_engine::project::{ItemId, Project};
 use serde::{Deserialize, Serialize};
 
 use crate::dock::PanelKind;
@@ -421,6 +422,27 @@ impl TimelineState {
         }
     }
 
+    /// Make `start`, `pps`, `before_fit` and `scroll_y` the view of `comp`, the active comp of
+    /// `project`. The view they held stays with its own comp and comes back with it; a comp without
+    /// one shows whole, from its top layer. Views are keyed by comp id, which the next project
+    /// reuses and undoing a new comp frees again, so they go with their project and their comp.
+    pub fn show_view_of(&mut self, project: &Project, project_epoch: u64, comp: Option<ItemId>) {
+        if self.view_epoch != project_epoch {
+            self.view_epoch = project_epoch;
+            self.view_comp = None;
+            self.comp_views.clear();
+        }
+        if self.view_comp != comp {
+            if let Some(was) = self.view_comp {
+                self.comp_views.insert(was, TimelineView { start: self.start, pps: self.pps, before_fit: self.before_fit, scroll_y: self.scroll_y });
+            }
+            let next = comp.and_then(|c| self.comp_views.remove(&c)).unwrap_or_default();
+            TimelineView { start: self.start, pps: self.pps, before_fit: self.before_fit, scroll_y: self.scroll_y } = next;
+            self.view_comp = comp;
+        }
+        self.comp_views.retain(|c, _| project.comp(*c).is_some());
+    }
+
     /// Show `kinds` on `layers` (twirled open; empty: twirled closed) and remember it as the last
     /// reveal. Other layers keep theirs.
     pub fn apply_reveal(&mut self, layers: &[u64], kinds: Vec<String>) {
@@ -461,6 +483,16 @@ pub enum ScrollTo {
     Property(u64),
 }
 
+/// A comp's view in the Timeline while another comp is active: the fields of the same names in
+/// [`TimelineState`]. The default shows the whole comp, from its top layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TimelineView {
+    start: f64,
+    pps: Option<f64>,
+    before_fit: Option<(f64, f64)>,
+    scroll_y: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TimelineState {
     /// Visible span start (seconds) and pixels per second; None = fit comp.
@@ -470,6 +502,15 @@ pub struct TimelineState {
     #[serde(skip)]
     pub before_fit: Option<(f64, f64)>,
     pub scroll_y: f32,
+    /// The comp whose view `start`, `pps`, `before_fit` and `scroll_y` hold.
+    #[serde(skip)]
+    pub(crate) view_comp: Option<ItemId>,
+    /// The views of the project's other comps shown so far ([`Self::show_view_of`]).
+    #[serde(skip)]
+    pub(crate) comp_views: BTreeMap<ItemId, TimelineView>,
+    /// The project (its epoch) `view_comp` and `comp_views` belong to.
+    #[serde(skip)]
+    pub(crate) view_epoch: u64,
     /// Preferred width of the Timeline outline. None sizes it to the visible columns.
     #[serde(default)]
     pub outline_width: Option<f32>,
@@ -590,6 +631,9 @@ impl Default for TimelineState {
             pps: None,
             before_fit: None,
             scroll_y: 0.0,
+            view_comp: None,
+            comp_views: BTreeMap::new(),
+            view_epoch: 0,
             outline_width: None,
             outline_scroll: 0.0,
             show_modes: false,

@@ -321,6 +321,9 @@ fn agent_paths(method: &str, p: &Value, scope: &AgentScope) -> Result<Option<Val
 }
 
 fn handle_method(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p: &Value, now: f64) -> Outcome {
+    // The request before may have opened or undone a comp since the last tick: this one is about the
+    // active comp's view, and a comp it makes can get the id of the undone one.
+    crate::panels::timeline::sync_view(app);
     match method {
         "engine.execute" | "ui.menu.invoke" => execute_command(app, ctx, method, p),
         "engine.commands" => engine_commands(app, p),

@@ -219,10 +219,7 @@ impl EffectcraftApp {
         let mut source_reloaded = false;
         for ev in self.session.drain_events() {
             match ev {
-                effectcraft_engine::Event::OpenComp(c) => {
-                    panels::viewers::on_open_comp(self, c);
-                    self.ui.timeline.pps = None;
-                }
+                effectcraft_engine::Event::OpenComp(c) => panels::viewers::on_open_comp(self, c),
                 effectcraft_engine::Event::Toast { message, error } => {
                     if error {
                         let message = crate::i18n::catalog_unavailable_message(self, &message).unwrap_or(message);
@@ -277,9 +274,12 @@ impl EffectcraftApp {
         self.close_path(ctx);
     }
 
-    /// Follow a composition tab switch: the new comp's frames come first in the cache, and a
-    /// preview of the old one stops (its plan and range belong to it, #4185).
+    /// Follow a composition tab switch: the Timeline shows the new comp as it was left, its frames
+    /// come first in the cache, and a preview of the old one stops (its plan and range belong to
+    /// it, #4185).
     pub(super) fn sync_active_comp(&mut self) {
+        // Before the return: another project's comp can have the id of the one shown before it.
+        panels::timeline::sync_view(self);
         let active = self.session.active_comp_id();
         if active == self.last_active_comp {
             return;
