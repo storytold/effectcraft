@@ -122,6 +122,88 @@ fn groups_build_a_tree() {
     );
 }
 
+/// An item stores its layer's index and name; the file can be edited after that.
+#[test]
+fn a_stored_layer_is_found_by_its_name_or_said_to_be_unclear() {
+    let layer = |name: &str| WLayer::solid(name, Rect::new(0, 0, 4, 4), [1.0; 4]);
+    let mut d = WDoc::new(16, 16);
+    // (the layer "Art" is in a group of the same name)
+    d.layers = vec![layer("Sky"), WLayer::group_end(), layer("Art"), WLayer::group("Art", true, *b"pass"), layer("Twin"), layer("Twin")];
+    let p = Psd::parse(write(&d)).unwrap();
+    let find = |index, name: &str| {
+        let f = p.find_layer(index, name);
+        (f.index, f.unclear)
+    };
+    assert_eq!(find(2, "Art"), (2, None));
+    assert_eq!(find(0, "Art"), (2, None), "moved");
+    assert_eq!(find(9, "Art"), (2, None), "the old index is past the end");
+    assert_eq!(find(3, "Art"), (2, None), "the group is at the old index now");
+    assert_eq!(find(0, "Gone"), (0, Some(0)));
+    assert_eq!(find(9, "Gone"), (9, Some(0)));
+    assert_eq!(find(0, "Twin"), (0, Some(2)));
+    assert_eq!(find(5, "Twin"), (5, None), "the index tells layers of one name apart");
+    assert_eq!(find(4, ""), (4, None), "no name stored");
+    assert_eq!(find(0, "</Layer group>"), (0, Some(0)), "a group's divider is no layer");
+}
+
+/// An item made of a smart object also stores which file it shows. That says more than a name.
+#[test]
+fn a_smart_object_is_found_by_the_file_it_shows() {
+    let object = |name: &str, uuid: &str| {
+        let quad = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        WLayer::solid(name, Rect::new(0, 0, 4, 4), [1.0; 4]).with_block(smart_object_block(uuid, quad, [4.0, 4.0]))
+    };
+    let find = |layers: &[(&str, &str)], index| {
+        let mut d = WDoc::new(16, 16);
+        d.layers = layers.iter().map(|(name, uuid)| object(name, uuid)).collect();
+        let f = Psd::parse(write(&d)).unwrap().find_placed_layer(index, "Logo", "its file");
+        (f.index, f.unclear)
+    };
+    assert_eq!(find(&[("Logo", "another"), ("Old logo", "its file")], 0), (1, None), "renamed, and another one has its name");
+    assert_eq!(find(&[("Logo", "another"), ("Left", "its file"), ("Logo", "its file")], 0), (2, None), "one of two that show the file");
+    assert_eq!(find(&[("Logo", "another"), ("Left", "its file"), ("Right", "its file")], 1), (1, Some(0)));
+    assert_eq!(find(&[("Sky", "another"), ("Logo", "another")], 0), (1, None), "none shows the file any more");
+}
+
+/// An item can have its layer's name spelled another way than the file reads here: a placeholder
+/// for none, cut to the length of a field, or a legacy name in another encoding. In a file nobody
+/// edited its index is right, and nothing is unclear.
+#[test]
+fn a_name_stored_another_way_is_not_taken_for_an_edit() {
+    let long = "\u{5c64}".repeat(100);
+    let layer = |name: &str| WLayer::solid(name, Rect::new(0, 0, 4, 4), [1.0; 4]);
+    let mut d = WDoc::new(16, 16);
+    d.layers = vec![layer(""), layer(&long), layer("Legacy"), layer("Layer 1")];
+    let mut file = craft_psd::PsdFile::from_bytes(&write(&d)).unwrap();
+    let legacy = &mut file.layer_info.as_mut().unwrap().layers[2];
+    legacy.name = b"Caf\x8e".to_vec();
+    legacy.blocks.retain(|b| &b.key != b"luni");
+    let p = Psd::parse(file.to_bytes().unwrap()).unwrap();
+    assert_eq!(p.layers[2].name, "Caf\u{e9}");
+    let cut = String::from_utf8_lossy(&long.as_bytes()[..257]).into_owned();
+    for (index, stored) in [(0, "Layer 1"), (1, cut.as_str()), (2, "Caf\u{17d}")] {
+        assert_eq!(p.find_layer(index, stored), FoundLayer { index, unclear: None }, "{stored}");
+    }
+    assert_eq!(p.find_layer(2, "Sky").unclear, Some(0), "a name in plain ASCII reads the same everywhere");
+}
+
+/// A long name is taken for the start of another one only if no layer has it, and if it can have
+/// been cut at all.
+#[test]
+fn a_layer_that_has_the_whole_long_name_is_the_one_meant() {
+    let find = |names: [String; 2], stored: &str| {
+        let mut d = WDoc::new(16, 16);
+        d.layers = names.iter().map(|name| WLayer::solid(name, Rect::new(0, 0, 4, 4), [1.0; 4])).collect();
+        Psd::parse(write(&d)).unwrap().find_layer(0, stored)
+    };
+    for len in [255, 300] {
+        let name = "a".repeat(len);
+        assert_eq!(find([format!("{name} copy"), name.clone()], &name), FoundLayer { index: 1, unclear: None }, "{len}");
+    }
+    let longer_than_the_field = "a".repeat(300);
+    assert_eq!(find([format!("{longer_than_the_field} copy"), "Sky".into()], &longer_than_the_field).unclear, Some(0));
+}
+
 #[test]
 fn text_effects_fill_and_adjustments() {
     let mut d = WDoc::new(64, 32);

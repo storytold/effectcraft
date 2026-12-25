@@ -1243,7 +1243,8 @@ fn enter_renames(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The warning marker at the end of the name cell for footage that can't be decoded.
+/// The warning marker at the end of the name cell for footage that can't be decoded, or that
+/// there is something to know about.
 fn problem_marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &RowGeom, name_w: f32, id: ItemId, why: &str) {
     let t = app.tokens;
     let RowGeom { lp, list, r, .. } = *g;
@@ -1542,7 +1543,15 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             app.ui.project_open_folders.contains(&id.0) || !app.ui.project_search.is_empty() || app.ui.project_status != crate::state::ProjectStatus::All
         });
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, format!("{}, {}", it.name, crate::i18n::tr(it.type_name()))));
+        // Footage (or the proxy in use) that can't be decoded (no decoder for its codec /
+        // profile), or may show another layer of its file than it was made of: a warning marker at
+        // the end of the name cell, the reason on hover and as the row's description.
+        let footage = &app.session.footage;
+        let problem = footage.item_problem(it).or_else(|| effectcraft_engine::render::missing_item_problem(it)).or_else(|| footage.item_notice(it));
         ctx.accesskit_node_builder(resp.id, |n| {
+            if let Some(why) = &problem {
+                n.set_description(why.as_str());
+            }
             n.set_selected(selected);
             n.set_level(depth.saturating_add(1));
             if let Some(open) = open {
@@ -1563,9 +1572,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         icons::paint(&lp, Rect::from_center_size(pos2(x0 + 18.0, r.center().y), vec2(14.0, 14.0)), item_icon(it), t.text_dim);
         proxy_indicator(app, ui, &g, it, &mut actions);
-        // Footage (or the proxy in use) that can't be decoded (no decoder for its codec /
-        // profile): a warning marker at the end of the name cell, the reason on hover.
-        let problem = app.session.footage.item_problem(it).or_else(|| effectcraft_engine::render::missing_item_problem(it));
         let name_clip =
             Rect::from_min_max(pos2(x0 + 30.0, r.min.y), pos2(r.min.x + name_w + 4.0 - if problem.is_some() { 16.0 } else { 0.0 }, r.max.y)).intersect(list);
         if let Some(why) = &problem {

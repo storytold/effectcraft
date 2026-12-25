@@ -282,8 +282,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 let bytes = s.services.read_file(&f.path).map_err(|e| EngineError::Other(format!("cannot read {}: {e}", f.path)))?;
                 let psd = effectcraft_psd::Psd::parse(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+                let index = psd.find_layer(sl.index as usize, &sl.name).index;
                 let id = s.edit("Convert to Editable Text", None, |proj, st| {
-                    let l = crate::psd_import::editable_text(proj, &comp, &src, &psd, sl.index as usize)
+                    let l = crate::psd_import::editable_text(proj, &comp, &src, &psd, index)
                         .ok_or_else(|| bad("layer.create", format!("{}: the Photoshop layer has no text", src.name)))?;
                     let id = l.id;
                     let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;

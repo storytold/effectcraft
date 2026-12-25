@@ -46,6 +46,9 @@ fn colour_bars(w: u32, h: u32) -> Image {
 struct Key {
     path: Arc<str>,
     frame: i64,
+    /// A layered still's layer name, and a smart object's file: in a PSD file edited since, items
+    /// with one layer index can show different layers ([`effectcraft_psd::Psd::find_layer`]).
+    layer: Option<(Arc<str>, Option<Arc<str>>)>,
     /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–4: sRGB, as
     /// stored, a 2.4 power curve, or an HLG or PQ picture's signal with either curve for other
     /// float footage), a placed PDF / Illustrator page's framing (bit 5,
@@ -323,10 +326,19 @@ impl VectorSelection {
     }
 }
 
+/// A layer of a layered still: its file, index, name and smart object file.
+type LayerKey = (Arc<str>, u32, String, Option<String>);
+
+fn layer_key(f: &Footage) -> Option<LayerKey> {
+    f.layer.as_ref().map(|l| (f.path.as_str().into(), l.index, l.name.clone(), l.embedded.clone()))
+}
+
 #[derive(Default)]
 struct CacheState {
     lru: Lru,
     vector_problems: HashMap<VectorSelection, VectorProblem>,
+    /// What the last decode of a layer found to know about it ([`FootageSource::notice`]).
+    notices: HashMap<LayerKey, String>,
     /// Pictures being decoded right now, by what is decoded (a still's whole picture, a movie
     /// frame at its size): requests for them wait for that decode instead of decoding again.
     inflight: HashMap<Key, Arc<Flight>>,
@@ -410,9 +422,24 @@ impl CacheState {
         }
     }
 
+    /// Keep what a decode of `f`'s layer that started at `generation` found to know about it, and
+    /// log what is new.
+    fn layer_result(&mut self, f: &Footage, generation: u64, note: Option<String>) {
+        let Some(key) = layer_key(f).filter(|_| !self.stale(&f.path, generation)) else { return };
+        let Some(note) = note else {
+            self.notices.remove(&key);
+            return;
+        };
+        if self.notices.get(&key) != Some(&note) {
+            log::warn!("media: {note}");
+            self.notices.insert(key, note);
+        }
+    }
+
     /// Note that `path` was forgotten.
     fn forgot(&mut self, path: &str) {
         self.vector_problems.retain(|key, _| &*key.path != path);
+        self.notices.retain(|key, _| &*key.0 != path);
         self.generation = self.generation.saturating_add(1);
         if self.forgotten.len() >= MAX_FORGOTTEN {
             self.forgotten.clear();
@@ -1104,7 +1131,7 @@ impl MediaPool {
     /// Keep a frame of `width` by `height` as the frame of `path` (tests of the footage budget).
     #[cfg(test)]
     pub(crate) fn keep_test_frame(&self, path: &str, width: u32, height: u32) {
-        let key = Key { path: path.into(), frame: 0, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let key = Key { path: path.into(), frame: 0, layer: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let budget = self.inner.budget();
         lock(&self.inner.cache).lru.insert(key, Pixels::F32(Arc::new(Image::new(width, height))), Arc::default(), budget);
     }
@@ -1171,7 +1198,10 @@ impl MediaPool {
     /// Drop every cached frame and decoder, and what was found of them.
     pub fn clear(&self) {
         self.clear_frames();
-        lock(&self.inner.cache).vector_problems.clear();
+        let mut c = lock(&self.inner.cache);
+        c.vector_problems.clear();
+        c.notices.clear();
+        drop(c);
         let mut sources = lock(&self.inner.sources);
         sources.map.clear();
         sources.findings = Findings::default();
@@ -1783,7 +1813,7 @@ impl Inner {
             | (u8::from(footage.placed_page) << 5)
             | (u8::from(footage.mpeg_picture_clock) << 6);
         let matte = if footage.alpha == AlphaMode::Premultiplied { footage.premul_color.map(f32::to_bits) } else { [0; 3] };
-        let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let key = |path: &str, frame| Key { path: path.into(), frame, layer: None, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         match footage.kind {
             FootageKind::Sequence if !footage.sequence.is_empty() => {
                 let i = Self::frame_index(footage.frame_rate, t, footage.sequence_frames(), footage.loop_count);
@@ -1793,12 +1823,13 @@ impl Inner {
                     None => Loc { key: key(PLACEHOLDER, ((footage.width as i64) << 32) | footage.height as i64), media_t: None, float },
                 }
             }
-            // A layer of a layered still is keyed by its layer index and size mode (smart objects
-            // by their embedded file; PDF pages by their number).
+            // A layer of a layered still is keyed by its layer index, name and size mode (smart
+            // objects by their embedded file; PDF pages by their number).
             FootageKind::Still if footage.layer.is_some() || footage.page != 0 => {
                 let l = footage.layer.as_ref().map_or(0, |l| 1 + l.index as i64 * 2 + l.layer_size as i64 + if l.embedded.is_some() { 1 << 40 } else { 0 })
                     + ((footage.page as i64) << 42);
-                Loc { key: key(&footage.path, l), media_t: None, float }
+                let layer = footage.layer.as_ref().map(|l| (l.name.as_str().into(), l.embedded.as_deref().map(Into::into)));
+                Loc { key: Key { layer, ..key(&footage.path, l) }, media_t: None, float }
             }
             FootageKind::Still | FootageKind::Sequence | FootageKind::Model | FootageKind::Data => Loc { key: key(&footage.path, 0), media_t: None, float },
             FootageKind::Video | FootageKind::Audio => {
@@ -2253,13 +2284,21 @@ impl Inner {
                 Picture::Legacy => {}
             }
         }
+        let generation = lock(&self.cache).generation;
         let (bytes, file) = self.read_file(path);
         reads::note(file);
         let bytes = bytes?;
         if let Some(img) = crate::dpx::decode(path, &bytes)? {
             return Ok(dynamic_to_image(&img, op));
         }
-        if let Some(img) = crate::layered::decode(path, &bytes, footage, op)? {
+        let mut note = None;
+        let layered = crate::layered::decode(path, &bytes, footage, op, &mut note);
+        if note.is_some() {
+            // (a later session that found the picture on disk would show it without the notice)
+            reads::mark_incomplete();
+        }
+        lock(&self.cache).layer_result(footage, generation, note);
+        if let Some(img) = layered? {
             return Ok(img);
         }
         // (an OpenEXR compression the decoder lacks came out transparent or as a missing
@@ -2508,6 +2547,11 @@ impl FootageSource for MediaPool {
             return None;
         }
         lock(&self.inner.sources).findings.problem(&footage.path, footage.mpeg_picture_clock)
+    }
+
+    fn notice(&self, footage: &Footage) -> Option<String> {
+        let key = layer_key(footage).filter(|_| !footage.missing)?;
+        lock(&self.inner.cache).notices.get(&key).cloned()
     }
 
     fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
@@ -3404,7 +3448,7 @@ mod tests {
     fn lru_respects_budget_and_recycles() {
         let mut c = Lru::default();
         let img = || Pixels::F32(Arc::new(Image::new(16, 16))); // 4 KiB + overhead
-        let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let k = |i| Key { path: "a".into(), frame: i, layer: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let budget = 3 * (4096 + 64);
         for i in 0..10 {
             c.insert(k(i), img(), Arc::default(), budget);
@@ -3429,7 +3473,7 @@ mod tests {
         let px = 256 * std::mem::size_of::<Px>();
         {
             let mut c = lock(&pool.inner.cache);
-            let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+            let k = |i| Key { path: "a".into(), frame: i, layer: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
             for i in 0..3 {
                 c.lru.insert(k(i), Pixels::F32(Arc::new(Image::new(16, 16))), Arc::default(), usize::MAX);
             }
@@ -3453,7 +3497,7 @@ mod tests {
         let pool = MediaPool::unregistered(usize::MAX);
         let holder = pool.memory_holder();
         let px = 256 * std::mem::size_of::<Px>();
-        let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let k = |i| Key { path: "a".into(), frame: i, layer: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let held = Arc::new(Image::new(16, 16));
         let held_still = Arc::new(Image::new(8, 8));
         {
@@ -3513,7 +3557,7 @@ mod tests {
     #[test]
     fn lru_keeps_8_bit_frames_apart_at_a_quarter_of_the_bytes() {
         let mut c = Lru::default();
-        let k = |q8| Key { path: "a".into(), frame: 0, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8 };
+        let k = |q8| Key { path: "a".into(), frame: 0, layer: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8 };
         c.insert(k(false), Pixels::F32(Arc::new(Image::new(16, 16))), Arc::default(), usize::MAX);
         c.insert(k(true), Pixels::Q8(Arc::new(Frame8 { width: 16, height: 16, rgba: vec![0; 16 * 16 * 4] })), Arc::default(), usize::MAX);
         assert!(matches!(c.get(&k(false)), Some((Pixels::F32(_), _))) && matches!(c.get(&k(true)), Some((Pixels::Q8(_), _))));
@@ -4057,7 +4101,7 @@ mod tests {
     /// the frame cache has moved on.
     #[test]
     fn recent_whole_stills_are_capped_and_expire() {
-        let key = |i| Key { path: "/s.exr".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let key = |i| Key { path: "/s.exr".into(), frame: i, layer: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let mut c = CacheState::default();
         // 64 KiB each (64 × 64 pixels of 16 bytes), a budget of 512 KiB: room for 4.
         for i in 0..6 {
