@@ -266,3 +266,46 @@ fn rms(v: impl Iterator<Item = f32>) -> f32 {
     let (s, n) = v.fold((0.0f64, 0usize), |(s, n), x| (s + (x as f64) * (x as f64), n + 1));
     (s / n.max(1) as f64).sqrt() as f32
 }
+
+/// Both opacities round to the same undithered 8-bit matte. A deep render into
+/// 10-bit video must still distinguish them, including the separate WebM writer.
+#[test]
+fn deep_mattes_survive_movie_packing() {
+    use effectcraft_export::render_queue::{Channels, ColorDepth};
+    let d = out_dir("deep-matte");
+    let (mut p, cid) = project(None);
+    let settings = RenderSettings {
+        time_span: TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.1) },
+        color_depth: ColorDepth::Bpc16,
+        ..Default::default()
+    };
+    for format in [OutputFormat::Hevc, OutputFormat::Av1, OutputFormat::WebM, OutputFormat::ProRes] {
+        let mut om = module(format, 1);
+        om.codec.profile = CodecProfile::Main10;
+        om.codec.quality = 100;
+        om.webm_codec = WebmVideoCodec::Av1;
+        om.channels = Channels::Alpha;
+        let mut encode = |opacity| {
+            let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+            layer.in_point = Tick::ZERO;
+            layer.props.prop_mut("transform/opacity").unwrap().value = effectcraft_keyframe::Value::Scalar(opacity);
+            let path = d.join(format!("{format:?}-{opacity}.{}", format.extension()));
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &settings,
+                output: &om,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            export(&job, &mut |_| true).unwrap();
+            std::fs::read(path).unwrap()
+        };
+        assert!(encode(50.02) != encode(50.36), "{format:?} lost sub-8-bit coverage");
+    }
+}

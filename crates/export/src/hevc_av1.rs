@@ -3,11 +3,12 @@
 //! Module's [`VideoCodecOptions`].
 
 use craft_media::isobmff::{Av1Config, CodecConfig, FourCc, HevcConfig, SampleEntry};
+use effectcraft_project::BitDepth;
 use effectcraft_project::render_queue::{CodecProfile, OutputModule, RateControlMode, VideoCodecOptions};
 use effectcraft_time::FrameRate;
 use rayon::prelude::*;
 
-use crate::encode::{Codes, Packet, VideoEncoder};
+use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder};
 use crate::{ExportError, Result};
 
 fn enc_err(e: impl std::fmt::Display) -> ExportError {
@@ -46,10 +47,30 @@ pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: 
 }
 
 #[derive(Default)]
-struct Planes {
+pub(crate) struct Planes {
     y: Vec<u16>,
     u: Vec<u16>,
     v: Vec<u16>,
+}
+
+impl Planes {
+    pub(crate) fn main10(source: &crate::deep::Source, w: usize, h: usize) -> Self {
+        let n = w.div_ceil(2) * h.div_ceil(2);
+        let mut p = Self { y: vec![0; w * h], u: vec![0; n], v: vec![0; n] };
+        source.pack::<2, 2>(w, &mut p.y, &mut p.u, &mut p.v);
+        p
+    }
+
+    fn prepare<'a>(&'a mut self, pixels: &'a Pixels, w: usize, h: usize, bits: u8) -> Result<&'a Self> {
+        match pixels {
+            Pixels::Main10(p) if bits == 10 => Ok(p),
+            Pixels::Rgba(rgba) => {
+                rgba_to_yuv420_bits(rgba, w, h, bits, &mut self.y, &mut self.u, &mut self.v);
+                Ok(self)
+            }
+            _ => Err(enc_err("unexpected HEVC/AV1 input")),
+        }
+    }
 }
 
 pub(crate) struct Hevc {
@@ -96,10 +117,12 @@ impl VideoEncoder for Hevc {
         crate::encode::tag_nclx_limited(&mut entry, self.codes);
         entry
     }
-    fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
+    fn input(&self, depth: BitDepth) -> Input {
+        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 } else { Input::Rgba8 }
+    }
+    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
         let (w, h) = (self.w as usize, self.h as usize);
-        let p = &mut self.planes;
-        rgba_to_yuv420_bits(rgba, w, h, self.bits, &mut p.y, &mut p.u, &mut p.v);
+        let p = self.planes.prepare(pixels, w, h, self.bits)?;
         let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&frame).map_err(enc_err)?;
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
@@ -154,10 +177,12 @@ impl VideoEncoder for Av1 {
         crate::encode::tag_nclx_limited(&mut entry, self.codes);
         entry
     }
-    fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
+    fn input(&self, depth: BitDepth) -> Input {
+        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 } else { Input::Rgba8 }
+    }
+    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
         let (w, h) = (self.w as usize, self.h as usize);
-        let p = &mut self.planes;
-        rgba_to_yuv420_bits(rgba, w, h, self.bits, &mut p.y, &mut p.u, &mut p.v);
+        let p = self.planes.prepare(pixels, w, h, self.bits)?;
         let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&frame).map_err(enc_err)?;
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])

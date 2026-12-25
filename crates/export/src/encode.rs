@@ -5,12 +5,14 @@
 use std::io::Write;
 
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use craft_video::prores::{ChromaFormat, Frame};
 use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile, ResizeQuality};
-use effectcraft_project::{Comp, ProjectSettings};
+use effectcraft_project::{BitDepth, Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
+use crate::hevc_av1::Planes;
 use crate::pipeline::Stage;
 use crate::{Cx, ExportError, Report, Result, State, batch_size, wants_audio};
 
@@ -66,11 +68,33 @@ pub(crate) struct Packet {
     pub(crate) cto: i32,
 }
 
-/// A frame for the movie encoder: 8-bit RGBA, or 8-bit 4:2:0 planes already converted on the
-/// render threads (for encoders whose [`VideoEncoder::takes_yuv420`] is true).
+/// Negotiate once per job. Only deep renders going to a 10-bit encoder bypass
+/// RGBA8. Keep 8-bpc renders byte-compatible even with a Main 10 profile.
+#[derive(Clone, Copy)]
+pub(crate) enum Input {
+    Rgba8,
+    Yuv420,
+    Main10,
+    ProRes(ChromaFormat),
+}
+
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
     Yuv420(Yuv420),
+    Main10(Planes),
+    ProRes(craft_video::prores::Result<Frame>),
+}
+
+impl Input {
+    pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
+        let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
+        match self {
+            Self::Rgba8 => Pixels::Rgba(job.pixels(img, comp, channels, w, h)),
+            Self::Yuv420 => Pixels::Yuv420(Yuv420::from_rgba(&job.pixels(img, comp, channels, w, h), w as usize, h as usize)),
+            Self::Main10 => Pixels::Main10(Planes::main10(&source, w as usize, h as usize)),
+            Self::ProRes(chroma) => Pixels::ProRes(source.prores(w, h, chroma)),
+        }
+    }
 }
 
 /// BT.709 limited-range 8-bit 4:2:0 planes ([`rgba_to_yuv420`], or Y then U and V from the
@@ -101,14 +125,8 @@ impl Yuv420 {
 
 pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
-    fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>>;
-    /// Whether frames should come as [`Pixels::Yuv420`] (converted while other frames render).
-    fn takes_yuv420(&self) -> bool {
-        false
-    }
-    fn encode_yuv420(&mut self, _frame: &Yuv420, _index: u64) -> Result<Vec<Packet>> {
-        Err(ExportError::Unsupported("this encoder takes RGBA frames".into()))
-    }
+    fn input(&self, depth: BitDepth) -> Input;
+    fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
     fn flush(&mut self) -> Result<Vec<Packet>>;
     /// Edit-list media start (B-frame delay) in the track timescale.
     fn media_start(&self) -> Option<i64> {
@@ -122,9 +140,6 @@ struct H264 {
     h: u32,
     rate: FrameRate,
     codes: Codes,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
 }
 
 impl H264 {
@@ -137,7 +152,7 @@ impl H264 {
         cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps * 3 / 2 };
         cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
-        Ok(H264 { enc, w, h, rate, codes, y: vec![], u: vec![], v: vec![] })
+        Ok(H264 { enc, w, h, rate, codes })
     }
     fn packets(&self, ps: Vec<craft_video::h264::Packet>) -> Vec<Packet> {
         ps.into_iter().map(|p| Packet { data: p.data, key: p.keyframe, cto: (p.pts - p.dts) as i32 }).collect()
@@ -154,20 +169,13 @@ impl VideoEncoder for H264 {
         tag_nclx_limited(&mut entry, self.codes);
         entry
     }
-    fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
-        let (mut y, mut u, mut v) = (std::mem::take(&mut self.y), std::mem::take(&mut self.u), std::mem::take(&mut self.v));
-        rgba_to_yuv420(rgba, self.w as usize, self.h as usize, &mut y, &mut u, &mut v);
-        let planes = Yuv420::Planes { y, u, v };
-        let r = self.encode_yuv420(&planes, index);
-        if let Yuv420::Planes { y, u, v } = planes {
-            (self.y, self.u, self.v) = (y, u, v);
-        }
-        r
+    fn input(&self, _: BitDepth) -> Input {
+        Input::Yuv420
     }
-    fn takes_yuv420(&self) -> bool {
-        true
-    }
-    fn encode_yuv420(&mut self, p: &Yuv420, index: u64) -> Result<Vec<Packet>> {
+    fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+        let Pixels::Yuv420(p) = pixels else {
+            return Err(enc("H.264 requires 8-bit 4:2:0 planes"));
+        };
         let (w, cw) = (self.w as usize, (self.w as usize).div_ceil(2));
         let (y, u, v) = p.slices(w, self.h as usize);
         let frame = craft_video::h264::YuvFrame { y, u, v, y_stride: w, uv_stride: cw };
@@ -248,8 +256,23 @@ impl ProRes {
         }
         ProRes { enc: craft_video::prores::Encoder::with_config(cfg), profile, w, h, alpha, colr }
     }
-    fn is_444(&self) -> bool {
-        matches!(self.profile, craft_video::prores::Profile::P4444 | craft_video::prores::Profile::P4444Xq)
+    fn chroma(&self) -> ChromaFormat {
+        match self.profile {
+            craft_video::prores::Profile::P4444 | craft_video::prores::Profile::P4444Xq => ChromaFormat::Yuv444,
+            _ => ChromaFormat::Yuv422,
+        }
+    }
+
+    fn pack_rgba8(&self, rgba: &[u8]) -> Result<Frame> {
+        let chroma = self.chroma();
+        let mut fr = Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?;
+        rgba_to_yuv_10(rgba, self.w as usize, self.h as usize, chroma == ChromaFormat::Yuv444, &mut fr.y, &mut fr.cb, &mut fr.cr);
+        if let Some(a) = fr.alpha.as_mut() {
+            for (d, s) in a.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
+                *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
+            }
+        }
+        Ok(fr)
     }
 }
 
@@ -261,16 +284,20 @@ impl VideoEncoder for ProRes {
         }
         entry
     }
-    fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
-        let chroma = if self.is_444() { craft_video::prores::ChromaFormat::Yuv444 } else { craft_video::prores::ChromaFormat::Yuv422 };
-        let mut fr = craft_video::prores::Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?;
-        rgba_to_yuv_10(rgba, self.w as usize, self.h as usize, self.is_444(), &mut fr.y, &mut fr.cb, &mut fr.cr);
-        if let Some(a) = fr.alpha.as_mut() {
-            for (d, s) in a.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
-                *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
+    fn input(&self, depth: BitDepth) -> Input {
+        if depth == BitDepth::Bpc8 { Input::Rgba8 } else { Input::ProRes(self.chroma()) }
+    }
+    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
+        let converted;
+        let frame = match pixels {
+            Pixels::ProRes(frame) => frame.as_ref().map_err(enc)?,
+            Pixels::Rgba(rgba) => {
+                converted = self.pack_rgba8(rgba)?;
+                &converted
             }
-        }
-        let data = self.enc.encode(&fr).map_err(enc)?;
+            _ => return Err(enc("unexpected ProRes input")),
+        };
+        let data = self.enc.encode(frame).map_err(enc)?;
         Ok(vec![Packet { data, key: true, cto: 0 }])
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
@@ -382,24 +409,22 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
-    let batch = batch_size();
-    let yuv = venc.takes_yuv420();
-    let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
-        let px = job.pixels(&img, comp, channels, w, h);
-        if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) }
+    let input = venc.input(job.project.settings.bit_depth);
+    // Two batches can coexist. Keep the same byte ceiling as the old RGBA8 batches
+    // even with full-resolution 10-bit chroma and alpha (up to 8 bytes/pixel).
+    let batch = match input {
+        Input::ProRes(ChromaFormat::Yuv444) => batch_size() / 2,
+        Input::ProRes(ChromaFormat::Yuv422) if !w.is_multiple_of(2) => batch_size() / 2,
+        _ => batch_size(),
     };
+    let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
     // H.264 frames the accelerator can convert itself come back as planes (12 MB instead of
     // 133 MB of RGBA f32 read back at 4K); everything else renders and converts as before.
     // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-    let gpu_yuv = yuv && channels == Channels::Rgb && !job.deferred();
+    let gpu_yuv = matches!(input, Input::Yuv420) && channels == Channels::Rgb && !job.deferred();
     let batch_frames = async |ks: Vec<u64>| -> Vec<Pixels> {
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
-    let encode = |venc: &mut Box<dyn VideoEncoder>, px: &Pixels, index: u64| match px {
-        Pixels::Rgba(rgba) => venc.encode(rgba, index),
-        Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
-    };
-
     let beside = crate::pipeline::Beside::shared();
     let total = st.total;
 
@@ -412,7 +437,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
             for (k, px) in first.iter().enumerate() {
-                pending.extend(job.timed(Stage::Encode, || encode(&mut venc, px, k as u64))?);
+                pending.extend(job.timed(Stage::Encode, || venc.encode(px, k as u64))?);
             }
             Ok(pending)
         })
@@ -531,7 +556,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let (done, next) = job
             .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
                 for (k, px) in frames.iter().enumerate() {
-                    let ps = job.timed(Stage::Encode, || encode(&mut venc, px, i + k as u64))?;
+                    let ps = job.timed(Stage::Encode, || venc.encode(px, i + k as u64))?;
                     job.timed(Stage::Write, || write_video(&mut mux, ps))?;
                 }
                 audio_until(&mut mux, frame_end_time(end), &mut cursor)
