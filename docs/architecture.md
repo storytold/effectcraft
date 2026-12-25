@@ -246,8 +246,12 @@ completions cannot move it backwards. This avoids freezing until a slider or lay
 Frames at other times or with other render options are never substituted. Obsolete queued jobs
 are dropped; running jobs finish into the cache. The frames share one memory budget with
 the other big caches (Settings ▸ Memory & CPU); when it is full the memory accountant frees the
-least valuable data first, by cost to make again per byte and time since last use. The timeline's green bar counts cached frames
-of the current content and viewer settings.
+least valuable data first, by cost to make again per byte and time since last use.
+Frames of a series (comp content, scale, view and options) that no viewer shows, no preview plays
+and nothing requested for `STALE_GRACE` (3 s) leave RAM too, with the project snapshot they kept;
+frames already in the disk cache load from it again, and the others render again when needed. The
+timeline's green bar
+counts cached frames of the current content and viewer settings.
 Resolution Auto renders the pixels the magnification needs, as in After Effects (Full above
 50 %, Half down to 33.3 %, Third down to 25 %, then Quarter). The Resolution is the comp's
 (`Comp::resolution`, saved with the project): setting it is no undo step (undo, redo and history

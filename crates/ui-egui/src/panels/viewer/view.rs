@@ -95,6 +95,7 @@ pub(super) fn aux_views(
         let drawn = pic.drawn.as_ref().map(|(k, _)| *k).filter(|k| k.comp == cid.0);
         let lens = crate::app::viewer_frames::PaneLens { view: (comp.has_3d() && !through_active).then_some(cam), camera: picked_camera };
         let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, lens, pos, drawn);
+        app.shown_series.extend([key].into_iter().chain(drawn));
         let mut changed = false;
         if let Some((k, img)) = got
             && pane_step(k, drawn, pic.failed) == PaneStep::Convert
