@@ -22,6 +22,32 @@ pub fn round_pos(v: f32) -> f32 {
     if v - t >= 0.5 { t + 1.0 } else { t }
 }
 
+/// Convert two full, even-width RGBA8 rows to limited-range BT.709.
+/// Supply two rows of Y and one half-width row each of U and V.
+/// `quantize` takes a code in 8-bit units before rounding and scaling.
+/// Accumulate each chroma cell in raster order. Regrouping the sums
+/// can change which way a half-step rounds.
+pub fn yuv420_row_pair<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
+    let (top, bottom) = rgba.split_at(rgba.len() / 2);
+    let (yt, yb) = y.split_at_mut(y.len() / 2);
+    let src = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
+    let dst = yt.as_chunks_mut::<2>().0.iter_mut().zip(yb.as_chunks_mut::<2>().0);
+    for (((a, b), (ya, yb)), (u, v)) in src.zip(dst).zip(u.iter_mut().zip(v)) {
+        let (mut cb, mut cr) = (0.0, 0.0);
+        for (row, luma) in [(a, ya), (b, yb)] {
+            for (pixel, out) in row.as_chunks::<4>().0.iter().zip(luma) {
+                let (r, g, b) = (UNIT8[pixel[0] as usize], UNIT8[pixel[1] as usize], UNIT8[pixel[2] as usize]);
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                *out = quantize(16.0 + 219.0 * l);
+                cb += (b - l) / 1.8556;
+                cr += (r - l) / 1.5748;
+            }
+        }
+        *u = quantize(128.0 + 224.0 * cb / 4.0);
+        *v = quantize(128.0 + 224.0 * cr / 4.0);
+    }
+}
+
 /// BT.709 limited-range 8-bit 4:2:0 from RGBA8 (2×2 chroma average; alpha ignored).
 pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -29,6 +55,12 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
+        if w.is_multiple_of(2) && h.is_multiple_of(2) {
+            // Limited-range codes are in [16, 240], so adding half and truncating
+            // rounds exactly as round_pos without needing the safety clamp.
+            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| (x + 0.5) as u8);
+            return;
+        }
         let mut acc = vec![(0f32, 0f32, 0f32); cw];
         for (dy, yrow) in yr.chunks_exact_mut(w).enumerate() {
             let src = &rgba[(cy * 2 + dy) * w * 4..][..w * 4];

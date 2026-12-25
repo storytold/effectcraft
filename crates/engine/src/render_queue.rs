@@ -853,15 +853,31 @@ impl Session {
                 Some((item.comp, rules, Some(QueuedSamples::new(&item.settings, comp))))
             })
             .collect();
-        let mut seen_nested = Vec::new();
+        // Most queues visit only a few nested comps. Index large traversals once,
+        // keeping every rule that can change which layers or proxies are drawn.
+        const LINEAR_LIMIT: usize = 32;
+        let mut small = Vec::new();
+        let mut indexed = std::collections::HashSet::new();
+        let mut first_visit = |id, QueuedRules { effects, solo_off, guides, proxy }| {
+            let key = (id, effects as u8, solo_off, guides, proxy);
+            if small.len() < LINEAR_LIMIT {
+                if small.contains(&key) {
+                    return false;
+                }
+                small.push(key);
+                if small.len() == LINEAR_LIMIT {
+                    indexed.extend(small.iter().copied());
+                }
+                true
+            } else {
+                indexed.insert(key)
+            }
+        };
         let mut missing = std::collections::BTreeSet::new();
         while let Some((id, rules, samples)) = stack.pop() {
             // Items of the same top-level comp can have different frame rates or field times.
-            if samples.is_none() {
-                if seen_nested.contains(&(id, rules)) {
-                    continue;
-                }
-                seen_nested.push((id, rules));
+            if samples.is_none() && !first_visit(id, rules) {
+                continue;
             }
             let Some(comp) = self.project.comp(id) else { continue };
             // Nested comps may be stretched or time-remapped. Keep their full duration
