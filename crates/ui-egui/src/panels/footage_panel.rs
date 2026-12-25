@@ -115,9 +115,17 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let play_id = egui::Id::unique("footage-playing");
     let playing: bool = ctx.data(|d| d.get_temp(play_id).unwrap_or(false));
     if playing {
+        // `footage.setTime` snaps to the nearest frame, so playback advances its own unsnapped
+        // clock: adding one repaint's dt to the snapped time rounds back to the same frame
+        // whenever dt is at most half a frame (60 Hz on 30 fps), and playback would stall.
+        // A clock more than a frame from the panel's time is stale (a scrub, a new item): restart there.
+        let pos_id = egui::Id::unique("footage-play-clock");
+        let frame = fr.frame_duration().seconds();
+        let pos: f64 = ctx.data(|d| d.get_temp(pos_id)).filter(|p: &f64| (p - view.time.seconds()).abs() < frame).unwrap_or(view.time.seconds());
         let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
-        let next = view.time.seconds() + dt;
-        let next = if next >= dur.seconds() - fr.frame_duration().seconds() { 0.0 } else { next };
+        let next = pos + dt;
+        let next = if next >= dur.seconds() - frame { 0.0 } else { next };
+        ctx.data_mut(|d| d.insert_temp(pos_id, next));
         let _ = app.session.execute("footage.setTime", json!({"time": next}));
         ctx.request_repaint();
     }

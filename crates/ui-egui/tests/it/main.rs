@@ -45,6 +45,7 @@ mod ui_export_overwrite;
 mod ui_expression_values;
 mod ui_flowchart_keyboard;
 mod ui_font_search;
+mod ui_footage_panel_playback;
 mod ui_form_fit;
 mod ui_frame_render_time;
 mod ui_frame_step;
