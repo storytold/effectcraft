@@ -1012,6 +1012,33 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     assert!(super::camera::bounds_center(&[]).is_none());
 }
 
+#[test]
+fn repeated_unlit_samples_match_scalar_additions_including_clipped_and_translucent_pixels() {
+    use effectcraft_keyframe::Keyframe;
+
+    let (mut p, cid, comp) = setup();
+    let pos = [100.5, 50.0, 0.0];
+    let mut l = solid3(&mut p, &comp, [1.7, 0.1, 0.3], 10, 10, pos);
+    // Hold through all but the final sample, then step out of the frame.
+    l.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3(pos)).hold(), Keyframe::new(comp.frame_duration(), Value::Vec3([500.0, 50.0, 0.0]))];
+    push(&mut p, cid, l);
+    let single = render(&p, cid);
+    let c = p.comp_mut(cid).unwrap();
+    c.shutter_angle = 360.0;
+    c.shutter_phase = 0.0;
+    c.motion_blur_samples = 64;
+    c.layers[0].switches.motion_blur = true;
+    let blurred = render(&p, cid);
+    assert!(single.data.iter().any(|px| px[3] > 0.0 && px[3] < 1.0));
+    for (px, got) in single.data.iter().zip(&blurred.data) {
+        let expected = px.map(|v| (0..63).fold(0.0, |sum, _| sum + v) / 64.0);
+        assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "materialOptions/acceptsShadows", Value::Enum(2));
+    assert!(render(&p, cid).data.iter().all(|px| px[3] == 0.0));
+}
+
 /// A motion-blurred 3D layer that leaves the frame during the shutter: each sub-sample keeps its
 /// share of the requested count, so the one sub-sample that sees a pixel doesn't take the weight
 /// of the sub-samples that fell outside the frame.

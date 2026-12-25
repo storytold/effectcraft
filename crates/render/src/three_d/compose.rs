@@ -51,6 +51,7 @@ pub(crate) struct Item<'a> {
     buf: Arc<Buf>,
     bicubic: bool,
     geos: Vec<Geo>,
+    repeat_texel: bool,
     /// Motion-blur sub-samples requested (≥ `geos.len()`): a sub-sample with no geometry (the
     /// plane off the frame, edge-on or behind the camera then) is dropped from `geos` but still
     /// counts, so the samples that remain keep their share instead of filling in for it.
@@ -148,6 +149,18 @@ fn geo(cam: &CameraState, world: Mat4, b: [f64; 4], comp: (f64, f64), scale: f64
 fn buf_bounds(buf: &Buf) -> [f64; 4] {
     let s = buf.scale.max(1e-9);
     [-buf.offset[0] / s, -buf.offset[1] / s, (buf.img.width as f64 - buf.offset[0]) / s, (buf.img.height as f64 - buf.offset[1]) / s]
+}
+
+/// Compare exactly the inputs to unproject. Lit samples also depend on the world
+/// transform, normal and viewer, so only unlit fragments can reuse a texel.
+fn same_projection(geos: &[Geo]) -> bool {
+    let [first, rest @ ..] = geos else { return false };
+    !rest.is_empty()
+        && rest.iter().all(|g| {
+            g.cam.ortho == first.cam.ortho
+                && g.depth.map(f64::to_bits) == first.depth.map(f64::to_bits)
+                && g.hinv.0.map(|row| row.map(f64::to_bits)) == first.hinv.0.map(|row| row.map(f64::to_bits))
+        })
 }
 
 /// Inverse-map an output pixel centre onto a plane: (u, v, camera depth).
@@ -326,6 +339,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         order,
         bicubic: matches!(r.sampling(layer), effectcraft_raster::Sampling::Bicubic),
         buf,
+        repeat_texel: !r.defer_dof && mat.accepts_shadows != 2 && same_projection(&geos),
         geos,
         samples: n,
         opacity: ctx.opacity(layer) as f32 * r.opacity_mul(),
@@ -737,16 +751,31 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    for g in &it.geos {
-        let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
+    if it.repeat_texel && lights.is_empty() {
+        let (u, v, z) = unproject(it.geos.first()?, sx, sy)?;
         let t = it.texel(u, v);
         if t[3] <= 1e-6 {
-            continue;
+            return None;
         }
-        depth.get_or_insert(z);
-        let px = shade_texel(it, g, u, v, t, lights, casters);
-        for c in 0..4 {
-            acc[c] += px[c];
+        depth = Some(z);
+        // Repeat additions for surviving geometries only. Multiplication rounds differently.
+        for _ in 0..it.geos.len() {
+            for c in 0..4 {
+                acc[c] += t[c];
+            }
+        }
+    } else {
+        for g in &it.geos {
+            let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
+            let t = it.texel(u, v);
+            if t[3] <= 1e-6 {
+                continue;
+            }
+            depth.get_or_insert(z);
+            let px = shade_texel(it, g, u, v, t, lights, casters);
+            for c in 0..4 {
+                acc[c] += px[c];
+            }
         }
     }
     let depth = depth?;
