@@ -137,6 +137,63 @@ const UPLOAD_OWNER: u64 = 0;
 /// Readback staging buffers kept for reuse across sizes (bytes).
 const STAGING_BUDGET: u64 = 256 << 20;
 
+/// Buffers of one size kept for reuse: GPU frames in flight read back at the same size at once,
+/// and each takes one.
+const STAGING_PER_SIZE: usize = 2;
+
+/// Keep up to [`STAGING_PER_SIZE`] buffers of one size, even when together they pass
+/// [`STAGING_BUDGET`] (a 4096×2160 f32 frame is 142 MB, so two are 283 MB): a single one must
+/// fit. Dropping the second buffer would allocate and free a mapped buffer of that size on
+/// every frame.
+///
+/// When the total would pass the budget, other sizes are evicted to make room (layers whose
+/// bounds change every frame read back at a new size each time). The exception is a pair that
+/// is over the budget by itself: a smaller size doesn't evict it, it is dropped instead (a
+/// small readback, such as a histogram, must not cost two large allocations on the next
+/// frame), so the pool stays within the budget or that pair. A larger size does evict it.
+fn keep_staging<T>(pool: &mut HashMap<u64, Vec<T>>, size: u64, buf: T) {
+    let same = pool.get(&size).map_or(0, Vec::len);
+    if same >= STAGING_PER_SIZE || size > STAGING_BUDGET {
+        return;
+    }
+    let held: u64 = pool.iter().map(|(k, v)| k * v.len() as u64).sum();
+    if held.saturating_add(size) > STAGING_BUDGET {
+        let over_budget = pool.iter().filter(|(k, v)| **k != size && **k * v.len() as u64 > STAGING_BUDGET).map(|(k, _)| *k).max();
+        if over_budget.is_some_and(|big| size < big) {
+            return;
+        }
+        pool.retain(|k, _| *k == size);
+    }
+    pool.entry(size).or_default().push(buf);
+}
+
+#[test]
+fn staging_counts_concurrent_returns_of_the_same_size() {
+    let mut pool = HashMap::new();
+    let large = STAGING_BUDGET / 2 + 1;
+    keep_staging(&mut pool, large, ());
+    keep_staging(&mut pool, large, ());
+    keep_staging(&mut pool, large, ());
+    assert_eq!(pool[&large].len(), STAGING_PER_SIZE, "two frames in flight each reuse one");
+    keep_staging(&mut pool, STAGING_BUDGET + 1, ());
+    assert!(pool.contains_key(&large), "an uncacheable buffer shouldn't evict reusable ones");
+    assert!(!pool.contains_key(&(STAGING_BUDGET + 1)));
+    for other in [4 << 10, STAGING_BUDGET / 4, large - 1] {
+        keep_staging(&mut pool, other, ());
+        assert_eq!(pool[&large].len(), STAGING_PER_SIZE, "a smaller readback keeps the over-budget pair");
+        assert!(!pool.contains_key(&other), "and is not kept beside it");
+    }
+    let larger = STAGING_BUDGET / 2 + 10;
+    keep_staging(&mut pool, larger, ());
+    assert!(!pool.contains_key(&large), "a larger size evicts the over-budget pair");
+    assert!(pool.contains_key(&larger));
+    let small = STAGING_BUDGET / 2;
+    keep_staging(&mut pool, small, ());
+    keep_staging(&mut pool, small, ());
+    assert!(!pool.contains_key(&larger));
+    assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
+}
+
 /// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
@@ -2415,14 +2472,7 @@ impl<'g> Enc<'g> {
         // Layers whose bounds change every frame read back at a new size each time: drop the
         // other sizes once over budget, or mapped host memory grows for the whole render (#2081).
         if let Ok(mut s) = self.g.staging.lock() {
-            let held: u64 = s.iter().map(|(k, v)| k.saturating_mul(v.len() as u64)).sum();
-            if held.saturating_add(size) > STAGING_BUDGET {
-                s.retain(|k, _| *k == size);
-            }
-            let v = s.entry(size).or_default();
-            if v.len() < 2 && size <= STAGING_BUDGET {
-                v.push(buf);
-            }
+            keep_staging(&mut s, size, buf);
         }
         Some(out)
     }

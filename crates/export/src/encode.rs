@@ -13,7 +13,7 @@ use web_time::Instant;
 
 use crate::pipeline::{Beside, Stage};
 use crate::reuse::Reuse;
-use crate::{Cx, ExportError, Report, Result, State, batch_size, wants_audio};
+use crate::{Cx, ExportError, Report, Result, State, wants_audio};
 
 fn enc(e: impl std::fmt::Display) -> ExportError {
     ExportError::Encode(e.to_string())
@@ -490,8 +490,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let codes = output_codes(&job.project.settings, channels);
     let total = st.total;
-    let batch = batch_size();
-    let beside = if total > batch && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
+    let window = crate::admission::admit(job, comp, st.total);
+    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
     let make_encoder = || -> Result<Box<dyn VideoEncoder + '_>> {
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, beside)?),
@@ -504,9 +504,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.prores_profile);
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
-    let mut reuse = Reuse::<Packet>::new(job, w, h, total);
-    let workers =
-        if brand == Brand::Mov && reuse.is_none() { mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, batch) as usize) } else { 1 };
+    let mut reuse = Reuse::<Packet>::new(job, w, h, total, window.frames);
+    let workers = if brand == Brand::Mov && reuse.is_none() {
+        mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, window.frames) as usize)
+    } else {
+        1
+    };
     let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
     let yuv = encoders[0].takes_yuv420();
     let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
@@ -521,7 +524,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
-    let encode_cap = || if workers > 1 { window_cap(workers, batch as usize, job.cpu_cap()) } else { None };
+    let encode_cap = || if workers > 1 { window_cap(workers, window.frames as usize, job.cpu_cap()) } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);
 
     // Only overlapping batches need a separate render budget. Create the
@@ -533,9 +536,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     // Each batch encodes while the next one renders.
-    let first_end = batch.min(total);
+    let first_end = window.movie_end(0, total);
     let mut first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
-    let next_end = (first_end + batch).min(total);
+    let next_end = window.movie_end(first_end, total);
     let cap = encode_cap();
     let (pending, mut ready) = job
         .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
@@ -661,7 +664,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             })
         })
     };
-    let frame_end_time = |k: u64| -> Tick { if k >= total { span_end } else { job.settings.frame_time(comp, k) } };
+    let mut audio_after = |mux: &mut Writer, end: u64, cursor: &mut i64| {
+        if window.ends_group(end, total) {
+            let until = if end == total { span_end } else { job.settings.frame_time(comp, end) };
+            audio_until(mux, until, cursor)?;
+        }
+        Ok(())
+    };
     job.timed(Stage::Write, || write_video(&mut mux, &pending))?;
     reuse = match (reuse, seed) {
         (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
@@ -671,11 +680,11 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         _ => None,
     };
     drop(pending);
-    audio_until(&mut mux, frame_end_time(first_end), &mut cursor)?;
+    audio_after(&mut mux, first_end, &mut cursor)?;
     let mut i = first_end;
     while i < total {
-        let end = (i + batch).min(total);
-        let next_end = (end + batch).min(total);
+        let end = window.movie_end(i, total);
+        let next_end = window.movie_end(end, total);
         let mut frames = std::mem::take(&mut ready);
         let cap = encode_cap();
         let (done, next) = job
@@ -704,7 +713,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 } else {
                     encode_batch(&mut encoders, &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps)))?;
                 }
-                audio_until(&mut mux, frame_end_time(end), &mut cursor)
+                audio_after(&mut mux, end, &mut cursor)
             })
             .await?;
         done?;
