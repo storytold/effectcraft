@@ -41,6 +41,14 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         },
         "ec.sim.particleplayground" => playground(e, ctx, b, &geo),
         "ec.noise.curlnoise" => curl_noise(e, ctx, b),
+        // Match the planners' identity checks before reading any pixels, including the
+        // scatter distance's f32 conversion and the twists' f64 conversion to radians.
+        "ec.sim.ccpixelpolly" if ctx.time - ctx.params.f("startTime") <= 0.0 => Some(b),
+        "ec.sim.ccscatterize"
+            if ctx.params.f("scatter") as f32 == 0.0 && ctx.params.f("rightTwist").to_radians() == 0.0 && ctx.params.f("leftTwist").to_radians() == 0.0 =>
+        {
+            Some(b)
+        }
         _ => {
             // Textured triangles and squares sample the layer only in the raster pass.
             let cpu = if id == "ec.sim.ccpixelpolly" && matches!(ctx.params.e("object"), 1 | 3) { geo } else { Buf { img: e.download(&b.img)?, ..geo } };

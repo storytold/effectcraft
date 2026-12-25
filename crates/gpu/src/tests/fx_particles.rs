@@ -187,3 +187,14 @@ fn textured_shards_keep_the_source_resident() {
         assert_eq!(extra > 0, matches!(object, 0 | 2));
     }
 }
+
+#[test]
+fn stationary_particle_effects_keep_input_resident() {
+    let Some((extra, _)) = super::effect_readback_bytes("ec.sim.ccpixelpolly", &[("object", e(0)), ("startTime", n(0.25))]) else { return };
+    assert_eq!(extra, 0);
+    for twist in [0.0, 20.0] {
+        let vals = [("scatter", n(0.0)), ("leftTwist", n(0.0)), ("rightTwist", n(twist))];
+        let Some((extra, _)) = super::effect_readback_bytes("ec.sim.ccscatterize", &vals) else { return };
+        assert_eq!(extra > 0, twist != 0.0);
+    }
+}
