@@ -401,8 +401,9 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             let mut rect = lr;
             for (d, &old) in comps.iter().enumerate() {
                 let mut x = old;
-                let unit = if d + 1 == comps.len() { "%" } else { "" };
-                let r = ui.add(widgets::drag_value_unit(egui::DragValue::new(&mut x).speed(0.5).max_decimals(1), unit));
+                // The % is written once, after the last value, and read in every one.
+                let drag = egui::DragValue::new(&mut x).speed(0.5).max_decimals(1);
+                let r = if d + 1 == comps.len() { ui.add(widgets::drag_value_unit(drag, "%")) } else { ui.add(widgets::drag_value_reading(drag, "%")) };
                 app.auto.add(&format!("{auto}.{d}"), r.rect, &p.name);
                 rect = rect.union(r.rect);
                 if r.changed() {

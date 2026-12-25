@@ -131,6 +131,20 @@ pub fn hot_number_step_at(
     spec: &HotSpec,
     t: &Tokens,
 ) -> (Rect, Option<f64>, bool, Option<crate::num_math::Step>) {
+    hot_number_step_unit_at(ui, rect_min, id, value, spec, spec.suffix, t)
+}
+
+/// [`hot_number_step_at`] for a field that reads `unit` typed after the number without writing it:
+/// the components before the last of a value whose unit is written once.
+pub(crate) fn hot_number_step_unit_at(
+    ui: &mut Ui,
+    rect_min: egui::Pos2,
+    id: egui::Id,
+    value: f64,
+    spec: &HotSpec,
+    unit: &str,
+    t: &Tokens,
+) -> (Rect, Option<f64>, bool, Option<crate::num_math::Step>) {
     let HotSpec { speed, range, decimals, suffix } = *spec;
     let editing_id = id.with("editing");
     let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
@@ -160,7 +174,7 @@ pub fn hot_number_step_at(
             // shown (#3195).
             if !follows_other_value(ui)
                 && !ui.input(|i| i.key_pressed(egui::Key::Escape))
-                && let Some(typed) = crate::num_math::read(crate::num_math::without_unit(&buf, suffix), true)
+                && let Some(typed) = crate::num_math::read(crate::num_math::without_unit(&buf, unit), true)
             {
                 let v = match typed {
                     crate::num_math::Typed::Value(v) => Some(v),
@@ -281,23 +295,25 @@ pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, s
 /// Leaving the field after typing ends the numeric gesture, so each typed value is its own undo
 /// step (#4894).
 pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
-    tracked_drag_value(value.custom_parser(|text| crate::num_math::calc(text, None)))
+    drag_value_reading(value, "")
 }
 
-/// [`drag_value`] for a field that writes `suffix` after its number: the unit typed by hand after the number
-/// ("200 px", "200px") is read too.
-pub fn drag_value_unit<'a>(value: egui::DragValue<'a>, suffix: &'a str) -> impl egui::Widget + 'a {
-    tracked_drag_value(value.suffix(suffix).custom_parser(move |text| crate::num_math::calc(crate::num_math::without_unit(text, suffix), None)))
-}
-
-/// Add a numeric editor, with its scrub and its typed value tracked.
-fn tracked_drag_value<'a>(value: egui::DragValue<'a>) -> impl egui::Widget + 'a {
+/// [`drag_value`] that also reads `unit` typed by hand after the number, without writing it in
+/// the field: for a unit that a later field shows.
+pub(crate) fn drag_value_reading<'a>(value: egui::DragValue<'a>, unit: &'a str) -> impl egui::Widget + 'a {
+    let value = value.custom_parser(move |text| crate::num_math::calc(crate::num_math::without_unit(text, unit), None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);
         crate::pointer_wrap::track_typing(&response);
         response
     }
+}
+
+/// [`drag_value`] for a field that writes `suffix` after its number: the unit typed by hand after the number
+/// ("200 px", "200px") is read too.
+pub fn drag_value_unit<'a>(value: egui::DragValue<'a>, suffix: &'a str) -> impl egui::Widget + 'a {
+    drag_value_reading(value.suffix(suffix), suffix)
 }
 
 /// Keep the keyboard on an inline editor that is open until it loses the focus. The frame it
