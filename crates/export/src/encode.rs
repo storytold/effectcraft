@@ -11,7 +11,7 @@ use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
-use crate::pipeline::Stage;
+use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, batch_size, wants_audio};
 
 fn enc(e: impl std::fmt::Display) -> ExportError {
@@ -127,7 +127,7 @@ struct H264 {
     v: Vec<u8>,
 }
 
-fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> craft_video::h264::EncoderConfig {
+fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> craft_video::h264::EncoderConfig {
     let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
     cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
     cfg.aud = false;
@@ -144,12 +144,20 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes)
         H264Preset::Balanced => Preset::Balanced,
         H264Preset::Quality => Preset::Quality,
     };
+    if let Some(threads) = threads {
+        // craft-video uses a private pool. Pin its old automatic slice layout
+        // (one per four macroblock rows, capped at available cores) since
+        // changing slice boundaries also changes prediction and deblocking.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        cfg.slices = cores.min(h.div_ceil(64) as usize).max(1);
+        cfg.threads = threads;
+    }
     cfg
 }
 
 impl H264 {
-    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> Result<H264> {
-        let cfg = h264_config(w, h, rate, om, codes);
+    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, beside: &Beside) -> Result<H264> {
+        let cfg = h264_config(w, h, rate, om, codes, beside.encoder_threads());
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
         Ok(H264 { enc, w, h, rate, codes, y: vec![], u: vec![], v: vec![] })
     }
@@ -388,15 +396,17 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         c => c,
     };
     let codes = output_codes(&job.project.settings, channels);
+    let total = st.total;
+    let batch = batch_size();
+    let beside = if total > batch && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
     let mut venc: Box<dyn VideoEncoder> = match fmt {
-        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes)?),
+        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, beside)?),
         OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
         OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
         OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
         _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
-    let batch = batch_size();
     let yuv = venc.takes_yuv420();
     let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
         let px = job.pixels(&img, comp, channels, w, h);
@@ -414,8 +424,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
     };
 
-    let beside = crate::pipeline::Beside::shared();
-    let total = st.total;
+    // Only overlapping batches need a separate render budget. Create the
+    // future on the worker so deferred readbacks never cross threads.
+    let next_frames = async |ks: Vec<u64>| match beside.render_pool() {
+        Some(pool) => pool.install(|| effectcraft_render::passes::block_on(batch_frames(ks))),
+        None => batch_frames(ks).await,
+    };
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     // Each batch encodes while the next one renders.
@@ -423,7 +437,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
     let next_end = (first_end + batch).min(total);
     let (pending, mut ready) = job
-        .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
+        .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
             for (k, px) in first.iter().enumerate() {
                 pending.extend(job.timed(Stage::Encode, || encode(&mut venc, px, k as u64))?);
@@ -543,7 +557,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let next_end = (end + batch).min(total);
         let frames = std::mem::take(&mut ready);
         let (done, next) = job
-            .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
+            .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
                 for (k, px) in frames.iter().enumerate() {
                     let ps = job.timed(Stage::Encode, || encode(&mut venc, px, i + k as u64))?;
                     job.timed(Stage::Write, || write_video(&mut mux, ps))?;
@@ -582,7 +596,7 @@ mod tests {
         use craft_video::h264::{EncoderConfig, Preset};
         let defaults = EncoderConfig::new(640, 360, 30, 1);
         let mut om = OutputModule::default();
-        let config = |om: &OutputModule| h264_config(640, 360, FrameRate::new(30, 1), om, Codes { primaries: 1, transfer: 1, matrix: 1 });
+        let config = |om: &OutputModule| h264_config(640, 360, FrameRate::new(30, 1), om, Codes { primaries: 1, transfer: 1, matrix: 1 }, None);
         let balanced = config(&om);
         assert_eq!((balanced.preset, balanced.bframes), (defaults.preset, defaults.bframes));
         om.h264_preset = H264Preset::Speed;
@@ -591,6 +605,18 @@ mod tests {
         om.h264_preset = H264Preset::Quality;
         let quality = config(&om);
         assert_eq!((quality.preset, quality.bframes, quality.rate), (Preset::Quality, defaults.bframes, balanced.rate));
+    }
+
+    #[test]
+    fn h264_worker_limit_keeps_the_automatic_picture_layout() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        for height in [2, 64, 66, 1080, u32::MAX] {
+            let cfg = h264_config(640, height, FrameRate::new(30, 1), &OutputModule::default(), codes, Some(1));
+            assert_eq!(cfg.threads, 1);
+            let rows = height.div_ceil(16) as usize;
+            assert_eq!(cfg.slices, cores.min(rows.div_ceil(4)));
+        }
     }
 
     /// The conversion as first written (per-pixel division and `f32::round`).

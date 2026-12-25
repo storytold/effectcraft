@@ -234,15 +234,39 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     out
 }
 
-/// Threads that encode one batch of frames while the next renders ([`Cx::frames_beside`]).
-/// Their own pool: the encoder's parallel steps (colour conversion) would otherwise queue behind
-/// the render's work in the global pool. `None` where threads can't be started (a browser
-/// without them): encoding and rendering then take turns.
-pub(crate) struct Beside(Option<rayon::ThreadPool>);
+/// Separate pools keep encoding from queuing behind the next render batch.
+/// With one core or when threads cannot start, the stages take turns.
+pub(crate) struct Beside(Option<MoviePools>);
+
+struct MoviePools {
+    render: rayon::ThreadPool,
+    encode: rayon::ThreadPool,
+}
+
+fn movie_threads(cores: usize) -> Option<(usize, usize)> {
+    let encode = cores / 2;
+    (encode > 0).then_some((cores - encode, encode))
+}
 
 impl Beside {
+    pub const SERIAL: Self = Self(None);
+
     fn new() -> Beside {
-        Beside(rayon::ThreadPoolBuilder::new().thread_name(|i| format!("export-encode-{i}")).build().ok())
+        let cores = std::thread::available_parallelism().map_or(1, usize::from).min(rayon::current_num_threads());
+        let pools = movie_threads(cores).and_then(|(render, encode)| {
+            let render = rayon::ThreadPoolBuilder::new().num_threads(render).thread_name(|i| format!("export-render-{i}")).build().ok()?;
+            let encode = rayon::ThreadPoolBuilder::new().num_threads(encode).thread_name(|i| format!("export-encode-{i}")).build().ok()?;
+            Some(MoviePools { render, encode })
+        });
+        Beside(pools)
+    }
+
+    pub fn render_pool(&self) -> Option<&rayon::ThreadPool> {
+        self.0.as_ref().map(|p| &p.render)
+    }
+
+    pub fn encoder_threads(&self) -> Option<usize> {
+        self.0.as_ref().map(|p| p.encode.current_num_threads())
     }
 
     /// The process's encode threads, started by the first movie export and shared by all.
@@ -749,26 +773,23 @@ impl<'a> Cx<'a> {
         frames: impl std::future::Future<Output = Vec<T>>,
         encode: impl FnOnce() -> A + Send,
     ) -> crate::Result<(A, Vec<T>)> {
+        let guarded = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)).map_err(|panic| {
+                let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}"))
+            })
+        };
         match &beside.0 {
-            Some(pool) if !self.deferred() => {
+            Some(pools) if !self.deferred() => {
                 let mut done = None;
-                let frames = pool.in_place_scope(|s| {
-                    s.spawn(|_| done = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode))));
+                let frames = pools.encode.in_place_scope(|s| {
+                    s.spawn(|_| done = Some(guarded()));
                     effectcraft_render::passes::block_on(frames)
                 });
-                match done {
-                    Some(Ok(a)) => Ok((a, frames)),
-                    Some(Err(panic)) => {
-                        let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                        Err(crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}")))
-                    }
-                    None => Err(crate::ExportError::Encode("the encoder stopped unexpectedly".into())),
-                }
+                let result = done.ok_or_else(|| crate::ExportError::Encode("the encoder stopped unexpectedly".into()))?;
+                Ok((result?, frames))
             }
-            _ => {
-                let a = encode();
-                Ok((a, frames.await))
-            }
+            _ => Ok((guarded()?, frames.await)),
         }
     }
 
@@ -2175,6 +2196,17 @@ mod tests {
         let stats = cx.caches.of(cx.backend()).stats();
         assert_eq!(stats.misses, renders, "the solid rendered on the first frame only");
         assert!(stats.hits >= 9, "{stats:?}");
+    }
+
+    #[test]
+    fn overlapping_movies_share_one_worker_budget() {
+        assert!(movie_threads(0).is_none());
+        assert!(movie_threads(1).is_none());
+        for cores in [2, 3, 4, 17, usize::MAX] {
+            let (render, encode) = movie_threads(cores).unwrap();
+            assert!(render > 0 && encode > 0);
+            assert_eq!(render + encode, cores);
+        }
     }
 
     #[test]
