@@ -1115,6 +1115,21 @@ fn double_click_action(layer: &Layer) -> Option<(String, serde_json::Value)> {
     }
 }
 
+/// A single-line `TextEdit` fitted inside a Timeline row so its frame is not clipped by the row
+/// drawn below it (`DefaultStyle` floors `TextEdit` height at `spacing.interact_size.y`, 22 px,
+/// which overflows a 19 px row).
+fn row_text_edit(ui: &mut egui::Ui, field: Rect, buf: &mut String, font_size: f32) -> egui::Response {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
+    child.spacing_mut().interact_size.y = field.height();
+    child.add(
+        egui::TextEdit::singleline(buf)
+            .font(Tokens::ui(font_size))
+            .desired_width(field.width())
+            .margin(egui::Margin::symmetric(4, 1))
+            .align(Align2::LEFT_CENTER),
+    )
+}
+
 /// Open the rename field on layer `id`; it takes the keyboard focus on its first frame only.
 fn start_rename(ctx: &egui::Context, id: u64, name: &str) {
     ctx.data_mut(|d| {
@@ -4130,8 +4145,7 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     let rename_id = egui::Id::unique("tl-rename");
     let renaming: Option<(u64, String)> = ctx.data(|d| d.get_temp(rename_id));
     if let Some((rl, mut buf)) = renaming.filter(|(rl, _)| *rl == layer.id.0) {
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect.shrink2(vec2(0.0, 2.0))));
-        let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(12.0)).desired_width(name_rect.width()));
+        let er = row_text_edit(ui, name_rect.shrink2(vec2(0.0, 1.0)), &mut buf, 12.0);
         app.auto.add(&format!("timeline.layer.{rl}.nameEdit"), er.rect, &buf);
         if ctx.data_mut(|d| d.remove_temp::<bool>(rename_focus_id())).unwrap_or(false) {
             // Just started: focus the field with the whole name selected.
@@ -4756,9 +4770,8 @@ fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     let RowKind::Group { uid, name, .. } = &rc.row.kind else { return };
     let group_edit: Option<(u64, u64, String)> = ctx.data(|d| d.get_temp(group_rename_id()));
     if let Some((_, _, mut buf)) = group_edit.filter(|(rl, ru, _)| *rl == layer.id.0 && ru == uid) {
-        let field = Rect::from_min_max(pos2(indent + 8.0, r.min.y + 2.0), pos2((name_right - 4.0).max(indent + 42.0), r.max.y - 2.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
-        let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(12.0)).desired_width(field.width()));
+        let field = Rect::from_min_max(pos2(indent + 8.0, r.min.y + 1.0), pos2((name_right - 4.0).max(indent + 42.0), r.max.y - 1.0));
+        let er = row_text_edit(ui, field, &mut buf, 12.0);
         app.auto.add(&format!("timeline.group.{uid}.nameEdit"), er.rect, &buf);
         if ctx.data_mut(|d| d.remove_temp::<bool>(rename_focus_id())).unwrap_or(false) {
             er.request_focus();
@@ -6539,8 +6552,7 @@ fn layer_cells(
         let editing: Option<(u64, String)> = ctx.data(|d| d.get_temp(edit_id));
         app.auto.add(&format!("timeline.layer.{lid}.comment"), cr, &layer.comment);
         if let Some((el, mut buf)) = editing.filter(|(el, _)| *el == lid) {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
-            let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(11.5)).desired_width(cr.width()));
+            let er = row_text_edit(ui, cr, &mut buf, 11.5);
             if er.lost_focus() {
                 if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && buf != layer.comment {
                     actions.push(("layer.setComment".into(), json!({"layers": [el], "comment": buf})));
