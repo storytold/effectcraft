@@ -376,12 +376,9 @@ impl AudioSources<'_> {
         if l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
             return false;
         }
-        let item = match l.source {
-            LayerSource::Shape | LayerSource::Text => return true,
-            LayerSource::Solid { item } => return self.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_))),
-            LayerSource::Comp { item } => item,
-            _ => return false,
-        };
+        // Enabled effects were rejected above, so no audio effect generates sound here: a
+        // non-comp layer is silent exactly when the mixer skips it as not audible.
+        let LayerSource::Comp { item } = l.source else { return !audible(self.project, l) };
         // An expression may report an error even on silence, and 0 * infinite gain is NaN.
         let Some(levels) = l.props.sub("audio").and_then(|g| g.get("levels")) else { return false };
         if levels.is_animated() || levels.has_expression() || levels.value != Value::Vec2([0.0; 2]) || l.props.sub(essential::GROUP).is_some() {
@@ -677,6 +674,34 @@ mod tests {
         leaf.layers.push(build::layer(&mut p, &base, "Shape", LayerSource::Shape, (8, 8), None));
         let mut child = p.add_item("Leaf", effectcraft_color::Label::Red, None, ItemKind::Comp(leaf.into()));
         for _ in 0..4 {
+            child = nest(&mut p, &base, child, 3);
+        }
+        let root = nest(&mut p, &base, child, 1);
+        let f = Footage { kind: FootageKind::Audio, has_audio: true, ..Default::default() };
+        let item = p.add_item("Music", effectcraft_color::Label::Red, None, ItemKind::Footage(f));
+        let music = build::layer(&mut p, &base, "Music", LayerSource::Footage { item }, (0, 0), None);
+        p.comp_mut(root).unwrap().layers.push(music);
+
+        CHILD_MIXES.set(0);
+        let mixed = mix_comp(&p, &Tone, None, root, Tick::ZERO, 128, 48000);
+        assert!(mixed.iter().any(|&s| s != 0.0));
+        p.comp_mut(root).unwrap().layers.remove(0);
+        let direct = mix_comp(&p, &Tone, None, root, Tick::ZERO, 128, 48000);
+        assert!(mixed.iter().map(|s| s.to_bits()).eq(direct.iter().map(|s| s.to_bits())));
+        assert_eq!(CHILD_MIXES.get(), 0);
+    }
+
+    #[test]
+    fn precomp_of_layers_the_mixer_never_reads_is_pruned() {
+        let mut p = Project::default();
+        let base = Comp::new(8, 8, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+        let video = p.add_item("Clip", effectcraft_color::Label::Red, None, ItemKind::Footage(Footage { has_audio: false, ..Default::default() }));
+        let mut leaf = base.clone();
+        for source in [LayerSource::Null, LayerSource::Camera, LayerSource::Footage { item: video }, LayerSource::Footage { item: ItemId(u64::MAX) }] {
+            leaf.layers.push(build::layer(&mut p, &base, "L", source, (8, 8), None));
+        }
+        let mut child = p.add_item("Leaf", effectcraft_color::Label::Red, None, ItemKind::Comp(leaf.into()));
+        for _ in 0..3 {
             child = nest(&mut p, &base, child, 3);
         }
         let root = nest(&mut p, &base, child, 1);
