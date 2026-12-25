@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp
         ),
         // Viewer.
-        fe!("view.zoomIn", "Zoom In", ["View"], Some("."), "{}", has_comp),
+        fe!("view.zoomIn", "Zoom In", ["View"], Some("."), "{zoom?: the Composition viewer's magnification (1 = 100%) instead of the next step}", has_comp),
         fe!("view.zoomOut", "Zoom Out", ["View"], Some(","), "{}", has_comp),
         fe!("view.rulers", "Show Rulers", ["View"], Some("Cmd+R"), "{value?}", always),
         fe!("view.panelBackground", "Panel Background Color", [], None, "{color?: black|darkGray|mediumGray|lightGray|white|custom|#hex, pick?: true}", always),

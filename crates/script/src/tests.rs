@@ -2594,3 +2594,84 @@ fn script_collection_queries_follow_mutations_and_report_bounds() {
         ])
     );
 }
+
+/// A viewer option a script toggles from one press to the next, and the language numbers.
+#[test]
+fn view_options_and_the_language() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        "var c = app.project.items.addComp('F', 40, 30, 1, 2, 25); c.openInViewer(); var o = app.activeViewer.views[0].options; o.guidesLocked = !o.guidesLocked; \
+         [app.activeViewer.views[0].options.guidesLocked, app.language == Language.ENGLISH, Language.JAPANESE != Language.ENGLISH].join('|')",
+    );
+    assert_eq!(o.result, json!("true|true|true"));
+}
+
+#[test]
+fn the_projects_xmp_packet_reads_and_sets() {
+    let mut s = session();
+    let out = ok(&mut s, r#"var was = /<rdf:Description/.test(app.project.xmpPacket); app.project.xmpPacket = "<a>kept</a>"; [was, app.project.xmpPacket];"#);
+    assert_eq!(out.result, json!([true, "<a>kept</a>"]));
+    let saved = serde_json::to_string(&s.project.settings).unwrap();
+    assert!(saved.contains("<a>kept</a>"), "{saved}");
+}
+
+#[test]
+fn a_comps_adaptive_sample_limit_reads_and_sets() {
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("A", 320, 240, 1, 5, 30), was = c.motionBlurAdaptiveSampleLimit;
+        c.motionBlurAdaptiveSampleLimit = 64;
+        [was, c.motionBlurAdaptiveSampleLimit];
+        "#,
+    );
+    assert_eq!(out.result, json!([128, 64]));
+}
+
+/// `Project.autoFixExpressions`: only the quoted name in failing formulas changes, as in After
+/// Effects 2027.
+#[test]
+fn auto_fix_expressions_changes_only_failing_formulas() {
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("R", 320, 240, 1, 5, 30);
+        var a = c.layers.addText("a"), b = c.layers.addText("b"), o = b.transform.opacity, r = b.transform.rotation, q = a.transform.opacity;
+        a.name = "New";
+        o.expression = 'thisComp.layer("Old").index';
+        r.expression = 'thisComp.layer("Old").index + thisComp.layer("Gone").index';
+        q.expression = '"Old"; 50';
+        a.transform.rotation.expression = "thisComp.layer('The Old').index";
+        app.project.autoFixExpressions("Old", "New");
+        [o.expression, r.expression, q.expression, a.transform.rotation.expression];
+        "#,
+    );
+    assert_eq!(
+        out.result,
+        json!([
+            "thisComp.layer(\"New\").index",
+            "thisComp.layer(\"New\").index + thisComp.layer(\"Gone\").index",
+            "\"Old\"; 50",
+            "thisComp.layer('The Old').index"
+        ])
+    );
+}
+
+#[test]
+fn the_root_folder_holds_only_top_level_items() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var f = app.project.items.addFolder("F"), c = app.project.items.addComp("C", 100, 100, 1, 1, 30); c.parentFolder = f;
+        var r = app.project.rootFolder, names = [];
+        for (var i = 1; i <= r.numItems; i++) names.push(r.item(i).name);
+        var g = r.items.addFolder("G");
+        [app.project.numItems, r.numItems, names.join(","), g.parentFolder === null || g.parentFolder.id === r.id]
+        "#,
+    );
+    assert_eq!(o.result, json!([3, 2, "F", true]));
+}

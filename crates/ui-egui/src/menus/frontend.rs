@@ -288,7 +288,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         }
         // Zoom In / Zoom Out act on the focused viewer: the Layer panel when it has focus, else
         // the Composition viewer.
-        "view.zoomIn" | "view.zoomOut" if app.ui.focused == PanelKind::Layer => {
+        "view.zoomIn" | "view.zoomOut" if app.ui.focused == PanelKind::Layer && p.get("zoom").is_none() => {
             let cur = app.ui.layer_zoom.unwrap_or_else(|| crate::panels::layer_panel::last_fit(ctx));
             // The Layer panel zooms in points (pixels-per-point 1).
             let next = zoom_step(cur, 1.0, id == "view.zoomIn");
@@ -298,7 +298,10 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "view.zoomIn" | "view.zoomOut" => {
             let ppp = ctx.pixels_per_point();
             let cur = v.zoom.unwrap_or_else(|| crate::panels::viewer::last_fit(ctx));
-            let next = zoom_step(cur, ppp, id == "view.zoomIn");
+            let next = match p.get("zoom").and_then(Value::as_f64) {
+                Some(z) => (z as f32).clamp(0.015, 32.0) / ppp,
+                None => zoom_step(cur, ppp, id == "view.zoomIn"),
+            };
             v.zoom = Some(next);
             json!({"zoom": next})
         }

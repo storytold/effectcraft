@@ -138,7 +138,13 @@ fn drop_3d_values(l: &mut Layer) {
 
 pub(super) fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, "layer.rename")?;
-    let name = str_p(p, "name").ok_or_else(|| bad("layer.rename", "missing `name`"))?.to_string();
+    let mut name = str_p(p, "name").ok_or_else(|| bad("layer.rename", "missing `name`"))?.to_string();
+    // An empty name gives a layer made from a project item that item's name again.
+    if name.trim().is_empty()
+        && let Some(item) = s.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.source.item()).and_then(|i| s.project.item(i))
+    {
+        name = item.name.clone();
+    }
     let t = s.time();
     s.edit("Rename Layer", None, |proj, _| {
         set_layer_name(layer_mut(proj, cid, lid)?, &name, t);

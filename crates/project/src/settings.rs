@@ -239,6 +239,9 @@ pub struct ProjectSettings {
     /// The project's comment (Metadata panel).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    /// The project's XMP metadata as scripts store it (`app.project.xmpPacket`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub xmp: String,
     /// Color Engine (Adobe-style built-in or OCIO with ACES working spaces).
     #[serde(default)]
     pub color_engine: ColorEngine,
@@ -280,6 +283,7 @@ impl Default for ProjectSettings {
             audio_sample_rate: 48_000,
             gpu_acceleration: true,
             comment: String::new(),
+            xmp: String::new(),
             color_engine: ColorEngine::Adobe,
             hdr: HdrMode::Clip,
             output_space: None,

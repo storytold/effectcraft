@@ -511,3 +511,48 @@ fn file_dialog_filters_name_their_extensions() {
     assert!(filter_any("Audio:*.mp3,All files:*.*") && filter_any("Any|*"));
     assert!(!filter_any("*.jsx") && !filter_any(""));
 }
+
+#[test]
+fn preference_types_exist() {
+    let mut s = session();
+    let o = run_code(&mut s, r#"PREFType.PREF_Type_MACHINE_INDEPENDENT !== undefined"#, "t.jsx");
+    assert_eq!(o.result, json!(true), "{:?}", o.error);
+}
+
+#[test]
+fn menu_ids_viewers_time_and_output_files() {
+    let mut s = session();
+    // A command found by name runs by its number, far above the numbers scripts hard-code.
+    let o = run_code(
+        &mut s,
+        "var c = app.project.items.addComp('C', 100, 100, 1, 1, 24); c.layers.addNull().selected = true; app.executeCommand(app.findMenuCommandId('Duplicate')); c.numLayers + '|' + (app.findMenuCommandId('New Project') >= 100000)",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("2|true"), "{:?}", o.error);
+    // Menu items that run a command with bound parameters, and output-module file settings.
+    let o = run_code(
+        &mut s,
+        "var c = app.project.activeItem; var t = c.layers.addText('Hi'); for (var i = 1; i <= c.numLayers; i++) c.layer(i).selected = false; t.selected = true; \
+         var n = c.numLayers; app.executeCommand(app.findMenuCommandId('Create Shapes from Text')); \
+         var q = app.project.renderQueue.items.add(c).outputModule(1); q.setSettings({'Output File Info': {'Base Path': '/tmp/out', 'File Name': 'clip.mp4'}}); \
+         (c.numLayers - n) + '|' + q.getSettings()['Output File Info']['File Name']",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("1|clip.mp4"), "{:?}", o.error);
+    // A comp's viewer.
+    let o = run_code(
+        &mut s,
+        "var v = app.project.activeItem.openInViewer(); \
+         [v.setActive(), v.type === ViewerType.VIEWER_COMPOSITION, app.activeViewer.views[0].options.zoom].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("true|true|1"), "{:?}", o.error);
+    // comp.time, as in After Effects: any time 0..10800 (past the end too), negative is an error.
+    let o = run_code(
+        &mut s,
+        "var c = app.project.items.addComp('T', 10, 10, 1, 10, 25), r = []; c.time = 9.96; r.push(c.time); c.time = 10.04; r.push(c.time); \
+         c.time = 12; r.push(c.time); try { c.time = -1; } catch (e) { r.push('err'); } c.time = 2; r.push(c.time); r.join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("9.96|10.04|12|err|2"), "{:?}", o.error);
+}
