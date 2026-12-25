@@ -987,7 +987,7 @@ impl Session {
             let modes: Vec<_> = items.iter().flatten().map(|(item, _)| item.settings.proxy_use).collect();
             let req = crate::offload::WorkerRequest {
                 id,
-                project: self.project.to_json(),
+                project: self.project.to_json_compact(),
                 files: crate::offload::files_with_proxies(&self.project, &modes),
                 job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
             };

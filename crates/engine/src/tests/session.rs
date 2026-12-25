@@ -272,6 +272,14 @@ fn layer_workflow_with_undo() {
     let comp = s.active_comp().unwrap();
     let pos = comp.layers[0].props.prop("transform/position").unwrap();
     assert_eq!(pos.keys.len(), 2);
+    let tree = s.execute("layer.tree", json!({"layer": lid})).unwrap();
+    let transform = tree["properties"]["children"].as_array().unwrap().iter().find(|n| n["match"] == "transform").unwrap();
+    let position = transform["children"].as_array().unwrap().iter().find(|n| n["path"] == "transform/position").unwrap();
+    let keys = position["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["time"], 0.0);
+    assert_eq!(keys[1]["time"], 2.0);
+    assert_eq!(keys[1]["value"][0], 100.0);
     s.execute("prop.select", json!({"layer": lid, "path": "transform/position"})).unwrap();
     assert_eq!(s.state.selected_keys.len(), 2);
     s.execute("keys.easyEase", json!({})).unwrap();

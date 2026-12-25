@@ -615,7 +615,7 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
             .map(|om| json!({"summary": om.summary(), "outputPath": s.render_output_path(it, om), "outputBits": om.output_bits()}))
             .collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
-        o.insert("extraOutputs".into(), json!(extra));
+        o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
@@ -918,7 +918,9 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_))))
         .map(|(k, i)| item_json(s, i, k))
         .collect();
-    Ok(json!({"rendering": s.is_rendering(), "items": items}))
+    let mut reply = json!({"rendering": s.is_rendering()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn stop(s: &mut Session, _: &Value) -> Result<Value> {
@@ -938,7 +940,9 @@ fn poll_render_query(s: &mut Session) {
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     poll_render_query(s);
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
-    Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+    let mut reply = json!({"rendering": s.is_rendering(), "progress": s.render_progress()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn progress(s: &mut Session, _: &Value) -> Result<Value> {
