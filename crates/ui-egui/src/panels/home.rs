@@ -363,7 +363,7 @@ fn home_page(
         p.rect_stroke(r, 8.0, Stroke::new(1.0, if resp.hovered() { t.accent } else { t.separator }), StrokeKind::Inside);
         let ir = Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(32.0, 32.0));
         p.rect_filled(ir, 7.0, t.accent.gamma_multiply(0.18));
-        icons::paint(p, ir.shrink(8.0), icon, t.accent);
+        icons::paint(p, ir.shrink(8.0), icon, t.accent_text);
         p.with_clip_rect(r.shrink(2.0)).text(pos2(ir.max.x + 12.0, r.center().y), Align2::LEFT_CENTER, tr(label), Tokens::medium(12.5), t.text);
         app.auto.add(&format!("home.{id}"), r, label);
         if resp.clicked() {

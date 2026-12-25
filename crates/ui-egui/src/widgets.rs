@@ -185,7 +185,7 @@ pub fn hot_number_step_at(
     }
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     crate::pointer_wrap::track(&resp);
-    let col = if resp.hovered() || resp.dragged() { t.accent_hover } else { t.hot_text };
+    let col = if resp.hovered() || resp.dragged() { t.accent_text_hover } else { t.hot_text };
     ui.painter().galley_with_override_text_color(rect.min + vec2(2.0, 2.0), galley, col);
     if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);

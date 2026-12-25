@@ -486,7 +486,7 @@ fn theme_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, fam: Them
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).font(Tokens::semibold(12.5)).color(t.text));
                 if active {
-                    ui.label(RichText::new(tr("Active")).color(t.accent).small());
+                    ui.label(RichText::new(tr("Active")).color(t.accent_text).small());
                 }
             });
             ui.add_space(4.0);
@@ -514,7 +514,7 @@ fn theme_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, fam: Them
                                 ui.painter(),
                                 r.rect.shrink(4.0),
                                 if favorite { crate::icons::Icon::StarFilled } else { crate::icons::Icon::Star },
-                                if favorite { t.accent } else { t.text_dim },
+                                if favorite { t.accent_text } else { t.text_dim },
                             );
                         }
                         if r.clicked() {
@@ -622,11 +622,11 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
                     (false, false, true) => format!("Not installed: {user} uses the classic engine"),
                     _ => "Not installed".to_string(),
                 };
-                ui.label(RichText::new(state).color(if active { t.accent } else { t.text_dim }));
+                ui.label(RichText::new(state).color(if active { t.accent_text } else { t.text_dim }));
             });
             ui.label(RichText::new(m["description"].as_str().unwrap_or_default()).color(t.text_dim));
             if let Some(hint) = m["hint"].as_str() {
-                ui.label(RichText::new(hint).color(if m["recommended"].as_bool().unwrap_or(false) { t.accent } else { t.text_dim }));
+                ui.label(RichText::new(hint).color(if m["recommended"].as_bool().unwrap_or(false) { t.accent_text } else { t.text_dim }));
             }
             if let Some(by) = m["authors"].as_str() {
                 ui.label(RichText::new(format!("By {by}")).color(t.text_dim));
@@ -795,7 +795,7 @@ fn library_card_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &
                 (None, _, _) if newer_app && p["latest"].is_null() => tr("Needs a newer EffectCraft").to_string(),
                 _ => String::new(),
             };
-            ui.label(RichText::new(state).color(if installed.is_some() { t.accent } else { t.text_dim }));
+            ui.label(RichText::new(state).color(if installed.is_some() { t.accent_text } else { t.text_dim }));
         });
         if !s("description").is_empty() {
             ui.label(RichText::new(s("description")).color(t.text_dim));

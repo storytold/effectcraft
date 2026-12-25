@@ -119,13 +119,13 @@ page!(Previews {
 });
 
 page!(Appearance {
-    /// The single theme before appearance modes (`dark`, `darker` or `light`), kept for older
-    /// settings files and automation: setting it picks its family's mode and theme. While the mode
-    /// is Dark or Light it mirrors the theme in use.
+    /// The single theme before appearance modes (`dark`, `darker`, `charcoal` or `light`), kept
+    /// for older settings files and automation: setting it picks its family's mode and theme.
+    /// While the mode is Dark or Light it mirrors the theme in use.
     theme: String = "dark".into(),
     /// `auto` (follow the operating system), `dark` or `light`. New installs stay Dark.
     appearance_mode: String = "dark".into(),
-    /// The theme used in dark appearance: `dark` or `darker`.
+    /// The theme used in dark appearance: `dark`, `darker` or `charcoal`.
     dark_theme: String = "dark".into(),
     /// The theme used in light appearance: `light`.
     light_theme: String = "light".into(),

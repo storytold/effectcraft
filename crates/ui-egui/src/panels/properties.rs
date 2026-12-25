@@ -106,7 +106,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         section_header(app, &p, x0, w, y, "Layer Transform", "properties.transform");
         let rr = Rect::from_min_size(pos2(x0 + w - 40.0, y), vec2(40.0, ROW_H));
         let resp = ui.interact(rr, egui::Id::unique("props-reset"), Sense::click());
-        p.text(rr.right_center(), Align2::RIGHT_CENTER, crate::i18n::tr("Reset"), Tokens::ui(12.0), if resp.hovered() { t.accent_hover } else { t.accent });
+        p.text(
+            rr.right_center(),
+            Align2::RIGHT_CENTER,
+            crate::i18n::tr("Reset"),
+            Tokens::ui(12.0),
+            if resp.hovered() { t.accent_text_hover } else { t.accent_text },
+        );
         app.auto.add("properties.transform.reset", rr, "Reset Transform");
         if resp.clicked() {
             for pr in tr.props() {
@@ -334,7 +340,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
                 // Constrain Proportions toggle, left of the values.
                 let lr = Rect::from_center_size(pos2(x - 12.0, cy), vec2(12.0, 12.0));
                 let resp = ui.interact(lr, egui::Id::unique(("props-link", uid)), Sense::click()).on_hover_text(tr("Constrain Proportions"));
-                icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
+                icons::paint(p, lr, Icon::Link, if linked { t.accent_text } else { t.text_faint });
                 app.auto.add(&format!("{base}.constrain"), lr, "Constrain Proportions");
                 if resp.clicked() && !app.ui.timeline.unlinked.remove(&uid) {
                     app.ui.timeline.unlinked.insert(uid);
@@ -450,7 +456,7 @@ fn text_section(
                 Align2::LEFT_CENTER,
                 crate::i18n::tr("Auto"),
                 Tokens::ui(12.0),
-                if resp.hovered() { t.accent_hover } else { t.hot_text },
+                if resp.hovered() { t.accent_text_hover } else { t.hot_text },
             );
             app.auto.add("properties.text.leading", r, "leading");
             if resp.clicked() {

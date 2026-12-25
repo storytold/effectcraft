@@ -201,6 +201,17 @@ fn every_ui_shortcut_parses() {
     }
 }
 
+/// Every Color Theme of the settings has its `view.theme.<id>` command, so Keyboard Shortcuts
+/// offers it, and the UI knows the theme by that id.
+#[test]
+fn every_theme_has_a_command() {
+    for (label, id) in effectcraft_engine::prefs::THEMES {
+        assert_eq!(crate::theme::ThemeKind::from_name(id).map(|k| k.name()), Some(*id), "{label}");
+        let command = format!("view.theme.{id}");
+        assert!(UI_COMMANDS.iter().any(|c| c.id == command), "no {command} command");
+    }
+}
+
 #[test]
 fn ui_and_menu_shortcuts_do_not_collide() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());

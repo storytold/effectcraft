@@ -157,7 +157,7 @@ fn pick_folder(app: &EffectcraftApp, it: &RenderQueueItem) -> Option<Option<Stri
 fn status_color(t: &Tokens, s: &RenderStatus) -> Color32 {
     match s {
         RenderStatus::Done => Color32::from_rgb(0x6c, 0xc0, 0x6c),
-        RenderStatus::Rendering => t.accent_hover,
+        RenderStatus::Rendering => t.accent_text_hover,
         RenderStatus::Failed(_) | RenderStatus::NeedsOutput => t.danger,
         RenderStatus::UserStopped => t.warning,
         RenderStatus::Unqueued => t.text_faint,
@@ -827,7 +827,7 @@ fn output_to(
         let shown = app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into());
         let resp = ui.interact(path_rect, egui::Id::unique(("rq-path", it.id)), Sense::click());
         a11y::button(&resp, &tr_args("Output file: {}", &[&shown]), !rendering);
-        let col = if resp.hovered() { t.accent_hover } else { t.hot_text };
+        let col = if resp.hovered() { t.accent_text_hover } else { t.hot_text };
         lp.with_clip_rect(path_rect.intersect(list)).text(pos2(path_rect.min.x, r.center().y), Align2::LEFT_CENTER, &shown, Tokens::ui(11.5), col);
         // Clicking the file name opens the save dialog (Output Movie To); Alt-click, or a
         // host without one, edits the name template in place.

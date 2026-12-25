@@ -10,7 +10,7 @@ use effectcraft_engine::Session;
 use effectcraft_engine::project::{LayerId, PropGroup};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
-use effectcraft_ui_egui::theme::ThemeKind;
+use effectcraft_ui_egui::theme::{ThemeKind, contrast_ratio};
 use egui::epaint::Shape;
 use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
@@ -205,6 +205,236 @@ fn expression_state_changes_switch_the_colour() {
     }
 }
 
+/// Whether the last frame painted a rectangle filled with `fill` that contains `at`.
+fn is_on_fill(h: &Harness<'_, EffectcraftApp>, at: Pos2, fill: Color32) -> bool {
+    fn walk(s: &Shape, at: Pos2, fill: Color32) -> bool {
+        match s {
+            Shape::Vec(v) => v.iter().any(|s| walk(s, at, fill)),
+            Shape::Rect(r) => r.fill == fill && r.rect.contains(at),
+            _ => false,
+        }
+    }
+    h.output().shapes.iter().any(|c| walk(&c.shape, at, fill))
+}
+
+/// The colours of the lines and filled shapes painted inside `area` in the last frame (an icon's
+/// strokes and fills).
+fn line_colors(h: &Harness<'_, EffectcraftApp>, area: Rect) -> Vec<Color32> {
+    fn walk(s: &Shape, area: Rect, out: &mut Vec<Color32>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, area, out)),
+            Shape::LineSegment { points, stroke } if points.iter().all(|p| area.contains(*p)) => out.push(stroke.color),
+            Shape::Path(p) if p.points.iter().all(|p| area.contains(*p)) => {
+                if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                    out.push(c);
+                }
+                out.push(p.fill);
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for c in &h.output().shapes {
+        walk(&c.shape, area, &mut out);
+    }
+    out.retain(|c| c.a() > 0);
+    out
+}
+
+/// The colour the rectangles painted over `at` in the last frame add up to.
+fn fill_at(h: &Harness<'_, EffectcraftApp>, at: Pos2) -> Color32 {
+    fn walk(s: &Shape, at: Pos2, under: &mut Color32) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, at, under)),
+            Shape::Rect(r) if r.rect.contains(at) => *under = under.blend(r.fill),
+            _ => {}
+        }
+    }
+    let mut out = Color32::BLACK;
+    h.output().shapes.iter().for_each(|c| walk(&c.shape, at, &mut out));
+    out
+}
+
+/// Charcoal: the icon of each quick-start tile on the Home page, resting and hovered, has 3:1
+/// contrast on its tinted badge.
+#[test]
+fn charcoal_home_tile_icons_stand_out_on_their_badge() {
+    let mut app = EffectcraftApp::new(Session::default());
+    app.ui.start_screen = true;
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let mut weak = vec![];
+    for id in ["app.newComp", "file.openDemoProject", "file.import", "templates"] {
+        let tile = rect_of(&h, &format!("home.{id}"));
+        let icon = tile.left_center() + vec2(30.0, 0.0);
+        for (state, at) in [("resting", pos2(5.0, 5.0)), ("hovered", tile.center())] {
+            hover(&mut h, at);
+            let badge = fill_at(&h, icon);
+            assert_ne!(badge, fill_at(&h, tile.right_center() - vec2(4.0, 0.0)), "{id} {state}: the icon is on a tinted badge");
+            let colors = line_colors(&h, tile);
+            assert!(!colors.is_empty(), "{id} {state}: the icon is shown");
+            for color in colors {
+                let ratio = contrast_ratio(color, badge);
+                if ratio < 3.0 {
+                    weak.push(format!("{id} {state}: {color:?} is {ratio:.2}:1 on {badge:?}"));
+                }
+            }
+        }
+    }
+    assert!(weak.is_empty(), "{}", weak.join("\n"));
+}
+
+/// Charcoal: the names and values the Timeline paints on a selected property's row, ordinary and
+/// expression-driven, resting and hovered, have 4.5:1 contrast on that row's fill; the linked
+/// Constrain Proportions icon has 3:1.
+#[test]
+fn charcoal_selected_property_rows_are_readable() {
+    let (mut h, ids) = setup();
+    let driven = ids.driven[2];
+    set_expression(&mut h, &ids, driven.uid, &json!({"expression": "value"}));
+    h.state_mut().session.state.selected_props = vec![(LayerId(ids.layer), driven.uid), (LayerId(ids.layer), ids.scale.uid)];
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let selected = h.state().tokens.row_selected;
+    for c in [ids.scale, driven] {
+        let value = value_area(&h, TIMELINE, c);
+        let name = rect_of(&h, &format!("{TIMELINE}.{}.name", c.uid));
+        for at in [pos2(5.0, 5.0), value.left_center() + vec2(4.0, 0.0)] {
+            hover(&mut h, at);
+            for (what, area) in [("name", name), ("value", value)] {
+                assert!(is_on_fill(&h, area.center(), selected), "@{} {what}: on the selected row's fill", c.uid);
+                let shown = texts(&h, area);
+                assert!(!shown.is_empty(), "@{} {what}: text is shown", c.uid);
+                for (text, color) in shown {
+                    let ratio = contrast_ratio(color, selected);
+                    assert!(ratio >= 4.5, "@{} {what} {text:?}, pointer at {at:?}: {color:?} is {ratio:.2}:1 on the selected row", c.uid);
+                }
+            }
+        }
+    }
+    let link = rect_of(&h, &format!("{TIMELINE}.{}.link", ids.scale.uid));
+    assert!(is_on_fill(&h, link.center(), selected), "the link icon is on the selected row's fill");
+    let strokes = line_colors(&h, link);
+    assert!(!strokes.is_empty(), "the link icon is shown");
+    for color in strokes {
+        let ratio = contrast_ratio(color, selected);
+        assert!(ratio >= 3.0, "linked Constrain Proportions: {color:?} is {ratio:.2}:1 on the selected row");
+    }
+}
+
+/// Charcoal: the In, Out and Duration timecodes of a selected layer's row, resting and hovered,
+/// have 4.5:1 contrast on that row's fill.
+#[test]
+fn charcoal_selected_layer_timecodes_are_readable() {
+    let (mut h, ids) = setup();
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let ctx = h.ctx.clone();
+    for column in ["in", "out", "duration"] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": column, "visible": true})).unwrap();
+        // Wide enough for the whole timecode, which `texts` needs.
+        h.state_mut().ui.timeline.column_widths.insert(column.into(), 100.0);
+    }
+    h.run_steps(3);
+    let selected = h.state().tokens.row_selected;
+    for column in ["in", "out", "duration"] {
+        let cell = rect_of(&h, &format!("timeline.layer.{}.{column}", ids.layer));
+        for at in [pos2(5.0, 5.0), cell.center()] {
+            hover(&mut h, at);
+            assert!(is_on_fill(&h, cell.center(), selected), "{column}: on the selected row's fill");
+            let shown = texts(&h, cell);
+            assert!(!shown.is_empty(), "{column}: a timecode is shown");
+            for (text, color) in shown {
+                let ratio = contrast_ratio(color, selected);
+                assert!(ratio >= 4.5, "{column} {text:?}, pointer at {at:?}: {color:?} is {ratio:.2}:1 on the selected row");
+            }
+        }
+    }
+}
+
+/// Charcoal: text links are painted in the readable accent text colour, not the darker fill accent:
+/// the Properties panel's transform Reset, resting and hovered, and egui's own hyperlinks.
+#[test]
+fn charcoal_links_are_readable() {
+    let (mut h, _) = setup();
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let t = h.state().tokens;
+    let reset = rect_of(&h, "properties.transform.reset");
+    for at in [pos2(5.0, 5.0), reset.center()] {
+        hover(&mut h, at);
+        assert!(is_on_fill(&h, reset.center(), t.panel_bg), "Reset is on the panel's fill");
+        let shown = texts(&h, reset);
+        assert!(!shown.is_empty(), "Reset is shown");
+        for (text, color) in shown {
+            let ratio = contrast_ratio(color, t.panel_bg);
+            assert!(ratio >= 4.5, "{text:?}, pointer at {at:?}: {color:?} is {ratio:.2}:1 on the panel");
+        }
+    }
+    assert_eq!(h.ctx.global_style().visuals.hyperlink_color, t.accent_text, "hyperlinks");
+}
+
+/// Charcoal: the small icons that show a state in the accent colour are painted in the readable
+/// accent text colour, not the darker fill accent, wherever they are: the linked Constrain
+/// Proportions icon in the Timeline, Properties and Essential Graphics, and a favourite theme's star
+/// in Settings.
+#[test]
+fn charcoal_small_accent_icons_use_the_accent_text_colour() {
+    let (mut h, ids) = setup();
+    let control = h.state_mut().session.execute("essential.addProperty", json!({"layer": ids.layer, "path": "transform/scale"})).unwrap()["controls"][0]
+        .as_u64()
+        .unwrap();
+    h.state_mut().set_pref("appearance.favoriteThemes", json!(["light"])).unwrap();
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let t = h.state().tokens;
+    assert_ne!(t.accent, t.accent_text, "Charcoal tells the two accents apart");
+    let mut wrong = vec![];
+    let mut check = |h: &Harness<'_, EffectcraftApp>, id: &str| {
+        let colors = line_colors(h, rect_of(h, id));
+        assert!(!colors.is_empty(), "{id}: the icon is shown");
+        if colors.iter().any(|c| *c != t.accent_text) {
+            wrong.push(format!("{id}: {colors:?}"));
+        }
+    };
+    check(&h, &format!("{TIMELINE}.{}.link", ids.scale.uid));
+    h.state_mut().show_panel(PanelKind::Properties);
+    h.run_steps(3);
+    check(&h, &format!("{PROPERTIES}.{}.constrain", ids.scale.uid));
+    h.state_mut().show_panel(PanelKind::EssentialGraphics);
+    h.run_steps(3);
+    check(&h, &format!("essential.control.{control}.value.link"));
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page": "appearance"})).unwrap();
+    h.run_steps(3);
+    check(&h, "settings.appearance.favoriteThemes.light");
+    assert!(wrong.is_empty(), "not {:?}:\n{}", t.accent_text, wrong.join("\n"));
+}
+
+/// The outlines painted exactly round `rect` in the last frame.
+fn outlines(h: &Harness<'_, EffectcraftApp>, rect: Rect) -> Vec<Color32> {
+    fn walk(s: &Shape, rect: Rect, out: &mut Vec<Color32>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, rect, out)),
+            Shape::Rect(r) if r.rect == rect && r.stroke.width > 0.0 && r.stroke.color.a() > 0 => out.push(r.stroke.color),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for c in &h.output().shapes {
+        walk(&c.shape, rect, &mut out);
+    }
+    out
+}
+
+/// Charcoal draws a light edge round an unselected layer's bar; the other themes draw none.
+#[test]
+fn only_charcoal_edges_an_unselected_layer_bar() {
+    let (mut h, ids) = setup();
+    h.state_mut().session.state.selected_layers.clear();
+    for theme in [ThemeKind::Charcoal, ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+        set_theme(&mut h, theme);
+        let bar = rect_of(&h, &format!("timeline.layer.{}.bar", ids.layer));
+        assert_eq!(!outlines(&h, bar).is_empty(), theme == ThemeKind::Charcoal, "{theme:?}");
+    }
+}
+
 fn hover(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
     h.input_mut().events.push(Event::PointerMoved(at));
     h.run_steps(2);
@@ -237,7 +467,7 @@ fn a_hovered_expression_value_stays_red() {
         let x = rect_of(&h, &format!("{TIMELINE}.{}.value.0", ids.scale.uid)).center();
         hover(&mut h, x);
         let shown = texts(&h, area);
-        assert!(shown.iter().any(|(_, c)| *c == t.accent_hover), "{theme:?} an ordinary hovered value: {shown:?}");
+        assert!(shown.iter().any(|(_, c)| *c == t.accent_text_hover), "{theme:?} an ordinary hovered value: {shown:?}");
         hover(&mut h, pos2(5.0, 5.0));
     }
 }
