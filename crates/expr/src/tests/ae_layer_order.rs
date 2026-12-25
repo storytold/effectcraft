@@ -85,6 +85,23 @@ fn top_level_groups_by_after_effects_match_name() {
 }
 
 #[test]
+fn a_puppet_pin_as_the_after_effects_pick_whip_writes_it() {
+    use effectcraft_effects::puppet;
+    let mut f = fx();
+    let spec = effectcraft_effects::find(puppet::ID).unwrap();
+    let mut fx = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "Puppet", [20.0, 20.0]));
+    let mut mesh = group_push(&mut f.p, |ids| puppet::mesh_group(ids, "Mesh 1", [3.0, 4.0], &puppet::MeshOpts::default()));
+    let pin = group_push(&mut f.p, |ids| puppet::pin_group(ids, "Puppet Pin 1", puppet::PinKind::Position, [3.0, 4.0]));
+    mesh.sub_mut("deform").unwrap().children.push(pin.into());
+    fx.children.push(mesh.into());
+    f.layer_mut(f.shape).props.sub_mut("effects").unwrap().children.push(fx.into());
+    let l = "thisComp.layer('Shape').effect('Puppet')";
+    assert_close!(f.num(&format!("{l}.arap.mesh('Mesh 1').deform('Puppet Pin 1').position[1]"), 0.0), 4.0);
+    // EffectCraft's own way keeps working.
+    assert_close!(f.num(&format!("{l}('Mesh 1')('Deform')('Puppet Pin 1')('Position')[1]"), 0.0), 4.0);
+}
+
+#[test]
 fn an_enabled_time_remap_is_number_two() {
     // Enabled Time Remap is a property at the top of the tree; After Effects numbers it 2.
     let mut f = fx();

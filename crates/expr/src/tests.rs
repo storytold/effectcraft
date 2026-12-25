@@ -1089,6 +1089,53 @@ fn a_long_running_script_stops_at_the_time_budget() {
 }
 
 #[test]
+fn a_setting_in_a_twirl_down_is_found_from_its_effect() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.noise.fractal").or_else(|| effectcraft_effects::all().into_iter().find(|s| s.name == "Fractal Noise")).unwrap();
+    let noise = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "(Fractal Noise)", [20.0, 20.0]));
+    let (cid, a) = (f.cid, f.a);
+    f.p.comp_mut(cid).unwrap().layer_mut(a).unwrap().props.sub_mut("effects").unwrap().children.push(noise.into());
+    let through = f.num("effect('(Fractal Noise)')('Transform')('Offset Turbulence')[0]", 0.0);
+    assert_close!(f.num("effect('(Fractal Noise)')('Offset Turbulence')[0]", 0.0), through);
+    assert_close!(f.num("effect('(Fractal Noise)')('Offset Turbulence').value[0]", 0.0), through);
+    assert!(through > 0.0);
+}
+
+#[test]
+fn presets_written_for_after_effects_evaluate() {
+    let f = fx();
+    // Create Nulls From Paths walks to a path by its After Effects names.
+    let first = |t: &str| f.num(&format!("{t}.points()[0][0]"), 0.0);
+    assert_close!(first("thisLayer(\"ADBE Mask Parade\")(1)(\"ADBE Mask Shape\")"), first("mask(1).maskPath"));
+    assert_close!(first("thisLayer('ADBE Mask Parade')('ADBE Mask Atom')('ADBE Mask Shape')"), first("mask(1).maskPath"));
+    // Adobe's behaviors ask any layer for its text and contents.
+    assert_close!(f.num("(thisLayer.text || thisLayer.content) ? 1 : 2", 0.0), 2.0);
+    let on_shape = |t: &str| f.ev(f.shape, ROT, t, 0.0);
+    assert_eq!(on_shape("thisLayer.content ? 1 : 2").unwrap(), Value::Scalar(1.0));
+    assert_eq!(
+        on_shape("thisLayer('ADBE Root Vectors Group')('ADBE Vector Group')('ADBE Vectors Group').numProperties").unwrap(),
+        on_shape("content(1)(\"Contents\").numProperties").unwrap()
+    );
+    assert!(
+        on_shape("content('Rectangle 1').content('ADBE Vector Graphic - Stroke').strokeWidth").is_ok()
+            || on_shape("content('Rectangle 1').content('stroke').strokeWidth").is_err()
+    );
+    assert!(f.err("content('x')").contains("has no property"));
+    assert_close!(f.num("(effect(1) instanceof Group) && !(1 instanceof Group) ? 1 : 2", 0.0), 1.0);
+    // The rotation's second key is 90.
+    assert_close!(f.num("key(2)", 0.0), 90.0);
+    let digits = "minimumFractionDigits: 2, maximumFractionDigits: 2, minimumIntegerDigits: 4";
+    for (locale, more, n, want) in [
+        ("en-US", "useGrouping: 'always'", "1234567.014", "1,234,567.01"),
+        ("de-DE", "useGrouping: 'always'", "1234567.014", "1.234.567,01"),
+        ("en-US", "useGrouping: ''", "-0", "-0000.00"),
+        ("en-US", "useGrouping: '', style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol'", "-0", "-$0000.00"),
+    ] {
+        assert_eq!(f.text(&format!("new Intl.NumberFormat('{locale}', {{ {digits}, {more} }}).format({n})"), 0.0), want);
+    }
+}
+
+#[test]
 fn a_path_with_non_numeric_points_is_an_error() {
     // Found by the expression fuzzer (#786): an array in a vertex became NaN and tripped the
     // rasterizer's clipping assertion when the mask was drawn.
@@ -1126,6 +1173,27 @@ fn effect_slider_reference() {
     assert_close!(f.num("effect(\"Slider Control\")(\"Slider\")", 0.0), 42.0);
     assert_close!(f.num("effect(1).param(1) + effect(1)(1)", 0.0), 84.0);
     assert_close!(f.ev(f.b, ROT, "thisComp.layer('A').effect('Slider Control')('Slider')", 0.0).unwrap().as_f64(), 42.0);
+}
+
+#[test]
+fn create_path_without_points_needs_a_path() {
+    let f = fx();
+    assert!(matches!(f.ev(f.a, "masks/#1/path", "createPath()", 0.0), Ok(Value::Path(p)) if p.vertices.len() == 4));
+    assert!(f.err("createPath()").contains("not a path"));
+}
+
+#[test]
+fn the_engine_has_a_name() {
+    assert_close!(fx().num("$.engineName ? 1 : 0", 0.0), 1.0);
+}
+
+#[test]
+fn an_effect_tells_whether_it_is_switched_on() {
+    let mut f = fx();
+    let on = "var e = effect('Slider Control'); (e.enabled ? 1 : 0) + (e.active ? 10 : 0)";
+    assert_close!(f.num(on, 0.0), 11.0);
+    f.layer_mut(f.a).props.group_mut("effects/#1").unwrap().enabled = false;
+    assert_close!(f.num(on, 0.0), 0.0);
 }
 
 #[test]
@@ -1232,6 +1300,9 @@ fn keys_and_nearest_key() {
     assert_close!(f.num("nearestKey(0.8).index", 0.0), 2.0);
     assert_close!(f.num("nearestKey(0.2).value", 0.0), 0.0);
     assert!(f.err("key(3).time").contains("out of range"));
+    // A key's numbers by index; one past the last is an error, which formulas use to count dimensions.
+    assert_close!(f.num("key(2)[0]", 0.0), 90.0);
+    assert_close!(f.num("var d = 1; try { key(1)[1]; d = 2; } catch (e) {} d", 0.0), 1.0);
 }
 
 #[test]
@@ -1313,6 +1384,18 @@ fn posterize_time() {
 }
 
 // ---- wiggle / random / noise ------------------------------------------------------------------
+
+/// Measured in After Effects 2027: Opacity stays within 0 and 100, also for the formula that reads it.
+#[test]
+fn an_opacity_expression_is_held_to_its_range() {
+    let mut f = fx();
+    for (text, want) in [("114", 100.0), ("-20", 0.0), ("40", 40.0)] {
+        assert_eq!(f.ev(f.a, OPA, text, 0.0).unwrap(), Value::Scalar(want), "{text}");
+    }
+    f.set_expr(f.b, OPA, "114");
+    assert!(close(f.num("thisComp.layer(\"B\").transform.opacity", 0.0), 100.0));
+    assert!(close(f.num("900", 0.0), 900.0), "a rotation has no limit");
+}
 
 #[test]
 fn wiggle_is_deterministic() {
@@ -1580,15 +1663,16 @@ fn mask_invert_and_create_path() {
     let path = "thisLayer.mask('Mask 1').maskPath.createPath([[0,0],[10,0],[10,10]], [], [], false)";
     assert_eq!(f.num(&format!("{path}.points().length"), 0.0), 3.0);
     assert_eq!(f.num(&format!("{path}.isClosed() ? 1 : 0"), 0.0), 0.0);
-    // With no arguments it is the default closed 100 by 100 square, on the method and the global alike.
-    for call in ["thisLayer.mask('Mask 1').maskPath.createPath()", "createPath()"] {
-        assert_eq!(f.num(&format!("{call}.points().length"), 0.0), 4.0, "{call}");
-        assert_eq!(f.num(&format!("{call}.isClosed() ? 1 : 0"), 0.0), 1.0, "{call}");
-        assert_eq!(f.num(&format!("{call}.points()[1][0]"), 0.0), 100.0, "{call}");
-        assert_eq!(f.num(&format!("{call}.points()[1][1]"), 0.0), 0.0, "{call}");
-        assert_eq!(f.num(&format!("{call}.points()[2][0]"), 0.0), 100.0, "{call}");
-        assert_eq!(f.num(&format!("{call}.points()[2][1]"), 0.0), 100.0, "{call}");
-    }
+    // With no arguments it is the default closed 100 by 100 square. The global one answers only on a path property (After Effects 2027:
+    // "createPath is not defined" on Opacity).
+    assert!(f.ev(f.a, ROT, "createPath()", 0.0).is_err());
+    let call = "thisLayer.mask('Mask 1').maskPath.createPath()";
+    assert_eq!(f.num(&format!("{call}.points().length"), 0.0), 4.0, "{call}");
+    assert_eq!(f.num(&format!("{call}.isClosed() ? 1 : 0"), 0.0), 1.0, "{call}");
+    assert_eq!(f.num(&format!("{call}.points()[1][0]"), 0.0), 100.0, "{call}");
+    assert_eq!(f.num(&format!("{call}.points()[1][1]"), 0.0), 0.0, "{call}");
+    assert_eq!(f.num(&format!("{call}.points()[2][0]"), 0.0), 100.0, "{call}");
+    assert_eq!(f.num(&format!("{call}.points()[2][1]"), 0.0), 100.0, "{call}");
     // Explicit points, even none, are kept.
     assert_eq!(f.num("createPath([]).points().length", 0.0), 0.0);
 }
@@ -2227,6 +2311,8 @@ fn project_and_time_globals() {
     assert_close!(f.num("createPath([[0, 0], [10, 0], [10, 10]], [], [], false).pointOnPath(0.75)[1]", 0.0), 5.0);
     assert_close!(f.num("createPath([[0, 0], [10, 0], [10, 10]], [], [], false).pointOnPath(0.75)[0]", 0.0), 10.0);
     assert_close!(f.num("createPath([[0, 0], [10, 0], [10, 10]], [], [], false).tangentOnPath(0.25)[0]", 0.0), 1.0);
+    assert_close!(f.num("createPath([[0, 0], [0, 10]], [], [], false).tangentOnPath(0)[1]", 0.0), 1.0);
+    assert_close!(f.num("createPath([[0, 0], [0, 10]], [], [], false).tangentOnPath(1)[1]", 0.0), 1.0);
     assert_close!(f.num("mask(\"Mask 1\").maskPath.pointOnPath(0)[0] - mask(\"Mask 1\").maskPath.points()[0][0]", 0.0), 0.0);
     // Marker keys carry cue points.
     {
@@ -2437,7 +2523,7 @@ fn a_collapsed_essential_override_is_the_history_an_expression_reads() {
     let mut next = p.next_id;
     let mut ids = Ids(&mut next);
     let mut control = ids.prop(&essential::match_id(1), "Opacity", Value::Scalar(20.0));
-    control.keys = vec![Keyframe::new(secs(0.0), Value::Scalar(20.0)), Keyframe::new(secs(1.0), Value::Scalar(80.0))];
+    control.keys = vec![Keyframe::new(secs(0.0), Value::Scalar(20.0)), Keyframe::new(secs(1.0), Value::Scalar(50.0))];
     let mut group = ids.group(essential::GROUP, "Essential Properties");
     group.kind = GroupKind::Essential { overridden: vec![control.uid] };
     group.children.push(control.into());
@@ -2469,7 +2555,7 @@ fn a_collapsed_essential_override_is_the_history_an_expression_reads() {
     let nested_target = nested_ctx.comp.layer(target_id).unwrap();
     let collapsed_value = nested_ctx.value(nested_target, nested_target.props.prop(OPA).unwrap()).as_f64();
 
-    assert_close!(flat_value, 122.0);
+    assert_close!(flat_value, 92.0);
     assert_close!(collapsed_value, flat_value);
 }
 
@@ -2799,6 +2885,15 @@ fn every_in_group_alias_resolves_by_its_old_name() {
     assert!(n >= 1);
 }
 
+/// An effect parameter by its After Effects match name, as rig scripts' expressions write it.
+#[test]
+fn effect_parameter_resolves_by_after_effects_numbered_match_name() {
+    let f = fx();
+    assert_close!(f.num("effect(\"Slider Control\")(\"ADBE Slider Control-0001\")", 0.0), 42.0);
+    assert!(f.ev(f.a, ROT, "effect('Slider Control')('ADBE Slider Control-0002')", 0.0).is_err());
+    assert!(f.ev(f.a, ROT, "effect('Slider Control')('Slider-1')", 0.0).is_err());
+}
+
 /// Viewport clipping must never affect layer-space expression reads (#1388).
 #[test]
 fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
@@ -2823,4 +2918,45 @@ fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
         let pixel = crate::sample::sample_image(ctx, cid, layer, [0.0, 0.0], [0.5, 0.5], post, 0.0).unwrap();
         assert!(pixel[0] > 0.99 && pixel[3] > 0.99, "postEffect={post}: {pixel:?}");
     }
+}
+
+/// After Effects' own text presets link animators this way (3D Flutter In, Radial Flare In, Autumn).
+#[test]
+fn text_animators_are_reached_as_in_after_effects() {
+    let mut p = Project::default();
+    let comp = Comp::new(400, 200, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let mut l = build::layer(&mut p, &comp, "T", LayerSource::Text, (400, 200), None);
+    let mut next = p.next_id;
+    let mut ids = Ids(&mut next);
+    let props = build::text_anim_props(&mut ids, "position", false);
+    let mut a = build::text_animator(&mut ids, "Animator 1", props);
+    a.group_mut("selectors/#1").unwrap().get_mut("start").unwrap().value = Value::Scalar(30.0);
+    let position =
+        a.group_mut("properties").unwrap().children.iter_mut().find_map(|n| if let effectcraft_project::Node::Prop(p) = n { Some(p) } else { None }).unwrap();
+    position.value = Value::Vec2([7.0, 9.0]);
+    let sel = build::expression_selector(&mut ids, "Words");
+    let wiggly = build::wiggly_selector(&mut ids, "Wiggly Selector 1");
+    a.sub_mut("selectors").unwrap().children.push(sel.into());
+    a.sub_mut("selectors").unwrap().children.push(wiggly.into());
+    p.next_id = next;
+    l.props.group_mut("text/animators").unwrap().children.push(a.into());
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let comp = p.comp(cid).unwrap();
+    let layer = &comp.layers[0];
+    let ctx = EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    let ev = |path: &str, text: &str| {
+        let prop = layer.props.prop(path).unwrap();
+        crate::evaluate(&Expressions, &ctx, layer, prop, &prop.value, text)
+    };
+    let num = |text: &str| match ev("transform/rotation", text) {
+        Ok(Value::Scalar(x)) => x,
+        other => panic!("{text}: {other:?}"),
+    };
+    assert_close!(num("text.animator('Animator 1').selector('Range Selector 1').start"), 30.0);
+    assert_close!(num("text.animator('Animator 1').property.position[1]"), 9.0);
+    assert_close!(num("text.animator('Animator 1').property('Selectors')('Range Selector 1').start"), 30.0);
+    assert_close!(num("text.animator('Animator 1').selector('Wiggly Selector 1').wigglesSecond"), 2.0);
+    // One number sets an Expression Selector's whole Amount.
+    assert_eq!(ev("text/animators/#1/selectors/#2/amount", "40"), Ok(Value::Vec3([40.0; 3])));
 }

@@ -39,7 +39,7 @@ mod sample;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_keyframe::Value;
-use effectcraft_project::{ItemId, Layer, LayerId, Project, Property, Uid};
+use effectcraft_project::{ItemId, Layer, LayerId, ParamUi, Project, Property, Uid};
 use effectcraft_render::{EvalCtx, ExprHost};
 use effectcraft_time::Tick;
 
@@ -183,7 +183,19 @@ impl Drop for FrameGuard {
 /// `value`. Other properties' expressions are evaluated through `host`.
 pub fn evaluate(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value, text: &str) -> Result<Value, String> {
     let out = evaluate_out(host, ctx, layer, prop, value, text, TextSelector { index_total: [1.0, 1.0], value: [100.0; 3] })?;
-    runtime::to_value(&out, value)
+    // An Expression Selector's Amount takes one number for all three, as its characters do.
+    if let (Value::Vec3(_), runtime::Out::Num(x), "amount") = (value, &out, prop.match_id.as_str())
+        && x.is_finite()
+    {
+        return Ok(Value::Vec3([*x; 3]));
+    }
+    let mut result = runtime::to_value(&out, value)?;
+    // After Effects holds an Opacity to its range, whatever the expression gives.
+    // shortcut: measured there for a few effect settings too (Gaussian Blur 0..30000); add them when a project needs it.
+    if let (Value::Scalar(x), ParamUi::Slider { min, max, .. }, "opacity") = (&mut result, &prop.ui, prop.match_id.as_str()) {
+        *x = x.max(*min).min(*max);
+    }
+    Ok(result)
 }
 
 /// Expression Selector state: `[textIndex, textTotal]` and `selectorValue`.

@@ -15,6 +15,8 @@ var __timeless = false;
 var textIndex = 1;
 var textTotal = 1;
 var selectorValue = [100, 100, 100];
+// Formulas ask `if ($.engineName)` to tell a JavaScript engine from the older ExtendScript one.
+var $ = Object.freeze({ engineName: 'EffectCraft' });
 
 // Request ops (must match runtime.rs).
 var __COMP = 0, __COMPNAME = 1, __LAYER = 2, __LINFO = 3, __CHILD = 4, __PINFO = 5, __VALUE = 6, __XFORM = 7, __RECT = 8, __MARKERS = 9, __DOC = 10;
@@ -50,6 +52,7 @@ function __result(r) {
   r = __v(r);
   if (typeof r === 'function' && r.__isLayer) return r.index;
   if (r !== null && typeof r === 'object' && r.__isTextStyle) return r.__out();
+  if (r !== null && typeof r === 'object' && r.__isKey) return r.value;
   // `[temp, temp]` where temp is a property (pick-whip 1D → 2D): read the values here, while
   // host requests can still be answered and the script re-run.
   if (Array.isArray(r)) return r.map(function (x) { return __v(x); });
@@ -503,11 +506,13 @@ function __pathAt(p, pct, tangent) {
   var l0 = i > 0 ? table[i - 1][0] : 0, u0 = i > 0 && table[i - 1][1] === seg ? table[i - 1][2] : 0;
   var u = e[0] > l0 ? u0 + (e[2] - u0) * (target - l0) / (e[0] - l0) : e[2];
   if (!tangent) return __bezAt(segs[seg], u);
+  // A corner without handles has no direction exactly at its point: the one just inside the segment.
+  u = Math.max(1e-4, Math.min(1 - 1e-4, u));
   var d = __bezDer(segs[seg], u), len = Math.sqrt(d[0] * d[0] + d[1] * d[1]);
   return len > 0 ? [d[0] / len, d[1] / len] : [1, 0];
 }
 
-function createPath(points, inTangents, outTangents, isClosed) {
+function __createPath(points, inTangents, outTangents, isClosed) {
   // Called without points it is the default closed 100 by 100 square, as in After Effects.
   if (points === undefined) points = [[0, 0], [100, 0], [100, 100], [0, 100]];
   points = points || [];
@@ -802,7 +807,8 @@ Layer.prototype = {
   get rotation() { return this.transform.rotation; },
   get opacity() { return this.transform.opacity; },
   get anchorPoint() { return this.transform.anchorPoint; },
-  get text() { return this.__group('text'); },
+  // Undefined on other layers: presets ask `if (thisLayer.text || thisLayer.content)`.
+  get text() { return __child(this.__c, this.__l, '', 'text'); },
   get cameraOption() { return this.__group('cameraOptions'); },
   get lightOption() { return this.__group('lightOptions'); },
   get materialOption() { return this.__group('materialOptions'); },
@@ -835,7 +841,13 @@ Layer.prototype = {
     return e;
   },
   mask: function (k) { return this.__group('masks').__get(k); },
-  content: function (k) { return this.__group('contents').__get(k); },
+  // A precomp layer's Essential Property by name or number; After Effects' older name is `masterProperty`.
+  essentialProperty: function (k) { return this.__group('Essential Properties').__get(k); },
+  masterProperty: function (k) { return this.essentialProperty(k); },
+  get content() {
+    var g = __child(this.__c, this.__l, '', 'contents');
+    return g === undefined ? undefined : function (k) { return g.__get(k); };
+  },
   __x: function (t) { return __h(__XFORM, this.__c, this.__l, t === undefined ? time : t); },
   toComp: function (p, t) { return __m3(this.__x(t)[0], __v(p)); },
   fromComp: function (p, t) { return __m3(this.__x(t)[1], __v(p)); },
@@ -884,19 +896,25 @@ var __GroupProto = {
     var inner = __child(this.__c, this.__l, this.__p, 'contents');
     return (inner !== undefined && inner.__isGroup ? inner : this).__get(k);
   },
+  // A text layer's `text.animator("A").selector("S").start`, `text.animator("A").property.position`.
+  animator: function (k) { return this.__get('animators').__get(k); },
+  selector: function (k) { return this.__get('selectors').__get(k); },
   get name() { return this.__info[2]; },
   get matchName() { return this.__info[3]; },
   get numProperties() { return this.__info[4]; },
   get propertyIndex() { return this.__info[5]; },
   propertyGroup: function (n) { return __ancestor(this.__c, this.__l, this.__p, n); },
-  get active() { return true; },
+  // An effect's fx switch, a shape group's eye.
+  get enabled() { return this.__info[6] !== false; },
+  get active() { return this.enabled; },
   toString: function () { return '[object PropertyGroup]'; },
 };
 
 var __groupHandler = {
   get: function (t, k) {
     // A mask's Invert switch (an effect's own parameter named Invert is a child, so only masks answer here).
-    if (k === 'invert' && typeof t.__info[6] === 'boolean') return t.__info[6];
+    if (k === 'invert' && typeof t.__info[7] === 'boolean') return t.__info[7];
+    if (k === 'property' && t.__info[3] === 'animator') return __animatorProperty(t);
     if (typeof k !== 'string' || k in t) return t[k];
     return __child(t.__c, t.__l, t.__p, k);
   },
@@ -911,6 +929,15 @@ var __mkGroup = (function (P) {
     Object.setPrototypeOf(f, __GroupProto);
     f.__c = c; f.__l = l; f.__p = info[0]; f.__info = info;
     return new P(f, __groupHandler);
+  };
+})(Proxy);
+
+// An animator's `property`: its Properties group (`.property.position`); called, it still finds
+// any child of the animator (`.property("Selectors")`).
+var __animatorProperty = (function (P) {
+  return function (t) {
+    var g = t.__get('properties');
+    return new P(function (k) { return t.__get(k); }, { get: function (f, k) { return g[k]; } });
   };
 })(Proxy);
 
@@ -971,6 +998,17 @@ function __loop(p, out, type, n, dur) {
   return p.valueAtTime(tStart + ph);
 }
 
+// A key reads as its value's numbers too: `key(1)[0]`. One past the last is an error, as in After
+// Effects: formulas find a property's dimensions by trying them.
+var __KEY = { __isKey: true };
+[0, 1, 2, 3].forEach(function (i) {
+  Object.defineProperty(__KEY, i, { get: function () {
+    var v = Array.isArray(this.value) ? this.value : [this.value];
+    if (i >= v.length) __err('Key value has no dimension ' + i);
+    return v[i];
+  } });
+});
+
 Prop.prototype = {
   __isProp: true,
   get __info() { return this.__i || (this.__i = __h(__PINFO, this.__c, this.__l, this.__p)); },
@@ -1007,7 +1045,8 @@ Prop.prototype = {
     var info = this.__info, N = info[4].length;
     if (!(n >= 1 && n <= N)) __err('Key index ' + n + ' out of range (property has ' + N + ' keys)');
     n = Math.floor(n);
-    return { time: info[4][n - 1], value: this.__wrap(info[5][n - 1]), index: n };
+    // A key as an expression's result is its value (`key(menu)`).
+    return { __proto__: __KEY, time: info[4][n - 1], value: this.__wrap(info[5][n - 1]), index: n };
   },
   nearestKey: function (t) {
     var times = this.__info[4];
@@ -1055,7 +1094,7 @@ Prop.prototype = {
   outTangents: function (t) { return this.valueAtTime(t === undefined ? time : t).outTangents(); },
   isClosed: function () { return this.value.isClosed(); },
   // PathProperty.createPath(points, inTangents, outTangents, isClosed): the same as the global createPath.
-  createPath: function (points, inTangents, outTangents, isClosed) { return createPath(points, inTangents, outTangents, isClosed); },
+  createPath: function (points, inTangents, outTangents, isClosed) { return __createPath(points, inTangents, outTangents, isClosed); },
   pointOnPath: function (pct, t) { return this.valueAtTime(t === undefined ? time : t).pointOnPath(pct); },
   tangentOnPath: function (pct, t) { return this.valueAtTime(t === undefined ? time : t).tangentOnPath(pct); },
   normalOnPath: function (pct, t) { return this.valueAtTime(t === undefined ? time : t).normalOnPath(pct); },
@@ -1300,6 +1339,37 @@ __TextStyle.prototype = {
 };
 Object.defineProperty(__TextStyle.prototype, 'length', { get: function () { return this.text.length; } });
 
+// `L.text instanceof Group`.
+function Group() {}
+Object.defineProperty(Group, Symbol.hasInstance, { value: function (x) { return x !== null && x !== undefined && x.__isGroup === true; } });
+
+// The number formats After Effects' own counters use: digits, grouping and a currency, in en, de and fr.
+// shortcut: other locales and options format as en-US; use a real Intl if one must differ.
+var Intl = {
+  NumberFormat: function (locale, o) {
+    o = o || {};
+    var lang = String(locale).slice(0, 2), after = lang === 'de' || lang === 'fr';
+    var sep = lang === 'de' ? ['.', ','] : lang === 'fr' ? ['\u202f', ','] : [',', '.'];
+    var min = Math.min(__v(o.minimumFractionDigits) || 0, 20);
+    var max = Math.max(o.maximumFractionDigits === undefined ? 3 : Math.min(__v(o.maximumFractionDigits), 20), min);
+    var whole = Math.min(__v(o.minimumIntegerDigits) || 1, 21);
+    this.format = function (n) {
+      n = Number(__v(n));
+      var neg = n < 0 || Object.is(n, -0), d = Math.abs(n).toFixed(max).split('.'), f = d[1] || '';
+      while (f.length > min && f.charAt(f.length - 1) === '0') f = f.slice(0, -1);
+      var i = d[0];
+      while (i.length < whole) i = '0' + i;
+      if (o.useGrouping === undefined || o.useGrouping) i = i.replace(/\B(?=(\d{3})+$)/g, sep[0]);
+      var r = f === '' ? i : i + sep[1] + f;
+      if (o.style === 'currency') {
+        var code = String(o.currency), mark = o.currencyDisplay === 'code' ? undefined : { USD: '$', EUR: '\u20ac', JPY: '\u00a5', GBP: '\u00a3' }[code];
+        r = after ? r + '\u00a0' + (mark || code) : mark ? mark + r : code + '\u00a0' + r;
+      }
+      return neg ? '-' + r : r;
+    };
+  },
+};
+
 // Markers ---------------------------------------------------------------------------------------
 
 function Markers(c, l) { this.__c = c; this.__l = l; this.__m = null; }
@@ -1352,13 +1422,13 @@ __global('thisProperty', function () { return __S.prop || (__S.prop = __mkProp(_
   'castsShadows', 'diffuse', 'lightTransmission', 'metal', 'shininess', 'specular', 'specularIntensity', 'specularShininess'].forEach(function (k) {
   __global(k, function () { return thisLayer[k]; });
 });
-['numKeys', 'velocity', 'speed'].forEach(function (k) {
+['numKeys', 'velocity', 'speed', 'style'].forEach(function (k) {
   __global(k, function () { return thisProperty[k]; });
 });
 
 function effect(k) { return thisLayer.effect(k); }
 function mask(k) { return thisLayer.mask(k); }
-function content(k) { return thisLayer.content(k); }
+function content(k) { return thisLayer.__group('contents').__get(k); }
 function toComp(p, t) { return thisLayer.toComp(p, t); }
 function fromComp(p, t) { return thisLayer.fromComp(p, t); }
 function toWorld(p, t) { return thisLayer.toWorld(p, t); }
@@ -1368,6 +1438,7 @@ function fromCompVec(p, t) { return thisLayer.fromCompVec(p, t); }
 function toWorldVec(p, t) { return thisLayer.toWorldVec(p, t); }
 function fromWorldVec(p, t) { return thisLayer.fromWorldVec(p, t); }
 function sourceRectAtTime(t, e) { return thisLayer.sourceRectAtTime(t, e); }
+function sampleImage(p, r, e, t) { return thisLayer.sampleImage(p, r, e, t); }
 // Through `__global`, not a function declaration: an expression may use `sourceTime` as its own
 // variable (`var sourceTime = …`), which a locked global function would drop.
 function __sourceTime(t) { return thisLayer.sourceTime(t); }
@@ -1385,6 +1456,20 @@ function velocityAtTime(t) { return thisProperty.velocityAtTime(t); }
 function speedAtTime(t) { return thisProperty.speedAtTime(t); }
 function key(n) { return thisProperty.key(n); }
 function nearestKey(t) { return thisProperty.nearestKey(t); }
+function points(t) { return thisProperty.points(t); }
+function inTangents(t) { return thisProperty.inTangents(t); }
+function outTangents(t) { return thisProperty.outTangents(t); }
+function isClosed() { return thisProperty.isClosed(); }
+function pointOnPath(pct, t) { return thisProperty.pointOnPath(pct, t); }
+function tangentOnPath(pct, t) { return thisProperty.tangentOnPath(pct, t); }
+function normalOnPath(pct, t) { return thisProperty.normalOnPath(pct, t); }
+// Without points only a path answers: formulas try `createPath()` to find out whether they sit on one.
+function createPath(p, i, o, c) {
+  // A path's own value comes as [points, in, out, closed]; no other value ends in a boolean.
+  var v = p === undefined ? thisProperty.value : null;
+  if (p === undefined && !(v instanceof __Path || Array.isArray(v) && typeof v[3] === 'boolean')) __err('createPath() needs points: this property is not a path');
+  return __createPath(p, i, o, c);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Stack safety (#2124, #2125). A stack overflow aborts the whole app, so nothing a script does
