@@ -22,7 +22,7 @@ pub fn is_project_path(path: &str) -> bool {
 /// is resolved against: observed together with the bytes, so a link changed during the read can't
 /// give one project's bytes another project's folder.
 fn read_project(s: &Session, path: &str) -> Result<(Project, Option<String>, String)> {
-    let (bytes, document, _) = super::file::read_document(s, path, &format!("cannot read {path}"))?;
+    let (bytes, document, ..) = super::file::read_document(s, path, &format!("cannot read {path}"))?;
     let text = String::from_utf8(bytes).map_err(|_| bad(C, format!("{path} is not a text project file")))?;
     let text = if crate::xml_project::is_xml(&text) { crate::xml_project::from_xml(&text).map_err(EngineError::Other)? } else { text };
     let project = Project::from_json(&text).map_err(|e| bad(C, format!("{path} is not a project EffectCraft can open: {e}")))?;

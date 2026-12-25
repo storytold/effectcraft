@@ -171,7 +171,7 @@ impl Protected {
             }
             // A link pointed elsewhere since the project was opened or last saved leaves the file
             // it led to then holding the saved project: that stays the project's file too.
-            if let Some((_, was)) = s.project_document.as_ref().filter(|(at, was)| at == path && was != path) {
+            if let Some((_, was, _)) = s.project_document.as_ref().filter(|(at, was, _)| at == path && was != path) {
                 found.add(PathBuf::from(was), Source::Project);
             }
         }
