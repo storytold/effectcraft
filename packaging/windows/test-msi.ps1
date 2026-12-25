@@ -18,7 +18,8 @@
   and from the upgrade to 0.0.2 on it targets the installed effectcraft.exe. Uninstall removes it.
   The wizard itself needs a person (or the snapshot steps in the PR); this covers what msiexec /qn
   and upgrades do with the folder. Needs an elevated shell and WiX v5 (`wix`) on PATH.
-  Run by .github/workflows/packaging-lint.yml.
+  Run by .github/workflows/packaging-lint.yml, through the msi-install-test-script input of
+  craft-common-actions' windows-install-policy.yml (an elevated windows-latest runner).
 
 .EXAMPLE
   pwsh packaging/windows/test-msi.ps1
