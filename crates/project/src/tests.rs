@@ -157,6 +157,23 @@ fn numbered_names_keep_digits_that_end_a_word() {
 }
 
 #[test]
+fn numbered_items_respect_gaps_and_ignored_duplicates() {
+    let mut p = Project::default();
+    let [two, ignored, three, four, _, _] = ["clip2.mov 2", "clip2.mov 3", "clip2.mov 3", "clip2.mov 4", "clip2.mov 05", "clip2.mov 6"]
+        .map(|name| p.add_item(name, effectcraft_color::Label::Red, None, ItemKind::Folder));
+    let seen = std::cell::RefCell::new(Vec::new());
+    assert_eq!(
+        p.numbered_item_name("clip2.mov 01", |item| {
+            seen.borrow_mut().push(item.id);
+            item.id == ignored
+        }),
+        "clip2.mov 5"
+    );
+    assert_eq!(seen.into_inner(), [two, ignored, three, four]);
+    assert_eq!(p.numbered_item_name("clip2.mov", |item| item.id == four), "clip2.mov 4");
+}
+
+#[test]
 fn unique_names_and_cycles() {
     let (p, cid) = project_with_layer();
     let c = p.comp(cid).unwrap();
