@@ -126,6 +126,52 @@ fn masks_and_effects_above(saved: Saved) {
     assert_eq!(analysed(&s), [true, true]);
     check(&mut s, "prop.set", json!({"layer": CLIP.0, "path": "masks/#1/expansion", "value": 3}), [false, false]);
 }
+
+/// #3568: Detailed Analysis and Fast Analysis decide how an analysis is made. One saved by a release that didn't count
+/// them holds until they change.
+#[test]
+fn an_analysis_goes_when_the_settings_it_was_made_with_change() {
+    let set = |id: &str, on: bool| json!({"layer": CLIP.0, "path": format!("effects/{id}"), "value": on});
+    for saved in [Saved::Input, Saved::Frames] {
+        let mut s = open(ANALYSED);
+        analyse(&mut s, saved);
+        // The Warp Stabilizer is above the tracker: its settings are part of the tracker's input too.
+        check(&mut s, "prop.set", set("#1/advanced/detailedAnalysis", true), [false, false]);
+        check(&mut s, "prop.set", set("#1/advanced/fastAnalysis", true), [false, false]);
+        check(&mut s, "prop.set", set("#2/advanced/detailedAnalysis", true), [true, false]);
+        // Saved by such a release with one of them on.
+        for path in ["#1/advanced/detailedAnalysis", "#1/advanced/fastAnalysis"] {
+            let mut s = open(ANALYSED);
+            run(&mut s, "prop.set", set(path, true));
+            analyse(&mut s, saved);
+            check(&mut s, "prop.set", set(path, false), [false, false]);
+        }
+    }
+
+    // An analysis that was running while Detailed Analysis was turned on was made without it.
+    let mut s = open(ANALYSED);
+    run(&mut s, "prop.set", set("#1/advanced/detailedAnalysis", true));
+    let input = key(&s.project, WARP, Saved::Input);
+    let finish = |s: &mut Session, key: String| {
+        s.edit("analysed", None, |p, _| {
+            let g = p.comp_mut(COMP).unwrap().layer_mut(CLIP).unwrap().props.find_group_mut(WARP).unwrap();
+            g.prop_mut(ANALYSIS).unwrap().value = Value::Str("saved analysis".into());
+            g.prop_mut(ANALYSIS_KEY).unwrap().value = Value::Str(key);
+            Ok(())
+        })
+        .unwrap();
+    };
+    finish(&mut s, input.clone());
+    assert!(!analysed(&s)[0]);
+    // In one made with Detailed Analysis, Fast Analysis changes nothing, and Detailed Analysis does.
+    finish(&mut s, format!("{input}+detailed"));
+    assert!(analysed(&s)[0]);
+    run(&mut s, "prop.set", set("#1/advanced/fastAnalysis", true));
+    assert!(analysed(&s)[0], "Detailed Analysis wins over Fast Analysis");
+    run(&mut s, "prop.set", set("#1/advanced/detailedAnalysis", false));
+    assert!(!analysed(&s)[0]);
+}
+
 #[test]
 fn a_precomps_contents_are_part_of_the_input() {
     for saved in [Saved::Input, Saved::Frames] {
