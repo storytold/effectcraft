@@ -1,7 +1,7 @@
 //! Keyframe clipboard, selection, nudging, direct key/ease edits (Graph Editor handles) and key
 //! inspection for the Keyframe Velocity / Keyframe Interpolation dialogs.
 
-use effectcraft_keyframe::{Ease, Interp, Keyframe, ShapePath, Value as KValue, key_at, retime_roving, side_ease};
+use effectcraft_keyframe::{Interp, Keyframe, ShapePath, Value as KValue, key_at, retime_roving, side_ease};
 use effectcraft_project::{ItemId, LayerId, Project, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
@@ -415,12 +415,14 @@ fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &V
     } else {
         pr.keys[i].value.dims().max(1)
     };
-    // Start from what the side presents now so untouched dimensions keep their shape.
-    let cur: Vec<Ease> = (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect();
+    // Only materialize the presented ease when the side lacks per-dimension values.
+    let key = &pr.keys[i];
+    let side = if out { &key.out_ease } else { &key.in_ease };
+    let initial = (side.len() != n).then(|| (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect());
     let k = &mut pr.keys[i];
-    let list = if out { &mut k.out_ease } else { &mut k.in_ease };
-    if list.len() != n {
-        *list = cur.clone();
+    let (list, other) = if out { (&mut k.out_ease, &mut k.in_ease) } else { (&mut k.in_ease, &mut k.out_ease) };
+    if let Some(initial) = initial {
+        *list = initial;
     }
     for (d, e) in list.iter_mut().enumerate() {
         if dim.is_some_and(|x| x != d) && n > 1 {
@@ -441,13 +443,12 @@ fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &V
     k.auto_bezier = false;
     // Continuous Bezier keys keep matching speeds on both sides.
     if k.continuous {
-        let src = if out { k.out_ease.clone() } else { k.in_ease.clone() };
-        let other = if out { &mut k.in_ease } else { &mut k.out_ease };
-        if other.len() != src.len() {
-            *other = src.clone();
-        }
-        for (o, sv) in other.iter_mut().zip(&src) {
-            o.speed = sv.speed;
+        if other.len() != list.len() {
+            other.clone_from(list);
+        } else {
+            for (o, sv) in other.iter_mut().zip(list) {
+                o.speed = sv.speed;
+            }
         }
         k.in_interp = Interp::Bezier;
         k.out_interp = Interp::Bezier;

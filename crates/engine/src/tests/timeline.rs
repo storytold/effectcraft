@@ -417,21 +417,29 @@ fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
     }
     let k = &prop(&s, l, path).keys[1];
     assert!(k.continuous);
+    assert_eq!((k.out_ease[0].speed, k.out_ease[1].speed), (61.0, -60.0));
     assert_eq!(k.out_ease[0].speed, k.in_ease[0].speed);
+    assert_eq!(k.out_ease[1].speed, k.in_ease[1].speed);
+    assert!(k.out_ease[0].influence > k.in_ease[0].influence);
     undo_redo_roundtrip(&mut s, |s| assert!(s.project.same_content(&expected)), |s| assert!(s.project.same_content(&before)));
 }
 
 #[test]
 fn graph_editor_ease_edits_reject_a_locked_layer() {
     let (mut s, l) = setup();
+    let other = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    animate(&mut s, other, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100))]);
     animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100)), (2.0, json!(0))]);
     select_prop_keys(&mut s, l, "transform/opacity");
     s.execute("layer.setSwitch", json!({"layers": [l], "switch": "locked", "value": true})).unwrap();
+    let project = s.project.clone();
     let before = prop(&s, l, "transform/opacity");
     let selected = s.state.selected_keys.clone();
     let undo = s.history.undo.len();
+    let unlocked = json!({"layer": other, "path": "transform/opacity", "time": 0, "side": "out", "speed": 50});
     let locked = json!({"layer": l, "path": "transform/opacity", "time": 1, "side": "out", "speed": 200});
-    let error = s.execute("keys.setEase", json!({"updates": [locked]})).unwrap_err();
+    let error = s.execute("keys.setEase", json!({"updates": [unlocked, locked]})).unwrap_err();
+    assert!(s.project.same_content(&project));
     assert!(error.to_string().contains("locked"), "{error}");
     for side in ["in", "out"] {
         let error =
