@@ -922,6 +922,20 @@ Each invocation runs a headless engine with no window. It opens the demo project
 on stdout. Errors print `{"error": ...}` and exit with status 1; usage errors, such as an unknown
 option, exit with status 2 before anything runs.
 
+For a local `render`, `render-frame` or `bench` with `--gpu`, set `CRAFT_GPU_TRACE_MS=500` to
+sample image transfers every half second. The interval in milliseconds is clamped to 50 to 60000.
+Each sample is a `CRAFT_GPU ` prefix followed by JSON on stderr. The last sample has `final: true`.
+Stdout and `--json` output stay unchanged.
+
+`gpuTransfers` reports cumulative totals across compositor contexts in this CLI process.
+`uploadedBytes` counts RGBA32F images submitted by the compositor's image uploader.
+`readbackBytes` counts successful texture and packed YUV420 reads. `readbackByFormat`
+partitions that payload. `readbackPaddingBytes` and `readbackFailures` are separate.
+`syncReadbackNs` and `asyncReadbackNs` sum elapsed time from requesting the map until the
+packed rows are available, including queue waits. Concurrent requests can overlap.
+These counters exclude non-image buffers and pending requests. GPU execution time
+and physical bus traffic require separate measurements.
+
 ```sh
 effectcraft-cli info --json
 effectcraft-cli commands --filter keys

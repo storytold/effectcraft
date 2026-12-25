@@ -56,6 +56,7 @@
 
 use std::io::Write;
 
+mod gpu_trace;
 mod project_lock;
 mod template;
 
@@ -372,7 +373,10 @@ fn main() {
     }
     let cmd = args.pos.remove(0);
     let progress = cmd == "render" && piped_progress(&args);
-    match run(&cmd, &args, json_out) {
+    let trace = gpu_trace::start(&cmd, &args);
+    let result = run(&cmd, &args, json_out);
+    drop(trace);
+    match result {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
         Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
