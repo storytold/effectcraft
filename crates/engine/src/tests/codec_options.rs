@@ -4,11 +4,48 @@ use effectcraft_project::render_queue::{Channels, CodecProfile, OpusApplication,
 use serde_json::json;
 
 use crate::Session;
+use crate::render_queue::PlannedOutput;
 
 fn session() -> Session {
     let mut s = Session::default();
     s.execute("file.openDemoProject", json!({})).unwrap();
     s
+}
+
+#[test]
+fn h264_preset_checks_the_final_output_format() {
+    use effectcraft_project::render_queue::H264Preset;
+    let mut s = session();
+    let item = s.execute("renderQueue.add", json!({"format":"prores"})).unwrap();
+    let id = &item["item"];
+    let set = "renderQueue.setOutputModule";
+    s.execute(set, json!({"item":id, "output":"clip.mp4", "h264Preset":"speed"})).unwrap();
+    let output = &s.project.render_queue[0].output;
+    assert_eq!(output.format, OutputFormat::H264);
+    assert_eq!(output.h264_preset, H264Preset::Speed);
+
+    assert!(s.execute(set, json!({"item":id, "output":"clip.mov", "h264Preset":"quality"})).is_err());
+    assert_eq!(s.project.render_queue[0].output.format, OutputFormat::H264);
+    assert!(s.execute(set, json!({"item":id, "format":"hevc", "output":"clip.mp4", "h264Preset":"speed"})).is_err());
+    s.execute(set, json!({"item":id, "format":"h264", "output":"clip.mov", "h264Preset":"quality"})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Quality);
+}
+
+#[test]
+fn h264_preset_survives_edits_and_rejects_invalid_options() {
+    use effectcraft_project::render_queue::H264Preset;
+    let mut s = session();
+    let item = s.execute("renderQueue.add", json!({"format":"h264", "h264Preset":"speed"})).unwrap();
+    let id = &item["item"];
+    let set = "renderQueue.setOutputModule";
+    s.execute(set, json!({"item":id, "bitrate":5000})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Speed);
+    for bad in [json!("fastest"), json!(42), json!({})] {
+        assert!(s.execute(set, json!({"item":id, "h264Preset":bad})).is_err());
+    }
+    assert!(s.execute(set, json!({"item":id, "format":"hevc", "h264Preset":"speed"})).is_err());
+    s.execute(set, json!({"item":id, "h264Preset":"Quality"})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Quality);
 }
 
 #[test]
@@ -216,7 +253,7 @@ fn append_bit_depth_follows_the_exr_bit_depth() {
     for (depth, tag) in [(ExrBitDepth::Half, "_16bpc"), (ExrBitDepth::Float, "_32bpc")] {
         item.output.exr_bit_depth = depth;
         let outs = s.outputs_of(&item, None).unwrap();
-        assert!(outs.iter().all(|(_, p)| p.contains(tag)), "{depth:?}: {outs:?}");
+        assert!(outs.iter().all(|o| o.path.contains(tag)), "{depth:?}: {outs:?}");
     }
 }
 
@@ -250,7 +287,7 @@ fn output_depth_follows_each_writer_even_when_the_render_is_deep() {
     let paths = s.outputs_of(&item, None).unwrap();
     let depths = [8, 8, 10, 10, 8, 10, 24, 32];
     assert_eq!(paths.len(), depths.len());
-    for ((om, path), bits) in paths.iter().zip(depths) {
+    for (PlannedOutput { item: om, path, .. }, bits) in paths.iter().zip(depths) {
         assert!(path.contains(&format!("_{bits}bpc")), "{:?} {path}", om.output.format);
     }
 }
@@ -294,9 +331,9 @@ fn queue_reports_the_depth_tagged_destinations_the_writer_uses() {
     let list = s.execute("renderQueue.list", json!({})).unwrap();
     let item = &list["items"][0];
     let paths = s.outputs_of(&s.project.render_queue[0], None).unwrap();
-    assert_eq!(item["outputPath"], paths[0].1);
-    assert_eq!(item["extraOutputs"][0]["outputPath"], paths[1].1);
-    assert_eq!(item["logPath"], effectcraft_project::render_queue::log_path(&paths[0].1));
+    assert_eq!(item["outputPath"], paths[0].path);
+    assert_eq!(item["extraOutputs"][0]["outputPath"], paths[1].path);
+    assert_eq!(item["logPath"], effectcraft_project::render_queue::log_path(&paths[0].path));
 }
 
 #[test]
@@ -306,7 +343,7 @@ fn queued_frames_and_proxies_report_the_tag_without_changing_the_template() {
     for (command, params) in [("comp.saveFrameAs", json!({"queue":true})), ("file.createProxy", json!({"kind":"movie"}))] {
         let result = s.execute(command, params).unwrap();
         let item = s.project.render_queue.last().unwrap();
-        let destination = &s.outputs_of(item, None).unwrap()[0].1;
+        let destination = &s.outputs_of(item, None).unwrap()[0].path;
         assert_eq!(result["output"], *destination, "{command}");
         assert_ne!(s.resolve_output(item).as_ref(), Some(destination), "{command}");
     }

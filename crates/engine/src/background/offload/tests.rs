@@ -79,7 +79,10 @@ fn protocol_round_trips() {
     s.execute("renderQueue.add", serde_json::json!({})).unwrap();
     let item = s.project.render_queue[0].clone();
     let reqs = [
-        WorkerJob::Render { strict_footage: true, items: vec![vec![(item.clone(), "/out.gif".into())]] },
+        WorkerJob::Render {
+            strict_footage: true,
+            items: vec![vec![crate::render_queue::PlannedOutput { item: item.clone(), path: "/out.gif".into(), module: 1, segment: 1 }]],
+        },
         WorkerJob::Warp { comp, layer: LayerId(3), effect: 9 },
         WorkerJob::WarpPlan { comp, layer: LayerId(3), effect: 9, time: Tick::from_seconds_f64(0.5) },
         WorkerJob::RotoFreeze { comp, layer: LayerId(3), effect: 9 },
@@ -370,4 +373,36 @@ fn worker_proxy_files_follow_queue_settings_and_include_sequence_frames() {
     let files = files_with_proxies(&s.project, &[ProxyUse::UseNone, ProxyUse::UseCompOnly]);
     assert_eq!(files.iter().filter(|p| *p == "proxy1.png").count(), 1);
     assert!(files.contains(&"proxy2.png".into()));
+}
+
+#[test]
+fn stopping_before_the_first_worker_reply_does_not_reuse_a_previous_runs_outputs() {
+    use effectcraft_project::render_queue::OutputState;
+    use serde_json::json;
+
+    struct Waiting;
+    impl Offload for Waiting {
+        fn start(&self, _: WorkerRequest, _: Arc<Inbox>) -> Result<(), String> {
+            Ok(())
+        }
+        fn cancel(&self, _: u64) {}
+    }
+    let mut s =
+        Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), offload: Some(Arc::new(Waiting)), ..Default::default() };
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    s.execute("renderQueue.add", json!({"output": "/a.gif"})).unwrap();
+    s.start_render(true).unwrap();
+    assert_eq!(s.project.render_queue[0].last_outputs[0].state, OutputState::Done);
+    s.execute("renderQueue.setOutput", json!({"path": "/b.gif"})).unwrap();
+    let start = s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    let shared = s.render_job.as_ref().unwrap().shared.clone();
+    shared.retain_reply_items(start["items"].as_array().unwrap().clone());
+    assert!(s.execute("renderQueue.pause", json!({})).is_err());
+    assert!(s.stop_render());
+    s.poll_render();
+    let item = &s.project.render_queue[0];
+    assert_eq!(item.status, RenderStatus::UserStopped);
+    assert_eq!(item.last_outputs[0].state, OutputState::NotRun);
+    assert!(item.last_outputs[0].path.ends_with("b.gif"));
+    assert_eq!(shared.completed_items().unwrap()[0]["last_outputs"], json!(item.last_outputs));
 }

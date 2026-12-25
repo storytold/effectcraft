@@ -1,11 +1,13 @@
-//! The files owned by one output module. New files are written directly. For
-//! replacements, append encoded frames to one private file, then append the
+//! The files owned by one output module. New files are published without clobbering a late arrival. For
+//! replacements, append encoded frames to a private file per folder, then append the
 //! originals as an undo journal during publication. A movie uses the same spool
 //! as its seekable encoder output and is always the module's only file.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,17 +16,25 @@ use crate::{ExportError, Result, io as export_io};
 
 #[derive(Default)]
 pub(crate) struct Written {
-    direct: Vec<(String, Direct)>,
+    created: Vec<NewOutput>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
+    // Staged names are never reused, even after their file was published or discarded.
+    staged: usize,
     replacements: Vec<Replacement>,
-    spool: Option<File>,
-    #[cfg(not(target_arch = "wasm32"))]
-    journal: Option<tempfile::TempPath>,
+    journals: std::collections::HashMap<PathBuf, Journal>,
     #[cfg(unix)]
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
     #[cfg(unix)]
-    folder_locks: std::collections::HashMap<Identity, LockedOutput>,
+    folder_locks: std::collections::HashMap<Identity, FolderLock>,
+}
+
+// A held folder lock and whether it is exclusive: a job starts with a shared lock and takes
+// the exclusive one only when it replaces an existing file there.
+#[cfg(unix)]
+struct FolderLock {
+    lock: LockedOutput,
+    exclusive: bool,
 }
 
 // One private directory per output folder, reserved while there is still
@@ -34,12 +44,102 @@ struct CleanupDir {
     path: PathBuf,
     #[cfg(unix)]
     handle: File,
+    // Replaceable so a test can make the filesystem refuse the exclusive rename.
+    #[cfg(unix)]
+    exclusive: ExclusiveRename,
     #[cfg(not(any(unix, target_arch = "wasm32")))]
     identity: same_file::Handle,
 }
 
 fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+/// How a job protects the files it writes: whether new files are staged privately until they
+/// are complete, and whether the job keeps other exports out of its folders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Policy {
+    /// Stage new files privately and publish them after the module succeeds. The folder is
+    /// shared with other exports until this job replaces an existing file there, which takes
+    /// the exclusive lock.
+    Strict,
+    /// An image sequence that skips existing frames, which other exports can share the
+    /// folder to write. New frames are staged privately but published one by one, and share
+    /// the folder lock. A frame whose name another export took first is skipped.
+    Shared,
+    /// Write straight to the final name inside a private folder the host supplied (timeline
+    /// pre-renders). Nothing is staged, so no cleanup directory is needed.
+    Direct,
+}
+
+impl Policy {
+    fn staged(self) -> bool {
+        self != Self::Direct
+    }
+
+    #[cfg(unix)]
+    fn exclusive(self) -> bool {
+        self == Self::Strict
+    }
+}
+
+/// `true` is [`Policy::Strict`] and `false` is [`Policy::Direct`].
+impl From<bool> for Policy {
+    fn from(strict: bool) -> Self {
+        if strict { Self::Strict } else { Self::Direct }
+    }
+}
+
+/// An exclusive rename of one name to another that fails when the target exists.
+#[cfg(unix)]
+type ExclusiveRename = fn(BorrowedFd<'_>, &std::ffi::OsStr, BorrowedFd<'_>, &std::ffi::OsStr) -> io::Result<()>;
+
+#[cfg(unix)]
+fn rename_noreplace(from_dir: BorrowedFd<'_>, from: &std::ffi::OsStr, to_dir: BorrowedFd<'_>, to: &std::ffi::OsStr) -> io::Result<()> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+    {
+        rustix::fs::renameat_with(from_dir, from, to_dir, to, rustix::fs::RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
+    {
+        let _ = (from_dir, from, to_dir, to);
+        Err(rustix::io::Errno::NOSYS.into())
+    }
+}
+
+/// The exclusive rename itself is what the filesystem refuses (NFS answers EINVAL, some
+/// macOS volumes ENOTSUP), as opposed to a name that is taken or a path that is unusable.
+#[cfg(unix)]
+fn rename_unsupported(e: &io::Error) -> bool {
+    use rustix::io::Errno;
+    e.kind() == io::ErrorKind::Unsupported
+        || e.raw_os_error().is_some_and(|code| [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&Errno::from_raw_os_error(code)))
+}
+
+/// Move `from` to a name that must not exist yet. Where the filesystem has no exclusive
+/// rename, claim the target name first (a file or, for a directory, an empty directory) and
+/// move over that placeholder; the placeholder goes again if the move fails.
+#[cfg(unix)]
+fn rename_new(exclusive: ExclusiveRename, from_dir: BorrowedFd<'_>, from: &std::ffi::OsStr, to_dir: BorrowedFd<'_>, to: &std::ffi::OsStr) -> io::Result<()> {
+    use rustix::fs::{self as at, AtFlags, FileType, Mode, OFlags};
+
+    match exclusive(from_dir, from, to_dir, to) {
+        Err(e) if rename_unsupported(&e) => {}
+        done => return done,
+    }
+    let directory = FileType::from_raw_mode(at::statat(from_dir, from, AtFlags::SYMLINK_NOFOLLOW)?.st_mode) == FileType::Directory;
+    if directory {
+        at::mkdirat(to_dir, to, Mode::RWXU)?;
+    } else {
+        let flags = OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY;
+        drop(at::openat(to_dir, to, flags, Mode::RUSR | Mode::WUSR)?);
+    }
+    if let Err(e) = at::renameat(from_dir, from, to_dir, to) {
+        let _ = at::unlinkat(to_dir, to, if directory { AtFlags::REMOVEDIR } else { AtFlags::empty() });
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 impl CleanupDir {
@@ -58,7 +158,7 @@ impl CleanupDir {
         {
             use rustix::fs::{Mode, OFlags, open};
             let handle = File::from(open(&path, OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY, Mode::empty())?);
-            let reserved = Self { path, handle };
+            let reserved = Self { path, handle, exclusive: rename_noreplace };
             reserved.verify()?;
             Ok(reserved)
         }
@@ -93,19 +193,7 @@ impl CleanupDir {
     fn take(&self, path: &Path, slot: &str, id: &Identity) -> io::Result<bool> {
         use rustix::fs::{self as at, AtFlags, CWD, Mode, OFlags};
         let dir = &self.handle;
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
-        at::renameat_with(CWD, path, dir, slot, at::RenameFlags::NOREPLACE)?;
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
-        {
-            // Other Unix targets lack an exclusive rename. Claim the name
-            // inside the owner-only directory before moving over our placeholder.
-            let flags = OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY;
-            let _reservation = at::openat(dir, slot, flags, Mode::RUSR | Mode::WUSR)?;
-            if let Err(e) = at::renameat(CWD, path, dir, slot) {
-                let _ = at::unlinkat(dir, slot, AtFlags::empty());
-                return Err(e.into());
-            }
-        }
+        rename_new(self.exclusive, CWD, path.as_os_str(), dir.as_fd(), slot.as_ref())?;
         let finish = || -> io::Result<bool> {
             // Treat an unreadable identity as a successor and put it back.
             let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::WRONLY;
@@ -116,13 +204,7 @@ impl CleanupDir {
             }
             // Put a successor back only while its name is free. A directory
             // cannot be hard-linked, so move it back instead.
-            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
-            at::renameat_with(dir, slot, CWD, path, at::RenameFlags::NOREPLACE)?;
-            #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
-            {
-                at::linkat(dir, slot, CWD, path, AtFlags::empty())?;
-                at::unlinkat(dir, slot, AtFlags::empty())?;
-            }
+            rename_new(self.exclusive, dir.as_fd(), slot.as_ref(), CWD, path.as_os_str())?;
             Ok(false)
         };
         finish().map_err(|e| {
@@ -198,7 +280,7 @@ impl CleanupDir {
             let held =
                 tempfile::Builder::new().prefix(".effectcraft-retire-").rand_bytes(16).disable_cleanup(true).make_in(parent(&self.path), |candidate| {
                     let slot = candidate.file_name().ok_or_else(|| io::Error::other("missing retirement name"))?;
-                    at::renameat_with(&folder, name, dest, slot, at::RenameFlags::NOREPLACE)?;
+                    rename_new(self.exclusive, folder.as_fd(), name, dest.as_fd(), slot)?;
                     Ok(slot.to_owned())
                 })?;
             let slot = held.as_file().as_os_str();
@@ -207,7 +289,7 @@ impl CleanupDir {
             }
             _before_restore();
             // Put a successor back only if its original name is still free.
-            if let Err(e) = at::renameat_with(dest, slot, &folder, name, at::RenameFlags::NOREPLACE) {
+            if let Err(e) = rename_new(self.exclusive, dest.as_fd(), slot, folder.as_fd(), name) {
                 return Err(io::Error::other(format!("could not restore {}: {e}; retained at {}", self.path.display(), dest_path.join(slot).display())));
             }
         }
@@ -266,17 +348,49 @@ impl Drop for CleanupDir {
     }
 }
 
+// Timeline jobs already write to a private staging path supplied by the host.
+// All other new outputs start inside the destination's private cleanup directory.
+struct NewOutput {
+    path: String,
+    staged: Option<PathBuf>,
+    guard: Direct,
+}
+
+impl NewOutput {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish(&mut self, dir: &CleanupDir) -> io::Result<()> {
+        let Some(source) = self.staged.as_ref() else { return Ok(()) };
+        dir.verify()?;
+        let Direct::Owned(id) = &self.guard else { return Err(io::Error::other("missing staged file identity")) };
+        if !id.matches(source)? {
+            return Err(io::Error::other("staged file changed during export"));
+        }
+        #[cfg(unix)]
+        {
+            let name = source.file_name().ok_or_else(|| io::Error::other("missing staged file name"))?;
+            rename_new(dir.exclusive, dir.handle.as_fd(), name, rustix::fs::CWD, self.path.as_ref())?;
+        }
+        #[cfg(not(unix))]
+        {
+            // Keep cleanup under the identity guard even on a failed rename.
+            let mut temp = tempfile::TempPath::try_from_path(source)?;
+            temp.disable_cleanup(true);
+            temp.persist_noclobber(&self.path).map_err(|e| e.error)?;
+        }
+        self.staged = None;
+        still_named(id, &self.path)
+    }
+}
+
 enum Direct {
-    Plain,
     Owned(Identity),
     // If initial capture failed, keep the original descriptor for cleanup.
     Uncaptured(File),
 }
 
 impl Direct {
-    fn remove(self, path: &str, cleanup: Option<&CleanupDir>, index: usize, before_move: impl FnOnce()) -> io::Result<()> {
+    fn remove(self, path: &Path, cleanup: Option<&CleanupDir>, index: usize, before_move: impl FnOnce()) -> io::Result<()> {
         let id = match self {
-            Self::Plain => return fs::remove_file(path),
             Self::Owned(id) => id,
             Self::Uncaptured(file) => {
                 #[cfg(unix)]
@@ -288,7 +402,6 @@ impl Direct {
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let path = std::path::Path::new(path);
             let changed = || io::Error::other("cannot verify cleanup after the output was replaced");
             if !id.matches(path)? {
                 return Err(changed());
@@ -346,8 +459,48 @@ impl Direct {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (id, cleanup, index, before_move);
+            let _ = (id, path, cleanup, index, before_move);
             Err(io::Error::other("file cleanup requires native storage"))
+        }
+    }
+}
+
+// Overflow folders can be on other volumes. Keep their staged bytes and
+// undo data local while rolling back the whole module in publication order.
+struct Journal {
+    file: File,
+    #[cfg(not(target_arch = "wasm32"))]
+    path: tempfile::TempPath,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A replacement at the old recovery name belongs to someone else.
+        if self.verify().is_err() {
+            self.path.disable_cleanup(true);
+        }
+    }
+}
+
+impl Journal {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn verify(&self) -> io::Result<()> {
+        single_link(&self.file)?;
+        if !Identity::capture(&self.file)?.matches(&self.path)? {
+            return Err(io::Error::other("recovery file replaced during export"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retain(&mut self) -> String {
+        self.path.disable_cleanup(true);
+        if Identity::capture(&self.file).and_then(|id| id.matches(&self.path)).unwrap_or(false) {
+            format!("recovery file: {}", self.path.display())
+        } else {
+            let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+            format!("recovery file location unknown (search for filename {name})")
         }
     }
 }
@@ -357,6 +510,8 @@ struct Replacement {
     identity: Identity,
     version: OutputVersion,
     start: u64,
+    // A seekable movie is the only output and runs to the end of its spool.
+    end: Option<u64>,
 }
 
 /// A lock protects publication, but not the render that precedes it. Also compare
@@ -371,6 +526,11 @@ struct OutputVersion {
 fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion> {
     use std::hash::{DefaultHasher, Hasher};
     let before = file.metadata()?;
+    // Privileged processes can open a read-only file for writing. Respect the
+    // owner's mode both at staging and when taking the final recovery copy.
+    if before.permissions().readonly() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "output is read-only, left in place"));
+    }
     let modified = before.modified()?;
     let mut left = before.len();
     let mut hash = DefaultHasher::new();
@@ -384,7 +544,7 @@ fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion
         left -= n as u64;
     }
     let after = file.metadata()?;
-    if before.len() != after.len() || modified != after.modified()? {
+    if after.permissions().readonly() || before.len() != after.len() || modified != after.modified()? {
         return Err(io::Error::other("output changed while being read"));
     }
     Ok(OutputVersion { len: before.len(), modified, fingerprint: hash.finish() })
@@ -511,8 +671,8 @@ fn recovery_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
 }
 
 #[cfg(unix)]
-fn lock_folder(dir: &File, strict: bool) -> std::result::Result<(), fs::TryLockError> {
-    if strict { dir.try_lock() } else { dir.try_lock_shared() }
+fn lock_folder(dir: &File, exclusive: bool) -> std::result::Result<(), fs::TryLockError> {
+    if exclusive { dir.try_lock() } else { dir.try_lock_shared() }
 }
 
 /// The lock call itself says the filesystem cannot lock a directory, as opposed to the
@@ -528,51 +688,76 @@ fn lock_unsupported(e: &io::Error) -> bool {
 impl Written {
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
-    fn open(&mut self, path: &str, strict: bool) -> Result<Option<Out<'static>>> {
-        self.open_with(path, strict, CleanupDir::create, Identity::capture)
+    fn open(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Option<Out<'static>>> {
+        self.open_with(path, policy, CleanupDir::create, Identity::capture)
     }
 
     fn open_with(
         &mut self,
         path: &str,
-        strict: bool,
+        policy: impl Into<Policy>,
         reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
         capture: impl FnOnce(&File) -> io::Result<Identity>,
     ) -> Result<Option<Out<'static>>> {
         #[cfg(unix)]
-        return self.open_locking(path, strict, reserve, capture, lock_folder);
+        return self.open_locking(path, policy.into(), reserve, capture, lock_folder);
         #[cfg(not(unix))]
-        return self.open_locking(path, strict, reserve, capture);
+        return self.open_locking(path, policy.into(), reserve, capture);
     }
 
     fn open_locking(
         &mut self,
         path: &str,
-        strict: bool,
+        policy: impl Into<Policy>,
         reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
         capture: impl FnOnce(&File) -> io::Result<Identity>,
-        #[cfg(unix)] lock: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
+        #[cfg(unix)] mut lock: impl FnMut(&File, bool) -> std::result::Result<(), fs::TryLockError>,
     ) -> Result<Option<Out<'static>>> {
+        let policy = policy.into();
         let folder = parent(Path::new(path));
         fs::create_dir_all(folder).map_err(export_io)?;
+        // New files are protected by staging and the no-replace publish, so exports of
+        // different names can share a folder. Only an in-place replacement and its rollback
+        // need the folder to themselves.
         #[cfg(unix)]
-        self.reserve_folder_with(folder, strict, lock)?;
-        if !strict {
-            let out = super::create(None, None, path)?;
-            self.direct.push((path.to_owned(), Direct::Plain));
-            return Ok(Some(out));
-        }
+        self.reserve_folder_with(folder, if policy == Policy::Strict { Policy::Shared } else { policy }, &mut lock)?;
         match fs::symlink_metadata(path) {
-            Ok(_) => return self.replace(path),
+            Ok(_) => {
+                #[cfg(unix)]
+                self.reserve_folder_with(folder, policy, &mut lock)?;
+                return self.replace(path);
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(export_io(e)),
         }
+        self.stage(path, policy, reserve, capture).map(Some)
+    }
+
+    /// Create the new file `path`: privately inside the folder's cleanup directory when the
+    /// policy stages, else at its final name, where no cleanup directory is ever reserved.
+    fn stage(
+        &mut self,
+        path: &str,
+        policy: Policy,
+        reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
+        capture: impl FnOnce(&File) -> io::Result<Identity>,
+    ) -> Result<Out<'static>> {
+        let folder = parent(Path::new(path));
         let prepare = |e: io::Error| export_io(format!("cannot prepare cleanup for {path}: {e}"));
-        if let Some(dir) = self.cleanup.get(folder) {
-            dir.verify().map_err(prepare)?;
+        let staged = if policy.staged() {
+            let dir = match self.cleanup.entry(folder.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    entry.get().verify().map_err(prepare)?;
+                    entry.into_mut()
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(reserve(folder).map_err(prepare)?),
+            };
+            self.staged += 1;
+            Some(dir.path.join(format!("pending-{}", self.staged - 1)))
         } else {
-            self.cleanup.insert(folder.to_owned(), reserve(folder).map_err(prepare)?);
-        }
+            None
+        };
+        let staged_name = staged.is_some();
         let mut create = OpenOptions::new();
         #[cfg(windows)]
         {
@@ -581,41 +766,49 @@ impl Written {
             // adopting this newly created file before publication or cancellation.
             create.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
         }
-        match create.read(true).write(true).create_new(true).open(path) {
+        match create.read(true).write(true).create_new(true).open(staged.as_deref().unwrap_or(Path::new(path))) {
             Ok(file) => {
                 let id = match capture(&file) {
                     Ok(id) => id,
                     Err(e) => {
-                        self.direct.push((path.to_owned(), Direct::Uncaptured(file)));
+                        self.created.push(NewOutput { path: path.to_owned(), staged, guard: Direct::Uncaptured(file) });
                         return Err(export_io(format!("{path}: {e}")));
                     }
                 };
-                self.direct.push((path.to_owned(), Direct::Owned(id)));
-                Ok(Some(Out::File(BufWriter::new(file))))
+                self.created.push(NewOutput { path: path.to_owned(), staged, guard: Direct::Owned(id) });
+                Ok(Out::File(BufWriter::new(file)))
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.replace(path),
-            Err(e) => Err(export_io(e)),
+            Err(e) if staged_name => Err(export_io(format!("cannot stage {path}: {e}"))),
+            Err(e) => Err(export_io(format!("cannot create {path}: {e}"))),
         }
     }
 
     /// A failed contender must never replace the owner's render log, even
     /// if the owner finishes and drops its lock before we report the error.
     #[cfg(unix)]
-    pub(crate) fn reserve_log(&mut self, path: &str, strict: bool) -> bool {
+    pub(crate) fn reserve_log(&mut self, path: &str, policy: impl Into<Policy>) -> bool {
         let dir = parent(Path::new(path));
-        !self.refused_folder && fs::create_dir_all(dir).is_ok() && self.reserve_folder(dir, strict).is_ok()
+        let mut policy = policy.into();
+        // A new log is staged and published without replacing anything, so it can share the
+        // folder. Only updating a log that exists (or one we cannot tell about) in place needs
+        // the folder to itself.
+        if policy == Policy::Strict && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            policy = Policy::Shared;
+        }
+        !self.refused_folder && fs::create_dir_all(dir).is_ok() && self.reserve_folder(dir, policy).is_ok()
     }
 
-    /// A strict job holds an exclusive lock on each output folder from its
-    /// first claim there until the job ends; any other job holds a shared one.
+    /// A job holds a shared lock on each output folder from its first claim there until the
+    /// job ends. A strict job takes the exclusive lock instead as soon as it replaces an
+    /// existing file there, or updates an existing render log there.
     /// Cleanup and rollback can only check file identity and bytes, which
     /// cannot tell this job's output from a later export's in-place write of
-    /// the same file. So a cooperating export must not write there at all
+    /// the same file. So a cooperating export must not replace files there
     /// while this job could still remove or restore a file. Unix only:
     /// directories cannot be locked on Windows.
     #[cfg(unix)]
-    fn reserve_folder(&mut self, folder: &Path, strict: bool) -> Result<()> {
-        self.reserve_folder_with(folder, strict, lock_folder)
+    fn reserve_folder(&mut self, folder: &Path, policy: Policy) -> Result<()> {
+        self.reserve_folder_with(folder, policy, lock_folder)
     }
 
     // A filesystem that cannot lock a directory at all (NFS, for one) gets no
@@ -624,35 +817,45 @@ impl Written {
     fn reserve_folder_with(
         &mut self,
         folder: &Path,
-        strict: bool,
-        lock_dir: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
+        policy: impl Into<Policy>,
+        mut lock_dir: impl FnMut(&File, bool) -> std::result::Result<(), fs::TryLockError>,
     ) -> Result<()> {
+        let exclusive = policy.into().exclusive();
         // Never trust the path alone: the reserved directory may have been
         // renamed away and replaced by a different directory at this path,
         // which needs its own lock. Index held locks by the opened
         // directory's identity, so aliases of a held folder are recognised.
-        let lock = || -> std::result::Result<_, fs::TryLockError> {
+        let result = (|| -> std::result::Result<(), fs::TryLockError> {
             let dir = File::open(folder).map_err(fs::TryLockError::Error)?;
             let id = Identity::capture(&dir).map_err(fs::TryLockError::Error)?;
-            if self.folder_locks.contains_key(&id) {
-                return Ok(None);
+            match self.folder_locks.get_mut(&id) {
+                Some(held) if held.exclusive || !exclusive => Ok(()),
+                Some(held) => {
+                    // Converting a lock can drop the old one when it fails: take it back.
+                    if let Err(e) = lock_dir(&held.lock.0, true) {
+                        let _ = lock_dir(&held.lock.0, false);
+                        return Err(e);
+                    }
+                    held.exclusive = true;
+                    Ok(())
+                }
+                None => {
+                    lock_dir(&dir, exclusive)?;
+                    self.folder_locks.insert(id, FolderLock { lock: LockedOutput(dir), exclusive });
+                    Ok(())
+                }
             }
-            lock_dir(&dir, strict)?;
-            Ok(Some((id, dir)))
-        };
-        match lock() {
-            Ok(Some((id, dir))) => {
-                self.folder_locks.insert(id, LockedOutput(dir));
-            }
+        })();
+        match result {
             Err(fs::TryLockError::WouldBlock) => {
                 self.refused_folder = true;
                 return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
             }
-            Err(fs::TryLockError::Error(e)) if strict && !lock_unsupported(&e) => {
+            Err(fs::TryLockError::Error(e)) if exclusive && !lock_unsupported(&e) => {
                 return Err(export_io(format!("cannot reserve {} for a strict export: {e}. Choose a readable folder that supports locking", folder.display())));
             }
-            // An alias of a held folder, or a folder whose filesystem has no directory locks.
-            Ok(None) | Err(fs::TryLockError::Error(_)) => {}
+            // Held already, or a folder whose filesystem has no directory locks.
+            Ok(()) | Err(fs::TryLockError::Error(_)) => {}
         }
         Ok(())
     }
@@ -663,59 +866,128 @@ impl Written {
         let identity = Identity::capture(&original).map_err(export_io)?;
         let version = snapshot(&mut original, io::sink()).map_err(|e| export_io(format!("{path}: {e}")))?;
         let start = self.spool(path)?.stream_position().map_err(export_io)?;
-        self.replacements.push(Replacement { path: path.to_owned(), identity, version, start });
+        self.replacements.push(Replacement { path: path.to_owned(), identity, version, start, end: None });
         Ok(None)
     }
 
     fn spool(&mut self, path: &str) -> Result<&mut File> {
-        match self.spool {
-            Some(ref mut file) => Ok(file),
-            None => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    // Allocate the recovery name before touching any originals. A failed
-                    // restore may leave no space to create another copy.
-                    let (file, path) = recovery_file(parent(Path::new(path))).map_err(export_io)?.into_parts();
-                    self.journal = Some(path);
-                    Ok(self.spool.insert(file))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let folder = parent(Path::new(path));
+            let journal = match self.journals.entry(folder.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (file, name) = recovery_file(folder).map_err(|e| export_io(format!("cannot stage {path}: {e}")))?.into_parts();
+                    entry.insert(Journal { file, path: name })
                 }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = path;
-                    Err(export_io("file replacement requires native storage"))
-                }
-            }
+            };
+            Ok(&mut journal.file)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Err(export_io("file replacement requires native storage"))
         }
     }
 
-    pub fn stream(&mut self, path: &str, strict: bool) -> Result<Out<'static>> {
-        match self.open(path, strict)? {
+    pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
+        match self.open(path, policy)? {
             Some(out) => Ok(out),
             None => Ok(Out::File(BufWriter::new(self.spool(path)?.try_clone().map_err(export_io)?))),
         }
     }
 
-    pub fn frame(&mut self, path: &str, strict: bool, data: &[u8]) -> Result<Option<Out<'static>>> {
-        let direct = self.open(path, strict)?;
+    pub fn frame(&mut self, path: &str, policy: impl Into<Policy>, data: &[u8]) -> Result<Option<Out<'static>>> {
+        let direct = self.open(path, policy)?;
         if direct.is_none() {
-            self.spool(path)?.write_all(data).map_err(export_io)?;
+            self.spool(path)?.write_all(data).map_err(|e| export_io(format!("cannot stage {path}: {e}")))?;
+            let output = self.replacements.last_mut().ok_or_else(|| export_io("missing staged frame"))?;
+            output.end = Some(output.start + data.len() as u64);
         }
         Ok(direct)
+    }
+
+    /// One frame of an image sequence that Skip Existing Files lets several exports share
+    /// ([`Policy::Shared`]). The frame is written privately and moved to its final name as soon
+    /// as it is complete, so nobody sees a partial frame and a frame finished before a crash
+    /// stays for the next run to skip. A failed or cancelled job removes the frames it wrote, as
+    /// any other job does. Returns the bytes written: 0 when the name was taken already, by
+    /// another export or in the meantime, in which case this copy is discarded and the other
+    /// export's frame is left alone.
+    pub fn shared_frame(&mut self, path: &str, data: &[u8]) -> Result<u64> {
+        self.shared_frame_with(path, data, CleanupDir::create)
+    }
+
+    fn shared_frame_with(&mut self, path: &str, data: &[u8], reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>) -> Result<u64> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, data, reserve);
+            Err(export_io("file output requires native storage"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let folder = parent(Path::new(path));
+            fs::create_dir_all(folder).map_err(export_io)?;
+            #[cfg(unix)]
+            self.reserve_folder(folder, Policy::Shared)?;
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Ok(0),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(export_io(format!("{path}: {e}"))),
+            }
+            let mut out = self.stage(path, Policy::Shared, reserve, Identity::capture)?;
+            out.write_all(data).map_err(|e| export_io(format!("cannot stage {path}: {e}")))?;
+            out.finish()?;
+            let dir = self.cleanup.get(folder).ok_or_else(|| export_io("missing staging directory"))?;
+            let output = self.created.last_mut().ok_or_else(|| export_io("missing staged frame"))?;
+            match output.publish(dir) {
+                // The frame stays tracked: a failed or cancelled job removes only what it wrote.
+                Ok(()) => Ok(data.len() as u64),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let Some(NewOutput { staged: Some(staged), guard, .. }) = self.created.pop() else {
+                        return Err(export_io("missing staged frame"));
+                    };
+                    guard.remove(&staged, Some(dir), self.created.len(), || {}).map_err(|e| export_io(format!("cannot discard the copy of {path}: {e}")))?;
+                    Ok(0)
+                }
+                Err(e) => Err(export_io(format!("cannot publish {path}: {e}"))),
+            }
+        }
     }
 
     pub fn publish(&mut self, stop: Option<&AtomicBool>) -> Result<()> {
         self.publish_with(stop, |_| {})
     }
 
-    fn publish_with(&mut self, stop: Option<&AtomicBool>, mut before_write: impl FnMut(&str)) -> Result<()> {
+    fn publish_with(&mut self, stop: Option<&AtomicBool>, before_write: impl FnMut(&str)) -> Result<()> {
+        self.publish_using(stop, before_write, overwrite)
+    }
+
+    fn publish_using(
+        &mut self,
+        stop: Option<&AtomicBool>,
+        mut before_write: impl FnMut(&str),
+        mut write: impl FnMut(&mut File, &mut File, Range<u64>) -> io::Result<()>,
+    ) -> Result<()> {
         let check_stop = || {
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
         };
         check_stop()?;
-        let Some(mut spool) = self.spool.take() else { return Ok(()) };
+        // Publish new names first. A later failure removes just the files
+        // we still own, whether their name is private or already public.
         #[cfg(not(target_arch = "wasm32"))]
-        let journal = self.journal.take();
-        let end = spool.metadata().map_err(export_io)?.len();
+        for output in self.created.iter_mut().filter(|output| output.staged.is_some()) {
+            let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
+            output.publish(dir).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
+            check_stop()?;
+        }
+        let mut journals = std::mem::take(&mut self.journals);
+        // One durable flush per journal, not per file: a delayed storage
+        // failure in the staged bytes surfaces before any original is
+        // modified, without making a PNG sequence sync once per frame.
+        for journal in journals.values_mut() {
+            journal.file.sync_data().map_err(|e| export_io(format!("cannot stage output: {e}")))?;
+        }
         // On Unix only a partial write keeps a descriptor. Do not release its lock
         // and reopen a possibly changed file for an unconditional restore.
         // Windows has no folder reservation, so a complete write keeps its
@@ -728,8 +1000,7 @@ impl Written {
             Complete(Range<u64>, Option<LockedOutput>),
         }
         let mut undo = Vec::with_capacity(self.replacements.len());
-        for (i, output) in self.replacements.iter().enumerate() {
-            let next = self.replacements.get(i + 1).map_or(end, |r| r.start);
+        for output in &self.replacements {
             before_write(&output.path);
             let mut publish = || -> Result<()> {
                 let failed = |e: io::Error| export_io(format!("cannot publish {}: {e}", output.path));
@@ -737,8 +1008,13 @@ impl Written {
                 let mut output_file = output.identity.lock_output(&output.path).map_err(failed)?;
                 single_link(&output_file.0).map_err(failed)?;
                 let dst = &mut output_file.0;
+                let journal = journals.get_mut(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing recovery file"))?;
+                #[cfg(not(target_arch = "wasm32"))]
+                journal.verify().map_err(failed)?;
+                let spool = &mut journal.file;
                 let start = spool.seek(SeekFrom::End(0)).map_err(failed)?;
-                let saved = snapshot(dst, &mut spool).map_err(failed)?;
+                let next = output.end.unwrap_or(start);
+                let saved = snapshot(dst, &mut *spool).map_err(failed)?;
                 if saved != output.version {
                     return Err(failed(io::Error::other("output changed since staging, left in place")));
                 }
@@ -749,7 +1025,8 @@ impl Written {
                 // Another process can rename the locked file during the backup.
                 // Never write into a displaced output or report it published.
                 still_named(&output.identity, &output.path).map_err(failed)?;
-                if let Err(error) = overwrite(dst, &mut spool, output.start..next).and_then(|()| still_named(&output.identity, &output.path)) {
+                single_link(dst).map_err(failed)?;
+                if let Err(error) = write(dst, spool, output.start..next).and_then(|()| still_named(&output.identity, &output.path)) {
                     undo.push((output, original, Undo::Partial(output_file)));
                     return Err(failed(error));
                 }
@@ -767,22 +1044,22 @@ impl Written {
             if let Err(error) = publish() {
                 let mut failures = String::new();
                 for (prior, bytes, write) in undo.into_iter().rev() {
+                    let Some(journal) = journals.get_mut(parent(Path::new(&prior.path))) else {
+                        failures.push_str(&format!("; cannot restore {}: missing recovery file", prior.path));
+                        continue;
+                    };
+                    let spool = &mut journal.file;
                     let restore = match write {
-                        Undo::Partial(mut dst) => restore(&mut dst.0, &mut spool, bytes.clone(), None),
+                        Undo::Partial(mut dst) => restore(&mut dst.0, spool, bytes.clone(), None),
                         Undo::Complete(published, held) => held
                             .map_or_else(|| prior.identity.lock_output(&prior.path), Ok)
-                            .and_then(|mut dst| restore(&mut dst.0, &mut spool, bytes.clone(), Some(published))),
+                            .and_then(|mut dst| restore(&mut dst.0, spool, bytes.clone(), Some(published))),
                     };
                     if let Err(err) = restore {
                         failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        failures.push_str(&format!("; {}", journal.retain()));
                     }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if !failures.is_empty()
-                    && let Some(mut path) = journal
-                {
-                    path.disable_cleanup(true);
-                    failures.push_str(&format!("; recovery file: {}", path.display()));
                 }
                 return Err(match error {
                     ExportError::Io(reason) => export_io(format!("{reason}{failures}")),
@@ -795,18 +1072,13 @@ impl Written {
     }
 
     pub fn remove(&mut self) -> Option<String> {
-        self.spool = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        self.journal.take();
+        self.journals.clear();
         self.replacements.clear();
         let mut failures = Vec::new();
-        for (index, (path, guard)) in self.direct.drain(..).enumerate() {
+        for (index, NewOutput { path, staged, guard }) in self.created.drain(..).enumerate() {
             // A missing name cannot confirm cleanup of a tracked frame:
             // its parent may have moved before strict publication failed.
-            let tracked = !matches!(guard, Direct::Plain);
-            if let Err(e) = guard.remove(&path, self.cleanup.get(parent(Path::new(&path))), index, || {})
-                && (tracked || e.kind() != io::ErrorKind::NotFound)
-            {
+            if let Err(e) = guard.remove(staged.as_deref().unwrap_or(Path::new(&path)), self.cleanup.get(parent(Path::new(&path))), index, || {}) {
                 failures.push(format!("{path}: {e}"));
             }
         }
@@ -1010,7 +1282,9 @@ fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Op
     // The file can acquire a second name even after a partial write.
     // Keep the journal instead of restoring through either link.
     single_link(dst)?;
-    overwrite(dst, spool, original)
+    overwrite(dst, spool, original)?;
+    // Recovery is rare: make the restored original durable.
+    dst.sync_data()
 }
 
 fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<bool> {
@@ -1047,6 +1321,69 @@ fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short export spool"));
     }
     dst.set_len(len)
+}
+
+#[test]
+fn write_failure_in_overflow_restores_the_partial_and_previous_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("primary/one");
+    let second = dir.path().join("overflow/two");
+    let mut files = Written::default();
+    for path in [&first, &second] {
+        fs::create_dir(parent(path)).unwrap();
+        fs::write(path, b"original frame").unwrap();
+        files.frame(path.to_str().unwrap(), true, b"replacement").unwrap();
+    }
+    let mut writes = 0;
+    let result = files.publish_using(
+        None,
+        |_| {},
+        |dst, spool, bytes| {
+            writes += 1;
+            if writes == 1 {
+                return overwrite(dst, spool, bytes);
+            }
+            dst.rewind()?;
+            dst.write_all(b"partial")?;
+            Err(io::ErrorKind::StorageFull.into())
+        },
+    );
+    let reason = result.unwrap_err().to_string();
+    assert!(reason.contains(second.to_str().unwrap()) && !reason.contains("cannot restore"), "{reason}");
+    for path in [first, second] {
+        assert_eq!(fs::read(path).unwrap(), b"original frame");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_reports_a_moved_journal_without_pointing_to_its_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("output");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("movie");
+    fs::write(&path, b"prior").unwrap();
+    let mut files = Written::default();
+    files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+    let name = files.journals[&folder].path.to_path_buf();
+    let moved = dir.path().join("moved");
+    let result = files.publish_using(
+        None,
+        |_| {},
+        |dst, _, _| {
+            dst.rewind()?;
+            dst.write_all(b"x")?;
+            fs::rename(&name, &moved)?;
+            fs::write(&name, b"successor")?;
+            fs::hard_link(&path, folder.join("other"))?;
+            Err(io::ErrorKind::StorageFull.into())
+        },
+    );
+    let reason = result.unwrap_err().to_string();
+    assert!(reason.contains("location unknown") && reason.contains("offset 3, length 5"), "{reason}");
+    assert!(reason.contains(name.file_name().unwrap().to_str().unwrap()) && !reason.contains(name.to_str().unwrap()), "{reason}");
+    assert_eq!(fs::read(name).unwrap(), b"successor");
+    assert!(fs::read(moved).unwrap().ends_with(b"prior"));
 }
 
 #[test]
@@ -1570,6 +1907,21 @@ mod tests {
     }
 
     #[test]
+    fn read_only_output_stays_protected_even_when_the_exporter_can_write_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"prior").unwrap();
+        let mut files = Written::default();
+        files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(files.publish(None).is_err());
+        drop(files);
+        let mut retry = Written::default();
+        assert!(retry.stream(path.to_str().unwrap(), true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"prior");
+    }
+
+    #[test]
     fn replacement_preserves_inode_and_permissions_even_for_group_writable_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("movie");
@@ -1651,6 +2003,43 @@ mod tests {
     }
 
     #[test]
+    fn strict_jobs_writing_new_files_with_different_names_share_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        let (mut one, mut two) = (Written::default(), Written::default());
+        one.stream(first.to_str().unwrap(), true).unwrap().write_all(b"one").unwrap();
+        // Another export is running there: neither job is refused.
+        two.stream(second.to_str().unwrap(), true).unwrap().write_all(b"two").unwrap();
+        one.publish(None).unwrap();
+        two.publish(None).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+        assert_eq!(fs::read(&second).unwrap(), b"two");
+    }
+
+    #[test]
+    fn replacing_an_existing_file_needs_the_folder_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let prior = dir.path().join("prior");
+        fs::write(&prior, b"old").unwrap();
+        let mut creator = Written::default();
+        creator.stream(dir.path().join("new").to_str().unwrap(), true).unwrap();
+        // A job that holds the folder for new files keeps a replacement out, and
+        // a refused replacement leaves the file as it was.
+        let mut replacer = Written::default();
+        assert!(busy(replacer.frame(prior.to_str().unwrap(), true, b"replaced")));
+        assert_eq!(fs::read(&prior).unwrap(), b"old");
+        drop((creator, replacer));
+        // And a job that replaces a file keeps others out until it ends.
+        let mut replacer = Written::default();
+        assert!(replacer.frame(prior.to_str().unwrap(), true, b"replaced").unwrap().is_none());
+        assert!(busy(Written::default().frame(dir.path().join("new").to_str().unwrap(), true, b"x")));
+        replacer.publish(None).unwrap();
+        assert_eq!(fs::read(&prior).unwrap(), b"replaced");
+        drop(replacer);
+        assert!(Written::default().frame(dir.path().join("new").to_str().unwrap(), true, b"x").unwrap().is_some());
+    }
+
+    #[test]
     fn dropping_a_job_releases_a_folder_lock_even_with_a_duplicate_handle() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame");
@@ -1703,12 +2092,29 @@ mod tests {
         let mut other = Written::default();
         assert!(owner.reserve_log(path, true));
         assert!(folder.is_dir(), "the log can precede the first output");
+        // Once the log exists, updating it in place needs the folder to itself.
+        fs::write(&log, b"previous log").unwrap();
+        assert!(owner.reserve_log(path, true));
         assert!(busy(other.frame(folder.join("shot.mov").to_str().unwrap(), true, b"x")));
         assert!(owner.reserve_log(path, true));
         assert!(!other.reserve_log(path, true));
         drop(owner);
         assert!(!other.reserve_log(path, true));
         assert!(Written::default().reserve_log(path, true));
+    }
+
+    #[test]
+    fn a_new_render_log_shares_its_folder_but_an_existing_one_is_updated_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first_RenderLog.txt"), dir.path().join("second_RenderLog.txt"));
+        let (mut one, mut two) = (Written::default(), Written::default());
+        one.stream(dir.path().join("first").to_str().unwrap(), true).unwrap();
+        // A job writing new files there does not cost the other job its new log.
+        assert!(two.reserve_log(second.to_str().unwrap(), true));
+        assert!(one.reserve_log(first.to_str().unwrap(), true));
+        // Updating a log that exists in place would need the folder to itself.
+        fs::write(&first, b"previous log").unwrap();
+        assert!(!one.reserve_log(first.to_str().unwrap(), true));
     }
 
     // A strict job reached through a symlink to its own folder must reuse
@@ -1722,6 +2128,10 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&frames, &alias).unwrap();
+        // Replacing existing files is what takes the exclusive lock.
+        for path in [frames.join("one"), frames.join("two"), other.join("three")] {
+            fs::write(path, b"prior").unwrap();
+        }
         let mut strict = Written::default();
         strict.stream(frames.join("one").to_str().unwrap(), true).unwrap().finish().unwrap();
         strict.stream(alias.join("two").to_str().unwrap(), true).unwrap().finish().unwrap();
@@ -1746,9 +2156,10 @@ mod tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let error = guard
-            .remove(name, files.cleanup.get(dir.path()), 0, || {
+            .remove(&path, files.cleanup.get(dir.path()), 0, || {
                 fs::rename(&path, dir.path().join("moved")).unwrap();
                 fs::create_dir(&path).unwrap();
                 fs::write(path.join("keep"), b"theirs").unwrap();
@@ -1766,10 +2177,147 @@ mod tests {
         let path = dir.path().join("new");
         let mut files = Written::default();
         files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.publish(None).unwrap();
         fs::rename(&path, dir.path().join("moved")).unwrap();
         fs::write(&path, b"successor").unwrap();
         assert!(files.remove().is_some_and(|why| why.contains(path.to_str().unwrap()) && why.contains("cannot verify cleanup")));
         assert_eq!(fs::read(path).unwrap(), b"successor");
+    }
+
+    // NFS answers EINVAL to an exclusive rename; some macOS volumes answer ENOTSUP.
+    fn refuse_exclusive_rename(_: BorrowedFd<'_>, _: &std::ffi::OsStr, _: BorrowedFd<'_>, _: &std::ffi::OsStr) -> io::Result<()> {
+        Err(rustix::io::Errno::INVAL.into())
+    }
+
+    fn reserve_without_exclusive_rename(folder: &Path) -> io::Result<CleanupDir> {
+        let mut dir = CleanupDir::create(folder)?;
+        dir.exclusive = refuse_exclusive_rename;
+        Ok(dir)
+    }
+
+    fn names(dir: &Path) -> io::Result<Vec<String>> {
+        let mut names = fs::read_dir(dir)?.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned())).collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    #[test]
+    fn a_new_file_is_published_where_the_filesystem_has_no_exclusive_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let mut files = Written::default();
+        let mut out = files.open_with(path.to_str().unwrap(), true, reserve_without_exclusive_rename, Identity::capture).unwrap().unwrap();
+        out.write_all(b"new").unwrap();
+        out.finish().unwrap();
+        assert!(!path.exists());
+        files.publish(None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        // Retiring the empty reservation needs the same fallback.
+        drop(files);
+        assert_eq!(names(dir.path()).unwrap(), ["frame"]);
+    }
+
+    #[test]
+    fn without_an_exclusive_rename_a_late_arrival_is_still_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let mut files = Written::default();
+        let mut out = files.open_with(path.to_str().unwrap(), true, reserve_without_exclusive_rename, Identity::capture).unwrap().unwrap();
+        out.write_all(b"mine").unwrap();
+        out.finish().unwrap();
+        fs::write(&path, b"theirs").unwrap();
+        let error = files.publish(None).unwrap_err().to_string();
+        assert!(error.contains("cannot publish"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(files.remove(), None);
+        drop(files);
+        assert_eq!(names(dir.path()).unwrap(), ["frame"]);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn without_an_exclusive_rename_a_cancelled_job_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let mut files = Written::default();
+        files.open_with(path.to_str().unwrap(), true, reserve_without_exclusive_rename, Identity::capture).unwrap().unwrap().finish().unwrap();
+        assert_eq!(files.remove(), None);
+        drop(files);
+        assert!(names(dir.path()).unwrap().is_empty());
+        // A frame that was already published is taken back the same way.
+        let mut files = Written::default();
+        files.open_with(path.to_str().unwrap(), true, reserve_without_exclusive_rename, Identity::capture).unwrap().unwrap().finish().unwrap();
+        files.publish(None).unwrap();
+        assert_eq!(files.remove(), None);
+        drop(files);
+        assert!(names(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_timeline_job_reserves_no_cleanup_directory_in_a_group_writable_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o775)).unwrap();
+        let path = dir.path().join("pre-render.mov");
+        let mut files = Written::default();
+        let mut out = files.stream(path.to_str().unwrap(), false).unwrap();
+        out.write_all(b"movie").unwrap();
+        out.finish().unwrap();
+        assert!(files.cleanup.is_empty());
+        assert_eq!(names(dir.path()).unwrap(), ["pre-render.mov"]);
+        files.publish(None).unwrap();
+        drop(files);
+        assert_eq!(names(dir.path()).unwrap(), ["pre-render.mov"]);
+        assert_eq!(fs::read(path).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn exports_that_skip_existing_frames_share_a_folder_and_each_frame_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = |n: u32| dir.path().join(format!("clip_{n}.png"));
+        let path = |n: u32| frame(n).to_str().unwrap().to_owned();
+        let (mut first, mut second) = (Written::default(), Written::default());
+        assert_eq!(first.shared_frame(&path(0), b"first-0").unwrap(), 7);
+        // Both jobs hold the folder at once, and neither sees a staged frame.
+        assert_eq!(second.shared_frame(&path(0), b"second-0").unwrap(), 0);
+        assert_eq!(second.shared_frame(&path(1), b"second-1").unwrap(), 8);
+        assert_eq!(first.shared_frame(&path(1), b"first-1").unwrap(), 0);
+        assert_eq!(first.shared_frame(&path(2), b"first-2").unwrap(), 7);
+        for (n, bytes) in [(0, "first-0"), (1, "second-1"), (2, "first-2")] {
+            assert_eq!(fs::read(frame(n)).unwrap(), bytes.as_bytes());
+        }
+        first.publish(None).unwrap();
+        second.publish(None).unwrap();
+        drop((first, second));
+        assert_eq!(names(dir.path()).unwrap(), ["clip_0.png", "clip_1.png", "clip_2.png"]);
+    }
+
+    #[test]
+    fn a_frame_taken_while_this_job_encodes_it_is_discarded_and_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip_0.png");
+        let mut files = Written::default();
+        let late = |folder: &Path| {
+            // Another export finishes the same frame after this job looked, before it publishes.
+            fs::write(folder.join("clip_0.png"), b"theirs").unwrap();
+            CleanupDir::create(folder)
+        };
+        assert_eq!(files.shared_frame_with(path.to_str().unwrap(), b"mine", late).unwrap(), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(files.remove(), None);
+        drop(files);
+        assert_eq!(names(dir.path()).unwrap(), ["clip_0.png"]);
+        assert_eq!(fs::read(path).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_job_that_skips_existing_frames_keeps_strict_jobs_out_but_not_its_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut shared, mut peer) = (Written::default(), Written::default());
+        shared.shared_frame(dir.path().join("clip_0.png").to_str().unwrap(), b"x").unwrap();
+        assert_eq!(peer.shared_frame(dir.path().join("clip_1.png").to_str().unwrap(), b"y").unwrap(), 1);
+        // A job that would replace a file in place needs the folder to itself.
+        fs::write(dir.path().join("clip_2.png"), b"prior").unwrap();
+        assert!(busy(Written::default().frame(dir.path().join("clip_2.png").to_str().unwrap(), true, b"z")));
     }
 }
 
@@ -1831,9 +2379,10 @@ mod cleanup_tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let error = guard
-            .remove(name, files.cleanup.get(dir.path()), 0, || {
+            .remove(&path, files.cleanup.get(dir.path()), 0, || {
                 fs::rename(&path, dir.path().join("moved")).unwrap();
                 fs::write(&path, b"successor").unwrap();
             })
@@ -1852,10 +2401,11 @@ mod cleanup_tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let reserved = &files.cleanup[dir.path()];
         let moved = dir.path().join("moved");
-        guard.remove(name, Some(reserved), 0, || fs::rename(&reserved.path, &moved).unwrap()).unwrap();
+        guard.remove(&path, Some(reserved), 0, || fs::rename(&reserved.path, &moved).unwrap()).unwrap();
         assert!(!path.exists());
         assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
     }
@@ -1867,6 +2417,7 @@ mod cleanup_tests {
         let path = dir.path().join("output");
         let mut files = Written::default();
         files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.publish(None).unwrap();
         assert!(fs::write(&path, b"other").is_err());
         let slot = files.cleanup[dir.path()].path.join("frame-0");
         fs::write(&slot, b"recovery").unwrap();
@@ -1883,10 +2434,11 @@ mod cleanup_tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let reserved = &files.cleanup[dir.path()];
         let slot = reserved.path.join("frame-0");
-        let result = guard.remove(name, Some(reserved), 0, || fs::write(&slot, b"recovery").unwrap());
+        let result = guard.remove(&path, Some(reserved), 0, || fs::write(&slot, b"recovery").unwrap());
         assert!(result.is_err());
         assert_eq!(fs::read(slot).unwrap(), b"recovery");
         assert!(path.is_file());
@@ -2082,10 +2634,13 @@ mod cleanup_tests {
         files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
         files.stream(reused.to_str().unwrap(), true).unwrap().finish().unwrap();
         let moved = dir.path().join("moved");
-        fs::rename(&frames, &moved).unwrap();
-        fs::create_dir(&frames).unwrap();
-        fs::write(&reused, b"successor").unwrap();
-        assert!(files.publish(None).is_err());
+        // Displace the folder after the new frames publish but before the overwrite.
+        let result = files.publish_with(None, |_| {
+            fs::rename(&frames, &moved).unwrap();
+            fs::create_dir(&frames).unwrap();
+            fs::write(&reused, b"successor").unwrap();
+        });
+        assert!(result.is_err());
         let reason = files.remove().unwrap();
         assert!(reason.contains(new.to_str().unwrap()) && reason.contains(reused.to_str().unwrap()), "{reason}");
         assert_eq!(fs::read(reused).unwrap(), b"successor");
@@ -2116,7 +2671,7 @@ mod cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         let mut files = Written::default();
-        let result = files.open_with(path.to_str().unwrap(), true, CleanupDir::create, |_| {
+        let result = files.open_with(path.to_str().unwrap(), false, CleanupDir::create, |_| {
             fs::rename(&path, dir.path().join("original")).unwrap();
             fs::write(&path, b"successor").unwrap();
             Err(io::Error::other("capture failed"))

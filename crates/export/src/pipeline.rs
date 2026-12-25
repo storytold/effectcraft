@@ -117,10 +117,9 @@ pub(crate) struct Choice {
     pub why: &'static str,
 }
 
-/// Caps CPU frames in flight (#1615): a whole number of frames, at least 1. Unset, CPU renders
-/// keep one frame per thread in flight as before. A heavy comp can need gigabytes of working
-/// memory per frame, so 16 threads at once can get the process OOM-killed; the headless CLI
-/// reads no `memory.*` preferences, so this is how a render there is held to fewer frames.
+/// Caps CPU frames in flight (#1615): a whole number of frames, at least 1. Within a batch,
+/// CPU renders can otherwise keep one frame per thread in flight. Heavy effects can need
+/// gigabytes per frame beyond the full-frame buffers estimated at batch admission.
 pub(crate) const CPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_CPU_INFLIGHT";
 
 /// CPU frames in flight from the `EFFECTCRAFT_CPU_INFLIGHT` value: `None` (no cap) when unset or
@@ -234,15 +233,62 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     out
 }
 
-/// Threads that encode one batch of frames while the next renders ([`Cx::frames_beside`]).
-/// Their own pool: the encoder's parallel steps (colour conversion) would otherwise queue behind
-/// the render's work in the global pool. `None` where threads can't be started (a browser
-/// without them): encoding and rendering then take turns.
-pub(crate) struct Beside(Option<rayon::ThreadPool>);
+/// Separate pools keep encoding from queuing behind the next render batch.
+/// With one core or when threads cannot start, the stages take turns.
+pub(crate) struct Beside(Option<MoviePools>);
+
+struct MoviePools {
+    render: rayon::ThreadPool,
+    encode: rayon::ThreadPool,
+}
+
+/// The global Rayon pool's thread count, read from a thread outside every pool:
+/// `rayon::current_num_threads()` answers for the caller's pool, and the shared pools outlive
+/// whichever export built them. Falls back to the current pool when the probe thread cannot start.
+fn global_pool_threads() -> usize {
+    std::thread::Builder::new()
+        .name("export-pool-probe".into())
+        .spawn(rayon::current_num_threads)
+        .ok()
+        .and_then(|probe| probe.join().ok())
+        .unwrap_or_else(rayon::current_num_threads)
+}
+
+/// Stack size of an export render thread. A frame whose expressions look up compositions by name
+/// needs a little over rayon's 2 MiB default in a debug build, which aborted the process (#4982).
+/// The render queue's worker and the preview pools have the same 8 MiB; a batch of one frame runs
+/// on the pool thread that installed it, where the render queue's thread used to render it.
+const RENDER_STACK: usize = 8 << 20;
+
+/// The builder of the pool that renders movie frames: `threads` threads, each with [`RENDER_STACK`].
+fn render_pool_builder(threads: usize) -> rayon::ThreadPoolBuilder {
+    rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(RENDER_STACK).thread_name(|i| format!("export-render-{i}"))
+}
+
+fn movie_threads(cores: usize) -> Option<(usize, usize)> {
+    let encode = cores / 2;
+    (encode > 0).then_some((cores - encode, encode))
+}
 
 impl Beside {
+    pub const SERIAL: Self = Self(None);
+
     fn new() -> Beside {
-        Beside(rayon::ThreadPoolBuilder::new().thread_name(|i| format!("export-encode-{i}")).build().ok())
+        let cores = std::thread::available_parallelism().map_or(1, usize::from).min(global_pool_threads());
+        let pools = movie_threads(cores).and_then(|(render, encode)| {
+            let render = render_pool_builder(render).build().ok()?;
+            let encode = rayon::ThreadPoolBuilder::new().num_threads(encode).thread_name(|i| format!("export-encode-{i}")).build().ok()?;
+            Some(MoviePools { render, encode })
+        });
+        Beside(pools)
+    }
+
+    pub fn render_pool(&self) -> Option<&rayon::ThreadPool> {
+        self.0.as_ref().map(|p| &p.render)
+    }
+
+    pub fn encoder_threads(&self) -> Option<usize> {
+        self.0.as_ref().map(|p| p.encode.current_num_threads())
     }
 
     /// The process's encode threads, started by the first movie export and shared by all.
@@ -275,6 +321,7 @@ pub(crate) struct Cx<'a> {
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
+    free: std::sync::OnceLock<Option<u64>>,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -421,6 +468,7 @@ impl<'a> Cx<'a> {
             gpu_rendered: Default::default(),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
+            free: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -610,6 +658,11 @@ impl<'a> Cx<'a> {
         effectcraft_render::passes::is_deferred(self.job.accel)
     }
 
+    pub(crate) fn free_memory(&self) -> Option<u64> {
+        let read = self.job.options.recent_free_memory.or(self.job.options.free_memory);
+        *self.free.get_or_init(|| read.and_then(|read| read()))
+    }
+
     /// Output frames `ks`, each mapped by `f` (encoding): rendered in parallel batches, or one
     /// by one in passes when readbacks are deferred ([`Cx::deferred`]).
     pub async fn frames<T: Send>(&self, comp: &Comp, ks: Vec<u64>, f: impl Fn(u64, Image) -> T + Sync + Send) -> Vec<T> {
@@ -686,12 +739,34 @@ impl<'a> Cx<'a> {
         // CPU after GPU pixels have already been written, including across output modules.
         let n = PROBE_FRAMES.min(ks.len().saturating_sub(1) / 2);
         if n == 0 {
-            self.decide(Choice {
-                renderer: crate::JobRenderer::Gpu,
-                gpu_ms: None,
-                cpu_ms: None,
-                why: "the project's renderer (too few pending frames to measure)",
-            });
+            // A memory-limited window (or a resumed sequence) can hand over one or two
+            // frames of a long job. Measure sequentially on each compositor within the cap
+            // rather than settling on the GPU unmeasured: the first frame warms up untimed,
+            // then other frames of the comp are timed (the same frame again would hit the
+            // layer cache and time only the compositing of cached buffers). Those frames are
+            // discarded, so they need not be in `ks`. Sequential CPU timing understates its
+            // parallel throughput, so the CPU still wins only when clearly faster per frame.
+            let first = ks[0];
+            let timed: Vec<u64> = (first + 1..total).chain((0..first).rev()).take(PROBE_FRAMES).collect();
+            let logged = || self.frame_times.as_ref().map_or(0, |ft| ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
+            let log0 = logged();
+            let measure = |on: crate::JobRenderer| {
+                drop(render(first, on));
+                let t0 = Instant::now();
+                for &k in &timed {
+                    drop(render(k, on));
+                }
+                t0.elapsed().as_secs_f64() * 1e3 / timed.len().max(1) as f64
+            };
+            let gpu_ms = measure(crate::JobRenderer::Gpu);
+            let cpu_ms = measure(crate::JobRenderer::Cpu);
+            if let Some(ft) = &self.frame_times {
+                let mut v = ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                v.truncate(log0);
+            }
+            let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
+            let renderer = pick_renderer(gpu_ms, Some(cpu_ms));
+            self.decide(Choice { renderer, gpu_ms, cpu_ms: Some(cpu_ms), why: "measured on the first frame (memory-limited window)" });
             return vec![];
         }
         let (Some(&first), Some(gpu_ks), Some(cpu_ks)) = (ks.first(), ks.get(1..1 + n), ks.get(1 + n..ks.len().min(1 + n + PROBE_CPU_FRAMES))) else {
@@ -756,26 +831,23 @@ impl<'a> Cx<'a> {
         frames: impl std::future::Future<Output = Vec<T>>,
         encode: impl FnOnce() -> A + Send,
     ) -> crate::Result<(A, Vec<T>)> {
+        let guarded = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)).map_err(|panic| {
+                let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}"))
+            })
+        };
         match &beside.0 {
-            Some(pool) if !self.deferred() => {
+            Some(pools) if !self.deferred() => {
                 let mut done = None;
-                let frames = pool.in_place_scope(|s| {
-                    s.spawn(|_| done = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode))));
+                let frames = pools.encode.in_place_scope(|s| {
+                    s.spawn(|_| done = Some(guarded()));
                     effectcraft_render::passes::block_on(frames)
                 });
-                match done {
-                    Some(Ok(a)) => Ok((a, frames)),
-                    Some(Err(panic)) => {
-                        let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                        Err(crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}")))
-                    }
-                    None => Err(crate::ExportError::Encode("the encoder stopped unexpectedly".into())),
-                }
+                let result = done.ok_or_else(|| crate::ExportError::Encode("the encoder stopped unexpectedly".into()))?;
+                Ok((result?, frames))
             }
-            _ => {
-                let a = encode();
-                Ok((a, frames.await))
-            }
+            _ => Ok((guarded()?, frames.await)),
         }
     }
 
@@ -815,7 +887,7 @@ impl<'a> Cx<'a> {
     /// CPU frames in flight (#1615): `EFFECTCRAFT_CPU_INFLIGHT`, else Auto's
     /// ([`Cx::auto_cpu_frames`]) while the job renders on the CPU (it chose the CPU's
     /// compositor, or the GPU stopped for good). `None`: not capped.
-    fn cpu_cap(&self) -> Option<usize> {
+    pub(crate) fn cpu_cap(&self) -> Option<usize> {
         if let Some(n) = cpu_inflight(std::env::var(CPU_INFLIGHT_ENV).ok().as_deref()) {
             return Some(n);
         }
@@ -838,6 +910,8 @@ impl<'a> Cx<'a> {
         // Read outside the lock: the allocator report walks every allocation, and reading the
         // system's memory can take a second (PowerShell on Windows).
         let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
+        // Read now, not the sample taken for batch admission before the job's caches, batch
+        // and footage took their memory.
         let free = self.job.options.free_memory.and_then(|read| read());
         let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
         let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1022,7 +1096,7 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        if self.sink.is_some() {
+        if let Some(sink) = self.sink {
             if self.job.options.strict_footage {
                 return Ok(out::Out::Mem {
                     path: path.to_owned(),
@@ -1031,9 +1105,22 @@ impl<'a> Cx<'a> {
                     budget: self.job.options.sink_budget,
                 });
             }
-            return out::create(self.sink, self.job.options.sink_budget, path);
+            return Ok(out::create(sink, self.job.options.sink_budget, path));
         }
-        self.written().stream(path, self.job.options.strict_footage)
+        // The footage policy never authorizes truncating a deliverable.
+        self.written().stream(path, self.write_policy())
+    }
+
+    /// How new files on disk are protected. A timeline pre-render already writes to a private
+    /// folder; a sequence that skips existing frames shares its folder with other exports.
+    fn write_policy(&self) -> out::Policy {
+        if self.job.options.staged_timeline {
+            out::Policy::Direct
+        } else if self.job.settings.skip_existing && self.job.output.format.is_sequence() {
+            out::Policy::Shared
+        } else {
+            out::Policy::Strict
+        }
     }
 
     fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
@@ -1045,7 +1132,12 @@ impl<'a> Cx<'a> {
         let mut file = if self.sink.is_some() {
             self.create(path)?
         } else {
-            match self.written().frame(path, self.job.options.strict_footage, data)? {
+            let policy = self.write_policy();
+            if policy == out::Policy::Shared {
+                // A frame another export finished first counts as skipped, not as an error.
+                return self.written().shared_frame(path, data);
+            }
+            match self.written().frame(path, policy, data)? {
                 Some(file) => file,
                 None => return Ok(data.len() as u64),
             }
@@ -1174,7 +1266,8 @@ impl<'a> Cx<'a> {
         }
         // A diagnostic log is independent of the render, even on failure.
         #[cfg(unix)]
-        if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
+        if self.sink.is_none() && !self.written().reserve_log(&path, self.write_policy()) {
+            log::warn!(target: "effectcraft_export", "Skipped render log {path}: its folder is in use by another export or cannot be reserved");
             return Ok(None);
         }
         if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
@@ -1752,32 +1845,62 @@ mod tests {
         p.settings.gpu_acceleration = true;
         let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
         let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
-        let accel = NoAccel;
-        for n in [1, 2] {
-            let shared = Mutex::new(None);
-            let job = Job {
-                project: &p,
-                footage: &effectcraft_render::NoFootage,
-                expr: None,
-                accel: Some(&accel),
-                comp: cid,
-                settings: &settings,
-                output: &output,
-                path: "/r/f_[#####].png",
-                sink: None,
-                nested_switches: true,
-                options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
-            };
-            let cx = Cx::new(&job);
-            let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
-            assert!(empty.is_empty());
-            assert_eq!(cx.choice(), None, "skipped batches do not choose");
-            let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on);
-            assert_eq!(first, vec![crate::JobRenderer::Gpu; n as usize]);
-            assert_eq!(*shared.lock().unwrap(), Some(Backend::Gpu), "settled before any pixels are emitted");
-            let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
-            assert!(later.iter().all(|on| *on == crate::JobRenderer::Gpu));
-            assert_eq!(Cx::new(&job).backend(), crate::JobRenderer::Gpu, "the next output module follows");
+        let (live, gone) = (NoAccel, GoneAccel);
+        for (accel, stopped) in [(&live as &dyn effectcraft_render::Accelerator, false), (&gone, true)] {
+            for n in [1, 2] {
+                let shared = Mutex::new(None);
+                let job = Job {
+                    project: &p,
+                    footage: &effectcraft_render::NoFootage,
+                    expr: None,
+                    accel: Some(accel),
+                    comp: cid,
+                    settings: &settings,
+                    output: &output,
+                    path: "/r/f_[#####].png",
+                    sink: None,
+                    nested_switches: true,
+                    options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
+                };
+                let cx = Cx::new(&job);
+                let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
+                assert!(empty.is_empty());
+                assert_eq!(cx.choice(), None, "skipped batches do not choose");
+                // A memory-limited window still measures, before any pixels are emitted. Which
+                // compositor wins is timing; every frame must follow the one chosen.
+                let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on);
+                assert_eq!(first.len(), n as usize);
+                let chosen = first[0];
+                if stopped {
+                    assert_eq!(chosen, crate::JobRenderer::Cpu, "a stopped accelerator is no choice");
+                }
+                assert!(first.iter().all(|on| *on == chosen), "{first:?}");
+                let backend = if chosen == crate::JobRenderer::Cpu { Backend::Cpu } else { Backend::Gpu };
+                assert_eq!(*shared.lock().unwrap(), Some(backend), "settled before any pixels are emitted");
+                let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
+                assert!(later.iter().all(|on| *on == chosen), "{later:?}");
+                assert_eq!(Cx::new(&job).backend(), chosen, "the next output module follows");
+            }
+        }
+    }
+
+    /// An accelerator that has stopped for good: every frame falls back to the CPU.
+    struct GoneAccel;
+    impl effectcraft_render::Accelerator for GoneAccel {
+        fn name(&self) -> String {
+            "gone".into()
+        }
+        fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick) -> Option<Image> {
+            None
+        }
+        fn supports_effect(&self, _id: &str) -> bool {
+            false
+        }
+        fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+        fn available(&self) -> bool {
+            false
         }
     }
 
@@ -1956,6 +2079,85 @@ mod tests {
         cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
         cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
         assert_eq!(cx.inflight().cpu, None);
+    }
+
+    #[test]
+    fn the_cpu_cap_reads_free_memory_after_admission_sampled_it() {
+        // The sample batch admission took before the job's caches and batch were allocated
+        // must not size the CPU frames: they settle on a fresh reading.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        if overridden(&[CPU_INFLIGHT_ENV, RENDERER_ENV]) {
+            return;
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let accel = MemAccel(effectcraft_render::FrameMemory { budget: 3 << 30, peak: 2 << 30, frame: 1 << 30, reserve: 0 });
+        let reads = AtomicUsize::new(0);
+        let free = || Some(if reads.fetch_add(1, Ordering::SeqCst) == 0 { 64u64 << 30 } else { 4 << 30 });
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&free), ..Default::default() },
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        pool.install(|| {
+            let cx = Cx::new(&job);
+            assert_eq!(cx.free_memory(), Some(64 << 30), "admission's sample");
+            assert_eq!(cx.free_memory(), Some(64 << 30), "sampled once");
+            cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
+            cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
+            assert_eq!(cx.inflight().cpu, Some(2), "half of the 4 GiB free now, at 1 GiB a frame");
+        });
+    }
+
+    #[test]
+    fn admission_may_use_a_recent_reading_but_the_cpu_cap_reads_fresh() {
+        // A reader that answers from a recent reading serves admission only: the CPU cap reads
+        // `free_memory`, whatever the recent reading says.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        if overridden(&[CPU_INFLIGHT_ENV, RENDERER_ENV]) {
+            return;
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let accel = MemAccel(effectcraft_render::FrameMemory { budget: 3 << 30, peak: 2 << 30, frame: 1 << 30, reserve: 0 });
+        let recent = || Some(64u64 << 30);
+        let fresh = || Some(4u64 << 30);
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&fresh), recent_free_memory: Some(&recent), ..Default::default() },
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        pool.install(|| {
+            let cx = Cx::new(&job);
+            assert_eq!(cx.free_memory(), Some(64 << 30), "admission's reader");
+            cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
+            cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
+            assert_eq!(cx.inflight().cpu, Some(2), "half of the 4 GiB read fresh, at 1 GiB a frame");
+        });
     }
 
     #[test]
@@ -2216,6 +2418,45 @@ mod tests {
         let stats = cx.caches.of(cx.backend()).stats();
         assert_eq!(stats.misses, renders, "the solid rendered on the first frame only");
         assert!(stats.hits >= 9, "{stats:?}");
+    }
+
+    #[test]
+    fn overlapping_movies_share_one_worker_budget() {
+        assert!(movie_threads(0).is_none());
+        assert!(movie_threads(1).is_none());
+        for cores in [2, 3, 4, 17, usize::MAX] {
+            let (render, encode) = movie_threads(cores).unwrap();
+            assert!(render > 0 && encode > 0);
+            assert_eq!(render + encode, cores);
+        }
+    }
+
+    #[test]
+    fn worker_budget_ignores_the_pool_the_first_export_runs_in() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let narrow = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let beside = narrow.install(Beside::new);
+        let expected = movie_threads(cores.min(global_pool_threads())).map(|(_, encode)| encode);
+        assert_eq!(beside.encoder_threads(), expected);
+    }
+
+    /// #4982: an export render thread has an 8 MiB stack. The frame below recurses through 768
+    /// levels of 4 KiB each (about 3 MiB), more than rayon's 2 MiB default, so a pool built with
+    /// that default would overflow and abort the process. Only a reference to each level's array
+    /// goes through `black_box`, so a debug build does not copy it in and out.
+    #[test]
+    fn render_pool_threads_have_room_for_a_deep_frame() {
+        fn recurse(depth: usize) -> u64 {
+            let frame = [depth as u8; 4096];
+            let frame = std::hint::black_box(&frame);
+            if depth == 0 {
+                return 0;
+            }
+            recurse(depth - 1) + u64::from(frame[0])
+        }
+        let pool = render_pool_builder(1).build().expect("a render pool");
+        let sum = pool.install(|| recurse(std::hint::black_box(768)));
+        assert!(sum > 0, "the deep frame finished");
     }
 
     #[test]

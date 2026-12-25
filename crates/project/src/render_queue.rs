@@ -1295,6 +1295,7 @@ pub struct OutputModule {
     pub quality: u8,
     /// H.264 target bitrate (and WebM's when `webm_bitrate`; HEVC / AV1 with [`RateControlMode::Bitrate`]).
     pub bitrate_kbps: u32,
+    pub h264_preset: H264Preset,
     /// WebM: rate control by `bitrate_kbps` instead of `quality`.
     pub webm_bitrate: bool,
     /// Movies: frames between key frames (0 = automatic, two seconds).
@@ -1326,6 +1327,15 @@ pub struct OutputModule {
     pub include_project_link: bool,
 }
 
+/// Software H.264 compression effort. Speed also avoids frame reordering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum H264Preset {
+    Speed,
+    #[default]
+    Balanced,
+    Quality,
+}
+
 impl Default for OutputModule {
     fn default() -> Self {
         OutputModule {
@@ -1336,6 +1346,7 @@ impl Default for OutputModule {
             output: DEFAULT_TEMPLATE.into(),
             quality: 90,
             bitrate_kbps: 10_000,
+            h264_preset: H264Preset::Balanced,
             webm_bitrate: false,
             keyframe_interval: 0,
             prores_profile: ProResProfile::Hq,
@@ -1430,7 +1441,12 @@ impl OutputModule {
             v.insert(3, ("Color", format!("{:?}", self.alpha_mode)));
         }
         match self.format {
-            OutputFormat::H264 => v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps))),
+            OutputFormat::H264 => {
+                v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps)));
+                if self.h264_preset != H264Preset::Balanced {
+                    v.push(("Encoder Preset", format!("{:?}", self.h264_preset)));
+                }
+            }
             OutputFormat::ProRes => v.push(("Codec", self.effective_prores_profile().label().into())),
             OutputFormat::ExrSequence => {
                 v.push(("Compression", self.exr_compression_label()));
@@ -1663,6 +1679,36 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// One output module segment of the most recent queue run. The frame
+/// count records progress callbacks, not proof that files were published.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutputOutcome {
+    /// One-based positions in the render snapshot.
+    pub module: usize,
+    pub segment: usize,
+    /// Resolved destination (number pattern for an image sequence).
+    pub path: String,
+    /// Sequence frame number at offset zero, absent for other formats.
+    pub first_frame: Option<i64>,
+    pub frames_total: u64,
+    pub frames_done: u64,
+    pub state: OutputState,
+    pub seconds: f64,
+    /// Reported by the exporter on success, including the first file of a sequence.
+    pub file: Option<String>,
+    pub bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OutputState {
+    Rendering,
+    Paused,
+    Done,
+    Failed(String),
+    UserStopped,
+    NotRun,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderQueueItem {
     /// Stable id (unique within the queue).
@@ -1689,6 +1735,9 @@ pub struct RenderQueueItem {
     /// export; the item's own Render Time covers all of its Output Modules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_timing: Option<RenderTiming>,
+    /// Outcomes in dispatch order. Never use these as permission to skip files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_outputs: Vec<OutputOutcome>,
     /// Further Output Modules (Composition ▸ Add Output Module): the same frames are encoded
     /// once per module.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1819,6 +1868,7 @@ impl RenderQueueItem {
             render_time: None,
             last_output: None,
             last_timing: None,
+            last_outputs: Vec::new(),
             extra_outputs: vec![],
             post_render: PostRenderAction::None,
             log: RenderLog::ErrorsOnly,

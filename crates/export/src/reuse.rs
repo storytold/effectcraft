@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use effectcraft_render::memory::{Accountant, Candidate, MemoryHolder};
 
-use crate::{Channels, Cx, JobRenderer, OutputFormat, batch_size};
+use crate::{Channels, Cx, JobRenderer, OutputFormat};
 
 const PAIR_BYTES: usize = 12 << 20;
 
@@ -42,7 +42,7 @@ pub(crate) struct Reuse<T> {
 }
 
 impl<T> Reuse<T> {
-    pub(crate) fn new(cx: &Cx, w: u32, h: u32, total: u64) -> Option<Self> {
+    pub(crate) fn new(cx: &Cx, w: u32, h: u32, total: u64, batch: u64) -> Option<Self> {
         // The slot compares and replays 8-bit RGBA bytes: a 16-bit PNG would
         // be written back as Rgba8, and a deeper project feeds ProRes packed
         // chroma instead, so neither may reuse.
@@ -51,7 +51,6 @@ impl<T> Reuse<T> {
             OutputFormat::ProRes if cx.project.settings.bit_depth == effectcraft_project::BitDepth::Bpc8 => PAIR_BYTES,
             _ => return None,
         };
-        let batch = batch_size();
         if cfg!(target_arch = "wasm32")
             || cx.sink.is_some()
             || rayon::current_num_threads() != 1
@@ -104,7 +103,7 @@ mod tests {
     #[test]
     fn reuse_requires_one_worker_and_room_for_both_png_pairs() {
         use crate::{Job, OutputModule, Project, RenderSettings};
-        let admitted = |workers, budget, size, sink: Option<&crate::Sink>| {
+        let admitted = |workers, budget, size, sink: Option<&crate::Sink>, batch| {
             rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
                 let job = Job {
                     project: &Project::default(),
@@ -119,14 +118,15 @@ mod tests {
                     sink,
                     options: crate::JobOptions { cache_budget: Some(budget), ..Default::default() },
                 };
-                Reuse::<Vec<u8>>::new(&Cx::new(&job), size, 1080, 10).is_some()
+                Reuse::<Vec<u8>>::new(&Cx::new(&job), size, 1080, 10, batch).is_some()
             })
         };
-        assert!(admitted(1, usize::MAX, 1920, None));
-        assert!(!admitted(2, usize::MAX, 1920, None));
-        assert!(!admitted(1, PAIR_BYTES, 1920, None));
-        assert!(!admitted(1, usize::MAX, 3840, None));
-        assert!(!admitted(1, usize::MAX, 1920, Some(&|_, _| {})));
+        assert!(admitted(1, usize::MAX, 1920, None, 2));
+        assert!(!admitted(2, usize::MAX, 1920, None, 2));
+        assert!(!admitted(1, PAIR_BYTES, 1920, None, 2));
+        assert!(!admitted(1, usize::MAX, 3840, None, 2));
+        assert!(!admitted(1, usize::MAX, 1920, Some(&|_, _| {}), 2));
+        assert!(!admitted(1, usize::MAX, 1920, None, 1), "memory admission cut the batch to one frame");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -151,7 +151,7 @@ mod tests {
                     sink: None,
                     options: crate::JobOptions { cache_budget: Some(usize::MAX), ..Default::default() },
                 };
-                Reuse::<Vec<u8>>::new(&Cx::new(&job), 1920, 1080, 10).is_some()
+                Reuse::<Vec<u8>>::new(&Cx::new(&job), 1920, 1080, 10, 2).is_some()
             })
         };
         let png = |still| OutputModule { channels: Channels::Rgba, still_bit_depth: still, ..OutputModule::for_format(OutputFormat::PngSequence) };

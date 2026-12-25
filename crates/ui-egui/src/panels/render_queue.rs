@@ -18,9 +18,9 @@
 
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::project::render_queue::{
-    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, OpusApplication,
-    OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus, ResizeQuality,
-    SwitchOverride, TimeSpan, WebmVideoCodec,
+    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, H264Preset,
+    OpusApplication, OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus,
+    ResizeQuality, SwitchOverride, TimeSpan, WebmVideoCodec,
 };
 use effectcraft_engine::project::render_templates::RenderTemplates;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -263,6 +263,14 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
         }
         OutputFormat::ExrSequence => exr_menu(o, &mut v),
         OutputFormat::H264 => {
+            v.push(("-".into(), Value::Null));
+            for (preset, label) in [
+                (H264Preset::Speed, tr("Encoder: Speed (no B-frames)")),
+                (H264Preset::Balanced, tr("Encoder: Balanced")),
+                (H264Preset::Quality, tr("Encoder: Quality")),
+            ] {
+                v.push((mark(o.h264_preset == preset, label), json!({"h264Preset": preset})));
+            }
             v.push(("-".into(), Value::Null));
             for kbps in [2_000, 5_000, 10_000, 15_000, 20_000, 40_000] {
                 v.push((mark(o.bitrate_kbps == kbps, &format!("Bitrate: {} Mbps", kbps / 1000)), json!({"bitrate": kbps})));
@@ -562,17 +570,28 @@ fn queue_drop(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, p: &egui::Painter
 
 /// Elapsed and estimated remaining seconds at UI time `now`. The job reports them as frames
 /// finish; between reports they count on from the last one, as a clock does, so a slow frame
-/// doesn't read as a stalled render (#2593).
+/// doesn't read as a stalled render (#2593). A paused render's clock stands still, and after a resume carries on from
+/// where it stopped: the pause is not counted.
 fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobState, now: f64) -> (f64, Option<f64>) {
     let report = (pr.current, pr.done, pr.item_elapsed.to_bits());
-    let since = ctx.data_mut(|d| {
-        let seen = d.get_temp_mut_or_insert_with(egui::Id::unique("rq-progress-seen"), || (report, now));
+    // The count starts at `since` and leaves out the time paused: `paused_at` is when this
+    // pause was first seen, and a resume moves `since` on by the pause.
+    let dt = ctx.data_mut(|d| {
+        let seen = d.get_temp_mut_or_insert_with(egui::Id::unique("rq-progress-seen"), || (report, now, None::<f64>));
         if seen.0 != report {
-            *seen = (report, now);
+            *seen = (report, now, None);
         }
-        seen.1
+        match (pr.paused, seen.2) {
+            (true, None) => seen.2 = Some(now),
+            (false, Some(at)) => {
+                seen.1 += (now - at).max(0.0);
+                seen.2 = None;
+            }
+            _ => {}
+        }
+        let until = seen.2.unwrap_or(now);
+        if pr.finished { 0.0 } else { (until - seen.1).max(0.0) }
     });
-    let dt = if pr.finished { 0.0 } else { (now - since).max(0.0) };
     (pr.item_elapsed + dt, pr.remaining.map(|r| (r - dt).max(0.0)))
 }
 
@@ -1314,6 +1333,12 @@ mod tests {
         assert_eq!(super::live_times(&ctx, &pr, 300.0).1, Some(0.0), "never below zero");
         (pr.done, pr.item_elapsed, pr.remaining) = (3, 31.0, Some(72.0));
         assert_eq!(super::live_times(&ctx, &pr, 301.0), (31.0, Some(72.0)));
+        pr.paused = true;
+        assert_eq!(super::live_times(&ctx, &pr, 350.0).0, 80.0, "ticked 49 s since the report until the pause was seen");
+        assert_eq!(super::live_times(&ctx, &pr, 400.0).0, 80.0, "a paused job stands still");
+        pr.paused = false;
+        assert_eq!(super::live_times(&ctx, &pr, 500.0).0, 80.0, "the pause is not counted after a resume");
+        assert_eq!(super::live_times(&ctx, &pr, 510.0).0, 90.0, "and the clock goes on from there");
         pr.finished = true;
         assert_eq!(super::live_times(&ctx, &pr, 400.0), (31.0, Some(72.0)), "a finished job stands still");
     }
