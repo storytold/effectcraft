@@ -93,6 +93,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let mut busy = pending.is_some();
         if let Some((pkey, cancel, slot)) = pending {
             match slot.lock().ok().and_then(|mut s| s.take()) {
+                // A read called off lands unshown; the read for the latest key starts below.
+                Some(_) if cancel.load(Ordering::SeqCst) => {
+                    ctx.data_mut(|d| d.remove::<Pending>(pid));
+                    busy = false;
+                }
                 Some(img) => {
                     let tex = img.map(|ci| {
                         let wh = [ci.size[0] as u32, ci.size[1] as u32];
@@ -105,13 +110,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     });
                     (shown, busy) = (Some(done), false);
                 }
-                // A later time replaces the read: call it off. (Playback lets it land, so the
-                // picture keeps moving when reads take longer than a frame.)
-                None if pkey != key && !playing => {
-                    cancel.store(true, Ordering::SeqCst);
-                    ctx.data_mut(|d| d.remove::<Pending>(pid));
-                    busy = false;
-                }
+                // A later time replaces the read: call it off, but wait for it to end, so footage
+                // that decodes to the end anyway (stills, EXR, sequences) runs one read at a time.
+                // (Playback lets it land, so the picture keeps moving when reads take longer than a frame.)
+                None if pkey != key && !playing => cancel.store(true, Ordering::SeqCst),
                 None => {}
             }
         }
