@@ -7,6 +7,7 @@
 //!
 //! Automation ids: `dialog.unprecompose.force`, `dialog.unprecompose.cancel`.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use egui::vec2;
 use serde_json::{Value, json};
@@ -56,24 +57,24 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     };
     let mut answer: Option<bool> = None;
     super::dialogs::modal_vertical(ctx, "Un-precompose", vec2(520.0, 300.0), t, |ui| {
-        ui.label(egui::RichText::new(tr("Unpacking this pre-comp layer changes the picture or drops something:")).color(t.tab_text_active));
+        ui.caption(egui::RichText::new(tr("Unpacking this pre-comp layer changes the picture or drops something:")).color(t.tab_text_active));
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
             for w in &warnings {
-                ui.label(egui::RichText::new(format!("•  {w}")).color(t.tab_text_active));
+                ui.caption(egui::RichText::new(format!("•  {w}")).color(t.tab_text_active));
             }
         });
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(tr("What the pre-comp layer itself carries is dropped. You can undo this.")).color(t.text_dim).size(11.0));
+        ui.caption(egui::RichText::new(tr("What the pre-comp layer itself carries is dropped. You can undo this.")).color(t.text_dim).size(11.0));
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = tr("Unpack Anyway");
-            let r = ui.button(label);
+            let r = ui.action(label);
             app.auto.add("dialog.unprecompose.force", r.rect, label);
             if r.clicked() {
                 answer = Some(true);
             }
-            let r = ui.button(tr("Cancel"));
+            let r = ui.action(tr("Cancel"));
             app.auto.add("dialog.unprecompose.cancel", r.rect, "Cancel");
             if r.clicked() {
                 answer = Some(false);

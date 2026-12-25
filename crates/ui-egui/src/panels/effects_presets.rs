@@ -5,6 +5,7 @@
 //! selected layers; dragging an effect or an animation preset onto a layer (timeline, viewer,
 //! Effect Controls) applies it there.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -586,9 +587,9 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
             let mut chosen = None;
             for (i, label) in menu.iter().enumerate() {
                 if label == "-" {
-                    ui.separator();
+                    ui.rule();
                 } else {
-                    let resp = ui.selectable_label(false, label);
+                    let resp = ui.choice(false, label);
                     // The ✓ and the padding are the menu's drawing: say it as a state.
                     let checkable = matches!(i, 0 | 1 | 2 | 4 | 6 | 7);
                     a11y::menu_item(&resp, label.trim_start_matches('✓').trim(), checkable.then(|| label.starts_with('✓')));

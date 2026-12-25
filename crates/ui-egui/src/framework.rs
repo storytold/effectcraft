@@ -16,7 +16,7 @@ use craft_host::{AppInfo, Host};
 use craft_keymap::Overrides;
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
-use craft_ui::runtime::env::{RootEnv, Scale};
+use craft_ui::runtime::env::Scale;
 use craft_ui::runtime::focus::{EditSet, KeyUse};
 use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, escape_mods, with_window_intents};
@@ -101,9 +101,8 @@ impl EffectcraftApp {
     /// of their own.
     pub(crate) fn frame_input(&mut self, ctx: &egui::Context, output: FrameOutput) -> FrameInput {
         self.forwarded.clips.extend(clipboard_events(&output));
-        let mode = if self.tokens.kind.is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         let scale = self.session.prefs.appearance.ui_scale as f32 / 100.0;
-        let root = RootEnv::new().mode(mode).scale(Scale::new(scale));
+        let root = crate::controls::environment(ctx, self.tokens).scale(Scale::new(scale));
         let app_modal = self.floats_blocked(ctx).then_some(ViewportId::ROOT);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host)).app_modal(app_modal)
     }

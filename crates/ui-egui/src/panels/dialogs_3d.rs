@@ -2,6 +2,7 @@
 //! Settings, Layer Settings on a camera or light). OK runs `layer.newCamera` / `layer.newLight`
 //! or `layer.cameraSettings` / `layer.lightSettings` with the dialog's values.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::project::{AutoOrient, LayerSource, LightKind};
 use effectcraft_engine::render::three_d::camera::{PRESETS, angle_of_view, default_aperture, focal_for_zoom, zoom_for_focal};
@@ -169,18 +170,18 @@ pub fn open_light(app: &mut EffectcraftApp, layer: Option<u64>) -> Result<(), St
 fn buttons(ui: &mut egui::Ui, t: &Tokens, ok: &mut bool, close: &mut bool, preview: Option<&mut bool>) -> (egui::Rect, egui::Rect, egui::Rect) {
     let mut r = (egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let b = ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+        let b = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
         r.0 = b.rect;
         if b.clicked() {
             *ok = true;
         }
-        let c = ui.button(tr("Cancel"));
+        let c = ui.action(tr("Cancel"));
         r.1 = c.rect;
         if c.clicked() {
             *close = true;
         }
         if let Some(on) = preview {
-            r.2 = ui.checkbox(on, tr("Preview")).rect;
+            r.2 = ui.check(on, tr("Preview")).rect;
         }
     });
     r
@@ -196,54 +197,55 @@ pub fn camera(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut preview = app.dialog_state.live.on;
     super::dialogs::modal_placed(ctx, "Camera Settings", vec2(520.0, 420.0), t, place, |ui| {
         egui::Grid::new("cam-grid").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
-            ui.label(tr("Type"));
-            egui::ComboBox::from_id_salt("cam-type").selected_text(if d.two_node { "Two-Node Camera" } else { "One-Node Camera" }).show_ui(ui, |ui| {
-                ui.selectable_value(&mut d.two_node, true, tr("Two-Node Camera"));
-                ui.selectable_value(&mut d.two_node, false, tr("One-Node Camera"));
+            ui.caption(tr("Type"));
+            crate::controls::Picker::new("cam-type").selected_text(if d.two_node { "Two-Node Camera" } else { "One-Node Camera" }).show_ui(ui, |ui| {
+                ui.choose(&mut d.two_node, true, tr("Two-Node Camera"));
+                ui.choose(&mut d.two_node, false, tr("One-Node Camera"));
             });
             ui.end_row();
-            ui.label(tr("Name"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(240.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+            ui.caption(tr("Name"));
+            let (_, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(240.0).name(ui);
+            ok |= submitted;
+            close |= escaped;
             ui.end_row();
-            ui.label(tr("Preset"));
+            ui.caption(tr("Preset"));
             let focal = focal_for_zoom(w, d.zoom);
             let cur = PRESETS.iter().find(|(_, f)| (f - focal).abs() < 1e-6).map(|(n, _)| *n).unwrap_or("Custom");
-            egui::ComboBox::from_id_salt("cam-preset").selected_text(cur).show_ui(ui, |ui| {
+            crate::controls::Picker::new("cam-preset").selected_text(cur).show_ui(ui, |ui| {
                 for (n, f) in PRESETS {
-                    if ui.selectable_label(cur == n, n).clicked() {
+                    if ui.choice(cur == n, n).clicked() {
                         d.zoom = zoom_for_focal(w, f);
                     }
                 }
             });
             ui.end_row();
-            ui.label(tr("Zoom"));
+            ui.caption(tr("Zoom"));
             ui.horizontal(|ui| {
-                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.zoom).range(1.0..=100000.0).speed(1.0).suffix(" px")));
+                ui.add(crate::controls::Number::new(&mut d.zoom).range(1.0..=100000.0).step(1.0).unit(" px"));
                 let mut aov = angle_of_view(w, d.zoom);
-                if ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut aov).range(0.1..=179.0).speed(0.1).suffix("°"))).changed() {
+                if ui.add(crate::controls::Number::new(&mut aov).range(0.1..=179.0).step(0.1).unit("°")).changed() {
                     d.zoom = w * 0.5 / (aov.to_radians() * 0.5).tan();
                 }
                 let mut fl = focal_for_zoom(w, d.zoom);
-                if ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut fl).range(0.1..=10000.0).speed(0.1).suffix(" mm"))).changed() {
+                if ui.add(crate::controls::Number::new(&mut fl).range(0.1..=10000.0).step(0.1).unit(" mm")).changed() {
                     d.zoom = zoom_for_focal(w, fl);
                 }
             });
             ui.end_row();
-            ui.label(tr("Depth of Field"));
+            ui.caption(tr("Depth of Field"));
             crate::widgets::labelled_checkbox(ui, &mut d.dof, tr("Enable Depth of Field"));
             ui.end_row();
-            ui.label(tr("Focus Distance"));
+            ui.caption(tr("Focus Distance"));
             ui.horizontal(|ui| {
-                ui.add_enabled(!d.lock_to_zoom, crate::widgets::drag_value(egui::DragValue::new(&mut d.focus).range(0.0..=100000.0).suffix(" px")));
+                ui.add_enabled(!d.lock_to_zoom, crate::controls::Number::new(&mut d.focus).range(0.0..=100000.0).unit(" px"));
                 crate::widgets::labelled_checkbox(ui, &mut d.lock_to_zoom, tr("Lock to Zoom"));
             });
             ui.end_row();
-            ui.label(tr("Aperture"));
-            ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.aperture).range(0.0..=10000.0).speed(0.1).suffix(" px")));
+            ui.caption(tr("Aperture"));
+            ui.add(crate::controls::Number::new(&mut d.aperture).range(0.0..=10000.0).step(0.1).unit(" px"));
             ui.end_row();
-            ui.label(tr("Blur Level"));
-            ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.blur).range(0.0..=10000.0).suffix(" %")));
+            ui.caption(tr("Blur Level"));
+            ui.add(crate::controls::Number::new(&mut d.blur).range(0.0..=10000.0).unit(" %"));
             ui.end_row();
         });
         ui.add_space(14.0);
@@ -308,66 +310,67 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut preview = app.dialog_state.live.on;
     super::dialogs::modal_placed(ctx, "Light Settings", vec2(480.0, 470.0), t, place, |ui| {
         egui::Grid::new("light-grid").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
-            ui.label(tr("Name"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(220.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+            ui.caption(tr("Name"));
+            let (_, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(220.0).name(ui);
+            ok |= submitted;
+            close |= escaped;
             ui.end_row();
-            ui.label(tr("Light Type"));
-            let combo = egui::ComboBox::from_id_salt("light-type").selected_text(tr(d.kind.label())).show_ui(ui, |ui| {
+            ui.caption(tr("Light Type"));
+            let combo = crate::controls::Picker::new("light-type").selected_text(tr(d.kind.label())).show_ui(ui, |ui| {
                 for (i, k) in LightKind::ALL.into_iter().enumerate() {
-                    let item = ui.selectable_value(&mut d.kind, k, tr(k.label()));
+                    let item = ui.choose(&mut d.kind, k, tr(k.label()));
                     app.auto.add(&format!("dialog.light.typeItem.{i}"), item.rect, k.label());
                 }
             });
             app.auto.add_response("dialog.light.type", &combo.response, "Light Type");
             ui.end_row();
-            ui.label(tr("Color"));
+            ui.caption(tr("Color"));
             crate::widgets::srgb_color_button(ui, &mut d.color);
             ui.end_row();
-            ui.label(tr("Intensity"));
-            ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.intensity).range(-10000.0..=10000.0).suffix(" %")));
+            ui.caption(tr("Intensity"));
+            ui.add(crate::controls::Number::new(&mut d.intensity).range(-10000.0..=10000.0).unit(" %"));
             ui.end_row();
             if d.kind == LightKind::Spot {
-                ui.label(tr("Cone Angle"));
-                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.cone_angle).range(0.0..=180.0).suffix("°")));
+                ui.caption(tr("Cone Angle"));
+                ui.add(crate::controls::Number::new(&mut d.cone_angle).range(0.0..=180.0).unit("°"));
                 ui.end_row();
-                ui.label(tr("Cone Feather"));
-                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.cone_feather).range(0.0..=100.0).suffix(" %")));
+                ui.caption(tr("Cone Feather"));
+                ui.add(crate::controls::Number::new(&mut d.cone_feather).range(0.0..=100.0).unit(" %"));
                 ui.end_row();
             }
             if falls_off(d.kind) {
-                ui.label(tr("Falloff"));
-                egui::ComboBox::from_id_salt("light-falloff").selected_text(FALLOFFS[d.falloff.min(2)]).show_ui(ui, |ui| {
+                ui.caption(tr("Falloff"));
+                crate::controls::Picker::new("light-falloff").selected_text(FALLOFFS[d.falloff.min(2)]).show_ui(ui, |ui| {
                     for (i, f) in FALLOFFS.iter().enumerate() {
-                        ui.selectable_value(&mut d.falloff, i, *f);
+                        ui.choose(&mut d.falloff, i, *f);
                     }
                 });
                 ui.end_row();
                 if d.falloff > 0 {
-                    ui.label(tr("Radius"));
-                    ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.radius).range(0.0..=100000.0).suffix(" px")));
+                    ui.caption(tr("Radius"));
+                    ui.add(crate::controls::Number::new(&mut d.radius).range(0.0..=100000.0).unit(" px"));
                     ui.end_row();
-                    ui.label(tr("Falloff Distance"));
-                    ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.falloff_distance).range(0.0..=100000.0).suffix(" px")));
+                    ui.caption(tr("Falloff Distance"));
+                    ui.add(crate::controls::Number::new(&mut d.falloff_distance).range(0.0..=100000.0).unit(" px"));
                     ui.end_row();
                 }
             }
             if casts_shadows(d.kind) {
-                ui.label(tr("Shadows"));
+                ui.caption(tr("Shadows"));
                 let cb = crate::widgets::labelled_checkbox(ui, &mut d.casts_shadows, tr("Casts Shadows"));
                 app.auto.add_response("dialog.light.casts", &cb, "Casts Shadows");
                 ui.end_row();
-                ui.label(tr("Shadow Darkness"));
-                ui.add_enabled(d.casts_shadows, crate::widgets::drag_value(egui::DragValue::new(&mut d.shadow_darkness).range(0.0..=100.0).suffix(" %")));
+                ui.caption(tr("Shadow Darkness"));
+                ui.add_enabled(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_darkness).range(0.0..=100.0).unit(" %"));
                 ui.end_row();
-                ui.label(tr("Shadow Diffusion"));
-                ui.add_enabled(d.casts_shadows, crate::widgets::drag_value(egui::DragValue::new(&mut d.shadow_diffusion).range(0.0..=1000.0).suffix(" px")));
+                ui.caption(tr("Shadow Diffusion"));
+                ui.add_enabled(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_diffusion).range(0.0..=1000.0).unit(" px"));
                 ui.end_row();
             }
         });
         ui.add_space(14.0);
         if casts_shadows(d.kind) {
-            ui.label(egui::RichText::new(tr("Note: Shadows are only cast from layers with Cast Shadows enabled.")).font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.caption(egui::RichText::new(tr("Note: Shadows are only cast from layers with Cast Shadows enabled.")).font(Tokens::ui(11.0)).color(t.text_dim));
             ui.add_space(8.0);
         }
         rects = buttons(ui, t, &mut ok, &mut close, live.then_some(&mut preview));

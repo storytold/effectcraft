@@ -8,6 +8,7 @@
 //! (`mousedown`, `mouseup`, `mousemove`, `mouseover`, `mouseout`, `click`) on a control go to the
 //! script through `scriptui.mouse` when a listener wants them (`Widget::mouse`).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::Services;
 use effectcraft_engine::scriptui::{DrawOp, ImageRef, PathSeg, ScriptWindow, Widget, WidgetKind, WindowKind, layout};
@@ -136,7 +137,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             draw_children(app, ui, origin, win, w, acts);
         }
         WidgetKind::Button | WidgetKind::IconButton => {
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, egui::Button::new(&w.text))).inner;
+            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, crate::controls::Action::new(&w.text))).inner;
             if let Some(img) = &w.image {
                 paint_image(ui, rect.shrink(3.0), img, &*services);
             }
@@ -174,7 +175,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         }
         WidgetKind::Checkbox => {
             let mut v = w.checked;
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), egui::Checkbox::new(&mut v, &w.text))).inner;
+            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), crate::widgets::DragCheckbox::new(&mut v, &w.text))).inner;
             if tip(r).clicked() {
                 acts.push(Act::Click(win, w.id));
             }
@@ -222,11 +223,11 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             let mut pick: Option<usize> = None;
             ui.add_enabled_ui(w.enabled, |ui| {
                 ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                    egui::ComboBox::from_id_salt(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
+                    crate::controls::Picker::new(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
                         for (i, it) in w.items.iter().enumerate() {
                             if it == "-" {
-                                ui.separator();
-                            } else if ui.selectable_label(w.selection.contains(&i), it).clicked() {
+                                ui.rule();
+                            } else if ui.choice(w.selection.contains(&i), it).clicked() {
                                 pick = Some(i);
                             }
                         }
@@ -247,7 +248,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                     egui::ScrollArea::vertical().id_salt(id).max_height(rect.height() - 4.0).show(ui, |ui| {
                         ui.set_width(rect.width() - 8.0);
                         for (i, it) in w.items.iter().enumerate() {
-                            if ui.selectable_label(w.selection.contains(&i), it).clicked() {
+                            if ui.choice(w.selection.contains(&i), it).clicked() {
                                 pick = Some(i);
                             }
                         }

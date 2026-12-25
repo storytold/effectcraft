@@ -14,6 +14,11 @@
 //! Every change runs an engine command (`text.*`, `layer.setText`, `edit.*`), so it's undoable and
 //! agents can do the same over the control channel.
 
+use crate::controls::EditorUi as _;
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use effectcraft_engine::commands::text_edit::{ImeSurrounding, MAX_IME_TEXT_BYTES, ime_stamp_revision, ime_surrounding, layer_doc};
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::keyframe::{Kerning, TextDoc};
@@ -925,7 +930,7 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
     let Some((primary, first)) = docs.first().map(|(id, d)| (*id, d.clone())) else { return };
     let ids: Vec<u64> = docs.iter().map(|(id, _)| *id).collect();
     let item = |app: &mut EffectcraftApp, ui: &mut egui::Ui, key: &str, label: &str, command: &str, params: Value| -> Option<(String, Value)> {
-        let r = ui.button(crate::i18n::context_item(command, &params, label));
+        let r = ui.action(crate::i18n::context_item(command, &params, label));
         app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
         if r.clicked() {
             ui.close();
@@ -937,10 +942,10 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
     let mut chosen = None;
     actions.extend(item(app, ui, "edit", "Edit Text...", "text.edit", json!({"layer": primary})));
     crate::menus::entry_for(app, ui, "edit.pasteTextFormattingOnly", &mut chosen);
-    ui.separator();
+    ui.rule();
     actions.extend(item(app, ui, "shapes", "Create Shapes from Text", "layer.create", json!({"op": "shapesFromText", "layers": ids})));
     actions.extend(item(app, ui, "masks", "Create Masks from Text", "layer.create", json!({"op": "masksFromText", "layers": ids})));
-    ui.separator();
+    ui.rule();
     crate::menus::submenu_at(app, ui, &["Animation", "Animate Text"], &mut chosen);
     crate::menus::submenu_at(app, ui, &["Animation", "Add Text Selector"], &mut chosen);
     crate::menus::entry_for(app, ui, "text.removeAllAnimators", &mut chosen);
@@ -949,7 +954,7 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
         actions.push(("layer.select".into(), json!({"layers": ids})));
         actions.extend(chosen);
     }
-    ui.separator();
+    ui.rule();
     // The label names the type every selected text layer becomes; those that already are it stay.
     // Point text has no lines to box while it is empty. The entry is enabled when any layer converts.
     let to_paragraph = first.box_size.is_none();
@@ -966,7 +971,7 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
         .collect();
     let converts =
         |id: u64, d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty()) && (to_paragraph || !keyed_text.contains(&id));
-    let r = ui.add_enabled(docs.iter().any(|(id, d)| converts(*id, d)), egui::Button::new(crate::i18n::tr(label)));
+    let r = ui.add_enabled(docs.iter().any(|(id, d)| converts(*id, d)), crate::controls::Action::new(crate::i18n::tr(label)));
     let r = if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
         r.on_disabled_hover_text(crate::i18n::tr("Source Text is animated: converting would move the text at its other keys."))
     } else {
@@ -993,24 +998,26 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
         }
         ui.close();
     }
-    ui.separator();
-    for (key, label, vertical) in [("horizontal", "Horizontal", false), ("vertical", "Vertical", true)] {
-        let r = ui.radio(first.vertical == vertical, crate::i18n::tr(label));
-        app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
-        if r.clicked() {
-            actions.push(("layer.setText".into(), json!({"layers": ids, "vertical": vertical})));
-            ui.close();
+    ui.rule();
+    RadioGroup::new(crate::i18n::tr("Orientation"), Bind::given(first.vertical)).show(ui, |ui, _| {
+        for (key, label, vertical) in [("horizontal", "Horizontal", false), ("vertical", "Vertical", true)] {
+            let r = crate::controls::radio(ui, Radio::new(vertical).label(crate::i18n::tr(label)));
+            app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
+            if r.clicked() {
+                actions.push(("layer.setText".into(), json!({"layers": ids, "vertical": vertical})));
+                ui.close();
+            }
         }
-    }
-    ui.separator();
-    let r = ui.button(crate::i18n::tr("Show Text Panels"));
+    });
+    ui.rule();
+    let r = ui.action(crate::i18n::tr("Show Text Panels"));
     app.auto.add("viewer.typeMenu.panels", r.rect, "Show Text Panels");
     if r.clicked() {
         actions.push(("window.panel".into(), json!({"panel": "character"})));
         actions.push(("window.panel".into(), json!({"panel": "paragraph"})));
         ui.close();
     }
-    let r = ui.button(crate::i18n::tr("Reveal Source Text In Timeline"));
+    let r = ui.action(crate::i18n::tr("Reveal Source Text In Timeline"));
     app.auto.add("viewer.typeMenu.revealSourceText", r.rect, "Reveal Source Text In Timeline");
     if r.clicked() {
         actions.push(("timeline.reveal.sourceText".into(), json!({"layers": ids})));

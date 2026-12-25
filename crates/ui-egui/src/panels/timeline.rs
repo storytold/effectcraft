@@ -6,6 +6,7 @@
 //! keyframe navigator, scrubbable values). Right: time navigator, ruler with work area and cache
 //! bar, layer duration bars, keyframes, the CTI, and the value graph editor.
 
+use crate::controls::EditorUi as _;
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
 use effectcraft_engine::project::{
@@ -3563,7 +3564,7 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
 /// and Show Source Name / Layer Name.
 fn column_menu(app: &EffectcraftApp, ui: &mut egui::Ui, actions: &mut Vec<(String, serde_json::Value)>) {
     let under: &str = ui.ctx().data(|d| d.get_temp(egui::Id::unique("tl-colhdr-under"))).unwrap_or("");
-    if !under.is_empty() && under != "name" && ui.button(crate::i18n::tr("Hide This")).clicked() {
+    if !under.is_empty() && under != "name" && ui.action(crate::i18n::tr("Hide This")).clicked() {
         actions.push(("timeline.column".into(), json!({"column": under, "visible": false})));
         ui.close();
     }
@@ -3571,13 +3572,13 @@ fn column_menu(app: &EffectcraftApp, ui: &mut egui::Ui, actions: &mut Vec<(Strin
         for (id, label) in COLUMNS {
             let label = if id == "name" { if app.ui.timeline.source_name { "Source Name" } else { "Layer Name" } } else { label };
             let on = column_visible(&app.ui.timeline, id);
-            if ui.add_enabled(id != "name", egui::Button::new(crate::i18n::tr(label)).selected(on)).clicked() {
+            if ui.add_enabled(id != "name", crate::controls::Action::new(crate::i18n::tr(label)).selected(on)).clicked() {
                 actions.push(("timeline.column".into(), json!({"column": id, "visible": !on})));
                 ui.close();
             }
         }
     });
-    if ui.button(if app.ui.timeline.source_name { crate::i18n::tr("Show Layer Name") } else { crate::i18n::tr("Show Source Name") }).clicked() {
+    if ui.action(if app.ui.timeline.source_name { crate::i18n::tr("Show Layer Name") } else { crate::i18n::tr("Show Source Name") }).clicked() {
         actions.push(("timeline.sourceName".into(), json!({})));
         ui.close();
     }
@@ -4849,7 +4850,7 @@ fn shape_path_menu(
     let (cmd, label) = ("path.convertToBezier", "Convert To Bezier Path");
     let params = json!({"layer": layer.id.0, "items": items});
     crate::widgets::context_menu(resp, |ui| {
-        let r = ui.add_enabled(!layer.switches.locked, egui::Button::new(crate::i18n::context_item(cmd, &params, label)));
+        let r = ui.add_enabled(!layer.switches.locked, crate::controls::Action::new(crate::i18n::context_item(cmd, &params, label)));
         auto.add(&format!("timeline.group.{uid}.menu.convertToBezier"), r.rect, label);
         if r.clicked() {
             actions.push((cmd.into(), params.clone()));
@@ -5002,7 +5003,7 @@ fn expr_language_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
             ui.menu_button(cat, |ui| {
                 widgets::menu_scroll(ui, false, |ui| {
                     for (label, text) in items {
-                        if ui.button(label).clicked() {
+                        if ui.action(label).clicked() {
                             picked = Some(text);
                             ui.close();
                         }
@@ -5256,7 +5257,7 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     }
     if name_resp.dragged() {
         egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), egui::Id::unique("prop-drag-tip"), egui::PopupAnchor::Pointer)
-            .show(|ui| ui.label(shown_name(prop)));
+            .show(|ui| ui.caption(shown_name(prop)));
     }
     if name_resp.clicked() {
         actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": uid, "add": ui.input(|i| i.modifiers.shift)})));
@@ -5524,7 +5525,7 @@ pub(crate) fn key_menu(
             });
         }
         if lbl == "-" {
-            ui.separator();
+            ui.rule();
             continue;
         }
         if lbl == "Rove Across Time" && !prop.spatial {
@@ -5536,7 +5537,7 @@ pub(crate) fn key_menu(
         let edits = !matches!(cmd, "keys.copy" | "keys.selectEqual" | "keys.selectPrevious" | "keys.selectFollowing" | "keys.selectAll");
         // An unselected key is selected before the command runs, and locked keys cannot be selected.
         let unselectable = locked && !selected && cmd != "keys.selectAll";
-        if ui.add_enabled(!(unselectable || locked && edits), egui::Button::new(crate::i18n::context_item(cmd, &params, lbl))).clicked() {
+        if ui.add_enabled(!(unselectable || locked && edits), crate::controls::Action::new(crate::i18n::context_item(cmd, &params, lbl))).clicked() {
             if !selected {
                 actions.push(("keys.select".into(), json!({"keys": [this_key.clone()]})));
             }
@@ -5652,13 +5653,13 @@ fn background_menus(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw) {
     for (response, area) in [(&outline_empty, "outline"), (&empty, "graph")] {
         crate::widgets::context_menu(response, |ui| {
             new_layer_menu(ui, &mut app.auto, &format!("timeline.context.{area}"), &[], actions);
-            let response = ui.button(crate::i18n::tr("Composition Settings…"));
+            let response = ui.action(crate::i18n::tr("Composition Settings…"));
             app.auto.add(&format!("timeline.context.{area}.settings"), response.rect, "Composition Settings…");
             if response.clicked() {
                 actions.push(("comp.settings".into(), json!({})));
                 ui.close();
             }
-            let response = ui.button(crate::i18n::tr("Open in Essential Graphics"));
+            let response = ui.action(crate::i18n::tr("Open in Essential Graphics"));
             app.auto.add(&format!("timeline.context.{area}.essentialGraphics"), response.rect, "Open in Essential Graphics");
             if response.clicked() {
                 actions.push(("comp.openInEssentialGraphics".into(), json!({})));
@@ -6792,7 +6793,7 @@ fn prop_menu(
 ) {
     let (l, uid) = (layer.id.0, prop.uid);
     let mut item = |ui: &mut egui::Ui, key: &str, label: &str, selected: bool, cmd: &str, params: serde_json::Value| {
-        let resp = ui.add(egui::Button::new(crate::i18n::context_item(cmd, &params, label)).selected(selected));
+        let resp = ui.add(crate::controls::Action::new(crate::i18n::context_item(cmd, &params, label)).selected(selected));
         auto.add(&format!("timeline.prop.{uid}.menu.{key}"), resp.rect, label);
         if resp.clicked() {
             actions.push((cmd.into(), params));
@@ -6807,7 +6808,7 @@ fn prop_menu(
         let separated = layer.transform().is_some_and(|tr| tr.get("positionX").is_some());
         item(ui, "separateDimensions", "Separate Dimensions", separated, "prop.separateDimensions", json!({"layer": l, "value": !separated}));
     }
-    ui.separator();
+    ui.rule();
     let (key, label) = if prop.expr.is_some() { ("removeExpression", "Remove Expression") } else { ("addExpression", "Add Expression") };
     item(ui, key, label, false, "prop.setExpression", json!({"layer": l, "prop": uid}));
     item(ui, "essentialGraphics", "Add Property to Essential Graphics", false, "essential.addProperty", json!({"comp": comp.0, "layer": l, "prop": uid}));
@@ -6873,7 +6874,7 @@ pub(crate) fn new_layer_menu(
 ) {
     let menu = ui.menu_button(crate::i18n::tr("New"), |ui| {
         let mut item = |ui: &mut egui::Ui, key: &str, label: &str, command: &str, params: serde_json::Value| {
-            let response = ui.button(crate::i18n::context_item(command, &params, label));
+            let response = ui.action(crate::i18n::context_item(command, &params, label));
             auto.add_response(&format!("{prefix}.{key}"), &response, label);
             if response.clicked() {
                 if !layers.is_empty() {
@@ -6946,7 +6947,7 @@ pub(crate) fn layer_menu(
     let (auto, prefix) = auto;
     new_layer_menu(ui, auto, prefix, layers, actions);
     let mut item = |ui: &mut egui::Ui, label: &str, cmd: &str, params: serde_json::Value| {
-        if ui.button(crate::i18n::context_item(cmd, &params, label)).clicked() {
+        if ui.action(crate::i18n::context_item(cmd, &params, label)).clicked() {
             actions.push(("layer.select".into(), json!({"layers": layers})));
             actions.push((cmd.into(), params));
             ui.close();
@@ -6963,7 +6964,7 @@ pub(crate) fn layer_menu(
         item(ui, "Create Shapes from Text", "layer.create", json!({"op": "shapesFromText", "layers": layers}));
         item(ui, "Create Masks from Text", "layer.create", json!({"op": "masksFromText", "layers": layers}));
     }
-    ui.separator();
+    ui.rule();
     ui.menu_button(crate::i18n::tr("Masks"), |ui| {
         item(ui, "New Mask", "layer.addMask", json!({"layer": id}));
         if layers.len() == 1 && caps.fit_mask {
@@ -6991,7 +6992,7 @@ pub(crate) fn layer_menu(
     // (Pushed after the other items: `item` holds `actions` until its last use.)
     let mut switch_actions: Vec<(String, serde_json::Value)> = Vec::new();
     for (switch, label) in MENU_SWITCHES {
-        let response = ui.button(crate::i18n::tr(label));
+        let response = ui.action(crate::i18n::tr(label));
         auto.add(&format!("{prefix}.switch.{switch}"), response.rect, label);
         if response.clicked() {
             switch_actions.push(("layer.select".into(), json!({"layers": layers})));
@@ -7005,7 +7006,7 @@ pub(crate) fn layer_menu(
                 for m in BlendMode::ALL {
                     item(ui, m.label(), "layer.setBlendMode", json!({"layers": layers, "mode": m.label()}));
                     if m.ends_group() {
-                        ui.separator();
+                        ui.rule();
                     }
                 }
             });
@@ -7019,7 +7020,7 @@ pub(crate) fn layer_menu(
         item(ui, "Send Layer Backward", "layer.arrange", json!({"layers": layers, "to": "backward"}));
         item(ui, "Send Layer to Back", "layer.arrange", json!({"layers": layers, "to": "back"}));
     });
-    ui.separator();
+    ui.rule();
     item(ui, "Pre-compose…", "layer.precompose", json!({"layers": layers}));
     item(ui, "Duplicate", "edit.duplicate", json!({"layers": layers}));
     item(ui, "Split Layer", "edit.splitLayer", json!({"layers": layers}));
@@ -7030,11 +7031,11 @@ pub(crate) fn layer_menu(
 /// The layer context menu's Layer Styles submenu, matching the Layer ▸ Layer Styles application menu.
 fn layer_styles_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(&mut egui::Ui, &str, &str, serde_json::Value)) {
     item(ui, "Layer Style Options...", "layer.style.options", json!({}));
-    ui.separator();
+    ui.rule();
     item(ui, "Convert to Editable Styles", "layer.style.convertToEditable", json!({"layers": layers}));
     item(ui, "Show All", "layer.style.showAll", json!({"layers": layers}));
     item(ui, "Remove All", "layer.style.removeAll", json!({"layers": layers}));
-    ui.separator();
+    ui.rule();
     for (id, label) in effectcraft_engine::project::styles::STYLES {
         let cmd = match *id {
             "dropShadow" => "layer.style.dropShadow",

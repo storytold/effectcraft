@@ -191,8 +191,22 @@ fn open_drop_shadow(h: &mut Harness<'_, EffectcraftApp>, scale: u32) -> u64 {
 /// `id` whole: inside the window, and painted with none of it clipped away.
 fn in_view(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
     let r = rect(h, id);
-    // (A shape it paints: the topmost lying inside it, not the panels behind the dialog.)
-    let clip = h.output().shapes.iter().rev().find(|c| matches!(&c.shape, egui::Shape::Rect(s) if r.expand(1.0).contains_rect(s.rect))).map(|c| c.clip_rect);
+    // Craft paints the field frame as a group. Check the outer frame's clip,
+    // since a selection inside it has its own, narrower text clip.
+    let clip = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| {
+            let bounds = match &c.shape {
+                egui::Shape::Rect(s) => s.rect,
+                egui::Shape::Vec(_) => c.shape.visual_bounding_rect(),
+                _ => return None,
+            };
+            r.expand(1.0).contains_rect(bounds).then_some((bounds.area(), c.clip_rect))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, clip)| clip);
     assert!(h.ctx.content_rect().contains_rect(r) && clip.is_some_and(|c| c.contains_rect(r)), "{id} is cut off: {r:?} in {clip:?}");
     r.center()
 }

@@ -16,6 +16,7 @@
 //! `dialog.deletePreset.cancel`), `shortcuts.import`, `shortcuts.export`,
 //! `shortcuts.resetPreset`, `shortcuts.close`.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::shortcuts::{APP_SCOPE, Bindable, DEFAULT_PRESET, normalize, scope_label};
 use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -267,54 +268,54 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let top = ui.cursor().top();
         // preset bar
         ui.horizontal(|ui| {
-            ui.label(tr("Preset:"));
-            let r = egui::ComboBox::from_id_salt("sc-preset").selected_text(&active).width(220.0).show_ui(ui, |ui| {
+            ui.caption(tr("Preset:"));
+            let r = crate::controls::Picker::new("sc-preset").selected_text(&active).width(220.0).show_ui(ui, |ui| {
                 for n in &presets {
-                    if ui.selectable_label(*n == active, n).clicked() {
+                    if ui.choice(*n == active, n).clicked() {
                         run.push(("shortcuts.preset".into(), json!({"op": "select", "name": n})));
                     }
                 }
             });
             app.auto.add("shortcuts.preset", r.response.rect, "Preset");
             let custom = active != DEFAULT_PRESET;
-            let b = ui.button(tr("Duplicate"));
+            let b = ui.action(tr("Duplicate"));
             app.auto.add("shortcuts.duplicate", b.rect, "Duplicate");
             if b.clicked() {
                 run.push(("shortcuts.preset".into(), json!({"op": "duplicate", "from": active, "name": format!("{active} copy")})));
             }
             if let Some(name) = &mut st.rename {
-                let r = ui.add(egui::TextEdit::singleline(name).desired_width(140.0));
+                let (r, submitted) = crate::controls::Input::new(name).desired_width(140.0).edit(ui);
                 app.auto.add("shortcuts.renameField", r.rect, "New name");
-                if ui.button(tr("Rename")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                if ui.action(tr("Rename")).clicked() || submitted {
                     run.push(("shortcuts.preset".into(), json!({"op": "rename", "name": active, "newName": name})));
                     st.rename = None;
                 }
             } else {
-                let b = ui.add_enabled(custom, egui::Button::new(tr("Rename")));
+                let b = ui.add_enabled(custom, crate::controls::Action::new(tr("Rename")));
                 app.auto.add("shortcuts.rename", b.rect, "Rename");
                 if b.clicked() {
                     st.rename = Some(active.clone());
                 }
             }
             // A deleted preset can't be brought back: Delete asks first (the prompt below).
-            let b = ui.add_enabled(custom, egui::Button::new(tr("Delete")));
+            let b = ui.add_enabled(custom, crate::controls::Action::new(tr("Delete")));
             app.auto.add("shortcuts.delete", b.rect, "Delete");
             if b.clicked() {
                 st.confirm_delete = Some(active.clone());
             }
-            let b = ui.add_enabled(custom, egui::Button::new(tr("Reset Preset")));
+            let b = ui.add_enabled(custom, crate::controls::Action::new(tr("Reset Preset")));
             app.auto.add("shortcuts.resetPreset", b.rect, "Reset Preset");
             if b.clicked() {
                 run.push(("shortcuts.reset".into(), json!({})));
             }
-            let b = ui.button(tr("Import..."));
+            let b = ui.action(tr("Import..."));
             app.auto.add("shortcuts.import", b.rect, "Import");
             if b.clicked()
                 && let Some(p) = app.hooks.pick_files.as_ref().and_then(|f| f(&["json"]).into_iter().next())
             {
                 run.push(("shortcuts.import".into(), json!({"path": p})));
             }
-            let b = ui.button(tr("Export..."));
+            let b = ui.action(tr("Export..."));
             app.auto.add("shortcuts.export", b.rect, "Export");
             if b.clicked()
                 && let Some(p) = app.hooks.pick_save_file.as_ref().and_then(|f| f(&format!("{active}.json"), "json"))
@@ -325,13 +326,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.add_space(6.0);
         // modifiers + legend
         ui.horizontal(|ui| {
-            ui.label(tr("Modifiers:"));
+            ui.caption(tr("Modifiers:"));
             let names = if cfg!(target_os = "macos") { ["⌃ Ctrl", "⌘ Cmd", "⌥ Opt", "⇧ Shift"] } else { ["", "Ctrl", "Alt", "Shift"] };
             for (i, (n, id)) in names.iter().zip(["ctrl", "cmd", "alt", "shift"]).enumerate() {
                 if n.is_empty() {
                     continue;
                 }
-                let r = ui.add(egui::Button::selectable(mods[i], *n));
+                let r = ui.add(crate::controls::Action::choice(mods[i], *n));
                 app.auto.add(&format!("shortcuts.mod.{id}"), r.rect, n);
                 if r.clicked() {
                     st.mods[i] = !st.mods[i];
@@ -341,7 +342,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             for (c, l) in [(APP_COLOR, "Application-wide"), (PANEL_COLOR, "Panel-specific")] {
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                 ui.painter().rect_filled(r, 2.0, c);
-                ui.label(RichText::new(l).color(t.text_dim));
+                ui.caption(RichText::new(l).color(t.text_dim));
             }
         });
         ui.add_space(6.0);
@@ -507,27 +508,27 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         }
                     },
                 );
-                ui.label(RichText::new(format!("{} of {} commands", rows.len(), table.bindables.len())).color(t.text_faint));
+                ui.caption(RichText::new(format!("{} of {} commands", rows.len(), table.bindables.len())).color(t.text_faint));
             });
-            ui.separator();
+            ui.rule();
             // Selected command editor.
             ui.vertical(|ui| {
                 ui.set_width(310.0);
                 let Some(b) = st.selected.as_ref().and_then(|k| table.find(k)).cloned() else {
-                    ui.label(RichText::new(tr("Select a command to change its shortcut.")).color(t.text_dim));
+                    ui.caption(RichText::new(tr("Select a command to change its shortcut.")).color(t.text_dim));
                     return;
                 };
-                ui.label(RichText::new(&b.label).font(Tokens::semibold(13.0)).color(t.tab_text_active));
-                ui.label(RichText::new(format!("{} • {}", b.command, scope_label(&b.scope))).color(t.text_faint));
+                ui.caption(RichText::new(&b.label).font(Tokens::semibold(13.0)).color(t.tab_text_active));
+                ui.caption(RichText::new(format!("{} • {}", b.command, scope_label(&b.scope))).color(t.text_faint));
                 ui.add_space(6.0);
                 let keys = table.keys.get(&b.key).cloned().unwrap_or_default();
                 if keys.is_empty() {
-                    ui.label(RichText::new(tr("No shortcut")).color(t.text_dim));
+                    ui.caption(RichText::new(tr("No shortcut")).color(t.text_dim));
                 }
                 for (n, k) in keys.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(crate::menus::shortcut_text(k)).monospace());
-                        let r = ui.small_button("Remove");
+                        ui.caption(RichText::new(crate::menus::shortcut_text(k)).monospace());
+                        let r = ui.compact_action("Remove");
                         app.auto.add(&format!("shortcuts.removeKey.{n}"), r.rect, "Remove");
                         if r.clicked() {
                             let rest: Vec<&String> = keys.iter().filter(|x| *x != k).collect();
@@ -547,7 +548,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         st.recording = false;
                     }
                     let norm = normalize(&st.pending);
-                    let b2 = ui.add_enabled(norm.is_some(), egui::Button::new(tr("Assign")));
+                    let b2 = ui.add_enabled(norm.is_some(), crate::controls::Action::new(tr("Assign")));
                     app.auto.add("shortcuts.assign", b2.rect, "Assign");
                     if b2.clicked()
                         && let Some(k) = norm
@@ -564,31 +565,31 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     let conflicts = table.conflicts(&b, &k);
                     if !conflicts.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(tr_args("⚠ {} is used by:", &[&(crate::menus::shortcut_text(&k))])).color(t.warning));
+                        ui.caption(RichText::new(tr_args("⚠ {} is used by:", &[&(crate::menus::shortcut_text(&k))])).color(t.warning));
                         for c in conflicts.iter().take(4) {
-                            ui.label(RichText::new(format!("   {} ({})", c.label, scope_label(&c.scope))).color(t.warning));
+                            ui.caption(RichText::new(format!("   {} ({})", c.label, scope_label(&c.scope))).color(t.warning));
                         }
                     }
                 }
                 ui.add_space(6.0);
-                let r = ui.add_enabled(keys != b.defaults, egui::Button::new(tr("Reset to Default")));
+                let r = ui.add_enabled(keys != b.defaults, crate::controls::Action::new(tr("Reset to Default")));
                 app.auto.add("shortcuts.resetCommand", r.rect, "Reset to Default");
                 if r.clicked() {
                     run.push(("shortcuts.reset".into(), json!({"command": b.command, "params": b.params})));
                 }
                 if !b.defaults.is_empty() {
                     let d: Vec<String> = b.defaults.iter().map(|k| crate::menus::shortcut_text(k)).collect();
-                    ui.label(RichText::new(tr_args("Default: {}", &[&(d.join(", "))])).color(t.text_faint));
+                    ui.caption(RichText::new(tr_args("Default: {}", &[&(d.join(", "))])).color(t.text_faint));
                 }
                 if active == DEFAULT_PRESET {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(tr("Changing a shortcut creates a custom preset; the default stays as it is.")).color(t.text_faint).small());
+                    ui.caption(RichText::new(tr("Changing a shortcut creates a custom preset; the default stays as it is.")).color(t.text_faint).small());
                 }
             });
         });
         ui.add_space(6.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = ui.add(egui::Button::new(RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+            let r = ui.add(crate::controls::Action::new(RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             app.auto.add("shortcuts.close", r.rect, "OK");
             close |= r.clicked();
         });
@@ -597,17 +598,17 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     if let Some(name) = st.confirm_delete.clone() {
         let mut answer: Option<bool> = None;
         super::dialogs::modal(ctx, "Delete Preset", vec2(460.0, 150.0), t, |ui| {
-            ui.label(RichText::new(format!("Delete the preset “{name}”?")).color(t.tab_text_active));
+            ui.caption(RichText::new(format!("Delete the preset “{name}”?")).color(t.tab_text_active));
             ui.add_space(4.0);
-            ui.label(RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
+            ui.caption(RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
             ui.add_space(18.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = ui.add(egui::Button::new(RichText::new(tr("  Delete  ")).color(Color32::WHITE)).fill(t.danger));
+                let r = ui.add(crate::controls::Action::new(RichText::new(tr("  Delete  ")).color(Color32::WHITE)).fill(t.danger));
                 app.auto.add("dialog.deletePreset.delete", r.rect, "Delete");
                 if r.clicked() {
                     answer = Some(true);
                 }
-                let r = ui.button(tr("Cancel"));
+                let r = ui.action(tr("Cancel"));
                 app.auto.add("dialog.deletePreset.cancel", r.rect, "Cancel");
                 if r.clicked() {
                     answer = Some(false);
