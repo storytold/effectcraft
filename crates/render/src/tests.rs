@@ -1986,8 +1986,22 @@ fn layer_dependencies_remain_cacheable_and_invalidate_only_related_edits() {
     let owner_id = p.comp(cid).unwrap().layers[0].id;
     p.comp_mut(cid).unwrap().layers[1].props.prop_mut("effects/#1/blendWithLayer").unwrap().value = Value::Layer(Some(owner_id.0));
     let comp = p.comp(cid).unwrap();
-    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    let mut ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
     assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_none(), "cycles decline caching without recursion");
+
+    // An instance override or key can replace the back edge with a safe self read.
+    let source = &comp.layers[1];
+    let prop = source.props.prop("effects/#1/blendWithLayer").unwrap().uid;
+    let value = Value::Layer(Some(source.id.0));
+    let overrides = [crate::PropertyOverride { layer: source.id, prop, value: value.clone(), keys: vec![], font: false }];
+    ctx.property_overrides = &overrides;
+    assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_some());
+
+    let reference = p.comp_mut(cid).unwrap().layers[1].props.prop_mut("effects/#1/blendWithLayer").unwrap();
+    reference.keys.push(Keyframe::new(Tick::ZERO, value));
+    let comp = p.comp(cid).unwrap();
+    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_some());
 }
 
 #[test]
@@ -2643,4 +2657,67 @@ fn elongated_solids_stay_within_the_pixel_cap_after_rounding() {
     assert_eq!(solid_size(4000, 4000, 1.0), (1.0, 4000, 4000));
     let (s, pw, ph) = solid_size(5000, 5000, 1.0);
     assert!((s - 0.8).abs() < 0.01 && pw * ph <= 16_000_000);
+}
+
+#[test]
+fn precomp_cycle_checks_distinguish_direction_and_snapshot() {
+    let (mut p, root, comp) = setup();
+    let mut parent = root;
+    for _ in 0..64 {
+        let child = p.add_item("Nested", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+        let layer = build::layer(&mut p, &comp, "Child", LayerSource::Comp { item: child }, (200, 100), None);
+        p.comp_mut(parent).unwrap().layers.push(layer);
+        parent = child;
+    }
+    let mut cyclic = p.clone();
+    let back = build::layer(&mut cyclic, &comp, "Back", LayerSource::Comp { item: root }, (200, 100), None);
+    cyclic.comp_mut(parent).unwrap().layers.push(back);
+    for project in [&p, &cyclic] {
+        let checks = crate::pipeline::CycleChecks::default();
+        let r = crate::Renderer { cycle_checks: Some(&checks), ..crate::Renderer::new(project, &crate::NoFootage, Default::default()) };
+        for (outer, inner) in [(root, parent), (parent, root), (root, root), (root, ItemId(u64::MAX))] {
+            let expected = project.comp_contains(outer, inner);
+            assert_eq!(r.comp_contains(outer, inner), expected);
+            assert_eq!(r.nested().comp_contains(outer, inner), expected);
+        }
+    }
+}
+
+#[test]
+fn track_matte_bounds_match_full_frame_bits() {
+    use effectcraft_project::{Quality, Sampling};
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.6], 16, 13);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([6.25, 7.5, 0.0]);
+    matte.switches.video = false;
+    let mut fill = solid(&mut p, &comp, [0.25, 0.4, 1.0], 11, 9);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    let c = p.comp_mut(cid).unwrap();
+    c.layers.push(matte);
+    c.layers.push(fill);
+    let r = crate::Renderer::new(&p, &crate::NoFootage, Default::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut layer = ctx.comp.layers[1].clone();
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: ctx.comp.layers[0].id, kind });
+        for (quality, sampling) in [(Quality::Draft, Sampling::Bilinear), (Quality::Best, Sampling::Bilinear), (Quality::Best, Sampling::Bicubic)] {
+            layer.switches.quality = quality;
+            layer.switches.sampling = sampling;
+            for (x, preserve) in [(0.25, true), (12.75, false), (1e9, false)] {
+                layer.preserve_transparency = preserve;
+                layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 5.25, 0.0]);
+                let mut actual = crate::Image::filled(200, 100, [0.2, -0.0, -0.1, 0.63]);
+                let mut full = actual.clone();
+                let mut iso = crate::Image::new(200, 100);
+                let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+                r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+                r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?} {quality:?} {sampling:?} at {x}"
+                );
+            }
+        }
+    }
 }
