@@ -22,7 +22,7 @@ use effectcraft_project::render_queue::{AudioFormat, Channels};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
-use crate::pipeline::Stage;
+use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
 
 pub(crate) const OPUS_RATE: u32 = 48_000;
@@ -334,34 +334,57 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     };
 
     let batch = batch_size();
+    let channels = if alpha { Channels::Rgba } else { colour_channels };
+    let render = |_: u64, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
+    let batch_frames = |ks| job.frames(comp, ks, render);
+    // The colour and alpha VP9 streams of frame `k`, side by side.
+    let encode_frame = |(color_enc, alpha_enc): &mut (craft_video::vp9::Vp9Encoder, Option<craft_video::vp9::Vp9Encoder>), px: &[u8], k: u64| {
+        let (color, a) = rayon::join(
+            || {
+                let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
+                color_enc.encode_frame(&y, &u, &vv, false)
+            },
+            || {
+                alpha_enc.as_mut().map(|ea| {
+                    let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                    ea.encode_frame(&y, &u, &vv, false).data
+                })
+            },
+        );
+        Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }
+    };
+    let beside = Beside::shared();
+    // Parallel GOPs render their own frames; a single stream renders one batch ahead.
+    let parallel = gops.parallel();
     let mut i = 0;
+    let mut end = batch.min(total);
+    let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await };
     while i < total {
-        let end = (i + batch).min(total);
-        let mut frames = gops
-            .batch(
+        let next_end = end.saturating_add(batch).min(total);
+        let mut frames = if parallel {
+            gops.batch(
                 job,
                 comp,
                 i..end,
-                |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h),
-                |(color_enc, alpha_enc), px, k| {
-                    let (color, a) = rayon::join(
-                        || {
-                            let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
-                            color_enc.encode_frame(&y, &u, &vv, false)
-                        },
-                        || {
-                            alpha_enc.as_mut().map(|ea| {
-                                let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                                ea.encode_frame(&y, &u, &vv, false).data
-                            })
-                        },
-                    );
-                    let bytes = color.data.capacity() + a.as_ref().map_or(0, Vec::capacity);
-                    Ok((Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }, bytes))
+                render,
+                |encoders, px, k| {
+                    let frame = encode_frame(encoders, px, k);
+                    let bytes = frame.data.capacity() + frame.alpha.as_ref().map_or(0, Vec::capacity);
+                    Ok((frame, bytes))
                 },
                 |n| st.advance(n),
             )
-            .await?;
+            .await?
+        } else {
+            // Keep the inter-frame encoder in order while rendering one batch ahead.
+            let encoders = gops.first();
+            let ready = std::mem::take(&mut pixels);
+            let encode =
+                || job.timed(Stage::Encode, || ready.into_iter().enumerate().map(|(j, px)| encode_frame(encoders, &px, i + j as u64)).collect::<Vec<_>>());
+            let (frames, next) = job.beside(beside, batch_frames((end..next_end).collect()), encode).await?;
+            pixels = next;
+            frames
+        };
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
         job.timed(Stage::Write, || -> Result<()> {
@@ -370,7 +393,11 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             seg_len += c.len() as u64;
             Ok(())
         })?;
+        if !parallel {
+            st.advance(end - i)?;
+        }
         i = end;
+        end = next_end;
     }
     if total == 0 {
         let mut frames = vec![];

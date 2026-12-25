@@ -10,8 +10,8 @@ use effectcraft_project::Comp;
 use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
-use crate::encode::encode_gop_frame;
-use crate::pipeline::Stage;
+use crate::encode::{VideoEncoder, encode_gop_frame};
+use crate::pipeline::{Beside, Stage};
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
 
@@ -66,7 +66,6 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         |until: Tick, blocks: &mut Vec<Block>, finish: bool| audio.until(job, until, finish, |ms, data| blocks.push(Block { ms, track: 2, key: true, data }));
 
     let batch = batch_size();
-    let mut i = 0;
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
             let c = cluster(blocks);
@@ -77,21 +76,50 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         Ok(())
     };
     let mut blocks = vec![];
+    // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
+    let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let render = |_: u64, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
+    let batch_frames = |ks| job.frames(comp, ks, render);
+    let beside = Beside::shared();
+    // Parallel GOPs render their own frames; a single stream renders one batch ahead.
+    let parallel = gops.parallel();
+    let mut i = 0;
+    let mut end = batch.min(total);
+    let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await };
     while i < total {
-        let end = (i + batch).min(total);
-        // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
-        let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-        let render = |_, img| job.pixels(&img, comp, channels, w, h);
-        let packets = gops.batch(job, comp, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
-        for (k, ps) in (i..end).zip(packets) {
-            for p in ps {
-                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+        let next_end = end.saturating_add(batch).min(total);
+        if parallel {
+            let packets = gops.batch(job, comp, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
+            for (k, ps) in (i..end).zip(packets) {
+                for p in ps {
+                    blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                }
             }
+        } else {
+            // Keep the inter-frame encoder in order while rendering one batch ahead.
+            let venc = gops.first();
+            let ready = std::mem::take(&mut pixels);
+            let encode = || -> Result<()> {
+                for (j, px) in ready.into_iter().enumerate() {
+                    let k = i + j as u64;
+                    for p in job.timed(Stage::Encode, || venc.encode(&px, k))? {
+                        blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                    }
+                }
+                Ok(())
+            };
+            let (encoded, next) = job.beside(beside, batch_frames((end..next_end).collect()), encode).await?;
+            encoded?;
+            pixels = next;
         }
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
         job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
+        if !parallel {
+            st.advance(end - i)?;
+        }
         i = end;
+        end = next_end;
     }
     if total == 0 {
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut blocks, true))?;

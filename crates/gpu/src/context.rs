@@ -2281,20 +2281,26 @@ impl<'g> Enc<'g> {
 
     /// Read an image back to the CPU (submits and waits). `None` where readback is impossible.
     pub fn download(&mut self, img: &GpuImage) -> Option<Image> {
-        if self.resident_only {
+        self.download_rect(img, [0, 0, img.width, img.height])
+    }
+
+    /// Read only the requested RGBA float pixels, with the same residency and lifetime
+    /// checks as a full download.
+    pub fn download_rect(&mut self, img: &GpuImage, rect: [u32; 4]) -> Option<Image> {
+        let [x, y, width, height] = rect;
+        if self.resident_only || x.checked_add(width)? > img.width || y.checked_add(height)? > img.height {
             return None;
         }
         self.uses(img);
-        let layout = crate::readback::Layout::new(img.width, img.height, 16, self.g.device.limits().max_buffer_size)
-            .map_err(|e| log::error!("gpu image readback: {e}"))
-            .ok()?;
+        let layout =
+            crate::readback::Layout::new(width, height, 16, self.g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu image readback: {e}")).ok()?;
         // The mapped rows go straight into the image's pixels: one copy (#3335).
-        let data: Vec<[f32; 4]> = self.read_texture_with(&img.texture, [0, 0, img.width, img.height], 16, crate::readback::rows::<[f32; 4]>)?;
+        let data: Vec<[f32; 4]> = self.read_texture_with(&img.texture, rect, 16, crate::readback::rows::<[f32; 4]>)?;
         if data.len() != layout.len / 16 {
             log::error!("gpu image readback size mismatch");
             return None;
         }
-        Some(Image { width: img.width, height: img.height, data })
+        Some(Image { width, height, data })
     }
 
     pub fn without_downloads<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
