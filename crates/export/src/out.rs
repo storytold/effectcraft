@@ -128,7 +128,7 @@ pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> 
 }
 
 mod storage;
-pub(crate) use storage::Written;
+pub(crate) use storage::{Policy, Written};
 
 /// Whether `path` already exists (never for a sink: it has no memory of earlier jobs).
 pub(crate) fn exists(sink: Option<&Sink>, path: &str) -> bool {

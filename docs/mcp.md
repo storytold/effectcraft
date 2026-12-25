@@ -128,8 +128,10 @@ space can change during a render. A new item's default output name is numbered (
 
 A render of a composition whose footage is missing, or that the session may not read (outside
 `--automation-read-root`), would otherwise write a file without that footage and report success.
-By default the Render button, the menu, MCP and the CLI (`exec`, `run`, `render`) refuse
-that item before writing its output, name the files and render the rest of the queue.
+By default the desktop app's Render button and menu, MCP and the CLI (`exec`, `run`, `render`)
+refuse that item before writing its output, name the files and render the rest of the queue.
+The browser's Render button keeps the engine default and renders with a placeholder, because a
+strict render there holds each segment in memory (see the limit below).
 Preflight checks the footage the item's composition uses, nested compositions included (a
 proxy where Proxy Use selects it, the original for the sound of an output with audio, an
 instance's replacement media in place of the footage it replaces, every frame of an image
@@ -149,14 +151,20 @@ fails and the exporter removes the partial files for that output module.
 
 On Unix, Render Queue exports open each output directory for reading and
 request an exclusive lock. If another export holds the lock, wait for it to
-finish. On filesystems without directory locking, the exporter still checks
-individual files and locks replacements.
+finish. An image sequence rendered with **Skip Existing Files** requests a shared
+lock instead, so several machines can render one sequence into one folder. A
+timeline pre-render also shares the folder. On filesystems without directory
+locking, the exporter still checks individual files and locks replacements.
 
 On disk, the exporter stages new files in a private `.effectcraft-cleanup-*`
 directory inside each output folder, including overflow folders. After rendering
 succeeds it publishes each new name only if the name is still free. If another
 writer claimed a name in the meantime, publication fails and the exporter
-cleans up the files it still owns. On Unix, cleanup uses the open directory
+cleans up the files it still owns. Where the filesystem has no exclusive
+rename (NFS, some macOS volumes), the exporter first claims the name with an
+empty placeholder and then moves the file over it, so a name another writer took
+is still never replaced. Timeline pre-renders already write inside a private
+folder and reserve no cleanup directory. On Unix, cleanup uses the open directory
 handle even if the directory moves. If it cannot take a frame without
 replacing a recovery file, it leaves the frame and reports it.
 On macOS and Linux, final cleanup moves an empty reservation to a fresh name
@@ -168,6 +176,12 @@ If another entry took its name and cannot be put back, the warning gives
 the full path where that entry was retained. On Windows, final cleanup
 requests deletion through the original directory handle. A replacement
 at the same path is left alone.
+
+A sequence rendered with **Skip Existing Files** publishes each frame as soon as
+it is complete, so another machine never sees a partial frame and a frame
+finished before a crash is skipped on the next run. A frame whose name another
+export took first is discarded and counted as skipped. A failed or stopped
+render removes only the frames it wrote itself.
 
 The exporter stages replacements privately on the destination volume. After
 rendering succeeds, it saves the original bytes in a recovery file and writes
@@ -225,7 +239,8 @@ continuous draw has an unknown scale and whose selected proxy has already failed
 to decode. Give it a separate output path to try the draw. Duplicate destinations
 among the remaining items still stop the queue before it writes any output.
 
-`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
+`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as
+false, and so do the desktop app's Render button and menu when it is missing. A
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`
 reference. `allowMissing: true` (`--allow-missing` for `render`) renders
 the item anyway. Queue a failed item again with `renderQueue.setRender

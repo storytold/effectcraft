@@ -608,6 +608,43 @@ fn check_replacement(strict_footage: bool) {
     }
 }
 
+/// Several machines can render one sequence into a shared folder with Skip Existing Files: a
+/// second export that starts while the first holds the folder skips the finished frames.
+#[test]
+fn exports_that_skip_existing_frames_can_render_one_sequence_together() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings { skip_existing: true, ..custom(0.0, 0.12) };
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clip_[#####].png");
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &om,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let mut second = None;
+    let first = export(&job, &mut |progress| {
+        if progress.done == 0 && second.is_none() {
+            // The first export has opened nothing yet; the second runs while it is under way.
+            second = Some(export(&job, &mut |_| true));
+        }
+        true
+    });
+    assert_eq!(first.unwrap().frames, 3);
+    assert_eq!(second.unwrap().unwrap().frames, 3);
+    let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["clip_00000.png", "clip_00001.png", "clip_00002.png"]);
+}
+
 #[test]
 fn cancelled_export_removes_only_files_it_opened() {
     use effectcraft_export::ExportError;

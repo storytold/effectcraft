@@ -37,15 +37,19 @@ pub use shortcuts::{
     parse_shortcut, return_held_keys, shortcut_text,
 };
 
-/// Both the Render button and menu refuse missing media by default. Preserve
-/// an explicit override (or an invalid value for the command to diagnose).
+/// In the desktop app both the Render button and menu refuse missing media by default. Preserve
+/// an explicit override (or an invalid value for the command to diagnose). The browser keeps the
+/// engine default: there a strict render also holds each whole module in memory until it
+/// succeeds, which is capped per segment.
 pub(crate) fn render_params(params: Value) -> Value {
     let mut args = match params {
         Value::Object(args) => args,
         _ => Default::default(),
     };
     args.entry("wait").or_insert(json!(false));
-    args.entry("allowMissing").or_insert(json!(false));
+    if !cfg!(target_arch = "wasm32") {
+        args.entry("allowMissing").or_insert(json!(false));
+    }
     Value::Object(args)
 }
 

@@ -1027,7 +1027,19 @@ impl<'a> Cx<'a> {
             return Ok(out::create(sink, self.job.options.sink_budget, path));
         }
         // The footage policy never authorizes truncating a deliverable.
-        self.written().stream(path, !self.job.options.staged_timeline)
+        self.written().stream(path, self.write_policy())
+    }
+
+    /// How new files on disk are protected. A timeline pre-render already writes to a private
+    /// folder; a sequence that skips existing frames shares its folder with other exports.
+    fn write_policy(&self) -> out::Policy {
+        if self.job.options.staged_timeline {
+            out::Policy::Direct
+        } else if self.job.settings.skip_existing && self.job.output.format.is_sequence() {
+            out::Policy::Shared
+        } else {
+            out::Policy::Strict
+        }
     }
 
     fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
@@ -1039,7 +1051,12 @@ impl<'a> Cx<'a> {
         let mut file = if self.sink.is_some() {
             self.create(path)?
         } else {
-            match self.written().frame(path, !self.job.options.staged_timeline, data)? {
+            let policy = self.write_policy();
+            if policy == out::Policy::Shared {
+                // A frame another export finished first counts as skipped, not as an error.
+                return self.written().shared_frame(path, data);
+            }
+            match self.written().frame(path, policy, data)? {
                 Some(file) => file,
                 None => return Ok(data.len() as u64),
             }
@@ -1168,7 +1185,7 @@ impl<'a> Cx<'a> {
         }
         // A diagnostic log is independent of the render, even on failure.
         #[cfg(unix)]
-        if self.sink.is_none() && !self.written().reserve_log(&path, !self.job.options.staged_timeline) {
+        if self.sink.is_none() && !self.written().reserve_log(&path, self.write_policy()) {
             return Ok(None);
         }
         if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
