@@ -68,13 +68,12 @@ impl Offload for WorkerOffload {
             crate::files::reconcile_accepted(&project);
         }
         let files = js_sys::Array::new();
-        for p in &req.files {
+        let json = crate::media_handoff::worker_json(req, |p| {
             // The page pool's accepted bytes, the ones preflight checked (not a deferred replacement).
             if let Some((d, version)) = crate::files::get_for_worker(p) {
                 files.push(&js_sys::Array::of3(&JsValue::from_str(p), &js_sys::Uint8Array::from(&d[..]), &JsValue::from_f64(version as f64)));
             }
-        }
-        let json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        })?;
         // The worker has no access to the page's pending downloads. A refusal
         // belongs to the current item, even when progress snapshots are throttled.
         let mut delivery = crate::downloads::ItemDelivery::default();

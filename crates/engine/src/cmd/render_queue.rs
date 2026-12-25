@@ -7,6 +7,8 @@
 //! To, Move, Apply Template and Log also take `items` (ids): one change to all of them, one undo
 //! step.
 
+use std::collections::HashMap;
+
 use effectcraft_project::render_queue::{
     AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode, ExrBitDepth,
     ExrCompression, FieldRender, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality,
@@ -61,19 +63,37 @@ fn item_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 fn item_indices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<usize>> {
     let Some(v) = p.get("items") else { return Ok(vec![item_index(s, p, cmd)?]) };
     let ids = v.as_array().ok_or_else(|| bad(cmd, "items: [id, …]"))?;
-    let q = &s.project.render_queue;
-    let mut out: Vec<usize> = Vec::with_capacity(ids.len().min(q.len()));
-    for id in ids {
-        let id = uint_of(Some(id), "items")?.ok_or_else(|| bad(cmd, "items: [id, …]"))?;
-        let i = q.iter().position(|it| it.id == id).ok_or_else(|| bad(cmd, format!("no render queue item {id}")))?;
-        if !out.contains(&i) {
-            out.push(i);
-        }
-    }
-    if out.is_empty() {
+    if ids.is_empty() {
         return Err(bad(cmd, "items: name at least one item"));
     }
-    out.sort_unstable();
+    let q = &s.project.render_queue;
+    let mut out = Vec::with_capacity(ids.len().min(q.len()));
+    let parse = |id| uint_of(Some(id), "items")?.ok_or_else(|| bad(cmd, "items: [id, …]"));
+    let missing = |id| bad(cmd, format!("no render queue item {id}"));
+    if ids.len() <= 32 || q.len() <= 16 {
+        for id in ids {
+            let id = parse(id)?;
+            let i = q.iter().position(|it| it.id == id).ok_or_else(|| missing(id))?;
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out.sort_unstable();
+    } else {
+        // Match position() even for duplicate stored IDs. Validate in request order,
+        // then emit each selected position once in queue order.
+        let mut first = HashMap::with_capacity(q.len());
+        for (i, item) in q.iter().enumerate() {
+            first.entry(item.id).or_insert(i);
+        }
+        let mut selected = vec![false; q.len()];
+        for id in ids {
+            let id = parse(id)?;
+            let &i = first.get(&id).ok_or_else(|| missing(id))?;
+            selected[i] = true;
+        }
+        out.extend(selected.into_iter().enumerate().filter_map(|(i, picked)| picked.then_some(i)));
+    }
     Ok(out)
 }
 
@@ -569,17 +589,9 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("outputPath".into(), json!(s.resolve_output(it)));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
-        let extra: Vec<Value> = it
-            .extra_outputs
-            .iter()
-            .map(|om| {
-                let mut c = it.clone();
-                c.output = om.clone();
-                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c)})
-            })
-            .collect();
+        let extra: Vec<Value> = it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.resolve_module_output(it, om)})).collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
-        o.insert("extraOutputs".into(), json!(extra));
+        o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
@@ -667,8 +679,17 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let ix = item_indices(s, p, "renderQueue.remove")?;
     s.edit("Remove from Render Queue", None, |proj, _| {
-        for i in ix.iter().rev() {
+        if let [i] = ix.as_slice() {
             proj.render_queue.remove(*i);
+        } else {
+            // item_indices returns sorted, unique positions. Compact the queue just once.
+            let mut remove = ix.iter().copied().peekable();
+            let mut index = 0;
+            proj.render_queue.retain(|_| {
+                let keep = remove.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
         }
         Ok(())
     })?;
@@ -873,7 +894,9 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_))))
         .map(|(k, i)| item_json(s, i, k))
         .collect();
-    Ok(json!({"rendering": s.is_rendering(), "items": items}))
+    let mut reply = json!({"rendering": s.is_rendering()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn stop(s: &mut Session, _: &Value) -> Result<Value> {
@@ -893,7 +916,9 @@ fn poll_render_query(s: &mut Session) {
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     poll_render_query(s);
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
-    Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+    let mut reply = json!({"rendering": s.is_rendering(), "progress": s.render_progress()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn progress(s: &mut Session, _: &Value) -> Result<Value> {
