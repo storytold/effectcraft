@@ -178,3 +178,12 @@ fn curl_noise() {
     );
     case("ec.noise.curlnoise", &[("displacementAmount", n(0.0))], 0.0, 0.0);
 }
+
+#[test]
+fn textured_shards_keep_the_source_resident() {
+    for object in 0..4 {
+        let vals = [("object", e(object)), ("gridSpacing", n(6.0))];
+        let Some((extra, _)) = super::effect_readback_bytes("ec.sim.ccpixelpolly", &vals) else { return };
+        assert_eq!(extra > 0, matches!(object, 0 | 2));
+    }
+}

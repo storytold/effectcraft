@@ -9,7 +9,7 @@
 //! them), Particle Playground's dots, text strokes and Layer Map frames
 //! (`effects::playground_plan`), and the plans of the effects that read the layer's pixels to
 //! place or colour their particles (`effects::pixel_plan`: CC Ball Action's balls, CC
-//! Scatterize's pixel dots, CC Pixel Polly's shards; the frame is read back once). Rasterising
+//! Scatterize's pixel dots, CC Pixel Polly's flat shards). Textured shards use only geometry. Rasterising
 //! runs here: items are tiled like `fx_sim`'s and `fxp_raster` composites each pixel's items in
 //! the CPU's order over a base image, so a plan too large for one item table is drawn in
 //! several passes, each over the previous one ([`Chunked`]; the per-pixel arithmetic is the
@@ -42,9 +42,8 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.sim.particleplayground" => playground(e, ctx, b, &geo),
         "ec.noise.curlnoise" => curl_noise(e, ctx, b),
         _ => {
-            // The plan reads the layer's pixels.
-            let img = e.download(&b.img)?;
-            let cpu = Buf { img, offset: b.offset, scale: b.scale };
+            // Textured triangles and squares sample the layer only in the raster pass.
+            let cpu = if id == "ec.sim.ccpixelpolly" && matches!(ctx.params.e("object"), 1 | 3) { geo } else { Buf { img: e.download(&b.img)?, ..geo } };
             match effectcraft_effects::pixel_plan(id, ctx, &cpu) {
                 Some(PixelPlan::Sprites(plan)) => sprites(e, b, &plan),
                 Some(PixelPlan::Pieces(plan)) => piece_pass(e, b, &plan),
