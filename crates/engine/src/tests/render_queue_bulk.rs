@@ -164,6 +164,35 @@ fn removing_a_prefix_and_tail_preserves_whole_jobs_through_undo_and_redo() {
     assert!(s.project.render_queue.is_empty());
 }
 
+#[test]
+fn bulk_ids_validate_in_request_order_and_change_only_the_first_matching_job() {
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    let q = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    for id in 4..=64 {
+        let mut job = q[0].clone();
+        job.id = id;
+        q.push(job);
+    }
+    q[63].id = q[0].id;
+    let before = q.clone();
+    let mut picked: Vec<_> = before.iter().rev().step_by(2).map(|job| json!(job.id)).collect();
+    picked.push(json!(before[0].id));
+    for (a, b) in [(json!(999), json!("invalid")), (json!("invalid"), json!(999))] {
+        let mut bad = picked.clone();
+        bad.extend([a.clone(), b]);
+        let error = |s: &mut Session, items: Value| s.execute("renderQueue.remove", json!({"items": items})).unwrap_err().to_string();
+        assert_eq!(error(&mut s, json!(bad)), error(&mut s, json!([a])));
+        assert_eq!(s.project.render_queue, before);
+    }
+    let reply = s.execute("renderQueue.setRenderSettings", json!({"items": picked, "quality": "draft"})).unwrap();
+    let changed: Vec<_> = reply["items"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    let expected: Vec<_> = before[..63].iter().filter(|it| picked.contains(&json!(it.id))).map(|it| it.id).collect();
+    assert_eq!(changed, expected);
+    assert_eq!(s.project.render_queue[63], before[63]);
+    assert_eq!(s.project.render_queue[0].settings.quality, RenderQuality::Draft);
+}
+
 /// An unknown or malformed `items` changes nothing.
 #[test]
 fn bad_item_lists_change_nothing() {
