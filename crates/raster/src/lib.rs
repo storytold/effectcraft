@@ -15,6 +15,7 @@ pub mod warp;
 pub mod yuv;
 
 use effectcraft_color::{BlendMode, blend_pixel};
+use effectcraft_geom::{Vec2, vec2};
 use rayon::prelude::*;
 
 pub use blur::{
@@ -81,6 +82,89 @@ pub struct Image {
     pub data: Vec<Px>,
 }
 
+/// Most samples [`Image::sample_area`] takes along each axis of a destination pixel: bounds the
+/// cost where a layer is squeezed to a sliver or meets its horizon. An axis gets more where the
+/// other one needs fewer, so only a pixel that covers more of the source than all of them misses some.
+pub const MAX_AREA_TAPS: f64 = 32.0;
+
+/// What a source step may have over a whole number of pixels without one more sample, so that
+/// rounding adds none to a pin at full or half size. It moves a value by less than 1/255.
+const TAP_SLACK: f64 = 1.0 / 256.0;
+
+/// The bilinear samples along one axis of a destination pixel, spread over its source step.
+#[derive(Clone, Copy)]
+struct AreaTaps {
+    count: u32,
+    /// The source pixels they cover together.
+    span: f64,
+}
+
+impl AreaTaps {
+    /// Along the source steps right and down.
+    #[inline]
+    fn both(right: Vec2, down: Vec2) -> [AreaTaps; 2] {
+        let steps = [right, down].map(|step| step.length().max(1.0));
+        [0, 1].map(|axis| {
+            let span = steps[axis].min(MAX_AREA_TAPS * MAX_AREA_TAPS / steps[1 - axis].min(MAX_AREA_TAPS));
+            AreaTaps { count: ((span - TAP_SLACK).ceil() as u32).max(1), span }
+        })
+    }
+
+    /// Sample `i`: where it lies, and the middle and the width of what it stands for, all as parts
+    /// of the step and from its middle.
+    ///
+    /// Equal samples one source pixel apart add up to an even box, because each fades out where
+    /// the next one fades in. What the span has over a whole number goes to the inner one or two.
+    /// A sample more so comes in without weight, or where another one is, and a pin that slowly
+    /// shrinks doesn't flicker.
+    #[inline]
+    fn get(self, i: u32) -> (f64, f64, f64) {
+        let mirrored = self.count - 1 - i;
+        let from_end = f64::from(i.min(mirrored));
+        let (place, pixels) = match i.abs_diff(mirrored) {
+            0 => (0.0, self.span - 2.0 * from_end),
+            1 => (0.5 * (self.span - 1.0) - from_end, 0.5 * self.span - from_end),
+            _ => (0.5 * (self.span - 1.0) - from_end, 1.0),
+        };
+        let side = if i < mirrored { -1.0 } else { 1.0 } / self.span;
+        (place * side, (0.5 * (self.span - pixels) - from_end) * side, pixels / self.span)
+    }
+}
+
+/// Whether [`Image::sample_area`] averages at these steps, or takes one bilinear sample.
+#[inline]
+pub fn averages_area(right: Vec2, down: Vec2) -> bool {
+    AreaTaps::both(right, down).iter().any(|taps| taps.count > 1)
+}
+
+/// One sample of a destination pixel, in parts of the source steps right (`x`) and down (`y`).
+#[derive(Clone, Copy, Debug)]
+pub struct AreaSample {
+    /// Where it lies from the pixel's centre.
+    pub place: Vec2,
+    /// The part of the pixel it stands for: the middle from the pixel's centre, and the size.
+    pub middle: Vec2,
+    pub part: Vec2,
+}
+
+/// The mean of `sample` over a destination pixel with these source steps, in source pixels.
+#[inline]
+pub fn mean_over_area(right: Vec2, down: Vec2, sample: impl Fn(AreaSample) -> Px) -> Px {
+    let [across, along] = AreaTaps::both(right, down);
+    let (mut sum, mut total) = ([0.0; 4], 0.0);
+    for j in 0..along.count {
+        let (y, middle_y, height) = along.get(j);
+        for i in 0..across.count {
+            let (x, middle_x, width) = across.get(i);
+            let s = sample(AreaSample { place: vec2(x, y), middle: vec2(middle_x, middle_y), part: vec2(width, height) });
+            let k = (width * height) as f32;
+            (0..4).for_each(|c| sum[c] += s[c] * k);
+            total += k;
+        }
+    }
+    sum.map(|v| v / total)
+}
+
 impl Image {
     pub fn new(width: u32, height: u32) -> Image {
         Image { width, height, data: vec![[0.0; 4]; width as usize * height as usize] }
@@ -138,6 +222,54 @@ impl Image {
             o[i] = top + (bot - top) * ty;
         }
         o
+    }
+    /// The source area one destination pixel covers, averaged from bilinear samples: `at` is the
+    /// source point under its centre, `right` and `down` the source steps to the next pixels.
+    /// Where neither step is longer than a source pixel this is [`Image::sample_bilinear`].
+    #[inline]
+    pub fn sample_area(&self, at: Vec2, right: Vec2, down: Vec2) -> Px {
+        let reach = vec2(right.x.abs() + down.x.abs() + 1.0, right.y.abs() + down.y.abs() + 1.0);
+        if at.x < -reach.x || at.y < -reach.y || at.x > f64::from(self.width) + reach.x || at.y > f64::from(self.height) + reach.y {
+            return [0.0; 4];
+        }
+        let everywhere = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+        self.sample_area_within(at, right, down, everywhere)
+    }
+    /// [`Image::sample_area`] with every sample moved into `[x0, y0, x1, y1]`: beyond it the image
+    /// goes on as it is at its edge.
+    #[inline]
+    pub fn sample_area_within(&self, at: Vec2, right: Vec2, down: Vec2, [x0, y0, x1, y1]: [f64; 4]) -> Px {
+        let clamped = |q: Vec2| self.sample_bilinear(q.x.max(x0).min(x1), q.y.max(y0).min(y1));
+        if !averages_area(right, down) {
+            return clamped(at);
+        }
+        let of = |s: AreaSample| at + right * s.place.x + down * s.place.y;
+        let reach = vec2(right.x.abs() + down.x.abs(), right.y.abs() + down.y.abs()) * 0.5;
+        // Samples that all lie between four pixels of the image need no bounds check.
+        if at.x - reach.x >= x0.max(0.5)
+            && at.y - reach.y >= y0.max(0.5)
+            && at.x + reach.x <= x1.min(f64::from(self.width) - 1.0)
+            && at.y + reach.y <= y1.min(f64::from(self.height) - 1.0)
+        {
+            return mean_over_area(right, down, |s| {
+                let q = of(s);
+                self.sample_bilinear_inside(q.x - 0.5, q.y - 0.5)
+            });
+        }
+        mean_over_area(right, down, |s| clamped(of(s)))
+    }
+    /// [`Image::sample_bilinear`] where all four pixels are in the image, `x` and `y` from pixel centres.
+    #[inline]
+    fn sample_bilinear_inside(&self, x: f64, y: f64) -> Px {
+        let (xi, yi) = (x as usize, y as usize);
+        let (tx, ty) = ((x - xi as f64) as f32, (y - yi as f64) as f32);
+        let i = yi * self.width as usize + xi;
+        let (top, bottom) = (&self.data[i..i + 2], &self.data[i + self.width as usize..i + self.width as usize + 2]);
+        std::array::from_fn(|c| {
+            let a = top[0][c] + (top[1][c] - top[0][c]) * tx;
+            let b = bottom[0][c] + (bottom[1][c] - bottom[0][c]) * tx;
+            a + (b - a) * ty
+        })
     }
     /// Bilinear with edge pixels repeated outside the image.
     #[inline]
@@ -438,6 +570,29 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A white column under a destination pixel of any width counts by the part of the pixel it
+    /// covers, to within an eighth of a column: no width at which one more sample comes in shows.
+    #[test]
+    fn an_area_sample_weighs_a_column_by_the_width_it_covers() {
+        let mut im = Image::filled(80, 3, [0.0, 0.0, 0.0, 1.0]);
+        im.data.iter_mut().skip(40).step_by(80).for_each(|p| *p = [1.0; 4]);
+        for width in (100..3300).map(|i| f64::from(i) * 0.01) {
+            for off in [0.0, 0.25, 0.5, 0.5 * width] {
+                let got = im.sample_area(vec2(40.5 + off, 1.5), vec2(width, 0.0), vec2(0.0, 1.0));
+                let covered = (0.5 * (width + 1.0) - off).clamp(0.0, 1.0);
+                assert!((f64::from(got[0]) * width - covered).abs() < 0.13, "{width} px wide, {off} px off: {got:?}, covered {covered}");
+                assert_eq!(got[3], 1.0, "{width} px wide: an opaque image stays opaque");
+            }
+        }
+    }
+
+    #[test]
+    fn an_area_sample_of_the_brightest_pixels_is_as_bright() {
+        let bright = f32::MAX / 2.0;
+        let got = Image::filled(80, 80, [bright, 0.0, 0.0, 1.0]).sample_area(vec2(40.0, 40.0), vec2(9.0, 0.0), vec2(0.0, 9.0));
+        assert!((got[0] / bright - 1.0).abs() < 1e-6 && got[3] == 1.0, "{got:?}");
+    }
 
     /// Pixels kept as `quantize_px_u8` bytes expand to the 8 bpc pixel `quantize_px` writes, bit
     /// for bit: every level, exact halves, out-of-range, negative, NaN and premultiplied colour

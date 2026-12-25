@@ -11,7 +11,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::EffectCtx;
-use effectcraft_geom::{Mat3, vec2};
+use effectcraft_geom::{Mat3, Rect, vec2};
 use effectcraft_raster::Sampling;
 
 use crate::context::{Enc, Params};
@@ -497,25 +497,26 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let Some(inv) = fwd.inverse() else { return Some(b) };
     let r = inv.0.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     let (sc, off) = (b.scale, b.offset);
+    let source = effectcraft_effects::power_pin_source([x0, y0, x1, y1], domain, sc, off);
     warp(
         e,
         12,
         |p| {
+            p.f[0] = source.map(|v| v as f32);
             p.f[2] = r[0];
             p.f[3] = r[1];
             p.f[4] = r[2];
             p.f[5] = [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32];
-            p.f[6] = [sc as f32, off[0] as f32, off[1] as f32, 0.0];
+            // The bilinear inverse, below full perspective, needs the quad: there the outline has its corners.
+            let (o, turn) = effectcraft_effects::power_pin_outline(q, domain, persp);
+            p.f[6] = [sc as f32, off[0] as f32, off[1] as f32, turn as f32];
+            let rel = |i: usize| [(o[i].x - o[0].x) as f32, (o[i].y - o[0].y) as f32];
+            let (q1, q2, q3) = (rel(1), rel(2), rel(3));
+            p.f[7] = [o[0].x as f32, o[0].y as f32, persp as f32, if persp < 1.0 { 1.0 } else { 0.0 }];
+            p.f[8] = [q1[0], q1[1], q2[0], q2[1]];
+            p.f[9] = [q3[0], q3[1], effectcraft_effects::POWER_PIN_SHEET_EPSILON, 0.0];
             p.f[10] = domain.map(|v| v as f32);
             p.f[11] = [fwd.0[2][0] as f32, fwd.0[2][1] as f32, fwd.0[2][2] as f32, if guard_sheets { 1.0 } else { 0.0 }];
-            if persp < 1.0 {
-                let rel = |i: usize| [(q[i].x - q[0].x) as f32, (q[i].y - q[0].y) as f32];
-                let (q1, q2, q3) = (rel(1), rel(2), rel(3));
-                p.f[7] = [q[0].x as f32, q[0].y as f32, persp as f32, 1.0];
-                p.f[8] = [q1[0], q1[1], q2[0], q2[1]];
-                p.f[9] = [q3[0], q3[1], 0.0, 0.0];
-            }
-            p.f[9][2] = effectcraft_effects::POWER_PIN_SHEET_EPSILON;
         },
         b,
         None,
@@ -884,9 +885,31 @@ fn corner_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let quad = Mat3::square_to_quad(q);
     let o = b.to_px([0.0, 0.0]);
     let m = quad * Mat3::scale(vec2(1.0 / (w * b.scale), 1.0 / (h * b.scale))) * Mat3::translate(vec2(-o.0, -o.1));
-    let empty = e.image(b.img.width, b.img.height);
-    b.img = ops::warp(e, &empty, &b.img, &m, ops::WarpOptions { sampling: Sampling::Bilinear, mode: BlendMode::Normal, opacity: 1.0, seed: 0 }, None);
-    Some(b)
+    let Some(inv) = m.inverse() else {
+        b.img = e.zeros(b.img.width, b.img.height);
+        return Some(b);
+    };
+    if !effectcraft_effects::corner_pin_filters(&inv) {
+        let empty = e.image(b.img.width, b.img.height);
+        b.img = ops::warp(e, &empty, &b.img, &m, ops::WarpOptions { sampling: Sampling::Bilinear, mode: BlendMode::Normal, opacity: 1.0, seed: 0 }, None);
+        return Some(b);
+    }
+    let buffer = Rect::from_size(f64::from(b.img.width), f64::from(b.img.height));
+    let horizon = effectcraft_effects::corner_pin_crosses_horizon(&quad, &m, [b.img.width, b.img.height]);
+    let bounds = if horizon { buffer } else { m.map_rect(&buffer).inflate(1.0).round_out().intersect(&buffer) };
+    warp(
+        e,
+        13,
+        |p| {
+            for (row, r) in p.f.iter_mut().zip(inv.0) {
+                *row = [r[0] as f32, r[1] as f32, r[2] as f32, 0.0];
+            }
+            p.f[3] = [bounds.x0 as f32, bounds.y0 as f32, bounds.x1 as f32, bounds.y1 as f32];
+            p.u[0][1] = u32::from(horizon);
+        },
+        b,
+        None,
+    )
 }
 
 // Glow / Transform extras

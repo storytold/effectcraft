@@ -7,18 +7,21 @@
 
 use std::f64::consts::{PI, TAU};
 
-use effectcraft_geom::{Mat3, vec2};
+use effectcraft_geom::{Mat3, Vec2, vec2};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
 use crate::distort::spec;
-use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, norm3, pick, point_in_poly, poly_length, poly_point_at, premul, remap, src_at, unpremul};
+use crate::util::{
+    Plane, dist_to_poly, gauss_plane, inverse_steps, layer_or_self, norm3, pick, point_in_poly, poly_length, poly_point_at, premul, remap, src_at, unpremul,
+};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, pt, slider};
 
 mod power_pin;
-pub use power_pin::{POWER_PIN_SHEET_EPSILON, power_pin_domain, power_pin_pad, power_pin_partial_padding};
+pub use power_pin::{POWER_PIN_SHEET_EPSILON, power_pin_domain, power_pin_outline, power_pin_pad, power_pin_partial_padding, power_pin_source};
+use power_pin::{PinnedSource, bilinear_steps, clear_of_pin};
 
 /// Mask choices for mask popups ("None", "Mask 1" … "Mask 8").
 const MASK_CHOICES: [&str; 9] = ["None", "Mask 1", "Mask 2", "Mask 3", "Mask 4", "Mask 5", "Mask 6", "Mask 7", "Mask 8"];
@@ -255,6 +258,8 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let sheet_row = fwd.0[2].map(|v| f64::from(v as f32));
     let src = b.img.clone();
     let (sc, off) = (b.scale, b.offset);
+    let source = PinnedSource::new(&src, [x0, y0, x1, y1], domain, sc, off);
+    let (outline, turn) = power_pin_outline(q, domain, persp);
     let bil = move |u: f64, v: f64| -> (f64, f64) {
         let top = (q[0].x + (q[1].x - q[0].x) * u, q[0].y + (q[1].y - q[0].y) * u);
         let bot = (q[3].x + (q[2].x - q[3].x) * u, q[3].y + (q[2].y - q[3].y) * u);
@@ -281,7 +286,12 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 return [0.0; 4];
             }
         }
-        let m = inv.apply(vec2(px, py));
+        let [m, mut right, mut down] = match inverse_steps(&inv, vec2(px, py)) {
+            Some(steps) => steps,
+            // The bilinear inverse has no horizon, and any guess will do for its first step.
+            None if persp == 0.0 => [inv.apply(vec2(px, py)), Vec2::ZERO, Vec2::ZERO],
+            None => return [0.0; 4],
+        };
         let (mut u, mut v) = (m.x, m.y);
         if persp < 1.0 {
             // Bilinear (non-perspective) inverse by Newton iterations from the projective guess.
@@ -305,14 +315,16 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             u = bu + (u - bu) * persp;
             v = bv + (v - bv) * persp;
+            [right, down] = bilinear_steps(q, vec2(bu, bv), vec2(px, py)).map_or([Vec2::ZERO; 2], |[r, d]| [r.lerp(right, persp), d.lerp(down, persp)]);
         }
-        if !(domain[0] - 1e-9..=domain[2] + 1e-9).contains(&u) || !(domain[1] - 1e-9..=domain[3] + 1e-9).contains(&v) {
-            return [0.0; 4];
+        // The steps are those at the pixel's centre. Clear of the pin they could reach back into the source.
+        if clear_of_pin(outline, turn, vec2(px, py)) {
+            [right, down] = [Vec2::ZERO; 2];
         }
         // A partial-perspective inverse can also blend a front-side output into a
         // back-facing source point. Pure bilinear pinning has no projective pole.
         if guard_sheets {
-            let (a, b, c) = (sheet_row[0] * u, sheet_row[1] * v, sheet_row[2]);
+            let (a, b, c) = (sheet_row[0] * u.max(domain[0]).min(domain[2]), sheet_row[1] * v.max(domain[1]).min(domain[3]), sheet_row[2]);
             // A f32-ambiguous source plane is transparent on both backends; do not let
             // rounding choose opposite sheets for otherwise identical GPU uniforms.
             let tolerance = f64::from(POWER_PIN_SHEET_EPSILON) * (a.abs() + b.abs() + c.abs());
@@ -320,9 +332,7 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 return [0.0; 4];
             }
         }
-        let lx = x0 + u * (x1 - x0);
-        let ly = y0 + v * (y1 - y0);
-        src.sample_bilinear(lx * sc + off[0], ly * sc + off[1])
+        source.pixel(vec2(u, v), right, down)
     });
     b
 }
