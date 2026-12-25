@@ -377,6 +377,42 @@ pub(crate) fn apply_overrides(p: &mut Project, job: &Job) {
     }
 }
 
+fn stream_bytes(om: &OutputModule, w: u32, h: u32, frames: u64, fps: f64, with_audio: bool) -> u64 {
+    use effectcraft_project::render_queue::{AudioFormat, RateControlMode, WebmVideoCodec, bytes_per_frame};
+    let fps = fps.max(effectcraft_project::limits::MIN_FPS);
+    let per_frame = |kbps: u32| f64::from(kbps) * 125.0 / fps;
+    let typical = || per_frame(8000) * f64::from(w) * f64::from(h) / (1920.0 * 1080.0);
+    let video = match om.format {
+        OutputFormat::H264 => per_frame(om.bitrate_kbps.max(100)),
+        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => {
+            let color = if om.webm_bitrate { per_frame(om.bitrate_kbps.max(50)) } else { typical() };
+            if om.channels == Channels::Rgba { color * 2.0 } else { color }
+        }
+        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => match om.codec.rate_control {
+            RateControlMode::Bitrate => per_frame(om.bitrate_kbps.max(50)),
+            // Quality mode has no target. Use the same resolution-scaled nominal rate as VP9.
+            RateControlMode::Quality => typical(),
+        },
+        _ => bytes_per_frame(om, w, h, fps),
+    };
+    let audio = match om.format {
+        _ if !with_audio => 0.0,
+        OutputFormat::WebM => per_frame(om.opus_bitrate_kbps.clamp(6, 510)),
+        OutputFormat::ProRes | OutputFormat::Uncompressed => {
+            let channels = if om.audio_channels == 1 { 1.0 } else { 2.0 };
+            let bytes = match om.audio_format {
+                AudioFormat::S16 => 2.0,
+                AudioFormat::S24 => 3.0,
+                AudioFormat::F32 => 4.0,
+            };
+            f64::from(om.audio_sample_rate.clamp(8_000, 192_000)) * channels * bytes / fps
+        }
+        _ => per_frame(om.aac_target_kbps()),
+    };
+    // Round up once and saturate at u64::MAX for exceptionally long spans.
+    (1024.0 + (video + audio + 16.0) * frames as f64).ceil() as u64
+}
+
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
         let mut project = job.project.clone();
@@ -1078,6 +1114,17 @@ impl<'a> Cx<'a> {
         self.job.options.overflow.iter().any(|dir| out::exists(self.sink, &std::path::Path::new(dir).join(name).to_string_lossy()))
     }
 
+    /// Streamed movies and animations need a destination before their final length is known.
+    /// Estimate the payload, allowing for headers and per-frame container records. This is
+    /// advisory: variable-rate encoders and muxing can exceed the estimate.
+    pub fn place_stream(&self, w: u32, h: u32, frames: u64, fps: f64, with_audio: bool) -> String {
+        if self.options.storage.is_none() || !self.settings.storage_overflow {
+            return self.path.to_string();
+        }
+        let bytes = stream_bytes(self.output, w, h, frames, fps, with_audio);
+        self.place(self.path, bytes)
+    }
+
     /// Where a file goes: `path`, or (Use Storage Overflow) the first overflow folder with room
     /// for `bytes` when the quota hook says the output volume is full.
     pub fn place(&self, path: &str, bytes: u64) -> String {
@@ -1300,6 +1347,24 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn stream_quota_follows_active_rates_and_tracks() {
+        let estimate = |om: &OutputModule, audio| stream_bytes(om, 640, 480, 300, 30.0, audio);
+        let mut om = OutputModule::for_format(OutputFormat::WebM);
+        let quality = estimate(&om, false);
+        om.bitrate_kbps *= 2;
+        assert_eq!(estimate(&om, false), quality, "quality mode ignores the inactive bitrate");
+        om.webm_bitrate = true;
+        let targeted = estimate(&om, false);
+        om.bitrate_kbps *= 2;
+        assert!(estimate(&om, false) > targeted);
+        assert!(estimate(&om, true) > estimate(&om, false));
+        let rgb = estimate(&om, false);
+        om.channels = Channels::Rgba;
+        assert!(estimate(&om, false) > rgb);
+        assert_eq!(stream_bytes(&om, 640, 480, u64::MAX, 30.0, true), u64::MAX);
+    }
 
     fn overridden(vars: &[&str]) -> bool {
         let Some(var) = vars.iter().find(|v| std::env::var_os(v).is_some()) else { return false };

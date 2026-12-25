@@ -421,13 +421,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     drop(first);
     st.advance(first_end)?;
 
-    let path = job.place(job.path, 1);
-    let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let (span_start, span_end) = job.settings.span(comp);
     let mut cursor = span_start.to_units_floor(i64::from(sr));
     let samples = span_end.to_units_floor(i64::from(sr)) - cursor;
     let with_audio = wants_audio(job) && (brand != Brand::Mp4 || samples > 0);
+    let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
+    let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let mut opts = WriterOptions::new(brand);
     if brand == Brand::Mp4 && with_audio {
         // A common clock keeps both sample and frame boundaries exact. If an unusual

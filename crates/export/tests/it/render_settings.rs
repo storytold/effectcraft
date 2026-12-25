@@ -340,6 +340,34 @@ fn storage_overflow_moves_files_to_the_overflow_folder() {
 }
 
 #[test]
+fn storage_overflow_estimates_streamed_outputs_before_creation() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let mut results = Vec::new();
+    for (format, webm_codec) in [
+        (OutputFormat::Uncompressed, WebmVideoCodec::Vp9),
+        (OutputFormat::H264, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Av1),
+        (OutputFormat::Gif, WebmVideoCodec::Vp9),
+    ] {
+        let om = OutputModule { webm_codec, ..OutputModule::for_format(format) };
+        let estimate = |end, limit| {
+            let q = Quota { limit, used: Mutex::new(0) };
+            let opts = JobOptions { storage: Some(&q), overflow: vec!["/overflow".into()], ..Default::default() };
+            let (r, files) = run_with(&p, cid, &custom(0.0, end), &om, "/primary/movie", opts, false);
+            let report = r.unwrap();
+            assert_eq!(files.lock().unwrap()[0].0, report.path);
+            (q.used.into_inner().unwrap(), report.overflow)
+        };
+        let (short, _) = estimate(0.04, u64::MAX);
+        let (long, _) = estimate(0.12, u64::MAX);
+        let (_, overflow) = estimate(0.12, short);
+        results.push((format, webm_codec, short, long, overflow.len()));
+    }
+    assert!(results.iter().all(|(_, _, short, long, overflow)| long > short && *overflow == 1), "{results:?}");
+}
+
+#[test]
 fn wav_and_aiff_channels_and_formats() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     let s = custom(0.0, 0.5);

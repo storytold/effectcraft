@@ -1712,6 +1712,47 @@ pub fn log_path(output: &str) -> String {
     }
 }
 
+/// The bytes an output writes per frame, estimated from its data rate (H.264 bitrate, Apple's
+/// published ProRes target rates at 1080p29.97 scaled by frame size, typical rates otherwise).
+pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
+    use ProResProfile::*;
+    let fps = fps.max(1.0);
+    let px = (w as f64 * h as f64) / (1920.0 * 1080.0);
+    let mbps = |m: f64| m * 1_000_000.0 / 8.0;
+    match om.format {
+        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => om.bitrate_kbps as f64 * 1000.0 / 8.0 / fps,
+        OutputFormat::ProRes => {
+            let rate = match om.prores_profile {
+                Proxy => 45.0,
+                Lt => 102.0,
+                Standard => 147.0,
+                Hq => 220.0,
+                P4444 => 330.0,
+                P4444Xq => 500.0,
+            };
+            mbps(rate) * px / 29.97
+        }
+        // 24-bit RGB rows padded to even bytes, or 32-bit ARGB.
+        OutputFormat::Uncompressed => {
+            let bpp = if om.channels == Channels::Rgba { 4 } else { 3 };
+            ((w as u64 * bpp).next_multiple_of(2) * h as u64) as f64
+        }
+        // An 18-byte header and 24-bit BGR, 32-bit BGRA or 8-bit grey (Alpha) pixels, uncompressed.
+        OutputFormat::TargaSequence => {
+            let bpp = match om.channels {
+                Channels::Rgb => 3,
+                Channels::Rgba => 4,
+                Channels::Alpha => 1,
+            };
+            (18 + w as u64 * h as u64 * bpp) as f64
+        }
+        OutputFormat::WebM => mbps(8.0) * px / fps,
+        OutputFormat::Gif => w as f64 * h as f64 * 0.5,
+        OutputFormat::Wav | OutputFormat::Aiff => om.audio_sample_rate as f64 * 4.0 / fps,
+        _ => w as f64 * h as f64 * 3.0,
+    }
+}
+
 /// Storage hook (Render Settings ▸ Use Storage Overflow): whether `bytes` more fit on the volume
 /// holding `path`. The desktop app has no quota by default; tests and hosts with quotas supply
 /// one.

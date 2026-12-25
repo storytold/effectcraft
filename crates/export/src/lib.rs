@@ -568,7 +568,7 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     use craft_gif::write::{AnimationWriter, Disposal, Options, PreparedFrame};
 
     validate_gif_dimensions(w, h)?;
-    let path = job.place(job.path, 1);
+    let path = job.place_stream(w, h, st.total, job.settings.rate(comp).as_f64(), false);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(pipeline::Stage::EncodeWrite, || job.create(&path))?;
     let t = Instant::now();
