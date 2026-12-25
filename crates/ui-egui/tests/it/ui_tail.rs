@@ -886,6 +886,27 @@ fn timeline_3d_position_with_default_columns_stays_before_the_pick_whip() {
     assert!(values.iter().all(|field| field.max.x <= whip.min.x && field.max.x <= outline.max.x), "{values:?} must lie left of {whip:?}, inside {outline:?}");
 }
 
+/// A 3D Scale with the default columns keeps its constrain-proportions link and three fields
+/// left of the pick whip, even with room for a typing field.
+#[test]
+fn timeline_3d_scale_with_default_columns_stays_before_the_pick_whip() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let layer = &h.state().session.active_comp().unwrap().layers[0];
+    let (lid, scale) = (layer.id.0, layer.props.prop("transform/scale").unwrap().uid);
+    h.state_mut().session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": lid, "switch": "threeD", "value": true})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.scale", json!({})).unwrap();
+    h.run_steps(4);
+
+    let whip = rect(&h, &format!("timeline.prop.{scale}.propertyPickWhip"));
+    let outline = rect(&h, "timeline.header");
+    let link = rect(&h, &format!("timeline.prop.{scale}.link"));
+    let values = [0, 1, 2].map(|dimension| rect(&h, &format!("timeline.prop.{scale}.value.{dimension}")));
+    assert!(link.max.x <= whip.min.x, "link {link:?} must lie left of {whip:?}");
+    assert!(values.iter().all(|field| field.max.x <= whip.min.x && field.max.x <= outline.max.x), "{values:?} must lie left of {whip:?}, inside {outline:?}");
+}
+
 /// #2747, #3685: with the name column moved last, the Switches column hidden or moved last, the
 /// outline keeps room after it for the property values, which then sit inside the outline instead of
 /// under the time graph, clear of the Parent & Link column's property pick whip.

@@ -5339,7 +5339,7 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
     let shown = if base == prop.name { shown_name(prop) } else { tr(&base) };
     // The name ends 6 points before its value starts.
-    let name_end = prop_value_x(cw, indent) - PROPERTY_NAME_VALUE_GAP;
+    let name_end = prop_value_x(cw, indent, layer, prop) - PROPERTY_NAME_VALUE_GAP;
     let name_right = navigator.map_or(name_end, |rect| name_end.min(rect.min.x - PROPERTY_VALUE_GAP)).max(name_x);
     let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_right, r.max.y));
     let name_painter = lp.with_clip_rect(name_rect);
@@ -5401,9 +5401,13 @@ fn fit_prop_name(p: &egui::Painter, name: &str, mark: &str, width: f32) -> (Stri
 }
 
 /// Where the value of a property row indented by `indent` starts: right of the value column, and at least 120 points
-/// right of its name's start in a deeply nested row. The name ends before it.
-fn prop_value_x(cw: &Cols, indent: f32) -> f32 {
-    (cw.value_x + PROPERTY_VALUE_GAP).max(indent + PROPERTY_NAME_OFFSET + 120.0)
+/// right of its name's start in a deeply nested row. A vector with a Constrain Proportions / Link Channels button
+/// places that button just before the value column so its first number lines up with the other rows.
+/// The name ends before it.
+fn prop_value_x(cw: &Cols, indent: f32, layer: &Layer, prop: &Property) -> f32 {
+    let base = (cw.value_x + PROPERTY_VALUE_GAP).max(indent + PROPERTY_NAME_OFFSET + 120.0);
+    let has_link = matches!(prop.value, Value::Vec2(_) | Value::Vec3(_)) && vector_link(layer, prop).0;
+    if has_link { base - PROPERTY_VECTOR_LINK_W } else { base }
 }
 
 /// The value editors and the property pick whip.
@@ -5419,7 +5423,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
 
     let global = effectcraft_engine::render::styles::global_light_value(ectx, layer, *uid);
     let value = global.clone().unwrap_or_else(|| ectx.value(layer, prop));
-    let start_x = prop_value_x(cw, rc.indent);
+    let start_x = prop_value_x(cw, rc.indent, layer, prop);
     let mut vx = start_x;
     let whip = (vis.parent && !prop.static_only)
         .then(|| Rect::from_center_size(pos2(cw.parent + PROPERTY_WHIP_CENTER, cy), vec2(PROPERTY_WHIP_SIZE, PROPERTY_WHIP_SIZE)));
