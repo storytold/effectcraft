@@ -251,6 +251,15 @@ pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: It
     !media.is_empty() && key(signature(after, comp, layer), Era::Current) == saved
 }
 
+/// Imported Amounts beyond ±100 now render a longer zoom. Animation can cross
+/// that limit between keys, so an old analysis cannot safely cover it either.
+fn changed_radial_blur(g: &PropGroup) -> bool {
+    g.enabled
+        && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.blur.ccradial")
+        && !g.prop("type").is_some_and(|p| p.keys.is_empty() && p.expr.is_none() && matches!(p.value, Value::Enum(3 | 4)))
+        && g.prop("amount").is_some_and(|p| !p.keys.is_empty() || p.expr.is_some() || matches!(p.value, Value::Scalar(v) if v.abs() > 100.0))
+}
+
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
 /// no value can end its field early.
 struct Text(String);
@@ -868,6 +877,9 @@ impl Text {
         self.str("group", match_id);
         self.str("name", name);
         self.group_kind(kind);
+        if changed_radial_blur(g) {
+            self.word("extendedRadialZoom");
+        }
         self.field("enabled", enabled);
         for c in children {
             match c {
