@@ -19,7 +19,7 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
-use effectcraft_raster::flow::Flow;
+use effectcraft_raster::flow::{Flow, block_flow_reach, block_flow_window};
 
 use crate::util::{fit_layer, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
@@ -656,45 +656,39 @@ fn smooth_flow(flow: &mut Flow, pm: &PixelMotion) {
 
 /// The motion field from frame `a` to frame `b` (or from the warp layer's frames).
 pub fn timewarp_flow(a: &Image, b: &Image, pm: &PixelMotion) -> Flow {
-    timewarp_flow_search(a, b, pm, timewarp_search(a.width, a.height))
+    timewarp_flow_search(a, b, pm, |a, b| match timewarp_reach(a.width, a.height) {
+        Some(reach) => block_flow_reach(a, b, pm.tile, pm.window, reach),
+        None => block_flow_window(a, b, pm.tile, pm.window, 4),
+    })
 }
 
-/// Timewarp's coarse search radius, in proportion to the frame's short side. The radius is
-/// applied at the pyramid's top level only, so a pyramid of `n` levels reaches
-/// `radius · 2^(n − 1)`. With the default Block Size and Vector Detail the pyramid has its four
-/// levels once the short side is about 288 px or more, so on a frame 640×360 or larger this
-/// searches about 128 px between adjacent source frames, where it used to search 32 (a flat
-/// radius of 4). Fast footage moves further than 32 px in a frame, and past the reach the
-/// vectors are not merely short but wrong — they collapse to a fraction of the true
-/// displacement, and the in-between frame comes out worse than a plain frame mix (#3453).
-///
-/// Measured on a 160-px textured square crossing a textured background at 640×360: the vector
-/// read at the square's centre was 15 px whatever the true displacement was above the reach,
-/// and now tracks it to within a few per cent out to 96 px. A radius of 32 or 64 finds nothing
-/// further for 3.5× and 13× the search work.
+/// How far Timewarp looks for motion between adjacent source frames, in pixels: 4/11 of the
+/// frame's short side, and at most 128. Every Block Size and Vector Detail gets this reach
+/// ([`block_flow_reach`]). Past the reach the vectors are not merely short but wrong — they
+/// collapse to a fraction of the true displacement, and the in-between frame comes out worse than
+/// a plain frame mix (#3453).
 ///
 /// It is proportional rather than flat because the reach has to stay small against the frame:
-/// at a flat 16 a 96×64 frame would search two thirds of its own width and match the wrong
-/// region, which is what the old flat 4 was protecting. The short side sets it because the
-/// pyramid's depth follows the short side too: a thin strip (1920×64, 96×800) gets no deeper
-/// pyramid from its long side, so a radius taken from the long side would search most of the
-/// strip's width. Frames small on their short side keep the old radius of 4; the reach of a
-/// mid-size frame grows with it (320×240 has radius 10 and three levels, about 40 px, where it
-/// had 16).
+/// at a flat 64 a 96×64 frame would search two thirds of its own width and match the wrong
+/// region. The short side sets it, so a thin strip does not search most of its width. From a short
+/// side of 352 px on it is flat: looking further costs more search work than it finds.
 ///
-/// Two costs, both real. One field takes 2.5× as long at 1080p (9.5 ms → 23.6 ms) and 1.2× at
-/// 640×360, since [`effectcraft_raster::flow`] only trims the radius once the frame is far
-/// larger than the search. And a wider search is slightly worse at displacements of a few
-/// pixels, where it has more room to mismatch: on the scene above, the mid-frame error against
-/// ground truth rose from 0.0062 to 0.0119 at 3 px and 0.0104 to 0.0147 at 6 px. That is the
-/// price of a vector that is right rather than wrong once the motion is fast.
-fn timewarp_search(w: u32, h: u32) -> i32 {
-    (w.min(h) / 22).clamp(4, 16) as i32
+/// `None` below a short side of 88 px, where it would be under the 32 px a coarse radius of 4
+/// reaches on a full pyramid. A frame that small holds few blocks, so it keeps that radius, on the
+/// pyramid its tile and window leave it.
+///
+/// A wider search is slightly worse at displacements of a few pixels, where it has more room to
+/// mismatch. That is the price of a vector that is right rather than wrong once the motion is
+/// fast.
+fn timewarp_reach(w: u32, h: u32) -> Option<u32> {
+    let short = w.min(h);
+    (short >= 88).then(|| short.min(352) * 4 / 11)
 }
 
-/// [`timewarp_flow`] with an explicit coarse search radius: Pixel Motion Blur must find fast
-/// full-frame displacements, further than Timewarp's frame-to-frame reach (#535).
-fn timewarp_flow_search(a: &Image, b: &Image, pm: &PixelMotion, radius: i32) -> Flow {
+/// [`timewarp_flow`] with the block matcher to run on the two prepared grey frames: Pixel Motion
+/// Blur must find fast full-frame displacements, further than Timewarp's frame-to-frame reach
+/// (#535).
+fn timewarp_flow_search(a: &Image, b: &Image, pm: &PixelMotion, find: impl FnOnce(&Image, &Image) -> Flow) -> Flow {
     let ga = motion_grey(&crop_edges(a, pm.crops), pm.weights, 1.0);
     let gain = if pm.correct_luminance {
         let (ma, mb) = (mean_grey(&ga), mean_grey(&motion_grey(b, pm.weights, 1.0)));
@@ -703,7 +697,7 @@ fn timewarp_flow_search(a: &Image, b: &Image, pm: &PixelMotion, radius: i32) -> 
         1.0
     };
     let gb = motion_grey(&crop_edges(b, pm.crops), pm.weights, gain);
-    let mut flow = effectcraft_raster::flow::block_flow_window(&ga, &gb, pm.tile, pm.window, radius);
+    let mut flow = find(&ga, &gb);
     smooth_flow(&mut flow, pm);
     flow
 }
@@ -1119,7 +1113,8 @@ pub fn pmb_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
                 Some(p) => p,
                 None => {
                     let reach = (fr.grid.img.width.max(fr.grid.img.height) / 4).clamp(8, 64);
-                    flows.push(FlowEntry { key: f0 as i64, flow: timewarp_flow_search(&fr.imgs[i0], &fr.imgs[i1], &pm, reach as i32) });
+                    let flow = timewarp_flow_search(&fr.imgs[i0], &fr.imgs[i1], &pm, |a, b| block_flow_window(a, b, pm.tile, pm.window, reach as i32));
+                    flows.push(FlowEntry { key: f0 as i64, flow });
                     flows.len() - 1
                 }
             };
@@ -1668,16 +1663,12 @@ mod tests {
         }
     }
 
-    /// Timewarp's Pixel Motion searched only about 32 px between adjacent source frames, so
-    /// faster footage got vectors that were not merely short but wrong (they collapsed to a
-    /// fraction of the true displacement), and the in-between frame came out worse than a plain
-    /// frame mix (#3453).
-    #[test]
-    fn timewarp_finds_motion_faster_than_32_px_a_frame() {
-        // Timewarp's defaults: Vector Detail 20 (a vector per 18 px), Block Size 8, smoothing on.
-        let pm = PixelMotion {
-            tile: 18,
-            window: 8,
+    /// Timewarp's defaults (Vector Detail 20 is a vector per 18 px, Block Size 8, smoothing on)
+    /// but for the vector spacing and the matching block.
+    fn tuning(tile: u32, window: u32) -> PixelMotion {
+        PixelMotion {
+            tile,
+            window,
             global_smoothness: 0.5,
             local_smoothness: 0.5,
             iterations: 20,
@@ -1687,7 +1678,16 @@ mod tests {
             error_threshold: 0.1,
             weights: [0.3, 0.59, 0.11],
             crops: [0; 4],
-        };
+        }
+    }
+
+    /// Timewarp's Pixel Motion searched only about 32 px between adjacent source frames, so
+    /// faster footage got vectors that were not merely short but wrong (they collapsed to a
+    /// fraction of the true displacement), and the in-between frame came out worse than a plain
+    /// frame mix (#3453).
+    #[test]
+    fn timewarp_finds_motion_faster_than_32_px_a_frame() {
+        let pm = tuning(18, 8);
         // 8 to 32 px passed before the fix and must keep passing; 48 and up were the bug, and
         // came back as 13-19 px whatever the real displacement was.
         for dx in [8.0, 24.0, 32.0, 48.0, 64.0, 96.0] {
@@ -1700,19 +1700,34 @@ mod tests {
         }
     }
 
-    /// The reach has to stay small against the frame: a radius wide enough for HD would search
-    /// two thirds of a 96-px frame and match the wrong region, which is what the old flat 4 was
-    /// protecting. The pyramid's depth follows the short side, so the radius does too: thin
-    /// strips get the small radius whatever their long side (#3453).
+    /// The reach is the frame's, not the block's: a large Block Size, a low Vector Detail and a
+    /// wide, short frame all find motion that a small block finds on a tall one. (The last frame
+    /// is too short for a full pyramid.)
     #[test]
-    fn the_timewarp_search_radius_scales_with_the_frame() {
-        assert_eq!(timewarp_search(96, 64), 4);
-        assert_eq!(timewarp_search(96, 800), 4);
-        assert_eq!(timewarp_search(1920, 64), 4);
-        assert_eq!(timewarp_search(320, 240), 10);
-        assert_eq!(timewarp_search(640, 360), 16);
-        assert_eq!(timewarp_search(1920, 1080), 16);
-        assert_eq!(timewarp_search(7680, 4320), 16);
+    fn timewarp_reaches_as_far_with_any_block_size_vector_detail_and_frame_shape() {
+        for (w, h, tile, window, dx) in [(640, 360, 18, 64, 96.0), (640, 360, 32, 8, 96.0), (1280, 280, 18, 8, 96.0), (640, 100, 18, 8, 32.0)] {
+            // The vectors as found: smoothing mixes a coarse grid's few vectors on the square
+            // with the still background's.
+            let pm = PixelMotion { global_smoothness: 0.0, local_smoothness: 0.0, ..tuning(tile, window) };
+            let square = h.min(200) * 4 / 5;
+            let (a, b) = (moving_square(w, h, square, 0.0), moving_square(w, h, square, dx));
+            let m = timewarp_flow(&a, &b, &pm).at(f64::from(w) / 2.0, f64::from(h) / 2.0);
+            assert!((m[0] - dx as f32).abs() <= 1.0 && m[1].abs() <= 1.0, "{w}x{h}, tile {tile}, window {window}: found {m:?}");
+        }
+    }
+
+    /// The reach has to stay small against the frame: one wide enough for HD would search two
+    /// thirds of a 96-px frame and match the wrong region. It follows the short side, so thin
+    /// strips get a small reach whatever their long side (#3453).
+    #[test]
+    fn the_timewarp_reach_scales_with_the_frame() {
+        assert_eq!(timewarp_reach(96, 64), None);
+        assert_eq!(timewarp_reach(1920, 64), None);
+        assert_eq!(timewarp_reach(96, 800), Some(34));
+        assert_eq!(timewarp_reach(320, 240), Some(87));
+        assert_eq!(timewarp_reach(640, 360), Some(128));
+        assert_eq!(timewarp_reach(1920, 1080), Some(128));
+        assert_eq!(timewarp_reach(7680, 4320), Some(128));
     }
 
     /// A textured square of `square` px displaced by `dx`, over a static textured background.

@@ -157,17 +157,20 @@ const MAX_RADIUS: i32 = 1024;
 /// many cores). A finer vector grid than this allows is made coarser, by doubling the tile.
 const MAX_SEARCH_WORK: f64 = 4.4e12;
 
-/// The pixel comparisons [`block_flow_window`] makes for tiles of `bs`: every tile, at every
-/// pyramid level, tries its candidate vectors with a `window`-sized block, then refines.
-/// The pyramid depth follows the requested tile `fine`, not the coarsened one, so a coarser vector
-/// grid keeps the full search range.
-fn search_work(w: usize, h: usize, bs: usize, fine: usize, win: i64, radius: i64) -> f64 {
-    let tiles = (w.div_ceil(bs).max(1) as f64) * (h.div_ceil(bs).max(1) as f64);
-    let reach = (fine as i64).max(win) as usize * 2;
-    let (mut lw, mut lh, mut top) = (w, h, 0u32);
-    while top < 3 && lw / 2 >= reach && lh / 2 >= reach {
-        (lw, lh, top) = (lw / 2, lh / 2, top + 1);
+/// The coarsest level of the pyramid of a `w × h` frame (0 = full resolution alone): each level
+/// halves the one below while both its sides still hold two blocks of `block` px, up to level 3.
+fn pyramid_top(w: usize, h: usize, block: usize) -> usize {
+    let mut top = 0;
+    while top < 3 && w.min(h) >> (top + 1) >= block * 2 {
+        top += 1;
     }
+    top
+}
+
+/// The pixel comparisons [`search`] makes for tiles of `bs`: every tile, at every pyramid level
+/// up to `top`, tries its candidate vectors with a `window`-sized block, then refines.
+fn search_work(w: usize, h: usize, bs: usize, top: usize, win: i64, radius: i64) -> f64 {
+    let tiles = (w.div_ceil(bs).max(1) as f64) * (h.div_ceil(bs).max(1) as f64);
     let mut per_tile = 5.0 * (win * win) as f64;
     for level in 0..=top {
         let lbs = (win >> level).max(4) as f64;
@@ -179,12 +182,13 @@ fn search_work(w: usize, h: usize, bs: usize, fine: usize, win: i64, radius: i64
 
 /// The tile size and radius to search with: `tile`, doubled (while it still fits the frame) and
 /// then, if that is not enough, the radius halved, until the search is within [`MAX_SEARCH_WORK`].
-fn planned(w: usize, h: usize, tile: usize, win: i64, radius: i64) -> (usize, i64) {
+/// The pyramid keeps its `top` level, so a coarser vector grid keeps the full search range.
+fn planned(w: usize, h: usize, tile: usize, top: usize, win: i64, radius: i64) -> (usize, i64) {
     let (mut bs, mut r) = (tile, radius);
-    while bs * 2 <= w.min(h) && search_work(w, h, bs, tile, win, r) > MAX_SEARCH_WORK {
+    while bs * 2 <= w.min(h) && search_work(w, h, bs, top, win, r) > MAX_SEARCH_WORK {
         bs *= 2;
     }
-    while r > 1 && search_work(w, h, bs, tile, win, r) > MAX_SEARCH_WORK {
+    while r > 1 && search_work(w, h, bs, top, win, r) > MAX_SEARCH_WORK {
         r /= 2;
     }
     (bs, r)
@@ -194,11 +198,36 @@ fn planned(w: usize, h: usize, tile: usize, win: i64, radius: i64) -> (usize, i6
 /// `tile × tile` tile, each matched with the `window × window` block centred on its tile
 /// (Timewarp's Vector Detail and Block Size).
 pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i32) -> Flow {
-    // The matching cost per vector grows with the window's area; 512 is far above any block size the effects offer.
-    let win = i64::from(window.clamp(4, 512));
+    let block = tile.max(2).max(matching_window(window)) as usize;
+    search(a, b, tile, window, pyramid_top(a.width as usize, a.height as usize, block), radius)
+}
+
+/// [`block_flow_window`] told how far to look, in full-resolution pixels, instead of a coarse
+/// radius: motion up to about `reach` is found whatever the tile and window are.
+///
+/// The pyramid is as deep as a window of at most 8 px allows, and the coarse radius follows from
+/// its depth. A larger window needs no shallower pyramid, because it shrinks with the levels: it
+/// covers the same share of the frame at each of them. A wide radius on a shallow pyramid would
+/// reach as far, for many times the work. What the coarsest level blurs (detail finer than 8 px
+/// at level 3) cannot guide the search there.
+pub fn block_flow_reach(a: &Image, b: &Image, tile: u32, window: u32, reach: u32) -> Flow {
+    let top = pyramid_top(a.width as usize, a.height as usize, matching_window(window).min(8) as usize);
+    let radius = (reach >> top).clamp(1, MAX_RADIUS as u32);
+    search(a, b, tile, window, top, radius as i32)
+}
+
+/// The matching window searched with. The cost per vector grows with the window's area; 512 is
+/// far above any block size the effects offer.
+fn matching_window(window: u32) -> u32 {
+    window.clamp(4, 512)
+}
+
+/// The block matcher: a pyramid up to level `top`, searched within `radius` px at that level.
+fn search(a: &Image, b: &Image, tile: u32, window: u32, top: usize, radius: i32) -> Flow {
+    let win = i64::from(matching_window(window));
     let radius = radius.min(MAX_RADIUS);
     let fine = tile.max(2) as usize;
-    let (bs, radius) = planned(a.width as usize, a.height as usize, fine, win, i64::from(radius));
+    let (bs, radius) = planned(a.width as usize, a.height as usize, fine, top, win, i64::from(radius));
     let coarse = bs != fine;
     // Window origin relative to the tile origin.
     let wo = bs as i64 / 2 - win / 2;
@@ -214,15 +243,14 @@ pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i
     if a.width != b.width || a.height != b.height || w < bs || h < bs || (w as i64) < win || (h as i64) < win {
         return flow;
     }
-    // Pyramids (level 0 = full resolution); stop while blocks still fit.
+    // Pyramids (level 0 = full resolution).
     let mut pa = vec![Plane::luma(a)];
     let mut pb = vec![Plane::luma(b)];
-    while pa.len() < 4 && pa.last().is_some_and(|p| p.w / 2 >= (fine as i64).max(win) as usize * 2 && p.h / 2 >= (fine as i64).max(win) as usize * 2) {
+    for _ in 0..top {
         let (na, nb) = (pa.last().map(Plane::half), pb.last().map(Plane::half));
         pa.extend(na);
         pb.extend(nb);
     }
-    let top = pa.len() - 1;
     // Integer vectors at the current level, per full-resolution tile.
     let mut cur: Vec<[i64; 2]> = vec![[0, 0]; cols * rows];
     for level in (0..=top).rev() {
@@ -385,14 +413,15 @@ mod tests {
     #[test]
     fn a_fine_vector_grid_with_a_huge_window_is_made_coarser() {
         // 8K frame, a vector per 2 px, a 512-px window and a 1024-px search: far past the budget.
-        let (t, r) = super::planned(7680, 4320, 2, 512, 1024);
-        assert!(t > 2 && t <= 4320 && super::search_work(7680, 4320, t, 2, 512, r) <= super::MAX_SEARCH_WORK, "{t} {r}");
-        // The tile stays inside the frame, and the pyramid (search range) follows the requested tile.
-        let (t, _) = super::planned(7680, 4320, 2, 512, 710);
+        let top = super::pyramid_top(7680, 4320, 512);
+        let (t, r) = super::planned(7680, 4320, 2, top, 512, 1024);
+        assert!(t > 2 && t <= 4320 && super::search_work(7680, 4320, t, top, 512, r) <= super::MAX_SEARCH_WORK, "{t} {r}");
+        // The tile stays inside the frame.
+        let (t, _) = super::planned(7680, 4320, 2, top, 512, 710);
         assert!(t <= 4320);
         // Pixel Motion Blur's finest grid with its largest search keeps its grid on a 1080p frame.
-        assert_eq!(super::planned(1920, 1080, 2, 16, 64), (2, 64));
-        assert_eq!(super::planned(1920, 1080, 8, 64, 4), (8, 4));
+        assert_eq!(super::planned(1920, 1080, 2, super::pyramid_top(1920, 1080, 16), 16, 64), (2, 64));
+        assert_eq!(super::planned(1920, 1080, 8, super::pyramid_top(1920, 1080, 64), 64, 4), (8, 4));
     }
 
     #[test]
