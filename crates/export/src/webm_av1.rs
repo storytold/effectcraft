@@ -1,6 +1,6 @@
 //! WebM with AV1 video (`V_AV1`, CodecPrivate = the `av1C` record, per the AV1-in-Matroska
-//! codec mapping) and Opus audio. Frames are rendered in parallel batches and encoded in GOP order
-//! (AV1 inter frames reference the previous frame); each batch becomes one Cluster whose
+//! codec mapping) and Opus audio. Frames render in batches limited by thread count and memory, and are encoded in GOP order
+//! (AV1 inter frames reference the previous frame); each group of frames becomes one Cluster whose
 //! SimpleBlocks carry the key-frame flag only on AV1 key frames (the Cues-less layout of the
 //! VP9 writer: players seek by scanning clusters).
 
@@ -13,7 +13,7 @@ use effectcraft_time::Tick;
 use crate::encode::{VideoEncoder, encode_gop_frame};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
-use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
+use crate::{Cx, Report, Result, State, io, wants_audio};
 
 struct Block {
     ms: i64,
@@ -65,7 +65,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let mut audio_until =
         |until: Tick, blocks: &mut Vec<Block>, finish: bool| audio.until(job, until, finish, |ms, data| blocks.push(Block { ms, track: 2, key: true, data }));
 
-    let batch = batch_size();
+    let window = crate::admission::admit(job, comp, st.total);
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
             let c = cluster(blocks);
@@ -84,10 +84,10 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // Parallel GOPs render their own frames; a single stream renders one batch ahead.
     let parallel = gops.parallel();
     let mut i = 0;
-    let mut end = batch.min(total);
+    let mut end = window.movie_end(0, total);
     let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await };
     while i < total {
-        let next_end = end.saturating_add(batch).min(total);
+        let next_end = window.movie_end(end, total);
         if parallel {
             let packets = gops.batch(job, comp, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
             for (k, ps) in (i..end).zip(packets) {
@@ -112,9 +112,11 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             encoded?;
             pixels = next;
         }
-        let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-        job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
-        job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
+        if window.ends_group(end, total) {
+            let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
+            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
+            job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
+        }
         if !parallel {
             st.advance(end - i)?;
         }

@@ -36,6 +36,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::render_queue::PlannedOutput;
 use effectcraft_project::render_queue::{RenderQueueItem, log_path, numbered_template, sequence_frame, sequence_parts, sequence_path};
 use effectcraft_project::{Footage, ItemKind};
 use serde_json::{Value, json};
@@ -964,14 +965,14 @@ impl Session {
 
     /// Reject protected outputs and ranges that cannot be checked completely. Ordinary-file
     /// replacement consent is left to the exporter, independently of this source guard.
-    pub(crate) fn check_outputs(&self, items: &[Vec<(RenderQueueItem, String)>]) -> Vec<Refused> {
+    pub(crate) fn check_outputs(&self, items: &[Vec<PlannedOutput>]) -> Vec<Refused> {
         if cfg!(target_arch = "wasm32") {
             return Vec::new();
         }
         let protected = self.protected_files();
         let mut seen = HashSet::new();
         let mut refused = Vec::new();
-        for (item, path) in items.iter().flatten() {
+        for PlannedOutput { item, path, .. } in items.iter().flatten() {
             if seen.contains(&item.id) {
                 continue;
             }
@@ -991,12 +992,12 @@ impl Session {
     }
 
     /// What the job writes more than once. An item in `refused` writes nothing, so it takes no part.
-    pub(crate) fn duplicate_outputs(&self, items: &[Vec<(RenderQueueItem, String)>], refused: &[Refused]) -> Result<Vec<DuplicateOutput>, String> {
+    pub(crate) fn duplicate_outputs(&self, items: &[Vec<PlannedOutput>], refused: &[Refused]) -> Result<Vec<DuplicateOutput>, String> {
         let skip: HashSet<u64> = refused.iter().map(|r| r.item).collect();
         let mut writes = Writes::default();
         let mut duplicates = Vec::new();
         let mut positions = HashMap::new();
-        for (m, path) in items.iter().flatten().filter(|(m, _)| !skip.contains(&m.id)) {
+        for PlannedOutput { item: m, path, .. } in items.iter().flatten().filter(|o| !skip.contains(&o.item.id)) {
             let paths = self.write_paths(m, path)?;
             // Alternative destinations of one output cannot collide with themselves.
             for path in &paths {
@@ -1122,7 +1123,7 @@ impl Session {
             item.output.output = if n == 0 { template.clone() } else { numbered_template(&template, n) };
             let Ok(outputs) = self.outputs_of(item, None) else { break };
             let mut in_the_way = false;
-            for (module, path) in &outputs {
+            for PlannedOutput { item: module, path, .. } in &outputs {
                 let Ok(paths) = self.write_paths(module, path) else {
                     item.output.output = template;
                     return;
@@ -1151,7 +1152,7 @@ impl Session {
     fn queue_writes(&self) -> Result<Writes, String> {
         let mut writes = Writes::default();
         for outputs in self.project.render_queue.iter().filter_map(|it| self.outputs_of(it, None).ok()) {
-            for (m, path) in &outputs {
+            for PlannedOutput { item: m, path, .. } in &outputs {
                 for path in self.write_paths(m, path)? {
                     writes.push(self.write_of(m, &path))?;
                 }
@@ -1194,7 +1195,7 @@ mod tests {
         for id in 1..=256 {
             item.id = id;
             queue.push(item.clone());
-            outputs.push((item.clone(), "/shared.mp4".into()));
+            outputs.push(PlannedOutput { item: item.clone(), path: "/shared.mp4".into(), module: 0, segment: 0 });
         }
         queue.remove(1);
         queue.last_mut().unwrap().id = 1;

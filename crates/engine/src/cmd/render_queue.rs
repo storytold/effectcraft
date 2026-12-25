@@ -873,11 +873,45 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         it.render_time = None;
         it.last_output = None;
         it.last_timing = None;
+        it.last_outputs.clear();
         let id = it.id;
         proj.render_queue.insert(i + 1, it);
         Ok(id)
     })?;
     Ok(json!({"item": id, "index": i + 2}))
+}
+
+fn preflight(s: &mut Session, p: &Value) -> Result<Value> {
+    not_rendering(s).map_err(EngineError::Other)?;
+    // A finished but unpolled worker can still have queue and post-render edits.
+    // Leave those to the normal polling path, never apply edits from a dry run.
+    if s.render_job.is_some() {
+        return Err(EngineError::Other("Read renderQueue.progress to finish the previous render before checking the queue".into()));
+    }
+    let allow_missing = match p.get("allowMissing") {
+        // `null` is unset, as for `renderQueue.render` over MCP: the strict check.
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(allow)) => *allow,
+        Some(_) => return Err(bad("renderQueue.preflight", "allowMissing must be a boolean")),
+    };
+    let exporter = s.exporter.as_ref().ok_or_else(|| EngineError::Other("export is not available in this build".into()))?;
+    let plan = s.render_plan(&exporter.formats(), allow_missing).map_err(EngineError::Other)?;
+    let outputs: Vec<_> = plan
+        .items
+        .iter()
+        .flatten()
+        .map(|o| {
+            let comp = s.project.comp(o.item.comp);
+            let sequence = o.item.output.format.is_sequence();
+            json!({
+                "item": o.item.id, "module": o.module, "segment": o.segment, "path": o.path,
+                "sequence": sequence, "frames": comp.map(|c| o.item.settings.frame_count(c)),
+                "firstFrame": comp.filter(|_| sequence).map(|c| o.item.settings.first_frame(c)),
+            })
+        })
+        .collect();
+    let problems: Vec<_> = plan.problems.iter().map(|(id, status)| json!({"item": id, "status": status, "statusLabel": status.label()})).collect();
+    Ok(json!({"ready": !outputs.is_empty() && problems.is_empty(), "allowMissing": allow_missing, "outputs": outputs, "problems": problems}))
 }
 
 fn render(s: &mut Session, p: &Value) -> Result<Value> {
@@ -899,19 +933,29 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let queued: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     let ids = s.start_render_with(wait, allow_missing).map_err(EngineError::Other)?;
-    // Source refusals fail before the exporter starts. Report them just like encoding
-    // failures, so CLI/MCP callers do not mistake a partly refused queue for full success.
+    // Report every preflight refusal, including an unresolved output in a
+    // partly runnable queue. Otherwise clients can mistake it for full success.
     let items: Vec<Value> = s
         .project
         .render_queue
         .iter()
         .enumerate()
-        .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_))))
+        .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_) | RenderStatus::NeedsOutput)))
         .map(|(k, i)| item_json(s, i, k))
         .collect();
     let mut reply = json!({"rendering": s.is_rendering()});
     reply["items"] = Value::Array(items);
     Ok(reply)
+}
+
+fn pause_enabled(s: &Session, pause: bool) -> std::result::Result<(), String> {
+    s.render_job.as_ref().ok_or("not rendering")?.can_pause(pause)
+}
+
+fn request_pause(s: &Session, pause: bool) -> Result<Value> {
+    let job = s.render_job.as_ref().ok_or_else(|| EngineError::Other("not rendering".into()))?;
+    job.request_pause(pause).map_err(EngineError::Other)?;
+    Ok(json!({"pauseRequested":pause}))
 }
 
 fn stop(s: &mut Session, _: &Value) -> Result<Value> {
@@ -939,8 +983,24 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 fn progress(s: &mut Session, _: &Value) -> Result<Value> {
     poll_render_query(s);
     if let Some(p) = s.render_progress().filter(|p| !p.finished) {
+        let stage = if s.render_job.as_ref().is_some_and(|job| job.shared.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+            "Stopping"
+        } else if p.paused {
+            "Paused"
+        } else if p.pause_requested {
+            "Pausing"
+        } else if p.total > 0 && p.done >= p.total {
+            "FramesComplete"
+        } else if p.total == 0 {
+            "Starting"
+        } else {
+            "Rendering"
+        };
         return Ok(json!({
             "rendering": true,
+            "stage": stage,
+            "module": p.module,
+            "segment": p.segment,
             "item": p.current,
             "compName": p.comp_name,
             "output": p.output,
@@ -1067,7 +1127,8 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut item = RenderQueueItem::new(0, cid);
     item.output = OutputModule::for_format(format);
     item.output.output = path.clone();
-    if let Some(refusal) = s.check_outputs(&[vec![(item.clone(), path.clone())]]).first() {
+    let preview = crate::render_queue::PlannedOutput { item: item.clone(), path: path.clone(), module: 1, segment: 1 };
+    if let Some(refusal) = s.check_outputs(&[vec![preview]]).first() {
         return Err(EngineError::Other(refusal.reason.clone()));
     }
     let job = crate::ExportJob {
@@ -1363,7 +1424,10 @@ pub fn specs() -> Vec<CommandSpec> {
             has_queued,
             render
         ),
+        cmd!("renderQueue.pause", "Pause Rendering", [], None, "{}", |s| pause_enabled(s, true), |s, _| request_pause(s, true)),
+        cmd!("renderQueue.resume", "Resume Rendering", [], None, "{}", |s| pause_enabled(s, false), |s, _| request_pause(s, false)),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),
+        query!("renderQueue.preflight", "Check Render Queue", "{allowMissing?: bool (default false)}", preflight),
         query!("renderQueue.list", "Render Queue Items", "{}", list),
         query!("renderQueue.progress", "Render Queue Progress", "{}", progress),
         query!("renderQueue.templates", "Render Templates", "{}", templates),
