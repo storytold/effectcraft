@@ -812,6 +812,27 @@ fn layer_markers_lock_and_delete() {
 }
 
 #[test]
+fn show_and_unlock_all_share_unchanged_layers_with_undo() {
+    let mut s = comp_640x360();
+    let unchanged = LayerId(solid(&mut s, "#ff0000"));
+    let changed = solid(&mut s, "#00ff00");
+    s.execute("layer.setSwitch", json!({"layers": [changed], "switch": "video", "value": false})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [changed], "switch": "locked", "value": true})).unwrap();
+    let before = s.active_comp_arc().unwrap();
+    for command in ["layer.showAllVideo", "layer.unlockAll"] {
+        s.execute(command, json!({})).unwrap();
+        assert!(std::ptr::eq(before.layer(unchanged).unwrap(), s.active_comp().unwrap().layer(unchanged).unwrap()));
+        s.execute(command, json!({})).unwrap();
+    }
+    assert!(layer(&s, changed).switches.video);
+    assert!(!layer(&s, changed).switches.locked);
+    assert!(s.undo());
+    assert!(layer(&s, changed).switches.locked);
+    assert!(s.undo());
+    assert!(!layer(&s, changed).switches.video);
+}
+
+#[test]
 fn track_matte_menu() {
     let mut s = comp_640x360();
     let below = solid(&mut s, "#ff0000");
@@ -820,6 +841,8 @@ fn track_matte_menu() {
     s.execute("layer.trackMatte", json!({"op": "luma"})).unwrap();
     let m = layer(&s, below).track_matte.unwrap();
     assert_eq!((m.layer.0, m.kind), (top, MatteKind::Luma));
+    assert!(!layer(&s, top).switches.video);
+    s.execute("layer.showAllVideo", json!({})).unwrap();
     assert!(!layer(&s, top).switches.video);
     s.execute("layer.trackMatte", json!({"op": "none"})).unwrap();
     assert!(layer(&s, below).track_matte.is_none());
