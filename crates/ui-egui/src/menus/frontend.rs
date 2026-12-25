@@ -613,7 +613,6 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "timeline.revealProps" => {
             use std::collections::{BTreeMap, BTreeSet};
 
-            let modified = p.get("kind").and_then(Value::as_str) == Some("modified");
             let mut by_layer = BTreeMap::<u64, BTreeSet<u64>>::new();
             let mut found = vec![];
             for entry in p.get("props").and_then(Value::as_array).into_iter().flatten() {
@@ -634,22 +633,16 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             }
             let comp = app.session.active_comp_arc();
             let tl = &mut app.ui.timeline;
-            let mut shape_contents = false;
             for (id, picked) in by_layer {
                 let Some(layer) = comp.as_ref().and_then(|c| c.layer(effectcraft_engine::project::LayerId(id))) else { continue };
                 let previous = targets.contains(&id).then_some(&mut tl.reveal_props);
-                let groups = crate::panels::timeline::reveal_group_paths(layer, modified, &[], previous, |node| picked.contains(&node.uid()));
-                shape_contents |= layer.props.sub("contents").is_some_and(|g| groups.contains(&g.uid));
+                let groups = crate::panels::timeline::reveal_group_paths(layer, &[], previous, |node| picked.contains(&node.uid()));
                 tl.open_groups.extend(groups);
             }
             tl.reveal_props.extend(found.iter().copied());
             tl.apply_reveal(&hidden, vec![]);
             if !shown.is_empty() {
-                let mut kinds = vec!["props".into()];
-                if shape_contents {
-                    kinds.push("shapeContents".into());
-                }
-                tl.apply_reveal(&shown, kinds);
+                tl.apply_reveal(&shown, vec!["props".into()]);
             }
             json!({"revealed": found.len()})
         }
