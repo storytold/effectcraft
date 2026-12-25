@@ -640,7 +640,8 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             // The shader does the RGB channels and Alpha; HLS / YIQ inversions run on the CPU.
             let ch = match ctx.params.e("channel") {
                 c @ 0..=3 => c,
-                effectcraft_effects::INVERT_ALPHA => 4,
+                // After wipes the colour comes from the stack's input, on the CPU.
+                effectcraft_effects::INVERT_ALPHA if ctx.env.host.and_then(|h| h.original()).is_none() => 4,
                 _ => return None,
             };
             p.u[0] = [6, ch, 0, 0];

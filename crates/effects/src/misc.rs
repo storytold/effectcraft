@@ -466,12 +466,18 @@ fn invert_color(ch: u32, s: [f32; 3]) -> [f32; 3] {
 fn invert(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ch = ctx.params.e("channel");
     let blend = 1.0 - ctx.params.f("blend") as f32 / 100.0;
-    b.img.data.par_iter_mut().for_each(|px| {
+    // Premultiplied pixels a wipe cleared have no colour left to invert back in: take the input's.
+    let original = (ch == INVERT_ALPHA)
+        .then(|| ctx.env.host.and_then(|h| h.original()))
+        .flatten()
+        .map(|o| crate::util::fit_buffer(o, b.img.width, b.img.height, b.offset, b.scale));
+    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let a = px[3];
         if ch == INVERT_ALPHA {
             let na = 1.0 - a;
-            let k = if a > 0.0 { na / a } else { 0.0 };
-            let inv = [px[0] * k, px[1] * k, px[2] * k, na];
+            let c = original.as_ref().map_or(*px, |o| o.data[i]);
+            let k = if c[3] > 0.0 { na / c[3] } else { 0.0 };
+            let inv = [c[0] * k, c[1] * k, c[2] * k, na];
             for c in 0..4 {
                 px[c] += (inv[c] - px[c]) * blend;
             }

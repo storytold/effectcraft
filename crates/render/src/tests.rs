@@ -1870,6 +1870,36 @@ fn set_matte_self_source_and_masks_precede_effects() {
     }
 }
 
+/// Barn Doors: wipes clear the layer, Invert Alpha brings it back with its colour. A layer another
+/// effect moved keeps the plain result: its input no longer lines up.
+#[test]
+fn invert_alpha_after_wipes_brings_the_colour_back() {
+    let alpha = ("channel", Value::Enum(effectcraft_effects::INVERT_ALPHA));
+    let draw = |effects: &[(&str, Vec<(&str, Value)>)]| {
+        let (mut p, cid, comp) = setup();
+        let mut l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+        // The preset's own slider set comes first and renders nothing.
+        add_effect_200(&mut p, &mut l, "ec.control.slider", &[]);
+        for n in &mut l.props.sub_mut("effects").unwrap().children {
+            let effectcraft_project::Node::Group(g) = n else { continue };
+            g.kind = effectcraft_project::GroupKind::Effect { effect: "Pseudo/Wipe".into() };
+        }
+        for (id, vals) in effects {
+            add_effect_200(&mut p, &mut l, id, vals);
+        }
+        p.comp_mut(cid).unwrap().layers.push(l);
+        render_frame(&p, cid, Tick::ZERO, 1.0)
+    };
+    let wipe = |v: f64| ("ec.transition.linearwipe", vec![("completion", Value::Scalar(v))]);
+    let all = draw(&[wipe(100.0), ("ec.channel.invert", vec![alpha.clone()])]);
+    assert!(all.get(100, 50)[0] > 0.99 && all.get(100, 50)[3] > 0.99, "{:?}", all.get(100, 50));
+    let half = draw(&[wipe(50.0), ("ec.channel.invert", vec![alpha.clone()])]);
+    let (l, r) = (half.get(20, 50), half.get(180, 50));
+    assert!((l[3] - r[3]).abs() > 0.99 && (l[0] - r[0]).abs() > 0.99, "{l:?} {r:?}");
+    let moved = draw(&[("ec.distort.transform", vec![("position", Value::Vec2([500.0, 50.0]))]), wipe(100.0), ("ec.channel.invert", vec![alpha])]);
+    assert!(moved.get(100, 50)[0] < 0.01, "{:?}", moved.get(100, 50));
+}
+
 #[test]
 fn cc_composite_restores_stack_input_on_layers_and_adjustments() {
     for adjustment in [false, true] {
