@@ -109,6 +109,7 @@ fn roughen_edges() {
             ("complexity", n(3.0)),
         ],
     );
+    effect_case("ec.stylize.roughenedges", &[("edgeSharpness", n(0.25)), ("border", n(6.0))]);
     effect_case("ec.stylize.roughenedges", &[("edgeType", e(7)), ("border", n(0.0)), ("scale", n(60.0)), ("evolutionOptions/randomSeed", n(9.0))]);
 }
 

@@ -888,10 +888,49 @@ fn fxs_fbm(u: f32, v: f32, z: f32, seed: u32, octaves0: f32) -> f32 {
     return sum / max(norm, 1e-6);
 }
 
-// aux = the (blurred) alpha in .w. u[0] = (seed, cycle evolution, coloured);
-// f[0] = (offset x, offset y, scale · stretch x, scale · stretch y); f[1] = (frequency, evolution,
-// cycle, cycle weight); f[2] = (octaves, influence, influence multiplier, sharpness);
-// f[3] = (edge colour, sharpness multiplier)
+// The smooth edge before the fractal (stylize2::roughen_edges' `edge`).
+fn fxs_roughen_smooth(q: vec2<i32>) -> f32 {
+    let dims = vec2<i32>(textureDimensions(src));
+    if ((q.x < 0 && P.u[1].x == 0u) || (q.y < 0 && P.u[1].y == 0u) || (q.x >= dims.x && P.u[1].z == 0u) || (q.y >= dims.y && P.u[1].w == 0u)) {
+        return 0.0;
+    }
+    let p = clamp(q, vec2<i32>(0), dims - 1);
+    return textureLoad(aux, p, 0).w * data[u32(p.x)] * data[P.u[0].w + u32(p.y)];
+}
+
+// stylize2::roughen_edge: (alpha, how much of it is the picture).
+fn fxs_roughen_edge(kind: u32, d: f32, n: f32, a: f32) -> vec2<f32> {
+    let influence = P.f[2].y;
+    let sharp = P.f[2].w;
+    let past = d * d - 0.25;
+    if (kind == 2u) {
+        return vec2<f32>(a * clamp(0.5 + past * (2.4 + 6.2 * sharp), 0.0, 1.0));
+    }
+    if (kind == 4u || kind == 5u) {
+        let hole = (1.0 - d) * clamp((n - 1.3 * (1.0 - influence) - 0.575) / 0.28, 0.0, 1.0);
+        let v = a * clamp(1.0 - hole * vec2<f32>(0.6 + 2.55 * sharp, 1.4 + 6.2 * sharp), vec2<f32>(0.0), vec2<f32>(1.0));
+        return select(v, v.xx, kind == 4u);
+    }
+    if (kind == 6u || kind == 7u) {
+        let v = a * clamp((2.02 + 0.47 * sharp) * (1.0 - d + 0.0225 * (1.0 + 3.0 * influence * (n - 0.5))), 0.0, 1.0);
+        return vec2<f32>(select(a, v, kind == 6u), v);
+    }
+    let v = 0.25 + past * (1.2 + 5.1 * sharp);
+    return clamp(vec2<f32>(v, select(v, 1.2 * (v - 1.0), kind == 1u)), vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+fn fxs_roughen_noise(nx: f32, ny: f32, seed: u32) -> f32 {
+    let n = fxs_fbm(nx, ny, P.f[1].y, seed, P.f[2].x);
+    if (P.u[0].y == 0u) {
+        return n;
+    }
+    return n + (fxs_fbm(nx, ny, P.f[1].y - P.f[1].z, seed, P.f[2].x) - n) * P.f[1].w;
+}
+
+// aux = the blurred picture. u[0] = (seed, cycle evolution, edge type, buffer width);
+// u[1] = stylize2::roughen_open; data = stylize2::roughen_cover; f[0] = (offset x, offset y,
+// scale · stretch x, scale · stretch y); f[1] = (fractal strength, evolution, cycle, cycle weight);
+// f[2] = (octaves, influence, stylize2::roughen_push, sharpness); f[3] = (edge colour, what the octaves add up to)
 @compute @workgroup_size(16, 16)
 fn fxs_roughen(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
@@ -899,32 +938,36 @@ fn fxs_roughen(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let px = textureLoad(src, p, 0);
-    if (px.w <= 0.0) {
+    var d = fxs_roughen_smooth(p);
+    if (px.w <= 0.0 && d <= 0.0) {
         textureStore(out, p, px);
         return;
     }
-    let dv = textureLoad(aux, p, 0).w;
-    let fm = P.f[1].x;
-    let nx = (f32(p.x) + 0.5 - P.f[0].x) / P.f[0].z * fm;
-    let ny = (f32(p.y) + 0.5 - P.f[0].y) / P.f[0].w * fm;
+    let kind = P.u[0].z;
+    let nx = (f32(p.x) + 0.5 - P.f[0].x) / P.f[0].z;
+    let ny = (f32(p.y) + 0.5 - P.f[0].y) / P.f[0].w;
     let seed = P.u[0].x;
-    let evo = P.f[1].y;
-    let oct = P.f[2].x;
-    var n = fxs_fbm(nx, ny, evo, seed, oct);
-    if (P.u[0].y != 0u) {
-        n += (fxs_fbm(nx, ny, evo - P.f[1].z, seed, oct) - n) * P.f[1].w;
+    let n = fxs_roughen_noise(nx, ny, seed);
+    let deep = 0.5 + (n - 0.5) * P.f[3].w;
+    if (kind == 3u) {
+        let i = P.f[2].y;
+        let spikes = 0.32 * i * (0.45 - abs(2.0 * deep - 1.0)) + min(0.075 * (P.f[2].x - 1.0), 0.4) * i * i * i;
+        d += spikes * min(15.0 * d, 1.0);
+    } else if (kind != 4u && kind != 5u) {
+        let at = vec2<f32>(p) + (vec2<f32>(n, fxs_roughen_noise(nx, ny, seed ^ 0x2b7eu)) - 0.5) * P.f[2].z;
+        let i = vec2<i32>(floor(at));
+        let t = at - floor(at);
+        let top = fxs_roughen_smooth(i) * (1.0 - t.x) + fxs_roughen_smooth(i + vec2<i32>(1, 0)) * t.x;
+        let low = fxs_roughen_smooth(i + vec2<i32>(0, 1)) * (1.0 - t.x) + fxs_roughen_smooth(i + vec2<i32>(1, 1)) * t.x;
+        d = top * (1.0 - t.y) + low * t.y;
     }
-    let infl = P.f[2].y;
-    let s = dv - 0.5 + (n - 0.5) * infl * P.f[2].z * 0.5;
-    let m = clamp(s * P.f[2].w * P.f[3].w * 4.0 + 0.5, 0.0, 1.0);
-    let u = fxs_unpremul(px);
-    var c = u.xyz;
-    if (P.u[0].z != 0u) {
-        let band = 1.0 - fxs_smoothstep(0.5, 0.9, dv + (n - 0.5) * infl * 0.5);
-        c = c + (P.f[3].xyz - c) * band;
+    let v = fxs_roughen_edge(kind, d, select(n, deep, kind == 4u || kind == 5u), px.w);
+    var c = fxs_unpremul(px).xyz;
+    if (kind == 0u || kind == 1u || kind == 3u) {
+        // These fill in where the shape ends: with the colours around it.
+        c = px.xyz + fxs_unpremul(textureLoad(aux, p, 0)).xyz * (1.0 - px.w);
     }
-    let a = u.w * m;
-    textureStore(out, p, vec4<f32>(c * a, a));
+    textureStore(out, p, vec4<f32>(c * v.y + P.f[3].xyz * (v.x - v.y), v.x));
 }
 
 // ---------------------------------------------------------------- Texturize (stylize2::texturize)

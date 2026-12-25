@@ -108,7 +108,7 @@ pub use misc::{
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
-pub use stylize2::{strobe_on, strobe_seed};
+pub use stylize2::{roughen_cover, roughen_noise_gain, roughen_open, roughen_push, strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
 pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
 pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};

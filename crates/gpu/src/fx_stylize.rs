@@ -10,7 +10,7 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use effectcraft_color::BlendMode;
-use effectcraft_effects::EffectCtx;
+use effectcraft_effects::{EffectCtx, roughen_cover, roughen_noise_gain, roughen_open, roughen_push};
 use effectcraft_geom::{Mat3, vec2};
 use effectcraft_raster::Sampling;
 
@@ -795,28 +795,23 @@ fn roughen_edges(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         }
         None => (evo, 0.0, 0.0),
     };
-    let (fm, im, sm, colored) = match kind {
-        1 => (1.0, 1.0, 1.0, true),
-        2 => (1.0, 1.0, 3.0, false),
-        3 => (3.0, 1.0, 1.5, false),
-        4 => (1.5, 1.5, 1.0, false),
-        5 => (1.5, 1.5, 1.0, true),
-        6 => (0.6, 1.2, 2.5, false),
-        7 => (0.6, 1.2, 2.5, true),
-        _ => (1.0, 1.0, 1.0, false),
-    };
-    let extra = if kind == 4 || kind == 5 { 1.0 } else { 0.0 };
     let seed = ctx.seed ^ 0x40f1 ^ (ctx.params.f("evolutionOptions/randomSeed").round() as i64 as u32).wrapping_mul(0x9e37_79b9);
-    // util::gauss_plane of the alpha (edges repeated); the kernel reads .w.
-    let d = if border > 0.05 { gaussian_blur(e, &b.img, border * 0.5, border * 0.5, true) } else { b.img.clone() };
+    let sigma = border * 0.4;
+    let d = if sigma > 0.02 { gaussian_blur(e, &b.img, sigma, sigma, true) } else { b.img.clone() };
+    let (tl, br) = (b.to_px([0.0, 0.0]), b.to_px(ctx.layer_size));
+    let layer = [(tl.0, br.0), (tl.1, br.1)];
+    let cover = roughen_cover([b.img.width as usize, b.img.height as usize], layer, sigma);
+    let cover = e.data(&cover);
     let mut p = Params::default();
-    p.u[0] = [seed, cycle.is_some() as u32, colored as u32, 0];
+    p.u[0] = [seed, cycle.is_some() as u32, kind, b.img.width];
+    p.u[1] = roughen_open([b.img.width as f64, b.img.height as f64], layer).map(u32::from);
     p.f[0] = [ox as f32, oy as f32, scale * sx, scale * sy];
-    p.f[1] = [fm, evo, c, evo_w];
-    p.f[2] = [oct + extra, infl, im, sharp];
-    p.f[3] = [ec[0], ec[1], ec[2], sm];
+    let strength = infl * roughen_noise_gain(oct);
+    p.f[1] = [strength, evo, c, evo_w];
+    p.f[2] = [oct, infl, roughen_push(sigma, strength), sharp];
+    p.f[3] = [ec[0], ec[1], ec[2], roughen_noise_gain(oct) / roughen_noise_gain(1.0)];
     let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("fxs_roughen", &p, &b.img, Some(&d), &out, None);
+    e.pixels("fxs_roughen", &p, &b.img, Some(&d), &out, Some(&cover));
     b.img = out;
     Some(b)
 }
