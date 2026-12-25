@@ -780,6 +780,9 @@ pub enum AlphaMode {
 /// WebM's Opus encoder and track clock both run at this sample rate.
 pub const OPUS_RATE: u32 = 48_000;
 
+/// Fixed target for MP4's AAC encoder, in kilobits per second per channel.
+pub const AAC_KBPS_PER_CHANNEL: u32 = 160;
+
 /// Output Module ▸ Audio Output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioOutput {
@@ -1337,6 +1340,11 @@ impl Default for OutputModule {
 }
 
 impl OutputModule {
+    /// Total AAC target for the mono or stereo track written to MP4.
+    pub fn aac_target_kbps(&self) -> u32 {
+        AAC_KBPS_PER_CHANNEL * if self.audio_channels == 1 { 1 } else { 2 }
+    }
+
     /// The size of the frames this module writes for frames rendered at `w`×`h` with render
     /// scale `scale`: after Crop and Resize (before codec rounding).
     pub fn frame_size(&self, w: u32, h: u32, scale: f64) -> (u32, u32) {
@@ -1398,6 +1406,7 @@ impl OutputModule {
         if self.format.supports_audio() {
             let codec = match self.format {
                 OutputFormat::WebM => format!("Opus {} kbps", self.opus_bitrate_kbps.clamp(6, 510)),
+                OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => format!("AAC target {} kbps (fixed)", self.aac_target_kbps()),
                 _ => self.audio_format.label().to_string(),
             };
             v.push((

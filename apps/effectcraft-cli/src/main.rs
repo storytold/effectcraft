@@ -127,7 +127,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
          [--exr-compression C] [--exr-depth half|float] [--allow-missing] | --queue
                                            (formats h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff;
                                            --profile..--video-quality: HEVC / AV1, --keyint: H.264 / HEVC / AV1 / WebM;
-                                           --audio-bitrate/--opus-app: WebM Opus;
+                                           --audio-bitrate/--opus-app: WebM Opus only (MP4 AAC targets 160 kbps per channel);
                                            --exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab
                                            (default zip; pxr24 on float, b44/b44a on half and dwaa/dwab are lossy),
                                            --exr-depth (default float): OpenEXR)

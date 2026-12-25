@@ -343,6 +343,9 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             };
             let label = match o.format {
                 OutputFormat::WebM if a != AudioOutput::Off => tr_args("{} (Opus, fixed {} Hz)", &[&tr(label), &OPUS_RATE]),
+                OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 if a != AudioOutput::Off => {
+                    tr_args("{} (fixed AAC target {} kbps)", &[&tr(label), &o.aac_target_kbps()])
+                }
                 _ => tr(label).to_string(),
             };
             v.push((mark(o.audio == a, &label), json!({"audio": l})));

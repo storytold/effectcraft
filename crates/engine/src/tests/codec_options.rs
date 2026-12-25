@@ -254,3 +254,24 @@ fn webm_opus_rate_follows_the_resolved_format() {
     let c = s.execute("renderQueue.add", json!({"format": "webm", "webmCodec": "av1", "sampleRate": 48000})).unwrap();
     assert_eq!(c["output"]["audio_sample_rate"], b["output"]["audio_sample_rate"]);
 }
+
+#[test]
+fn audio_bitrate_is_an_opus_option_only() {
+    let mut s = session();
+    for format in ["h264", "hevc", "av1"] {
+        let err = s.execute("renderQueue.add", json!({"format": format, "audioBitrate": 96})).unwrap_err();
+        assert!(err.to_string().contains("AAC"), "{err}");
+    }
+    assert!(s.project.render_queue.is_empty());
+    let a = s.execute("renderQueue.add", json!({"output": "movie.webm", "audioBitrate": 96})).unwrap();
+    assert_eq!(a["output"]["opus_bitrate_kbps"], 96);
+    let err = s.execute("renderQueue.setOutputModule", json!({"item": a["item"], "format": "wav", "audioBitrate": 128})).unwrap_err();
+    assert!(err.to_string().contains("audioBitrate"));
+    assert_eq!(s.project.render_queue[0].output.format, OutputFormat::WebM);
+    let mono = s.execute("renderQueue.add", json!({"format": "h264", "audioChannels": "mono"})).unwrap();
+    let stereo = s.execute("renderQueue.add", json!({"format": "hevc", "audioChannels": "stereo"})).unwrap();
+    let target = mono["output"]["aac_target_kbps"].as_u64().unwrap();
+    assert_eq!(stereo["output"]["aac_target_kbps"], target * 2);
+    let log = s.project.render_queue[1].output.describe();
+    assert!(log.iter().any(|(_, line)| line.contains(&format!("AAC target {target} kbps"))), "{log:?}");
+}
