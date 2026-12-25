@@ -587,6 +587,8 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("compName".into(), json!(name));
         o.insert("statusLabel".into(), json!(it.status.label()));
         o.insert("outputPath".into(), json!(s.resolve_output(it)));
+        o.insert("renderBits".into(), json!(it.settings.color_depth.resolve(s.project.settings.bit_depth).bits()));
+        o.insert("outputBits".into(), json!(it.output.output_bits()));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
         let extra: Vec<Value> = it
@@ -595,7 +597,7 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
             .map(|om| {
                 let mut c = it.clone();
                 c.output = om.clone();
-                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c)})
+                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c), "outputBits": om.output_bits()})
             })
             .collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
@@ -959,6 +961,7 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
                 "label": f.label(),
                 "extension": f.extension(),
                 "sequence": f.is_sequence(),
+                "bitDepths": f.bit_depths(),
                 "alpha": f.supports_alpha(),
                 "audio": f.supports_audio(),
                 "available": avail.contains(f),

@@ -394,24 +394,10 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
     Some(if movies.is_dir() { movies } else { home })
 }
 
-/// Bits per channel an output format writes for a project bit depth (named in the file when
-/// Settings ▸ Export ▸ Append Bit Depth to File Name is on).
-pub fn output_bits(format: OutputFormat, depth: effectcraft_project::BitDepth) -> u32 {
-    use effectcraft_project::BitDepth;
-    let project = match depth {
-        BitDepth::Bpc8 => 8,
-        BitDepth::Bpc16 => 16,
-        BitDepth::Bpc32 => 32,
-    };
-    match format {
-        // The default; a module's half float ([`OutputModule::exr_bit_depth`]) is read where the
-        // module is known.
-        OutputFormat::ExrSequence => 32,
-        OutputFormat::PngSequence | OutputFormat::TiffSequence => project.min(16),
-        OutputFormat::ProRes => 10,
-        OutputFormat::Wav | OutputFormat::Aiff => 16,
-        _ => 8,
-    }
+/// Depth for a format's default module. Render depth does not select a file sample type.
+/// Use [`OutputModule::output_bits`] when the codec or sample type is known.
+pub fn output_bits(format: OutputFormat, _depth: effectcraft_project::BitDepth) -> u32 {
+    OutputModule::for_format(format).output_bits()
 }
 
 /// The bytes an output writes per frame, estimated from its data rate (H.264 bitrate, Apple's
@@ -799,9 +785,7 @@ impl Session {
                 Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
                     // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
                     // Movie Files.
-                    let bits =
-                        if om.format == OutputFormat::ExrSequence { om.exr_bit_depth.bits() } else { output_bits(om.format, self.project.settings.bit_depth) };
-                    let p = self.prefs.output_name(&p, bits);
+                    let p = self.prefs.output_name(&p, om.output_bits());
                     modules.extend(self.segments(&m, &p));
                 }
                 Some(_) => return Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),

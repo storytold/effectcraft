@@ -219,3 +219,52 @@ fn append_bit_depth_follows_the_exr_bit_depth() {
         assert!(outs.iter().all(|(_, p)| p.contains(tag)), "{depth:?}: {outs:?}");
     }
 }
+
+#[test]
+fn output_depth_follows_each_writer_even_when_the_render_is_deep() {
+    use effectcraft_project::render_queue::{AudioFormat, OutputModule, RenderQueueItem};
+    let mut s = session();
+    s.execute("file.projectSettings", json!({"bitDepth":32})).unwrap();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    let mut item = RenderQueueItem::new(1, s.active_comp_id().unwrap());
+    let module = |format, codec, audio| {
+        let mut om = OutputModule::for_format(format);
+        om.codec.profile = CodecProfile::Main10;
+        om.webm_codec = codec;
+        om.audio_format = audio;
+        om
+    };
+    use AudioFormat::{F32, S24};
+    use OutputFormat::*;
+    use WebmVideoCodec::{Av1 as WebAv1, Vp9};
+    item.output = module(PngSequence, Vp9, S24);
+    item.extra_outputs = vec![
+        module(TiffSequence, Vp9, S24),
+        module(Hevc, Vp9, S24),
+        module(Av1, Vp9, S24),
+        module(WebM, Vp9, S24),
+        module(WebM, WebAv1, S24),
+        module(Wav, Vp9, S24),
+        module(Aiff, Vp9, F32),
+    ];
+    let paths = s.outputs_of(&item, None).unwrap();
+    let depths = [8, 8, 10, 10, 8, 10, 24, 32];
+    assert_eq!(paths.len(), depths.len());
+    for ((om, path), bits) in paths.iter().zip(depths) {
+        assert!(path.contains(&format!("_{bits}bpc")), "{:?} {path}", om.output.format);
+    }
+}
+
+#[test]
+fn format_depths_and_selected_depth_distinguish_main10_from_vp9() {
+    let mut s = session();
+    let formats = s.execute("renderQueue.formats", json!({})).unwrap();
+    let depths = |id| formats["formats"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap()["bitDepths"].clone();
+    assert_eq!(depths("Hevc"), json!([8, 10]));
+    assert_eq!(depths("TargaSequence"), json!([8]));
+    assert_eq!(depths("Wav"), json!([16, 24, 32]));
+    let a = s.execute("renderQueue.add", json!({"format":"webm","webmCodec":"av1","profile":"main10"})).unwrap();
+    assert_eq!(a["outputBits"], 10);
+    let b = s.execute("renderQueue.setOutputModule", json!({"item": a["item"],"webmCodec":"vp9"})).unwrap();
+    assert_eq!(b["outputBits"], 8);
+}

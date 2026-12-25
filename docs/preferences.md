@@ -204,7 +204,10 @@ Commands (CLI, MCP, control channel):
 - `export.segmentSequences`, `export.segmentSequenceFiles`: sequences split into numbered
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into
   numbered files of about N MB (cut at the frame count the output's data rate gives)
-- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_16bpc.png`
+- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_8bpc.png`. The suffix follows the output module’s colour
+  depth or, for audio-only files, its sample width. The render depth can differ.
+  `renderQueue.formats` lists `bitDepths` across codecs (10-bit WebM requires AV1). Queue items
+  report `renderBits` and `outputBits`, with a separate `outputBits` for each extra output.
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk

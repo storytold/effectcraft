@@ -571,7 +571,7 @@ pub enum OutputFormat {
     PngSequence,
     JpegSequence,
     TiffSequence,
-    /// OpenEXR sequence (32-bit float, linear light).
+    /// OpenEXR sequence (half or full float, linear light).
     ExrSequence,
     /// Targa sequence: uncompressed 24-bit RGB or 32-bit RGB + Alpha (8 alpha bits), top-left
     /// origin.
@@ -580,9 +580,9 @@ pub enum OutputFormat {
     Gif,
     /// WebM: VP9 video (alpha with RGB + Alpha) + Opus audio.
     WebM,
-    /// Audio only: WAV (16-bit PCM).
+    /// Audio only: WAV (integer or float PCM).
     Wav,
-    /// Audio only: AIFF (16-bit PCM).
+    /// Audio only: AIFF (integer PCM) or AIFF-C (float).
     Aiff,
     /// HEVC (H.265) video (+ AAC audio) in MP4 (`hvc1`).
     Hevc,
@@ -611,6 +611,19 @@ impl OutputFormat {
         OutputFormat::Wav,
         OutputFormat::Aiff,
     ];
+
+    /// Stored colour depths across this format's codecs, or sample widths for audio-only files.
+    /// WebM reaches 10 bits only with AV1. These are independent of render precision.
+    pub fn bit_depths(self) -> &'static [u32] {
+        use OutputFormat::*;
+        match self {
+            Hevc | Av1 | WebM => &[8, 10],
+            ProRes => &[10],
+            ExrSequence => &[16, 32],
+            Wav | Aiff => &[16, 24, 32],
+            H264 | Uncompressed | PngSequence | JpegSequence | TiffSequence | TargaSequence | Gif => &[8],
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -793,7 +806,7 @@ pub enum AudioFormat {
     #[default]
     S16,
     S24,
-    /// 32-bit float (WAV, QuickTime; AIFF writes 24-bit).
+    /// 32-bit float (WAV, QuickTime or AIFF-C).
     F32,
 }
 
@@ -1334,6 +1347,21 @@ impl Default for OutputModule {
 }
 
 impl OutputModule {
+    /// Bits per colour channel (or per audio-only sample) written by this specific module.
+    pub fn output_bits(&self) -> u32 {
+        match self.format {
+            OutputFormat::ExrSequence => self.exr_bit_depth.bits(),
+            OutputFormat::Wav | OutputFormat::Aiff => match self.audio_format {
+                AudioFormat::S16 => 16,
+                AudioFormat::S24 => 24,
+                AudioFormat::F32 => 32,
+            },
+            OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Vp9 => 8,
+            OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => self.codec.profile.bit_depth().into(),
+            fixed => fixed.bit_depths()[0],
+        }
+    }
+
     /// The size of the frames this module writes for frames rendered at `w`×`h` with render
     /// scale `scale`: after Crop and Resize (before codec rounding).
     pub fn frame_size(&self, w: u32, h: u32, scale: f64) -> (u32, u32) {
@@ -1367,6 +1395,9 @@ impl OutputModule {
             ("Channels", self.channels.label().into()),
             ("Output To", self.output.clone()),
         ];
+        if self.format != OutputFormat::ExrSequence && !self.format.is_audio_only() {
+            v.push(("Bit Depth", format!("{} bpc", self.output_bits())));
+        }
         if self.channels == Channels::Rgba {
             v.insert(3, ("Color", format!("{:?}", self.alpha_mode)));
         }
