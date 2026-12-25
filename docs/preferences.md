@@ -136,9 +136,11 @@ Commands (CLI, MCP, control channel):
   first one's choice, and Software Rendering projects always render on the CPU.
   ProRes and uncompressed QuickTime movies also encode up to 4 frames at once (fewer for large
   frames), never more than the CPU frames in flight, whether set or fitted. Under a CPU cap of
-  2 or more they encode between batches instead of beside the next batch's render, so the
-  renders and encodes together stay within the cap; with a cap of 1 (or one encoder) one frame
-  encodes beside the next render, as before.
+  2 or more they encode beside the next batch's render only if the cap holds a whole render
+  batch (one frame per thread, at least 2 and at most 16) plus one frame for each encoder;
+  under a smaller cap they encode between batches, so the renders and encodes together stay
+  within the cap. With a cap of 1 (or one encoder) one frame encodes beside the next render,
+  as before.
   When a job ends, the log target `effectcraft_export` gets one timing line, and the render log
   gets it as a `Timing:` line when its Log setting writes a log for that outcome (under the
   default Errors Only, failed jobs only; a failed job's line says how long it ran and what ran
