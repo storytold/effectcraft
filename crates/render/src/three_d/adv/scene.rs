@@ -1046,6 +1046,8 @@ fn emit_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, b: &mut Bu
 fn collapsed_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, collapsed: &crate::Collapsed, b: &mut Builder) {
     let op = ctx.opacity(layer) as f32 * r.opacity_mul();
     let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return };
+    let lookup = crate::eval::FrameLookup::new(nctx.comp);
+    let sub = Renderer { frame_lookup: Some(&lookup), ..sub };
     let saved = b.outer;
     b.outer = saved * r.world_matrix(ctx, layer);
     let t = nctx.time;

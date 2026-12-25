@@ -12,7 +12,8 @@ use effectcraft_keyframe::{Value, evaluate, evaluate_orientation};
 use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
 
-/// Shared by shutter samples of one immutable composition draw.
+/// Shared by shutter samples of one immutable composition draw. (A collapsed precomp in an Advanced
+/// 3D run builds its own for each sample's scene.)
 pub(crate) struct FrameLookup<'a> {
     comp: &'a Comp,
     indices: OnceLock<HashMap<LayerId, usize>>,
