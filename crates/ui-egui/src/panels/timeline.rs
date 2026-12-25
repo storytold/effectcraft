@@ -1970,6 +1970,7 @@ fn drag_tip(ctx: &egui::Context, t: &Tokens, ptr: Pos2, note: String) {
 #[derive(Clone, Debug)]
 struct SwitchDrag {
     switch: &'static str,
+    key_frame: Option<(ItemId, Tick)>,
     value: bool,
     merge: String,
 }
@@ -1980,14 +1981,21 @@ fn switch_drag_id() -> egui::Id {
     egui::Id::unique("tl-switch-drag")
 }
 
-/// The press-and-drag gesture of the Timeline's switches and stopwatches (`switch`, on `row`,
+/// The press-and-drag gesture of the Timeline's switches, stopwatches and keyframe diamonds (`switch`, on `row`,
 /// now `on`, pressed through `resp`): the press gives it the opposite state, and dragging on
 /// gives every `switch` the pointer passes that same state, in one undo step, whatever its own
 /// (After Effects). The state to set and the undo step to fold it into, when it changes now.
-fn switch_gesture(ui: &egui::Ui, resp: &egui::Response, row: Rect, switch: &'static str, on: bool) -> Option<(bool, String)> {
+fn switch_gesture(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    row: Rect,
+    switch: &'static str,
+    on: bool,
+    key_frame: Option<(ItemId, Tick)>,
+) -> Option<(bool, String)> {
     if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
         let merge = format!("tl-switch-{}", ui.input(|i| i.time));
-        ui.data_mut(|d| d.insert_temp(switch_drag_id(), SwitchDrag { switch, value: !on, merge: merge.clone() }));
+        ui.data_mut(|d| d.insert_temp(switch_drag_id(), SwitchDrag { switch, key_frame, value: !on, merge: merge.clone() }));
         return Some((!on, merge));
     }
     let d = ui.data(|d| d.get_temp::<SwitchDrag>(switch_drag_id())).filter(|d| d.switch == switch && d.value != on)?;
@@ -2072,7 +2080,7 @@ fn layer_switch(
     }
     // A press on a selected layer's switch gives the switch to every selected layer, as in After
     // Effects; the targets are picked when the press happens, never while the row is drawn.
-    if let Some((value, merge)) = switch_gesture(ui, &resp, row, name, on) {
+    if let Some((value, merge)) = switch_gesture(ui, &resp, row, name, on, None) {
         let layers = switch_targets(comp, project, selected, layer, name);
         actions.push(("layer.setSwitch".into(), json!({"layers": layers, "switch": name, "value": value, "merge": merge})));
     } else if resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
@@ -2564,7 +2572,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let watch = super::drag_preview::DragWatch::begin(app);
     let mut tl = layout(app, ui, rect, cid, &comp);
     let g = &mut tl;
-    if !ui.input(|i| i.pointer.primary_down()) {
+    // A diamond drag edits only the initiating frame. A release can carry the last movement.
+    let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+    let frame = g.ctx.data(|d| d.get_temp::<SwitchDrag>(switch_drag_id())).and_then(|drag| drag.key_frame);
+    let keep = match frame {
+        Some(at) => at == (cid, g.time) && (down || released),
+        None => down,
+    };
+    if !keep {
         g.ctx.data_mut(|d| d.remove::<SwitchDrag>(switch_drag_id()));
     }
     header_timecode(app, ui, g);
@@ -2614,6 +2629,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     pick_whip_edge_scroll(app, &g.tl);
     marquee::scroll(app, g);
     draw_rows(app, ui, g, &ectx);
+    if released && !down {
+        g.tl.ctx.data_mut(|d| d.remove::<SwitchDrag>(switch_drag_id()));
+    }
     let width_key = value_overflow_id(cid);
     let props: std::collections::HashSet<u64> = g.tl.rows.iter().filter_map(|r| if let RowKind::Prop { uid } = r.kind { Some(uid) } else { None }).collect();
     let changed = g.tl.ctx.data_mut(|data| {
@@ -5267,7 +5285,11 @@ fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
         {
             ui_actions.push(UiAct::SetTime(layer.comp_time(k.time)));
         }
-        if ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click()).clicked() {
+        let resp = ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click_and_drag());
+        if let Some((value, merge)) = switch_gesture(ui, &resp, rc.r, "key", at_key, Some((g.tl.cid, time))) {
+            actions.push(("prop.toggleKey".into(), json!({"layer": layer.id.0, "prop": uid, "value": value, "merge": merge})));
+        } else if resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
+            // Keyboard or accessibility activation.
             actions.push(("prop.toggleKey".into(), json!({"layer": layer.id.0, "prop": uid})));
         }
         app.auto.add(&format!("timeline.prop.{uid}.addKey"), mid, "Add or remove keyframe");
@@ -5310,7 +5332,7 @@ fn prop_stopwatch(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
                 actions.push(("prop.setExpression".into(), json!({"layer": layer.id.0, "prop": uid})));
                 expression_toggled(app, &ctx, prop);
             }
-        } else if let Some((value, merge)) = switch_gesture(ui, &resp, r, "stopwatch", prop.is_animated()) {
+        } else if let Some((value, merge)) = switch_gesture(ui, &resp, r, "stopwatch", prop.is_animated(), None) {
             actions.push(("prop.toggleAnimation".into(), json!({"layer": layer.id.0, "prop": uid, "value": value, "merge": merge})));
         } else if resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
             // Keyboard or accessibility activation.

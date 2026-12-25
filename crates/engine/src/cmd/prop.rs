@@ -554,20 +554,17 @@ fn toggle_key_selected(s: &mut Session, p: &Value) -> Result<Value> {
     if twins.is_empty() {
         return toggle_key(s, p);
     }
-    let cid = prop_ref(s, p, "prop.toggleKey")?.0;
-    super::app_more::grouped(s, "Add/Remove Keyframe", |s| {
+    let run = |s: &mut Session| -> Result<Value> {
         let added = toggle_key(s, p)?;
-        let want = added.as_bool().unwrap_or(true);
         for (olid, ouid) in twins {
-            let _ = with_prop(s, "Add/Remove Keyframe", None, cid, olid, ouid, |pr, lt| {
-                if !pr.static_only && key_at(&pr.keys, lt).is_some() != want {
-                    toggle_key_at(pr, lt);
-                }
-                Ok(())
-            });
+            let mut q = twin_params(p, olid, ouid);
+            q["value"] = added.clone();
+            let _ = toggle_key(s, &q);
         }
         Ok(added)
-    })
+    };
+    // (a drag over several rows keeps folding into the step its `merge` names)
+    if merge_p(p).is_some() { run(s) } else { super::app_more::grouped(s, "Add/Remove Keyframe", run) }
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -748,11 +745,17 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn toggle_key(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.toggleKey")?;
-    with_prop(s, "Add/Remove Keyframe", None, cid, lid, uid, |pr, lt| {
+    let want = match p.get("value") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(bad("prop.toggleKey", "`value` must be a boolean")),
+    };
+    with_prop(s, "Add/Remove Keyframe", merge_p(p), cid, lid, uid, |pr, lt| {
         if pr.static_only {
             return Err(bad("prop.toggleKey", "this property can't be animated"));
         }
-        Ok(json!(toggle_key_at(pr, lt)))
+        let has = key_at(&pr.keys, lt).is_some();
+        Ok(json!(if want == Some(has) { has } else { toggle_key_at(pr, lt) }))
     })
 }
 
@@ -1818,7 +1821,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layers,
             add_key
         ),
-        cmd!("prop.toggleKey", "Add or Remove Keyframe at Current Time", [], None, "{layer?, path|prop, selected?}", has_layers, toggle_key_selected),
+        cmd!(
+            "prop.toggleKey",
+            "Add or Remove Keyframe at Current Time",
+            [],
+            None,
+            "{layer?, path|prop, value?, merge?, selected?}",
+            has_layers,
+            toggle_key_selected
+        ),
         cmd!(
             "keys.toggleTransform",
             "Add or Remove Transform Keyframe",
