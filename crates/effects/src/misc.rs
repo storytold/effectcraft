@@ -10,10 +10,17 @@ use crate::keying::spec;
 use crate::util::dims_xy;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-/// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.
-fn blur_sigma(blurriness: f64) -> f64 {
-    blurriness.max(0.0) * 0.5
+/// Gaussian Blur's sigma in layer pixels: After Effects 2027 spreads by 0.28 x Blurriness, measured
+/// on a bar and an edge at Blurriness 20, 100 and 540.
+pub fn blur_sigma(blurriness: f64) -> f64 {
+    blurriness.max(0.0) * 0.28
 }
+
+/// Gaussian Blur mixes light, not pixel values: After Effects 2027 decodes the colours with this
+/// gamma, blurs them and encodes the result (measured at 8 bpc without a working space, the same on
+/// CPU and GPU; Fast Box Blur mixes the pixel values). Alpha is blurred as it is. A project that
+/// already works in linear light needs no decoding.
+pub const GAUSSIAN_GAMMA: f32 = 2.4;
 
 fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = blur_sigma(ctx.params.f("blurriness")) * b.scale;
@@ -29,12 +36,19 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.cover(ctx.layer_size);
     }
     let (sx, sy) = (s * kx, s * ky);
+    let curve = |b: &mut Buf, p: f32| {
+        if !ctx.env.working_linear {
+            b.img.map_straight(|c| c.map(|v| crate::color_fx::mirror_pow(v, p)));
+        }
+    };
+    curve(&mut b, GAUSSIAN_GAMMA);
     // Small sigmas: integer-radius box passes would step (and do nothing below ~0.6 px), so sample the kernel (#1939).
     b.img = if effectcraft_raster::gaussian_is_exact(sx, sy) {
         effectcraft_raster::gaussian_blur_exact(&b.img, sx, sy, repeat || ctx.adjustment)
     } else {
         gaussian_blur(&b.img, sx, sy, repeat || ctx.adjustment)
     };
+    curve(&mut b, 1.0 / GAUSSIAN_GAMMA);
     b
 }
 
@@ -1160,9 +1174,45 @@ mod tests {
         }
     }
 
+    /// After Effects 2027 at Blurriness 100, horizontal: a black and a white half (repeated edges),
+    /// a white half over transparency (its alpha), and white beside a 20 % grey over transparency.
+    #[test]
+    fn gaussian_blur_mixes_light_as_after_effects_does() {
+        let bars = |bars: &[(u32, u32, f32)]| {
+            let mut img = effectcraft_raster::Image::new(960, 4);
+            for &(from, to, v) in bars {
+                for (x, y) in (from..to).flat_map(|x| (0..4).map(move |y| (x, y))) {
+                    img.set(x, y, [v, v, v, 1.0]);
+                }
+            }
+            img
+        };
+        let blur = |img, repeat, env| {
+            run_fx("ec.blur.gaussian", &[("blurriness", num(100.0)), ("dimensions", Value::Enum(1)), ("repeatEdge", Value::Bool(repeat))], img, 0.0, env)
+        };
+        // Over black, as After Effects showed them, from `x` in steps of `step`.
+        let check = |out: &Buf, x: i64, step: i64, want: &[f32]| {
+            let pad = (out.img.width as i64 - 960) / 2;
+            for (i, w) in want.iter().enumerate() {
+                let at = x + step * i as i64;
+                let got = out.img.get(at + pad, i64::from(out.img.height / 2))[0] * 255.0;
+                assert!((got - w).abs() <= 7.0, "x {at}: {got}, After Effects {w}");
+            }
+        };
+        let edge = || bars(&[(0, 480, 0.0), (480, 960, 1.0)]);
+        check(&blur(edge(), true, EffectEnv::default()), 420, 12, &[43.0, 70.0, 99.0, 131.0, 163.0, 192.0, 216.0, 233.0, 244.0, 251.0, 254.0]);
+        let half = bars(&[(480, 960, 1.0)]);
+        check(&blur(half, false, EffectEnv::default()), 420, 12, &[3.0, 11.0, 26.0, 51.0, 87.0, 129.0, 171.0, 206.0, 230.0, 244.0, 252.0]);
+        let two = bars(&[(240, 480, 1.0), (480, 720, 0.2)]);
+        check(&blur(two, false, EffectEnv::default()), 180, 40, &[3.0, 62.0, 196.0, 252.0, 255.0, 255.0, 254.0, 228.0, 143.0, 61.0]);
+        // A linear working space is light already.
+        let linear = blur(edge(), true, EffectEnv { working_linear: true, ..Default::default() });
+        assert!((linear.img.get(480, 2)[0] - 0.5).abs() < 0.02);
+    }
+
     /// #3460: Blurriness goes up to After Effects' 30000. There the padding stays within the
     /// effect pixel budget, every pixel stays finite, and Repeat Edge Pixels still repeats the
-    /// layer's edges: a layer white on the left and black on the right blurs to an even grey.
+    /// layer's edges: a layer white on the left and black on the right blurs to an even grey (half the light).
     #[test]
     fn gaussian_blur_at_the_highest_blurriness_is_bounded() {
         for repeat in [false, true] {
@@ -1173,7 +1223,7 @@ mod tests {
             if repeat {
                 assert_eq!((w, h), (40, 8));
                 for p in &out.img.data {
-                    assert!(p[..3].iter().all(|v| (v - 0.5).abs() < 0.01) && (p[3] - 1.0).abs() < 1e-4, "{p:?}");
+                    assert!(p[..3].iter().all(|v| (v - 0.5f32.powf(1.0 / GAUSSIAN_GAMMA)).abs() < 0.01) && (p[3] - 1.0).abs() < 1e-4, "{p:?}");
                 }
             }
         }

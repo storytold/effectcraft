@@ -381,7 +381,7 @@ fn sampled_gaussian(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool)
 }
 
 fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
-    let s = ctx.params.f("blurriness").max(0.0) * 0.5 * b.scale;
+    let s = effectcraft_effects::blur_sigma(ctx.params.f("blurriness")) * b.scale;
     if s <= 0.0 {
         return Some(b);
     }
@@ -394,11 +394,24 @@ fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         b.cover(e, ctx.layer_size)?;
     }
     let (sx, sy) = (s * kx, s * ky);
+    // The CPU's `GAUSSIAN_GAMMA` around the blur: Exposure without its own linear light.
+    let curve = |e: &mut Enc, img: &GpuImage, gamma: f32| {
+        if ctx.env.working_linear {
+            return img.clone();
+        }
+        let mut p = Params::default();
+        p.u[0] = [5, 1, 0, 0];
+        p.f[0] = [1.0; 4];
+        p.f[2] = [gamma; 4];
+        kernel(e, "pointwise", &p, img, None, None)
+    };
+    b.img = curve(e, &b.img, 1.0 / effectcraft_effects::GAUSSIAN_GAMMA);
     b.img = if effectcraft_raster::gaussian_is_exact(sx, sy) {
         sampled_gaussian(e, &b.img, sx, sy, repeat || ctx.adjustment)?
     } else {
         gaussian_blur(e, &b.img, sx, sy, repeat || ctx.adjustment)
     };
+    b.img = curve(e, &b.img, effectcraft_effects::GAUSSIAN_GAMMA);
     Some(b)
 }
 
