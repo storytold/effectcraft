@@ -279,7 +279,7 @@ pub(crate) struct Cx<'a> {
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
-    written: Mutex<out::Written>,
+    written: Mutex<out::Written<'a>>,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -416,7 +416,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::default(),
+            written: Mutex::new(out::Written::new(job.path, job.options.allows_write)),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
@@ -1029,7 +1029,7 @@ impl<'a> Cx<'a> {
         self.written().stream(path, self.job.options.strict_footage)
     }
 
-    fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
+    fn written(&self) -> std::sync::MutexGuard<'_, out::Written<'a>> {
         self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -1047,8 +1047,25 @@ impl<'a> Cx<'a> {
         file.finish()
     }
 
+    /// For a strict job: refuses an output that a killed render may have left damaged, with its
+    /// earlier contents in a recovery file.
+    pub fn check_leftovers(&self) -> crate::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sink.is_none() && self.job.options.strict_footage {
+            // Files go to an overflow folder only with a quota, but Skip Existing takes those there anyway.
+            let settings = self.job.settings;
+            let uses_overflow = settings.storage_overflow && (settings.skip_existing || self.job.options.storage.is_some());
+            let overflow = if uses_overflow { &self.job.options.overflow[..] } else { &[] };
+            self.written().settle_leftovers(overflow).map_err(crate::io)?;
+        }
+        Ok(())
+    }
+
     /// All writers have closed and even the last frame passed strict checks.
     pub fn publish_replacements(&self) -> crate::Result<()> {
+        // Again: the render that the first look found running can have been killed since. By now
+        // this job has the output's folders to itself, or found every frame there and has none.
+        self.check_leftovers()?;
         self.written().publish(self.job.options.stop)?;
         if let Some(sink) = self.sink {
             // A receiver cannot recall a download. Commit the entire module

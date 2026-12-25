@@ -195,6 +195,7 @@ fn prerender(
         object_matte_warning: None,
         gpu_frames: None,
         cache_budget: Some(cx.cache_budget),
+        allows_write: None,
     };
     #[cfg(not(target_arch = "wasm32"))]
     let r = exporter.export(&job, progress).map_err(|error| {

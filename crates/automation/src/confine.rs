@@ -975,7 +975,8 @@ impl FootageSource for ConfinedFootage {
 
 /// The session's file reads, only inside the read roots: what a project or an imported file
 /// pulls in by itself (an SVG's or Lottie's images, a timeline's media) is checked like a path
-/// the agent gives. Writes are left to the command checks.
+/// the agent gives. Writes are left to the command checks, except where no command names the file
+/// or its path may have changed since ([`Services::allows_write`], [`Services::write_project`]).
 pub struct ConfinedServices {
     inner: Arc<dyn Services>,
     confinement: Confinement,
@@ -1069,6 +1070,10 @@ impl Services for ConfinedServices {
     }
     fn allows(&self, path: &str) -> bool {
         self.inside(path) && self.inner.allows(path)
+    }
+    fn allows_write(&self, path: &Path) -> bool {
+        // (a path that is not text can't be checked)
+        path.to_str().is_some_and(|path| self.confinement.check(path, Access::Write).is_ok()) && self.inner.allows_write(path)
     }
     fn exists(&self, path: &str) -> bool {
         self.inside(path) && self.inner.exists(path)

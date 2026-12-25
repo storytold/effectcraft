@@ -79,6 +79,12 @@ pub trait Services: Send + Sync {
     fn allows(&self, _path: &str) -> bool {
         true
     }
+    /// Whether this service's write policy permits a file at `path`: asked before a file is made
+    /// in a folder that no command names, whose name need not be text. Hosts without a folder
+    /// policy permit every path.
+    fn allows_write(&self, _path: &std::path::Path) -> bool {
+        true
+    }
     /// Offer the timeline and its staged media together, after every required picture succeeded.
     /// Return the offered archive name and, if its files could not also be
     /// installed in the tab, the reason. An error means no archive was offered.
