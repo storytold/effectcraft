@@ -1,8 +1,8 @@
 //! Compare native output to the same export without room for retained frames.
 use std::fs;
 
-use effectcraft_export::render_queue::{sequence_path, AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan};
-use effectcraft_export::{export, Job, JobOptions};
+use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan, sequence_path};
+use effectcraft_export::{Job, JobOptions, export};
 use effectcraft_render::NoFootage;
 
 use super::support::project;
