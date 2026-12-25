@@ -114,21 +114,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     a11y::log(ui, egui::Id::unique("script-console-output"), out_rect, tr("Script Console output"), &text.join("\n"));
     // Input.
     let in_rect = Rect::from_min_size(pos2(rect.min.x + 4.0, out_rect.max.y + 4.0), vec2(rect.width() - 8.0, input_h - 8.0));
-    let mut run_now = false;
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(in_rect));
-    let te = egui::TextEdit::multiline(&mut app.ui.script_console.input)
-        .id(egui::Id::unique("script-console-input"))
-        .font(Tokens::mono(12.0))
-        .desired_width(in_rect.width())
-        .desired_rows(4)
-        // Tab leaves the field (it would otherwise type a tab character and trap the keyboard).
-        .lock_focus(false)
-        .hint_text(tr("Script… (⌘/Ctrl+Enter runs)"));
-    let resp = child.add_sized(in_rect.size(), te);
-    a11y::name(&resp, tr("Script… (⌘/Ctrl+Enter runs)"));
-    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command) {
-        run_now = true;
-    }
+    let edit = crate::controls::Input::new(&mut app.ui.script_console.input).multiline(4).mono().hint_text(tr("Script… (⌘/Ctrl+Enter runs)")).at(
+        ui,
+        egui::Id::unique("script-console-input"),
+        in_rect,
+        false,
+    );
+    a11y::name(&edit.response, tr("Script… (⌘/Ctrl+Enter runs)"));
+    let mut run_now = edit.submitted;
     app.auto.add("scriptConsole.input", in_rect, "Script Console input");
     // Buttons.
     let bar = Rect::from_min_size(pos2(rect.min.x, rect.max.y - bar_h), vec2(rect.width(), bar_h));

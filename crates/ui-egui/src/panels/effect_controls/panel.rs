@@ -130,25 +130,19 @@ fn rename_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, h: &EffectHdr, mut 
     if opening {
         value = shown.to_string();
     }
-    let response = ui.put(name_rect, egui::TextEdit::singleline(&mut value).id(rename_id.with("field")).font(Tokens::semibold(12.0)));
+    let edit = crate::controls::Input::new(&mut value).at(ui, rename_id.with("field"), name_rect, opening);
     app.auto.add(&format!("effectControls.effect.{}.nameEdit", g.uid), name_rect, "Effect name");
     // Focus the field the frame it first exists, its whole name selected so typing replaces it:
     // focusing an id not yet on screen leaves the accessibility tree with a focus it doesn't
     // contain. The Enter that opened it (it is drawn in that pass) doesn't also commit it.
     if opening {
-        widgets::select_all(&ctx, response.id, &value);
-        response.request_focus();
         ctx.data_mut(|d| d.insert_temp(rename_id, value));
         return;
     }
-    // Escape cancels. egui drops the field's focus on Escape in the same frame, so the
-    // key is checked on the focus being lost as well as held.
-    let escape = (response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let commit = response.lost_focus() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-    if escape || commit {
+    if edit.finished {
         ctx.data_mut(|d| d.remove::<String>(rename_id));
         // The field opens with the drawn name, so committing it unchanged is not a rename.
-        if !escape && !value.trim().is_empty() && value != shown {
+        if !edit.escaped && !value.trim().is_empty() && value != shown {
             actions.push(("prop.renameGroup".into(), json!({"layer": layer_id, "prop": g.uid, "name": value})));
         }
     } else {

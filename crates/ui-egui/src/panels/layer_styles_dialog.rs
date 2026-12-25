@@ -114,10 +114,7 @@ fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<V
             let mut y = *x;
             let r = match ui_kind {
                 ParamUi::Slider { slider_min, slider_max, decimals, .. } => {
-                    let r = ui.add(egui::Slider::new(&mut y, *slider_min..=*slider_max).clamping(egui::SliderClamping::Never).max_decimals(*decimals as usize));
-                    // Its value box is a typed number field: each typed value is its own undo step.
-                    crate::pointer_wrap::track_typing(&r);
-                    r
+                    crate::controls::slider(ui, &mut y, *slider_min..=*slider_max, *decimals as usize, "", &p.name, false)
                 }
                 ParamUi::Percent => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("%")),
                 ParamUi::Angle => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("°")),

@@ -152,18 +152,19 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         WidgetKind::EditText => {
             // The text being typed lives here until the field loses focus (then onChange).
             let mut buf: String = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| w.text.clone());
-            let focused = ui.memory(|m| m.has_focus(id));
-            if !focused {
-                buf = w.text.clone();
-            }
-            let te = if w.multiline { egui::TextEdit::multiline(&mut buf) } else { egui::TextEdit::singleline(&mut buf) };
-            let te = te.id(id).interactive(!w.read_only).font(Tokens::ui(12.0));
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, te)).inner;
+            let edit = ui
+                .add_enabled_ui(w.enabled, |ui| {
+                    let field = crate::controls::Input::new(&mut buf).read_only(w.read_only);
+                    let field = if w.multiline { field.multiline(2) } else { field };
+                    field.at(ui, id, rect, false)
+                })
+                .inner;
+            let r = edit.response;
             let r = tip(r);
             // Live updates already sent the text: the commit still runs onChange.
             let dirty_id = id.with("dirty");
             let dirty = ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false);
-            if r.lost_focus() && (buf != w.text || dirty) {
+            if edit.finished && (buf != w.text || dirty) {
                 acts.push(Act::Set(win, w.id, json!(buf)));
                 ui.data_mut(|d| d.remove::<bool>(dirty_id));
             } else if r.changed() && w.handlers.iter().any(|h| h == "onChanging") {
@@ -171,7 +172,11 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                 acts.push(Act::Changing(win, w.id, json!(buf)));
                 ui.data_mut(|d| d.insert_temp(dirty_id, true));
             }
-            ui.data_mut(|d| d.insert_temp(id, buf));
+            if edit.focused {
+                ui.data_mut(|d| d.insert_temp(id, buf));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(id));
+            }
         }
         WidgetKind::Checkbox => {
             let mut v = w.checked;
@@ -181,42 +186,40 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             }
         }
         WidgetKind::RadioButton => {
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), egui::RadioButton::new(w.checked, &w.text))).inner;
-            if tip(r).clicked() && !w.checked {
-                acts.push(Act::Click(win, w.id));
-            }
+            use craft_ui::{
+                choice::{Radio, RadioGroup},
+                contract::{Bind, Props, ShowContainer},
+            };
+            RadioGroup::new(w.text.clone(), Bind::given(w.checked)).enabled(w.enabled).id(id).show_at_taking_room(ui, snug(rect, &w.text), |ui, _| {
+                let r = crate::controls::radio(ui, Radio::new(true).label(w.text.clone()));
+                if tip(r).clicked() && !w.checked {
+                    acts.push(Act::Click(win, w.id));
+                }
+            });
         }
         WidgetKind::Slider | WidgetKind::Scrollbar => {
-            // While dragging, the value lives here; the release sends it (onChanging / onChange).
-            let mut v: f64 = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(w.value);
+            use craft_behavior::{EditEvent, Mixed};
+            use craft_ui::contract::{Bind, Props, Show};
+            use craft_ui::value_drag::{Slider, TrackPress};
             let (lo, hi) = if w.max > w.min { (w.min, w.max) } else { (0.0, 100.0) };
-            let r = ui
-                .add_enabled_ui(w.enabled, |ui| {
-                    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                        ui.spacing_mut().slider_width = rect.width() - 4.0;
-                        ui.add(egui::Slider::new(&mut v, lo..=hi).show_value(false))
-                    })
-                    .inner
-                })
-                .inner;
-            let r = tip(r);
-            if r.dragged() {
-                // Live: each step of the drag reaches the script (onChanging).
-                if r.changed() {
-                    acts.push(Act::Changing(win, w.id, json!(v)));
-                }
-                ui.data_mut(|d| d.insert_temp(id, v));
-            } else {
-                ui.data_mut(|d| d.remove::<f64>(id));
-                if r.drag_stopped() || r.changed() {
-                    acts.push(Act::Set(win, w.id, json!(v)));
+            let edit =
+                Slider::new(Bind::given(w.value), lo..=hi).track_press(TrackPress::OnPress).enabled(w.enabled).label(w.text.clone()).id(id).show_at(ui, rect);
+            tip(edit.response);
+            // The script owns the live value. Only the end of the gesture fires onChange.
+            for event in edit.events.iter() {
+                match event {
+                    EditEvent::Update { value, .. } => acts.push(Act::Changing(win, w.id, json!(value))),
+                    EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => acts.push(Act::Set(win, w.id, json!(after))),
+                    EditEvent::Cancel { before: Some(Mixed::Same(value)), .. } => acts.push(Act::Changing(win, w.id, json!(value))),
+                    _ => {}
                 }
             }
         }
         WidgetKind::Progressbar => {
             let span = if w.max > w.min { w.max - w.min } else { 100.0 };
             let f = ((w.value - w.min) / span).clamp(0.0, 1.0) as f32;
-            ui.put(rect, egui::ProgressBar::new(f).desired_height(rect.height()));
+            use craft_ui::contract::{Props, Show};
+            craft_ui::display::Progress::new(f).id(id).show_at(ui, rect);
         }
         WidgetKind::DropDownList => {
             let cur = w.selection.first().and_then(|i| w.items.get(*i)).cloned().unwrap_or_default();

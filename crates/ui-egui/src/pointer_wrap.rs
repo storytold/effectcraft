@@ -88,6 +88,23 @@ pub(crate) fn track_typing(response: &Response) {
     }
 }
 
+/// The Craft control and the focusable part that edits its text have separate IDs.
+/// Keep the actual text stop so a temporarily hidden panel still ends its gesture.
+pub(crate) fn track_number(response: &Response, ended: bool) {
+    let ctx = &response.ctx;
+    if ended {
+        end_typed_gesture(ctx);
+    }
+    if craft_ui::runtime::focus::is_focused(ctx, response.id)
+        && let Some(stop) = ctx.memory(|m| m.focused())
+    {
+        ctx.data_mut(|d| {
+            d.insert_temp(typing_id(), stop);
+            d.insert_temp(typing_drawn_id(), true);
+        });
+    }
+}
+
 fn track_with(response: &Response, button: PointerButton, closes_undo: bool) {
     if response.dragged_by(button) {
         let pass = response.ctx.cumulative_pass_nr();

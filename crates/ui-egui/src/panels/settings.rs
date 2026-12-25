@@ -714,7 +714,7 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
     });
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
-            ui.spinner();
+            craft_ui::display::Spinner::new().show(ui);
             ui.caption(b);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -765,7 +765,7 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
     }
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
-            ui.spinner();
+            craft_ui::display::Spinner::new().show(ui);
             ui.caption(b);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -925,7 +925,7 @@ fn library_preview_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, i
             return;
         }
         ui.horizontal(|ui| {
-            ui.spinner();
+            craft_ui::display::Spinner::new().show(ui);
             ui.caption(RichText::new(tr("Rendering a preview in the sandbox…")).color(t.text_dim));
         });
         return;
@@ -1016,7 +1016,8 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
     let text = if quota > 0 { format!("{} of {} used ({:.1} %)", human_bytes(usage), human_bytes(quota), frac * 100.0) } else { "Usage unknown".into() };
     let r = ui
         .horizontal(|ui| {
-            ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(220.0).desired_height(8.0));
+            let (_, rect) = ui.allocate_space(vec2(220., 8.));
+            craft_ui::display::Progress::new(frac.clamp(0.0, 1.)).show_at(ui, rect);
             ui.caption(&text);
         })
         .response;
@@ -1186,7 +1187,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     cancel |= r.clicked();
                 });
             });
-            foot.separator();
+            foot.rule();
         });
         {
             let ui = &mut body;

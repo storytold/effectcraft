@@ -447,8 +447,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.add_space(4.0);
         // search + command list + editor
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut st.query).hint_text(tr("Search commands or shortcuts")).desired_width(360.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &st.query);
+            let edit = crate::controls::Input::new(&mut st.query).hint_text(tr("Search commands or shortcuts")).desired_width(360.).render(ui, true);
+            close |= edit.escaped || (edit.submitted && st.rename.is_none() && st.confirm_delete.is_none() && !egui::Popup::is_any_open(ctx));
+            let r = edit.response;
             app.auto.add("shortcuts.search", r.rect, "Search");
         });
         ui.add_space(4.0);
