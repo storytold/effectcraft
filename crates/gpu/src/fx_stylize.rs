@@ -171,7 +171,7 @@ fn strobe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn vignette(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let amt = ctx.params.f("amount") as f32 / 100.0;
+    let amt = effectcraft_effects::vignette_strength(ctx.params.f("amount"));
     let fov = ctx.params.f("angleOfView").clamp(0.0, 179.0).to_radians();
     if amt == 0.0 || fov <= 0.0 {
         return Some(b);
