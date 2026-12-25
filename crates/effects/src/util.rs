@@ -899,6 +899,22 @@ pub(crate) fn poly_scanline<'a>(pts: &[[f64; 2]], y: f64, crossings: &'a mut Vec
     }
 }
 
+/// Binary coverage of a layer-space polygon at buffer pixel centres.
+pub(crate) fn polygon_plane(b: &Buf, points: &[[f64; 2]], inverted: bool) -> Plane {
+    let w = b.img.width as usize;
+    let mut plane = Plane::new(w, b.img.height as usize);
+    let inv = 1.0 / b.scale.max(1e-9);
+    plane.data.par_chunks_mut(w.max(1)).enumerate().for_each_init(Vec::new, |crossings, (y, row)| {
+        let ly = (y as f64 + 0.5 - b.offset[1]) * inv;
+        let mut inside = poly_scanline(points, ly, crossings);
+        for (x, v) in row.iter_mut().enumerate() {
+            let lx = (x as f64 + 0.5 - b.offset[0]) * inv;
+            *v = if inside(lx) != inverted { 1.0 } else { 0.0 };
+        }
+    });
+    plane
+}
+
 /// Distance from a point to a polyline (closed adds the last→first segment).
 pub fn dist_to_poly(pts: &[[f64; 2]], closed: bool, x: f64, y: f64) -> f64 {
     let n = pts.len();
@@ -1089,6 +1105,22 @@ mod tests {
         // Only the excess is dropped: the other aligned checkpoints stay.
         let kept = c.inner.lock().map(|g| g[0].checkpoints.len()).unwrap_or(0);
         assert_eq!(kept, MAX_SIM_CHECKPOINTS, "trimmed to the cap, not halved");
+    }
+
+    #[test]
+    fn polygon_plane_matches_layer_space_point_tests() {
+        let b = Buf { img: Image::new(17, 9), scale: 0.75, offset: [-1.0, 2.0] };
+        let points = [[2.0, -2.0], [20.0, 6.0], [2.0, 6.0], [20.0, -2.0], [f64::NAN, 1.0]];
+        for n in 0..=points.len() {
+            for inverted in [false, true] {
+                let plane = polygon_plane(&b, &points[..n], inverted);
+                for (i, &v) in plane.data.iter().enumerate() {
+                    let x = ((i % plane.w) as f64 + 0.5 - b.offset[0]) * (1.0 / b.scale);
+                    let y = ((i / plane.w) as f64 + 0.5 - b.offset[1]) * (1.0 / b.scale);
+                    assert_eq!(v == 1.0, point_in_poly(&points[..n], x, y) != inverted);
+                }
+            }
+        }
     }
 
     #[test]
