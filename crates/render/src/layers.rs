@@ -8,6 +8,11 @@ use super::{
     masks, styles, vec2,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static WINDOW_MATRICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
 const SHUTTER_PROBES: usize = 8;
 
@@ -175,6 +180,8 @@ impl<'a> Renderer<'a> {
     }
 
     fn window_matrix(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Mat3 {
+        #[cfg(test)]
+        WINDOW_MATRICES.with(|n| n.set(n.get() + 1));
         let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { ctx.layer_to_comp(layer).0 };
         self.place_matrix(self.outer.map_or(l2c, |o| o * l2c), window)
     }
@@ -460,12 +467,28 @@ impl<'a> Renderer<'a> {
         Some(if masked && !self.mask_blur(ctx, layer).allowed { cache::derive(k, 0x6d62_6f66) } else { k })
     }
 
+    /// No inherited motion or instance-specific values outside this layer's properties.
+    fn independent_2d(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        !layer.is_3d()
+            && layer.parent.is_none()
+            && layer.auto_orient == effectcraft_project::AutoOrient::Off
+            && self.outer.is_none()
+            && !self.through_lost
+            && self.links().next().is_none()
+            && ctx.property_overrides.is_empty()
+            && ctx.media_overrides.is_empty()
+    }
+
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D
     /// layer gets about one sample per output pixel its corners travel during the shutter,
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> usize {
         if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
+            return 1;
+        }
+        // Only placement is constant. Source animation and mask blur sample independently.
+        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
             return 1;
         }
         let travel = self.shutter_travel(ctx, layer, buf);
