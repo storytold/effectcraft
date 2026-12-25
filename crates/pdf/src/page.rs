@@ -13,14 +13,15 @@ use effectcraft_svg::{
 use kurbo::{Point, Shape as _};
 
 use crate::build::{Builder, MAX_PATH};
-use crate::color::{Cs, Func, color_space, text_string};
+use crate::color::{Cs, Func, color_space, names_resource, text_string};
 use crate::font::Font;
-use crate::object::{Dict, File, Lexer, Obj, decode_stream};
+use crate::object::{Dict, File, Lexer, Obj, decode_stream, decode_stream_within};
 
 /// A page: its dictionary with inherited attributes resolved.
 pub struct Page {
     pub dict: Dict,
-    pub resources: Dict,
+    /// Shared with the pages that inherit it (one copy per `/Resources` dictionary).
+    pub resources: Rc<Dict>,
     /// CropBox (else MediaBox) `[x0, y0, x1, y1]`.
     pub bbox: [f64; 4],
     /// The page's own ArtBox clipped to [`Page::bbox`] (ISO 32000-1 §14.11.2), when it has one
@@ -28,6 +29,10 @@ pub struct Page {
     pub art: Option<[f64; 4]>,
     pub rotate: i32,
 }
+
+/// The most page-tree `Kids` entries inspected: a node listed many times at each of several
+/// levels would otherwise be walked exponentially often within the depth limit.
+const MAX_PAGE_VISITS: usize = 100_000;
 
 /// The pages whose indices are known. Stop at the first gap: the pages
 /// before it are still usable, but later siblings could select different art.
@@ -41,20 +46,30 @@ pub fn page_tree(file: &File) -> PageTree {
     let mut out = PageTree::default();
     let Some(cat) = file.catalog() else { return out };
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
+    /// What the walk has left: `Kids` entries it may still inspect, and the `/Resources` dictionaries
+    /// copied so far (by address in the file), so a node reached again shares its copy.
+    struct Walk {
+        /// `Kids` entries that may still be inspected.
+        visits: usize,
+        resources: HashMap<*const Dict, Rc<Dict>>,
+    }
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
     /// MediaBox, CropBox, /Rotate); bounded in depth, page count and total child visits.
     fn walk(
         file: &File,
         node: &Dict,
-        inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32),
+        inherited: (Option<Rc<Dict>>, Option<Vec<f64>>, Option<Vec<f64>>, i32),
         out: &mut Vec<Page>,
         depth: usize,
-        remaining: &mut usize,
+        w: &mut Walk,
     ) -> Option<()> {
         if depth > 32 {
             return None;
         }
-        let res = file.get_dict(node, "Resources").cloned().or(inherited.0);
+        let res = match file.get_dict(node, "Resources") {
+            Some(r) => Some(w.resources.entry(std::ptr::from_ref(r)).or_insert_with(|| Rc::new(r.clone())).clone()),
+            None => inherited.0,
+        };
         let media = file.get(node, "MediaBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.1);
         let crop = file.get(node, "CropBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.2);
         let rot = file.get_num(node, "Rotate").map(|r| r as i32).unwrap_or(inherited.3);
@@ -62,18 +77,20 @@ pub fn page_tree(file: &File) -> PageTree {
         match file.get(node, "Kids").and_then(Obj::array) {
             Some(kids) if kind != Some("Page") => {
                 for k in kids {
-                    // Shared, empty branches can multiply the work without adding a leaf.
-                    *remaining = remaining.checked_sub(1)?;
+                    // Shared, empty branches can multiply the work without adding a leaf. Every
+                    // entry is charged before it is resolved, so a node with many entries that
+                    // are not dictionaries, reached many times, still spends the allowance.
+                    w.visits = w.visits.checked_sub(1)?;
                     if let Some(d) = file.resolve(k).dict() {
                         if depth >= 32 {
                             return None;
                         }
-                        // Charge the visit even for an empty branch, but avoid copying
-                        // either resource dictionary when there can be no child page.
+                        // Charge the visit even for an empty branch, but avoid walking
+                        // it when there can be no child page.
                         if file.get(d, "Type").and_then(Obj::name) != Some("Page") && file.get(d, "Kids").and_then(Obj::array).is_some_and(<[Obj]>::is_empty) {
                             continue;
                         }
-                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, remaining)?;
+                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, w)?;
                     } else if matches!(k, Obj::Ref(..)) {
                         // A broken page reference can hide a page. Keep accepting
                         // stray numeric tokens that never referred to a page.
@@ -105,8 +122,8 @@ pub fn page_tree(file: &File) -> PageTree {
         }
         Some(())
     }
-    let mut remaining = 100_000;
-    out.truncated = walk(file, root, (None, None, None, 0), &mut out.pages, 0, &mut remaining).is_none();
+    let mut w = Walk { visits: MAX_PAGE_VISITS, resources: HashMap::new() };
+    out.truncated = walk(file, root, (None, None, None, 0), &mut out.pages, 0, &mut w).is_none();
     out
 }
 
@@ -130,7 +147,10 @@ fn normalized(v: &[f64]) -> Option<[f64; 4]> {
     }
 }
 
-/// The page's content streams, decoded and joined.
+/// The most decoded content bytes a page runs (the parts past it are left out).
+const MAX_CONTENT: usize = crate::object::MAX_OBJECT_STREAM;
+
+/// The page's content streams, decoded and joined, up to [`MAX_CONTENT`] bytes.
 pub fn page_content(file: &File, page: &Page) -> Vec<u8> {
     let mut out = vec![];
     let parts: Vec<&Obj> = match page.dict.get("Contents").map(|c| file.resolve(c)) {
@@ -139,9 +159,14 @@ pub fn page_content(file: &File, page: &Page) -> Vec<u8> {
         None => vec![],
     };
     for p in parts {
+        // Each part is decoded within what is left of the allowance (a stream that inflates past it
+        // is left out, not decoded in full first).
         if let Obj::Stream(d, raw) = p
-            && let Some(data) = decode_stream(file, d, raw)
+            && let Some(data) = decode_stream_within(file, d, raw, MAX_CONTENT.saturating_sub(out.len()))
         {
+            if out.len().saturating_add(data.len()) > MAX_CONTENT {
+                break;
+            }
             out.extend_from_slice(&data);
             out.push(b'\n');
         }
@@ -244,6 +269,8 @@ pub(crate) struct Interp<'a> {
     pub b: Builder,
     gs: GState,
     saved: Vec<(GState, usize)>,
+    /// `q`s past [`MAX_SAVED`] still open: their state is not kept, and their `Q`s restore nothing.
+    unsaved: usize,
     path: BezPath,
     cur: Option<Point>,
     start: Option<Point>,
@@ -258,6 +285,10 @@ pub(crate) struct Interp<'a> {
     /// Glyph outlines collected for a clipping text render mode (page space).
     text_clip: Option<BezPath>,
     fonts: HashMap<String, Rc<Font>>,
+    /// Decoded pixels the page may still make (each distinct image is decoded once).
+    image_pixels: usize,
+    /// Decoded images by object and fill colour (stencil masks paint with it).
+    images: HashMap<(String, [u8; 3]), (u32, u32, std::sync::Arc<Vec<u8>>)>,
 }
 
 fn affine(v: &[f64]) -> Affine {
@@ -269,6 +300,56 @@ fn affine(v: &[f64]) -> Affine {
 
 /// The most tiles one tiling-pattern fill draws.
 const MAX_TILES: usize = 4096;
+
+/// What copying `nodes` costs, in operations: one per node, plus the elements of every path a
+/// shape holds and of every clip, and the content of every soft mask (all copied with the node).
+fn copy_weight(nodes: &[Node]) -> usize {
+    enum Item<'a> {
+        Node(&'a Node),
+        Group(&'a Group),
+    }
+    let mut weight = 0usize;
+    let mut pending: Vec<Item> = nodes.iter().map(Item::Node).collect();
+    while let Some(item) = pending.pop() {
+        weight = weight.saturating_add(1);
+        let group = match item {
+            Item::Node(Node::Group(g)) | Item::Group(g) => g,
+            Item::Node(Node::Shape(sh)) => {
+                if let effectcraft_svg::Geom::Path(p) = &sh.geom {
+                    weight = weight.saturating_add(p.elements().len());
+                }
+                // A stroke's dash array is copied with it.
+                if let Some((dash, _)) = sh.stroke.as_ref().and_then(|s| s.dash.as_ref()) {
+                    weight = weight.saturating_add(dash.len());
+                }
+                // A gradient paint is copied with its stops.
+                for paint in [sh.fill.as_ref(), sh.stroke.as_ref().map(|s| &s.paint)].into_iter().flatten() {
+                    if let Paint::Gradient(g) = paint {
+                        weight = weight.saturating_add(g.stops.len());
+                    }
+                }
+                continue;
+            }
+            Item::Node(Node::Image(_)) => continue,
+        };
+        weight = group.clip.iter().map(|(p, _)| p.elements().len()).fold(weight, usize::saturating_add);
+        pending.extend(group.children.iter().map(Item::Node));
+        if let Some(m) = &group.mask {
+            pending.push(Item::Group(&m.content));
+        }
+    }
+    weight
+}
+
+/// The deepest `q` nests (the specification's implementation limit is 28; every saved state
+/// keeps a copy of the dash array).
+const MAX_SAVED: usize = 4096;
+
+/// The most entries of a dash array kept (every saved state and stroke copies it).
+const MAX_DASH: usize = 256;
+
+/// The most pixels one page decodes across its distinct images (1 GiB of RGBA).
+const MAX_IMAGE_PIXELS: usize = 256 << 20;
 
 /// A `TJ` element.
 enum TextItem {
@@ -289,6 +370,7 @@ impl<'a> Interp<'a> {
             b: Builder::new(),
             gs: GState::default(),
             saved: vec![],
+            unsaved: 0,
             path: BezPath::new(),
             cur: None,
             start: None,
@@ -300,6 +382,8 @@ impl<'a> Interp<'a> {
             tlm: Affine::IDENTITY,
             text_clip: None,
             fonts: HashMap::new(),
+            image_pixels: MAX_IMAGE_PIXELS,
+            images: HashMap::new(),
         }
     }
 
@@ -335,9 +419,20 @@ impl<'a> Interp<'a> {
             let nums = || args.iter().filter_map(Obj::num).collect::<Vec<f64>>();
             let locked = self.gs.lock_color;
             match op.as_str() {
-                "q" => self.saved.push((self.gs.clone(), self.b.depth())),
+                "q" => {
+                    // Past the limit the state is not copied: the stream goes on, and the
+                    // matching `Q` restores nothing.
+                    if self.saved.len() >= MAX_SAVED {
+                        self.b.skip("content (nesting limit)");
+                        self.unsaved = self.unsaved.saturating_add(1);
+                    } else {
+                        self.saved.push((self.gs.clone(), self.b.depth()))
+                    }
+                }
                 "Q" => {
-                    if let Some((g, d)) = self.saved.pop() {
+                    if self.unsaved > 0 {
+                        self.unsaved -= 1;
+                    } else if let Some((g, d)) = self.saved.pop() {
                         self.gs = g;
                         self.close_to(d);
                     }
@@ -348,7 +443,7 @@ impl<'a> Interp<'a> {
                 "j" => self.gs.join = [Join::Miter, Join::Round, Join::Bevel][(n(0) as usize).min(2)],
                 "M" => self.gs.miter = n(0),
                 "d" => {
-                    let arr = args.first().map(|a| self.file.nums(a)).unwrap_or_default();
+                    let arr = args.first().map(|a| self.file.nums_first(a, MAX_DASH)).unwrap_or_default();
                     self.gs.dash = (!arr.is_empty() && arr.iter().any(|v| *v > 0.0)).then(|| (arr, n(1)));
                 }
                 "gs" => {
@@ -632,7 +727,7 @@ impl<'a> Interp<'a> {
             p += 1;
         }
         lx.pos = (p + 2).min(data.len());
-        self.image(&d, &raw, res);
+        self.image(&d, &raw, res, None);
     }
 
     fn ocg_name(&self, ocg: &Dict) -> Option<String> {
@@ -684,7 +779,7 @@ impl<'a> Interp<'a> {
             self.gs.fill_alpha = v.clamp(0.0, 1.0);
         }
         if let Some(Obj::Array(d)) = f.get(g, "D") {
-            let arr = d.first().map(|a| f.nums(a)).unwrap_or_default();
+            let arr = d.first().map(|a| f.nums_first(a, MAX_DASH)).unwrap_or_default();
             let ph = d.get(1).and_then(|p| f.resolve(p).num()).unwrap_or(0.0);
             self.gs.dash = (!arr.is_empty() && arr.iter().any(|v| *v > 0.0)).then_some((arr, ph));
         }
@@ -861,6 +956,7 @@ impl<'a> Interp<'a> {
         let saved_gs = std::mem::take(&mut self.gs);
         let saved_stack = std::mem::take(&mut self.saved);
         let saved_path = std::mem::take(&mut self.path);
+        let unsaved = std::mem::take(&mut self.unsaved);
         if let Some(c) = t.uncolored {
             self.gs.fill = Fill::Color(c);
             self.gs.stroke = Fill::Color(c);
@@ -870,6 +966,7 @@ impl<'a> Interp<'a> {
         let cell_b = std::mem::replace(&mut self.b, saved_b);
         self.gs = saved_gs;
         self.saved = saved_stack;
+        self.unsaved = unsaved;
         self.path = saved_path;
         let (cell, _, sk) = cell_b.finish();
         for s in sk {
@@ -895,6 +992,16 @@ impl<'a> Interp<'a> {
             self.b.skip("tiling pattern (too many tiles)");
             return;
         }
+        // Every tile copies the cell: what is copied (shapes, images and groups, with their path
+        // elements, clip geometry, soft-mask content and what the groups hold) counts as
+        // operations, so nested patterns cannot multiply a cell past the budget.
+        let tiles_n = ((i1 - i0 + 1.0) * (j1 - j0 + 1.0)).max(1.0) as usize;
+        let cell_nodes = copy_weight(&cell);
+        let Some(cost) = tiles_n.checked_mul(cell_nodes.max(1)).filter(|c| *c <= self.budget) else {
+            self.b.skip("tiling pattern (operation limit)");
+            return;
+        };
+        self.budget -= cost;
         let cell_clip = kurbo::Rect::new(bx0, by0, bx1, by1).to_path(0.1);
         let mut tiles = Group::new("Pattern");
         for j in j0 as i64..=j1 as i64 {
@@ -1037,6 +1144,7 @@ impl<'a> Interp<'a> {
         let m = f.get(d, "Matrix").map(|m| affine(&f.nums(m))).unwrap_or(Affine::IDENTITY);
         let form_res = f.get_dict(d, "Resources").cloned().unwrap_or_else(|| res.clone());
         self.saved.push((self.gs.clone(), self.b.depth()));
+        let entry = self.saved.len();
         // A transparency group XObject (§11.6.6) composites as one object: the current alpha
         // (and the blend-mode and soft-mask groups already open around it) apply to its
         // result, and its contents start from the initial alpha.
@@ -1067,10 +1175,15 @@ impl<'a> Interp<'a> {
         let base = self.gs.ctm;
         let path = std::mem::take(&mut self.path);
         let (tm, tlm) = (self.tm, self.tlm);
+        let unsaved = std::mem::take(&mut self.unsaved);
         self.run(&content, &form_res, base, depth + 1);
+        self.unsaved = unsaved;
         self.path = path;
         self.tm = tm;
         self.tlm = tlm;
+        // The stream may have left states of its own saved (a `q` without its `Q`): they go, so
+        // the pop below restores this form's entry state.
+        self.saved.truncate(entry);
         if let Some((g, dd)) = self.saved.pop() {
             self.gs = g;
             self.close_to(dd);
@@ -1079,36 +1192,71 @@ impl<'a> Interp<'a> {
 
     fn xobject(&mut self, res: &Dict, name: &str, depth: usize) {
         let f = self.file;
-        let Some(x) = f.get_dict(res, "XObject").and_then(|xs| xs.get(name)).map(|x| f.resolve(x)) else { return };
-        let Obj::Stream(d, raw) = x else { return };
+        let Some(entry) = f.get_dict(res, "XObject").and_then(|xs| xs.get(name)) else { return };
+        let key = match entry {
+            Obj::Ref(n, g) => Some(format!("{n} {g}")),
+            _ => None,
+        };
+        let Obj::Stream(d, raw) = f.resolve(entry) else { return };
         match f.get(d, "Subtype").and_then(Obj::name) {
             Some("Form") => self.form(d, raw, res, depth),
-            Some("Image") => self.image(d, raw, res),
+            Some("Image") => self.image(d, raw, res, key),
             _ => {}
         }
     }
 
-    /// Paint an image: the unit square of user space, pixel (0, 0) at its top-left corner.
-    fn image(&mut self, d: &Dict, raw: &[u8], res: &Dict) {
+    /// Paint an image: the unit square of user space, pixel (0, 0) at its top-left corner. An
+    /// image XObject (`key`: its object) placed again shares its pixels with the first placement.
+    fn image(&mut self, d: &Dict, raw: &[u8], res: &Dict, key: Option<String>) {
         let fill = match &self.gs.fill {
             Fill::Color(c) => *c,
             _ => [0.0; 3],
         };
-        match crate::image::decode(self.file, d, raw, Some(res), fill) {
-            Ok(img) => {
-                let (w, h) = (img.width as f64, img.height as f64);
-                let transform = self.gs.ctm * Affine::new([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]);
-                self.b.push(Node::Image(SvgImage {
-                    name: "Image".into(),
-                    transform,
-                    width: img.width,
-                    height: img.height,
-                    rgba: std::sync::Arc::new(img.rgba),
-                    opacity: self.gs.fill_alpha,
-                }));
+        // A named colour space other than a device one, even inside an array, is looked up in
+        // `res`, which differs between placements, so those images are decoded each time.
+        let named_space = self.file.get(d, "ColorSpace").is_some_and(|c| names_resource(self.file, c, 0));
+        let cache_key = key.filter(|_| !named_space).map(|k| (k, fill.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)));
+        let decoded = match cache_key.as_ref().and_then(|k| self.images.get(k)) {
+            Some(img) => img.clone(),
+            None => {
+                // The declared size, with that of the stencil or soft mask decoded with it, is
+                // charged before decoding, so repeated placements of distinct images (or of
+                // images sharing one large mask) stop at the page's pixel budget.
+                let f = self.file;
+                let size = |d: &Dict| {
+                    let w = f.get_num(d, "Width").unwrap_or(0.0).max(0.0) as usize;
+                    let h = f.get_num(d, "Height").unwrap_or(0.0).max(0.0) as usize;
+                    w.checked_mul(h)
+                };
+                let mask = |key: &str| match f.get(d, key) {
+                    Some(Obj::Stream(md, _)) => size(md),
+                    _ => Some(0),
+                };
+                let pixels = [size(d), mask("Mask"), mask("SMask")].into_iter().try_fold(0usize, |sum, p| sum.checked_add(p?));
+                let Some(left) = pixels.and_then(|p| self.image_pixels.checked_sub(p)) else {
+                    self.b.skip("image (page pixel limit)");
+                    return;
+                };
+                // Charged even when the decode fails: the declared size is what costs.
+                self.image_pixels = left;
+                match crate::image::decode(self.file, d, raw, Some(res), fill) {
+                    Ok(img) => {
+                        let decoded = (img.width, img.height, std::sync::Arc::new(img.rgba));
+                        if let Some(k) = cache_key {
+                            self.images.insert(k, decoded.clone());
+                        }
+                        decoded
+                    }
+                    Err(what) => {
+                        self.b.skip(&what);
+                        return;
+                    }
+                }
             }
-            Err(what) => self.b.skip(&what),
-        }
+        };
+        let (width, height, rgba) = decoded;
+        let transform = self.gs.ctm * Affine::new([1.0 / width as f64, 0.0, 0.0, -1.0 / height as f64, 0.0, 1.0]);
+        self.b.push(Node::Image(SvgImage { name: "Image".into(), transform, width, height, rgba, opacity: self.gs.fill_alpha }));
     }
 
     /// The font named `name` in the resources (cached by object).
@@ -1165,10 +1313,19 @@ impl<'a> Interp<'a> {
                         let (w1y, vx, vy) = if font.vertical { font.vmetrics(code) } else { (0.0, 0.0, 0.0) };
                         let trm = if font.vertical { trm * Affine::translate((-vx, -vy)) } else { trm };
                         if let Some((proc_, t3res)) = font.type3_proc(code) {
-                            let proc_ = proc_.to_vec();
-                            let r = t3res.cloned().unwrap_or_else(|| res.clone());
-                            self.type3_glyph(&proc_, &r, trm * font.matrix, pattern_base, depth);
+                            // Once the budget is spent the rest of the text is left out.
+                            if !self.type3_glyph(proc_, t3res.unwrap_or(res), trm * font.matrix, pattern_base, depth) {
+                                return;
+                            }
                         } else if let Some(g) = font.glyph(code) {
+                            // Each outline element counts against the path limit and the budget
+                            // before it is copied.
+                            let n = g.elements().len();
+                            if path.elements().len().saturating_add(n) > MAX_PATH {
+                                self.b.skip("text (path limit)");
+                                return;
+                            }
+                            self.budget = self.budget.saturating_sub(n);
                             path.extend(trm * (*g).clone());
                         } else if code != 32 {
                             missing = true;
@@ -1197,29 +1354,101 @@ impl<'a> Interp<'a> {
         let name = if label.trim().is_empty() { "Text".to_string() } else { format!("Text: {}", label.trim()) };
         if mode >= 4 {
             let clip = self.text_clip.get_or_insert_with(BezPath::new);
-            clip.extend(self.gs.ctm * path.clone());
+            if clip.elements().len().saturating_add(path.elements().len()) > MAX_PATH {
+                self.b.skip("text (clip path limit)");
+            } else {
+                clip.extend(self.gs.ctm * path.clone());
+            }
         }
         if fill || stroke {
             self.paint_path(path, fill, FillRule::NonZero, stroke, &name, depth);
         }
     }
 
-    /// Run a Type 3 glyph procedure with `m` (glyph space → user space).
-    fn type3_glyph(&mut self, content: &[u8], res: &Dict, m: Affine, pattern_base: Affine, depth: usize) {
+    /// Run a Type 3 glyph procedure with `m` (glyph space → user space); false when the operation
+    /// budget cannot pay for it (the procedure is then not read).
+    fn type3_glyph(&mut self, content: &[u8], res: &Dict, m: Affine, pattern_base: Affine, depth: usize) -> bool {
         if depth >= 8 {
-            return;
+            return true;
         }
+        // The procedure is read again for every character: its bytes count as operations
+        // (one for sixteen), charged before it is read, so a long procedure shown many times
+        // stops at the budget instead of being scanned again.
+        let Some(left) = self.budget.checked_sub(content.len() / 16).filter(|l| *l > 0) else {
+            self.budget = 0;
+            self.b.skip("content (operation limit)");
+            return false;
+        };
+        self.budget = left;
         self.saved.push((self.gs.clone(), self.b.depth()));
+        let entry = self.saved.len();
         self.gs.ctm *= m;
         let path = std::mem::take(&mut self.path);
         let (tm, tlm) = (self.tm, self.tlm);
+        let unsaved = std::mem::take(&mut self.unsaved);
         self.run(content, res, pattern_base, depth + 1);
+        self.unsaved = unsaved;
         self.path = path;
         self.tm = tm;
         self.tlm = tlm;
+        // (As in `form`: states the glyph procedure left saved are dropped.)
+        self.saved.truncate(entry);
         if let Some((g, d)) = self.saved.pop() {
             self.gs = g;
             self.close_to(d);
         }
+        true
+    }
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+
+    #[test]
+    fn copying_a_tile_costs_its_gradient_stops_clips_and_mask_content() {
+        let gradient = |n: usize| {
+            Paint::Gradient(Gradient {
+                kind: GradientKind::Linear { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0 },
+                stops: std::sync::Arc::from(vec![(0.0, [0.0; 4]); n]),
+                bbox_units: true,
+                transform: Affine::IDENTITY,
+                spread: Spread::Pad,
+            })
+        };
+        let shape = |fill: Option<Paint>| {
+            Node::Shape(effectcraft_svg::Shape {
+                name: "s".into(),
+                geom: effectcraft_svg::Geom::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, rx: 0.0, ry: 0.0 },
+                transform: Affine::IDENTITY,
+                fill,
+                fill_opacity: 1.0,
+                fill_rule: FillRule::NonZero,
+                stroke: None,
+                opacity: 1.0,
+            })
+        };
+        assert_eq!(copy_weight(&[shape(Some(Paint::Color([0.0; 3])))]), 1);
+        assert_eq!(copy_weight(&[shape(Some(gradient(500)))]), 501);
+        // A stroke's dash array counts too.
+        let mut stroked = shape(None);
+        if let Node::Shape(sh) = &mut stroked {
+            sh.stroke = Some(effectcraft_svg::Stroke {
+                paint: Paint::Color([0.0; 3]),
+                opacity: 1.0,
+                width: 1.0,
+                cap: Cap::Butt,
+                join: Join::Miter,
+                miter: 4.0,
+                dash: Some((vec![1.0; 256], 0.0)),
+            });
+        }
+        assert_eq!(copy_weight(&[stroked]), 257);
+        // A mask's content is counted with the group that holds it.
+        let mut inner = Group::new("mask");
+        inner.children.push(shape(None));
+        let mut g = Group::new("g");
+        g.mask = Some(Box::new(SoftMask { content: inner, luminosity: true, backdrop: [0.0; 3] }));
+        assert_eq!(copy_weight(&[Node::Group(g)]), 3);
     }
 }
