@@ -921,11 +921,7 @@ Property.prototype.property = function () { return null; };
   def("isSeparationLeader", function () { return this.__info().matchId === "position" && this.__info().depth === 2; });
   def("separationDimension", function () { var m = this.__info().matchId; return m === "positionY" ? 1 : m === "positionZ" ? 2 : 0; });
   def("separationLeader", function () { return this.isSeparationFollower ? this.parentProperty.property("ADBE Position") : null; });
-  def("selectedKeys", function () {
-    var k = this.__keys(), out = [];
-    for (var i = 0; i < k.length; i++) if (k[i].selected) out.push(i + 1);
-    return out;
-  });
+  def("selectedKeys", function () { return this.__keys("selected"); });
   def("isDropdownEffect", function () { return false; });
 
   // Essential Graphics: expose this property in `comp` (its own composition).
@@ -944,7 +940,7 @@ Property.prototype.property = function () { return null; };
   P.getSeparationFollower = function (dim) {
     return this.parentProperty.property(["ADBE Position_0", "ADBE Position_1", "ADBE Position_2"][dim]);
   };
-  P.__keys = function () { return __get("keys", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid }); };
+  P.__keys = function (field) { return __get("keys", { field: field, comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid }); };
   P.__key = function (i) {
     i = __num(i, "keyIndex");
     // Only the key asked for: fetching the whole list made every key call linear (#814).
@@ -1036,10 +1032,10 @@ Property.prototype.property = function () { return null; };
     return __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false })).index + 1;
   };
   P.nearestKeyIndex = function (t) {
-    var k = this.__keys(), best = 0, d = Infinity;
+    var k = this.__keys("times"), best = 0, d = Infinity;
     if (!k.length) throw __err("\"" + this.name + "\" has no keyframes");
     for (var i = 0; i < k.length; i++) {
-      var e = Math.abs(k[i].time - t);
+      var e = Math.abs(k[i] - t);
       if (e < d) { d = e; best = i + 1; }
     }
     return best;
@@ -1059,10 +1055,10 @@ Property.prototype.property = function () { return null; };
   // EffectCraft extension: remove an inclusive range with one engine edit instead of
   // cloning the project for every removed key. Indices are one-based as in removeKey.
   P.removeKeys = function (first, last) {
-    var keys = this.__keys();
+    var count = this.__keys("count");
     first = __num(first, "first key");
     last = __num(last, "last key");
-    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last > keys.length)
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last > count)
       throw __err("removeKeys: key range is out of bounds");
     var targets = [];
     for (var i = first; i <= last; i++)
@@ -1473,8 +1469,11 @@ function LayerCollection(comp) {
 LayerCollection.prototype = {
   constructor: LayerCollection,
   __ids: function () { return __get("item", { id: this.__comp }).layers; },
-  get length() { return this.__ids().length; },
-  __at: function (i) { var ids = this.__ids(); return i >= 1 && i <= ids.length ? __layer(this.__comp, ids[i - 1]) : undefined; },
+  get length() { return __get("layers", { id: this.__comp }).count; },
+  __at: function (i) {
+    var r = __get("layers", { id: this.__comp, index: i });
+    return i >= 1 && i <= r.count ? __layer(this.__comp, r.id) : undefined;
+  },
   __new: function (r) { return __layer(this.__comp, r.layer); },
   __dur: function (layer, duration) {
     if (duration !== undefined && duration !== null) {
@@ -1552,8 +1551,15 @@ ItemCollection.prototype = {
     if (this.__folder === 0) return __get("project").items;
     return __get("item", { id: this.__folder }).children;
   },
-  get length() { return this.__ids().length; },
-  __at: function (i) { var ids = this.__ids(); return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined; },
+  get length() { return this.__folder === 0 ? __get("items").count : this.__ids().length; },
+  __at: function (i) {
+    if (this.__folder === 0) {
+      var r = __get("items", { index: i });
+      return i >= 1 && i <= r.count ? __item(r.id) : undefined;
+    }
+    var ids = this.__ids();
+    return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined;
+  },
   __place: function (id) {
     if (this.__folder) __call("project.move", { items: [id], folder: this.__folder });
     return __item(id);
@@ -1665,7 +1671,7 @@ CompItem.prototype.constructor = CompItem;
   P.__settings = function (o) { o.comp = this.__id; __call("comp.settings", o); };
   def("typeName", function () { return "Composition"; });
   def("layers", function () { return new LayerCollection(this.__id); });
-  def("numLayers", function () { return this.__info().layers.length; });
+  def("numLayers", function () { return __get("layers", { id: this.__id }).count; });
   def("selectedLayers", function () { var c = this.__id; return this.__info().selectedLayers.map(function (l) { return __layer(c, l); }); });
   def("selectedProperties", function () {
     var c = this.__id, out = [];
@@ -1712,15 +1718,16 @@ CompItem.prototype.constructor = CompItem;
   def("markerProperty", function () { return new MarkerProperty(this.__id, null); });
   def("hasVideo", function () { return true; });
   P.layer = function (a, b) {
-    var ids = this.__info().layers;
     if (typeof a === "number") {
+      var r = __get("layers", { id: this.__id, index: a });
       if (b !== undefined) {
         // layer(otherLayer, relIndex)
         throw __err("layer(index, relIndex) is not supported");
       }
-      if (a < 1 || a > ids.length || Math.floor(a) !== a) throw __err("layer index " + a + " is out of range 1.." + ids.length);
-      return __layer(this.__id, ids[a - 1]);
+      if (a < 1 || a > r.count || Math.floor(a) !== a) throw __err("layer index " + a + " is out of range 1.." + r.count);
+      return __layer(this.__id, r.id);
     }
+    var ids = this.__info().layers;
     if (a?.__id !== undefined && typeof b === "number") {
       var j = a.index + b;
       return j >= 1 && j <= ids.length ? __layer(this.__id, ids[j - 1]) : null;
@@ -2002,7 +2009,7 @@ Project.prototype = {
   constructor: Project,
   __info: function () { return __get("project"); },
   get items() { return new ItemCollection(0); },
-  get numItems() { return this.__info().items.length; },
+  get numItems() { return __get("items").count; },
   get rootFolder() { return __item(0); },
   get activeItem() { return __item(this.__info().active); },
   get selection() { return this.__info().selection.map(__item); },
