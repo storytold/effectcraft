@@ -60,6 +60,120 @@ pub(crate) fn raster_segs(w: usize, h: usize, segs: &[Seg], hardness: f64) -> Pl
     out
 }
 
+/// A square-ended piece of a tapering stroke from `a` (half-width `ra`) to `b` (half-width
+/// `rb`), its half-width changing linearly along it. Pieces that share an end join without a
+/// seam (unlike round caps, which reach back over a narrower neighbour), and a half-width of
+/// 0 comes to a point.
+#[derive(Clone, Copy, Debug)]
+pub struct Ribbon {
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub ra: f64,
+    pub rb: f64,
+}
+
+/// Slack in pixels on a ribbon's square ends (the GPU kernel uses the same), so that a pixel
+/// centre on the shared end of two pieces is never missed by both through rounding. It is in
+/// pixels, not a fraction of the length, so a long piece does not reach over a short neighbour.
+const RIBBON_END_SLACK: f64 = 1e-3;
+
+impl Ribbon {
+    /// The box `[x0, y0, x1, y1]` around everything this ribbon can cover when its half-width
+    /// reaches out to `ra` at `a` and `rb` at `b` (a brush's outer edge): the corners of its
+    /// square-ended quad, `pad` further out. A short piece of a wide stroke (the pieces a taper
+    /// is cut into) covers a box about as long as the piece, not one as wide as the brush both
+    /// ways, so its rows and GPU tiles don't visit pixels its square ends then reject.
+    pub fn bounds(&self, ra: f64, rb: f64, pad: f64) -> [f64; 4] {
+        let (a, b) = (self.a, self.b);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = (dx * dx + dy * dy).sqrt();
+        if l <= 1e-12 {
+            let r = ra.max(rb) + pad;
+            return [a[0] - r, a[1] - r, a[0] + r, a[1] + r];
+        }
+        let n = [-dy / l, dx / l];
+        let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for (p, r) in [(a, ra), (b, rb)] {
+            for side in [-1.0, 1.0] {
+                let q = [p[0] + n[0] * r * side, p[1] + n[1] * r * side];
+                bb = [bb[0].min(q[0]), bb[1].min(q[1]), bb[2].max(q[0]), bb[3].max(q[1])];
+            }
+        }
+        [bb[0] - pad, bb[1] - pad, bb[2] + pad, bb[3] + pad]
+    }
+
+    /// The box around the pixels [`raster_ribbons`] can cover for this ribbon: its brush's outer
+    /// edge is half a pixel beyond its half-width, and a pixel's slack past the square ends and
+    /// edges covers the end slack and the pixel-centre rounding.
+    pub(crate) fn raster_bounds(&self) -> [f64; 4] {
+        self.bounds(self.ra + 0.5, self.rb + 0.5, 1.0)
+    }
+
+    /// The ribbon's coverage of the pixel centred at `(px, py)` with brush `hard`ness (0..=1),
+    /// `None` outside it: the distance is measured across the ribbon, against its half-width
+    /// where the pixel centre falls along it.
+    pub(crate) fn coverage(&self, px: f64, py: f64, hard: f64) -> Option<f32> {
+        let (dx, dy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
+        let l2 = dx * dx + dy * dy;
+        if l2 <= 1e-12 {
+            return None;
+        }
+        let l = l2.sqrt();
+        let along = ((px - self.a[0]) * dx + (py - self.a[1]) * dy) / l;
+        if !(-RIBBON_END_SLACK..=l + RIBBON_END_SLACK).contains(&along) {
+            return None;
+        }
+        let t = along / l;
+        let r = self.ra + (self.rb - self.ra) * t.clamp(0.0, 1.0);
+        let d = ((px - self.a[0]) * dy - (py - self.a[1]) * dx).abs() / l;
+        let (inner, outer) = (r * hard - 0.5, r + 0.5);
+        if d >= outer {
+            return None;
+        }
+        Some(if d <= inner { 1.0 } else { 1.0 - smoothstep(inner as f32, outer as f32, d as f32) })
+    }
+}
+
+/// Max-combine ribbons into `out` with the brush falloff of [`raster_segs`]: the distance is
+/// measured across the ribbon, against its half-width where the pixel centre falls along it.
+/// (Not from the slanted edge: that would squeeze a soft brush's falloff on a steep taper and
+/// leave a seam where it meets the full-width body, which has the same formula at the same
+/// half-width.) Each ribbon visits only the pixels in its [`Ribbon::raster_bounds`].
+pub(crate) fn raster_ribbons(out: &mut Plane, ribbons: &[Ribbon], hardness: f64) {
+    let (w, h) = (out.w, out.h);
+    if w == 0 || h == 0 || ribbons.is_empty() {
+        return;
+    }
+    let bounds: Vec<[f64; 4]> = ribbons.iter().map(Ribbon::raster_bounds).collect();
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); h];
+    for (i, bb) in bounds.iter().enumerate() {
+        let y0 = bb[1].floor().max(0.0) as usize;
+        let y1 = bb[3].ceil().min(h as f64);
+        if y1 <= 0.0 || y0 >= h {
+            continue;
+        }
+        for row in buckets.iter_mut().take(y1 as usize).skip(y0) {
+            row.push(i as u32);
+        }
+    }
+    let hard = hardness.clamp(0.0, 1.0);
+    out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let py = y as f64 + 0.5;
+        for &i in &buckets[y] {
+            let (s, bb) = (ribbons[i as usize], bounds[i as usize]);
+            let x0 = bb[0].floor().max(0.0) as usize;
+            let x1 = (bb[2].ceil().max(0.0) as usize).min(w);
+            for (x, o) in row.iter_mut().enumerate().take(x1).skip(x0) {
+                if let Some(c) = s.coverage(x as f64 + 0.5, py, hard)
+                    && c > *o
+                {
+                    *o = c;
+                }
+            }
+        }
+    });
+}
+
 /// Segments along a polyline (buffer px).
 pub fn poly_segs(pts: &[[f64; 2]], closed: bool, r: f64, v: f32, out: &mut Vec<Seg>) {
     let n = pts.len();

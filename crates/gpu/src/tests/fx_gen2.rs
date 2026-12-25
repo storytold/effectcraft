@@ -112,6 +112,22 @@ fn strokes() {
     env_case("ec.generate.stroke", &[]);
     env_case("ec.generate.stroke", &[("allMasks", on()), ("spacing", n(80.0)), ("paintStyle", e(1)), ("end", n(70.0)), ("brushSize", n(6.0))]);
     env_case("ec.generate.stroke", &[("path", n(3.0)), ("paintStyle", e(2)), ("start", n(20.0)), ("brushHardness", n(10.0))]);
+    env_case(
+        "ec.generate.stroke",
+        &[
+            ("strokeTaper/startLength", n(30.0)),
+            ("strokeTaper/endLength", n(2.0)),
+            ("strokeTaper/endShape", e(2)),
+            ("brushSize", n(14.0)),
+            ("brushHardness", n(50.0)),
+        ],
+    );
+    // A brush wider than the layer with a long taper: its pieces are short and wide ribbons,
+    // binned to the tiles their square-ended quads reach.
+    env_case(
+        "ec.generate.stroke",
+        &[("strokeTaper/startLength", n(60.0)), ("strokeTaper/endLength", n(40.0)), ("brushSize", n(90.0)), ("brushHardness", n(70.0))],
+    );
     env_case("ec.generate.scribble", &[]);
     env_case("ec.generate.scribble", &[("scribble", e(1)), ("fillType", e(2)), ("edgeOptions/endCap", e(2)), ("edgeOptions/join", e(1)), ("composite", e(0))]);
     env_case(
@@ -210,4 +226,34 @@ fn paint_beads_new_controls_render_on_the_cpu() {
     ] {
         assert!(!gpu_runs(&vals), "{vals:?} stays on the CPU");
     }
+}
+
+/// A ribbon's square end far from the origin falls where the CPU puts it: the GPU gets the
+/// start as whole pixels plus a fraction, not as an absolute f32 that rounds it by up to half
+/// the end slack (subtracted as integers in the kernel, which a compiler cannot regroup into
+/// the absolute position again). Here the full-width body starts 0.0011 px after a pixel centre
+/// 95 px off the axis, outside the 0.01 px taper there; as an absolute f32 that start rounds to
+/// 0.00098 px after it, inside the slack, and the 100 px brush covered the pixel fully.
+#[test]
+fn stroke_body_end_far_from_the_origin_matches_cpu() {
+    use effectcraft_effects::EffectCtx;
+    let Some(g) = crate::tests::gpu() else { return };
+    let spec = effectcraft_effects::find("ec.generate.stroke").unwrap();
+    let (w, h) = (8192u32, 256u32);
+    let mut params = effectcraft_effects::Params {
+        values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, [w as f64, h as f64]))).collect(),
+    };
+    for (k, v) in [("brushSize", n(200.0)), ("brushHardness", n(100.0)), ("paintStyle", e(1)), ("strokeTaper/startLength", n(0.01))] {
+        params.values.insert(k.into(), v);
+    }
+    let masks =
+        vec![effectcraft_effects::MaskShape { name: "Mask 1".into(), points: vec![[8000.4911, 128.5], [8100.4911, 128.5]], closed: false, inverted: false }];
+    let env = effectcraft_effects::EffectEnv { masks: &masks, ..Default::default() };
+    let ctx = || EffectCtx { params: &params, time: 0.0, layer_size: [w as f64, h as f64], seed: 1, adjustment: false, env };
+    let buf = effectcraft_effects::Buf { img: effectcraft_effects::Image::new(w, h), offset: [0.0, 0.0], scale: 1.0 };
+    let cpu = (spec.render)(&ctx(), buf.clone());
+    let gpu = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("the GPU runs the stroke");
+    let at = |b: &effectcraft_effects::Buf| b.img.data[223 * w as usize + 8000][3];
+    assert!(at(&cpu) < 0.01, "the CPU leaves pixel (8000, 223) outside the taper: {}", at(&cpu));
+    assert!(at(&gpu) < 0.01, "the GPU covers pixel (8000, 223), outside the taper: {}", at(&gpu));
 }
