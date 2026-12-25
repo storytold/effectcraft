@@ -30,6 +30,8 @@ struct Tok {
     nl: bool,
     /// The functions around it: what a template's `${…}` are within.
     within: Within,
+    /// A `*` that marks a generator method (`static *g() {}`), so no multiplication.
+    method_star: bool,
 }
 
 impl Tok {
@@ -244,6 +246,8 @@ struct Code {
     /// The last character of code (not white space, not in a comment) and its index; a string or a
     /// regex counts as one `"`, a template as one `` ` ``, so a `/` here is a division.
     last: Option<(char, usize)>,
+    /// Whether the character noted last is a `*` that marks a generator method.
+    method_star: bool,
     /// When `last` ends a name: where the name starts and whether it is a member's name (`a.x`,
     /// `a?.x`, `this.#x`; not after `...`) or a key (`{x: 1}`), so no keyword.
     word: Option<(usize, bool)>,
@@ -410,6 +414,7 @@ impl Code {
         } else if is("case") {
             self.case = Some((self.parens.len(), 0));
         }
+        self.method_star = false;
         if let Some(body) = self.among_keys() {
             let key_async = self.word_key && self.word_is(c, "async") && !new_line;
             let star = ch == '*'
@@ -420,6 +425,7 @@ impl Code {
                 b.method.asyncs |= key_async && (is_ident_part(ch) || matches!(ch, '[' | '"' | '*' | '#'));
                 b.method.generator |= star;
             }
+            self.method_star = star;
         }
     }
 
@@ -920,7 +926,8 @@ fn lex(c: &[char], mut i: usize, to_close: bool, last_close: usize, mut code: Co
             Kind::Template => code.last = Some((ch, i - 1)),
             Kind::Punct => (start..i).for_each(|k| code.note(c, c[k], k)),
         }
-        out.push(Tok { kind, text: c[start..i].iter().collect(), ws: std::mem::take(&mut ws), nl, within: code.within });
+        let method_star = kind == Kind::Punct && code.method_star;
+        out.push(Tok { kind, text: c[start..i].iter().collect(), ws: std::mem::take(&mut ws), nl, within: code.within, method_star });
     }
     (out, ws, None)
 }
@@ -1148,7 +1155,7 @@ fn bin(a: Piece, op: &str, op_ws: &str, b: Piece) -> Piece {
 }
 
 fn is_arith(item: &Item) -> bool {
-    item.tok().is_some_and(|t| t.kind == Kind::Punct && matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%"))
+    item.tok().is_some_and(|t| t.kind == Kind::Punct && !t.method_star && matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%"))
 }
 
 /// Parse `operand (op operand)*` from `i`.
@@ -1704,7 +1711,8 @@ fn every_name(c: &[char], names: &mut Names) {
                     break;
                 }
             }
-            names.add(&Tok { kind: Kind::Ident, text: c[start..i].iter().collect(), ws: String::new(), nl: false, within: Within::default() });
+            let text = c[start..i].iter().collect();
+            names.add(&Tok { kind: Kind::Ident, text, ws: String::new(), nl: false, within: Within::default(), method_star: false });
         } else if c[i].is_ascii_digit() {
             while i < c.len() && is_ident_part(c[i]) {
                 i += 1;
@@ -2301,6 +2309,26 @@ mod tests {
         assert_eq!(n(&rewrite("typeof a + 'x'")), n("__add(typeof a,  'x')"));
         assert_eq!(n(&rewrite("i++ + 1")), n("__add(i++,  1)"));
         assert_eq!(n(&rewrite("2 ** 3 * 2")), n("__mul(2 ** 3,  2)"));
+    }
+
+    #[test]
+    fn the_star_of_a_static_or_async_generator_method_is_no_product() {
+        for src in [
+            "class C { static *g() { yield 7 } }",
+            "class C { static *[Symbol.iterator]() { yield 3; yield 4 } }",
+            "class C { async *g() { yield 7 } }",
+            "class C { static async *g() { yield 7 } }",
+            "class C { a() {} static *g() {} static async *[k]() {} }",
+            "var o = { async *g() { yield 7 } };",
+            "var o = { a: 1, async *[k]() {} };",
+        ] {
+            assert_eq!(rewrite(src), src);
+        }
+        // `static` and `async` as plain names are still multiplied.
+        assert_eq!(n(&rewrite("static * 2")), n("__mul(static, 2)"));
+        assert_eq!(n(&rewrite("async * f(1)")), n("__mul(async, f(1))"));
+        assert_eq!(n(&rewrite("o = { a: async * 2 }")), n("o = { a: __mul(async, 2) }"));
+        assert_eq!(n(&rewrite("class C { x = static * 2 }")), n("class C { x = __mul(static, 2) }"));
     }
 
     #[test]
