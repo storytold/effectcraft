@@ -326,14 +326,19 @@ fn curves<'a>(app: &EffectcraftApp, comp: &'a Comp, ectx: &EvalCtx, tm: TMap, pl
                 let mut handles = vec![];
                 let mut side_speeds = vec![];
                 for out_side in [false, true] {
+                    // Speed keys average both sides. Value keys only need easing for visible
+                    // handles, and a linear spatial side would measure the whole path segment.
+                    let interp = if out_side { k.out_interp } else { k.in_interp };
+                    if !speed && (spatial || !ks || k.muted || interp != Interp::Bezier) {
+                        continue;
+                    }
                     let Some(e) = side_ease(&pr.keys, i, ed, pr.spatial, out_side) else { continue };
                     let j = if out_side { i + 1 } else { i - 1 };
                     let dur = (pr.keys[j].time.seconds() - k.time.seconds()).abs();
                     side_speeds.push(e.speed.abs());
                     let dt = e.influence * dur * if out_side { 1.0 } else { -1.0 };
-                    let (hv, show) = if speed { (e.speed.abs(), true) } else { (k.value.components().get(d).copied().unwrap_or(0.0) + e.speed * dt, !spatial) };
-                    let bezier = if out_side { k.out_interp == Interp::Bezier } else { k.in_interp == Interp::Bezier };
-                    if ks && !k.muted && show && (bezier || speed) {
+                    if ks && !k.muted {
+                        let hv = if speed { e.speed.abs() } else { k.value.components().get(d).copied().unwrap_or(0.0) + e.speed * dt };
                         handles.push(Handle { out: out_side, t: kt + dt, v: hv, speed: e.speed, dur });
                     }
                 }
@@ -1225,6 +1230,48 @@ mod tests {
     use super::{HOLD_EDGE, sample_times};
     use effectcraft_engine::keyframe::{Keyframe, Value, evaluate};
     use effectcraft_engine::time::Tick;
+
+    #[test]
+    fn value_handles_only_on_visible_bezier_sides() {
+        use super::*;
+        use effectcraft_engine::project::{ItemId, LayerSource, build};
+        use effectcraft_engine::time::FrameRate;
+
+        let mut app = EffectcraftApp::new(Default::default());
+        let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(4.0));
+        let mut layer = build::layer(&mut Default::default(), &comp, "Layer", LayerSource::Null, (64, 64), None);
+        let lid = layer.id;
+        let tr = layer.transform_mut().unwrap();
+        for name in ["position", "opacity"] {
+            let prop = tr.get_mut(name).unwrap();
+            for i in 0..4 {
+                let time = Tick::from_seconds_f64(i as f64);
+                let mut k = Keyframe::new(time, prop.value.clone());
+                k.out_interp = Interp::Bezier;
+                k.muted = i == 2;
+                if i != 0 {
+                    app.session.state.selected_keys.push(KeyRef { layer: lid, prop: prop.uid, time });
+                }
+                prop.keys.push(k);
+            }
+        }
+        comp.layers.push(layer);
+        app.ui.timeline.graph_show_selected = true;
+        let ctx = EvalCtx::new(&app.session.project, ItemId(1), &comp, Tick::ZERO);
+        let plot = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+        let tm = TMap { x0: 0.0, start: 0.0, pps: 25.0 };
+        let pal = GraphPalette::new(&app.tokens);
+        let values = curves(&app, &comp, &ctx, tm, plot, false, &pal);
+        let mut handles = vec![];
+        for c in &values {
+            for k in &c.keys {
+                handles.extend(k.handles.iter().map(|h| (c.editable, k.time, h.out)));
+            }
+        }
+        assert_eq!(handles, [(true, Tick::from_seconds_f64(1.0), true)]);
+        let speeds = curves(&app, &comp, &ctx, tm, plot, true, &pal);
+        assert!(speeds.iter().any(|c| !c.editable && c.keys[1].handles.len() == 2));
+    }
 
     /// The value-graph polyline of `keys` (layer time = comp time) sampled at `times`.
     fn polyline(keys: &[Keyframe], times: &[f64]) -> Vec<(f64, f64)> {
