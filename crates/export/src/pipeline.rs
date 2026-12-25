@@ -1181,7 +1181,7 @@ impl<'a> Cx<'a> {
 /// The render log's account of the encoder: every encoder here is built in and runs on the
 /// CPU (no hardware encoder is used), with the codec settings of the Output Module.
 pub(crate) fn describe_encoder(om: &OutputModule) -> String {
-    use effectcraft_project::render_queue::{ProResProfile, WebmVideoCodec};
+    use effectcraft_project::render_queue::WebmVideoCodec;
     let rate = |om: &OutputModule| match om.codec.rate_control {
         effectcraft_project::render_queue::RateControlMode::Bitrate => format!("{} kbps", om.bitrate_kbps),
         effectcraft_project::render_queue::RateControlMode::Quality => format!("constant quality {}", om.codec.quality),
@@ -1190,11 +1190,7 @@ pub(crate) fn describe_encoder(om: &OutputModule) -> String {
     let settings = match om.format {
         OutputFormat::H264 => format!(", {} kbps", om.bitrate_kbps),
         OutputFormat::Hevc | OutputFormat::Av1 => format!(", profile {}, {}", om.codec.profile.label(), rate(om)),
-        // (alpha needs a 4444 flavour: the encoder promotes the profile, so the log names that one)
-        OutputFormat::ProRes => {
-            let profile = if om.channels == Channels::Rgba && !om.prores_profile.is_4444() { ProResProfile::P4444 } else { om.prores_profile };
-            format!(", profile {}", profile.label())
-        }
+        OutputFormat::ProRes => format!(", profile {}", om.effective_prores_profile().label()),
         // (WebM carries VP9 or AV1: the log names the one that is written)
         OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Av1 => {
             label = "WebM (AV1 + Opus)".to_string();

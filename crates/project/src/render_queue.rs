@@ -619,7 +619,7 @@ impl OutputFormat {
         match self {
             Hevc | Av1 | WebM => &[8, 10],
             PngSequence | TiffSequence => &[8, 16],
-            ProRes => &[10],
+            ProRes => &[10, 12],
             ExrSequence => &[16, 32],
             Wav | Aiff => &[16, 24, 32],
             H264 | Uncompressed | JpegSequence | TargaSequence | Gif => &[8],
@@ -1359,6 +1359,11 @@ impl Default for OutputModule {
 }
 
 impl OutputModule {
+    /// Only the 4444 profiles can store RGB + Alpha. Keep an explicit XQ selection.
+    pub fn effective_prores_profile(&self) -> ProResProfile {
+        if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { ProResProfile::P4444 } else { self.prores_profile }
+    }
+
     /// Bits per colour channel (or per audio-only sample) written by this specific module.
     pub fn output_bits(&self) -> u32 {
         match self.format {
@@ -1372,6 +1377,13 @@ impl OutputModule {
                 AudioFormat::S24 => 24,
                 AudioFormat::F32 => 32,
             },
+            OutputFormat::ProRes => {
+                if self.effective_prores_profile().is_4444() {
+                    12
+                } else {
+                    10
+                }
+            }
             OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Vp9 => 8,
             OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => self.codec.profile.bit_depth().into(),
             fixed => fixed.bit_depths()[0],
@@ -1419,7 +1431,7 @@ impl OutputModule {
         }
         match self.format {
             OutputFormat::H264 => v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps))),
-            OutputFormat::ProRes => v.push(("Codec", self.prores_profile.label().into())),
+            OutputFormat::ProRes => v.push(("Codec", self.effective_prores_profile().label().into())),
             OutputFormat::ExrSequence => {
                 v.push(("Compression", self.exr_compression_label()));
                 v.push(("Bit Depth", self.exr_bit_depth.label().into()));
@@ -1522,10 +1534,7 @@ impl OutputModule {
         let ch = self.channels.label();
         match self.format {
             OutputFormat::H264 => format!("H.264 · {} kbps", self.bitrate_kbps),
-            OutputFormat::ProRes => format!(
-                "{} · {ch}",
-                if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { "Apple ProRes 4444" } else { self.prores_profile.label() }
-            ),
+            OutputFormat::ProRes => format!("{} · {ch}", self.effective_prores_profile().label()),
             OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
             OutputFormat::PngSequence | OutputFormat::TiffSequence if self.still_bit_depth == StillBitDepth::Bpc16 => {
                 format!("{} · 16 bpc · {ch}", self.format.label())
@@ -2365,6 +2374,22 @@ mod tests {
         assert_eq!((m.output.as_str(), m.channels), ("/out/Comp 1_[#####].tga", Channels::Rgba));
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(serde_json::from_str::<OutputModule>(&json).unwrap().format, f);
+    }
+
+    #[test]
+    fn prores_colour_depth_follows_the_profile_that_writes_the_frame() {
+        let mut om = OutputModule::for_format(OutputFormat::ProRes);
+        assert_eq!(om.output_bits(), 10);
+        om.channels = Channels::Rgba;
+        assert_eq!(om.output_bits(), 12);
+        assert!(om.describe().iter().any(|(k, v)| *k == "Codec" && v == ProResProfile::P4444.label()));
+        om.prores_profile = ProResProfile::P4444Xq;
+        assert!(om.summary().contains("4444 XQ"));
+        om.channels = Channels::Rgb;
+        assert_eq!(om.output_bits(), 12);
+        om.prores_profile = ProResProfile::Hq;
+        om.channels = Channels::Alpha;
+        assert_eq!(om.output_bits(), 10);
     }
 
     #[test]
