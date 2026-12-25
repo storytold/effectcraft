@@ -534,11 +534,11 @@ fn user_dir(s: &Session) -> Option<PathBuf> {
 /// File names of the user templates (`*.ectemplate`), sorted.
 pub fn user_files(s: &Session) -> Vec<String> {
     let Some(cfg) = &s.config else { return vec![] };
+    let is_template = |name: &str| name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(EXT));
     let mut v: Vec<String> = match user_dir(s) {
-        Some(d) => cfg.files().list(&d).into_iter().map(|(n, _)| n).collect(),
-        None => cfg.list(TEMPLATES_DIR),
+        Some(d) => cfg.files().list_matching(&d, &is_template).into_iter().map(|(n, _)| n).collect(),
+        None => cfg.list(TEMPLATES_DIR).into_iter().filter(|n| is_template(n)).collect(),
     };
-    v.retain(|n| n.to_ascii_lowercase().ends_with(&format!(".{EXT}")));
     v.sort();
     v
 }
@@ -1104,6 +1104,23 @@ mod tests {
         let e = s.execute("templates.saveAs", json!({"name": "Past Limit"})).unwrap_err();
         assert!(e.to_string().contains("can't be saved"), "{e}");
         assert!(list(&s).iter().all(|t| t.builtin || t.name == "At Limit"));
+    }
+
+    #[test]
+    fn template_listing_filters_files_and_sorts_like_the_memory_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Session { config: Some(Arc::new(DirConfig::new(dir.path()))), ..Default::default() };
+        let memory = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        for file in ["z.ectemplate", "A.eCTemplate", "thumbnail.png", "ectemplate", "old.ectemplate.bak"] {
+            write_user(&disk, file, &[]).unwrap();
+            write_user(&memory, file, &[]).unwrap();
+        }
+        let folder = dir.path().join(TEMPLATES_DIR);
+        std::fs::create_dir(folder.join("folder.ectemplate")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("z.ectemplate", folder.join("link.ectemplate")).unwrap();
+        assert_eq!(user_files(&disk), ["A.eCTemplate", "z.ectemplate"]);
+        assert_eq!(user_files(&memory), user_files(&disk));
     }
 
     #[test]
