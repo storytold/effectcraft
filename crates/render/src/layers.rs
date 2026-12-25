@@ -674,6 +674,10 @@ impl<'a> Renderer<'a> {
         use effectcraft_project::Node;
 
         let LayerSource::Solid { item } = layer.source else { return None };
+        // Expression layers are rejected by `solid_blur`; don't evaluate them here either.
+        if cache::has_expression(&layer.props) {
+            return None;
+        }
         let [Node::Group(g)] = layer.effects()?.children.as_slice() else { return None };
         let Value::Scalar(radius) = ctx.value(layer, g.get("radius")?) else { return None };
         Some((item, radius.to_bits()))
@@ -684,6 +688,10 @@ impl<'a> Renderer<'a> {
         use effectcraft_project::{GroupKind, Node};
 
         let LayerSource::Solid { item } = layer.source else { return None };
+        // A layer with an expression is never shared, so reject it before evaluating anything.
+        if cache::has_expression(&layer.props) {
+            return None;
+        }
         if layer.switches.adjustment
             || !layer.switches.effects
             || layer.switches.collapse
@@ -712,9 +720,6 @@ impl<'a> Renderer<'a> {
         let Value::Scalar(iterations) = value("iterations")? else { return None };
         let Value::Enum(dimensions) = value("dimensions")? else { return None };
         let Value::Bool(repeat_edge) = value("repeatEdge")? else { return None };
-        if cache::has_expression(&layer.props) {
-            return None;
-        }
         Some(SolidBlur { item, quality: self.quality(layer), radius: radius.to_bits(), iterations: iterations.to_bits(), dimensions, repeat_edge })
     }
 
