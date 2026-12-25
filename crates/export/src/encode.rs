@@ -366,6 +366,26 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
 
 type Writer<'f, 's> = Mp4Writer<&'f mut crate::out::Out<'s>>;
 
+// Keep the render batches (and PCM interleaving) unchanged. Limit extra live encoder
+// storage to four frames, budgeting 192 MiB for 10-bit planes and packets at 12 B/pixel.
+fn mov_workers(w: u32, h: u32) -> usize {
+    let pixels = (u64::from(w) * u64::from(h)).max(1);
+    (192 * 1024 * 1024 / 12 / pixels).clamp(1, 4) as usize
+}
+
+fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result<Vec<Packet>> {
+    match px {
+        Pixels::Rgba(rgba) => venc.encode(rgba, index),
+        Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
+    }
+}
+
+// Indexed collect preserves frame order, including which error the writer encounters first.
+fn encode_window(encoders: &mut [Box<dyn VideoEncoder>], frames: &[Pixels], start: u64) -> Vec<Result<Vec<Packet>>> {
+    debug_assert!(frames.len() <= encoders.len());
+    encoders.par_iter_mut().zip(frames).enumerate().map(|(k, (v, px))| encode_pixels(v.as_mut(), px, start + k as u64)).collect()
+}
+
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
@@ -374,16 +394,20 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         c => c,
     };
     let codes = output_codes(&job.project.settings, channels);
-    let mut venc: Box<dyn VideoEncoder> = match fmt {
-        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
-        OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
-        OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
-        OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
-        _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
+    let make_encoder = || -> Result<Box<dyn VideoEncoder>> {
+        Ok(match fmt {
+            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
+            _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
+        })
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let batch = batch_size();
-    let yuv = venc.takes_yuv420();
+    let workers = if brand == Brand::Mov { mov_workers(w, h).min(st.total.clamp(1, batch) as usize) } else { 1 };
+    let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
+    let yuv = encoders[0].takes_yuv420();
     let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
         let px = job.pixels(&img, comp, channels, w, h);
         if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) }
@@ -395,9 +419,19 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let batch_frames = async |ks: Vec<u64>| -> Vec<Pixels> {
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
-    let encode = |venc: &mut Box<dyn VideoEncoder>, px: &Pixels, index: u64| match px {
-        Pixels::Rgba(rgba) => venc.encode(rgba, index),
-        Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
+    let encode_batch = |encoders: &mut [Box<dyn VideoEncoder>], frames: &[Pixels], start: u64, emit: &mut dyn FnMut(Vec<Packet>) -> Result<()>| {
+        for (i, window) in frames.chunks(encoders.len()).enumerate() {
+            let index = start + (i * encoders.len()) as u64;
+            if let [px] = window {
+                // Stateful MP4 encoders always use this serial path.
+                emit(job.timed(Stage::Encode, || encode_pixels(encoders[0].as_mut(), px, index))?)?;
+            } else {
+                for packets in job.timed(Stage::Encode, || encode_window(encoders, window, index)) {
+                    emit(packets?)?;
+                }
+            }
+        }
+        Ok::<_, ExportError>(())
     };
 
     let beside = crate::pipeline::Beside::shared();
@@ -411,9 +445,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let (pending, mut ready) = job
         .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
-            for (k, px) in first.iter().enumerate() {
-                pending.extend(job.timed(Stage::Encode, || encode(&mut venc, px, k as u64))?);
-            }
+            encode_batch(&mut encoders, &first, 0, &mut |ps| {
+                pending.extend(ps);
+                Ok(())
+            })?;
             Ok(pending)
         })
         .await?;
@@ -440,7 +475,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let mut entry = venc.sample_entry();
+    let mut entry = encoders[0].sample_entry();
     if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
         let (fw, fh) = job.settings.output_size(comp);
         let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
@@ -455,7 +490,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
     }
     let mut vcfg = TrackConfig::new(entry, rate.num as u32);
-    if let Some(start) = venc.media_start() {
+    if let Some(start) = encoders[0].media_start() {
         // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
         // from the media duration and drop the last frame.
         let frames_ts = st.total as i128 * rate.den as i128;
@@ -530,10 +565,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let frames = std::mem::take(&mut ready);
         let (done, next) = job
             .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
-                for (k, px) in frames.iter().enumerate() {
-                    let ps = job.timed(Stage::Encode, || encode(&mut venc, px, i + k as u64))?;
-                    job.timed(Stage::Write, || write_video(&mut mux, ps))?;
-                }
+                encode_batch(&mut encoders, &frames, i, &mut |ps| job.timed(Stage::Write, || write_video(&mut mux, ps)))?;
                 audio_until(&mut mux, frame_end_time(end), &mut cursor)
             })
             .await?;
@@ -542,7 +574,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         st.advance(end - i)?;
         i = end;
     }
-    let tail = job.timed(Stage::Encode, || venc.flush())?;
+    let tail = job.timed(Stage::Encode, || encoders[0].flush())?;
     job.timed(Stage::Write, || write_video(&mut mux, tail))?;
     audio_until(&mut mux, span_end, &mut cursor)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
@@ -562,6 +594,41 @@ mod tests {
     use effectcraft_raster::yuv::{UNIT8, round_pos};
 
     use super::*;
+
+    #[test]
+    fn mov_window_matches_serial_packets_in_frame_order() {
+        let frames: Vec<_> = (0..3).map(|k| Pixels::Rgba((0..32 * 16 * 4).map(|i| (i + k * 37) as u8).collect())).collect();
+        for raw in [false, true] {
+            let make = || -> Box<dyn VideoEncoder> {
+                if raw {
+                    Box::new(crate::uncompressed::Raw::new(32, 16, true).unwrap())
+                } else {
+                    Box::new(ProRes::new(32, 16, ProResProfile::Hq, Channels::Rgba, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 }))
+                }
+            };
+            let mut serial = make();
+            let mut workers: Vec<_> = (0..frames.len()).map(|_| make()).collect();
+            let packets = encode_window(&mut workers, &frames, 0);
+            assert_eq!(packets.len(), frames.len());
+            for (k, actual) in packets.into_iter().enumerate() {
+                let expected = encode_pixels(serial.as_mut(), &frames[k], k as u64).unwrap();
+                let actual = actual.unwrap();
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!((&actual[0].data, actual[0].key, actual[0].cto), (&expected[0].data, expected[0].key, expected[0].cto));
+            }
+        }
+    }
+
+    #[test]
+    fn mov_window_keeps_errors_in_place_and_limits_large_frames() {
+        assert_eq!(mov_workers(u32::MAX, u32::MAX), 1);
+        assert!(mov_workers(1920, 1080) > mov_workers(3840, 2160));
+        // Only the second worker requires a longer row. Reusing the first encoder would hide the error.
+        let mut workers: Vec<Box<dyn VideoEncoder>> = (1..=3).map(|w| Box::new(crate::uncompressed::Raw::new(w, 1, false).unwrap()) as _).collect();
+        let frames = [Pixels::Rgba(vec![1; 4]), Pixels::Rgba(vec![2; 4])];
+        let results = encode_window(&mut workers, &frames, 5);
+        assert!(matches!(results.as_slice(), [Ok(_), Err(ExportError::Encode(_))]));
+    }
 
     /// The conversion as first written (per-pixel division and `f32::round`).
     fn yuv420_reference(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
