@@ -2325,6 +2325,20 @@ impl ApvFrameCache {
 }
 
 impl CraftMediaSource {
+    /// Feed the next indexed packet, advancing the cursor only after a successful decode.
+    fn feed_video_packet(&self, state: &mut PacketVideoState, video_idx: usize, target_pts: i64, want_draft: bool) -> Result<()> {
+        let is_isobmff = matches!(&self.file, ContainerFile::Isobmff(_));
+        let idx = state.next_decode_idx;
+        let pts = self.file.sample_pts(video_idx, idx);
+        let pkt = self.file.read_sample(&*self.source, video_idx, idx)?;
+        let started = stats::timer();
+        let frames = decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(video_decode_error)?;
+        stats::add_decode_time(started);
+        stats::decoded(1);
+        state.next_decode_idx = idx + 1;
+        push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)
+    }
+
     fn apv_frame(&self, track: &isobmff::Track, video_idx: usize, cache: &ApvFrameCache, time: Tick) -> Result<Arc<VideoFrame>> {
         // The admitted fine timebase uses Film's nearest-unit lookup, not the floor used
         // by other shared routes. Track selection timing is distinct from the frame's pts.
@@ -2435,21 +2449,12 @@ impl MediaSource for CraftMediaSource {
         }
 
         let sample_count = self.file.sample_count(video_idx);
-        let is_isobmff = matches!(&self.file, ContainerFile::Isobmff(_));
         while !state.decoded.iter().any(|c| c.pts >= target_pts && c.serves(want_draft)) {
             if cancelled() {
                 return Err(MediaError::Cancelled);
             }
             if state.next_decode_idx < sample_count {
-                let idx = state.next_decode_idx;
-                let pts = self.file.sample_pts(video_idx, idx);
-                let pkt = self.file.read_sample(&*self.source, video_idx, idx)?;
-                let started = stats::timer();
-                let frames = decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(video_decode_error)?;
-                stats::add_decode_time(started);
-                stats::decoded(1);
-                state.next_decode_idx = idx + 1;
-                push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)?;
+                self.feed_video_packet(state, video_idx, target_pts, want_draft)?;
             } else if !state.flushed {
                 let started = stats::timer();
                 let frames = state.decoder.flush().map_err(video_decode_error)?;
