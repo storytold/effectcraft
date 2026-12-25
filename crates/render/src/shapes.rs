@@ -481,7 +481,6 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
             "repeater" => {
                 let copies = ctx.f(layer, g, "copies", 3.0).max(0.0);
                 let offset = ctx.f(layer, g, "offset", 0.0);
-                let n = copies.ceil() as usize;
                 let Some(tr) = g.sub("transform") else { continue };
                 let anchor = ctx.v2(layer, tr, "anchor", [0.0; 2]);
                 let pos = ctx.v2(layer, tr, "position", [100.0, 0.0]);
@@ -499,6 +498,14 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                 let base_draws = std::mem::take(&mut draws);
                 let base_live = std::mem::take(&mut live);
                 let base_slots = used_slots(&base_live, &base_draws);
+                // Copies share a budget with what is under them (a Repeater above another
+                // repeats all its copies): as many as fit are made, and the rest are left out.
+                let fit = repeater_copies(base_slots.len().max(base_draws.len()));
+                if copies > fit as f64 {
+                    log::warn!("shape repeater: {copies} copies of {} paths are too many; {fit} are made", base_slots.len().max(base_draws.len()));
+                }
+                let copies = copies.min(fit as f64);
+                let n = copies.ceil() as usize;
                 // Each copy gets its own transformed slots, so operators below the repeater act on
                 // the repeated geometry (copy order: original first).
                 let mut copy_maps: Vec<std::collections::HashMap<usize, usize>> = Vec::with_capacity(n);
@@ -852,6 +859,15 @@ pub fn stroke_region(paths: &[BezPath], style: &StrokeStyle) -> Option<BezPath> 
     let o = effectcraft_path::stroke_outline(paths, style, 1.0)?;
     let r = effectcraft_path::boolean::normalize(&o, FillRule::NonZero);
     (!r.elements().is_empty()).then_some(r)
+}
+
+/// Most path copies and draws one Repeater makes (what is under it counts for each copy).
+const MAX_REPEATED: usize = 1 << 21;
+
+/// How many copies of `per` paths or draws a Repeater may make: the budget over `per`, and at
+/// least one.
+fn repeater_copies(per: usize) -> usize {
+    (MAX_REPEATED / per.max(1)).max(1)
 }
 
 /// The same painted source bounds used by `render_in`, including stroke/AA padding,
