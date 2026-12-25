@@ -2,7 +2,7 @@
 //! inspection for the Keyframe Velocity / Keyframe Interpolation dialogs.
 
 use effectcraft_keyframe::{Ease, Interp, Keyframe, ShapePath, Value as KValue, key_at, retime_roving, side_ease};
-use effectcraft_project::{ItemId, LayerId, Property, Uid};
+use effectcraft_project::{ItemId, LayerId, Project, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -378,7 +378,22 @@ fn nearest_key(keys: &[Keyframe], t: Tick) -> Option<usize> {
 
 /// Set one side's temporal ease of a key (Graph Editor handle drags, scripting).
 fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
-    let (cid, lid, uid) = prop_ref(s, p, "keys.setEase")?;
+    // Resolve targets before borrowing the session for one copy-on-write edit per drag frame.
+    let updates = match p.get("updates") {
+        None => std::slice::from_ref(p),
+        Some(Value::Array(items)) if !items.is_empty() => items.as_slice(),
+        _ => return Err(bad("keys.setEase", "`updates` must be a non-empty array")),
+    };
+    let targets = updates.iter().map(|item| prop_ref(s, item, "keys.setEase")).collect::<Result<Vec<_>>>()?;
+    s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
+        for (target, item) in targets.into_iter().zip(updates) {
+            apply_ease(proj, target, item)?;
+        }
+        Ok(Value::Null)
+    })
+}
+
+fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &Value) -> Result<()> {
     let t = Tick::from_seconds_f64(f_p(p, "time").ok_or_else(|| bad("keys.setEase", "missing `time`"))?);
     let out = match str_p(p, "side") {
         Some("in") => false,
@@ -388,58 +403,56 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
     let dim = uint_fit::<usize>(p, "dim")?;
     let speed = f_p(p, "speed");
     let influence = f_p(p, "influence").map(|v| (v / 100.0).clamp(0.001, 1.0));
-    s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
-        let l = super::layer_mut(proj, cid, lid)?;
-        if l.switches.locked {
-            return Err(bad("keys.setEase", "the layer is locked"));
+    let l = super::layer_mut(proj, cid, lid)?;
+    if l.switches.locked {
+        return Err(bad("keys.setEase", "the layer is locked"));
+    }
+    let pr = l.props.find_mut(uid).ok_or_else(|| bad("keys.setEase", "no property"))?;
+    let i = nearest_key(&pr.keys, t).ok_or_else(|| bad("keys.setEase", "no keyframes"))?;
+    let spatial = pr.spatial;
+    let n = if spatial && matches!(pr.keys[i].value, effectcraft_keyframe::Value::Vec2(_) | effectcraft_keyframe::Value::Vec3(_)) {
+        1
+    } else {
+        pr.keys[i].value.dims().max(1)
+    };
+    // Start from what the side presents now so untouched dimensions keep their shape.
+    let cur: Vec<Ease> = (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect();
+    let k = &mut pr.keys[i];
+    let list = if out { &mut k.out_ease } else { &mut k.in_ease };
+    if list.len() != n {
+        *list = cur.clone();
+    }
+    for (d, e) in list.iter_mut().enumerate() {
+        if dim.is_some_and(|x| x != d) && n > 1 {
+            continue;
         }
-        let pr = l.props.find_mut(uid).ok_or_else(|| bad("keys.setEase", "no property"))?;
-        let i = nearest_key(&pr.keys, t).ok_or_else(|| bad("keys.setEase", "no keyframes"))?;
-        let spatial = pr.spatial;
-        let n = if spatial && matches!(pr.keys[i].value, effectcraft_keyframe::Value::Vec2(_) | effectcraft_keyframe::Value::Vec3(_)) {
-            1
-        } else {
-            pr.keys[i].value.dims().max(1)
-        };
-        // Start from what the side presents now so untouched dimensions keep their shape.
-        let cur: Vec<Ease> = (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect();
-        let k = &mut pr.keys[i];
-        let list = if out { &mut k.out_ease } else { &mut k.in_ease };
-        if list.len() != n {
-            *list = cur.clone();
+        if let Some(v) = speed {
+            e.speed = v;
         }
-        for (d, e) in list.iter_mut().enumerate() {
-            if dim.is_some_and(|x| x != d) && n > 1 {
-                continue;
-            }
-            if let Some(v) = speed {
-                e.speed = v;
-            }
-            if let Some(v) = influence {
-                e.influence = v;
-            }
+        if let Some(v) = influence {
+            e.influence = v;
         }
-        if out {
-            k.out_interp = Interp::Bezier;
-        } else {
-            k.in_interp = Interp::Bezier;
+    }
+    if out {
+        k.out_interp = Interp::Bezier;
+    } else {
+        k.in_interp = Interp::Bezier;
+    }
+    k.auto_bezier = false;
+    // Continuous Bezier keys keep matching speeds on both sides.
+    if k.continuous {
+        let src = if out { k.out_ease.clone() } else { k.in_ease.clone() };
+        let other = if out { &mut k.in_ease } else { &mut k.out_ease };
+        if other.len() != src.len() {
+            *other = src.clone();
         }
-        k.auto_bezier = false;
-        // Continuous Bezier keys keep matching speeds on both sides.
-        if k.continuous {
-            let src = if out { k.out_ease.clone() } else { k.in_ease.clone() };
-            let other = if out { &mut k.in_ease } else { &mut k.out_ease };
-            if other.len() != src.len() {
-                *other = src.clone();
-            }
-            for (o, sv) in other.iter_mut().zip(&src) {
-                o.speed = sv.speed;
-            }
-            k.in_interp = Interp::Bezier;
-            k.out_interp = Interp::Bezier;
+        for (o, sv) in other.iter_mut().zip(&src) {
+            o.speed = sv.speed;
         }
-        Ok(Value::Null)
-    })
+        k.in_interp = Interp::Bezier;
+        k.out_interp = Interp::Bezier;
+    }
+    Ok(())
 }
 
 /// Speed units for a property (Keyframe Velocity dialog).
@@ -617,7 +630,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Keyframe Ease",
             [],
             None,
-            "{layer?, path|prop, time (layer s), side: in|out, dim?, speed?, influence? %, merge?}",
+            "{layer?, path|prop, time (layer s), side: in|out, dim?, speed?, influence? %, merge?} or {updates: [same fields without merge], merge?}",
             has_comp,
             set_ease
         ),

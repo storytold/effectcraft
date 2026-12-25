@@ -378,6 +378,50 @@ fn a_handle_drag_on_one_dimension_keeps_the_others_ease() {
 }
 
 #[test]
+fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
+    let (mut s, l) = setup();
+    let path = "transform/scale";
+    animate(&mut s, l, path, &[(0.0, json!([100, 100])), (1.0, json!([200, 50])), (2.0, json!([100, 100]))]);
+    let uid = prop(&s, l, path).uid;
+    select_prop_keys(&mut s, l, path);
+    s.execute("keys.velocity", json!({"inSpeed": [10, -20], "inInfluence": 50, "continuous": true})).unwrap();
+    let before = s.project.clone();
+    let frames = [30, 60].map(|speed| {
+        json!([
+            {"layer": l, "prop": uid, "time": 0, "side": "out", "speed": speed},
+            {"layer": l, "prop": uid, "time": 1, "side": "out", "dim": 0, "speed": speed, "influence": 80},
+            {"layer": l, "prop": uid, "time": 1, "side": "out", "dim": 1, "speed": -speed},
+            {"layer": l, "prop": uid, "time": 1, "side": "in", "dim": 0, "speed": speed + 1}
+        ])
+    });
+    // A rejected handle must not leave the earlier handles changed.
+    let mut invalid = frames[0].clone();
+    invalid[1]["side"] = json!("invalid");
+    assert!(s.execute("keys.setEase", json!({"updates": invalid})).is_err());
+    assert!(s.project.same_content(&before));
+
+    for frame in &frames {
+        for mut item in frame.as_array().unwrap().iter().cloned() {
+            item["merge"] = json!("reference");
+            s.execute("keys.setEase", item).unwrap();
+        }
+    }
+    let expected = s.project.clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.same_content(&before));
+
+    for updates in frames {
+        let revision = s.revision;
+        s.execute("keys.setEase", json!({"updates": updates, "merge": "drag"})).unwrap();
+        assert_eq!(s.revision, revision + 1);
+    }
+    let k = &prop(&s, l, path).keys[1];
+    assert!(k.continuous);
+    assert_eq!(k.out_ease[0].speed, k.in_ease[0].speed);
+    undo_redo_roundtrip(&mut s, |s| assert!(s.project.same_content(&expected)), |s| assert!(s.project.same_content(&before)));
+}
+
+#[test]
 fn graph_editor_ease_edits_reject_a_locked_layer() {
     let (mut s, l) = setup();
     animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100)), (2.0, json!(0))]);
@@ -386,6 +430,9 @@ fn graph_editor_ease_edits_reject_a_locked_layer() {
     let before = prop(&s, l, "transform/opacity");
     let selected = s.state.selected_keys.clone();
     let undo = s.history.undo.len();
+    let locked = json!({"layer": l, "path": "transform/opacity", "time": 1, "side": "out", "speed": 200});
+    let error = s.execute("keys.setEase", json!({"updates": [locked]})).unwrap_err();
+    assert!(error.to_string().contains("locked"), "{error}");
     for side in ["in", "out"] {
         let error =
             s.execute("keys.setEase", json!({"layer": l, "path": "transform/opacity", "time": 1.0, "side": side, "speed": 200, "influence": 60})).unwrap_err();
