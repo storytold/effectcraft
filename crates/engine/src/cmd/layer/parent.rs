@@ -12,17 +12,19 @@ pub(crate) struct ParentFix {
     /// 3D AV layers retain their world-space anchor, including Z. Cameras and lights also
     /// re-express their Point of Interest.
     position_3d: Option<effectcraft_geom::Mat4>,
-    /// A uniform relative parent transform re-expresses static Orientation and Scale.
+    /// Orientation and Scale, where they can follow the relative parent transform.
     pose_3d: Option<Pose3d>,
 }
 
-/// A uniform relative parent transform, as it applies to a 3D layer's Orientation and Scale.
+/// A relative parent transform, as it applies to a 3D layer's Orientation and Scale.
 #[derive(Clone, Copy)]
 struct Pose3d {
     /// Rotation that Orientation is re-expressed under: `Orientation' = correction * Orientation`.
     correction: effectcraft_geom::Mat4,
-    /// Uniform scale factor, multiplied into Scale (negative for a mirrored parent).
-    factor: f64,
+    /// Multiplied into Scale, axis by axis (some or all negative for a mirrored parent).
+    scale: [f64; 3],
+    /// Added to Position, so that the layer's plane stays where it is and not its anchor point.
+    shift: effectcraft_geom::Vec3,
 }
 
 impl ParentFix {
@@ -87,14 +89,24 @@ impl ParentFix {
                     reexpress_orientation(pose.correction, pr);
                 }
                 if let Some(pr) = tr.get_mut("scale") {
-                    let factor = pose.factor;
-                    let scaled = |value: &KV| KV::Vec3(value.as_vec3().map(|v| v * factor));
+                    let scaled = |value: &KV| {
+                        let v = value.as_vec3();
+                        KV::Vec3(std::array::from_fn(|i| v[i] * pose.scale[i]))
+                    };
                     pr.value = scaled(&pr.value);
                     for key in &mut pr.keys {
                         key.value = scaled(&key.value);
-                        // Scale's temporal speeds use the same units as its values.
-                        for ease in key.in_ease.iter_mut().chain(&mut key.out_ease) {
-                            ease.speed *= factor;
+                        // Scale's temporal speeds use the same units as its values. One ease can
+                        // stand for all three axes, as long as they share a speed.
+                        for side in [&mut key.in_ease, &mut key.out_ease] {
+                            if let [shared] = side[..]
+                                && pose.scale != [pose.scale[0]; 3]
+                            {
+                                *side = vec![shared; 3];
+                            }
+                            for (ease, factor) in side.iter_mut().zip(pose.scale) {
+                                ease.speed *= factor;
+                            }
                         }
                     }
                 }
@@ -148,6 +160,12 @@ impl ParentFix {
             });
         }
     }
+}
+
+/// Where `m` takes the three axes.
+fn axes(m: effectcraft_geom::Mat4) -> [effectcraft_geom::Vec3; 3] {
+    use effectcraft_geom::vec3;
+    [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)].map(|axis| m.apply_vec(axis))
 }
 
 /// The rotation and signed scale factor of a uniform parent transform's linear part (negative for a
@@ -214,24 +232,89 @@ fn reexpress_orientation(correction: effectcraft_geom::Mat4, pr: &mut effectcraf
     }
 }
 
-/// Correction for a two-node rig's Orientation: after a uniform parent change its aim is
-/// `rotation * aim`, so the roll is re-expressed against that aim. `None` for a degenerate aim.
-fn aim_correction(rotation: effectcraft_geom::Mat4, aim: [f64; 3]) -> Option<effectcraft_geom::Mat4> {
-    use effectcraft_geom::vec3;
+/// Correction for the Orientation of a camera or light whose Orientation and X/Y/Z Rotation are
+/// `turned`: its forward and up directions come out where `m` takes them. That works for every
+/// parent transform, as these have no Scale or shape that could be skewed. A two-node rig is also
+/// turned towards its Point of Interest, `aim` away from it. `None` for a degenerate direction.
+fn view_correction(m: effectcraft_geom::Mat4, aim: Option<effectcraft_geom::Vec3>, turned: effectcraft_geom::Mat4) -> Option<effectcraft_geom::Mat4> {
+    use effectcraft_geom::{Mat4, vec3};
     use effectcraft_render::three_d::camera::basis_rotation;
-    let [x, y, z] = aim;
-    let length = (x * x + y * y + z * z).sqrt();
-    if !length.is_finite() || length <= 1e-9 {
-        return None;
-    }
-    let dir = vec3(x / length, y / length, z / length);
-    let turned = rotation.apply_vec(dir);
-    // A view along the up axis has no roll to keep, and its basis is undefined.
-    if 1.0 - dir.y * dir.y < 1e-12 || 1.0 - turned.y * turned.y < 1e-12 {
-        return None;
-    }
     let up = vec3(0.0, 1.0, 0.0);
-    Some(basis_rotation(turned, up).transpose() * rotation * basis_rotation(dir, up))
+    let towards = |aim: effectcraft_geom::Vec3| (aim.length() > 1e-9 && aim.length().is_finite()).then(|| basis_rotation(aim, up));
+    let (before, after) = match aim {
+        Some(aim) => (towards(aim)?, towards(m.apply_vec(aim))?),
+        None => (Mat4::IDENTITY, Mat4::IDENTITY),
+    };
+    let view = m * before * turned;
+    let (forward, down) = (view.apply_vec(vec3(0.0, 0.0, 1.0)).normalize(), view.apply_vec(up).normalize());
+    (forward.cross(down).length() > 1e-9).then(|| after.transpose() * basis_rotation(forward, down) * turned.transpose())
+}
+
+/// The correction of Orientation and the factors of Scale that keep a layer turned by `turned`
+/// where `m` takes it. Exact for its own plane, which lies `off` in front of the anchor point.
+/// `None` when `m` skews the plane, as a parent scaled more along one axis does to a layer turned
+/// against it: no Scale can say that.
+fn plane_pose(m: effectcraft_geom::Mat4, turned: effectcraft_geom::Mat4, off: f64) -> Option<Pose3d> {
+    use effectcraft_geom::Mat4;
+    let [x, y, z] = axes(m * turned);
+    let (width, height) = (x.length(), y.length());
+    if width <= 0.0 || height <= 0.0 || x.dot(y).abs() > 1e-9 * width * height {
+        return None;
+    }
+    let (x, y) = (x / width, y / height);
+    let front = x.cross(y);
+    let depth = z.dot(front);
+    let axes = Mat4([[x.x, y.x, front.x, 0.0], [x.y, y.y, front.y, 0.0], [x.z, y.z, front.z, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    // The way from the anchor point to the plane can come out leaning, which Scale can't say.
+    Some(Pose3d { correction: axes * turned.transpose(), scale: [width, height, depth], shift: (z - front * depth) * off })
+}
+
+/// How the Orientation and Scale of a 3D layer follow the relative parent transform `m`. `None`
+/// leaves both as authored.
+fn pose_3d(ectx: &effectcraft_render::EvalCtx, layer: &Layer, m: effectcraft_geom::Mat4) -> Option<Pose3d> {
+    use effectcraft_geom::Vec3;
+    use effectcraft_render::three_d::camera::{is_two_node, layer_rotation};
+    let tr = layer.transform()?;
+    let orientation = tr.get("orientation")?;
+    // Cameras and lights have no Scale; their Orientation is re-expressed alone.
+    let scale = tr.get("scale");
+    // Expression-driven values stay authored. Auto-orient replaces Orientation, except
+    // a two-node rig, whose roll is re-expressed against its new aim.
+    let rig = layer.is_camera() || layer.is_light();
+    let two_node = rig && is_two_node(layer);
+    if orientation.expr.is_some() || scale.is_some_and(|scale| scale.expr.is_some()) || (layer.auto_orient != effectcraft_project::AutoOrient::Off && !two_node)
+    {
+        return None;
+    }
+    let turned = layer_rotation(ectx, layer);
+    let pose = match uniform_rotation(m) {
+        Some((correction, factor)) if !rig => Pose3d { correction, scale: [factor; 3], shift: Vec3::ZERO },
+        _ if rig => {
+            let aim = two_node.then(|| {
+                let (w, h) = (ectx.comp.width as f64, ectx.comp.height as f64);
+                let pos = ectx.v3(layer, tr, "position", [w / 2.0, h / 2.0, -1000.0]);
+                Vec3::from(ectx.v3(layer, tr, "poi", [w / 2.0, h / 2.0, 0.0])) - Vec3::from(pos)
+            });
+            Pose3d { correction: view_correction(m, aim, turned)?, scale: [1.0; 3], shift: Vec3::ZERO }
+        }
+        _ => {
+            let [anchor, scale] = [("anchor", 0.0), ("scale", 100.0)].map(|(name, default)| ectx.v3(layer, tr, name, [default; 3])[2]);
+            plane_pose(m, turned, -anchor * scale / 100.0)?
+        }
+    };
+    let values_finite = |pr: &effectcraft_project::Property, factors: [f64; 3]| {
+        let mut values = std::iter::once(&pr.value).chain(pr.keys.iter().map(|key| &key.value));
+        values.all(|value| value.as_vec3().iter().zip(factors).all(|(v, factor)| (v * factor).is_finite()))
+    };
+    let speeds_finite = |pr: &effectcraft_project::Property, factors: [f64; 3]| {
+        let mut speeds = pr.keys.iter().flat_map(|key| key.in_ease.iter().chain(&key.out_ease)).map(|ease| ease.speed);
+        speeds.all(|speed| factors.iter().all(|factor| (speed * factor).is_finite()))
+    };
+    let usable = pose.correction.0.iter().flatten().all(|v| v.is_finite())
+        && pose.shift.length().is_finite()
+        && values_finite(orientation, [1.0; 3])
+        && scale.is_none_or(|scale| values_finite(scale, pose.scale) && speeds_finite(scale, pose.scale));
+    usable.then_some(pose)
 }
 
 /// A parent change retains 2D transforms and the world-space anchor of 3D layers (Position,
@@ -251,34 +334,12 @@ pub(crate) fn parent_fixes(s: &Session, cid: ItemId, ids: &[LayerId], parent: Op
         media_overrides: &[],
         reads: None,
     };
-    let space = |id: Option<LayerId>| -> effectcraft_geom::Mat3 {
-        id.and_then(|i| comp.layer(i)).filter(|l| !l.is_3d()).map(|l| ectx.layer_to_comp(l).0).unwrap_or(effectcraft_geom::Mat3::IDENTITY)
-    };
-    let decompose = |m: &effectcraft_geom::Mat3| {
-        let a = m.0;
-        let sx = (a[0][0] * a[0][0] + a[1][0] * a[1][0]).sqrt();
-        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
-        (a[1][0].atan2(a[0][0]).to_degrees(), sx, if sx > 1e-12 { det / sx } else { 0.0 })
-    };
-    let new_m = space(parent);
-    let Some(inv) = new_m.inverse() else { return vec![] };
-    let (rn, sxn, syn) = decompose(&new_m);
-    let mut fixes: Vec<_> = comp
-        .layers
-        .iter()
-        .filter(|l| ids.contains(&l.id) && !l.is_3d() && l.parent != parent)
-        .map(|l| {
-            let old_m = space(l.parent);
-            let (ro, sxo, syo) = decompose(&old_m);
-            let scale = [if sxn.abs() > 1e-12 { sxo / sxn } else { 1.0 }, if syn.abs() > 1e-12 { syo / syn } else { 1.0 }];
-            ParentFix { layer: l.id, m: inv * old_m, rotation: ro - rn, scale, position_3d: None, pose_3d: None }
-        })
-        .collect();
     let space_3d = |id: Option<LayerId>| {
         id.and_then(|id| comp.layer(id)).map_or(effectcraft_geom::Mat4::IDENTITY, |layer| {
-            // Parent transforms do not inherit the parent's source pixel-aspect stretch.
+            // Parent transforms do not inherit the parent's source pixel-aspect stretch. Cameras
+            // and lights have no source, and none.
             let world = ectx.world_matrix(layer);
-            let par = ectx.par_ratio(layer);
+            let par = if layer.is_camera() || layer.is_light() { 1.0 } else { ectx.par_ratio(layer) };
             let a = layer.transform().map(|tr| ectx.v3(layer, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
             let anchor = effectcraft_geom::vec3(a[0], a[1], if layer.is_3d() { a[2] } else { 0.0 });
             world
@@ -287,6 +348,35 @@ pub(crate) fn parent_fixes(s: &Session, cid: ItemId, ids: &[LayerId], parent: Op
                 * effectcraft_geom::Mat4::translate(-anchor)
         })
     };
+    // A 2D layer is drawn with the x and y of its parent's transform, whether that is 2D or 3D.
+    // A parent seen edge-on has none to give: the layer can't be seen under it, wherever it is.
+    let space = |id: Option<LayerId>| {
+        let m = space_3d(id).plane_to_mat3();
+        let a = m.0;
+        let size = a[0][0].hypot(a[0][1]).hypot(a[1][0]).hypot(a[1][1]);
+        (m, m.determinant().abs() > 1e-9 * size * size)
+    };
+    let decompose = |m: &effectcraft_geom::Mat3| {
+        let a = m.0;
+        let sx = (a[0][0] * a[0][0] + a[1][0] * a[1][0]).sqrt();
+        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+        (a[1][0].atan2(a[0][0]).to_degrees(), sx, if sx > 1e-12 { det / sx } else { 0.0 })
+    };
+    let mut fixes = vec![];
+    let (new_m, usable) = space(parent);
+    if let Some(inv) = new_m.inverse().filter(|_| usable) {
+        let (rn, sxn, syn) = decompose(&new_m);
+        for l in comp.layers.iter().filter(|l| ids.contains(&l.id) && !l.is_3d() && l.parent != parent) {
+            let (old_m, usable) = space(l.parent);
+            // Coming from a 2D parent with a Scale of 0, the layer stays as hidden as it was.
+            if !usable && l.parent.and_then(|id| comp.layer(id)).is_some_and(Layer::is_3d) {
+                continue;
+            }
+            let (ro, sxo, syo) = decompose(&old_m);
+            let scale = [if sxn.abs() > 1e-12 { sxo / sxn } else { 1.0 }, if syn.abs() > 1e-12 { syo / syn } else { 1.0 }];
+            fixes.push(ParentFix { layer: l.id, m: inv * old_m, rotation: ro - rn, scale, position_3d: None, pose_3d: None });
+        }
+    }
     if let Some(inv) = space_3d(parent).inverse().filter(|m| m.0.iter().flatten().all(|v| v.is_finite())) {
         for layer in comp.layers.iter().filter(|l| ids.contains(&l.id) && l.is_3d() && l.parent != parent) {
             let m = inv * space_3d(layer.parent);
@@ -294,53 +384,13 @@ pub(crate) fn parent_fixes(s: &Session, cid: ItemId, ids: &[LayerId], parent: Op
             // down) would come out reversed: compensate none of it, so Position and Orientation stay
             // as authored instead of half-following the parent.
             let rig = layer.is_camera() || layer.is_light();
-            if rig && !effectcraft_render::three_d::camera::is_two_node(layer) && uniform_rotation(m).is_some_and(|(_, factor)| factor <= 0.0) {
+            let [x, y, z] = axes(m);
+            if rig && !effectcraft_render::three_d::camera::is_two_node(layer) && x.cross(y).dot(z) < 0.0 {
                 continue;
             }
             if m.0.iter().flatten().all(|v| v.is_finite()) {
-                let pose_3d = layer.transform().and_then(|tr| {
-                    let orientation = tr.get("orientation")?;
-                    // Cameras and lights have no Scale; their Orientation is re-expressed alone.
-                    let scale = tr.get("scale");
-                    // Expression-driven values stay authored. Auto-orient replaces Orientation, except
-                    // a two-node rig, whose roll is re-expressed against its new aim.
-                    let two_node = (layer.is_camera() || layer.is_light()) && effectcraft_render::three_d::camera::is_two_node(layer);
-                    if orientation.expr.is_some()
-                        || scale.is_some_and(|scale| scale.expr.is_some())
-                        || (layer.auto_orient != effectcraft_project::AutoOrient::Off && !two_node)
-                    {
-                        return None;
-                    }
-                    let (rotation, factor) = uniform_rotation(m)?;
-                    let correction = if two_node {
-                        // A mirrored parent flips the aim, which this correction does not model.
-                        if factor <= 0.0 {
-                            return None;
-                        }
-                        let (w, h) = (comp.width as f64, comp.height as f64);
-                        let pos = ectx.v3(layer, tr, "position", [w / 2.0, h / 2.0, -1000.0]);
-                        let poi = ectx.v3(layer, tr, "poi", [w / 2.0, h / 2.0, 0.0]);
-                        aim_correction(rotation, [poi[0] - pos[0], poi[1] - pos[1], poi[2] - pos[2]])?
-                    } else {
-                        rotation
-                    };
-                    let orientation_finite = std::iter::once(&orientation.value)
-                        .chain(orientation.keys.iter().map(|key| &key.value))
-                        .all(|value| value.as_vec3().iter().all(|v| v.is_finite()));
-                    if !correction.0.iter().flatten().all(|v| v.is_finite()) || !orientation_finite {
-                        return None;
-                    }
-                    if let Some(scale) = scale {
-                        let values_finite = std::iter::once(&scale.value)
-                            .chain(scale.keys.iter().map(|key| &key.value))
-                            .all(|value| value.as_vec3().iter().all(|v| (v * factor).is_finite()));
-                        let speeds_finite = scale.keys.iter().all(|key| key.in_ease.iter().chain(&key.out_ease).all(|ease| (ease.speed * factor).is_finite()));
-                        if !values_finite || !speeds_finite {
-                            return None;
-                        }
-                    }
-                    Some(Pose3d { correction, factor })
-                });
+                let pose_3d = pose_3d(&ectx, layer, m);
+                let m = pose_3d.map_or(m, |pose| effectcraft_geom::Mat4::translate(pose.shift) * m);
                 fixes.push(ParentFix { layer: layer.id, m: effectcraft_geom::Mat3::IDENTITY, rotation: 0.0, scale: [1.0; 2], position_3d: Some(m), pose_3d });
             }
         }

@@ -1,4 +1,5 @@
-//! 3D parenting preserves Position and static poses in uniform parent spaces.
+//! 3D parenting preserves Position and static poses in uniform parent spaces, and parenting
+//! between 2D and 3D layers preserves the picture.
 use effectcraft_engine::{
     Session,
     geom::{Mat4, Vec3, vec3},
@@ -581,5 +582,135 @@ fn parenting_mixed_axis_eased_orientation_preserves_arcs_and_key_metadata() {
         assert!(s.undo());
         assert!(s.undo());
         assert!(Arc::ptr_eq(&old_project, &s.project));
+    }
+}
+
+/// A hidden parent and a child in a comp of 64×48, each 2D or 3D, with the given transform values.
+fn mixed(parent: (bool, &[(&str, Value)]), child: (bool, &[(&str, Value)])) -> (Session, u64, u64) {
+    let (mut s, p, c) = fixture(false, false);
+    // A triangle, which looks different when it is flipped or upside down.
+    command(&mut s, "mask.new", json!({"layer":c,"vertices":[[0, 0], [12, 0], [0, 10]],"closed":true}));
+    for (layer, (three, values)) in [(p, parent), (c, child)] {
+        command(&mut s, "layer.setSwitch", json!({"layers":[layer],"switch":"threeD","value":three}));
+        for (name, value) in values {
+            set(&mut s, layer, &format!("transform/{name}"), value.clone());
+        }
+    }
+    (s, p, c)
+}
+
+#[test]
+fn parenting_between_2d_and_3d_layers_keeps_the_picture() {
+    let (flat, deep) = (false, true);
+    let (half, half_deep) = (("scale", json!([50.0, 50.0])), ("scale", json!([50.0, 50.0, 50.0])));
+    let turned = ("rotation", json!(30.0));
+    for (name, parent_is, parent_values, child_is, child_values) in [
+        ("2D under a 3D parent as created", deep, vec![], flat, vec![]),
+        ("2D under a smaller, turned 3D parent", deep, vec![half_deep, turned.clone()], flat, vec![("rotation", json!(20.0))]),
+        ("2D under a tilted 3D parent", deep, vec![("rotationY", json!(40.0))], flat, vec![]),
+        ("3D under a smaller, turned 2D parent", flat, vec![half.clone(), turned], deep, vec![("rotation", json!(20.0))]),
+        ("3D, tilted, under a smaller 2D parent", flat, vec![half], deep, vec![("rotationY", json!(30.0))]),
+        ("3D under a smaller, mirrored 2D parent", flat, vec![("scale", json!([-50.0, 50.0]))], deep, vec![("rotation", json!(20.0))]),
+        ("3D under a 3D parent of other proportions", deep, vec![("scale", json!([50.0, 80.0, 120.0]))], deep, vec![("position", json!([30.0, 25.0, 3.0]))]),
+        (
+            "3D, tilted about a point off its plane, under such a parent",
+            deep,
+            vec![("scale", json!([50.0, 80.0, 120.0]))],
+            deep,
+            vec![("rotationY", json!(30.0)), ("anchor", json!([6.0, 5.0, 20.0]))],
+        ),
+    ] {
+        let (mut s, p, c) = mixed((parent_is, &parent_values), (child_is, &child_values));
+        let before = cpu(&s, Tick::ZERO);
+        finite_visible(&before);
+        parent(&mut s, c, Some(p), true);
+        let linked = diff(&before, &cpu(&s, Tick::ZERO));
+        parent(&mut s, c, None, true);
+        let unlinked = diff(&before, &cpu(&s, Tick::ZERO));
+        assert!(linked < 2e-5 && unlinked < 2e-5, "{name}: pixels differ by {linked} once linked, by {unlinked} once unlinked again");
+    }
+}
+
+/// A 3D parent turned by 90° has no width: a 2D layer can't be seen under it, so its values stay
+/// as they are instead of growing without end. 3D layers linked with it still keep their place.
+#[test]
+fn parenting_to_an_edge_on_3d_parent_leaves_2d_layers_as_authored() {
+    let edge_on = [("rotationY", json!(90.0))];
+    let (mut s, p, c) = mixed((true, &edge_on), (false, &[]));
+    let deep = solid(&mut s, "Deep");
+    command(&mut s, "layer.setSwitch", json!({"layers":[deep],"switch":"threeD","value":true}));
+    let transform = |s: &Session| s.active_comp().unwrap().layer(LayerId(c)).unwrap().transform().unwrap().clone();
+    let (authored, before) = (transform(&s), world(&s, deep, Tick::ZERO));
+    command(&mut s, "layer.setParent", json!({"layers":[c, deep],"parent":p}));
+    assert_eq!(transform(&s), authored, "linked");
+    assert!(displacement(before, world(&s, deep, Tick::ZERO)) < 1e-9);
+    parent(&mut s, c, None, true);
+    assert_eq!(transform(&s), authored, "unlinked again");
+}
+
+/// Nothing shows under a 2D parent with a Scale of 0, and unlinking doesn't change that.
+#[test]
+fn unparenting_from_a_2d_parent_without_a_size_keeps_a_2d_layer_hidden() {
+    for scale in [[0.0, 100.0], [100.0, 0.0], [0.0, 0.0]] {
+        let (mut s, p, c) = mixed((false, &[]), (false, &[("rotation", json!(20.0))]));
+        parent(&mut s, c, Some(p), true);
+        set(&mut s, p, "transform/scale", json!(scale));
+        let before = cpu(&s, Tick::ZERO);
+        parent(&mut s, c, None, true);
+        assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 1e-6, "{scale:?}");
+        assert!(world(&s, c, Tick::ZERO).0.iter().flatten().all(|v| v.is_finite()));
+    }
+}
+
+/// A camera has no source whose pixels could stretch it, however wide the comp's pixels are.
+#[test]
+fn parenting_to_a_camera_in_a_comp_of_wide_pixels_keeps_the_picture() {
+    for three in [false, true] {
+        let (mut s, _, c) = mixed((false, &[]), (three, &[]));
+        command(&mut s, "comp.settings", json!({"pixelAspect":2.0}));
+        let camera = command(&mut s, "layer.newCamera", json!({"name":"Camera"}))["layer"].as_u64().unwrap();
+        let before = cpu(&s, Tick::ZERO);
+        finite_visible(&before);
+        parent(&mut s, c, Some(camera), true);
+        assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 2e-5, "3D: {three}");
+    }
+}
+
+/// Children follow a layer without the stretch that its source's wide pixels give it.
+#[test]
+fn parenting_to_a_layer_with_wide_pixels_keeps_a_2d_layer_as_wide_as_it_is() {
+    let (mut s, _, c) = mixed((false, &[]), (false, &[]));
+    let wide =
+        command(&mut s, "layer.newSolid", json!({"name":"Wide","width":12,"height":10,"pixelAspect":2.0,"color":[0.0,0.0,0.0]}))["layer"].as_u64().unwrap();
+    command(&mut s, "layer.setSwitch", json!({"layers":[wide],"switch":"video","value":false}));
+    let before = cpu(&s, Tick::ZERO);
+    finite_visible(&before);
+    parent(&mut s, c, Some(wide), true);
+    assert!(diff(&before, &cpu(&s, Tick::ZERO)) < 1e-6);
+}
+
+/// Scale can have one ease for all three axes. Under such a parent they no longer share a speed.
+#[test]
+fn parenting_to_a_parent_of_other_proportions_keeps_an_eased_scale_at_quarter_times() {
+    use effectcraft_engine::keyframe::{Ease, Interp};
+    let (mut s, p, c) = mixed((true, &[("scale", json!([50.0, 80.0, 125.0]))]), (true, &[]));
+    for (time, value) in [(0.0, json!([60.0, 60.0, 60.0])), (1.0, json!([140.0, 140.0, 140.0]))] {
+        command(&mut s, "prop.addKey", json!({"layer":c,"path":"transform/scale","time":time,"value":value}));
+    }
+    let cid = s.active_comp_id().unwrap();
+    let scale = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(c)).unwrap().props.prop_mut("transform/scale").unwrap();
+    for key in &mut scale.keys {
+        (key.in_interp, key.out_interp) = (Interp::Bezier, Interp::Bezier);
+        key.in_ease = vec![Ease { speed: 20.0, influence: 0.5 }];
+        key.out_ease = vec![Ease { speed: 20.0, influence: 0.5 }];
+    }
+    let depth = |m: Mat4| m.apply_vec(vec3(0.0, 0.0, 1.0));
+    let times = [0.0, 0.25, 0.5, 0.75, 1.0].map(Tick::from_seconds_f64);
+    let before = times.map(|t| world(&s, c, t));
+    parent(&mut s, c, Some(p), true);
+    for (t, before) in times.into_iter().zip(before) {
+        let after = world(&s, c, t);
+        let error = displacement(before, after).max((depth(before) - depth(after)).length());
+        assert!(error < 1e-8, "at {t:?}: {error}");
     }
 }
