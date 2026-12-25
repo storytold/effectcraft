@@ -2176,6 +2176,65 @@ fn a_typed_component_applies_only_that_component_to_the_selected_layers() {
     assert_eq!(pos(&s, c), vec![1.0, 2.0, 3.0]);
 }
 
+#[test]
+fn a_separated_position_edit_reaches_the_same_component_on_selected_layers() {
+    let (mut s, split) = setup();
+    let grouped = s.execute("layer.newSolid", json!({"name": "Grouped"})).unwrap()["layer"].as_u64().unwrap();
+    let locked = s.execute("layer.newSolid", json!({"name": "Locked"})).unwrap()["layer"].as_u64().unwrap();
+    for (layer, xy) in [(split, [100, 50]), (grouped, [200, 75]), (locked, [300, 125])] {
+        s.execute("prop.set", json!({"layer": layer, "path": "transform/position", "value": xy})).unwrap();
+    }
+    s.execute("prop.separateDimensions", json!({"layer": split, "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [split, grouped, locked]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": locked, "switch": "lock", "value": true})).unwrap();
+    let grouped_position = |s: &Session, layer| prop(s, layer, "transform/position").value.components();
+
+    s.execute("prop.set", json!({"layer": split, "path": "transform/positionX", "value": 125, "selected": true})).unwrap();
+    assert_eq!(prop(&s, split, "transform/positionX").value.as_f64(), 125.0);
+    assert_eq!(grouped_position(&s, grouped), [125.0, 75.0, 0.0]);
+    assert_eq!(grouped_position(&s, locked), [300.0, 125.0, 0.0]);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(prop(&s, split, "transform/positionX").value.as_f64(), 100.0);
+    assert_eq!(grouped_position(&s, grouped), [200.0, 75.0, 0.0]);
+
+    s.execute("prop.set", json!({"layer": split, "path": "transform/positionY", "value": 60, "selected": true, "offset": true})).unwrap();
+    assert_eq!(grouped_position(&s, grouped), [200.0, 85.0, 0.0]);
+    s.execute("prop.set", json!({"layer": split, "path": "transform/positionY", "value": 120, "selected": true, "factor": 2})).unwrap();
+    assert_eq!(grouped_position(&s, grouped), [200.0, 170.0, 0.0]);
+    assert_eq!(grouped_position(&s, locked), [300.0, 125.0, 0.0]);
+}
+
+#[test]
+fn a_separated_axis_edit_preserves_the_other_components_of_a_muted_position_key() {
+    let (mut s, split) = setup();
+    let grouped = s.execute("layer.newSolid", json!({"name": "Grouped"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": grouped, "switch": "threeD", "value": true})).unwrap();
+    s.execute("prop.separateDimensions", json!({"layer": split, "value": true})).unwrap();
+    let path = "transform/position";
+    animate(&mut s, grouped, path, &[(0.0, json!([10, 20, 30])), (1.0, json!([100, 200, 300])), (2.0, json!([10, 20, 30]))]);
+    s.execute("keys.select", json!({"keys": [{"layer": grouped, "path": path, "time": 1.0}]})).unwrap();
+    s.execute("keys.setMuted", json!({"muted": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [split, grouped]})).unwrap();
+    let position = prop(&s, grouped, path);
+    assert_eq!(position.value_at(position.keys[1].time).components(), [10.0, 20.0, 30.0]);
+
+    // An explicit write away from the playhead must use the stored target key.
+    s.execute("prop.set", json!({"layer": split, "path": "transform/positionX", "value": 125, "time": 1.0, "selected": true})).unwrap();
+    let position = prop(&s, grouped, path);
+    assert_eq!(position.keys[1].value.components(), [125.0, 200.0, 300.0]);
+    assert!(position.keys[1].muted);
+
+    // A scrub at that key applies only the X delta to the other selected keys.
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    s.execute("keys.select", json!({"keys": [{"layer": grouped, "path": path, "time": 0.0}, {"layer": grouped, "path": path, "time": 1.0}]})).unwrap();
+    s.execute("prop.set", json!({"layer": split, "path": "transform/positionX", "value": 130, "selected": true, "offset": true, "editAllSelected": true}))
+        .unwrap();
+    let position = prop(&s, grouped, path);
+    assert_eq!(position.keys[0].value.components(), [15.0, 20.0, 30.0]);
+    assert_eq!(position.keys[1].value.components(), [130.0, 200.0, 300.0]);
+    assert_eq!(position.keys[2].value.components(), [10.0, 20.0, 30.0]);
+}
+
 /// #3195: a typed `*2` or `/2` with several layers selected scales each layer's own value (in
 /// the typed components of a vector), not the edited layer's result.
 #[test]
