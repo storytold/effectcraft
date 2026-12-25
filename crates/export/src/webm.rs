@@ -2,7 +2,7 @@
 //!
 //! The WebM container is written from the Matroska / WebM specifications (IETF RFC 8794 EBML,
 //! the Matroska element registry and the WebM container guidelines): EBML header, Segment
-//! (size patched at the end), Info, Tracks and one Cluster per render batch. Video frames are
+//! (size patched at the end), Info, Tracks and one Cluster per group of frames. Video frames are
 //! SimpleBlocks; with alpha (Channels: RGB + Alpha) each frame is a BlockGroup whose
 //! BlockAdditional (BlockAddID 1) carries a second VP9 frame coding the alpha channel as luma,
 //! with `AlphaMode` 1 on the track, as WebM defines. VP9 comes from `craft_video::vp9` (key
@@ -24,7 +24,7 @@ use web_time::Instant;
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
 use crate::pipeline::Stage;
-use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
+use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
 pub(crate) const OPUS_RATE: u32 = 48_000;
 
@@ -332,15 +332,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
     };
 
-    let batch = batch_size();
+    let window = crate::admission::admit(job, comp, st.total);
+    let mut frames = Vec::new();
     let mut i = 0;
     while i < total {
-        let end = (i + batch).min(total);
+        let end = window.movie_end(i, total);
         // Frames render in parallel; the VP9 streams (inter-coded) encode in order, colour and
         // alpha side by side.
         let pixels: Vec<Vec<u8>> =
             job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h)).await;
-        let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
         let t = Instant::now();
         for (j, px) in pixels.iter().enumerate() {
             let (color, a) = rayon::join(
@@ -360,19 +360,21 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         }
         drop(pixels);
         job.add_time(Stage::Encode, t);
-        let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-        job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
-        job.timed(Stage::Write, || -> Result<()> {
-            let c = cluster(&mut frames);
-            file.write_all(&c).map_err(io)?;
-            seg_len += c.len() as u64;
-            Ok(())
-        })?;
+        if window.ends_group(end, total) {
+            let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
+            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
+            job.timed(Stage::Write, || -> Result<()> {
+                let c = cluster(&mut frames);
+                file.write_all(&c).map_err(io)?;
+                seg_len += c.len() as u64;
+                Ok(())
+            })?;
+            frames.clear();
+        }
         st.advance(end - i)?;
         i = end;
     }
     if total == 0 {
-        let mut frames = vec![];
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
             job.timed(Stage::Write, || -> Result<()> {

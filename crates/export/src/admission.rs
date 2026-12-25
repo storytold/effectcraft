@@ -15,6 +15,20 @@ pub(crate) struct Window<'a> {
     reserved: &'a Mutex<u128>,
     bytes: u128,
     pub frames: u64,
+    group: u64,
+}
+
+impl Window<'_> {
+    /// Keep audio mixing, interleaving and WebM clusters on the original
+    /// frame boundaries, even when the render batch doesn't divide the group.
+    pub fn movie_end(&self, start: u64, total: u64) -> u64 {
+        let remaining = self.group - start % self.group;
+        (start + self.frames.min(remaining)).min(total)
+    }
+
+    pub fn ends_group(&self, end: u64, total: u64) -> bool {
+        end == total || end.is_multiple_of(self.group)
+    }
 }
 
 impl Drop for Window<'_> {
@@ -31,7 +45,7 @@ fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64) -> Wi
     let frames = (room / u128::from(frame.max(1))).min(u128::from(requested)).max(1) as u64;
     let bytes = u128::from(frames) * u128::from(frame);
     *used += bytes;
-    Window { reserved, bytes, frames }
+    Window { reserved, bytes, frames, group: requested }
 }
 
 /// Estimate full-frame buffers, not the content-dependent cost of effects,
@@ -60,7 +74,8 @@ fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) ->
 
 pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
     let frame = frame_bytes(comp, job.settings, job.output);
-    let requested = crate::batch_size().min(total);
+    let requested = rayon::current_num_threads().clamp(2, 16) as u64;
+    let requested = requested.min(total).max(1);
     // A system query can start a subprocess. A single frame must run anyway.
     let free = if requested > 1 { job.free_memory() } else { None };
     // Free RAM already excludes resident caches. Leave half for their growth
@@ -95,6 +110,23 @@ mod tests {
         assert_eq!(reserve(&used, 100, 20, 8).frames, 5);
         assert_eq!(reserve(&used, 0, u64::MAX, 8).frames, 1);
         assert_eq!(used.into_inner().unwrap(), 0);
+    }
+
+    #[test]
+    fn partial_batches_keep_mux_boundaries_and_flush_the_tail() {
+        let used = Mutex::new(0);
+        let window = reserve(&used, 30, 10, 4);
+        let mut i = 0;
+        let mut groups = vec![];
+        while i < 11 {
+            let end = window.movie_end(i, 11);
+            assert!(end > i && end - i <= window.frames);
+            if window.ends_group(end, 11) {
+                groups.push(end);
+            }
+            i = end;
+        }
+        assert_eq!(groups, [4, 8, 11]);
     }
 
     #[test]

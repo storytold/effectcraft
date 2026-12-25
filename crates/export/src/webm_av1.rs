@@ -1,6 +1,6 @@
 //! WebM with AV1 video (`V_AV1`, CodecPrivate = the `av1C` record, per the AV1-in-Matroska
 //! codec mapping) and Opus audio. Frames are rendered in parallel batches and encoded in order
-//! (AV1 inter frames reference the previous frame); each batch becomes one Cluster whose
+//! (AV1 inter frames reference the previous frame); each group of frames becomes one Cluster whose
 //! SimpleBlocks carry the key-frame flag only on AV1 key frames (the Cues-less layout of the
 //! VP9 writer: players seek by scanning clusters).
 
@@ -13,7 +13,7 @@ use effectcraft_time::Tick;
 use crate::encode::VideoEncoder;
 use crate::pipeline::Stage;
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
-use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
+use crate::{Cx, Report, Result, State, io, wants_audio};
 
 struct Block {
     ms: i64,
@@ -65,7 +65,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let mut audio_until =
         |until: Tick, blocks: &mut Vec<Block>, finish: bool| audio.until(job, until, finish, |ms, data| blocks.push(Block { ms, track: 2, key: true, data }));
 
-    let batch = batch_size();
+    let window = crate::admission::admit(job, comp, st.total);
     let mut i = 0;
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
@@ -78,7 +78,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     };
     let mut blocks = vec![];
     while i < total {
-        let end = (i + batch).min(total);
+        let end = window.movie_end(i, total);
         // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
         let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
         let frames: Vec<Vec<u8>> = job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, channels, w, h)).await;
@@ -88,9 +88,12 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                 blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
             }
         }
-        let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-        job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
-        job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
+        drop(frames);
+        if window.ends_group(end, total) {
+            let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
+            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
+            job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
+        }
         st.advance(end - i)?;
         i = end;
     }

@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use web_time::Instant;
 
 use crate::pipeline::Stage;
-use crate::{Cx, ExportError, Report, Result, State, batch_size, wants_audio};
+use crate::{Cx, ExportError, Report, Result, State, wants_audio};
 
 fn enc(e: impl std::fmt::Display) -> ExportError {
     ExportError::Encode(e.to_string())
@@ -382,7 +382,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
-    let batch = batch_size();
+    let window = crate::admission::admit(job, comp, st.total);
     let yuv = venc.takes_yuv420();
     let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
         let px = job.pixels(&img, comp, channels, w, h);
@@ -405,9 +405,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     // Each batch encodes while the next one renders.
-    let first_end = batch.min(total);
+    let first_end = window.movie_end(0, total);
     let first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
-    let next_end = (first_end + batch).min(total);
+    let next_end = window.movie_end(first_end, total);
     let (pending, mut ready) = job
         .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
@@ -520,13 +520,19 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             })
         })
     };
-    let frame_end_time = |k: u64| -> Tick { if k >= total { span_end } else { job.settings.frame_time(comp, k) } };
+    let mut audio_after = |mux: &mut Writer, end: u64, cursor: &mut i64| {
+        if window.ends_group(end, total) {
+            let until = if end == total { span_end } else { job.settings.frame_time(comp, end) };
+            audio_until(mux, until, cursor)?;
+        }
+        Ok(())
+    };
     job.timed(Stage::Write, || write_video(&mut mux, pending))?;
-    audio_until(&mut mux, frame_end_time(first_end), &mut cursor)?;
+    audio_after(&mut mux, first_end, &mut cursor)?;
     let mut i = first_end;
     while i < total {
-        let end = (i + batch).min(total);
-        let next_end = (end + batch).min(total);
+        let end = window.movie_end(i, total);
+        let next_end = window.movie_end(end, total);
         let frames = std::mem::take(&mut ready);
         let (done, next) = job
             .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
@@ -534,7 +540,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                     let ps = job.timed(Stage::Encode, || encode(&mut venc, px, i + k as u64))?;
                     job.timed(Stage::Write, || write_video(&mut mux, ps))?;
                 }
-                audio_until(&mut mux, frame_end_time(end), &mut cursor)
+                audio_after(&mut mux, end, &mut cursor)
             })
             .await?;
         done?;
