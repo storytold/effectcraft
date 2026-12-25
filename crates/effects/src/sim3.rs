@@ -583,16 +583,18 @@ fn pg_key(ctx: &EffectCtx) -> u64 {
     params_key_except(ctx, &Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 }, 0x7067, &skip)
 }
 
+/// The cache key of a map's pixels. Every render reads all of them, 33 MB for a full-HD map, so
+/// the rows are hashed side by side.
 fn image_key(img: &Image) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    img.width.hash(&mut h);
-    img.height.hash(&mut h);
-    for p in img.data.iter() {
-        for c in p {
-            c.to_bits().hash(&mut h);
-        }
-    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let row_key = |row: &[Px]| {
+        let mut h = DefaultHasher::new();
+        row.iter().flatten().for_each(|c| c.to_bits().hash(&mut h));
+        h.finish()
+    };
+    let rows: Vec<u64> = img.data.par_chunks((img.width as usize).max(1)).map(row_key).collect();
+    let mut h = DefaultHasher::new();
+    (img.width, img.height, rows).hash(&mut h);
     h.finish()
 }
 
