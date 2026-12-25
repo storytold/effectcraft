@@ -33,16 +33,15 @@ fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: 
     (threads as u64).min(16).min(fit).min(total.div_ceil(keyint)).max(1) as usize
 }
 
-struct Lane<E, P> {
-    encoder: E,
-    ready: VecDeque<(P, usize)>,
-}
-
 pub(crate) struct Gops<E, P> {
-    lanes: Vec<Lane<E, P>>,
+    encoders: Vec<E>,
+    /// Packets each encoder has made ahead of the muxer, by encoder.
+    ready: Vec<VecDeque<(P, usize)>>,
     keyint: u64,
     total: u64,
     buffered: usize,
+    /// Whether the encoders take whole GOPs in turn ([`Gops::batch`]).
+    closed: bool,
 }
 
 impl<E: Send, P: Send> Gops<E, P> {
@@ -52,16 +51,25 @@ impl<E: Send, P: Send> Gops<E, P> {
         // bounds the lanes too.
         let threads = rayon::current_num_threads().min(job.cpu_cap().unwrap_or(usize::MAX));
         let n = if job.deferred() || job.draws_movies() { 1 } else { workers(job.output, w, h, keyint, total, threads) };
-        let lanes = (0..n).map(|_| Ok(Lane { encoder: make()?, ready: VecDeque::new() })).collect::<Result<_>>()?;
-        Ok(Self { lanes, keyint: keyint.max(1), total, buffered: 0 })
+        let encoders: Vec<E> = (0..n).map(|_| make()).collect::<Result<_>>()?;
+        Ok(Self { ready: encoders.iter().map(|_| VecDeque::new()).collect(), encoders, keyint: keyint.max(1), total, buffered: 0, closed: n > 1 })
+    }
+
+    /// Encoders that frames reach by a caller's own scheme (not [`Gops::batch`]).
+    pub fn serial(encoders: Vec<E>) -> Self {
+        Self { ready: encoders.iter().map(|_| VecDeque::new()).collect(), encoders, keyint: 1, total: 0, buffered: 0, closed: false }
     }
 
     pub fn parallel(&self) -> bool {
-        self.lanes.len() > 1
+        self.closed
     }
 
     pub fn first(&mut self) -> &mut E {
-        &mut self.lanes[0].encoder
+        &mut self.encoders[0]
+    }
+
+    pub fn encoders(&mut self) -> &mut [E] {
+        &mut self.encoders
     }
 
     /// Return the original mux batch, even when it cuts across GOPs. All calls
@@ -80,7 +88,7 @@ impl<E: Send, P: Send> Gops<E, P> {
         encode: impl Fn(&mut E, &[u8], u64) -> Result<(P, usize)> + Sync,
         mut progress: impl FnMut(u64) -> Result<()>,
     ) -> Result<Vec<P>> {
-        let count = self.lanes.len() as u64;
+        let count = if self.closed { self.encoders.len() as u64 } else { 1 };
         let lane = |k: u64| (k / self.keyint % count) as usize;
         // Auto measures CPU and GPU on the first contiguous batch. Keep its
         // sample frames and assign each to the encoder that will continue it.
@@ -88,7 +96,7 @@ impl<E: Send, P: Send> Gops<E, P> {
             let frames = job.frames(comp, range.clone().collect(), render).await;
             let encoded = range.end.saturating_sub(range.start);
             let out: Result<Vec<P>> = job.timed(Stage::Encode, || {
-                catch_encode(|| frames.iter().zip(range).map(|(px, k)| encode(&mut self.lanes[lane(k)].encoder, px, k).map(|p| p.0)).collect())
+                catch_encode(|| frames.iter().zip(range).map(|(px, k)| encode(&mut self.encoders[lane(k)], px, k).map(|p| p.0)).collect())
             })?;
             let out = out?;
             progress(encoded)?;
@@ -97,12 +105,12 @@ impl<E: Send, P: Send> Gops<E, P> {
         let mut out = Vec::new();
         for k in range {
             let i = lane(k);
-            if let Some((packet, bytes)) = self.lanes[i].ready.pop_front() {
+            if let Some((packet, bytes)) = self.ready[i].pop_front() {
                 self.buffered -= bytes;
                 out.push(packet);
                 continue;
             }
-            let lanes = &mut self.lanes[i..];
+            let (encoders, ready) = (&mut self.encoders[i..], &mut self.ready[i..]);
             let mut indices = vec![k];
             // At 64 MiB of queued packets, advance only the next frame due.
             // At most one batch of new packets can cross the watermark.
@@ -111,9 +119,9 @@ impl<E: Send, P: Send> Gops<E, P> {
                 // lanes were made: it bounds the frames rendered and encoded at once.
                 let ahead = job.cpu_cap().map_or(usize::MAX, |cap| cap.saturating_sub(1));
                 let mut start = k - k % self.keyint;
-                for lane in lanes.iter().skip(1).take(ahead) {
+                for lane in ready.iter().skip(1).take(ahead) {
                     start = start.saturating_add(self.keyint);
-                    let next = start.saturating_add(lane.ready.len() as u64);
+                    let next = start.saturating_add(lane.len() as u64);
                     if next >= self.total {
                         break;
                     }
@@ -123,9 +131,7 @@ impl<E: Send, P: Send> Gops<E, P> {
             let encoded = indices.len() as u64;
             let frames = job.frames(comp, indices.clone(), &render).await;
             let packets = job.timed(Stage::Encode, || {
-                catch_encode(|| {
-                    lanes.par_iter_mut().zip(frames).zip(indices).map(|((lane, px), index)| encode(&mut lane.encoder, &px, index)).collect::<Vec<_>>()
-                })
+                catch_encode(|| encoders.par_iter_mut().zip(frames).zip(indices).map(|((encoder, px), index)| encode(encoder, &px, index)).collect::<Vec<_>>())
             })?;
             for (j, result) in packets.into_iter().enumerate() {
                 let (packet, size) = result?;
@@ -133,7 +139,7 @@ impl<E: Send, P: Send> Gops<E, P> {
                     out.push(packet);
                 } else {
                     let bytes = size + size_of::<(P, usize)>();
-                    lanes[j].ready.push_back((packet, bytes));
+                    ready[j].push_back((packet, bytes));
                     self.buffered += bytes;
                 }
             }
@@ -210,7 +216,7 @@ mod tests {
         };
         let render = |_, _| vec![];
         assert_eq!(block_on(gops.batch(&cx, comp, 0..4, render, encode, |_| Ok(()))).unwrap(), [0, 1, 2, 3]);
-        assert_eq!(gops.lanes[1].encoder, [4], "stop after the first oversized packet");
+        assert_eq!(gops.encoders[1], [4], "stop after the first oversized packet");
         assert_eq!(block_on(gops.batch(&cx, comp, 4..8, render, encode, |_| Ok(()))).unwrap(), [4, 5, 6, 7]);
         let err = block_on(gops.batch(&cx, comp, 8..9, render, encode, |_| Ok(())));
         assert!(matches!(err, Err(crate::ExportError::Encode(e)) if e == "last GOP failed"));
