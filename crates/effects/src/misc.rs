@@ -21,14 +21,25 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
+    let (sx, sy) = (s * kx, s * ky);
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        b.pad((s * 3.0).ceil() as u32);
+        let pad = (s * 3.0).ceil() as u32;
+        let (w, h) = (b.img.width, b.img.height);
+        let kept = b.img.effective_pad(crate::pad_within_budget(w, h, pad));
+        if kept < pad && !effectcraft_raster::gaussian_is_exact(sx, sy) {
+            // Later box passes bring back pixels spread outside the retained
+            // margin. Crop only the final result to the budgeted window.
+            b.img = gaussian_blur_unbounded_at(&b.img, sx, sy, [i64::from(kept); 2], w + 2 * kept, h + 2 * kept);
+            b.offset[0] += f64::from(kept);
+            b.offset[1] += f64::from(kept);
+            return b;
+        }
+        b.pad(pad);
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(ctx.layer_size);
     }
-    let (sx, sy) = (s * kx, s * ky);
     // Small sigmas: integer-radius box passes would step (and do nothing below ~0.6 px), so sample the kernel (#1939).
     b.img = if effectcraft_raster::gaussian_is_exact(sx, sy) {
         effectcraft_raster::gaussian_blur_exact(&b.img, sx, sy, repeat || ctx.adjustment)
@@ -1158,6 +1169,22 @@ mod tests {
             let got = f64::from(out.img.get(at(out.offset[0], w / 2), at(out.offset[1], h / 2))[3]);
             assert!((0.85..1.02).contains(&(got / want)), "softness {softness}: centre alpha {got}, Gaussian {want}");
         }
+    }
+
+    #[test]
+    fn gaussian_vertical_blur_keeps_opacity_when_padding_is_cut() {
+        // A wider solid cannot change a vertical blur, even at the side limit
+        // where no transparent margin fits above or below the four rows.
+        let alpha = |width| {
+            let solid = Image::filled(width, 4, [1.0; 4]);
+            let vals = [("blurriness", num(12.0)), ("dimensions", Value::Enum(2)), ("repeatEdge", Value::Bool(false))];
+            let out = run_fx("ec.blur.gaussian", &vals, solid, 0.0, EffectEnv::default());
+            out.img.get(i64::from(out.img.width / 2), out.offset[1] as i64)[3]
+        };
+        let reference = alpha(10);
+        assert_eq!((reference * 255.0).round(), 63.0);
+        let capped = alpha(effectcraft_raster::MAX_PADDED_SIDE);
+        assert!((capped - reference).abs() < 1e-5, "capped {capped}, full margin {reference}");
     }
 
     /// #3460: Blurriness goes up to After Effects' 30000. There the padding stays within the

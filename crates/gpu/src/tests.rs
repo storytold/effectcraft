@@ -1004,6 +1004,10 @@ const HOST_AT_HALF_SCALE: &[&str] = &[
 pub(crate) fn effect_case(id: &str, vals: &[(&str, Value)]) {
     effect_direct(id, vals, false);
     effect_direct(id, vals, true);
+    effect_composite_case(id, vals);
+}
+
+fn effect_composite_case(id: &str, vals: &[(&str, Value)]) {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let mut s = Scene::new(depth);
         let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
@@ -1246,9 +1250,27 @@ fn box_blur_matches_cpu_where_one_vertical_block_takes_over() {
 /// with the padding cut to the effect pixel budget and with Repeat Edge Pixels.
 #[test]
 fn gaussian_blur_at_the_highest_blurriness_matches_cpu() {
-    effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0))]);
+    let id = "ec.blur.gaussian";
+    let vals = [("blurriness", n(30000.0))];
+    effect_direct(id, &vals, true);
+    effect_composite_case(id, &vals);
     effect_direct("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))], false);
     effect_direct("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))], true);
+}
+
+#[test]
+fn gaussian_declines_a_cut_transparent_margin() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.blur.gaussian").unwrap();
+    let size = [70.0, 44.0];
+    let mut params =
+        effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+    params.values.insert("blurriness".into(), n(30000.0));
+    for scale in [1.0, 0.5] {
+        let ctx = effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 11, adjustment: false, env: Default::default() };
+        let buf = effectcraft_effects::Buf { img: pattern(7, (70.0 * scale) as u32, (44.0 * scale) as u32), offset: [0.0; 2], scale };
+        assert!(effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx }], &buf, None).is_none());
+    }
 }
 
 /// #3816: the GPU blur's box radii stay bounded for a sigma past what `i64` holds, as the CPU's do.
