@@ -1051,6 +1051,24 @@ fn a_session_with_only_read_roots_is_refused_autosave() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// CodeRabbit on #5388: a relative settings folder (`EFFECTCRAFT_CONFIG_DIR=./ec-config`) still keeps
+/// checkpoints in the auto-save folder the CLI grants it, which `Confinement::new` makes absolute.
+#[test]
+fn a_relative_settings_folder_keeps_its_checkpoints_in_the_granted_folder() {
+    let settings = std::path::PathBuf::from(format!("ec-mcp-relative-settings-{}", std::process::id()));
+    let granted = crate::autosave::base_folder(&settings, &Session::default().prefs);
+    std::fs::create_dir_all(&granted).unwrap();
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(std::slice::from_ref(&granted), &[]).unwrap());
+    let started = McpServer::new(backend).with_autosave(&settings);
+    let result = started.map(|mut s| {
+        call_json(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"Relative"}}));
+        autosave_status(&mut s)["latestPath"].is_string()
+    });
+    std::fs::remove_dir_all(&settings).unwrap();
+    assert!(matches!(result, Ok(true)), "a checkpoint in the granted folder: {:?}", result.err());
+}
+
 /// #4364 follow-up: an earlier session's manifest in the confined auto-save folder may name a file
 /// outside the roots; a confined session neither lists it nor its project.
 #[test]

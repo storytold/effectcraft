@@ -124,7 +124,12 @@ fn unique_folder(base: &Path) -> std::io::Result<PathBuf> {
 fn previous_sessions(base: &Path, confinement: Option<&Confinement>) -> Vec<Value> {
     // A confined session lists only files inside its roots, and looks at no path outside them:
     // a manifest may name any path, and even testing whether it exists would tell what is there.
-    let inside = |path: &str| confinement.is_none_or(|c| c.check(path, Access::Read).is_ok());
+    // A path not written under one of the roots is refused as it is, before anything resolves it
+    // (CodeRabbit on #5388); one written under a root is still resolved, since a link inside may lead out.
+    let inside = |path: &str| {
+        confinement
+            .is_none_or(|c| c.read_roots().iter().chain(c.write_roots()).any(|root| Path::new(path).starts_with(root)) && c.check(path, Access::Read).is_ok())
+    };
     // Scan directory metadata with bounded memory, then read only the newest 200 small
     // manifests. Limiting read_dir before sorting could hide a newly killed session once
     // older folders accumulated. Recovery is explicit, so running sessions are safe to list.

@@ -58,6 +58,9 @@ impl McpServer {
             Some(base) => base,
             None => crate::autosave::base_folder(root, &s.prefs),
         };
+        // A relative settings folder (`EFFECTCRAFT_CONFIG_DIR=./ec-config`) is made absolute here, as the
+        // roots are, so the checks below and at each checkpoint compare like with like (CodeRabbit on #5388).
+        let base = std::path::absolute(&base).unwrap_or(base);
         // Read roots alone: the settings folder's checkpoints are kept only where the roots let the
         // session in (as `effectcraft-cli mcp` grants its own auto-save folder); anywhere else it
         // would write outside them, so that is refused.
