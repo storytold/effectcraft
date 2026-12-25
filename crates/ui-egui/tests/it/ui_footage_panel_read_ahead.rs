@@ -194,3 +194,51 @@ fn pause_scrub_another_item_and_reload_drop_the_frames_read_ahead() {
         p.probe.open();
     }
 }
+
+/// Between frames the panel wakes on its own timer, and egui's `stable_dt` is then only the
+/// predicted frame time: the clock still moves by the time that passed. (The gate stays shut, so
+/// no read lands and asks for an immediate repaint.)
+#[test]
+fn playing_keeps_real_time_between_timed_repaints() {
+    let mut p = panel_at(Some(1.0 / 60.0));
+    crate::support::click(&mut p.h, "footage.play");
+    let start = p.time();
+    let mut at = p.h.ctx.input(|i| i.time);
+    for _ in 0..30 {
+        // Wakes a 30 fps frame apart, as the panel's timer asks: twice the predicted 60 Hz step.
+        at += 1.0 / 30.0;
+        p.h.input_mut().time = Some(at);
+        p.h.step();
+    }
+    let moved = (p.time() - start).seconds();
+    p.probe.open();
+    assert!(moved > 0.75, "a second passed while playing, but the clock moved {moved:.3} s");
+}
+
+/// Footage no longer than the read-ahead loops too: after the clock wraps to the start, the
+/// panel reads and shows the frames again instead of holding the last one.
+#[test]
+fn playing_short_footage_shows_its_frames_again_after_the_loop() {
+    let mut p = panel_at(Some(1.0 / 60.0));
+    let item = p.h.state().session.state.footage_panel.as_ref().map(|v| v.item).unwrap();
+    let project = Arc::make_mut(&mut p.h.state_mut().session.project);
+    if let Some(effectcraft_engine::project::ItemKind::Footage(f)) = project.items.get_mut(&item).map(|i| &mut i.kind) {
+        f.duration = Tick::from_seconds_f64(5.0 / 30.0);
+    }
+    p.probe.open();
+    crate::support::click(&mut p.h, "footage.play");
+    let mut highest = 0;
+    // Play past the loop: the clock goes up, then back to frame 0.
+    for _ in 0..200 {
+        p.h.step();
+        p.probe.wait_change();
+        let now = frame_now(&p);
+        if now < highest {
+            break;
+        }
+        highest = highest.max(now);
+    }
+    assert!(highest > 0 && frame_now(&p) < highest, "the clock never looped: at frame {}", frame_now(&p));
+    // Before the clock is back where it looped from, the picture follows it again.
+    p.until(|p| frame_now(p) < highest && p.shown() == Some(frame_now(p)));
+}

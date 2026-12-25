@@ -263,7 +263,7 @@ impl Panel {
     }
 
     /// Step the interface until `done` holds, letting background reads land between steps.
-    fn until(&mut self, done: impl Fn(&Panel) -> bool) {
+    pub(crate) fn until(&mut self, done: impl Fn(&Panel) -> bool) {
         for _ in 0..500 {
             self.h.step();
             if done(self) {
