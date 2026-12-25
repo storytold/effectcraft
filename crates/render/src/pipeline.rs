@@ -922,11 +922,12 @@ impl<'a> Renderer<'a> {
     fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
+        let is_live_3d = |l: &Layer| l.is_3d() && !(self.opts.proxy != effectcraft_project::render_queue::ProxyUse::UseNone && l.active_proxy().is_some());
         let mut i = 0;
         while i < visible.len() {
-            if visible[i].is_3d() {
+            if is_live_3d(visible[i]) {
                 let mut j = i;
-                while j < visible.len() && visible[j].is_3d() {
+                while j < visible.len() && is_live_3d(visible[j]) {
                     j += 1;
                 }
                 three_d::compose::draw_run(self, ctx, &visible[i..j], canvas);

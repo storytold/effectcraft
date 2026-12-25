@@ -214,6 +214,34 @@ fn has_comp_selection(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
+fn auto_layer_proxy(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "layer.autoProxy";
+    let cid = match p.get("comp") {
+        Some(_) => super::comp_id(s, p)?,
+        None => s.active_comp_id().ok_or(EngineError::NoComp)?,
+    };
+    let lid = p.get("layer").and_then(Value::as_u64).map(effectcraft_project::LayerId).ok_or_else(|| bad(C, "missing `layer`"))?;
+    let path = s.start_layer_proxy(cid, lid).map_err(|e| bad(C, e))?;
+    Ok(json!({"comp": cid.0, "layer": lid.0, "output": path}))
+}
+
+fn clear_layer_proxy(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "layer.clearProxy";
+    let cid = match p.get("comp") {
+        Some(_) => super::comp_id(s, p)?,
+        None => s.active_comp_id().ok_or(EngineError::NoComp)?,
+    };
+    let lid = p.get("layer").and_then(Value::as_u64).map(effectcraft_project::LayerId).ok_or_else(|| bad(C, "missing `layer`"))?;
+    let stopped = if s.layer_proxy_job.as_ref().is_some_and(|j| j.comp == cid && j.layer == lid) { s.stop_layer_proxy() } else { false };
+    let cleared = s.edit("Clear Layer Proxy", None, |proj, _| {
+        let Some(c) = proj.comp_mut(cid) else { return Ok(false) };
+        let Some(l) = c.layer_mut(lid) else { return Ok(false) };
+        let had = l.proxy.take().is_some();
+        Ok(had)
+    })?;
+    Ok(json!({"comp": cid.0, "layer": lid.0, "stopped": stopped, "cleared": cleared}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -237,5 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_proxy,
             interpret_proxy
         ),
+        cmd!("layer.autoProxy", "Auto Proxy Layer", [], None, "{comp?, layer}", super::has_comp, auto_layer_proxy),
+        cmd!("layer.clearProxy", "Clear Layer Proxy", [], None, "{comp?, layer}", super::has_comp, clear_layer_proxy),
     ]
 }

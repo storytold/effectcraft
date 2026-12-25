@@ -46,6 +46,7 @@ fn roi_size(r: &Renderer, ctx: &EvalCtx, full: (u32, u32)) -> Option<(u32, u32)>
     }
     for layer in r.visible_layers(ctx) {
         if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape)
+            || layer.active_proxy().is_some()
             || layer.switches.adjustment
             || (r.opts.motion_blur && ctx.comp.enable_motion_blur && layer.switches.motion_blur)
             || layer.blend_mode != BlendMode::Normal

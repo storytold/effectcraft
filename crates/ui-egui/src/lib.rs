@@ -163,6 +163,8 @@ pub enum Dialog {
     UnsavedChanges,
     /// Delete Project items that compositions use? (`panels::delete_items`).
     DeleteItems,
+    /// Confirm starting or removing a Timeline per-layer Auto Proxy (`panels::layer_proxy_confirm`).
+    LayerProxyConfirm,
     /// Import an After Effects project although some of it cannot be imported exactly?
     /// (`panels::aep_losses`).
     AepLosses,

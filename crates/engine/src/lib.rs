@@ -171,6 +171,8 @@ pub struct Session {
     pub storage_quota: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
     /// The running (or finished, not yet polled) render.
     pub render_job: Option<render_queue::RenderJob>,
+    /// The running (or finished, not yet polled) single-layer Auto Proxy render.
+    pub layer_proxy_job: Option<render_queue::LayerProxyJob>,
     /// Latest Render Queue outcome in this open project.
     pub last_render_item: Option<render_queue::LastRenderItem>,
     /// The running (or finished, not yet polled) track analysis.
@@ -483,6 +485,7 @@ impl Default for Session {
             exporter: None,
             storage_quota: None,
             render_job: None,
+            layer_proxy_job: None,
             last_render_item: None,
             track_job: None,
             mask_job: None,

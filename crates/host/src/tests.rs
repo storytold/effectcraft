@@ -507,6 +507,55 @@ fn proxies_in_exports_and_create_proxy() {
     assert!(std::path::Path::new(&px.footage.path).exists(), "{}", px.footage.path);
 }
 
+/// Auto Proxy on a single layer renders 100% ProRes 4444 RGBA over its visible span without
+/// altering the live comp, keeps transparent background pixels transparent, and composites over
+/// lower layers using the live layer blend mode.
+#[test]
+fn layer_auto_proxy_round_trips_prores_4444_rgba() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/host-layer-proxy");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = super::session();
+    s.path = Some(dir.join("demo.ecproj").to_string_lossy().into_owned());
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 48, "frameRate": 10, "duration": 0.4})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    // Blue background solid underneath (must stay visible around the red foreground square).
+    s.execute("layer.newSolid", json!({"name": "BG Blue", "color": "#0000ff", "width": 64, "height": 48})).unwrap();
+    // Smaller red foreground solid centered at (32, 24) covering only the middle.
+    let fg = s.execute("layer.newSolid", json!({"name": "FG Red", "color": "#ff0000", "width": 24, "height": 24})).unwrap();
+    let fg_id = effectcraft_project::LayerId(fg["layer"].as_u64().unwrap());
+    // Also set Multiply to verify live blend mode isn't double-baked onto a blank canvas.
+    // Over pure blue (0, 0, 1), pure red (1, 0, 0) multiplied becomes black (0, 0, 0),
+    // while transparent corners stay blue (0, 0, 1).
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(fg_id).unwrap().blend_mode = effectcraft_engine::color::BlendMode::Multiply;
+
+    let out_path = s.start_layer_proxy(cid, fg_id).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while s.layer_proxy_job.is_some() {
+        s.poll_layer_proxy();
+        if s.layer_proxy_job.is_some() {
+            assert!(std::time::Instant::now() < deadline, "layer proxy render timed out");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    let px = s.project.comp(cid).unwrap().layer(fg_id).unwrap().proxy.clone().expect("layer proxy must attach on completion");
+    assert!(px.enabled);
+    assert_eq!(px.footage.path, out_path);
+    assert_eq!((px.footage.width, px.footage.height), (64, 48));
+    assert!(px.footage.has_video);
+    assert_ne!(px.footage.alpha, effectcraft_project::AlphaMode::Ignore, "ProRes 4444 proxy must preserve alpha channel: {:?}", px.footage.alpha);
+
+    // Composite the main comp at t=0.1s through the real media pool:
+    // Corner (2, 2) must remain pure blue (transparent proxy corner over blue BG).
+    // Center (32, 24) must be near black (red proxy multiplied over blue BG, NOT opaque red).
+    let frame = s.render(cid, effectcraft_time::Tick::from_seconds_f64(0.1), effectcraft_engine::render::RenderOpts::default());
+    let corner = frame.get(2, 2);
+    let center = frame.get(32, 24);
+    assert!(corner[2] > 0.9 && corner[0] < 0.1, "transparent corner should reveal blue BG: {corner:?}");
+    assert!(center[0] < 0.1 && center[2] < 0.1 && center[3] > 0.9, "multiply blend should apply live over blue BG: {center:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A script builds a comp, queues it and renders it through the Render Queue.
 #[test]
 fn script_renders_through_the_render_queue() {

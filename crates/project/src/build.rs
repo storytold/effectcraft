@@ -986,6 +986,7 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
         markers_locked: false,
         environment: false,
         environment_background: false,
+        proxy: None,
         auto_orient,
         props: root,
     }

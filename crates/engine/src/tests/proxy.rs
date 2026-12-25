@@ -1368,3 +1368,46 @@ fn tone_mapped_hlg_views_take_the_comps_blend_space_round_trip() {
         assert_ne!(key, plain_key, "{settings}: Blend Colors Using 1.0 Gamma kept the thumbnail");
     }
 }
+
+#[test]
+fn layer_auto_proxy_path_numbering_and_clear_undo() {
+    use effectcraft_project::{Footage, FootageKind, LayerId, LayerProxy};
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16, "frameRate": 10, "duration": 2})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"name": "Solid 1", "color": "#ff0000"})).unwrap();
+    let lid = LayerId(solid["layer"].as_u64().unwrap());
+
+    // Saving the project puts proxies under <project_dir>/Proxies/ and avoids existing files.
+    let dir = std::env::temp_dir().join(format!("ec-layer-proxy-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    s.path = Some(dir.join("demo.ecproj").to_string_lossy().into_owned());
+    let first = s.layer_proxy_output_path(cid, lid).unwrap();
+    assert!(first.contains("Proxies") && first.ends_with(".mov"), "{first}");
+    std::fs::create_dir_all(std::path::Path::new(&first).parent().unwrap()).unwrap();
+    std::fs::write(&first, b"existing").unwrap();
+    let second = s.layer_proxy_output_path(cid, lid).unwrap();
+    assert_ne!(first, second, "must not reuse an existing proxy filename");
+    assert!(second.ends_with("_2.mov"), "{second}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Non-visual layers are rejected by layer.autoProxy.
+    let null = s.execute("layer.newNull", json!({})).unwrap();
+    let nid = null["layer"].as_u64().unwrap();
+    assert!(s.execute("layer.autoProxy", json!({"comp": cid.0, "layer": nid})).is_err());
+
+    // layer.clearProxy removes an attached proxy in one undo step, and Undo restores it.
+    let proxy = Box::new(LayerProxy {
+        footage: Footage { path: "/m/blue8.png".into(), kind: FootageKind::Video, width: 16, height: 16, has_video: true, ..Default::default() },
+        in_point: Tick::ZERO,
+        out_point: Tick::from_seconds_f64(2.0),
+        enabled: true,
+    });
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(lid).unwrap().proxy = Some(proxy);
+    let r = s.execute("layer.clearProxy", json!({"comp": cid.0, "layer": lid.0})).unwrap();
+    assert_eq!(r["cleared"], true);
+    assert!(s.project.comp(cid).unwrap().layer(lid).unwrap().proxy.is_none());
+    assert!(s.undo());
+    assert!(s.project.comp(cid).unwrap().layer(lid).unwrap().proxy.is_some());
+}

@@ -73,6 +73,8 @@ pub struct DialogState {
     pub unsaved: super::unsaved::Pending,
     /// Deleting Project items in use: the deletion waiting on the prompt.
     pub delete_items: super::delete_items::Pending,
+    /// Timeline per-layer Auto Proxy confirmation prompt state.
+    pub layer_proxy: super::layer_proxy_confirm::Pending,
     pub aep_losses: super::aep_losses::Pending,
     /// Un-precompose with reasons: the unpack waiting on the prompt.
     pub unprecompose: super::unprecompose::Pending,
@@ -415,6 +417,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::RenderTemplates => super::rq_templates::show(app, ctx, &t),
         Dialog::UnsavedChanges => super::unsaved::show(app, ctx, &t),
         Dialog::DeleteItems => super::delete_items::show(app, ctx, &t),
+        Dialog::LayerProxyConfirm => super::layer_proxy_confirm::show(app, ctx, &t),
         Dialog::PurgeCaches => super::purge_confirm::show(app, ctx, &t),
         Dialog::AepLosses => super::aep_losses::show(app, ctx, &t),
         Dialog::Unprecompose => super::unprecompose::show(app, ctx, &t),

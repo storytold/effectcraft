@@ -409,6 +409,7 @@ impl Layer {
             auto_orient,
             environment,
             environment_background,
+            proxy,
             props,
         } = self;
         *id == o.id
@@ -430,6 +431,7 @@ impl Layer {
             && *auto_orient == o.auto_orient
             && *environment == o.environment
             && *environment_background == o.environment_background
+            && *proxy == o.proxy
             && (if heard { *props == o.props } else { same_picture_props(props, &o.props) })
     }
 
@@ -638,8 +640,35 @@ pub struct Layer {
     /// image is drawn as the 3D scene's backdrop, seen through the camera, instead of as a card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub environment_background: bool,
+    /// Optional baked transparent 100%-resolution proxy for this layer (timeline Auto Proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Box<LayerProxy>>,
     /// The property tree (Masks, Effects, Transform, Text, Contents, Camera/Light options…).
     pub props: PropGroup,
+}
+
+fn default_proxy_enabled() -> bool {
+    true
+}
+
+/// A rendered transparent proxy video standing in for a single layer in comp space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayerProxy {
+    pub footage: super::footage::Footage,
+    /// Comp time corresponding to frame 0 of `footage` (the layer's `in_point` when rendered).
+    pub in_point: Tick,
+    /// Comp time where the rendered proxy ends (the layer's `out_point` when rendered).
+    pub out_point: Tick,
+    /// Whether the proxy is currently active.
+    #[serde(default = "default_proxy_enabled")]
+    pub enabled: bool,
+}
+
+impl Layer {
+    /// Returns this layer's active proxy when set, enabled, and containing video.
+    pub fn active_proxy(&self) -> Option<&LayerProxy> {
+        self.proxy.as_deref().filter(|p| p.enabled && p.footage.has_video && !p.footage.missing)
+    }
 }
 
 /// The name a text layer takes from its text: the first 40 characters of the first line. A line

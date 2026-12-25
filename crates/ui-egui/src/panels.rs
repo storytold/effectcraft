@@ -29,6 +29,7 @@ pub mod import_dialog;
 pub mod info;
 pub mod key_dialogs;
 pub mod layer_panel;
+pub mod layer_proxy_confirm;
 pub mod layer_styles_dialog;
 pub mod learn;
 pub mod live_preview;

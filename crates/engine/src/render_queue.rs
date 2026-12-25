@@ -14,7 +14,7 @@ use effectcraft_project::render_queue::{
     CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, PostRenderAction, ProxyUse, RenderQueueItem, RenderSettings, RenderStatus,
     RenderTiming, TemplateVars, expand_template,
 };
-use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
+use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerId, LayerProxy, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
@@ -1247,5 +1247,229 @@ impl Session {
         }
         let sel = self.state.project_selection.iter().copied().find(|i| self.project.comp(*i).is_some());
         self.active_comp_id().or(sel).ok_or(crate::EngineError::NoComp)
+    }
+}
+
+/// A running (or finished, not yet polled) single-layer Auto Proxy render job.
+pub struct LayerProxyJob {
+    pub comp: ItemId,
+    pub layer: LayerId,
+    pub layer_name: String,
+    pub in_point: Tick,
+    pub out_point: Tick,
+    pub output_path: String,
+    pub job: RenderJob,
+}
+
+fn sanitize_proxy_name(s: &str) -> String {
+    let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect();
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() { "layer".into() } else { trimmed.to_string() }
+}
+
+impl Session {
+    /// Compute the automatic output file path for a layer's transparent 100% proxy render.
+    pub fn layer_proxy_output_path(&self, comp_id: ItemId, layer_id: LayerId) -> std::result::Result<String, String> {
+        let comp = self.project.comp(comp_id).ok_or("composition not found")?;
+        let layer = comp.layer(layer_id).ok_or("layer not found")?;
+        let comp_name = self.project.item(comp_id).map(|i| i.name.as_str()).unwrap_or("comp");
+        let base_dir = match self.path.as_deref() {
+            Some(p) if !p.is_empty() => {
+                let parent = std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty());
+                parent.map(|d| d.join("Proxies")).unwrap_or_else(|| std::env::temp_dir().join("effectcraft-proxies"))
+            }
+            _ => std::env::temp_dir().join("effectcraft-proxies"),
+        };
+        let stem = format!("{}_{}_{}_{}", sanitize_proxy_name(comp_name), sanitize_proxy_name(&layer.name), comp_id.0, layer_id.0);
+        let first = base_dir.join(format!("{stem}.mov"));
+        if !first.exists() {
+            return Ok(first.to_string_lossy().into_owned());
+        }
+        for n in 2u64.. {
+            let candidate = base_dir.join(format!("{stem}_{n}.mov"));
+            if !candidate.exists() {
+                return Ok(candidate.to_string_lossy().into_owned());
+            }
+        }
+        Ok(first.to_string_lossy().into_owned())
+    }
+
+    /// True if any Auto Proxy render is currently running.
+    pub fn any_layer_proxy_running(&self) -> bool {
+        self.layer_proxy_job.as_ref().is_some_and(|j| !j.job.is_finished())
+    }
+
+    /// True if an Auto Proxy render is currently running for `(comp_id, layer_id)`.
+    pub fn layer_proxy_running(&self, comp_id: ItemId, layer_id: LayerId) -> bool {
+        self.layer_proxy_job.as_ref().is_some_and(|j| j.comp == comp_id && j.layer == layer_id && !j.job.is_finished())
+    }
+
+    /// Progress of the running Auto Proxy render for `(comp_id, layer_id)`:
+    /// `Some((in_point, out_point, fraction))` where `fraction` is in `0.0..=1.0`.
+    pub fn layer_proxy_progress(&self, comp_id: ItemId, layer_id: LayerId) -> Option<(Tick, Tick, f32)> {
+        let lp = self.layer_proxy_job.as_ref()?;
+        if lp.comp != comp_id || lp.layer != layer_id || lp.job.is_finished() {
+            return None;
+        }
+        let st = lock(&lp.job.shared.state);
+        let frac = if st.total > 0 { (st.done as f32 / st.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        Some((lp.in_point, lp.out_point, frac))
+    }
+
+    /// Start rendering a single layer at 100% resolution to ProRes 4444 RGBA (transparent)
+    /// over its visible span `[in_point, out_point]` clamped to the composition.
+    pub fn start_layer_proxy(&mut self, comp_id: ItemId, layer_id: LayerId) -> std::result::Result<String, String> {
+        if self.any_layer_proxy_running() {
+            return Err("another layer proxy render is already running".into());
+        }
+        let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
+        let comp = self.project.comp(comp_id).ok_or("composition not found")?.clone();
+        let layer = comp.layer(layer_id).ok_or("layer not found")?.clone();
+        if !layer.source.is_av() || layer.switches.adjustment {
+            return Err("auto proxy is not available for adjustment, camera, light, or null layers".into());
+        }
+        let start = layer.in_point.max(Tick::ZERO);
+        let end = layer.out_point.min(comp.duration);
+        if end <= start {
+            return Err("layer has no visible duration in the composition".into());
+        }
+        let output_path = self.layer_proxy_output_path(comp_id, layer_id)?;
+        if let Some(parent) = std::path::Path::new(&output_path).parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("can't create proxy folder: {e}"))?;
+        }
+        // Build an isolated project snapshot with only the target layer visible.
+        // Keeping the other layers preserves parent transforms, track mattes, cameras/lights and expressions.
+        // Force Normal blend mode and Preserve Transparency off during bake so draw_layer applies
+        // the live blend mode / preserve transparency against the real stack below.
+        let mut snap = (*self.project).clone();
+        if let Some(c) = snap.comp_mut(comp_id) {
+            for l in c.layers.iter_mut() {
+                l.switches.solo = false;
+                if l.id == layer_id {
+                    l.switches.video = true;
+                    l.switches.locked = false;
+                    l.blend_mode = effectcraft_color::BlendMode::Normal;
+                    l.preserve_transparency = false;
+                    l.proxy = None;
+                } else {
+                    l.switches.video = false;
+                }
+            }
+        }
+        let mut item = RenderQueueItem::new(1, comp_id);
+        item.settings.quality = effectcraft_project::render_queue::RenderQuality::Best;
+        item.settings.resolution = 1.0;
+        item.settings.time_span = effectcraft_project::render_queue::TimeSpan::Custom { start, end };
+        item.settings.proxy_use = ProxyUse::CurrentSettings;
+        item.output = OutputModule::for_format(OutputFormat::ProRes);
+        item.output.prores_profile = effectcraft_project::render_queue::ProResProfile::P4444;
+        item.output.channels = effectcraft_project::render_queue::Channels::Rgba;
+        item.output.alpha_mode = effectcraft_project::render_queue::AlphaMode::Straight;
+        item.output.audio = effectcraft_project::render_queue::AudioOutput::Off;
+        item.output.output = output_path.clone();
+        let items = vec![vec![(item, output_path.clone())]];
+        let work = Work {
+            strict_footage: false,
+            project: Arc::new(snap),
+            footage: self.footage.clone(),
+            expr: self.expr.clone(),
+            accel: self.accel.clone(),
+            exporter,
+            storage: self.storage_quota.clone(),
+            items,
+            nested_switches: self.prefs.general.switches_affect_nested_comps,
+            gpu_frames: self.prefs.memory.gpu_frames(),
+            cache_budget: self.export_cache_budget(),
+        };
+        let shared = Arc::new(JobShared::default());
+        let sh = shared.clone();
+        let thread = render_thread_builder()
+            .spawn(move || {
+                if let Err(error) = crate::guard::guarded("layer proxy worker", || {
+                    effectcraft_render::passes::block_on(run_work(work, &sh, &mut |_| {}));
+                    Ok(())
+                }) {
+                    lock(&sh.updates).push(ItemUpdate::Finished {
+                        id: 1,
+                        status: RenderStatus::Failed(error.to_string()),
+                        seconds: 0.0,
+                        output: None,
+                        timing: None,
+                    });
+                    lock(&sh.state).finished = true;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.layer_proxy_job = Some(LayerProxyJob {
+            comp: comp_id,
+            layer: layer_id,
+            layer_name: layer.name.clone(),
+            in_point: start,
+            out_point: end,
+            output_path: output_path.clone(),
+            job: RenderJob { shared, thread: Some(thread), remote: None },
+        });
+        self.toast(format!("Rendering proxy for {}…", layer.name));
+        Ok(output_path)
+    }
+
+    /// Cancel the running layer proxy render, if any.
+    pub fn stop_layer_proxy(&mut self) -> bool {
+        let Some(job) = &self.layer_proxy_job else { return false };
+        job.job.cancel();
+        true
+    }
+
+    /// Poll the running layer proxy render job; attaches the proxy when done.
+    pub fn poll_layer_proxy(&mut self) -> bool {
+        let Some(lp) = &self.layer_proxy_job else { return false };
+        let finished = lp.job.is_finished();
+        let updates = std::mem::take(&mut *lock(&lp.job.shared.updates));
+        lp.job.shared.record_outcomes(&updates);
+        if !finished {
+            return !updates.is_empty();
+        }
+        let Some(mut lp) = self.layer_proxy_job.take() else { return false };
+        lp.job.wait();
+        let outcomes = std::mem::take(&mut *lock(&lp.job.shared.outcomes));
+        let final_status = outcomes.into_iter().last().map(|(_, s)| s);
+        match final_status {
+            Some(RenderStatus::Done) => match self.probe_footage(&lp.output_path) {
+                Ok(footage) if footage.has_video => {
+                    self.stored_paths.allow(&footage);
+                    let px = Box::new(LayerProxy { footage, in_point: lp.in_point, out_point: lp.out_point, enabled: true });
+                    let applied = self
+                        .edit("Set Layer Proxy", None, |proj, _| {
+                            if let Some(c) = proj.comp_mut(lp.comp)
+                                && let Some(l) = c.layer_mut(lp.layer)
+                            {
+                                l.proxy = Some(px);
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        })
+                        .unwrap_or(false);
+                    if applied {
+                        self.toast(format!("Proxy ready: {}", lp.layer_name));
+                    } else {
+                        self.events.push(Event::Toast { message: format!("Proxy finished, but layer {} was removed", lp.layer_name), error: true });
+                    }
+                }
+                Ok(_) => {
+                    self.events.push(Event::Toast { message: format!("Proxy render produced no video: {}", lp.output_path), error: true });
+                }
+                Err(e) => {
+                    self.events.push(Event::Toast { message: format!("Proxy probe failed: {e}"), error: true });
+                }
+            },
+            Some(RenderStatus::Failed(e)) => {
+                self.events.push(Event::Toast { message: format!("Proxy failed for {}: {e}", lp.layer_name), error: true });
+            }
+            Some(RenderStatus::UserStopped) | None => {
+                self.toast(format!("Proxy cancelled: {}", lp.layer_name));
+            }
+            _ => {}
+        }
+        true
     }
 }

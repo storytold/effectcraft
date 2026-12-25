@@ -623,6 +623,48 @@ impl<'a> Renderer<'a> {
 
     /// Draw a 2D layer into `canvas`; returns the region it may have changed.
     pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, blank: bool) -> Region {
+        if self.opts.proxy != effectcraft_project::render_queue::ProxyUse::UseNone
+            && let Some(px) = layer.active_proxy()
+        {
+            let frame_t = ctx.time - px.in_point;
+            if frame_t < Tick::ZERO || (px.out_point > px.in_point && frame_t >= px.out_point - px.in_point) {
+                return Region::Empty;
+            }
+            // Derive a unique synthetic ItemId from the layer id and file path so multiple layers
+            // and re-rendered proxy files never collide in the media pool cache.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in layer.id.0.to_le_bytes().into_iter().chain(px.footage.path.bytes()) {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            let synth_id = effectcraft_project::ItemId((h & ((1u64 << 62) - 1)) | (1u64 << 62));
+            let size = Some((canvas.width, canvas.height));
+            let float = self.pipe.float_curve(&px.footage);
+            if let Some(frame) = self.read(|| self.footage.frame_with(synth_id, &px.footage, frame_t, size, float)) {
+                let mut img = (*frame).clone();
+                if img.width != canvas.width || img.height != canvas.height {
+                    img = effectcraft_raster::resample(&img, canvas.width, canvas.height);
+                }
+                if let Some(c) = self.pipe.media_in(&px.footage) {
+                    color::convert(&mut img, &c);
+                }
+                if let Some(c) = self.pipe.to_blend() {
+                    color::convert(&mut img, &c);
+                }
+                let mode = layer.blend_mode;
+                if layer.preserve_transparency {
+                    let mut blended = canvas.clone();
+                    blended.blend_from(&img, mode, 1.0, layer.id.0 as u32);
+                    for (dst, b) in canvas.data.iter_mut().zip(&blended.data) {
+                        let a = dst[3];
+                        *dst = [b[0], b[1], b[2], a];
+                    }
+                } else {
+                    canvas.blend_from(&img, mode, 1.0, layer.id.0 as u32);
+                }
+                return Region::Full;
+            }
+        }
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if self.quality(layer) == Quality::Wireframe && !layer.switches.adjustment {
             self.draw_wireframe(ctx, layer, canvas);

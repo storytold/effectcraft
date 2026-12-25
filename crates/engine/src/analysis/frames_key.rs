@@ -800,8 +800,14 @@ impl Text {
             auto_orient,
             environment,
             environment_background,
+            proxy,
             props,
         } = l;
+        if let Some(px) = proxy.as_deref().filter(|px| px.enabled) {
+            self.str("proxy", &px.footage.path);
+            self.field("proxyIn", px.in_point.0 as u64);
+            self.field("proxyOut", px.out_point.0 as u64);
+        }
         self.field("layer", id.0);
         // Expressions find layers by name (`thisComp.layer("Clip")`), as they find effects.
         self.str("name", name);

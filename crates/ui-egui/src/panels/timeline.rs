@@ -105,6 +105,68 @@ fn trim_cursor(ctx: &egui::Context) {
     ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
 }
 
+/// Yellow used for the Timeline Auto Proxy diagonal stripes and switch badge.
+const PROXY_YELLOW: Color32 = Color32::from_rgb(0xff, 0xd4, 0x00);
+
+/// Paint evenly spaced 45° diagonal yellow stripes inside `r`, optionally shifted horizontally
+/// by `scroll_px` while a proxy render is running.
+fn proxy_stripes(p: &egui::Painter, r: Rect, color: Color32, scroll_px: f32) {
+    let v = r.intersect(p.clip_rect());
+    if !v.is_positive() {
+        return;
+    }
+    let spacing = 10.0_f32;
+    let phase = scroll_px.rem_euclid(spacing);
+    let p = p.with_clip_rect(v);
+    let h = v.height();
+    let mut x = v.min.x - h - spacing + phase;
+    while x < v.max.x + spacing {
+        p.line_segment([pos2(x, v.max.y), pos2(x + h, v.min.y)], Stroke::new(2.0, color));
+        x += spacing;
+    }
+}
+
+/// Overlay Auto Proxy progress / completion stripes onto `layer`'s timeline bar:
+/// - Rendering: scrolling diagonal yellow stripes at 50% opacity clipped to the rendered progress.
+/// - Completed: static diagonal yellow stripes at 100% opacity across the proxied span.
+fn layer_proxy_stripes(app: &EffectcraftApp, ui: &egui::Ui, g: &Rw, rc: &RowCtx<'_>, bar: Rect) {
+    let Some(comp_id) = app.session.active_comp_id() else { return };
+    let tm = g.tl.tm;
+    let gp = &g.gp;
+    let layer = rc.layer;
+    if let Some((in_pt, out_pt, frac)) = app.session.layer_proxy_progress(comp_id, layer.id) {
+        let span = Rect::from_min_max(pos2(tm.x(in_pt.seconds()), bar.min.y), pos2(tm.x(out_pt.seconds()), bar.max.y)).intersect(bar);
+        if !span.is_positive() {
+            return;
+        }
+        let yellow_50 = Color32::from_rgba_unmultiplied(PROXY_YELLOW.r(), PROXY_YELLOW.g(), PROXY_YELLOW.b(), 128);
+        let scroll = (ui.ctx().input(|i| i.time) * 36.0) as f32;
+        gp.rect_stroke(span, 0.0, Stroke::new(1.0, yellow_50), StrokeKind::Inside);
+        let prog_w = span.width() * frac.clamp(0.0, 1.0);
+        if prog_w >= 1.0 {
+            let prog = Rect::from_min_max(span.min, pos2(span.min.x + prog_w, span.max.y));
+            proxy_stripes(gp, prog, yellow_50, scroll);
+            gp.line_segment([pos2(prog.max.x, prog.min.y), pos2(prog.max.x, prog.max.y)], Stroke::new(1.5, yellow_50));
+        } else {
+            gp.rect_filled(span, 0.0, Color32::from_rgba_unmultiplied(PROXY_YELLOW.r(), PROXY_YELLOW.g(), PROXY_YELLOW.b(), 28));
+        }
+        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let vis_span = span.intersect(gp.clip_rect());
+        if vis_span.width() >= 34.0 {
+            let label = format!("{pct}%");
+            let pill = Rect::from_min_size(pos2(vis_span.min.x + 3.0, vis_span.center().y - 6.0), vec2(30.0, 12.0));
+            gp.with_clip_rect(vis_span).rect_filled(pill, 2.0, Color32::from_black_alpha(170));
+            gp.with_clip_rect(vis_span).text(pill.center(), Align2::CENTER_CENTER, label, Tokens::ui(9.5), PROXY_YELLOW);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    } else if let Some(px) = layer.active_proxy() {
+        let span = Rect::from_min_max(pos2(tm.x(px.in_point.seconds()), bar.min.y), pos2(tm.x(px.out_point.seconds()), bar.max.y)).intersect(bar);
+        if span.is_positive() {
+            proxy_stripes(gp, span, PROXY_YELLOW, 0.0);
+        }
+    }
+}
+
 /// Darken part `r` of a layer bar and stripe it diagonally in its label colour (where the layer
 /// runs past its source). Only the visible part is drawn.
 fn stripes(p: &egui::Painter, r: Rect, label: Color32) {
@@ -378,7 +440,7 @@ struct Row {
     kind: RowKind,
 }
 
-const AV_W: f32 = 76.0;
+const AV_W: f32 = 94.0;
 const LABEL_W: f32 = 20.0;
 const NUM_W: f32 = 26.0;
 const SW: f32 = 19.0;
@@ -749,11 +811,17 @@ fn column_at(cw: &Cols, x: f32) -> Option<&'static str> {
 /// says: (column, key, short name, explanation), in the order the header draws them. Over a layer
 /// switch the key is that switch's name, and the row's switch shows the same text
 /// ([`switch_tip`]).
-pub const HEADER_TIPS: [(&str, &str, &str, &str); 15] = [
+pub const HEADER_TIPS: [(&str, &str, &str, &str); 16] = [
     ("av", "video", "Video", "Video: shows or hides the layer's picture in the composition"),
     ("av", "audio", "Audio", "Audio: turns the layer's sound on or off"),
     ("av", "solo", "Solo", "Solo: while any layer is soloed, only the soloed layers render"),
     ("av", "lock", "Lock", "Lock: keeps the layer from being selected or changed"),
+    (
+        "av",
+        "proxy",
+        "Auto Proxy",
+        "Auto Proxy: render this layer at 100% resolution with transparency (ProRes 4444 RGBA) and replace it with the proxy; click again to remove",
+    ),
     ("label", "label", "Label", "Label: the layer's color label; click a layer's swatch to pick another"),
     ("num", "num", "#", "Layer number: the layer's place in the stack, counted from the top"),
     ("switches", "shy", "Shy", "Shy: the layer leaves the Timeline while Hide Shy Layers is on"),
@@ -2722,10 +2790,11 @@ fn layer_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     }
 }
 
-/// The layer's duration bar: source extent, move and trim, markers.
+/// The layer's duration bar: source extent, proxy progress/completion stripes, move and trim, markers.
 fn layer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
     let (bar, lc) = layer_bar_paint(g, rc);
     layer_source_extent(app, ui, g, rc, bar, lc);
+    layer_proxy_stripes(app, ui, g, rc, bar);
     let bars = layer_bar_hits(app, ui, g, rc, bar);
     let quick = layer_quick_offset_begin(ui, g, rc, &bars.body);
     layer_bar_drag(g, rc, &bars, quick);
@@ -3459,6 +3528,9 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
         hic(Icon::Speaker, cw.av + 28.0);
         hic(Icon::Solo, cw.av + 46.0);
         hic(Icon::Lock, cw.av + 64.0);
+        let hr = Rect::from_center_size(pos2(cw.av + 82.0, hy), vec2(9.0, 9.0));
+        hp.rect_stroke(hr, 1.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
+        hp.rect_filled(hr.shrink(2.5), 0.5, t.text_dim);
     }
     if vis.keys {
         htext("keys", cw.keys + 6.0, "Keys");
@@ -3940,6 +4012,64 @@ fn layer_av_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc
             &mut *actions,
         );
         app.auto.add(&format!("timeline.layer.{}.{name}", layer.id.0), br, name);
+    }
+    if vis.av
+        && let Some(comp_id) = app.session.active_comp_id()
+    {
+        let progress = app.session.layer_proxy_progress(comp_id, layer.id);
+        let running = progress.is_some();
+        let has_proxy = layer.proxy.is_some();
+        let applicable = (layer.source.is_av() && !layer.switches.adjustment) || has_proxy || running;
+        if applicable {
+            let br = Rect::from_center_size(pos2(cw.av + 82.0, cy), vec2(15.0, 15.0));
+            lp.rect_filled(br.shrink(0.5), 1.0, t.switch_well);
+            let active_px = layer.active_proxy();
+            let missing_px = layer.proxy.as_deref().filter(|p| p.footage.missing);
+            let sq = Rect::from_center_size(br.center(), vec2(8.0, 8.0));
+            let yellow_50 = Color32::from_rgba_unmultiplied(PROXY_YELLOW.r(), PROXY_YELLOW.g(), PROXY_YELLOW.b(), 128);
+            if running {
+                lp.rect_stroke(sq, 1.0, Stroke::new(1.2, yellow_50), egui::StrokeKind::Inside);
+                lp.circle_filled(br.center(), 2.0, yellow_50);
+            } else if active_px.is_some() {
+                lp.rect_filled(sq, 1.0, PROXY_YELLOW);
+            } else if missing_px.is_some() {
+                lp.rect_stroke(sq, 1.0, Stroke::new(1.2, t.danger), egui::StrokeKind::Inside);
+                lp.line_segment([sq.left_bottom(), sq.right_top()], Stroke::new(1.0, t.danger));
+            } else {
+                lp.rect_stroke(sq, 1.0, Stroke::new(1.0, t.text_dim.gamma_multiply(0.65)), egui::StrokeKind::Inside);
+            }
+            let tip = if let Some((_, _, frac)) = progress {
+                let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+                format!("Rendering proxy… {pct}% (click to stop)")
+            } else if let Some(px) = active_px {
+                format!("Proxy active: {} (click to remove)", px.footage.path)
+            } else if let Some(px) = missing_px {
+                format!("Proxy missing: {} (click to remove)", px.footage.path)
+            } else {
+                "Auto Proxy: render 100% transparent proxy (ProRes 4444 RGBA)".to_string()
+            };
+            let resp = ui.interact(br, egui::Id::unique(("av-proxy", layer.id.0)), Sense::click()).on_hover_text(tip);
+            app.auto.add(
+                &format!("timeline.layer.{}.proxy", layer.id.0),
+                br,
+                if running {
+                    "Auto Proxy (rendering)"
+                } else if active_px.is_some() {
+                    "Auto Proxy (active)"
+                } else if missing_px.is_some() {
+                    "Auto Proxy (missing)"
+                } else {
+                    "Auto Proxy"
+                },
+            );
+            if resp.clicked() {
+                if running || has_proxy {
+                    super::layer_proxy_confirm::open_cancel(app, comp_id, layer.id);
+                } else {
+                    super::layer_proxy_confirm::open_start(app, comp_id, layer.id);
+                }
+            }
+        }
     }
 }
 
