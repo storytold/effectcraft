@@ -489,6 +489,18 @@ fn hue_saturation_and_levels_data_is_written_as_after_effects_wrote_it() {
         let r = export_all(&import_bytes(&bytes));
         assert!(!data(&bytes).is_empty(), "{name}");
         assert_eq!(data(&r.bytes), data(&bytes), "{name}");
+        // Levels keeps the values of every channel, each at its own place in the data.
+        if param.contains("Levels") {
+            let stored = data(&bytes);
+            let at = bytes.windows(stored.len()).rposition(|w| w == stored).expect("the stored data");
+            let mut every = bytes.to_vec();
+            for i in 0..25u8 {
+                let o = at + 8 + usize::from(i) * 4;
+                every[o..o + 4].copy_from_slice(&(0.5 + f32::from(i) / 64.0).to_be_bytes());
+            }
+            assert_eq!(data(&export_all(&import_bytes(&every)).bytes), data(&every), "{name}: every channel");
+            assert_ne!(data(&every), stored);
+        }
     }
 }
 

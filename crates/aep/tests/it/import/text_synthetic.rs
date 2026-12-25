@@ -135,7 +135,14 @@ fn text_grouping_and_expression_selector_are_imported() {
         for (name, records) in [
             (
                 "ADBE Text More Options",
-                vec![tdmn("ADBE Text Anchor Point Align"), text_property(&[12.0, -4.0], None), tdmn("ADBE Unmapped Text Option"), text_property(&[1.0], None)],
+                vec![
+                    tdmn("ADBE Text Anchor Point Align"),
+                    text_property(&[12.0, -4.0], None),
+                    tdmn("ADBE Text Render Order"),
+                    text_property(&[2.0], None),
+                    tdmn("ADBE Unmapped Text Option"),
+                    text_property(&[1.0], None),
+                ],
             ),
             (
                 "ADBE Text Animator Properties",
@@ -177,6 +184,7 @@ fn text_grouping_and_expression_selector_are_imported() {
     let t = layer(&p, &r, "T");
     let options = t.props.group("text/moreOptions").expect("More Options");
     assert_eq!(options.get("groupingAlignment").map(|p| p.value.clone()), Some(Value::Vec2([12.0, -4.0])));
+    assert_eq!(options.get("fillStroke").map(|p| p.value.clone()), Some(Value::Enum(1)), "all fills over all strokes");
     let stroke = animator(t, "Stroke");
     assert_eq!(stroke.prop("properties/lineAnchor").map(|p| p.value.clone()), Some(Value::Scalar(50.0)));
     assert_eq!(stroke.prop("properties/characterValue").map(|p| p.value.clone()), Some(Value::Scalar(65.0)));
@@ -191,6 +199,26 @@ fn text_grouping_and_expression_selector_are_imported() {
     for mapped in ["ADBE Text Anchor Point Align", "ADBE Text Line Anchor", "ADBE Text Character Replace", "ADBE Text Expressible Selector"] {
         assert!(!text.iter().any(|d| d.contains(mapped)), "{text:?}");
     }
+}
+
+/// Character Alignment comes with Character Offset.
+#[test]
+fn character_alignment_is_imported() {
+    let mut file = parse(TEXT_SYNTHETIC).expect("parse");
+    visit(&mut file.chunks, &mut |c| {
+        let Body::List { children, .. } = &mut c.body else { return };
+        if let Some(at) = children.windows(2).position(|pair| pair[0].bytes() == tdmn("ADBE Text Animator Properties").bytes() && pair[1].is_list(b"tdgp"))
+            && let Body::List { children: group, .. } = &mut children[at + 1].body
+        {
+            let closing = group.len().saturating_sub(1);
+            let records = [("ADBE Text Character Offset", 5.0), ("ADBE Text Character Change Type", 3.0)];
+            group.splice(closing..closing, records.into_iter().flat_map(|(name, v)| [tdmn(name), text_property(&[v], None)]));
+        }
+    });
+    let (p, r) = run(&write(&file).expect("write"));
+    let stroke = animator(layer(&p, &r, "T"), "Stroke");
+    assert_eq!(stroke.prop("properties/characterOffset").map(|p| p.value.clone()), Some(Value::Scalar(5.0)));
+    assert_eq!(stroke.prop("properties/characterAlignment").map(|p| p.value.clone()), Some(Value::Enum(2)), "Right or Bottom");
 }
 
 /// A synthetic static `tdbs` property, with an optional disabled expression.

@@ -1,7 +1,7 @@
 //! Placeholders: an effect with no EffectCraft counterpart (a third-party plug-in, a pseudo effect
 //! of expression controls) arrives as an effect group that renders nothing, as a missing plug-in
 //! does. Its effect id is the After Effects match name, so Find Missing Effects lists it. It holds
-//! the effect's parameters, flat and named as in After Effects, each with its value, keys and
+//! the effect's parameters, flat (a twirl-down group's start and end hold their number, unseen) and named as in After Effects, each with its value, keys and
 //! expression, so expressions that read them (`effect("Settings")("Speed")`) keep working. A
 //! third-party one is still reported, once per match name (a pseudo effect is not, see below).
 //!
@@ -40,17 +40,10 @@ pub(crate) fn is_pseudo(match_name: &str) -> bool {
 }
 
 /// Whether every control in `params` can still be addressed as After Effects addresses it: no
-/// twirl-down group boundary (After Effects counts it in a numeric control index, the flat
-/// placeholder drops it) and no match name with characters a property path segment cannot hold
+/// match name with characters a property path segment cannot hold
 /// (the control is then named `param<index>`, and an expression naming its match name misses it).
 pub(crate) fn fully_addressable(params: &[EffectParam<'_, '_>]) -> bool {
-    params.iter().all(|p| {
-        if carries_nothing(p) {
-            !matches!(p.kind, ParamKind::GroupStart | ParamKind::GroupEnd)
-        } else {
-            p.match_name.is_empty() || p.match_name.chars().all(plain)
-        }
-    })
+    params.iter().all(|p| carries_nothing(p) || p.match_name.is_empty() || p.match_name.chars().all(plain))
 }
 
 /// Most items read from one placeholder popup.
@@ -79,6 +72,9 @@ pub(crate) fn placeholder(
         // Every parameter walked counts, kept or not: a definition shared by many instances is
         // otherwise walked again for each one.
         if carries_nothing(p) {
+            if p.index > 0 && col.placeholder_cost < MAX_COST && p.match_name != "ADBE Effect Built In Params" {
+                group.children.push(place_of(p, ids));
+            }
             col.placeholder_cost = col.placeholder_cost.saturating_add(1).min(MAX_COST);
             continue;
         }
@@ -92,6 +88,7 @@ pub(crate) fn placeholder(
             if p.stored().is_some() {
                 col.lose(LossCategory::Effects, format!("{here}: parameter {label} not kept (type {:?})", p.kind));
             }
+            group.children.push(place_of(p, ids));
             continue;
         };
         let (items, names) = match &ui {
@@ -114,7 +111,7 @@ pub(crate) fn placeholder(
         }
         col.placeholder_cost = cost;
         let mut prop = Property::new(ids.alloc(), &param_id(p), p.name.trim(), default).with_ui(ui);
-        prop.spatial = p.kind == ParamKind::Point;
+        prop.spatial = matches!(p.kind, ParamKind::Point | ParamKind::Other(18));
         prop.hold_only = matches!(p.kind, ParamKind::Checkbox | ParamKind::Popup | ParamKind::Layer);
         match kind {
             Some(kind) => {
@@ -132,6 +129,14 @@ pub(crate) fn placeholder(
     group
 }
 
+/// The unseen place of a parameter without a value (a twirl-down group's start or end, a button):
+/// After Effects counts it in the numbers of the ones after it (`fx(13)`).
+fn place_of(p: &EffectParam<'_, '_>, ids: &mut Ids<'_>) -> Node {
+    let mut prop = Property::new(ids.alloc(), &param_id(p), p.name.trim(), Value::Scalar(0.0)).with_ui(ParamUi::Hidden);
+    prop.static_only = true;
+    Node::Prop(prop)
+}
+
 /// How parameter `p` is held on a layer `size` big: its unit conversion (`None` for a layer
 /// parameter), its control and its value until one is read. `None` for a type that is not kept.
 fn shape(p: &EffectParam<'_, '_>, size: (u32, u32)) -> Option<(Option<Kind>, ParamUi, Value)> {
@@ -142,6 +147,8 @@ fn shape(p: &EffectParam<'_, '_>, size: (u32, u32)) -> Option<(Option<Kind>, Par
         ParamKind::Color => (Kind::EffectColor, ParamUi::Color, Value::Color([0.0, 0.0, 0.0, 1.0])),
         ParamKind::Point => (Kind::EffectPoint(f64::from(size.0), f64::from(size.1)), ParamUi::Point, Value::Vec2([0.0, 0.0])),
         ParamKind::Layer => return Some((None, ParamUi::Layer, Value::Layer(None))),
+        // Type 18: a 3D point (expressions can read it).
+        ParamKind::Other(18) => (Kind::EffectPoint3(f64::from(size.0), f64::from(size.1)), ParamUi::Point3, Value::Vec3([0.0; 3])),
         ParamKind::Popup => {
             // The file's items, separators (`(-`) included: After Effects counts them.
             let options: Vec<String> = match &p.items {
@@ -208,6 +215,16 @@ fn fill(p: &EffectParam<'_, '_>, prop: &mut Property, kind: Kind, cx: &LayerCtx<
         import_keys(&stored, kind, cx.layer, &p.match_name, cx.tm, prop, col);
         if prop.keys.len() == before {
             col.lose(LossCategory::DamagedData, format!("{here}: parameter {label} has no readable keyframe"));
+        }
+        return;
+    }
+    // The reader has no value type for a 3D point: its stored numbers. shortcut: one without a record stays at 0,0,0.
+    if matches!(kind, Kind::EffectPoint3(..)) {
+        if let Some(stored) = p.stored() {
+            match stored.static_value().and_then(|v| kind.value(&v)) {
+                Some(v) => prop.value = v,
+                None => col.lose(LossCategory::DamagedData, format!("{here}: parameter {label} holds an unreadable value")),
+            }
         }
         return;
     }

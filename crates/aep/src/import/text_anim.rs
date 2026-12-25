@@ -8,12 +8,14 @@
 //! `Index Start / End / Offset` hold the range in characters; EffectCraft's Start / End / Offset are
 //! characters then too.
 //!
-//! Not imported, and reported in [`LossCategory::TextLayers`]: wiggly selectors,
-//! animator properties other than the ones mapped below (Fill / Stroke Hue, Saturation and
-//! Brightness, Fill Opacity, 3D rotations, variable font axes, ...), and a
-//! Tracking Type other than the default.
+//! Not imported, and reported in [`LossCategory::TextLayers`]: animator properties other than the
+//! ones mapped below (variable font axes, 3D materials, ...).
+//!
+//! Whether per-character 3D is on is not decoded; a third dimension in use (an X or Y rotation, a
+//! depth) turns it on.
 
 use crate::{PropGroup as AepGroup, PropNode, Property as AepProp};
+use effectcraft_keyframe::Value;
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Node, PropGroup, Property};
 
@@ -31,15 +33,29 @@ const PROPS: &[(&str, &str, &str, Kind)] = &[
     ("ADBE Text Anchor Point 3D", "anchor", "anchor", Kind::Position),
     ("ADBE Text Position 3D", "position", "position", Kind::Position),
     ("ADBE Text Scale 3D", "scale", "scale", Kind::Vec3Percent),
+    // The names from before per-character 3D (CS3).
+    ("ADBE Text Anchor Point", "anchor", "anchor", Kind::Position),
+    ("ADBE Text Position", "position", "position", Kind::Position),
+    ("ADBE Text Scale", "scale", "scale", Kind::Vec3Percent),
     ("ADBE Text Skew", "skew", "skew", Kind::Number),
     ("ADBE Text Skew Axis", "skew", "skewAxis", Kind::Number),
     ("ADBE Text Rotation", "rotation", "rotation", Kind::Rotation),
+    ("ADBE Text Rotation X", "rotation", "rotationX", Kind::Rotation),
+    ("ADBE Text Rotation Y", "rotation", "rotationY", Kind::Rotation),
     ("ADBE Text Opacity", "opacity", "opacity", Kind::Number),
     ("ADBE Text Fill Color", "fillColor", "fillColor", Kind::EffectColor),
     ("ADBE Text Stroke Color", "strokeColor", "strokeColor", Kind::EffectColor),
+    ("ADBE Text Fill Hue", "fillHue", "fillHue", Kind::Number),
+    ("ADBE Text Fill Saturation", "fillSaturation", "fillSaturation", Kind::Number),
+    ("ADBE Text Fill Brightness", "fillBrightness", "fillBrightness", Kind::Number),
+    ("ADBE Text Stroke Hue", "strokeHue", "strokeHue", Kind::Number),
+    ("ADBE Text Stroke Saturation", "strokeSaturation", "strokeSaturation", Kind::Number),
+    ("ADBE Text Stroke Brightness", "strokeBrightness", "strokeBrightness", Kind::Number),
+    ("ADBE Text Fill Opacity", "fillOpacity", "fillOpacity", Kind::Number),
     ("ADBE Text Stroke Opacity", "strokeOpacity", "strokeOpacity", Kind::Number),
     ("ADBE Text Stroke Width", "strokeWidth", "strokeWidth", Kind::Number),
     ("ADBE Text Tracking Amount", "tracking", "tracking", Kind::Number),
+    ("ADBE Text Track Type", "tracking", "trackingType", Kind::EffectPopup(3)),
     ("ADBE Text Line Spacing", "lineSpacing", "lineSpacing", Kind::Vec2),
     ("ADBE Text Line Anchor", "lineAnchor", "lineAnchor", Kind::Number),
     ("ADBE Text Blur", "blur", "blur", Kind::Vec2),
@@ -47,6 +63,7 @@ const PROPS: &[(&str, &str, &str, Kind)] = &[
     ("ADBE Text Character Replace", "characterValue", "characterValue", Kind::Number),
     ("ADBE Text Character Offset", "characterOffset", "characterOffset", Kind::Number),
     ("ADBE Text Character Range", "characterOffset", "characterRange", Kind::EffectPopup(2)),
+    ("ADBE Text Character Change Type", "characterOffset", "characterAlignment", Kind::EffectPopup(4)),
 ];
 
 /// Range selector properties: stored match name, property id, conversion. `Index …` replace the
@@ -71,8 +88,32 @@ const ADVANCED: &[(&str, &str, Kind)] = &[
 const EXPRESSION_AMOUNT: &str = "ADBE Text Expressible Amount";
 const EXPRESSION_SELECTOR: &[(&str, &str, Kind)] =
     &[("ADBE Text Range Type2", "basedOn", Kind::EffectPopup(4)), (EXPRESSION_AMOUNT, "amount", Kind::Vec3Percent)];
-const MORE_OPTIONS: &[(&str, &str, Kind)] =
-    &[("ADBE Text Anchor Point Option", "anchorGrouping", Kind::EffectPopup(4)), ("ADBE Text Anchor Point Align", "groupingAlignment", Kind::Vec2)];
+const WIGGLY_SELECTOR: &[(&str, &str, Kind)] = &[
+    ("ADBE Text Selector Mode", "mode", Kind::EffectPopup(6)),
+    ("ADBE Text Wiggly Max Amount", "maxAmount", Kind::Number),
+    ("ADBE Text Wiggly Min Amount", "minAmount", Kind::Number),
+    ("ADBE Text Range Type2", "basedOn", Kind::EffectPopup(4)),
+    ("ADBE Text Temporal Freq", "wigglesPerSecond", Kind::Number),
+    ("ADBE Text Character Correlation", "correlation", Kind::Number),
+    ("ADBE Text Temporal Phase", "temporalPhase", Kind::Rotation),
+    ("ADBE Text Spatial Phase", "spatialPhase", Kind::Rotation),
+    ("ADBE Text Wiggly Lock Dim", "lockDimensions", Kind::EffectBool),
+    ("ADBE Text Wiggly Random Seed", "randomSeed", Kind::Number),
+];
+const MORE_OPTIONS: &[(&str, &str, Kind)] = &[
+    ("ADBE Text Anchor Point Option", "anchorGrouping", Kind::EffectPopup(4)),
+    ("ADBE Text Anchor Point Align", "groupingAlignment", Kind::Vec2),
+    ("ADBE Text Render Order", "fillStroke", Kind::EffectPopup(3)),
+];
+
+/// Path Options but the path itself, a mask number `report_text_extras` reports.
+const PATH_OPTIONS: &[(&str, &str, Kind)] = &[
+    ("ADBE Text Reverse Path", "reversePath", Kind::EffectBool),
+    ("ADBE Text Perpendicular To Path", "perpendicular", Kind::EffectBool),
+    ("ADBE Text Force Align Path", "forceAlignment", Kind::EffectBool),
+    ("ADBE Text First Margin", "firstMargin", Kind::Number),
+    ("ADBE Text Last Margin", "lastMargin", Kind::Number),
+];
 
 struct Cx<'c, 'i> {
     what: &'c str,
@@ -92,11 +133,18 @@ pub(crate) fn import_animation(text: &AepGroup<'_, '_>, what: &str, tm: &TimeMap
             cx.col.lose(LossCategory::TextLayers, format!("{what}: More Options are not imported"));
         }
     }
+    if let Some(PropNode::Group(options)) = text.get("ADBE Text Path Options")
+        && let Some(target) = target.sub_mut("pathOptions")
+    {
+        // What is lost of them is reported once, by `report_text_extras`.
+        import_properties(&options, target, PATH_OPTIONS, what, &mut Cx { what, tm, ids: cx.ids, col: &mut Collector::default() });
+    }
     let Some(PropNode::Group(animators)) = text.get("ADBE Text Animators") else { return };
     if animators.entries().is_empty() {
         return;
     }
-    let Some(target) = target.sub_mut("animators") else {
+    let text_group = target;
+    let Some(target) = text_group.sub_mut("animators") else {
         cx.col.lose(LossCategory::TextLayers, format!("{what}: the text layer has no animator group, its text animators are not imported"));
         return;
     };
@@ -115,6 +163,20 @@ pub(crate) fn import_animation(text: &AepGroup<'_, '_>, what: &str, tm: &TimeMap
             _ => cx.col.lose(LossCategory::TextLayers, format!("{what}: text animator entry {} not imported", e.match_name)),
         }
     }
+    let deep = target.groups().any(uses_depth);
+    if deep && let Some(on) = text_group.get_mut("perChar3d") {
+        on.value = Value::Bool(true);
+    }
+}
+
+/// Whether an animator turns or moves its characters in the third dimension.
+fn uses_depth(animator: &PropGroup) -> bool {
+    let far = |v: &Value| matches!(v, Value::Vec3([_, _, z]) if *z != 0.0);
+    animator.children.iter().filter_map(Node::as_group).filter(|g| g.match_id == "properties").flat_map(PropGroup::props).any(|p| match p.match_id.as_str() {
+        "rotationX" | "rotationY" => true,
+        "position" | "anchor" => far(&p.value) || p.keys.iter().any(|k| far(&k.value)),
+        _ => false,
+    })
 }
 
 fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<PropGroup> {
@@ -134,18 +196,22 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
             if replaces_characters && e.match_name == "ADBE Text Character Range" {
                 continue;
             }
+            // They come with Tracking, Character Value and Character Offset, and add nothing alone.
+            if e.match_name == "ADBE Text Track Type" || e.match_name == "ADBE Text Character Change Type" {
+                continue;
+            }
             match PROPS.iter().find(|(m, ..)| *m == e.match_name) {
                 Some((_, kind, ..)) if !kinds.contains(kind) => kinds.push(kind),
                 Some(_) => {}
-                None if e.match_name == "ADBE Text Track Type" || e.match_name == "ADBE Text Character Change Type" => {}
                 None => cx.col.lose(LossCategory::TextLayers, format!("{here}: property {} not imported", e.match_name)),
             }
         }
     }
+    let turns = aep_props.as_ref().is_some_and(|p| p.get("ADBE Text Rotation X").or_else(|| p.get("ADBE Text Rotation Y")).is_some());
     let mut props: Vec<Property> = Vec::new();
     for kind in kinds {
-        for prop in build::text_anim_props(cx.ids, kind, false) {
-            if prop.match_id != "characterRange" || !props.iter().any(|existing| existing.match_id == prop.match_id) {
+        for prop in build::text_anim_props(cx.ids, kind, turns) {
+            if !["characterRange", "characterAlignment"].contains(&prop.match_id.as_str()) || !props.iter().any(|existing| existing.match_id == prop.match_id) {
                 props.push(prop);
             }
         }
@@ -155,15 +221,9 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
         for (m, _, id, kind) in PROPS {
             set(target, id, p, m, *kind, &here, cx);
         }
-        // Tracking Type: only the default (Before & After, 1) is sampled.
-        if let Some(PropNode::Property(t)) = p.get("ADBE Text Track Type")
-            && (t.is_animated() || t.static_value().and_then(|v| v.first().copied()).is_some_and(|v| v != 1.0))
-        {
-            cx.col.lose(LossCategory::TextLayers, format!("{here}: Tracking Type is not imported, Before & After used"));
-        }
-        // Character Alignment: only the value After Effects adds with Character Offset (1, 728) is
-        // sampled; it stays EffectCraft's default.
-        if let Some(PropNode::Property(t)) = p.get("ADBE Text Character Change Type")
+        // Character Alignment has a place only beside the properties that bring it.
+        if target.get("characterAlignment").is_none()
+            && let Some(PropNode::Property(t)) = p.get("ADBE Text Character Change Type")
             && (t.is_animated() || t.static_value().and_then(|v| v.first().copied()).is_some_and(|v| v != 1.0))
         {
             cx.col.lose(LossCategory::TextLayers, format!("{here}: Character Alignment is not imported, the default used"));
@@ -186,6 +246,12 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
                     PropNode::Group(sg) if e.match_name == "ADBE Text Expressible Selector" => {
                         let r = expression_selector(&sg, i, &here, cx);
                         sels.children.push(Node::Group(r));
+                    }
+                    PropNode::Group(sg) if e.match_name == "ADBE Text Wiggly Selector" => {
+                        let name = sg.user_name().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Wiggly Selector {}", i.saturating_add(1)));
+                        let mut w = build::wiggly_selector(cx.ids, &name);
+                        import_properties(&sg, &mut w, WIGGLY_SELECTOR, &format!("{here} '{name}'"), cx);
+                        sels.children.push(Node::Group(w));
                     }
                     _ => cx.col.lose(LossCategory::TextLayers, format!("{here}: selector {} not imported", e.match_name)),
                 }

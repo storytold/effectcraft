@@ -33,6 +33,8 @@ pub(crate) enum Kind {
     EffectNumber(f64),
     /// An effect point on a layer this big (pixels): stored as fractions of the layer size.
     EffectPoint(f64, f64),
+    /// A 3D effect point: x and z are fractions of the layer's width, y of its height.
+    EffectPoint3(f64, f64),
     /// An effect colour: stored as ARGB 0..255, imported as straight RGBA 0..1 with alpha 1.
     EffectColor,
     /// An effect popup with this many items: stored 1-based, imported 0-based.
@@ -60,7 +62,7 @@ impl Kind {
             Kind::EffectNumber(f) => f,
             // A fractional point's spatial speed is pixels per second divided by the layer height
             // (597, 598, 730).
-            Kind::Anchor(_, h) | Kind::EffectPoint(_, h) => h,
+            Kind::Anchor(_, h) | Kind::EffectPoint(_, h) | Kind::EffectPoint3(_, h) => h,
             _ => 1.0,
         }
     }
@@ -86,6 +88,7 @@ impl Kind {
             Kind::MaskExpansion => Value::Scalar(g(0)?),
             Kind::EffectNumber(f) => Value::Scalar(g(0)? * f),
             Kind::EffectPoint(w, h) => Value::Vec2([g(0)? * w, g(1)? * h]),
+            Kind::EffectPoint3(w, h) => Value::Vec3([g(0)? * w, g(1)? * h, g(2)? * w]),
             // ARGB: alpha first. After Effects colour parameters carry no editable alpha (Tint's
             // defaults even store alpha 0); EffectCraft's colour parameters are opaque.
             Kind::EffectColor => Value::Color([g(1)? / 255.0, g(2)? / 255.0, g(3)? / 255.0, 1.0]),
@@ -111,6 +114,7 @@ impl Kind {
         let t = match self {
             Kind::Anchor(w, h) => [g(0) * w, g(1) * h, g(2)],
             Kind::EffectPoint(w, h) => [g(0) * w, g(1) * h, 0.0],
+            Kind::EffectPoint3(w, h) => [g(0) * w, g(1) * h, g(2) * w],
             _ => [g(0), g(1), g(2)],
         };
         if t.iter().all(|v| v.abs() <= LIMIT) { t } else { [0.0; 3] }
@@ -456,6 +460,18 @@ pub(crate) fn import_keys(node: &AepProp<'_, '_>, kind: Kind, layer_name: &str, 
     }
     if let Some(last) = keys.last_mut() {
         last.out_ease.clear();
+    }
+    // The file marks handles set by hand as automatic too (presets with a drawn text path): the
+    // stored ones count when they differ from what the neighbouring keys give.
+    for i in 0..keys.len() {
+        let (tin, tout) = effectcraft_keyframe::spatial_tangents(&keys, i);
+        let own = |stored: [f64; 3], auto: [f64; 3]| {
+            let len = |v: [f64; 3]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+            len(stored) > 0.0 && len([0, 1, 2].map(|c| stored[c] - auto[c])) > 0.01 + 0.02 * len(auto)
+        };
+        let k = &keys[i];
+        let by_hand = k.spatial_auto && (i > 0 && own(k.spatial_in, tin) || i + 1 < keys.len() && own(k.spatial_out, tout));
+        keys[i].spatial_auto &= !by_hand;
     }
     col.imported.keyframes += keys.len();
     if let Some(first) = keys.first() {

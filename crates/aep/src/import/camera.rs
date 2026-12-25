@@ -30,12 +30,15 @@ const CAMERA: [(&str, &str, Kind); 5] = [
 
 /// Light Options of a spot or point light (254, 343-345). Every light stores Casts Shadows as a
 /// set record holding 0 (off, 252, 254, 255).
-const LIGHT: [(&str, &str, Kind); 5] = [
+const LIGHT: [(&str, &str, Kind); 8] = [
     ("ADBE Casts Shadows", "castsShadows", Kind::EffectBool),
     ("ADBE Light Intensity", "intensity", Kind::Number),
     ("ADBE Light Color", "color", Kind::EffectColor),
     ("ADBE Light Cone Angle", "coneAngle", Kind::Number),
     ("ADBE Light Cone Feather 2", "coneFeather", Kind::Number),
+    ("ADBE Light Falloff Type", "falloff", Kind::EffectPopup(3)),
+    ("ADBE Light Falloff Start", "radius", Kind::Number),
+    ("ADBE Light Falloff Distance", "falloffDistance", Kind::Number),
 ];
 
 /// Imports the Camera Options of `layer` into `options` (the layer's `cameraOptions` group).
