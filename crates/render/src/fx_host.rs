@@ -223,12 +223,15 @@ impl EffectHost for FxHost<'_, '_, '_> {
     }
 
     fn self_at(&self, layer_time: f64, effects: usize) -> Option<Buf> {
-        if self.r.depth > MAX_FX_DEPTH || self.layer.switches.adjustment {
+        if self.r.depth > MAX_FX_DEPTH {
             return None;
         }
         let n = effects.min(self.index);
         let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
         let sub = self.r.nested();
+        if self.layer.switches.adjustment {
+            return sub.adjustment_input(&self.ctx.at(t), self.layer, n);
+        }
         sub.layer_input(&self.ctx.at(t), self.layer, n).map(|b| (*b).clone())
     }
 

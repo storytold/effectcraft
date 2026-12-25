@@ -974,18 +974,35 @@ impl<'a> Renderer<'a> {
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
     fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, blank: bool) {
         let lookup = crate::eval::FrameLookup::new(ctx.comp);
-        Renderer { frame_lookup: Some(&lookup), ..*self }.draw_layers(ctx, canvas, blank);
+        let r = Renderer { frame_lookup: Some(&lookup), ..*self };
+        r.draw_layers(ctx, &r.visible_layers(ctx), canvas, blank);
     }
 
-    fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
-        // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
+    /// What an adjustment layer's first `effects` effects make of the comp below it at `ctx`'s
+    /// time: the input a time effect on it (CC Wide Time, Echo) reads at another time.
+    pub(crate) fn adjustment_input(&self, ctx: &EvalCtx<'a>, layer: &Layer, effects: usize) -> Option<Buf> {
+        let comp = self.project.comp(ctx.comp_id)?;
+        let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
         let visible = self.visible_layers(ctx);
+        let below = visible.iter().position(|l| l.id == layer.id)?;
+        let mut canvas = Image::new(w, h);
+        self.draw_layers(ctx, &visible[..below], &mut canvas, true);
+        if let Some(c) = self.pipe.from_blend() {
+            color::convert(&mut canvas, &c);
+        }
+        let buf = Buf { img: canvas, offset: [0.0; 2], scale: self.opts.scale };
+        Some(self.apply_effects_timed(ctx, layer, buf, true, effects, None))
+    }
+
+    /// Draw `visible` (bottom to top) into `canvas`.
+    fn draw_layers(&self, ctx: &EvalCtx<'a>, visible: &[&'a Layer], canvas: &mut Image, mut blank: bool) {
+        // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let blank_start = blank;
         let mut skip_adjustments = None;
         let mut previous_blur = None;
         let mut i = 0;
         while i < visible.len() {
-            if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, &visible)) {
+            if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, visible)) {
                 blank = false;
                 i += 1;
                 continue;
