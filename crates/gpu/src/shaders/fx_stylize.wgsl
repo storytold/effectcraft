@@ -219,8 +219,8 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 //  6 CC Split (distort3::split_impl): f[0] = (ax, ay, ux, uy); f[1] = (len, split 1, split 2, reach)
 //  7 Optics Compensation (distort2::optics_compensation): u[0].y = reverse;
 //    f[0] = (cx, cy, fit, f); f[1] = (reference radius, half FOV)
-//  8 CC Kaleida (stylize2::kaleida, edges repeated): u[0].y = mirror;
-//    f[0] = (cx, cy, size, rotation); f[1].x = segment angle
+//  8 CC Kaleida (stylize2::kaleida): u[0].y = mirroring; f[0] = (cx, cy, rotation sin, cos);
+//    f[1] = layer rect (x, y, w, h); f[2].x = tile
 //  9 Liquify (distort4::liquify): u[0].xy = (_, mesh nx, mesh ny); f[0] = (cell, mesh offset + origin x, y,
 //    percentage); f[1] = (scale, buffer offset x, y); data = mesh offsets (x, y) per node
 // 10 Twirl (Legacy) (distort3::twirl_legacy): f[0] = (cx, cy, radius, angle)
@@ -272,6 +272,32 @@ fn fxs_mesh_at(x: f32, y: f32) -> vec2<f32> {
     let top = a + (b - a) * tx;
     let bot = c + (d - c) * tx;
     return top + (bot - top) * ty;
+}
+
+// stylize2::kaleida_tile.
+fn fxs_kaleida(mode: u32, at: vec2<f32>) -> vec2<f32> {
+    let f = at - floor(at);
+    let odd = (vec2<i32>(floor(at)) & vec2<i32>(1)) == vec2<i32>(1);
+    let u = select(f, 1.0 - f, odd);
+    let lo = min(u.x, u.y);
+    let hi = max(u.x, u.y);
+    switch mode {
+        case 1u: {
+            if (lo > hi * 0.41421356) {
+                return vec2<f32>(hi - lo, hi + lo) * 0.70710678;
+            }
+            return vec2<f32>(lo, hi);
+        }
+        case 2u: { return u; }
+        case 3u: { return select(u, u.yx, odd.x != odd.y); }
+        case 4u: { return select(f, 1.0 - f, f.x + f.y > 1.0); }
+        case 5u: { return select(u, u.yx, odd.x); }
+        case 6u: { return select(u, u.yx, odd.y); }
+        case 7u: { return vec2<f32>(u.x, f.y); }
+        case 8u: { return vec2<f32>(select(-lo, lo, odd.x == odd.y), hi); }
+        case 9u: { return vec2<f32>(select(f.x, 1.0 - f.x, odd.y), u.y); }
+        default: { return vec2<f32>(lo, hi); }
+    }
 }
 
 @compute @workgroup_size(16, 16)
@@ -396,19 +422,16 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         case 8u: {
-            clamped = true;
-            let c = P.f[0].xy;
-            let rot = P.f[0].w;
-            let seg = P.f[1].x;
-            let dx = x - c.x;
-            let dy = y - c.y;
-            let r = sqrt(dx * dx + dy * dy) / P.f[0].z;
-            let a0 = atan2(dy, dx) - rot;
-            var a = a0 - floor(a0 / seg) * seg;
-            if (P.u[0].y != 0u && a > seg * 0.5) {
-                a = seg - a;
-            }
-            s = vec2<f32>(c.x + r * cos(a + rot), c.y + r * sin(a + rot));
+            let o = P.f[1].xy;
+            let size = P.f[1].zw;
+            let tile = P.f[2].x;
+            let t = fxs_kaleida(P.u[0].y, (q - o - size * 0.5) / tile);
+            let rs = P.f[0].z;
+            let rc = P.f[0].w;
+            let m = P.f[0].xy - vec2<f32>(t.x * rc - t.y * rs, t.x * rs + t.y * rc) * tile - o;
+            let wide = 2.0 * size;
+            let r = m - floor(m / wide) * wide;
+            s = o + clamp(min(r, wide - r), vec2<f32>(0.5), max(size - 0.5, vec2<f32>(0.5)));
         }
         case 9u: {
             let scale = P.f[1].x;

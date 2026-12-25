@@ -1,0 +1,61 @@
+//! Warps against After Effects 2027. A 640 × 360 picture that holds its own coordinates went through
+//! each effect there: every point below is an output pixel and the source pixel seen in it.
+
+use crate::{Buf, EffectCtx, Params, Value};
+
+const SIZE: [f64; 2] = [640.0, 360.0];
+
+fn num(v: f64) -> Value {
+    Value::Scalar(v)
+}
+
+fn pt(x: f64, y: f64) -> Value {
+    Value::Vec2([x, y])
+}
+
+/// The source pixel seen at each of `at`, or None where the picture is empty.
+fn seen(id: &str, set: &[(&str, Value)], at: &[(i64, i64)]) -> Vec<Option<(f64, f64)>> {
+    let s = crate::find(id).unwrap();
+    let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, SIZE))).collect() };
+    for (k, v) in set {
+        assert!(params.values.insert(k.to_string(), v.clone()).is_some(), "{id} has no {k}");
+    }
+    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: SIZE, seed: 3, adjustment: true, env: Default::default() };
+    let img = crate::util::gen_image(640, 360, |x, y| [x as f32 / 640.0, y as f32 / 360.0, 0.0, 1.0]);
+    let out = crate::apply(s, &ctx, Buf { img, offset: [0.0; 2], scale: 1.0 }).img;
+    at.iter().map(|&(x, y)| out.get(x, y)).map(|p| (p[3] > 0.5).then(|| (f64::from(p[0]) * 640.0, f64::from(p[1]) * 360.0))).collect()
+}
+
+fn check(id: &str, set: &[(&str, Value)], points: &[((i64, i64), Option<(f64, f64)>)]) {
+    let got = seen(id, set, &points.iter().map(|p| p.0).collect::<Vec<_>>());
+    for ((at, want), got) in points.iter().zip(got) {
+        let near = match (want, got) {
+            (Some(w), Some(g)) => (w.0 - g.0).abs() < 2.0 && (w.1 - g.1).abs() < 2.0,
+            (w, g) => w.is_none() && g.is_none(),
+        };
+        assert!(near, "{id} {set:?} at {at:?}: {got:?} for {want:?}");
+    }
+}
+
+#[test]
+fn kaleidoscope() {
+    let at = [(0, 180), (128, 180), (176, 180), (320, 60)];
+    for (kind, want) in [
+        (0, [(320.0, 116.0), (320.0, 116.0), (320.0, 68.0), (320.0, 60.0)]),
+        (2, [(256.0, 180.0), (256.0, 180.0), (208.0, 180.0), (320.0, 60.0)]),
+        (3, [(320.0, 116.0), (256.0, 180.0), (208.0, 180.0), (200.0, 180.0)]),
+        (5, [(320.0, 116.0), (256.0, 180.0), (208.0, 180.0), (320.0, 60.0)]),
+        (6, [(256.0, 180.0), (256.0, 180.0), (208.0, 180.0), (200.0, 180.0)]),
+        (7, [(256.0, 180.0), (256.0, 180.0), (208.0, 180.0), (320.0, 172.0)]),
+    ] {
+        let points: Vec<_> = at.into_iter().zip(want.map(Some)).collect();
+        check("ec.stylize.cckaleida", &[("mirroring", Value::Enum(kind)), ("size", num(40.0)), ("center", pt(320.0, 180.0))], &points);
+    }
+    let big = |kind| [("mirroring", Value::Enum(kind)), ("size", num(40.0)), ("center", pt(320.0, 180.0))];
+    check("ec.stylize.cckaleida", &big(8), &[((384, 64), Some((384.0, 64.0))), ((384, 244), Some((256.0, 116.0)))]);
+    check("ec.stylize.cckaleida", &big(9), &[((16, 180), Some((240.0, 180.0))), ((176, 180), Some((208.0, 180.0))), ((350, 60), Some((222.0, 60.0)))]);
+    check("ec.stylize.cckaleida", &big(1), &[((384, 244), Some((320.0, 89.0)))]);
+    // The tiles stay at the layer's middle; only the picture in them follows Center.
+    let small = [("mirroring", Value::Enum(2)), ("size", num(20.0)), ("center", pt(250.0, 120.0))];
+    check("ec.stylize.cckaleida", &small, &[((320, 180), Some((250.0, 120.0))), ((256, 180), Some((186.0, 120.0)))]);
+}

@@ -7,7 +7,7 @@
 //! per-pixel work. Glow's other Glow Operations / Arbitrary Map and Transform's shutter-angle
 //! motion blur extend the base kernels in `effects.rs` (see [`glow_extra`], [`transform_blur`]).
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::FRAC_PI_2;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::{EffectCtx, roughen_cover, roughen_noise_gain, roughen_open, roughen_push};
@@ -86,6 +86,14 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
 /// util::layer_rect.
 fn layer_rect(ctx: &EffectCtx, b: &GBuf) -> (f64, f64, f64, f64) {
     effectcraft_effects::util::layer_rect_at(ctx, b.offset, b.scale)
+}
+
+/// The buffer padded to the whole layer, for an effect that fills it.
+fn cover_layer(e: &mut Enc, ctx: &EffectCtx, b: &mut GBuf) -> Option<()> {
+    if !ctx.adjustment {
+        b.pad(e, effectcraft_effects::util::layer_cover_pad(ctx, [b.img.width, b.img.height], b.offset, b.scale))?;
+    }
+    Some(())
 }
 
 // per-pixel (fxs_point)
@@ -368,24 +376,24 @@ fn optics_compensation(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf
     )
 }
 
-fn kaleida(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+fn kaleida(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: Floating Center; the CPU effect renders it.
     if ctx.params.b("floatingCenter") {
         return None;
     }
+    cover_layer(e, ctx, &mut b)?;
     let c = b.to_px(ctx.params.v2("center"));
-    let size = ctx.params.f("size").max(1.0) / 100.0;
-    let mode = ctx.params.e("mirroring");
-    let rot = ctx.params.f("rotation").to_radians();
-    let n = [6.0, 8.0, 4.0, 12.0, 3.0][mode.min(4) as usize];
-    let seg = TAU / n;
+    let (x0, y0, w, h) = layer_rect(ctx, &b);
+    let tile = (ctx.params.f("size").max(1.0) / 200.0 * w).max(1e-3);
+    let (rs, rc) = ctx.params.f("rotation").to_radians().sin_cos();
     warp(
         e,
         8,
         |p| {
-            p.u[0][1] = (mode != 3) as u32;
-            p.f[0] = [c.0 as f32, c.1 as f32, size as f32, rot as f32];
-            p.f[1][0] = seg as f32;
+            p.u[0][1] = ctx.params.e("mirroring");
+            p.f[0] = [c.0 as f32, c.1 as f32, rs as f32, rc as f32];
+            p.f[1] = [x0 as f32, y0 as f32, w as f32, h as f32];
+            p.f[2][0] = tile as f32;
         },
         b,
         None,

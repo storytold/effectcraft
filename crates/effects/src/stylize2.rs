@@ -435,35 +435,68 @@ fn brush_strokes(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // Kaleidoscope
 
+/// Mirroring's choices; the last five were added later, so saved projects keep theirs.
+const KALEIDA: [&str; 10] = ["Flower", "Starlish", "Unfold", "Wheel", "Triangles", "Fish Head", "Can Meas", "Flip Flop", "Dia Cross", "Flipper"];
+
 fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    if !ctx.adjustment {
+        b.pad(crate::util::layer_cover_pad(ctx, [b.img.width, b.img.height], b.offset, b.scale));
+    }
     let c = b.to_px(ctx.params.v2("center"));
-    let size = ctx.params.f("size").max(1.0) / 100.0;
+    let (lx, ly, lw, lh) = layer_rect(ctx, &b);
+    // As measured in After Effects 2027: square tiles laid from the layer's centre (Floating Center:
+    // from Center), each showing the picture up and left of Center, turned by Rotation.
+    let tile = (ctx.params.f("size").max(1.0) / 200.0 * lw).max(1e-3);
     let mode = ctx.params.e("mirroring");
-    let rot = ctx.params.f("rotation").to_radians();
-    let n = [6.0, 8.0, 4.0, 12.0, 3.0][mode.min(4) as usize];
-    let seg = std::f64::consts::TAU / n;
-    let mirror = mode != 3;
-    // Floating Center: the pattern follows Center but keeps showing the middle of the layer,
-    // instead of the image around Center.
-    let origin = if ctx.params.b("floatingCenter") {
-        let (lx, ly, lw, lh) = layer_rect(ctx, &b);
-        (lx + lw * 0.5, ly + lh * 0.5)
-    } else {
-        c
+    let (rs, rc) = ctx.params.f("rotation").to_radians().sin_cos();
+    let origin = if ctx.params.b("floatingCenter") { c } else { (lx + lw * 0.5, ly + lh * 0.5) };
+    // Past the layer's edges the picture is mirrored.
+    let fold = |v: f64, size: f64| {
+        let v = v.rem_euclid(2.0 * size);
+        v.min(2.0 * size - v).clamp(0.5, (size - 0.5).max(0.5))
     };
     let src = b.img.clone();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (dx, dy) = (x as f64 + 0.5 - c.0, y as f64 + 0.5 - c.1);
-            let r = (dx * dx + dy * dy).sqrt() / size;
-            let mut a = (dy.atan2(dx) - rot).rem_euclid(seg);
-            if mirror && a > seg * 0.5 {
-                a = seg - a;
-            }
-            *px = src.sample_bilinear_clamped(origin.0 + r * (a + rot).cos(), origin.1 + r * (a + rot).sin());
+            let (p, q) = kaleida_tile(mode, (x as f64 + 0.5 - origin.0) / tile, (y as f64 + 0.5 - origin.1) / tile);
+            let (sx, sy) = (c.0 - (p * rc - q * rs) * tile, c.1 - (p * rs + q * rc) * tile);
+            *px = src.sample_bilinear(lx + fold(sx - lx, lw), ly + fold(sy - ly, lh));
         }
     });
     b
+}
+
+/// Where in its picture a Kaleidoscope pixel lies, for its position in tiles: `f`, `g` within its
+/// tile, `u`, `v` the same flipped in every other column and row.
+fn kaleida_tile(mode: u32, x: f64, y: f64) -> (f64, f64) {
+    let (f, g) = (x - x.floor(), y - y.floor());
+    let (a, b) = (x.rem_euclid(2.0) >= 1.0, y.rem_euclid(2.0) >= 1.0);
+    let (u, v) = (if a { 1.0 - f } else { f }, if b { 1.0 - g } else { g });
+    let (lo, hi) = (u.min(v), u.max(v));
+    let turned = |turn: bool| if turn { (v, u) } else { (u, v) };
+    match mode {
+        1 => {
+            // Starlish: Flower's eighths folded once more.
+            let eighth = std::f64::consts::FRAC_PI_8;
+            if lo > hi * eighth.tan() { ((hi - lo) * std::f64::consts::FRAC_1_SQRT_2, (hi + lo) * std::f64::consts::FRAC_1_SQRT_2) } else { (lo, hi) }
+        }
+        2 => (u, v),
+        3 => turned(a != b),
+        // Not in After Effects: two halves of a tile, one upside down.
+        4 => {
+            if f + g > 1.0 {
+                (1.0 - f, 1.0 - g)
+            } else {
+                (f, g)
+            }
+        }
+        5 => turned(a),
+        6 => turned(b),
+        7 => (u, g),
+        8 => (if a == b { lo } else { -lo }, hi),
+        9 => (if b { 1.0 - f } else { f }, v),
+        _ => (lo, hi),
+    }
 }
 
 // Edge Tile Repeat
@@ -796,7 +829,7 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
                 p("size", "Size", num(100.0), slider(1.0, 1000.0, 1.0, 400.0, 1)),
-                p("mirroring", "Mirroring", Value::Enum(0), popup(&["Flower", "Starlish", "Unfold", "Wheel", "Triangles"])),
+                p("mirroring", "Mirroring", Value::Enum(0), popup(&KALEIDA)),
                 p("rotation", "Rotation", num(0.0), ParamUi::Angle),
                 p("floatingCenter", "Floating Center", Value::Bool(false), ParamUi::Checkbox),
             ],

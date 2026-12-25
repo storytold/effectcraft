@@ -42,6 +42,8 @@ pub mod keylight;
 mod matte;
 #[cfg(test)]
 mod tests_4368;
+#[cfg(test)]
+mod tests_measured;
 
 mod file_cache;
 pub mod migrate;
