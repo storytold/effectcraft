@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn yuv420_matches_the_reference() {
         // Every 8-bit level in every channel, odd sizes, and pseudo-random pixels.
-        for (w, h) in [(1, 1), (2, 2), (3, 5), (17, 9), (64, 33)] {
+        for (w, h) in [(1, 1), (1, 9), (2, 2), (3, 5), (17, 9), (64, 33), (512, 256)] {
             let mut rgba = vec![0u8; w * h * 4];
             let mut seed = (w * 31 + h) as u32;
             for (i, b) in rgba.iter_mut().enumerate() {
@@ -622,6 +622,13 @@ mod tests {
             rgba_to_yuv420(&rgba, w, h, &mut y, &mut u, &mut v);
             assert_eq!((y, u, v), yuv420_reference(&rgba, w, h), "{w}x{h}");
         }
+        // A seeded search found this cell where summing the bottom row first
+        // changes Cb from 169.5 to just below the rounding boundary.
+        let tie = [182, 111, 196, 255, 157, 35, 177, 255, 88, 80, 243, 255, 215, 23, 101, 255];
+        let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
+        rgba_to_yuv420(&tie, 2, 2, &mut y, &mut u, &mut v);
+        assert_eq!((y, u, v), yuv420_reference(&tie, 2, 2));
+
         let grey: Vec<u8> = (0..=255u8).flat_map(|g| [g, g, g, 255, g, 255 - g, g / 2, 255]).collect();
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
         rgba_to_yuv420(&grey, 512, 1, &mut y, &mut u, &mut v);
