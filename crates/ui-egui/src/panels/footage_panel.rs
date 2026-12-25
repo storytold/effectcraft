@@ -5,7 +5,11 @@
 //! the Play/Pause flag is local egui state.
 
 use crate::i18n::{tr, tr_args};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 use effectcraft_engine::project::{FootageKind, ItemKind};
+use effectcraft_engine::render::{CancellableFootage, FloatCurve, FootageSource, FootageView, cineon_frame};
 use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -14,11 +18,19 @@ use super::panel_kit as kit;
 use crate::EffectcraftApp;
 use crate::theme::Tokens;
 
-/// The Footage panel for the item opened into it: the frame at the panel's current time (cached
-/// per item, time and session revision), a ruler with the in/out span and CTI that scrubs on click
-/// or drag, Play/Pause, set In/Out, and Ripple Insert / Overlay Edit into the active comp. A solid
-/// shows its colour, footage without video says so, and an empty panel explains how to open one.
-/// Time changes run `footage.*` commands; the panel's Play/Pause flag is local egui state.
+/// What a picture of the panel is of: (item, time, session revision, read size in pixels).
+type FrameKey = (u64, i64, u64, [u32; 2]);
+/// The last read that finished and its frame (`None`: that read gave none).
+type Shown = (FrameKey, Option<(egui::TextureHandle, [u32; 2])>);
+/// A read in flight: its key, its cancel flag, and the slot its frame lands in.
+type Pending = (FrameKey, Arc<AtomicBool>, Arc<Mutex<Option<Option<egui::ColorImage>>>>);
+
+/// The Footage panel for the item opened into it: the frame at the panel's current time (read off
+/// the UI thread at its drawn size, kept per item, time and session revision), a ruler with the
+/// in/out span and CTI that scrubs on click or drag, Play/Pause, set In/Out, and Ripple Insert /
+/// Overlay Edit into the active comp. A solid shows its colour, footage without video says so, and
+/// an empty panel explains how to open one. Time changes run `footage.*` commands; the panel's
+/// Play/Pause flag is local egui state.
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
@@ -60,22 +72,77 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     p.rect_filled(Rect::from_min_max(pos2(rect.min.x, ruler.min.y - 4.0), rect.max), 0.0, t.panel_bg);
     // Canvas.
     let area = Rect::from_min_max(pos2(rect.min.x, top.max.y), pos2(rect.max.x, ruler.min.y - 4.0));
+    let play_id = egui::Id::unique("footage-playing");
+    let playing: bool = ctx.data(|d| d.get_temp(play_id).unwrap_or(false));
     if let Some(f) = &footage
         && f.has_video
     {
-        let key = (view.item.0, view.time.0, app.session.revision);
-        let tid = egui::Id::unique("footage-panel-tex");
-        let cached: Option<((u64, i64, u64), egui::TextureHandle, [u32; 2])> = ctx.data(|d| d.get_temp(tid));
-        let tex = match cached {
-            Some((k, tex, size)) if k == key => Some((tex, size)),
-            _ => effectcraft_engine::commands::footage_panel::frame(&app.session, view.item, f, view.time).map(|img| {
-                let ci = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.to_rgba8());
-                let tex = crate::frames::load_fitted(&ctx, "footage-panel", ci, egui::TextureOptions::LINEAR);
-                ctx.data_mut(|d| d.insert_temp(tid, (key, tex.clone(), [img.width, img.height])));
-                (tex, [img.width, img.height])
-            }),
-        };
-        if let Some((tex, [w, h])) = tex {
+        // Frames are read off the UI thread (inline on wasm32, which has no threads) at the size
+        // they are drawn, the footage's own at most; until the next lands the last stays up.
+        let fit = ((area.width() - 20.0) / f.width as f32).min((area.height() - 20.0) / f.height as f32).max(0.01) * ctx.pixels_per_point();
+        let size = (f.width > 0 && f.height > 0)
+            .then(|| [(f.width as f32 * fit).min(f.width as f32).max(1.0) as u32, (f.height as f32 * fit).min(f.height as f32).max(1.0) as u32]);
+        let key = (view.item.0, view.time.0, app.session.revision, size.unwrap_or_default());
+        let (sid, pid) = (egui::Id::unique("footage-panel-tex"), egui::Id::unique("footage-panel-read"));
+        let mut shown: Option<Shown> = ctx.data(|d| d.get_temp(sid));
+        let pending: Option<Pending> = ctx.data(|d| d.get_temp(pid));
+        let mut busy = pending.is_some();
+        if let Some((pkey, cancel, slot)) = pending {
+            match slot.lock().ok().and_then(|mut s| s.take()) {
+                Some(img) => {
+                    let tex = img.map(|ci| {
+                        let wh = [ci.size[0] as u32, ci.size[1] as u32];
+                        (crate::frames::load_fitted(&ctx, "footage-panel", ci, egui::TextureOptions::LINEAR), wh)
+                    });
+                    let done: Shown = (pkey, tex);
+                    ctx.data_mut(|d| {
+                        d.insert_temp(sid, done.clone());
+                        d.remove::<Pending>(pid);
+                    });
+                    (shown, busy) = (Some(done), false);
+                }
+                // A later time replaces the read: call it off. (Playback lets it land, so the
+                // picture keeps moving when reads take longer than a frame.)
+                None if pkey != key && !playing => {
+                    cancel.store(true, Ordering::SeqCst);
+                    ctx.data_mut(|d| d.remove::<Pending>(pid));
+                    busy = false;
+                }
+                None => {}
+            }
+        }
+        // ponytail: a thread per read, as Project panel thumbnails do; a long-lived worker if spawning shows up in profiles.
+        if !busy && shown.as_ref().is_none_or(|(k, _)| *k != key) {
+            let (source, item, f, t) = (app.session.footage.clone(), view.item, f.clone(), view.time);
+            let comp_view = FootageView::of(&app.session.project.settings, item, &f);
+            let (cancel, slot) = (Arc::<AtomicBool>::default(), Arc::<Mutex<_>>::default());
+            let (job_cancel, job_slot, wake, viewport) = (cancel.clone(), Arc::clone(&slot), ctx.clone(), ctx.viewport_id());
+            let job = move || {
+                let read = CancellableFootage { inner: source.as_ref(), cancel: job_cancel.clone(), pictured: None };
+                // As `footage_panel::frame` draws it (Cineon Settings, HLG as comps show it), at `size`.
+                let img = match &comp_view {
+                    Some(v) => v.frame(&read, t, size.map_or(1.0, |[w, _]| f64::from(w) / f64::from(f.width))),
+                    None => read.frame_with(item, &f, t, size.map(|[w, h]| (w, h)), FloatCurve::Srgb).map(|img| cineon_frame(img, &f)),
+                };
+                let ci = img
+                    .filter(|_| !job_cancel.load(Ordering::SeqCst))
+                    .map(|img| egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.to_rgba8()));
+                if let Ok(mut s) = job_slot.lock() {
+                    *s = Some(ci);
+                }
+                wake.request_repaint_of(viewport);
+            };
+            let started = if cfg!(target_arch = "wasm32") {
+                job();
+                true
+            } else {
+                std::thread::Builder::new().name("footage-panel".into()).spawn(job).is_ok()
+            };
+            if started {
+                ctx.data_mut(|d| d.insert_temp::<Pending>(pid, (key, cancel, slot)));
+            }
+        }
+        if let Some((tex, [w, h])) = shown.filter(|(k, _)| k.0 == view.item.0).and_then(|(_, tex)| tex) {
             let s = ((area.width() - 20.0) / w as f32).min((area.height() - 20.0) / h as f32).max(0.01);
             let r = Rect::from_center_size(area.center(), vec2(w as f32 * s, h as f32 * s));
             super::viewer::checker(&p.with_clip_rect(area), r);
@@ -112,8 +179,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         kit::exec(app, "footage.setTime", json!({"time": s}));
     }
     // Playback.
-    let play_id = egui::Id::unique("footage-playing");
-    let playing: bool = ctx.data(|d| d.get_temp(play_id).unwrap_or(false));
     if playing {
         // `footage.setTime` snaps to the nearest frame, so playback advances its own unsnapped
         // clock: adding one repaint's dt to the snapped time rounds back to the same frame
