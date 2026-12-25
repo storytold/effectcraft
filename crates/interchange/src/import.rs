@@ -209,8 +209,8 @@ struct Importer<'a> {
     warned: HashSet<String>,
     /// Source item → created item (footage, comp).
     items: HashMap<fp::ItemId, ItemId>,
-    /// Generator / adjustment solids by (source item, width, height).
-    solids: HashMap<(fp::ItemId, u32, u32), ItemId>,
+    /// Generator / adjustment solids by (source item, width, height, pixel aspect bits).
+    solids: HashMap<(fp::ItemId, u32, u32, u64), ItemId>,
     solids_folder: Option<ItemId>,
     /// Folder of each source item (from the bins).
     bins: HashMap<fp::ItemId, ItemId>,
@@ -339,9 +339,12 @@ impl Importer<'_> {
         }
     }
 
-    /// A solid for a generator / adjustment layer item at a sequence's frame size.
-    fn solid(&mut self, src: fp::ItemId, name: &str, color: [f32; 3], w: u32, h: u32) -> ItemId {
-        if let Some(id) = self.solids.get(&(src, w, h)) {
+    /// A solid for a generator / adjustment layer item that fills a sequence's frame: its size and
+    /// its pixel aspect.
+    fn solid(&mut self, src: fp::ItemId, name: &str, color: [f32; 3], comp: &Comp) -> ItemId {
+        let (width, height, pixel_aspect) = (comp.width, comp.height, comp.pixel_aspect);
+        let key = (src, width, height, pixel_aspect.to_bits());
+        if let Some(id) = self.solids.get(&key) {
             return *id;
         }
         let folder = match self.solids_folder {
@@ -352,8 +355,8 @@ impl Importer<'_> {
                 f
             }
         };
-        let id = self.project.add_item(name, Label::Red, Some(folder), ItemKind::Solid(Solid { color, width: w, height: h, pixel_aspect: 1.0 }));
-        self.solids.insert((src, w, h), id);
+        let id = self.project.add_item(name, Label::Red, Some(folder), ItemKind::Solid(Solid { color, width, height, pixel_aspect }));
+        self.solids.insert(key, id);
         self.res.items.push(id);
         id
     }
@@ -375,7 +378,8 @@ impl Importer<'_> {
     }
 
     /// The layer source for a clip's item (creating solids on demand).
-    fn source_of(&mut self, ti: &fp::TrackItem, w: u32, h: u32) -> Option<(LayerSource, (u32, u32), bool)> {
+    fn source_of(&mut self, ti: &fp::TrackItem, comp: &Comp) -> Option<(LayerSource, (u32, u32), bool)> {
+        let (w, h) = (comp.width, comp.height);
         let mut id = ti.item;
         if let Some(fp::ItemKind::Subclip { parent, .. }) = self.src.item(id).map(|i| &i.kind) {
             id = *parent;
@@ -404,7 +408,7 @@ impl Importer<'_> {
                             [0.5; 3]
                         }
                     };
-                    let sid = self.solid(id, &it.name, color, w, h);
+                    let sid = self.solid(id, &it.name, color, comp);
                     Some((LayerSource::Solid { item: sid }, (w, h), false))
                 }
             },
@@ -416,7 +420,7 @@ impl Importer<'_> {
                 Some((LayerSource::Comp { item: nid }, (s.settings.width, s.settings.height), !s.audio_tracks.is_empty()))
             }
             fp::ItemKind::AdjustmentLayer { .. } => {
-                let sid = self.solid(id, &it.name, [1.0; 3], w, h);
+                let sid = self.solid(id, &it.name, [1.0; 3], comp);
                 Some((LayerSource::Solid { item: sid }, (w, h), false))
             }
             fp::ItemKind::Graphic { .. } => {
@@ -467,7 +471,7 @@ impl Importer<'_> {
 
     fn clip_layer(&mut self, comp: &Comp, seq: &fp::Sequence, track: &fp::Track, ti: &fp::TrackItem, transitions: &[&fp::Transition]) -> Option<Layer> {
         let audio_track = track.kind == fp::TrackKind::Audio;
-        let (source, size, has_audio) = self.source_of(ti, comp.width, comp.height)?;
+        let (source, size, has_audio) = self.source_of(ti, comp)?;
         let is_adjustment = matches!(self.src.item(ti.item).map(|i| &i.kind), Some(fp::ItemKind::AdjustmentLayer { .. }));
         if audio_track && !has_audio {
             return None;
