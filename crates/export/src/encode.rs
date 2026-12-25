@@ -366,11 +366,30 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
 
 type Writer<'f, 's> = Mp4Writer<&'f mut crate::out::Out<'s>>;
 
-// Keep the render batches (and PCM interleaving) unchanged. Limit extra live encoder
-// storage to four frames, budgeting 192 MiB for 10-bit planes and packets at 12 B/pixel.
-fn mov_workers(w: u32, h: u32) -> usize {
-    let pixels = (u64::from(w) * u64::from(h)).max(1);
-    (192 * 1024 * 1024 / 12 / pixels).clamp(1, 4) as usize
+// Keep render batches and PCM interleaving unchanged. Estimate up to four concurrent
+// encodes within 192 MiB, falling back to serial for an oversized frame.
+fn mov_workers(w: u32, h: u32, prores: Option<ProResProfile>, alpha: bool) -> usize {
+    let (w, h) = (u64::from(w), u64::from(h));
+    let bytes = if let Some(profile) = prores {
+        // RGBA promotes 4:2:2 to 4:4:4:4 in ProRes::new. Even for 4:2:2, craft-video
+        // reserves three full f32 coefficient planes over padded 16x16 macroblocks.
+        let planes = if alpha {
+            8
+        } else if profile.is_4444() {
+            6
+        } else {
+            4
+        };
+        // Allow 2 B/px for colour in both slices and the assembled packet. Alpha
+        // also has a separate prepared copy at roughly 2 B/px.
+        let packets = 2 * 2 + if alpha { 3 * 2 } else { 0 };
+        let blocks = w.div_ceil(16) * h.div_ceil(16);
+        blocks.saturating_mul(256 * (planes + 12 + packets))
+    } else {
+        // Raw RGB or ARGB packet, with even row stride.
+        (w * if alpha { 4 } else { 3 }).next_multiple_of(2).saturating_mul(h)
+    };
+    (192 * 1024 * 1024 / bytes.max(1)).clamp(1, 4) as usize
 }
 
 fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result<Vec<Packet>> {
@@ -405,7 +424,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let batch = batch_size();
-    let workers = if brand == Brand::Mov { mov_workers(w, h).min(st.total.clamp(1, batch) as usize) } else { 1 };
+    let prores = (fmt == OutputFormat::ProRes).then_some(job.output.prores_profile);
+    let workers = if brand == Brand::Mov { mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, batch) as usize) } else { 1 };
     let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
     let yuv = encoders[0].takes_yuv420();
     let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
@@ -621,8 +641,13 @@ mod tests {
 
     #[test]
     fn mov_window_keeps_errors_in_place_and_limits_large_frames() {
-        assert_eq!(mov_workers(u32::MAX, u32::MAX), 1);
-        assert!(mov_workers(1920, 1080) > mov_workers(3840, 2160));
+        let rgba = |w, h| mov_workers(w, h, Some(ProResProfile::Hq), true);
+        assert_eq!(rgba(u32::MAX, u32::MAX), 1);
+        assert!(rgba(1920, 1080) > rgba(3840, 2160));
+        let workers = rgba(2560, 1600);
+        assert!(workers * 2560 * 1600 * (8 + 12) < 192 * 1024 * 1024);
+        assert!(workers < mov_workers(2560, 1600, None, true));
+        assert!(workers < mov_workers(2560, 1600, Some(ProResProfile::Hq), false));
         // Only the second worker requires a longer row. Reusing the first encoder would hide the error.
         let mut workers: Vec<Box<dyn VideoEncoder>> = (1..=3).map(|w| Box::new(crate::uncompressed::Raw::new(w, 1, false).unwrap()) as _).collect();
         let frames = [Pixels::Rgba(vec![1; 4]), Pixels::Rgba(vec![2; 4])];
