@@ -511,3 +511,28 @@ fn file_dialog_filters_name_their_extensions() {
     assert!(filter_any("Audio:*.mp3,All files:*.*") && filter_any("Any|*"));
     assert!(!filter_any("*.jsx") && !filter_any(""));
 }
+
+#[test]
+fn paint_strokes_sit_where_after_effects_shows_them() {
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "C", "width": 100, "height": 100, "duration": 1, "frameRate": 24})).unwrap();
+    let o = run_code(
+        &mut s,
+        "var L = app.project.activeItem.layers.addSolid([0, 0, 0], 'cel', 10, 10, 1), p = L.property('ADBE Effect Parade').addProperty('ADBE Paint'); \
+         p.property('ADBE Paint On Transparent').setValue(true); [p.matchName, p.property('ADBE Paint On Transparent').value].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("ADBE Paint|1"), "{:?}", o.error);
+    // Paint's strokes as After Effects shows them: in the Paint Group, with a Duration [start, duration].
+    let o = run_code(
+        &mut s,
+        "var L = app.project.activeItem.layers.addSolid([0, 0, 0], 'cel2', 100, 100, 1); \
+         app.run('paint.stroke', {layer: L.id, points: [[10, 10], [50, 50]]}); \
+         var p = L.effect('ADBE Paint'), g = p.property('ADBE Paint Group'), st = g(1), d = st.property('ADBE Paint Duration'); \
+         var before = d.value.join(','); d.setValue([0.5, 1]); \
+         [p.numProperties, p.property(2).matchName, g.numProperties, st.matchName, st.property(4).matchName, \
+          st.property('ADBE Paint Properties').property('ADBE Paint Opacity').value, before.split(',')[0], d.value.join(','), d.propertyIndex, st.propertyDepth].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("2|ADBE Paint Group|1|ADBE Paint Atom|ADBE Paint Properties|100|0|0.5,1|2|4"), "{:?}", o.error);
+}

@@ -416,6 +416,14 @@ fn puppet_pin_kinds_and_mesh_options() {
     assert!(s.execute("puppet.movePin", json!({"layer": id, "pin": "Puppet Pin 2", "position": [1, 1]})).is_err(), "bend pins have no position");
     s.execute("puppet.setPin", json!({"layer": id, "pin": "Puppet Pin 2", "rotation": 30})).unwrap();
     s.execute("puppet.setPin", json!({"layer": id, "pin": "Starch 1", "amount": 80, "extent": 25})).unwrap();
+    // A Position pin becomes an Advanced one, which can turn, and back.
+    let turn = json!({"layer": id, "pin": "Puppet Pin 1", "rotation": 30});
+    assert!(s.execute("puppet.setPin", turn.clone()).is_err());
+    s.execute("puppet.setPin", json!({"layer": id, "pin": "Puppet Pin 1", "kind": "advanced"})).unwrap();
+    s.execute("puppet.setPin", turn.clone()).unwrap();
+    s.execute("puppet.setPin", json!({"layer": id, "pin": "Puppet Pin 1", "kind": "position"})).unwrap();
+    assert!(s.execute("puppet.setPin", turn).is_err());
+    assert!(s.execute("puppet.setPin", json!({"layer": id, "pin": "Starch 1", "kind": "advanced"})).is_err());
     s.execute("puppet.mesh", json!({"layer": id, "density": 80, "expansion": 5})).unwrap();
     let l = layer(&s, id);
     let fx = l.effects().unwrap().groups().next().unwrap();

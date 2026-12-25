@@ -522,6 +522,33 @@ fn rehome_pin(props: &mut PropGroup, pin: Uid, mesh: Uid) -> Option<()> {
     Some(())
 }
 
+/// Turns a Position pin into an Advanced one (adds Scale and Rotation) or back (drops them).
+fn set_pin_kind(s: &mut Session, p: &Value, to: PinKind) -> Result<()> {
+    let cmd = "puppet.setPin";
+    let (cid, lid) = layer_p(s, p, cmd)?;
+    let uid = pin_uid(s, cid, lid, p.get("pin").ok_or_else(|| bad(cmd, "missing `pin` (uid or name)"))?, cmd)?;
+    s.edit("Edit Puppet Pin", merge_p(p), |proj, _| {
+        let mut next = proj.next_id;
+        let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "pin gone"))?;
+        let stored = g.get_mut("kind").ok_or_else(|| bad(cmd, "pin has no kind"))?;
+        let from = PinKind::from_index(stored.value.as_enum());
+        if !from.moves() {
+            return Err(bad(cmd, "only Position and Advanced pins can change kind"));
+        }
+        if from == to {
+            return Ok(());
+        }
+        stored.value = KV::Enum(to.index());
+        g.children.retain(|c| !matches!(c.match_id(), "scale" | "rotation"));
+        if to == PinKind::Advanced {
+            let fresh = puppet::pin_group(&mut Ids(&mut next), "", to, [0.0; 2]);
+            g.children.extend(fresh.children.into_iter().filter(|c| matches!(c.match_id(), "scale" | "rotation")));
+        }
+        proj.next_id = next;
+        Ok(())
+    })
+}
+
 fn set_pin(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "puppet.setPin";
     let fields: Vec<(&str, KV)> = [("scale", "scale"), ("rotation", "rotation"), ("amount", "amount"), ("extent", "extent"), ("inFront", "in_front")]
@@ -529,8 +556,15 @@ fn set_pin(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|(k, m)| f_p(p, k).map(|v| (*m, KV::Scalar(v))))
         .chain(pt(p.get("position")).map(|v| ("position", KV::Vec2(v))))
         .collect();
+    if let Some(kind) = p.get("kind").and_then(Value::as_str) {
+        let kind = PinKind::from_name(kind).filter(|k| k.moves()).ok_or_else(|| bad(cmd, "`kind` must be position or advanced"))?;
+        set_pin_kind(s, p, kind)?;
+        if fields.is_empty() {
+            return Ok(Value::Null);
+        }
+    }
     if fields.is_empty() {
-        return Err(bad(cmd, "nothing to set (position, scale, rotation, amount, extent, inFront)"));
+        return Err(bad(cmd, "nothing to set (kind, position, scale, rotation, amount, extent, inFront)"));
     }
     with_pin(s, p, cmd, "Edit Puppet Pin", |g, lt| {
         for (m, v) in fields {
@@ -881,7 +915,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Puppet Pin",
             [],
             None,
-            "{layer?, pin: uid | name, position?, scale? (%), rotation? (°), amount? (%), extent? (px), inFront?, time? | frame?, merge?}",
+            "{layer?, pin: uid | name, kind?: position | advanced, position?, scale? (%), rotation? (°), amount? (%), extent? (px), inFront?, time? | frame?, merge?}",
             has_comp,
             set_pin
         ),

@@ -991,6 +991,8 @@ Property.prototype.property = function () { return null; };
     return __num(v);
   };
   P.__fromEngine = function (v, info) {
+    // shortcut: scripts are known to use 1 Position and 4 Advanced only; the number of Bend is not confirmed.
+    if (info.matchName === "ADBE FreePin3 PosPin Type") return [1, 4, 3, 2, 5][v - 1];
     if (info.valueType === "TEXT_DOCUMENT") return TextDocument.__from(v);
     if (info.valueType === "SHAPE") {
       var s = new Shape();
@@ -1010,6 +1012,19 @@ Property.prototype.property = function () { return null; };
   };
   P.setValue = function (v) {
     var info = this.__info();
+    // A Paint stroke's Duration [start, duration] (see model.rs PAINT_BIT): its hidden in/out times.
+    if (info.paintSpan) {
+      if (!(v instanceof Array) || v.length !== 2) throw __err("value must be an array of 2 numbers");
+      var r = this.__ref({});
+      __call("prop.set", { comp: r.comp, layer: r.layer, prop: info.paintSpan[0], value: __num(v[0]) });
+      __call("prop.set", { comp: r.comp, layer: r.layer, prop: info.paintSpan[1], value: __num(v[0]) + __num(v[1]) });
+      return;
+    }
+    if (info.matchName === "ADBE FreePin3 PosPin Type") {
+      if (v !== 1 && v !== 4) throw __err("Pin Type can be set to 1 (Position) or 4 (Advanced)");
+      __call("puppet.setPin", this.__ref({ pin: info.parent, kind: v === 4 ? "advanced" : "position" }));
+      return;
+    }
     if (info.numKeys > 0) throw __err("Can not use setValue on \"" + info.name + "\": it has keyframes (use setValueAtTime or setValueAtKey)");
     if (info.hidden) throw __err("\"" + info.name + "\" can not be set");
     __call("prop.set", this.__ref({ value: this.__toEngine(v, info) }));
