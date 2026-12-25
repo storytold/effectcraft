@@ -3,6 +3,7 @@
 //! Module's [`VideoCodecOptions`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_media::isobmff::{Av1Config, CodecConfig, FourCc, HevcConfig, SampleEntry};
 use effectcraft_project::render_queue::{CodecProfile, OutputModule, RateControlMode, VideoCodecOptions};
@@ -116,7 +117,7 @@ impl GopCache {
     }
 }
 
-pub(crate) struct Hevc {
+pub(crate) struct Hevc<'a> {
     enc: craft_video::hevc::Encoder,
     w: u32,
     h: u32,
@@ -124,6 +125,8 @@ pub(crate) struct Hevc {
     codes: Codes,
     planes: Planes,
     gop: Option<GopCache>,
+    /// The job's stop request ([`crate::JobOptions::stop`]).
+    stop: Option<&'a AtomicBool>,
 }
 
 /// The HEVC encoder settings for an output module.
@@ -144,18 +147,18 @@ pub(crate) fn hevc_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule) ->
     cfg
 }
 
-impl Hevc {
-    pub(crate) fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, total: u64) -> Result<Hevc> {
+impl<'a> Hevc<'a> {
+    pub(crate) fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, total: u64, stop: Option<&'a AtomicBool>) -> Result<Self> {
         let mut cfg = hevc_config(w, h, rate, om);
         (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (codes.primaries, codes.transfer, codes.matrix);
         let bits = cfg.profile.bit_depth();
         let enc = craft_video::hevc::Encoder::new(cfg).map_err(enc_err)?;
         let gop = GopCache::new(enc.config(), total);
-        Ok(Hevc { enc, w, h, bits, codes, planes: Planes::default(), gop })
+        Ok(Hevc { enc, w, h, bits, codes, planes: Planes::default(), gop, stop })
     }
 }
 
-impl VideoEncoder for Hevc {
+impl VideoEncoder for Hevc<'_> {
     fn sample_entry(&self) -> SampleEntry {
         let cfg = HevcConfig::parse(&self.enc.hvcc()).unwrap_or_default();
         let mut entry = SampleEntry::hevc(cfg, self.w as u16, self.h as u16);
@@ -180,7 +183,11 @@ impl VideoEncoder for Hevc {
                     }
                     return Ok(vec![gop.frames[pos].packet.clone()]);
                 }
+                // No progress call can interrupt this catch-up, so it watches the stop request.
                 for f in &gop.frames[..pos] {
+                    if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                        return Err(ExportError::Cancelled);
+                    }
                     f.input.encode_hevc(&mut self.enc, w)?;
                 }
                 gop.frames.truncate(pos);
@@ -272,7 +279,7 @@ mod tests {
         om.bitrate_kbps = 50;
         om.keyframe_interval = interval;
         let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
-        let mut movie = Hevc::new(16, 16, FrameRate::new(30, 1), &om, codes, frames.len() as u64).unwrap();
+        let mut movie = Hevc::new(16, 16, FrameRate::new(30, 1), &om, codes, frames.len() as u64, None).unwrap();
         let mut reference = craft_video::hevc::Encoder::new(movie.enc.config().clone()).unwrap();
         let mut p = Planes::default();
         for (i, &id) in frames.iter().enumerate() {
@@ -339,6 +346,24 @@ mod tests {
         packet.key = false;
         assert!(cache.remember(&mut input(), &packet, budget));
         assert!(!cache.remember(&mut input(), &packet, budget));
+    }
+
+    #[test]
+    fn hevc_stop_request_ends_the_replay_of_a_cached_prefix() {
+        let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 3;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let stop = AtomicBool::new(false);
+        let mut movie = Hevc::new(16, 16, FrameRate::new(30, 1), &om, codes, 6, Some(&stop)).unwrap();
+        let (black, white) = ([0, 0, 0, 255].repeat(16 * 16), vec![255; 16 * 16 * 4]);
+        // A whole group, then two cache hits: the encoder is two pictures behind.
+        for i in 0..5 {
+            movie.encode(&black, i).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        // wasm32 keeps no cache, so it has nothing to replay.
+        assert_eq!(matches!(movie.encode(&white, 5), Err(ExportError::Cancelled)), !cfg!(target_arch = "wasm32"));
     }
 
     #[test]
