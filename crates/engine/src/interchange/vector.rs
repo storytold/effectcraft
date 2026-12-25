@@ -145,15 +145,46 @@ fn merge_item(ids: &mut Ids, mode: u32) -> Option<PropGroup> {
     Some(g)
 }
 
+/// The most clip path elements one conversion copies into shapes. Every clipped shape gets its
+/// own copy of the clips around it, so a complex clip shared by many shapes multiplies; past the
+/// budget the remaining shapes come in unclipped, with one warning.
+const MAX_CLIP_ELEMENTS: usize = 500_000;
+
+/// What is left of [`MAX_CLIP_ELEMENTS`] for one conversion.
+struct ClipBudget {
+    left: usize,
+    warned: bool,
+}
+
+impl ClipBudget {
+    fn new(left: usize) -> Self {
+        Self { left, warned: false }
+    }
+
+    /// Spend the elements of `clips`; false (once out) when there is not enough left.
+    fn take(&mut self, clips: &[BezPath]) -> bool {
+        let need = clips.iter().fold(0usize, |n, c| n.saturating_add(c.elements().len()));
+        if need <= self.left {
+            self.left -= need;
+            return true;
+        }
+        if !self.warned {
+            self.warned = true;
+            log::warn!("vector import: clipping paths are too large to copy into every clipped shape; the remaining shapes are not clipped");
+        }
+        false
+    }
+}
+
 /// A shape inside clipping groups: its geometry merged into one compound path (an inner group
 /// with Merge Paths), the clip paths, and Merge Paths ▸ Intersect before its paint, so the fill
 /// is exactly the clipped area. Open stroked paths stay unclipped (an intersection would close
 /// them).
-fn clipped_items(ids: &mut Ids, s: &effectcraft_svg::Shape, m: Affine, clips: &[BezPath]) -> Vec<PropGroup> {
+fn clipped_items(ids: &mut Ids, s: &effectcraft_svg::Shape, m: Affine, clips: &[BezPath], budget: &mut ClipBudget) -> Vec<PropGroup> {
     let items = shape_items(ids, s, m);
     let path = s.geom.to_path();
     let closed = path.elements().iter().any(|e| matches!(e, kurbo::PathEl::ClosePath)) || s.fill.is_some();
-    if clips.is_empty() || !closed {
+    if clips.is_empty() || !closed || !budget.take(clips) {
         return items;
     }
     let (geom, paint): (Vec<PropGroup>, Vec<PropGroup>) =
@@ -182,7 +213,7 @@ fn clipped_items(ids: &mut Ids, s: &effectcraft_svg::Shape, m: Affine, clips: &[
 /// [`split_at_images`]); soft masks are not converted.
 pub fn svg_contents(ids: &mut Ids, doc: &Doc) -> Vec<PropGroup> {
     /// Convert nodes to property groups, applying transform `m` and clip paths.
-    fn walk(ids: &mut Ids, nodes: &[Node], m: Affine, clips: &[BezPath]) -> Vec<PropGroup> {
+    fn walk(ids: &mut Ids, nodes: &[Node], m: Affine, clips: &[BezPath], budget: &mut ClipBudget) -> Vec<PropGroup> {
         let mut out = vec![];
         for n in nodes.iter().rev() {
             match n {
@@ -190,7 +221,7 @@ pub fn svg_contents(ids: &mut Ids, doc: &Doc) -> Vec<PropGroup> {
                     let gm = m * g.transform;
                     let mut inner_clips = clips.to_vec();
                     inner_clips.extend(g.clip.iter().map(|(p, _)| gm * p.clone()));
-                    let items = walk(ids, &g.children, gm, &inner_clips);
+                    let items = walk(ids, &g.children, gm, &inner_clips, budget);
                     if !items.is_empty() {
                         let mut grp = group(ids, &g.name, items, g.opacity);
                         if g.blend != effectcraft_svg::BlendMode::Normal {
@@ -201,7 +232,7 @@ pub fn svg_contents(ids: &mut Ids, doc: &Doc) -> Vec<PropGroup> {
                 }
                 Node::Shape(s) => {
                     let sm = m * s.transform;
-                    let items = if clips.is_empty() { shape_items(ids, s, sm) } else { clipped_items(ids, s, sm, clips) };
+                    let items = if clips.is_empty() { shape_items(ids, s, sm) } else { clipped_items(ids, s, sm, clips, budget) };
                     if !items.is_empty() {
                         out.push(group(ids, &s.name, items, s.opacity));
                     }
@@ -214,7 +245,7 @@ pub fn svg_contents(ids: &mut Ids, doc: &Doc) -> Vec<PropGroup> {
     let root = &doc.root;
     let mut clips = vec![];
     clips.extend(root.clip.iter().map(|(p, _)| root.transform * p.clone()));
-    let items = walk(ids, &root.children, root.transform, &clips);
+    let items = walk(ids, &root.children, root.transform, &clips, &mut ClipBudget::new(MAX_CLIP_ELEMENTS));
     if (root.opacity - 1.0).abs() > 1e-9 { vec![group(ids, "svg", items, root.opacity)] } else { items }
 }
 
@@ -698,6 +729,21 @@ pub fn masks_layer(proj: &mut Project, comp: &Comp, name: &str, outlines: Vec<Sh
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clip_copies_stop_when_the_budget_is_spent() {
+        let mut clip = BezPath::new();
+        clip.move_to((0.0, 0.0));
+        clip.line_to((1.0, 0.0));
+        clip.line_to((1.0, 1.0));
+        clip.close_path();
+        let clips = [clip];
+        let mut budget = ClipBudget::new(10);
+        let spent = (0..10).take_while(|_| budget.take(&clips)).count();
+        assert_eq!(spent, 2, "four elements per copy: two fit in ten");
+        assert!(!budget.take(&clips), "and nothing more is copied");
+        assert!(budget.warned);
+    }
+
     use super::*;
     use effectcraft_svg::{Geom, Group, Image, Shape};
 
