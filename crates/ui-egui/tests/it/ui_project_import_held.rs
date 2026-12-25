@@ -83,6 +83,43 @@ fn importing_a_held_file_shows_it_and_back_returns() {
     assert!(h.state().auto.find("project.back").is_none(), "Back goes once used");
 }
 
+/// Adding a held file to a composition shows it in the Project panel without moving the focus there, so the next
+/// Delete or Duplicate is still for the composition.
+#[test]
+fn adding_a_held_file_to_a_composition_keeps_the_focus() {
+    for (command, params) in [
+        ("file.import", json!({"addToComp": true})),
+        ("file.import", json!({"addToComp": true, "background": true})),
+        ("file.import", json!({"newComp": true})),
+        ("mediaBrowser.import", json!({"addToComp": true})),
+    ] {
+        let (mut h, _, _, folder) = harness();
+        browse(&mut h, false);
+        h.state_mut().ui.focused = PanelKind::Timeline;
+        let mut p = params.clone();
+        p["paths"] = json!(["/drop/a.png"]);
+        let ctx = h.ctx.clone();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, command, p).unwrap();
+        h.run_steps(4);
+        assert!(h.state().ui.project_open_folders.contains(&folder.0), "{command} {params}: the premise: it is shown");
+        assert_eq!(h.state().ui.focused, PanelKind::Timeline, "{command} {params}");
+    }
+}
+
+#[test]
+fn import_recent_footage_shows_a_held_file_too() {
+    let (mut h, main, held, folder) = harness();
+    let n = h.state().session.project.items.len();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.importRecent", json!({"index": 0})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().session.project.items.len(), n, "no second copy");
+    assert!(h.state().ui.project_open_folders.contains(&folder.0), "its folder opened");
+    assert_eq!(h.state().session.state.project_selection, [held], "it is selected");
+    click(&mut h, "project.back");
+    assert_eq!(h.state().session.state.project_selection, [main], "Back returns the selection");
+}
+
 #[test]
 fn back_returns_the_selection_from_before_an_import_that_also_adds_a_file() {
     let (mut h, main, held, _) = harness();

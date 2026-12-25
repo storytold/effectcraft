@@ -296,7 +296,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     }
     // Imports from the window leave out files the project holds already and show where they are.
     let mut params = params;
-    if matches!(id, "file.import" | "file.importMultiple" | "mediaBrowser.import")
+    if matches!(id, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import")
         && params.get("skipImported").is_none()
         && let Some(object) = params.as_object_mut()
     {

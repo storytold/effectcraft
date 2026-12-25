@@ -379,6 +379,109 @@ fn skip_imported_looks_up_no_held_path_for_an_imported_project() {
     assert_eq!(read, 0, "nothing to compare, so nothing is looked up");
 }
 
+/// A probe of stills that are `width` pixels wide now (64 while it is 0), `a.png` 100 more.
+#[derive(Default)]
+struct Stills {
+    width: std::sync::atomic::AtomicU32,
+}
+impl crate::Importer for Stills {
+    fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
+        use effectcraft_project::{Footage, FootageKind};
+        let width = self.width.load(std::sync::atomic::Ordering::SeqCst).max(64) + if path.ends_with("a.png") { 100 } else { 0 };
+        Ok(Footage { path: path.into(), kind: FootageKind::Still, width, height: 32, has_video: true, ..Default::default() })
+    }
+}
+
+fn stills() -> (Session, std::sync::Arc<Stills>) {
+    let probe = std::sync::Arc::new(Stills::default());
+    (Session { importer: Some(probe.clone()), ..Default::default() }, probe)
+}
+
+/// A held file takes the place it was picked in, among the layers added and in a new composition.
+#[test]
+fn skip_imported_keeps_the_picked_order_of_held_and_new_files() {
+    let stacked = |held: bool, how: &str, background: bool| {
+        let (mut s, _) = stills();
+        if held {
+            s.execute("file.import", json!({"paths": ["/drop/b.png"]})).unwrap();
+        }
+        s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 4})).unwrap();
+        let mut p = json!({"paths": ["/drop/a.png", "/drop/b.png", "/drop/c.png"], "skipImported": true, "background": background});
+        p[how] = json!(true);
+        s.execute("file.import", p).unwrap();
+        s.execute("jobs.wait", json!({})).unwrap();
+        let comp = s.active_comp().unwrap();
+        (comp.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), comp.width)
+    };
+    for how in ["addToComp", "newComp"] {
+        for background in [false, true] {
+            assert_eq!(stacked(true, how, background), stacked(false, how, background), "{how}, background {background}: as if none were held");
+        }
+    }
+}
+
+/// A held file picked again may have been written again: the item that holds it shows the file as it is now, one undo
+/// step when something changed, and its pictures are read again.
+#[test]
+fn skip_imported_reads_a_held_file_again() {
+    use effectcraft_project::{ItemId, ItemKind};
+    for background in [false, true] {
+        let (mut s, probe) = stills();
+        let held = ItemId(s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap()["items"][0].as_u64().unwrap());
+        let width = |s: &Session| match s.project.item(held).map(|i| &i.kind) {
+            Some(ItemKind::Footage(f)) => f.width,
+            _ => 0,
+        };
+        let again = json!({"paths": ["/drop/a.png"], "skipImported": true, "background": background});
+        let (first, undo) = (width(&s), s.history.undo.len());
+        s.take_reloaded_paths();
+        s.execute("file.import", again.clone()).unwrap();
+        s.execute("jobs.wait", json!({})).unwrap();
+        assert!(s.take_reloaded_paths().contains("/drop/a.png"), "its pixels are read again");
+        assert_eq!(s.history.undo.len(), undo, "an unchanged file changes nothing");
+
+        probe.width.store(200, std::sync::atomic::Ordering::SeqCst);
+        s.execute("file.import", again).unwrap();
+        s.execute("jobs.wait", json!({})).unwrap();
+        assert!(width(&s) > first, "background {background}: the item follows its file");
+        assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(width(&s), first);
+    }
+}
+
+/// The page of an import is the page of its documents: a still picked with a PDF is still held.
+#[test]
+fn skip_imported_compares_the_page_only_for_files_with_pages() {
+    let (mut s, _) = stills();
+    s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap();
+    let r = s.execute("file.import", json!({"paths": ["/drop/a.png", "/drop/doc.pdf"], "page": 2, "skipImported": true})).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+/// A path stored in a document is not looked for on disk where it may not be followed.
+#[test]
+fn skip_imported_does_not_look_up_a_refused_stored_path() {
+    let (mut s, _) = stills();
+    s.execute("file.import", json!({"paths": ["relative/a.png"]})).unwrap();
+    // as a project without a folder that names a relative path
+    s.stored_paths.add(&s.project, None);
+    let before = crate::cmd::real_paths_read_for_tests();
+    s.execute("file.import", json!({"paths": ["/drop/b.png"], "skipImported": true})).unwrap();
+    assert_eq!(crate::cmd::real_paths_read_for_tests() - before, 1, "only the picked file is looked for");
+}
+
+/// Import Recent Footage takes `skipImported` as `file.import` does.
+#[test]
+fn import_recent_footage_can_leave_out_a_held_file() {
+    let (mut s, _) = stills();
+    s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap();
+    let n = s.project.items.len();
+    let r = s.execute("file.importRecent", json!({"index": 0, "skipImported": true})).unwrap();
+    assert_eq!(s.project.items.len(), n, "{r}");
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
 /// #2573: New Composition From Footage (`file.import {newComp}`) makes one composition of what
 /// the import made, first file on top, at once or when the background job lands; an import that
 /// made nothing makes no comp.

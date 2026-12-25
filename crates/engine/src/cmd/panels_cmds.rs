@@ -118,6 +118,9 @@ fn browser_import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut r = s.execute("file.import", json!({"paths": paths, "sequence": sequence, "skipImported": skip_imported}))?;
     // Dragged into the Timeline or the Composition viewer: into the comp, where they were dropped.
     let errors = super::file::add_to_comp(s, &r, target, p);
+    if r.get("alreadyImported").is_some() && b_p(p, "addToComp").unwrap_or(false) {
+        r["intoComp"] = json!(true);
+    }
     if !errors.is_empty()
         && let Some(e) = r.get_mut("errors").and_then(Value::as_array_mut)
     {

@@ -467,12 +467,13 @@ fn visible_rows_by(app: &EffectcraftApp, mut sort: impl FnMut(&mut [&Item])) -> 
 /// Reveal Composition in Project, so the item is visible even in a large, filtered project.
 pub(crate) fn reveal(app: &mut EffectcraftApp, ctx: &egui::Context, items: &[ItemId]) {
     if bring_into_view(app, items) {
+        app.show_panel(crate::dock::PanelKind::Project);
         // Force the panel's selection scroll on its next draw, even when the item was already selected.
         ctx.data_mut(|d| d.remove_temp::<Option<u64>>(selection_seen_id()));
     }
 }
 
-/// [`reveal`]'s work, but the scroll: whether any of `items` is in the project.
+/// [`reveal`]'s work, but the panel and the scroll: whether any of `items` is in the project.
 fn bring_into_view(app: &mut EffectcraftApp, items: &[ItemId]) -> bool {
     let items: Vec<ItemId> = items.iter().copied().filter(|item| app.session.project.item(*item).is_some()).collect();
     if items.is_empty() {
@@ -493,7 +494,6 @@ fn bring_into_view(app: &mut EffectcraftApp, items: &[ItemId]) -> bool {
     app.ui.project_search.clear();
     app.ui.project_status = crate::state::ProjectStatus::All;
     app.session.state.project_selection = items;
-    app.show_panel(crate::dock::PanelKind::Project);
     true
 }
 
@@ -506,6 +506,12 @@ pub(crate) fn show_held(app: &mut EffectcraftApp, result: &Value, back: crate::s
     let items: Vec<ItemId> = held.iter().filter_map(|h| h.get("item").and_then(Value::as_u64)).map(ItemId).collect();
     if !bring_into_view(app, &items) {
         return;
+    }
+    // An import into a composition leaves the focus: the next Delete or Duplicate is for the layer, not the footage.
+    if result.get("intoComp").and_then(Value::as_bool).unwrap_or(false) {
+        app.raise_panel(crate::dock::PanelKind::Project);
+    } else {
+        app.show_panel(crate::dock::PanelKind::Project);
     }
     app.ui.project_back = Some(back);
     app.ui.project_scroll_to_selection = true;

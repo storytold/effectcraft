@@ -14,7 +14,7 @@ impl EffectcraftApp {
     /// project held already. The import itself selects the files it adds, so this is the Project panel as it was
     /// before it. `None` for a command that imports nothing.
     pub(crate) fn held_back_point(&self, command: &str) -> Option<crate::state::ProjectBack> {
-        matches!(command, "file.import" | "file.importMultiple" | "mediaBrowser.import").then(|| crate::panels::project::back_point(self))
+        matches!(command, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import").then(|| crate::panels::project::back_point(self))
     }
 
     /// Command `command` ran with `result`: show the files an import found in the project already, Back returning to
@@ -44,7 +44,7 @@ impl EffectcraftApp {
 
     /// Imports can succeed as commands while individual files fail before a job starts.
     pub(crate) fn report_import_errors(&mut self, command: &str, result: &serde_json::Value) {
-        if !matches!(command, "file.import" | "file.importMultiple") {
+        if !matches!(command, "file.import" | "file.importMultiple" | "file.importRecent") {
             return;
         }
         let errors: Vec<&str> = result["errors"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();

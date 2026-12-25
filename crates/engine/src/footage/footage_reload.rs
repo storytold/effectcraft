@@ -194,7 +194,7 @@ fn vector_size(s: &Session, f: &Footage) -> Option<(u32, u32)> {
 }
 
 /// Footage `f` as its file is now, given the importer's fresh look at the file (`probed`).
-fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
+pub(crate) fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
     let mut nf = f.clone();
     nf.missing = false;
     // A profile read from the file is read again (the file may now carry other primaries, or
