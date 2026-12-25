@@ -2,9 +2,11 @@
 //! inspection for the Keyframe Velocity / Keyframe Interpolation dialogs.
 
 use effectcraft_keyframe::{Interp, Keyframe, ShapePath, Value as KValue, key_at, retime_roving, side_ease};
-use effectcraft_project::{ItemId, LayerId, Project, Property, Uid};
+use effectcraft_project::{ItemId, LayerId, LayerSource, Project, Property, Uid, essential, styles};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
 use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, resolve_effect_path, str_p, time_p, uint_fit, uint_of, uint_p};
@@ -385,31 +387,95 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad("keys.setEase", "`updates` must be a non-empty array")),
     };
     let targets = updates.iter().map(|item| prop_ref(s, item, "keys.setEase")).collect::<Result<Vec<_>>>()?;
-    // Only peers also being edited need intermediate changes. Session::edit syncs the rest.
-    let mut drivers = std::collections::HashMap::new();
-    let mut groups = std::collections::HashMap::new();
-    if targets.len() > 1 {
-        for target @ (cid, lid, uid) in targets.iter().copied() {
-            if let Some(eg) = s.project.comp(cid).and_then(|c| c.essential.as_ref()) {
-                drivers.entry(target).or_insert_with(|| {
-                    let control = eg.driver_of(lid, uid)?;
-                    if control.as_type == Some(effectcraft_project::essential::ControlType::Font) {
-                        return None;
-                    }
-                    let id = control.id;
-                    groups.entry((cid, id)).or_insert_with(Vec::new).push((lid, uid));
-                    Some((cid, id))
-                });
-            }
-        }
-    }
+    // Session::edit syncs once and expects one edited property, so a batch first gives each
+    // handle what the handles before it changed: here to the tied properties also being edited,
+    // below to the other layers' Global Light. Session::edit syncs the rest.
+    let peers = peer_groups(&s.project, &targets);
     s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
+        // In each comp, the layer whose Global Light was edited last.
+        let mut lit = HashMap::new();
         for (target, item) in targets.into_iter().zip(updates) {
-            let peers = drivers.get(&target).and_then(|id| id.as_ref()).and_then(|id| groups.get(id)).map_or(&[][..], Vec::as_slice);
-            apply_ease(proj, target, item, peers)?;
+            let (cid, lid, _) = target;
+            // Share that layer's before another's is edited: the sync keeps only one layer's.
+            if is_global_light(proj, target)
+                && lit.insert(cid, lid).is_some_and(|last| last != lid)
+                && let Some(comp) = proj.comp_mut(cid)
+            {
+                styles::sync_comp(comp);
+            }
+            apply_ease(proj, target, item, peers.get(&target).map_or(&[][..], |g| g))?;
         }
         Ok(Value::Null)
     })
+}
+
+/// What makes `Session::edit` keep a property equal to others.
+#[derive(Clone, Copy, PartialEq)]
+enum Tie {
+    /// An Essential Graphics control of the comp drives it.
+    Control(ItemId, u64),
+    /// A master or one of its mirrors in a precomp layer's Essential Properties.
+    Mirrored(ItemId, LayerId, u64),
+}
+
+fn ties(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Vec<Tie> {
+    let mut out = vec![];
+    let Some(comp) = proj.comp(cid) else { return out };
+    if let Some(control) = comp.essential.as_ref().and_then(|eg| eg.driver_of(lid, uid))
+        && control.as_type != Some(essential::ControlType::Font)
+    {
+        out.push(Tie::Control(cid, control.id));
+    }
+    if let Some(layer) = comp.layer(lid)
+        && let LayerSource::Comp { item } = layer.source
+        && let Some(pr) = essential::group(layer).and_then(|g| g.find(uid))
+        && let Some(id) = essential::control_of(&pr.match_id)
+        && let Some(master) = proj.comp(item).and_then(|c| c.essential.as_ref()).and_then(|eg| eg.resolve(id))
+    {
+        out.push(Tie::Mirrored(cid, lid, master.id));
+    }
+    out
+}
+
+/// For each edited property tied to other edited ones: all of them, itself included. A property
+/// with two ties (a mirror that a control also drives) joins both groups into one.
+fn peer_groups(proj: &Project, targets: &[(ItemId, LayerId, Uid)]) -> HashMap<(ItemId, LayerId, Uid), Rc<[(LayerId, Uid)]>> {
+    let mut peers = HashMap::new();
+    if targets.len() < 2 {
+        return peers;
+    }
+    let mut groups: Vec<(Vec<Tie>, Vec<(ItemId, LayerId, Uid)>)> = vec![];
+    let mut seen = HashSet::new();
+    for &target in targets {
+        if !seen.insert(target) {
+            continue;
+        }
+        let mut tied = ties(proj, target);
+        if tied.is_empty() {
+            continue;
+        }
+        let mut members = vec![target];
+        groups.retain_mut(|(other, m)| {
+            let joins = other.iter().any(|t| tied.contains(t));
+            if joins {
+                tied.append(other);
+                members.append(m);
+            }
+            !joins
+        });
+        groups.push((tied, members));
+    }
+    for (_, members) in groups {
+        let shared: Rc<[(LayerId, Uid)]> = members.iter().map(|&(_, l, u)| (l, u)).collect();
+        peers.extend(members.into_iter().map(|m| (m, shared.clone())));
+    }
+    peers
+}
+
+/// Whether the property is a layer's Global Light Angle or Altitude (one setting per comp).
+fn is_global_light(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> bool {
+    let blending = proj.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.layer_styles()?.sub(styles::BLENDING));
+    blending.is_some_and(|bo| ["globalLightAngle", "globalLightAltitude"].iter().any(|m| bo.get(m).is_some_and(|p| p.uid == uid)))
 }
 
 fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &Value, peers: &[(LayerId, Uid)]) -> Result<()> {
@@ -482,9 +548,9 @@ fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &V
         k.in_interp = Interp::Bezier;
         k.out_interp = Interp::Bezier;
     }
-    // sync_links copies keys in order, converting only their times. Share this edit at
+    // The link and mirror syncs copy keys in order, converting only their times. Share this edit at
     // the same index so the next handle sees it in its own layer time, even under stretch.
-    // Like sync_links, skip a peer that is missing, not linkable or has no key at this index:
+    // Like the link sync, skip a peer that is missing, not linkable or has no key at this index:
     // the final sync in Session::edit copies the lead's keys to it.
     if peers.len() > 1 {
         let (inn, out) = (k.in_interp, k.out_interp);
@@ -496,7 +562,7 @@ fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &V
             .copied()
             .filter(|&(layer, prop)| {
                 let dst = comp.and_then(|c| c.layer(layer)).and_then(|l| l.props.find(prop));
-                (layer, prop) != (lid, uid) && src.zip(dst).is_some_and(|(a, b)| effectcraft_project::essential::linkable(a, b) && b.keys.len() > i)
+                (layer, prop) != (lid, uid) && src.zip(dst).is_some_and(|(a, b)| essential::linkable(a, b) && b.keys.len() > i)
             })
             .collect();
         for (layer, prop) in targets {

@@ -426,6 +426,82 @@ fn graph_handle_batch_preserves_order_across_stretched_links() {
     assert!(s.project.same_content(&expected));
 }
 
+/// One `keys.setEase` batch must leave the project as the same handles applied one by one do.
+fn assert_handle_batch_matches_single_edits(s: &mut Session, updates: &[Value]) {
+    for mut update in updates.iter().cloned() {
+        update["merge"] = json!("reference");
+        s.execute("keys.setEase", update).unwrap();
+    }
+    let expected = s.project.clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!s.project.same_content(&expected));
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    assert!(s.project.same_content(&expected));
+}
+
+#[test]
+fn graph_handle_batch_keeps_edits_on_two_layers_global_light() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [a, b]})).unwrap();
+    let path = "layerStyles/blendingOptions/globalLightAngle";
+    animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let updates = [
+        json!({"layer": a, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": b, "path": path, "time": 1, "side": "out", "speed": 40}),
+        json!({"layer": a, "path": path, "time": 2, "side": "in", "speed": 60}),
+    ];
+    assert_handle_batch_matches_single_edits(&mut s, &updates);
+}
+
+#[test]
+fn graph_handle_batch_keeps_edits_on_a_master_and_its_mirrors() {
+    let (mut s, solid) = setup();
+    let path = "transform/opacity";
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirrors = [(); 2].map(|()| s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap());
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    let (main, first, second) = (uid(master), uid(mirrors[0]), uid(mirrors[1]));
+    for (time, value) in [(0.0, 0), (1.0, 70), (2.0, 100)] {
+        s.execute("prop.addKey", json!({"layer": inst, "prop": main, "time": time, "value": value})).unwrap();
+    }
+    let handle = |prop: u64, time: f64, speed: f64| json!({"layer": inst, "prop": prop, "time": time, "side": "out", "speed": speed});
+    // The master and its mirror, then two mirrors without the master.
+    assert_handle_batch_matches_single_edits(&mut s, &[handle(main, 0.0, 20.0), handle(first, 1.0, 40.0)]);
+    assert_handle_batch_matches_single_edits(&mut s, &[handle(first, 0.0, 60.0), handle(second, 1.0, 80.0)]);
+}
+
+#[test]
+fn graph_handle_batch_keeps_edits_across_a_mirror_and_its_link() {
+    let (mut s, solid) = setup();
+    let path = "transform/opacity";
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirror = s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let other = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    let (main, shown) = (uid(master), uid(mirror));
+    // This comp's own control drives the instance's mirror and another layer.
+    let outer = s.execute("essential.addProperty", json!({"layer": other, "path": path})).unwrap()["controls"][0].clone();
+    let cid = s.active_comp_id().unwrap().0;
+    s.execute("essential.linkProperty", json!({"comp": cid, "control": outer, "layer": inst, "prop": shown})).unwrap();
+    // Keys on the linked layer reach the mirror and, through it, the master.
+    animate(&mut s, other, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let updates = [
+        json!({"layer": other, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": inst, "prop": main, "time": 1, "side": "out", "speed": 40}),
+        json!({"layer": inst, "prop": shown, "time": 2, "side": "in", "speed": 60}),
+    ];
+    assert_handle_batch_matches_single_edits(&mut s, &updates);
+}
+
 #[test]
 fn graph_handle_batch_tolerates_a_linked_property_with_fewer_keys() {
     let (mut s, a) = setup();
