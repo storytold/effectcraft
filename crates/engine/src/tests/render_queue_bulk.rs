@@ -143,6 +143,27 @@ fn remove_render_and_move_act_on_the_selection() {
     assert_eq!(ids(&s), [all[3], all[0], all[2], all[1]], "one undo brings both back in place");
 }
 
+#[test]
+fn removing_a_prefix_and_tail_preserves_whole_jobs_through_undo_and_redo() {
+    let (mut s, comps) = three_comps();
+    for _ in 0..3 {
+        s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    }
+    let all = ids(&s);
+    let before = s.project.render_queue.clone();
+    let r = s.execute("renderQueue.remove", json!({"items": [all[8], all[1], all[0], all[2], all[1]]})).unwrap();
+    let kept = &before[3..8];
+    assert_eq!(r, json!({"remaining": kept.len(), "removed": before.len() - kept.len()}));
+    assert_eq!(s.project.render_queue, kept);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project.render_queue, before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.project.render_queue, kept);
+    let remaining = ids(&s);
+    s.execute("renderQueue.remove", json!({"items": remaining})).unwrap();
+    assert!(s.project.render_queue.is_empty());
+}
+
 /// An unknown or malformed `items` changes nothing.
 #[test]
 fn bad_item_lists_change_nothing() {

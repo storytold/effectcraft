@@ -667,8 +667,17 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let ix = item_indices(s, p, "renderQueue.remove")?;
     s.edit("Remove from Render Queue", None, |proj, _| {
-        for i in ix.iter().rev() {
+        if let [i] = ix.as_slice() {
             proj.render_queue.remove(*i);
+        } else {
+            // item_indices returns sorted, unique positions. Compact the queue just once.
+            let mut remove = ix.iter().copied().peekable();
+            let mut index = 0;
+            proj.render_queue.retain(|_| {
+                let keep = remove.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
         }
         Ok(())
     })?;
