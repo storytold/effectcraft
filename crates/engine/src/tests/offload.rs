@@ -18,6 +18,14 @@ impl Deferred {
         self.0.lock().unwrap().iter().map(|(r, _)| r.job.kind()).collect()
     }
 
+    /// Answer the recorded jobs as a worker whose job failed with `error` does.
+    pub(crate) fn fail(&self, error: &str) {
+        for (_, inbox) in std::mem::take(&mut *self.0.lock().unwrap()) {
+            inbox.push(crate::offload::WorkerReply::Failed { error: error.into() });
+            inbox.push(crate::offload::WorkerReply::Done);
+        }
+    }
+
     /// Run the recorded jobs in a worker session (sharing `footage`).
     pub(crate) fn run(&self, footage: std::sync::Arc<dyn effectcraft_render::FootageSource>) {
         let jobs = std::mem::take(&mut *self.0.lock().unwrap());

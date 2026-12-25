@@ -166,6 +166,52 @@ impl Progress for RotoProgress {
     }
 }
 
+/// The words a job's messages use, the same whether it ran here or in a worker: the effect's
+/// name, and what its propagation did to the frames.
+#[derive(Clone, Copy)]
+pub(crate) struct JobWords {
+    pub(crate) name: &'static str,
+    verb: &'static str,
+    /// The job, with its article.
+    job: &'static str,
+}
+
+impl JobWords {
+    pub(crate) fn of(object_matte: bool) -> JobWords {
+        if object_matte {
+            JobWords { name: "Object Matte", verb: "tracked", job: "an Object Matte job" }
+        } else {
+            JobWords { name: "Roto Brush", verb: "propagated", job: "a Roto Brush job" }
+        }
+    }
+
+    /// What a job that failed with `reason` says.
+    pub(crate) fn failed(self, reason: &str) -> String {
+        format!("{}: {reason}", self.name)
+    }
+
+    /// The reason in what [`JobWords::failed`] said. A job worker relays the reason alone, as the
+    /// session that started the job words it again.
+    pub(crate) fn reason(self, message: &str) -> &str {
+        message.strip_prefix(self.name).and_then(|m| m.strip_prefix(": ")).unwrap_or(message)
+    }
+
+    /// What a Freeze that drops its result because the `what` changed while it ran says.
+    pub(crate) fn refused(self, what: &str) -> String {
+        format!("{}: the {what} changed while freezing", self.name)
+    }
+
+    /// The refusal to start another job while this one runs.
+    pub(crate) fn already_running(self) -> String {
+        format!("{} is already running", self.job)
+    }
+
+    /// What a propagation that computed `frames` frames in `elapsed` seconds says.
+    pub(crate) fn propagated(self, frames: u64, elapsed: f64) -> String {
+        format!("{}: {} {frames} frame(s) in {elapsed:.1} s", self.name, self.verb)
+    }
+}
+
 /// A Roto Brush job's results.
 #[derive(Default)]
 pub struct RotoOut {
@@ -288,16 +334,11 @@ pub(crate) fn result_refused(p: &Project, comp: ItemId, layer: LayerId, uid: Uid
     p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| changed_during_job(l, uid, started))
 }
 
-/// The name a Roto Brush or Object Matte job's messages start with.
-fn job_name(object_matte: bool) -> &'static str {
-    if object_matte { "Object Matte" } else { "Roto Brush" }
-}
-
 /// How a Freeze that drops its result because the `what` changed while it ran reports it, run
 /// here or in a job worker: as news, not as a failure, since the edit that changed it is what
 /// made the result obsolete.
 pub(crate) fn freeze_refused(object_matte: bool, what: &str) -> Event {
-    Event::Toast { message: format!("{}: the {what} changed while freezing", job_name(object_matte)), error: false }
+    Event::Toast { message: JobWords::of(object_matte).refused(what), error: false }
 }
 
 /// Whether the saved Input Key is for `layer`'s frames in `p`. With `before`, the project
@@ -811,22 +852,26 @@ impl Session {
     }
 
     pub fn is_roto_running(&self) -> bool {
-        self.roto_job.as_ref().is_some_and(|j| !j.is_finished()) || self.offloaded_roto().is_some()
+        self.running_roto().is_some()
+    }
+
+    /// The words of the job running here or in a job worker, if one is.
+    fn running_roto(&self) -> Option<JobWords> {
+        let here = self.roto_job.as_ref().filter(|j| !j.is_finished()).map(|j| j.info.object_matte);
+        here.or_else(|| self.offloaded_roto().map(|(j, _)| j.object_matte)).map(JobWords::of)
     }
 
     pub fn roto_progress(&self) -> Option<RotoProgress> {
         self.roto_job.as_ref().map(|j| j.progress()).or_else(|| {
             self.offloaded_roto().map(|(j, task)| {
                 let p = &j.progress;
-                let object_matte =
-                    self.project.comp(j.comp).and_then(|c| c.layer(j.layer)).and_then(|l| l.props.find_group(j.uid)).is_some_and(is_object_matte);
                 RotoProgress {
                     task: Some(task),
                     done: p.done,
                     total: p.total,
                     elapsed: p.elapsed,
                     fps: crate::offload::rate(p.done, p.elapsed),
-                    object_matte,
+                    object_matte: j.object_matte,
                     ..Default::default()
                 }
             })
@@ -965,9 +1010,9 @@ impl Session {
         if self.uses_roto_model(comp, layer, effect) && !(task == RotoTask::Freeze && self.freeze_is_saved(comp, layer, effect)) {
             self.ensure_roto_model(wait)?;
         }
-        if self.is_roto_running() {
+        if let Some(running) = self.running_roto() {
             if !wait {
-                return Err("a Roto Brush job is already running".into());
+                return Err(running.already_running());
             }
             self.stop_roto();
             Job::finish(&mut self.roto_job);
@@ -1074,9 +1119,10 @@ impl Session {
             return false;
         }
         let Some((job, st)) = Job::finish(&mut self.roto_job) else { return false };
-        let name = job_name(job.object_matte);
+        let words = JobWords::of(job.object_matte);
+        let name = words.name;
         if let Some(e) = &st.error {
-            self.events.push(Event::Toast { message: format!("{name}: {e}"), error: true });
+            self.events.push(Event::Toast { message: words.failed(e), error: true });
             self.bump();
             return true;
         }
@@ -1087,8 +1133,7 @@ impl Session {
         }
         match job.task {
             RotoTask::Propagate => {
-                let verb = if job.object_matte { "tracked" } else { "propagated" };
-                let mut msg = format!("{name}: {verb} {} frame(s) in {:.1} s", st.done, st.elapsed);
+                let mut msg = words.propagated(st.done, st.elapsed);
                 // The frames a Roto Brush's tracker followed are saved with the instance.
                 if let Some(json) = lock(&job.shared.out.saved).take() {
                     let had_tracks = !json.is_empty();
