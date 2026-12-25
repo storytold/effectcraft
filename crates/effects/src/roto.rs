@@ -305,6 +305,9 @@ pub struct FrameTrust {
     pub confidence: f32,
     /// The object is not in this frame (an empty matte).
     pub occluded: bool,
+    /// The instance's objects when it was tracked ([`objects_tag`]): the tracker follows each object on every frame,
+    /// so a frame tracked with other objects is tracked again.
+    pub(crate) objects: u64,
 }
 
 fn trust_cache() -> &'static Mutex<HashMap<u64, FrameTrust>> {
@@ -473,10 +476,14 @@ impl Chain {
         let sc = self.opts.scale;
         // A frame the saved tracking has is read from it, under the keys it was made with: the model chosen now
         // may not be the one that tracked it, and its own cache must not hold another model's matte.
-        let saved = self.saved.as_ref().filter(|t| t.cache.frames.contains_key(&f)).and_then(|t| t.keys.get(&f).map(|k| (t, *k)));
+        let saved = self.saved.as_ref().filter(|t| t.frame(f).is_some()).and_then(|t| t.keys.get(&f).map(|k| (t, *k)));
         let k = match saved {
             Some((_, saved_key)) => saved_key,
-            None => *self.keys.get(&f)?,
+            None => {
+                let k = *self.keys.get(&f)?;
+                self.trust_now(k)?;
+                k
+            }
         };
         let ok = object_key(k, o);
         if let Some(s) = cached(ok, sc) {
@@ -513,19 +520,45 @@ impl Chain {
             return Some(seg);
         }
         let sc = self.opts.scale;
-        let tracked = self.saved_seg(f, sc).or_else(|| {
-            let key = tracked_key(*self.keys.get(&f)?);
-            cached(key, sc).or_else(|| cached(key, 1.0).map(|seg| Arc::new(downscale(&seg, sc))))
-        })?;
+        let tracked = self.saved_seg(f, sc).or_else(|| self.tracked_seg(*self.keys.get(&f)?, sc))?;
         Some(Arc::new(FrameSeg::empty(tracked.w, tracked.h)))
+    }
+
+    /// Whether this session's tracker followed the frame with chain key `k`, with the instance's objects as they are now.
+    fn tracked_now(&self, k: u64) -> bool {
+        self.trust_now(k).is_some() && cached(tracked_key(k), self.opts.scale).is_some()
+    }
+
+    /// The trust in this session's tracking of chain key `k`, while it was made with the instance's objects as they are
+    /// now. A new object leaves the chain keys before its first stroke alone, but the tracker follows it there too, so
+    /// every read of this session's tracked frames goes through here, as the saved ones go through [`frame_stamp`].
+    fn trust_now(&self, k: u64) -> Option<FrameTrust> {
+        trust(k).filter(|t| t.objects == objects_tag(&self.data.objects()))
+    }
+
+    /// This session's tracked matte of chain key `k` at `scale` (the full-resolution one serves smaller scales), while
+    /// it was made with the instance's objects as they are now.
+    fn tracked_seg(&self, k: u64, scale: f64) -> Option<Arc<FrameSeg>> {
+        self.trust_now(k)?;
+        let key = tracked_key(k);
+        if let Some(s) = cached(key, scale) {
+            return Some(s);
+        }
+        if scale == 1.0 {
+            return None;
+        }
+        // stored under the tracked key, never the classic one: it is only right while the objects stay the same
+        let s = Arc::new(downscale(&*cached(key, 1.0)?, scale));
+        store(key, scale, s.clone());
+        Some(s)
     }
 
     /// The tracker's trust in frame `f`: from the saved tracking, else from this session's tracking.
     pub fn trust_at(&self, f: i64) -> Option<FrameTrust> {
-        if let Some(fr) = self.saved.as_ref().and_then(|t| t.cache.frames.get(&f)) {
-            return Some(FrameTrust { confidence: fr.c, occluded: fr.o });
+        if let Some(fr) = self.saved.as_ref().and_then(|t| t.frame(f)) {
+            return Some(FrameTrust { confidence: fr.c, occluded: fr.o, objects: objects_tag(&self.data.objects()) });
         }
-        trust(*self.keys.get(&f)?)
+        self.trust_now(*self.keys.get(&f)?)
     }
 
     /// The model the saved tracking was made with, while it applies.
@@ -536,6 +569,7 @@ impl Chain {
     /// Frame `f` of the saved tracking at `scale` (decoded once, then cached).
     fn saved_seg(&self, f: i64, scale: f64) -> Option<Arc<FrameSeg>> {
         let t = self.saved.as_ref()?;
+        t.frame(f)?;
         let k = tracked_key(*t.keys.get(&f)?);
         if let Some(s) = cached(k, scale) {
             return Some(s);
@@ -572,14 +606,14 @@ impl Chain {
                 return Some(s);
             }
             let k = *self.keys.get(&g)?;
-            if let Some(s) = cached(tracked_key(k), sc) {
+            if let Some(s) = self.tracked_seg(k, sc) {
                 return Some(s);
             }
             if let Some(s) = cached(k, sc).or_else(|| from_store(k, sc)) {
                 return Some(s);
             }
             if sc != 1.0 {
-                let full = cached(tracked_key(k), 1.0).or_else(|| cached(k, 1.0)).or_else(|| from_store(k, 1.0))?;
+                let full = cached(k, 1.0).or_else(|| from_store(k, 1.0))?;
                 let s = Arc::new(downscale(&full, sc));
                 store(k, sc, s.clone());
                 return Some(s);
@@ -690,13 +724,16 @@ impl Chain {
     /// or in the tracking saved with the project, which needs no work to be used even before it has
     /// been decoded (and whichever model Settings choose now).
     pub fn is_cached(&self, f: i64, scale: f64) -> bool {
-        self.keys.get(&f).is_some_and(|k| [*k, tracked_key(*k)].iter().any(|k| cached(*k, 1.0).is_some() || cached(*k, scale).is_some()))
-            || self.saved.as_ref().is_some_and(|t| t.cache.frames.contains_key(&f) && t.keys.contains_key(&f))
+        let session = |k: u64| {
+            let at = |k: u64| cached(k, 1.0).is_some() || cached(k, scale).is_some();
+            at(k) || (self.trust_now(k).is_some() && at(tracked_key(k)))
+        };
+        self.keys.get(&f).is_some_and(|k| session(*k)) || self.saved.as_ref().is_some_and(|t| t.frame(f).is_some())
     }
 
     /// Whether the tracking saved with the project has frame `f` (and applies to this chain).
     pub fn saved_has(&self, f: i64) -> bool {
-        self.saved.as_ref().is_some_and(|t| t.cache.frames.contains_key(&f) && t.keys.contains_key(&f))
+        self.saved.as_ref().is_some_and(|t| t.frame(f).is_some())
     }
 
     /// Whether the chosen model can follow an object through a clip (SAM 2).
@@ -769,7 +806,7 @@ impl Chain {
         let (lo_span, hi_span) = (self.data.span[0], self.data.span[1]);
         let needed: Vec<i64> = (lo_span..=hi_span)
             .filter(|f| wanted.is_none_or(|w| w.contains(f)))
-            .filter(|f| self.keys.get(f).is_some_and(|k| self.saved_seg(*f, self.opts.scale).is_none() && cached(tracked_key(*k), self.opts.scale).is_none()))
+            .filter(|f| self.keys.get(f).is_some_and(|k| self.saved_seg(*f, self.opts.scale).is_none() && !self.tracked_now(*k)))
             .collect();
         let (Some(&need_lo), Some(&need_hi)) = (needed.first(), needed.last()) else {
             return Ok(Some(TrackSummary::default()));
@@ -848,6 +885,7 @@ impl Chain {
         let mut summary = TrackSummary::default();
         // A frame is finished when every object has reported it (the objects' mattes are united).
         let mut pending = pending::PendingMasks::new(objects.len(), max_pending_bytes);
+        let tag = objects_tag(&self.data.objects());
         let finish = |g: i64, parts: Vec<Option<effectcraft_segment::TrackedFrame>>, summary: &mut TrackSummary, progress: &mut dyn FnMut(TrackProgress)| {
             if !wanted.is_none_or(|w| w.contains(&g)) {
                 return;
@@ -880,7 +918,7 @@ impl Chain {
                 parts.push(seg);
             }
             store(tracked_key(key), self.opts.scale, Arc::new(effectcraft_track::roto::FrameSeg::union(parts)));
-            trust_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(tracked_key(key), FrameTrust { confidence, occluded });
+            trust_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(tracked_key(key), FrameTrust { confidence, occluded, objects: tag });
             summary.frames += 1;
             summary.occluded += usize::from(occluded);
             summary.min_confidence = if summary.frames == 1 { confidence } else { summary.min_confidence.min(confidence) };
@@ -1068,7 +1106,8 @@ fn frozen(params: &Params) -> Option<Arc<FrozenCache>> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TrackCache {
-    /// What the frames were tracked from ([`tracks_key`]).
+    /// What the frames were tracked from ([`tracks_key`]). Only for tracking saved without each frame's key
+    /// ([`TrackFrame::k`]), which applies when every frame's key is unchanged.
     pub key: String,
     /// The tracker's model id.
     pub model: String,
@@ -1103,6 +1142,11 @@ pub struct TrackFrame {
     pub c: f32,
     /// The object is not in the frame.
     pub o: bool,
+    /// The frame's [`frame_stamp`] when it was tracked: its chain key and the instance's objects. The frame applies
+    /// while that is the same. Tracking saved before these keys has none and applies only as a whole
+    /// ([`TrackCache::key`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub k: Option<u64>,
 }
 
 impl TrackCache {
@@ -1137,18 +1181,80 @@ fn saved_tracks(params: &Params) -> Option<Arc<TrackCache>> {
     parsed(&C, j, 8, TrackCache::from_json)
 }
 
-/// A saved tracking that applies to a chain: its frames, keyed under the model that made them.
+/// A saved tracking for a chain: its frames, keyed under the model that made them.
 pub(crate) struct SavedTracking {
     cache: Arc<TrackCache>,
     keys: BTreeMap<i64, u64>,
+    /// The instance's objects now ([`frame_stamp`]).
+    objects: Vec<u32>,
+    /// Whether the frames carry their own keys ([`per_frame`]), decided once when the chain loads them.
+    per_frame: bool,
 }
 
-/// The saved tracking of `params` if it applies: the inputs are the instance's now. It does not depend
-/// on which model Settings choose or has loaded, so a project renders the same anywhere.
+impl SavedTracking {
+    /// Saved frame `f` while it applies: its key is the frame's key now, so a correction stroke drops only
+    /// the frames it changes. Tracking saved without per-frame keys applies only as a whole (see [`saved_for`]).
+    fn frame(&self, f: i64) -> Option<&TrackFrame> {
+        let fr = self.cache.frames.get(&f)?;
+        let now = *self.keys.get(&f)?;
+        (!self.per_frame || fr.k == Some(frame_stamp(now, &self.objects))).then_some(fr)
+    }
+}
+
+/// The instance's objects, as [`FrameTrust::objects`] records them.
+fn objects_tag(objects: &[u32]) -> u64 {
+    frame_stamp(0, objects)
+}
+
+/// What a saved frame of tracking was made from ([`TrackFrame::k`]): its chain key, and every object of the instance.
+/// The tracker follows each object on every frame, also before that object's first prompt, so a new object can change
+/// frames whose chain key it leaves alone.
+fn frame_stamp(key: u64, objects: &[u32]) -> u64 {
+    let mut h = key ^ 0x6f62_6a65_6374_7321;
+    for o in objects {
+        fnv(&mut h, &o.to_le_bytes());
+    }
+    h
+}
+
+/// Whether saved tracking carries each frame's key ([`TrackFrame::k`]). It looks at every frame of tracking saved
+/// without them, so it is decided once per load or save, never per frame.
+fn per_frame(cache: &TrackCache) -> bool {
+    #[cfg(test)]
+    tests::KEY_MODE_SCANS.with(|n| n.set(n.get() + cache.frames.len()));
+    cache.frames.values().any(|fr| fr.k.is_some())
+}
+
+/// The saved tracking of `params` for this instance as it is now; which of its frames apply is
+/// [`SavedTracking::frame`]'s choice. It does not depend on which model Settings choose or has loaded, so a
+/// project renders the same anywhere.
 fn saved_for(params: &Params, data: &RotoData, layer_size: [f64; 2], fps: f64) -> Option<SavedTracking> {
     let cache = saved_tracks(params)?;
     let keys = data.chain_keys(seed_with(params, layer_size, fps, &cache.model));
-    (tracks_key(&keys) == cache.key).then_some(SavedTracking { cache, keys })
+    let saved = SavedTracking { per_frame: per_frame(&cache), cache, keys, objects: data.objects() };
+    // Only while one of its frames applies: the others were made for another grid, objects or inputs.
+    let applies = if saved.per_frame { saved.cache.frames.keys().any(|f| saved.frame(*f).is_some()) } else { tracks_key(&saved.keys) == saved.cache.key };
+    applies.then_some(saved)
+}
+
+/// The frames of `cache` that still apply to `params`: those tracked under the key each frame has now. For a
+/// Propagate whose strokes changed while it ran. Tracking without per-frame keys is kept whole or not at all.
+pub fn still_current(mut cache: TrackCache, params: &Params, layer_size: [f64; 2], fps: f64) -> TrackCache {
+    let data = data(params);
+    let keys = data.chain_keys(seed_with(params, layer_size, fps, &cache.model));
+    if per_frame(&cache) {
+        let objects = data.objects();
+        cache.frames.retain(|f, fr| fr.k.is_some() && keys.get(f).map(|k| frame_stamp(*k, &objects)) == fr.k);
+    } else if tracks_key(&keys) != cache.key {
+        cache.frames.clear();
+    }
+    let frames = &cache.frames;
+    for o in cache.objects.values_mut() {
+        o.retain(|f, _| frames.contains_key(f));
+    }
+    cache.objects.retain(|_, o| !o.is_empty());
+    cache.key = tracks_key(&keys);
+    cache
 }
 
 /// Decode a tracked frame of saved tracking (full resolution).
@@ -1185,30 +1291,46 @@ pub fn tracks_of(ch: &Chain) -> Option<TrackCache> {
     // The saved tracking applies to this chain's frames when the same model made it: what it has and this session did
     // not track again stays (a project reopened and propagated with nothing new to track must keep its tracking).
     let saved = ch.saved.as_ref().filter(|t| t.cache.model == model);
-    let mut size = saved.map(|t| t.cache.size);
+    let ids = ch.data.objects();
+    let tag = objects_tag(&ids);
+    // The grid of the frames saved now: a kept frame's key includes the layer size, so it shares the grid.
+    let mut size = None;
     let mut frames = BTreeMap::new();
+    // the frames this session tracked with the objects as they are now: their objects' mattes are this session's too
+    let mut tracked_now = std::collections::BTreeSet::new();
     for (f, k) in &ch.keys {
-        if let (Some(seg), Some(t)) = (cached(tracked_key(*k), 1.0), trust(*k)) {
+        if let (Some(seg), Some(t)) = (cached(tracked_key(*k), 1.0), trust(*k).filter(|t| t.objects == tag)) {
+            tracked_now.insert(*f);
             size.get_or_insert([seg.w, seg.h]);
             frames.insert(
                 *f,
-                TrackFrame { m: rle::encode(&seg.matte), r: rle::encode(&seg.refine), fg: seg.fg.clone(), bg: seg.bg.clone(), c: t.confidence, o: t.occluded },
+                TrackFrame {
+                    m: rle::encode(&seg.matte),
+                    r: rle::encode(&seg.refine),
+                    fg: seg.fg.clone(),
+                    bg: seg.bg.clone(),
+                    c: t.confidence,
+                    o: t.occluded,
+                    k: Some(frame_stamp(*k, &ids)),
+                },
             );
-        } else if let Some(kept) = saved.filter(|t| t.keys.get(f) == Some(k)).and_then(|t| t.cache.frames.get(f)) {
-            frames.insert(*f, kept.clone());
+        } else if let Some((t, kept)) = saved.filter(|t| t.keys.get(f) == Some(k)).and_then(|t| Some((t, t.frame(*f)?))) {
+            size.get_or_insert(t.cache.size);
+            frames.insert(*f, TrackFrame { k: Some(frame_stamp(*k, &ids)), ..kept.clone() });
         }
     }
     let mut objects: BTreeMap<u32, BTreeMap<i64, ObjectFrame>> = BTreeMap::new();
-    let ids = ch.data.objects();
     if ids.len() > 1 {
         for (f, k) in &ch.keys {
             if !frames.contains_key(f) {
                 continue;
             }
             for o in &ids {
-                if let Some(seg) = cached(object_key(*k, *o), 1.0) {
+                if let Some(seg) = cached(object_key(*k, *o), 1.0).filter(|_| tracked_now.contains(f)) {
                     objects.entry(*o).or_default().insert(*f, ObjectFrame { m: rle::encode(&seg.matte), r: rle::encode(&seg.refine) });
-                } else if let Some(kept) = saved.filter(|t| t.keys.get(f) == Some(k)).and_then(|t| t.cache.objects.get(o)).and_then(|m| m.get(f)) {
+                } else if let Some(kept) =
+                    saved.filter(|t| t.keys.get(f) == Some(k) && t.frame(*f).is_some()).and_then(|t| t.cache.objects.get(o)).and_then(|m| m.get(f))
+                {
                     objects.entry(*o).or_default().insert(*f, kept.clone());
                 }
             }
@@ -1970,7 +2092,11 @@ mod tests {
         chain.keys = keys.clone();
         let kept = tracks_of(&chain).expect("the saved tracking is kept");
         assert_eq!(kept.frames.keys().collect::<Vec<_>>(), saved.frames.keys().collect::<Vec<_>>());
-        assert_eq!(kept.frames.get(&1), saved.frames.get(&1));
+        assert_eq!(
+            kept.frames.get(&1),
+            Some(&TrackFrame { k: Some(frame_stamp(keys[&1], &d.objects())), ..frame.clone() }),
+            "kept as saved, now with its frame's key"
+        );
         // another model is chosen now: its keys differ, and the saved object matte is not stored under them
         let other = d.chain_keys(seed_with(&params, size, 25.0, effectcraft_segment::SAM2_SMALL.id));
         chain.keys = other.clone();
@@ -1982,7 +2108,7 @@ mod tests {
                 store(tracked_key(key), scale, seg.clone());
                 store(object_key(key, 1), scale, seg.clone());
             }
-            trust_cache().lock().unwrap().insert(tracked_key(key), FrameTrust { confidence: 0.9, occluded: false });
+            trust_cache().lock().unwrap().insert(tracked_key(key), FrameTrust { confidence: 0.9, occluded: false, objects: 0 });
         }
         chain.forget_tracking();
         assert!(chain.model.is_none());
@@ -2024,6 +2150,9 @@ mod tests {
                 } else {
                     store(tracked_key(keys[&0]), 1.0, union.clone());
                     store(object_key(keys[&0], 0), 1.0, union.clone());
+                    // as the tracker records them: with the instance's objects
+                    let trust = FrameTrust { confidence: 0.9, occluded: false, objects: objects_tag(&d.objects()) };
+                    trust_cache().lock().unwrap().insert(tracked_key(keys[&0]), trust);
                 }
                 let mut chain = Chain::new(&params, [4.0, 2.0], 25.0, scale);
                 let expected = downscale(&union, scale);
@@ -2141,6 +2270,166 @@ mod tests {
             // it never goes back, and a second object only ever skips ahead to its own first stroke
             assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0 && w[1].0 <= w[0].0 + 1), "{name}: one frame at a time: {steps:?}");
         }
+    }
+
+    /// An instance tracked over frames 0 to 24 and saved, then corrected on frame 16: its parameters before and after,
+    /// the saved tracking (with or without each frame's key) and the frames whose keys the correction changed.
+    /// Tracking saved for one object on frames 0 to 24 (with per-frame keys, or as a file from before them), then
+    /// `correction` painted: the params after it, the saved tracking, and the frames whose chain keys it changed.
+    fn corrected_after_saving(per_frame: bool, name: &str, correction: Stroke) -> (Params, TrackCache, Vec<i64>) {
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0]], object: 0 }, 24, [0, 24]);
+        let mut params = params_with(&d);
+        params.values.insert(INPUT_KEY.into(), Value::Str(name.into()));
+        let (size, model) = ([100.0, 80.0], effectcraft_segment::SAM2_TINY.id);
+        let keys = d.chain_keys(seed_with(&params, size, 25.0, model));
+        let empty = vec![0; 100 * 80];
+        let objects = d.objects();
+        let frames = keys.iter().map(|(f, k)| {
+            (*f, TrackFrame { m: rle::encode(&empty), r: rle::encode(&empty), c: 0.9, k: per_frame.then(|| frame_stamp(*k, &objects)), ..Default::default() })
+        });
+        let saved = TrackCache { key: tracks_key(&keys), model: model.into(), size: [100, 80], frames: frames.collect(), ..Default::default() };
+        params.values.insert(TRACKED.into(), Value::Str(saved.to_json()));
+        assert!(keys.keys().all(|f| Chain::new(&params, size, 25.0, 1.0).saved_has(*f)), "the saved tracking applies before the correction");
+        d.add(correction, 24, [0, 24]);
+        params.values.insert(STROKES.into(), Value::Str(d.to_json()));
+        let now = d.chain_keys(seed_with(&params, size, 25.0, model));
+        let changed: Vec<i64> = keys.iter().filter(|(f, k)| now.get(f) != Some(k)).map(|(f, _)| *f).collect();
+        assert!(!changed.is_empty() && changed.len() < keys.len(), "the correction changes some frames, not all: {changed:?}");
+        (params, saved, changed)
+    }
+
+    fn fg_on_16(object: u32) -> Stroke {
+        Stroke { kind: StrokeKind::Fg, frame: 16, radius: 3.0, points: vec![[60.0, 40.0]], object }
+    }
+
+    #[test]
+    fn a_correction_drops_only_the_saved_frames_it_changes() {
+        let (params, saved, changed) = corrected_after_saving(true, "per-frame-saved-tracking", fg_on_16(0));
+        let chain = Chain::new(&params, [100.0, 80.0], 25.0, 1.0);
+        for f in saved.frames.keys() {
+            assert_eq!(chain.saved_has(*f), !changed.contains(f), "frame {f}");
+        }
+        let kept = still_current(saved.clone(), &params, [100.0, 80.0], 25.0);
+        assert!(kept.frames.keys().all(|f| !changed.contains(f)) && kept.frames.len() + changed.len() == saved.frames.len());
+    }
+
+    thread_local! {
+        /// How many saved frames [`per_frame`] has looked at on this thread.
+        pub(super) static KEY_MODE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Reading every frame of long tracking saved without per-frame keys, twice, decides the key mode a bounded
+    /// number of times: the work per frame does not grow with the length of the tracking.
+    #[test]
+    fn reading_long_saved_tracking_without_frame_keys_stays_linear() {
+        let last = 1999;
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0]], object: 0 }, last, [0, last]);
+        let mut params = params_with(&d);
+        params.values.insert(INPUT_KEY.into(), Value::Str("long-legacy-saved-tracking".into()));
+        let (size, model) = ([100.0, 80.0], effectcraft_segment::SAM2_TINY.id);
+        let keys = d.chain_keys(seed_with(&params, size, 25.0, model));
+        let empty = rle::encode(&vec![0; 100 * 80]);
+        let frames = keys.keys().map(|f| (*f, TrackFrame { m: empty.clone(), r: empty.clone(), c: 0.9, ..Default::default() }));
+        let saved = TrackCache { key: tracks_key(&keys), model: model.into(), size: [100, 80], frames: frames.collect(), ..Default::default() };
+        params.values.insert(TRACKED.into(), Value::Str(saved.to_json()));
+        let n = saved.frames.len();
+        KEY_MODE_SCANS.with(|c| c.set(0));
+        let chain = Chain::new(&params, size, 25.0, 1.0);
+        for _ in 0..2 {
+            assert!(saved.frames.keys().all(|f| chain.saved_has(*f)), "the saved tracking applies as a whole");
+        }
+        let scanned = KEY_MODE_SCANS.with(|c| c.get());
+        assert!(scanned <= 2 * n, "{scanned} saved frames looked at to read {n} frames twice");
+    }
+
+    #[test]
+    fn saved_tracking_without_frame_keys_still_applies_only_as_a_whole() {
+        let (params, saved, _) = corrected_after_saving(false, "legacy-saved-tracking", fg_on_16(0));
+        let chain = Chain::new(&params, [100.0, 80.0], 25.0, 1.0);
+        assert!(saved.frames.keys().all(|f| !chain.saved_has(*f)), "a file from before per-frame keys keeps the old rule");
+        assert!(still_current(saved, &params, [100.0, 80.0], 25.0).frames.is_empty());
+    }
+
+    /// A second object prompted on frame 16 leaves the chain keys of frames 0 to 15 alone, but the tracker follows it
+    /// on those frames too: none of the saved frames, made with one object, applies.
+    #[test]
+    fn a_new_object_makes_every_saved_frame_stale() {
+        let (params, saved, changed) = corrected_after_saving(true, "new-object-saved-tracking", fg_on_16(1));
+        assert!(!changed.contains(&0), "frame 0 keeps its chain key");
+        let chain = Chain::new(&params, [100.0, 80.0], 25.0, 1.0);
+        assert!(saved.frames.keys().all(|f| !chain.saved_has(*f)), "no saved frame applies");
+        assert!(still_current(saved, &params, [100.0, 80.0], 25.0).frames.is_empty());
+    }
+
+    /// The same in one session, with nothing saved: frames tracked with one object, their mattes warm in the cache at
+    /// full and half scale, then a second object prompted on frame 16. Frame 5 keeps its chain key, but its tracked
+    /// matte was made without the new object: it is neither shown, nor counted as computed, nor trusted.
+    #[test]
+    fn a_new_object_makes_the_frames_tracked_this_session_stale() {
+        let mut data = RotoData::default();
+        data.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0]], object: 0 }, 24, [0, 24]);
+        let mut params = params_with(&data);
+        params.values.insert(INPUT_KEY.into(), Value::Str("new-object-session-tracking".into()));
+        let seed = seed_with(&params, [100.0, 80.0], 25.0, effectcraft_segment::SAM2_TINY.id);
+        let chain_at = |data: &RotoData, scale: f64| {
+            let mut chain = Chain::new(&params, [100.0, 80.0], 25.0, scale);
+            chain.data = Arc::new(data.clone());
+            chain.model = Some(Arc::new(TwoObjects(Default::default())));
+            chain.keys = data.chain_keys(seed);
+            chain
+        };
+        let mut get = |f: i64| Some(Arc::new(frame(f as f64 / 25.0)));
+        let full = chain_at(&data, 1.0);
+        assert_eq!(full.track(&mut get, &|| false, &mut |_| {}).unwrap().unwrap().frames, 25);
+        let half = chain_at(&data, 0.5);
+        let old = [full.ensure(5, &mut get, &|| false).expect("tracked"), half.ensure(5, &mut get, &|| false).expect("tracked")];
+        assert!(full.is_cached(5, 1.0) && full.trust_at(5).is_some(), "frame 5 was tracked");
+
+        let key = full.keys[&5];
+        data.add(fg_on_16(1), 24, [0, 24]);
+        let (full, mut half) = (chain_at(&data, 1.0), chain_at(&data, 0.5));
+        assert_eq!(full.keys[&5], key, "frame 5 keeps its chain key");
+        assert!(!full.is_cached(5, 1.0) && !half.is_cached(5, 0.5), "the stale tracked frame is not counted as computed");
+        assert!(full.trust_at(5).is_none(), "nor trusted");
+        let now = [full.ensure(5, &mut get, &|| false).expect("segmented"), half.ensure(5, &mut get, &|| false).expect("segmented")];
+        for (scale, (old, now)) in ["full", "half"].iter().zip(old.iter().zip(&now)) {
+            assert!(!Arc::ptr_eq(old, now), "{scale} scale: frame 5 is segmented again, not the old tracked matte");
+        }
+        half.show_object = 1;
+        assert!(half.shown_object(5).is_none(), "Show Object does not take frame 5 for a tracked frame without object 0");
+    }
+
+    /// After the layer is resized no saved frame applies, and the tracking saved next has the new grid.
+    #[test]
+    fn tracking_saved_after_a_resize_has_the_new_grid() {
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0]], object: 0 }, 2, [0, 24]);
+        let mut params = params_with(&d);
+        params.values.insert(INPUT_KEY.into(), Value::Str("resized-saved-tracking".into()));
+        let model = effectcraft_segment::SAM2_TINY.id;
+        let old = d.chain_keys(seed_with(&params, [100.0, 80.0], 25.0, model));
+        let empty = vec![0; 100 * 80];
+        let objects = d.objects();
+        let frames = old.iter().map(|(f, k)| {
+            (*f, TrackFrame { m: rle::encode(&empty), r: rle::encode(&empty), c: 0.9, k: Some(frame_stamp(*k, &objects)), ..Default::default() })
+        });
+        let saved = TrackCache { key: tracks_key(&old), model: model.into(), size: [100, 80], frames: frames.collect(), ..Default::default() };
+        params.values.insert(TRACKED.into(), Value::Str(saved.to_json()));
+        let size = [200.0, 160.0];
+        let mut chain = Chain::new(&params, size, 25.0, 1.0);
+        assert!(chain.saved_model().is_none(), "the saved tracking no longer applies");
+        chain.model = Some(Arc::new(TwoObjects(Default::default())));
+        chain.keys = d.chain_keys(seed_with(&params, size, 25.0, model));
+        let seg = Arc::new(FrameSeg::empty(200, 160));
+        for k in chain.keys.values() {
+            store(tracked_key(*k), 1.0, seg.clone());
+            trust_cache().lock().unwrap().insert(tracked_key(*k), FrameTrust { confidence: 0.9, occluded: false, objects: objects_tag(&objects) });
+        }
+        let made = tracks_of(&chain).expect("the frames tracked now");
+        forget(chain.keys.values().copied());
+        assert_eq!(made.size, [200, 160], "saved with the grid its frames have");
     }
 
     #[test]
