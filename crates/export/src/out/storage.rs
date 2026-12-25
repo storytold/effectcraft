@@ -443,6 +443,11 @@ struct OutputVersion {
 fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion> {
     use std::hash::{DefaultHasher, Hasher};
     let before = file.metadata()?;
+    // Privileged processes can open a read-only file for writing. Respect the
+    // owner's mode both at staging and when taking the final recovery copy.
+    if before.permissions().readonly() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "output is read-only, left in place"));
+    }
     let modified = before.modified()?;
     let mut left = before.len();
     let mut hash = DefaultHasher::new();
@@ -456,7 +461,7 @@ fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion
         left -= n as u64;
     }
     let after = file.metadata()?;
-    if before.len() != after.len() || modified != after.modified()? {
+    if after.permissions().readonly() || before.len() != after.len() || modified != after.modified()? {
         return Err(io::Error::other("output changed while being read"));
     }
     Ok(OutputVersion { len: before.len(), modified, fingerprint: hash.finish() })
@@ -1717,6 +1722,21 @@ mod tests {
         assert!(reason.contains("offset 6, length 14"), "{reason}");
         let bytes = fs::read(&recovery.expect("recovery file named").0).unwrap();
         assert_eq!(&bytes[6..20], b"original frame");
+    }
+
+    #[test]
+    fn read_only_output_stays_protected_even_when_the_exporter_can_write_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"prior").unwrap();
+        let mut files = Written::default();
+        files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(files.publish(None).is_err());
+        drop(files);
+        let mut retry = Written::default();
+        assert!(retry.stream(path.to_str().unwrap(), true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"prior");
     }
 
     #[test]
