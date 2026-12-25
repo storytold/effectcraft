@@ -536,7 +536,7 @@ impl EffectcraftApp {
     /// fonts are ready, draw the frame, finish pointer wrapping, pump queued wasm frames, record input activity,
     /// publish the completed pass's geometry and pass sequence, acknowledge applied synthetic input and answer
     /// `AfterInput` replies only after a non-discarded pass. Requests repaints while frames are in flight.
-    fn draw_inner(&mut self, ui: &mut egui::Ui, _frame: &eframe::Frame) {
+    fn draw_inner(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.gpu_failure_applied == Some(true) {
             self.close_after_device_loss(&ctx);
@@ -551,11 +551,11 @@ impl EffectcraftApp {
             return;
         }
         panels::crypto_pick::pass_start(self, &ctx);
-        self.frame(ui);
+        self.frame(ui, frame);
         panels::crypto_pick::upkeep(self, &ctx);
         panels::viewer::upkeep(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        pointer_wrap::finish_native(&ctx, _frame);
+        pointer_wrap::finish_native(&ctx, frame);
         // wasm32: no frame threads; render queued frames now, between UI frames.
         if cfg!(target_arch = "wasm32") && self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 24 } else { 40 })) {
             ctx.request_repaint();
@@ -607,7 +607,7 @@ impl EffectcraftApp {
     }
 
     /// The panels, menus, dialogs and overlays of one pass.
-    fn frame(&mut self, ui: &mut egui::Ui) {
+    fn frame(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.session.script_ui.render_host.is_some() {
             self.held_keys.clear();
@@ -632,7 +632,7 @@ impl EffectcraftApp {
         self.last_viewer_scale = None;
         self.apply_prefs(&ctx);
         // Video Preview is a second viewport: only a real pass can update it.
-        prefs_live::frame(self, &ctx);
+        prefs_live::frame(self, &ctx, frame);
         self.auto.begin_frame();
         panels::viewer_tools::clear_sample_source(&ctx);
         if let Some(rect) = crate::color_picker::take_automation(&ctx) {
