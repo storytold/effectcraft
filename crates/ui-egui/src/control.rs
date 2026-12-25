@@ -123,6 +123,8 @@ pub struct JobWaiter {
     pub jobs: Vec<String>,
     /// Absolute completion-log position when it started (including evicted entries).
     pub log_cursor: usize,
+    /// The exact propagation job's summary survives the end of live progress.
+    pub roto_summary: Option<Arc<std::sync::OnceLock<Value>>>,
     /// The exact native render, not the reusable `jobs.list` identifier.
     pub render: Option<Arc<effectcraft_engine::render_queue::JobShared>>,
 }
@@ -158,7 +160,12 @@ fn execute_engine(app: &mut EffectcraftApp, id: &str, params: Value) -> Result<O
     } else {
         None
     };
-    Ok(JobWaiter { command: id.to_string(), params, result, jobs, log_cursor, render }.into_outcome())
+    let roto_summary = if id == "roto.propagate" {
+        app.session.offloaded(effectcraft_engine::offload::JobKind::RotoPropagate).map(|job| job.roto_summary.clone())
+    } else {
+        None
+    };
+    Ok(JobWaiter { command: id.to_string(), params, result, jobs, log_cursor, render, roto_summary }.into_outcome())
 }
 
 fn script_outcome(result: Value) -> Outcome {
@@ -217,6 +224,12 @@ impl JobWaiter {
             return json!({"ok": false, "error": e});
         }
         let mut r = self.result;
+        if let Some(summary) = self.roto_summary {
+            let Some(summary) = summary.get() else {
+                return json!({"ok": false, "error": "Roto Brush propagation summary unavailable"});
+            };
+            r["summary"] = summary.clone();
+        }
         if r.get("running").is_some() {
             r["running"] = json!(false);
         }
@@ -1148,6 +1161,7 @@ mod tests {
             result: serde_json::json!({"rendering": true, "items": []}),
             jobs: vec![],
             log_cursor: 0,
+            roto_summary: None,
             render: Some(std::sync::Arc::new(effectcraft_engine::render_queue::JobShared::default())),
         };
         let super::Outcome::AwaitJobs(waiter) = waiter.into_outcome() else {
