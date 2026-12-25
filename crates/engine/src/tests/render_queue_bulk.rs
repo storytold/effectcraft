@@ -420,3 +420,33 @@ fn the_completion_toast_reports_a_failure_applied_by_an_earlier_poll() {
     assert!(toasts.iter().any(|(m, error)| *error && m.contains("downloads full")), "{toasts:?}");
     assert!(!toasts.iter().any(|(m, _)| m.starts_with("Rendered")), "{toasts:?}");
 }
+
+#[test]
+fn retained_render_reply_matches_first_row_across_polls_and_replacement() {
+    use crate::render_queue::{ItemUpdate, JobShared, RenderJob, lock};
+    use std::sync::Arc;
+
+    for n in [3, 80] {
+        let mut s = Session::default();
+        let shared = Arc::new(JobShared::default());
+        s.render_job = Some(RenderJob::detached(shared.clone()));
+        shared.retain_reply_items((0..n).map(|id| json!({"id":id})).collect());
+        let mut rows: Vec<_> = (0..n).rev().map(|id| json!({"id":id})).collect();
+        rows.push(json!({"id":1}));
+        shared.retain_reply_items(rows.clone());
+        lock(&shared.updates).push(ItemUpdate::Started { id: 1, unix: 7 });
+        s.poll_render();
+        assert!(shared.completed_items().is_none());
+        for id in [1, 999] {
+            lock(&shared.updates).push(ItemUpdate::Finished { id, status: RenderStatus::UserStopped, seconds: 2.0, output: None, timing: None });
+        }
+        lock(&shared.state).finished = true;
+        s.poll_render();
+        let reply = shared.completed_items().unwrap();
+        let first = rows.iter().position(|v| v["id"] == 1).unwrap();
+        assert_eq!(reply[first]["started"], 7);
+        assert_eq!(reply[first]["status"], json!(RenderStatus::UserStopped));
+        rows[first] = reply[first].clone();
+        assert_eq!(reply, rows);
+    }
+}

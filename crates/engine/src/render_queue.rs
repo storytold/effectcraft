@@ -256,6 +256,7 @@ pub struct JobShared {
 
 #[derive(Default)]
 struct RenderReply {
+    first: Option<std::collections::HashMap<u64, usize>>,
     items: Vec<Value>,
     finished: bool,
 }
@@ -267,7 +268,18 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl JobShared {
     /// Retain the requesting command's items before the UI can edit or replace the queue.
     pub fn retain_reply_items(&self, items: Vec<Value>) {
-        *lock(&self.reply) = Some(RenderReply { items, finished: false });
+        // The reply is a fixed snapshot. Index once across polls, keeping the
+        // same first-match semantics as the scan used for short queues.
+        let first = (items.len() > 32).then(|| {
+            let mut index = std::collections::HashMap::with_capacity(items.len());
+            for (i, row) in items.iter().enumerate() {
+                if let Some(id) = row["id"].as_u64() {
+                    index.entry(id).or_insert(i);
+                }
+            }
+            index
+        });
+        *lock(&self.reply) = Some(RenderReply { items, first, finished: false });
     }
 
     /// Whether completion and post-render actions have been applied to this run.
@@ -303,7 +315,11 @@ impl JobShared {
             let id = match update {
                 ItemUpdate::Started { id, .. } | ItemUpdate::Finished { id, .. } => *id,
             };
-            let Some(item) = reply.items.iter_mut().find(|item| item["id"].as_u64() == Some(id)).and_then(Value::as_object_mut) else { continue };
+            let row = match &reply.first {
+                Some(index) => index.get(&id).and_then(|&i| reply.items.get_mut(i)),
+                None => reply.items.iter_mut().find(|item| item["id"].as_u64() == Some(id)),
+            };
+            let Some(item) = row.and_then(Value::as_object_mut) else { continue };
             match update {
                 ItemUpdate::Started { unix, .. } => {
                     item.insert("status".into(), json!(RenderStatus::Rendering));
