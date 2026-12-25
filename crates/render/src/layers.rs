@@ -30,6 +30,19 @@ impl SourceWindow {
     }
 }
 
+/// One CPU box blur, valid only within a single draw of an immutable composition.
+/// The same solid item and renderer imply the same dimensions, effective raster
+/// scale (including the solid pixel cap), bit depth and colour conversions.
+#[derive(PartialEq)]
+pub(super) struct SolidBlur {
+    item: effectcraft_project::ItemId,
+    quality: Quality,
+    radius: u64,
+    iterations: u64,
+    dimensions: u32,
+    repeat_edge: bool,
+}
+
 /// Blend policy for placing a layer, including optional output-depth quantization.
 struct PlacementBlend {
     mode: BlendMode,
@@ -644,8 +657,66 @@ impl<'a> Renderer<'a> {
         None
     }
 
+    fn solid_blur(&self, ctx: &EvalCtx, layer: &Layer) -> Option<SolidBlur> {
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::{GroupKind, Node};
+
+        let LayerSource::Solid { item } = layer.source else { return None };
+        let [Node::Group(g)] = layer.effects()?.children.as_slice() else { return None };
+        if !matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.blur.fastbox")
+            || layer.switches.adjustment
+            || !layer.switches.effects
+            || !g.enabled
+            || g.children.len() != 4
+            || self.active_accel().is_some()
+            || self.profile.is_some()
+            || self.footage.called_off()
+            || !self.independent_2d(ctx, layer)
+            || layer.switches.collapse
+            || layer.track_matte.is_some()
+            || layer.preserve_transparency
+            || layer.layer_styles().is_some()
+            || layer.masks().is_some_and(|m| !m.children.is_empty())
+            || cache::has_expression(&layer.props)
+        {
+            return None;
+        }
+        // Accept only the complete, flat built-in schema. Resolve keys at this
+        // layer's time before comparing, including the fractional radius.
+        let value = |name| g.get(name).map(|p| ctx.value(layer, p));
+        let Value::Scalar(radius) = value("radius")? else { return None };
+        let Value::Scalar(iterations) = value("iterations")? else { return None };
+        let Value::Enum(dimensions) = value("dimensions")? else { return None };
+        let Value::Bool(repeat_edge) = value("repeatEdge")? else { return None };
+        Some(SolidBlur { item, quality: self.quality(layer), radius: radius.to_bits(), iterations: iterations.to_bits(), dimensions, repeat_edge })
+    }
+
+    fn draw_plain(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, canvas: &mut Image, opacity: f32, blank: bool) -> Region {
+        // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
+        // footprint is still needed when it doesn't, or when no pixel needs quantising.
+        let footprint = self.footprint(ctx, layer, buf, opacity, blank);
+        let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
+        match self.composite_layer(ctx, layer, buf, canvas, opacity, quantize) {
+            Some(_) if quantize.is_some() => Region::Empty,
+            drawn => narrow(footprint, drawn),
+        }
+    }
+
     /// Draw a 2D layer into `canvas`; returns the region it may have changed.
     pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, blank: bool) -> Region {
+        self.draw_layer_reusing(ctx, layer, canvas, blank, &mut None)
+    }
+
+    pub(super) fn draw_layer_reusing(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        canvas: &mut Image,
+        blank: bool,
+        previous: &mut Option<(SolidBlur, Arc<Buf>)>,
+    ) -> Region {
+        let blur = self.solid_blur(ctx, layer);
+        let shared = previous.take().filter(|(key, _)| Some(key) == blur.as_ref());
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if self.quality(layer) == Quality::Wireframe && !layer.switches.adjustment {
             self.draw_wireframe(ctx, layer, canvas);
@@ -677,20 +748,21 @@ impl<'a> Renderer<'a> {
             }
             return Region::Full;
         }
+        // Only the finished pixels are shared. Placement, opacity, blend and
+        // quantisation still belong to this layer. Release a miss before building.
+        if let Some((key, body)) = shared {
+            let changed = self.draw_plain(ctx, layer, &body, canvas, opacity, blank);
+            *previous = Some((key, body));
+            return changed;
+        }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
         let t0 = web_time::Instant::now();
         let Some(st) = self.styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
         let st = self.styled_to_blend(st);
         let t1 = web_time::Instant::now();
         let changed = if st.plain {
-            // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
-            // footprint is still needed when it doesn't, or when no pixel needs quantising.
-            let footprint = self.footprint(ctx, layer, &st.body, opacity, blank);
-            let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
-            match self.composite_layer(ctx, layer, &st.body, canvas, opacity, quantize) {
-                Some(_) if quantize.is_some() => Region::Empty,
-                drawn => narrow(footprint, drawn),
-            }
+            *previous = blur.map(|key| (key, st.body.clone()));
+            self.draw_plain(ctx, layer, &st.body, canvas, opacity, blank)
         } else {
             self.composite_styled(ctx, layer, &st, canvas, opacity);
             Region::Full

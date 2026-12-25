@@ -71,3 +71,47 @@ fn shutter_distinguishes_placement_from_animated_or_clock_driven_content() {
         text.props.sub_mut("text").unwrap().children.pop();
     }
 }
+
+#[test]
+fn adjacent_box_blurs_share_only_matching_pixels_and_keep_separate_placements() {
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+    let (mut p, cid, comp) = setup();
+    let mut bottom = solid(&mut p, &comp, [0.2, 0.4, 0.8], 24, 24);
+    let mut top = build::layer(&mut p, &comp, "copy", bottom.source.clone(), (24, 24), None);
+    for layer in [&mut bottom, &mut top] {
+        add_effect(&mut p, layer, "ec.blur.fastbox", [24.0; 2], &[("radius", Value::Scalar(2.25))]);
+    }
+    top.props.prop_mut("transform/position").unwrap().value = Value::Vec3([40.5, 50.0, 0.0]);
+    top.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
+    let replacement = solid(&mut p, &comp, [1.0; 3], 24, 24);
+    p.comp_mut(cid).unwrap().layers.extend([top, bottom]);
+    let draw = |p: &Project| {
+        let cache = crate::LayerCache::new(0);
+        MASKED_SOURCE_BUILDS.set(0);
+        let img = render_cached(p, cid, Tick::ZERO, Some(&cache));
+        assert_eq!(cache.stats().entries, 0);
+        (img, MASKED_SOURCE_BUILDS.get())
+    };
+    let (shared, builds) = draw(&p);
+    assert_eq!(builds, 1);
+    assert!(shared.get(40, 50)[3] > 0.0 && shared.get(40, 50)[3] < shared.get(100, 50)[3]);
+    // Profiling takes the ordinary per-layer path.
+    let profile = Default::default();
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.profile = Some(&profile);
+    assert_eq!(shared.data, r.comp_frame(cid, Tick::ZERO).data);
+    for (name, value) in
+        [("radius", Value::Scalar(2.75)), ("iterations", Value::Scalar(1.0)), ("dimensions", Value::Enum(1)), ("repeatEdge", Value::Bool(true))]
+    {
+        let mut other = p.clone();
+        other.comp_mut(cid).unwrap().layers[0].props.prop_mut(&format!("effects/#1/{name}")).unwrap().value = value;
+        let (different, builds) = draw(&other);
+        assert_eq!(builds, 2, "{name}");
+        assert!(different.data != shared.data, "{name}");
+    }
+    p.comp_mut(cid).unwrap().layers[0].switches.effects = false;
+    assert_eq!(draw(&p).1, 2);
+    p.comp_mut(cid).unwrap().layers[0].switches.effects = true;
+    p.comp_mut(cid).unwrap().layers[0].source = replacement.source;
+    assert_eq!(draw(&p).1, 2);
+}

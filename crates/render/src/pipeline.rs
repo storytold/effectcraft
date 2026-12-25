@@ -960,6 +960,7 @@ impl<'a> Renderer<'a> {
         let visible = self.visible_layers(ctx);
         let blank_start = blank;
         let mut skip_adjustments = None;
+        let mut previous_blur = None;
         let mut i = 0;
         while i < visible.len() {
             if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, &visible)) {
@@ -968,6 +969,7 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             if visible[i].is_3d() {
+                previous_blur = None;
                 let mut j = i;
                 while j < visible.len() && visible[j].is_3d() {
                     j += 1;
@@ -978,8 +980,11 @@ impl<'a> Renderer<'a> {
                 blank = false;
             } else {
                 let changed = match self.collapsed(ctx, visible[i]) {
-                    Some(collapsed) => self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank),
-                    None => self.draw_layer(ctx, visible[i], canvas, blank),
+                    Some(collapsed) => {
+                        previous_blur = None;
+                        self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank)
+                    }
+                    None => self.draw_layer_reusing(ctx, visible[i], canvas, blank, &mut previous_blur),
                 };
                 i += 1;
                 // 8/16 bpc: the comp is an integer buffer after every layer (only the pixels the
