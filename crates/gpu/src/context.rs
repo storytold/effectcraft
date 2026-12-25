@@ -1,5 +1,6 @@
 //! Device, pipelines, textures, uploads and readback.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -792,6 +793,21 @@ pub(crate) fn init_resource<T>(device: &wgpu::Device, label: &str, create: impl 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn init_resource<T>(_device: &wgpu::Device, _label: &str, create: impl FnOnce() -> T) -> Result<T, String> {
     Ok(create())
+}
+
+/// Float storage bindings need at least 16 bytes. Larger tables on little-endian
+/// hosts already have the exact byte layout consumed by the queue.
+pub(crate) fn float_bytes(values: &[f32]) -> Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    if values.len() >= 4 {
+        return Cow::Borrowed(bytemuck::cast_slice(values));
+    }
+    let mut bytes = Vec::with_capacity(values.len().max(4) * 4);
+    for x in values {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    bytes.resize(bytes.len().max(16), 0);
+    Cow::Owned(bytes)
 }
 
 /// A buffer holding `contents` (padded to 4 bytes), written through the queue. Unlike
@@ -2438,11 +2454,7 @@ impl<'g> Enc<'g> {
 
     /// A data buffer for kernels that read tables (curves).
     pub fn data(&self, v: &[f32]) -> wgpu::Buffer {
-        let mut bytes = Vec::with_capacity(v.len().max(4) * 4);
-        for x in v {
-            bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        self.bytes(bytes)
+        self.g.buffer_init(Some("data"), &float_bytes(v), wgpu::BufferUsages::STORAGE)
     }
 
     /// Copy an image into a storage buffer (RGBA f32 rows) for kernels that read a third image
@@ -2538,6 +2550,23 @@ fn map_for_read(
         crate::readback::finish_map(r, &callback_mapping, ticket, || b.unmap(), || on_mapped(&b, &callback_mapping));
     });
     mapping
+}
+
+#[cfg(test)]
+#[test]
+fn float_storage_preserves_bits_and_only_pads_short_tables() {
+    let table = [-0.0f32, f32::from_bits(0x7fc01234), f32::NEG_INFINITY, 3.25, 1.0];
+    for len in 0..=table.len() {
+        let values = &table[..len];
+        let mut expected: Vec<_> = values.iter().copied().flat_map(f32::to_le_bytes).collect();
+        expected.resize(expected.len().max(16), 0);
+        let bytes = float_bytes(values);
+        assert_eq!(&*bytes, expected);
+        #[cfg(target_endian = "little")]
+        if len >= 4 {
+            assert_eq!(bytes.as_ptr(), values.as_ptr().cast());
+        }
+    }
 }
 
 #[cfg(test)]
