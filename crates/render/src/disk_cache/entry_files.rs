@@ -176,8 +176,11 @@ fn file_unchanged(f: &EntryFile, virtual_id: Option<VirtualFileId<'_>>) -> bool 
     match f.stamp {
         EntryStamp::Native { len, modified } => FileStamp::native(&f.path) == Some(FileStamp::Native { len, modified }),
         EntryStamp::Virtual { len, hash } => from_memory() == Some((len, hash)),
-        // (a folder at the path is still not a file to read)
-        EntryStamp::Missing => !std::fs::metadata(&*f.path).is_ok_and(|m| m.is_file()) && from_memory().is_none(),
+        // (a folder at the path is still not a file to read, and neither is one that can't be opened)
+        EntryStamp::Missing => {
+            let readable = std::fs::metadata(&*f.path).is_ok_and(|m| m.is_file()) && std::fs::File::open(&*f.path).is_ok();
+            !readable && from_memory().is_none()
+        }
     }
 }
 
@@ -249,6 +252,25 @@ mod tests {
         let mut bad = plain.clone();
         bad[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(EntryFiles::decode(&bad).is_none());
+    }
+
+    /// #3579: a frame made without a file that can't be opened stands until the file opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cant_be_opened_is_still_missing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("ec-entry-files-locked-{}", std::process::id()));
+        std::fs::write(&path, "text").unwrap();
+        let mode = |mode: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let file = EntryFile { path: path.to_string_lossy().into(), stamp: EntryStamp::Missing };
+        mode(0o000);
+        // (a process with every right reads it all the same)
+        if std::fs::File::open(&path).is_err() {
+            assert!(file_unchanged(&file, None));
+        }
+        mode(0o644);
+        assert!(!file_unchanged(&file, None));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
