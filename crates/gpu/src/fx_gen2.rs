@@ -536,8 +536,9 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn eyedropper(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let cpu = cpu_buf(e, &b, true)?;
-    let fill = effectcraft_effects::eyedropper_color(ctx, &cpu);
+    let sample = effectcraft_effects::EyedropperSample::new(ctx, &cpu_buf(e, &b, false)?);
+    let rect @ [x, y, w, h] = sample.rect();
+    let fill = if w == 0 || h == 0 { [0.0; 4] } else { sample.color(&e.download_rect(&b.img, rect)?, [x, y]) };
     let mut p = Params::default();
     p.u[0][0] = ctx.params.b("maintainOriginalAlpha") as u32;
     p.f[0] = fill;
