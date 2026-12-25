@@ -49,6 +49,11 @@ fn eval_file_evaluates_relative_to_the_calling_script() {
     write(&dir.join("bad.jsx"), "throw new Error('bad file');");
     write(&dir.join("main.jsx"), "var m; try { $.evalFile('bad.jsx'); } catch (e) { m = e.message; } m");
     assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("bad file"));
+    // Directives work in evaluated files too, and errors name the evaluated file's line (counted
+    // after includes are inlined: b.jsx adds one line).
+    write(&dir.join("dir.jsx"), "#target aftereffects\n#include 'lib/b.jsx'\nvar fromDir = fromB + 1;\nnull.x = 1;");
+    write(&dir.join("main.jsx"), "var m; try { $.evalFile('dir.jsx'); } catch (e) { m = fromDir + '|' + e.line + '|' + /dir\\.jsx$/.test(e.fileName); } m");
+    assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("21|5|true"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

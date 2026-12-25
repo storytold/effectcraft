@@ -5,21 +5,25 @@
 // through `__exec(id, json)`, so it is undoable and identical to the UI's action.
 
 var __ecGlobal = this;
+// EffectCraft's own: many scripts bring a JSON of their own that is several times slower.
+var __JSON = { parse: JSON.parse, stringify: JSON.stringify };
 
 // The scripting host keeps wrappers stable for each project item and comp/layer id.
 // Clear them when loading a different document, whose IDs may be reused.
 var __itemCache = Object.create(null), __layerCache = Object.create(null);
+// The object of every `for … in` (forin.rs): as in ExtendScript, a string has no index keys.
+function __forIn(o) { return typeof o === "string" ? Object.create(String.prototype) : o; }
 function __clearIdentityCache() {
   __itemCache = Object.create(null);
   __layerCache = Object.create(null);
 }
 function __call(id, p) {
-  var r = __exec(id, JSON.stringify(p || {}));
+  var r = __exec(id, __JSON.stringify(p || {}));
   if (id === "file.newProject" || id === "file.open" || id === "file.revert") __clearIdentityCache();
-  return r === undefined || r === "" ? null : JSON.parse(r);
+  return r;
 }
 function __get(kind, a) {
-  return JSON.parse(__query(kind, JSON.stringify(a || {})));
+  return __query(kind, __JSON.stringify(a || {}));
 }
 function __err(msg) {
   return new Error(msg);
@@ -29,6 +33,34 @@ function __num(v, what) {
   if (typeof v === "boolean" || Number.isNaN(n)) throw __err((what || "value") + " must be a number");
   return n;
 }
+// ExtendScript errors carry the file and line they were thrown at (from the stack's first script frame).
+(function () {
+  // The first frame in a script file (EffectCraft's own preludes show as "unknown at").
+  function at(e) {
+    var re = /\(([^()]*):(\d+):\d+\)/g, m;
+    while ((m = re.exec(String(e.stack || "")))) if (m[1].indexOf("unknown at") !== 0) return m;
+    return [];
+  }
+  [["fileName", function (e) { return at(e)[1]; }], ["line", function (e) { var l = at(e)[2]; return l === undefined ? undefined : Number(l); }]].forEach(function (d) {
+    Object.defineProperty(Error.prototype, d[0], {
+      get: function () { return d[1](this); },
+      set: function (v) { Object.defineProperty(this, d[0], { value: v, writable: true, configurable: true }); },
+      configurable: true
+    });
+  });
+})();
+
+// False once the layer, property or item an object stands for was deleted.
+Object.isValid = function (o) {
+  if (o === null || o === undefined) return false;
+  try {
+    if (o instanceof Layer || o instanceof Item || o instanceof PropertyBase) void o.name;
+    return true;
+  } catch (e) {
+    return false;
+  }
+};
+
 function __str(v) {
   if (v === undefined || v === null) return "";
   if (v instanceof File || v instanceof Folder) return v.fsName;
@@ -145,6 +177,8 @@ var $ = {
   writeln: function () { __print(Array.prototype.slice.call(arguments).map(__str).join("")); },
   write: function () { __print(Array.prototype.slice.call(arguments).map(__str).join("")); },
   sleep: function () {},
+  // No colour dialog: answered like an OK on the colour it opened with (-1, "cancelled", when it had none), as confirm/prompt are.
+  colorPicker: function (c) { return typeof c === "number" && c >= 0 ? c : -1; },
   gc: function () {},
   global: __ecGlobal,
   level: 0,
@@ -153,6 +187,8 @@ var $ = {
   get os() { return "EffectCraft"; },
   get version() { return "EffectCraft scripting"; },
   get locale() { return "en_US"; },
+  // shortcut: one 1920x1080 primary screen (scripts use it to place dialogs); report the real displays if a script needs them.
+  get screens() { return [{ left: 0, top: 0, right: 1920, bottom: 1080, primary: true }]; },
   // Evaluates the file in the global scope and returns its last value (`timeout` is ignored).
   evalFile: function (file, timeout) { return __evalFile(__str(file)); },
 };
@@ -225,8 +261,8 @@ File.prototype = {
   get displayName() { return this.name; },
   get path() { var p = this.__path.split(/[\/\\]/); p.pop(); return p.join("/"); },
   get parent() { return new Folder(this.path); },
-  get exists() { return JSON.parse(__file("exists", this.__path)) === true; },
-  get length() { return this.__buf !== null ? this.__buf.length : (this.exists ? JSON.parse(__file(this.encoding.toUpperCase() === "BINARY" ? "readBinary" : "read", this.__path)).length : 0); },
+  get exists() { return __file("exists", this.__path) === true; },
+  get length() { return this.__buf !== null ? this.__buf.length : (this.exists ? __file(this.encoding.toUpperCase() === "BINARY" ? "readBinary" : "read", this.__path).length : 0); },
   get eof() { return this.__buf === null || this.__pos >= this.__buf.length; },
   toString: function () { return this.__path; },
   open: function (mode) {
@@ -235,18 +271,18 @@ File.prototype = {
     this.__pos = 0;
     if (mode === "r" || mode === "e") {
       // Throws when the location is off limits (the scripting file gate).
-      if (!JSON.parse(__file("access", this.__path))) {
+      if (!__file("access", this.__path)) {
         if (mode === "r") { this.error = "File not found"; return false; }
         this.__buf = "";
         return true;
       }
-      this.__buf = JSON.parse(__file(this.encoding.toUpperCase() === "BINARY" ? "readBinary" : "read", this.__path));
+      this.__buf = __file(this.encoding.toUpperCase() === "BINARY" ? "readBinary" : "read", this.__path);
     } else if (mode === "a") {
-      this.__buf = this.exists ? JSON.parse(__file(this.encoding.toUpperCase() === "BINARY" ? "readBinary" : "read", this.__path)) : "";
+      this.__buf = this.exists ? __file(this.encoding.toUpperCase() === "BINARY" ? "readBinary" : "read", this.__path) : "";
       this.__pos = this.__buf.length;
     } else {
       // Check the gate now, like After Effects refusing to open a file for writing.
-      JSON.parse(__file("write", this.__path, ""));
+      __file("write", this.__path, "");
       this.__buf = "";
     }
     return true;
@@ -285,10 +321,10 @@ File.prototype = {
     this.__mode = null;
     return true;
   },
-  remove: function () { return JSON.parse(__file("remove", this.__path)); },
-  copy: function (to) { return JSON.parse(__file("copy", this.__path, __str(to))); },
+  remove: function () { return __file("remove", this.__path); },
+  copy: function (to) { return __file("copy", this.__path, __str(to)); },
   rename: function () { throw __err("File.rename is not supported"); },
-  execute: function () { return JSON.parse(__file("execute", this.__path)); },
+  execute: function () { return __file("execute", this.__path); },
   openDlg: function (prompt, filter, multiSelect) { return __pickFile("open", prompt, filter, multiSelect, this.__path); },
   saveDlg: function (prompt, filter) { return __pickFile("save", prompt, filter, false, this.__path); },
 };
@@ -298,7 +334,7 @@ File.prototype = {
 // offers every file.
 function __pickFile(kind, prompt, filter, multiSelect, start) {
   var opt = function (v) { return v === undefined || v === null ? null : __str(v); };
-  var r = JSON.parse(__fileDialog(kind, opt(prompt), typeof filter === "string" ? filter : null, !!multiSelect, opt(start)));
+  var r = __JSON.parse(__fileDialog(kind, opt(prompt), typeof filter === "string" ? filter : null, !!multiSelect, opt(start)));
   if (!r || !r.length) return null;
   if (kind === "folder") return new Folder(r[0]);
   if (kind === "open" && multiSelect) return r.map(function (p) { return new File(p); });
@@ -351,17 +387,17 @@ Folder.prototype = {
   get displayName() { return this.name; },
   get path() { var p = __trimPathSeparators(this.__path).split(/[\/\\]/); p.pop(); return p.join("/"); },
   get parent() { return new Folder(this.path); },
-  get exists() { return JSON.parse(__file("isDir", this.__path)) === true; },
+  get exists() { return __file("isDir", this.__path) === true; },
   toString: function () { return this.__path; },
-  create: function () { return JSON.parse(__file("mkdir", this.__path)); },
-  remove: function () { return JSON.parse(__file("remove", this.__path)); },
+  create: function () { return __file("mkdir", this.__path); },
+  remove: function () { return __file("remove", this.__path); },
   getFiles: function (mask) {
-    var names = JSON.parse(__file("list", this.__path));
+    var names = __file("list", this.__path);
     var out = [];
     for (var i = 0; i < names.length; i++) {
       var n = names[i];
       if (typeof mask === "string" && mask !== "*" && !__globMatch(mask, n.split(/[\/\\]/).pop())) continue;
-      var isDir = JSON.parse(__file("isDir", n));
+      var isDir = __file("isDir", n);
       var f = isDir ? new Folder(n) : new File(n);
       if (typeof mask === "function" && !mask(f)) continue;
       out.push(f);
@@ -390,7 +426,7 @@ function __sockCall(s, op, extra) {
   var p = extra || {};
   p.timeout = s.timeout;
   p.encoding = s.encoding;
-  var r = JSON.parse(__sock(op, s.__id, JSON.stringify(p)));
+  var r = __JSON.parse(__sock(op, s.__id, __JSON.stringify(p)));
   s.error = r.error || "";
   return r;
 }
@@ -1778,7 +1814,7 @@ CompItem.prototype.constructor = CompItem;
     var f = __str(path);
     if (!f) return false;
     if (!/\.[A-Za-z0-9]+$/.test(f)) f += ".ectemplate";
-    if (!overwrite && JSON.parse(__file("exists", f)) === true) return false;
+    if (!overwrite && __file("exists", f) === true) return false;
     if (this.__controllers().length === 0) return false;
     // The file gate applies to templates too (checked without touching the file).
     __file("checkWrite", f);
@@ -2173,17 +2209,17 @@ var app = {
 // The completion value of a script, as JSON text for the host.
 function __result(v) {
   if (v === undefined) return undefined;
-  if (v === null || typeof v === "number" || typeof v === "boolean" || typeof v === "string") return JSON.stringify(v);
+  if (v === null || typeof v === "number" || typeof v === "boolean" || typeof v === "string") return __JSON.stringify(v);
   if (v instanceof Layer || v instanceof Item || v instanceof PropertyBase || v instanceof Project || v instanceof TextDocument) {
     var d = { type: v.toString() };
     try { d.name = v.name; } catch (e) {}
     if (v instanceof TextDocument) d.text = v.text;
-    return JSON.stringify(d);
+    return __JSON.stringify(d);
   }
   try {
-    var s = JSON.stringify(v);
-    return s === undefined ? JSON.stringify(String(v)) : s;
+    var s = __JSON.stringify(v);
+    return s === undefined ? __JSON.stringify(String(v)) : s;
   } catch (e) {
-    return JSON.stringify(String(v));
+    return __JSON.stringify(String(v));
   }
 }

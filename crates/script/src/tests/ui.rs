@@ -511,3 +511,39 @@ fn file_dialog_filters_name_their_extensions() {
     assert!(filter_any("Audio:*.mp3,All files:*.*") && filter_any("Any|*"));
     assert!(!filter_any("*.jsx") && !filter_any(""));
 }
+
+#[test]
+fn unnamed_function_statements() {
+    let mut s = session();
+    // ExtendScript runs a file that holds an unnamed `function () {…}` statement.
+    let o = run_code(&mut s, "function() {\n  return 1;\n}\nvar x = 2;\n  function (a) { return a; }\nx + 1", "t.jsx");
+    assert!(o.error.is_none(), "{:?}", o.error);
+    assert_eq!(o.result, json!(3));
+    // A function declared in a block is visible after the block ran.
+    let o = run_code(&mut s, "function f() { return typeof g; } { function g() {} } f()", "t.jsx");
+    assert_eq!(o.result, json!("function"), "{:?}", o.error);
+    // Other syntax errors still come back with their position.
+    let o = run_code(&mut s, "var y = ;", "t.jsx");
+    assert!(o.error.as_ref().is_some_and(|e| e.line == Some(1)), "{:?}", o.error);
+}
+
+#[test]
+fn extendscript_for_in_and_error_lines() {
+    let mut s = session();
+    // As in ExtendScript, `for … in` visits no keys of a string; objects and arrays are unchanged.
+    let o = run_code(
+        &mut s,
+        "var n = 0; for (var k in 'abc') n++; var m = []; for (var k in {a: 1, b: 2}) m.push(k); for (k in [5, 6]) m.push(k); n + '|' + m.join(',') + '|' + 'for (k in o)'",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("0|a,b,0,1|for (k in o)"), "{:?}", o.error);
+    // Errors carry ExtendScript's line and fileName.
+    let o = run_code(&mut s, "var x = null;\ntry { x.y = 1; } catch (e) { e.line + '|' + /t\\.jsx$/.test(e.fileName); }", "t.jsx");
+    assert_eq!(o.result, json!("2|true"), "{:?}", o.error);
+    let o = run_code(
+        &mut s,
+        "var c = app.project.items.addComp('V', 10, 10, 1, 1, 30), n = c.layers.addNull(), was = Object.isValid(n); n.remove(); [was, Object.isValid(n)].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("true|false"), "{:?}", o.error);
+}

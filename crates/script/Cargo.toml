@@ -17,7 +17,9 @@ effectcraft-time = { workspace = true }
 effectcraft-render = { workspace = true }
 effectcraft-path = { workspace = true }
 serde_json = { workspace = true }
-boa_engine = { workspace = true }
+# annex-b: the legacy JavaScript ExtendScript scripts rely on (functions declared in blocks are
+# visible outside them, HTML-like comments, legacy octal).
+boa_engine = { workspace = true, features = ["annex-b"] }
 web-time = { workspace = true }
 
 # On the web, boa's clock and Math.random need the browser (getrandom `wasm_js`, web-time).

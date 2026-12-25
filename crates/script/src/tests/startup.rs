@@ -140,7 +140,7 @@ fn shutdown_closes_only_its_own_scripts_dialogs() {
 #[test]
 fn oversized_scripts_are_not_run() {
     let store = Arc::new(MemoryConfig::default());
-    let big = format!("{}\n{}", "//".repeat(8 << 20), mark("x"));
+    let big = format!("{}\n{}", "//".repeat(32 << 20), mark("x"));
     store.write(&format!("{STARTUP_DIR}/Big.jsx"), &big).unwrap();
     let mut s = session(&store);
     let r = s.execute("file.runStartupScripts", json!({})).unwrap();
