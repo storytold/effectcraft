@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 pub use effectcraft_project::render_queue::bytes_per_frame;
 use effectcraft_project::render_queue::{
-    CurrentOrOff, EffectsMode, FrameSample, OutputFormat, PostRenderAction, ProxyUse, RenderQueueItem, RenderSettings, RenderStatus, RenderTiming,
+    AudioOutput, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, PostRenderAction, ProxyUse, RenderQueueItem, RenderSettings, RenderStatus, RenderTiming,
     TemplateVars, expand_template,
 };
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
@@ -695,8 +695,20 @@ impl Session {
         let Some(comp) = self.project.comp(item.comp) else { return vec![(item.clone(), path.to_string())] };
         let fmt = item.output.format;
         let frames = item.settings.frame_count(comp);
-        let (w, h) = item.settings.output_size(comp);
-        let bpf = bytes_per_frame(&item.output, w, h, item.settings.rate(comp).as_f64());
+        // Sequences split by count. Avoid scanning nested comps for audio unless a
+        // movie size limit actually needs the track estimate.
+        let bpf = if !fmt.is_sequence() && self.prefs.export.segment_movies {
+            let (w, h) = item.output.output_size(comp, &item.settings);
+            let audio = fmt.is_movie()
+                && match item.output.audio {
+                    AudioOutput::On => true,
+                    AudioOutput::Off => false,
+                    AudioOutput::Auto => effectcraft_render::audio::comp_has_audio(&self.project, item.comp),
+                };
+            effectcraft_project::render_queue::payload_bytes_per_frame(&item.output, w, h, item.settings.rate(comp).as_f64(), audio)
+        } else {
+            0.0
+        };
         let Some(per) = self.prefs.segment_frames(frames, fmt.is_sequence(), bpf) else { return vec![(item.clone(), path.to_string())] };
         let p = std::path::Path::new(path);
         let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();

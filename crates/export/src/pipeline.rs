@@ -378,39 +378,9 @@ pub(crate) fn apply_overrides(p: &mut Project, job: &Job) {
 }
 
 fn stream_bytes(om: &OutputModule, w: u32, h: u32, frames: u64, fps: f64, with_audio: bool) -> u64 {
-    use effectcraft_project::render_queue::{AudioFormat, RateControlMode, WebmVideoCodec, bytes_per_frame};
-    let fps = fps.max(effectcraft_project::limits::MIN_FPS);
-    let per_frame = |kbps: u32| f64::from(kbps) * 125.0 / fps;
-    let typical = || per_frame(8000) * f64::from(w) * f64::from(h) / (1920.0 * 1080.0);
-    let video = match om.format {
-        OutputFormat::H264 => per_frame(om.bitrate_kbps.max(100)),
-        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => {
-            let color = if om.webm_bitrate { per_frame(om.bitrate_kbps.max(50)) } else { typical() };
-            if om.channels == Channels::Rgba { color * 2.0 } else { color }
-        }
-        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => match om.codec.rate_control {
-            RateControlMode::Bitrate => per_frame(om.bitrate_kbps.max(50)),
-            // Quality mode has no target. Use the same resolution-scaled nominal rate as VP9.
-            RateControlMode::Quality => typical(),
-        },
-        _ => bytes_per_frame(om, w, h, fps),
-    };
-    let audio = match om.format {
-        _ if !with_audio => 0.0,
-        OutputFormat::WebM => per_frame(om.opus_bitrate_kbps.clamp(6, 510)),
-        OutputFormat::ProRes | OutputFormat::Uncompressed => {
-            let channels = if om.audio_channels == 1 { 1.0 } else { 2.0 };
-            let bytes = match om.audio_format {
-                AudioFormat::S16 => 2.0,
-                AudioFormat::S24 => 3.0,
-                AudioFormat::F32 => 4.0,
-            };
-            f64::from(om.audio_sample_rate.clamp(8_000, 192_000)) * channels * bytes / fps
-        }
-        _ => per_frame(om.aac_target_kbps()),
-    };
+    let payload = effectcraft_project::render_queue::payload_bytes_per_frame(om, w, h, fps, with_audio);
     // Round up once and saturate at u64::MAX for exceptionally long spans.
-    (1024.0 + (video + audio + 16.0) * frames as f64).ceil() as u64
+    (1024.0 + (payload + 16.0) * frames as f64).ceil() as u64
 }
 
 impl<'a> Cx<'a> {

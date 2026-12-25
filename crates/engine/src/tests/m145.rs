@@ -970,3 +970,28 @@ fn segmented_pulldown_matches_unsplit_fields_and_span() {
         }
     }
 }
+
+#[test]
+fn movie_segments_follow_written_dimensions_and_active_tracks() {
+    use effectcraft_project::render_queue::{AudioFormat, AudioOutput, OutputFormat, RenderQueueItem};
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 1920, "height": 1080, "duration": 2, "frameRate": 10})).unwrap();
+    s.prefs.export.segment_movies = true;
+    s.prefs.export.segment_movie_mb = 1;
+    let mut item = RenderQueueItem::new(1, s.active_comp_id().unwrap());
+    item.output.format = OutputFormat::Uncompressed;
+    let segments = |it: &RenderQueueItem| s.segments(it, "movie.mov").len();
+    let original = segments(&item);
+    item.output.resize.enabled = true;
+    item.output.resize.lock_aspect = false;
+    item.output.resize.width = 64;
+    item.output.resize.height = 48;
+    let resized = segments(&item);
+    assert!(resized < original);
+    item.output.audio_format = AudioFormat::F32;
+    item.output.audio_sample_rate = 192_000;
+    item.output.audio = AudioOutput::On;
+    assert!(segments(&item) > resized);
+    item.output.audio = AudioOutput::Off;
+    assert_eq!(segments(&item), resized);
+}

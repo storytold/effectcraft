@@ -1719,16 +1719,31 @@ pub fn log_path(output: &str) -> String {
     }
 }
 
-/// The bytes an output writes per frame, estimated from its data rate (H.264 bitrate, Apple's
-/// published ProRes target rates at 1080p29.97 scaled by frame size, typical rates otherwise).
+/// Estimated bytes per output frame, excluding any accompanying audio track.
 pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
+    payload_bytes_per_frame(om, w, h, fps, false)
+}
+
+/// Estimated payload for segmentation and quota selection. Use the written dimensions
+/// and the active rate control. Quality modes have no target, so scale a nominal
+/// 8 Mbps at 1080p by pixel count. PCM-only outputs always include audio.
+pub fn payload_bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64, with_audio: bool) -> f64 {
     use ProResProfile::*;
-    let fps = fps.max(1.0);
+    let fps = fps.max(crate::limits::MIN_FPS);
+    let per_frame = |kbps: u32| f64::from(kbps) * 125.0 / fps;
     let px = (w as f64 * h as f64) / (1920.0 * 1080.0);
-    let mbps = |m: f64| m * 1_000_000.0 / 8.0;
-    match om.format {
-        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => om.bitrate_kbps as f64 * 1000.0 / 8.0 / fps,
+    let video = match om.format {
+        OutputFormat::H264 => per_frame(om.bitrate_kbps.max(100)),
+        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => {
+            let color = if om.webm_bitrate { per_frame(om.bitrate_kbps.max(50)) } else { per_frame(8000) * px };
+            if om.channels == Channels::Rgba { color * 2.0 } else { color }
+        }
+        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => match om.codec.rate_control {
+            RateControlMode::Bitrate => per_frame(om.bitrate_kbps.max(50)),
+            RateControlMode::Quality => per_frame(8000) * px,
+        },
         OutputFormat::ProRes => {
+            // Published ProRes target rates at 1080p29.97, scaled by frame size.
             let rate = match om.prores_profile {
                 Proxy => 45.0,
                 Lt => 102.0,
@@ -1737,7 +1752,7 @@ pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
                 P4444 => 330.0,
                 P4444Xq => 500.0,
             };
-            mbps(rate) * px / 29.97
+            rate * 125_000.0 * px / 29.97
         }
         // 24-bit RGB rows padded to even bytes, or 32-bit ARGB.
         OutputFormat::Uncompressed => {
@@ -1753,11 +1768,27 @@ pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
             };
             (18 + w as u64 * h as u64 * bpp) as f64
         }
-        OutputFormat::WebM => mbps(8.0) * px / fps,
         OutputFormat::Gif => w as f64 * h as f64 * 0.5,
-        OutputFormat::Wav | OutputFormat::Aiff => om.audio_sample_rate as f64 * 4.0 / fps,
+        OutputFormat::Wav | OutputFormat::Aiff => 0.0,
         _ => w as f64 * h as f64 * 3.0,
+    };
+    if !(om.format.is_audio_only() || with_audio && om.format.is_movie()) {
+        return video;
     }
+    let audio = match om.format {
+        OutputFormat::WebM => per_frame(om.opus_bitrate_kbps.clamp(6, 510)),
+        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => per_frame(om.aac_target_kbps()),
+        _ => {
+            let channels = if om.audio_channels == 1 { 1.0 } else { 2.0 };
+            let bytes = match om.audio_format {
+                AudioFormat::S16 => 2.0,
+                AudioFormat::S24 => 3.0,
+                AudioFormat::F32 => 4.0,
+            };
+            f64::from(om.audio_sample_rate.clamp(8_000, 192_000)) * channels * bytes / fps
+        }
+    };
+    video + audio
 }
 
 /// Storage hook (Render Settings ▸ Use Storage Overflow): whether `bytes` more fit on the volume
