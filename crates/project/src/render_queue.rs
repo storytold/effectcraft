@@ -1543,6 +1543,16 @@ pub enum RenderStatus {
 }
 
 impl RenderStatus {
+    /// What the reason of an item starts with when the render preflight refused it for footage
+    /// that cannot be read.
+    pub const FOOTAGE_REFUSAL: &'static str = "Footage cannot be read:";
+
+    /// Whether the item was refused for footage that cannot be read, so rendering it anyway
+    /// (`allowMissing`) is an option.
+    pub fn footage_refused(&self) -> bool {
+        matches!(self, RenderStatus::Failed(why) if why.starts_with(Self::FOOTAGE_REFUSAL))
+    }
+
     pub fn label(&self) -> &str {
         match self {
             RenderStatus::Unqueued => "Unqueued",

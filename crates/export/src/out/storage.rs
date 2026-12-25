@@ -59,9 +59,11 @@ fn parent(path: &Path) -> &Path {
 /// are complete, and whether the job keeps other exports out of its folders.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Policy {
-    /// Stage new files privately and publish them after the module succeeds. The folder is
-    /// shared with other exports until this job replaces an existing file there, which takes
-    /// the exclusive lock.
+    /// Stage new files privately. A frame of an image sequence is published as soon as it is
+    /// complete, so a crash leaves the finished frames under their real names; any other file
+    /// is published after the module succeeds. A name someone else took first is an error. The
+    /// folder is shared with other exports until this job replaces an existing file there,
+    /// which takes the exclusive lock.
     Strict,
     /// An image sequence that skips existing frames, which other exports can share the
     /// folder to write. New frames are staged privately but published one by one, and share
@@ -905,6 +907,33 @@ impl Written {
             output.end = Some(output.start + data.len() as u64);
         }
         Ok(direct)
+    }
+
+    /// One frame of an image sequence under [`Policy::Strict`]. A frame that replaces an existing
+    /// file is staged in the folder's recovery journal and written at publication, as
+    /// [`Written::frame`] does. A new frame is written privately and moved to its final name as soon
+    /// as it is complete: a crash or kill part-way through leaves the frames finished so far under
+    /// their real names, where a rerun with Skip Existing Files finds them, instead of hidden in a
+    /// private folder nothing sweeps. A failed or cancelled job removes the frames it published,
+    /// and a name that someone else took first is an error, never overwritten. Returns the bytes
+    /// written.
+    pub fn strict_frame(&mut self, path: &str, data: &[u8]) -> Result<u64> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, data);
+            Err(export_io("file output requires native storage"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(mut out) = self.frame(path, Policy::Strict, data)? else { return Ok(data.len() as u64) };
+            out.write_all(data).map_err(|e| export_io(format!("cannot stage {path}: {e}")))?;
+            let bytes = out.finish()?;
+            let dir = self.cleanup.get(parent(Path::new(path))).ok_or_else(|| export_io("missing staging directory"))?;
+            let output = self.created.last_mut().ok_or_else(|| export_io("missing staged frame"))?;
+            // The frame stays tracked: a failed or cancelled job removes only what it wrote.
+            output.publish(dir).map_err(|e| export_io(format!("cannot publish {path}: {e}")))?;
+            Ok(bytes)
+        }
     }
 
     /// One frame of an image sequence that Skip Existing Files lets several exports share
@@ -2251,6 +2280,28 @@ mod tests {
         assert_eq!(files.remove(), None);
         drop(files);
         assert!(names(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_strict_sequence_frame_takes_its_real_name_when_it_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, old) = (dir.path().join("clip_0"), dir.path().join("clip_1"), dir.path().join("clip_2"));
+        fs::write(&old, b"old").unwrap();
+        let mut files = Written::default();
+        assert_eq!(files.strict_frame(first.to_str().unwrap(), b"zero").unwrap(), 4);
+        // Nothing waits for the end of the module: a crash here leaves the frame to skip next time.
+        assert_eq!(fs::read(&first).unwrap(), b"zero");
+        assert_eq!(files.strict_frame(second.to_str().unwrap(), b"one").unwrap(), 3);
+        assert_eq!(fs::read(&second).unwrap(), b"one");
+        // A replacement still waits for publication.
+        assert_eq!(files.strict_frame(old.to_str().unwrap(), b"new").unwrap(), 3);
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        files.publish(None).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        // The frames it published are still its own to take back.
+        assert_eq!(files.remove(), None);
+        drop(files);
+        assert_eq!(names(dir.path()).unwrap(), ["clip_2"]);
     }
 
     #[test]

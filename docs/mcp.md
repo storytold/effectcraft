@@ -130,6 +130,8 @@ A render of a composition whose footage is missing, or that the session may not 
 `--automation-read-root`), would otherwise write a file without that footage and report success.
 By default the desktop app's Render button and menu, MCP and the CLI (`exec`, `run`, `render`)
 refuse that item before writing its output, name the files and render the rest of the queue.
+In the desktop app, the Render Queue panel then shows **Render Anyway**: it queues the items
+refused for footage again and renders them with `allowMissing: true`.
 The browser's Render button keeps the engine default and renders with a placeholder, because a
 strict render there holds each segment in memory (see the limit below).
 Preflight checks the footage the item's composition uses, nested compositions included (a
@@ -162,9 +164,13 @@ folder. On filesystems without directory locking, the exporter still checks
 individual files and locks replacements.
 
 On disk, the exporter stages new files in a private `.effectcraft-cleanup-*`
-directory inside each output folder, including overflow folders. After rendering
-succeeds it publishes each new name only if the name is still free. If another
-writer claimed a name in the meantime, publication fails and the exporter
+directory inside each output folder, including overflow folders. Each frame of an
+image sequence takes its real name as soon as it is complete, only if the name is
+still free, so after a crash the finished frames are there for Skip Existing Files
+to find. Any other new file, such as a movie, is published after rendering
+succeeds, so a crash part-way leaves it in the private directory, which nothing
+removes: delete leftover `.effectcraft-cleanup-*` directories once no export runs.
+If another writer claimed a name in the meantime, publication fails and the exporter
 cleans up the files it still owns. Where the filesystem has no exclusive
 rename (NFS, some macOS volumes), the exporter first claims the name with an
 empty placeholder and then moves the file over it, so a name another writer took
@@ -192,7 +198,9 @@ The exporter stages replacements privately on the destination volume. After
 rendering succeeds, it saves the original bytes in a recovery file and writes
 each replacement in place to preserve permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
-Allow temporary space for both the replacements and the original contents.
+Allow temporary space for both the replacements and the original contents. With
+Use Storage Overflow, the size of the file being replaced counts toward the room
+the output folder needs, so a full volume sends the output to an overflow folder.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy

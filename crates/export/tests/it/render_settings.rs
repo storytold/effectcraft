@@ -387,6 +387,63 @@ fn storage_overflow_estimates_streamed_outputs_before_creation() {
     }
 }
 
+/// Room for `limit` bytes in `primary`; any other folder has all it needs.
+struct PrimaryRoom {
+    primary: std::path::PathBuf,
+    limit: u64,
+}
+
+impl StorageQuota for PrimaryRoom {
+    fn has_room(&self, path: &str, bytes: u64) -> bool {
+        !std::path::Path::new(path).starts_with(&self.primary) || bytes <= self.limit
+    }
+}
+
+/// Re-rendering over an existing frame keeps a copy of the old bytes beside the new ones until it
+/// publishes, so Use Storage Overflow counts the old file's size toward the room it needs.
+#[test]
+fn storage_overflow_counts_the_file_a_render_replaces() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let settings = RenderSettings { storage_overflow: true, skip_existing: false, ..custom(0.0, 0.04) };
+    let tmp = tempfile::tempdir().unwrap();
+    let (primary, overflow) = (tmp.path().join("primary"), tmp.path().join("overflow"));
+    let frame = primary.join("clip_00000.png");
+    let render = |limit: u64| {
+        let room = PrimaryRoom { primary: primary.clone(), limit };
+        let pattern = primary.join("clip_[#####].png");
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: pattern.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_str().unwrap().into()], strict_footage: true, ..Default::default() },
+        };
+        export(&job, &mut |_| true).unwrap()
+    };
+    std::fs::create_dir_all(&primary).unwrap();
+    assert!(render(u64::MAX).overflow.is_empty());
+    let size = std::fs::metadata(&frame).unwrap().len();
+    std::fs::remove_file(&frame).unwrap();
+    // Exactly enough room for a new frame: it stays.
+    assert!(render(size).overflow.is_empty(), "a new frame of {size} bytes fits");
+    let before = std::fs::read(&frame).unwrap();
+    // The same room does not hold the new frame and a copy of the one it replaces.
+    let again = render(size);
+    assert_eq!(again.overflow.len(), 1, "{again:?}");
+    assert!(std::path::Path::new(&again.overflow[0]).starts_with(&overflow));
+    assert_eq!(std::fs::read(&frame).unwrap(), before, "the old frame is left alone");
+    assert_eq!(std::fs::metadata(overflow.join("clip_00000.png")).unwrap().len(), size);
+    // With room for both, it replaces in place.
+    assert!(render(size * 2).overflow.is_empty());
+}
+
 #[test]
 fn wav_and_aiff_channels_and_formats() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});

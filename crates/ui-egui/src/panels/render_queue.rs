@@ -642,10 +642,26 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         actions.push(("renderQueue.render", json!({"wait": false})));
     }
     app.auto.add("renderQueue.render", render_b, "Render");
+    // After a refusal for footage that cannot be read: queue those items again and render them
+    // with the footage left out. Stop takes this place while rendering.
+    let refused: Vec<u64> = queue.iter().filter(|i| i.status.footage_refused()).map(|i| i.id).collect();
+    let anyway_w = 96.0;
+    let anyway_b = Rect::from_min_size(pos2(render_b.min.x - 8.0 - anyway_w, render_b.min.y), vec2(anyway_w, 26.0));
+    let can_anyway = !rendering && !refused.is_empty() && !available.is_empty();
+    if can_anyway {
+        let anyway_label = tr("Render Anyway");
+        let anyway_resp = widgets::text_button(ui, anyway_b, anyway_label, false, &t, egui::Id::unique("rq-render-anyway"));
+        a11y::button(&anyway_resp, anyway_label, true);
+        if anyway_resp.clicked() {
+            actions.push(("renderQueue.setRender", json!({"items": refused, "render": true})));
+            actions.push(("renderQueue.render", json!({"wait": false, "allowMissing": true})));
+        }
+        app.auto.add("renderQueue.renderAnyway", anyway_b, "Render Anyway");
+    }
     // Notify (sound + notification when the queue finishes).
     let notify = app.session.project.render_prefs.notify;
     let nb = Rect::from_min_size(pos2(render_b.min.x - 8.0 - 2.0 * bw - 8.0, render_b.min.y + 4.0), vec2(18.0, 18.0));
-    let right = stop_b.min.x - 4.0;
+    let right = if can_anyway { anyway_b.min.x } else { stop_b.min.x } - 4.0;
     let label = widgets::label_painter(p, right).text(pos2(nb.max.x + 5.0, nb.center().y), Align2::LEFT_CENTER, tr("Notify"), Tokens::ui(11.5), t.text_dim);
     let notify_resp = widgets::checkbox_labelled_within(ui, nb, label, right, notify, &t, egui::Id::unique("rq-notify"));
     a11y::check_box(&notify_resp, tr("Notify"), notify, true);

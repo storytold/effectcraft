@@ -1139,9 +1139,12 @@ impl<'a> Cx<'a> {
             self.create(path)?
         } else {
             let policy = self.write_policy();
-            if policy == out::Policy::Shared {
+            match policy {
                 // A frame another export finished first counts as skipped, not as an error.
-                return self.written().shared_frame(path, data);
+                out::Policy::Shared => return self.written().shared_frame(path, data),
+                // A finished frame takes its real name at once; only a replacement waits.
+                out::Policy::Strict => return self.written().strict_frame(path, data),
+                out::Policy::Direct => {}
             }
             match self.written().frame(path, policy, data)? {
                 Some(file) => file,
@@ -1204,16 +1207,29 @@ impl<'a> Cx<'a> {
         self.fit(path, bytes).unwrap_or_else(|| path.to_string())
     }
 
+    /// Room `path` needs for `bytes` of new output. A file that exists is replaced through a
+    /// recovery journal beside it, which holds the new bytes and then a copy of the old ones, so
+    /// the old file's size counts too. A sequence that skips existing frames never replaces one.
+    fn room_needed(&self, path: &str, bytes: u64) -> u64 {
+        if self.sink.is_some() || self.write_policy() == out::Policy::Shared {
+            return bytes;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => bytes.saturating_add(meta.len()),
+            _ => bytes,
+        }
+    }
+
     /// `path` or the first overflow folder with room for `bytes`; `None` when none has room.
     fn fit(&self, path: &str, bytes: u64) -> Option<String> {
         let Some(q) = self.job.options.storage else { return Some(path.to_string()) };
-        if !self.job.settings.storage_overflow || q.has_room(path, bytes) {
+        if !self.job.settings.storage_overflow || q.has_room(path, self.room_needed(path, bytes)) {
             return Some(path.to_string());
         }
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
         for dir in &self.job.options.overflow {
             let p = std::path::Path::new(dir).join(&name).to_string_lossy().to_string();
-            if q.has_room(&p, bytes) {
+            if q.has_room(&p, self.room_needed(&p, bytes)) {
                 self.overflowed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.clone());
                 return Some(p);
             }

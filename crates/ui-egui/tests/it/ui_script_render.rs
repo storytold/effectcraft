@@ -166,6 +166,31 @@ fn render_menu_and_panel_refuse_missing_footage_unless_explicitly_allowed() {
     }
 }
 
+/// A strict render refuses an item whose footage cannot be read. The panel then offers Render
+/// Anyway, which queues the refused item again and renders it with the footage left out.
+#[test]
+fn render_anyway_renders_an_item_refused_for_its_footage() {
+    use effectcraft_engine::project::render_queue::RenderStatus;
+    let (mut h, gate, _tx) = harness();
+    gate.0.store(true, Ordering::SeqCst);
+    h.state_mut().ui.start_screen = false;
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::RenderQueue);
+    h.state_mut().toggle_maximize(effectcraft_ui_egui::dock::PanelKind::RenderQueue);
+    h.run_steps(3);
+    assert!(h.state().auto.find("renderQueue.renderAnyway").is_none(), "nothing was refused yet");
+    {
+        let item = &mut std::sync::Arc::make_mut(&mut h.state_mut().session.project).render_queue[0];
+        item.render = false;
+        item.status = RenderStatus::Failed(format!("{} clip.mov is missing. Relink it.", RenderStatus::FOOTAGE_REFUSAL));
+    }
+    h.run_steps(3);
+    let e = h.state().auto.find("renderQueue.renderAnyway").expect("Render Anyway is offered after a footage refusal").clone();
+    crate::ui_menus::click_at(&mut h, egui::pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0));
+    wait_worker(&h);
+    h.run_steps(2);
+    assert_eq!(gate.1.get(), Some(&false), "the refused item rendered with allowMissing");
+}
+
 #[test]
 fn direct_native_render_waits_for_its_worker_without_blocking_frames() {
     let (mut h, gate, tx) = harness();

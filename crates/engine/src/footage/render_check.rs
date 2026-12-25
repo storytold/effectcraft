@@ -66,7 +66,8 @@ fn reason(unreadable: &[&str]) -> String {
     let more = unreadable.len().saturating_sub(SHOWN);
     let more = if more > 0 { format!(" (and {more} more)") } else { String::new() };
     format!(
-        "Footage cannot be read: {shown}{more}. Relink it, or render anyway with allowMissing (--allow-missing in the CLI); queue the item again first with renderQueue.setRender {{item, render: true}}."
+        "{} {shown}{more}. Relink it, or render it anyway: use Render Anyway in the Render Queue panel, or queue the item again with renderQueue.setRender {{item, render: true}} and render with allowMissing (--allow-missing in the CLI).",
+        effectcraft_project::render_queue::RenderStatus::FOOTAGE_REFUSAL
     )
 }
 
