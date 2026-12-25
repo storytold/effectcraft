@@ -156,6 +156,10 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
             "{path} was pointed at another file while it was being saved: the project is in {document}, which {path} no longer opens; use Save As to choose where to keep it"
         )));
     }
+    // Save As and Increment and Save leave a file behind: its views as they are now.
+    if s.path.as_deref() != Some(path) {
+        s.sync_view_setup(0.0, true);
+    }
     s.path = Some(path.to_string());
     s.project_document = Some((path.to_string(), document));
     // Only trust the stamp if the file still holds exactly what we wrote. If another process

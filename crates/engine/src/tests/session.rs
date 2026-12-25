@@ -1436,6 +1436,8 @@ fn the_viewing_setup_is_remembered_for_each_project_without_a_save() {
     let cid = s.active_comp_id().unwrap();
     s.sync_view_setup(0.0, true);
     assert!(store.read("view-setups.json").is_none(), "an untitled project writes nothing");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert!(store.read("view-setups.json").is_none(), "nor does a saved one at the default views");
     s.execute("view.layout", json!({"views": 4})).unwrap();
     s.execute("file.saveAs", json!({"path": path})).unwrap();
     // After the Save: two views, and the extra view on Left. No Save follows.
@@ -1453,7 +1455,7 @@ fn the_viewing_setup_is_remembered_for_each_project_without_a_save() {
     let mut s3 = Session::default();
     s3.execute("file.open", json!({"path": path})).unwrap();
     assert_eq!(s3.state.view_layout, 4);
-    // Unchanged setups are not written again; a project at the defaults is not remembered.
+    // Unchanged setups are not written again.
     let before = store.read("view-setups.json");
     s2.sync_view_setup(5.0, true);
     assert_eq!(store.read("view-setups.json"), before);
@@ -1510,6 +1512,21 @@ fn closing_a_project_remembers_its_latest_views() {
     s.execute("file.saveAs", json!({"path": path})).unwrap();
     s.execute("view.layout", json!({"views": 2})).unwrap();
     s.execute("file.closeProject", json!({})).unwrap();
+    assert_eq!(reopened(&store, &path).state.view_layout, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Save As (and Increment and Save, which goes the same way) leaves a file behind: it keeps the
+/// views as they were then, also when they were changed just before.
+#[test]
+fn save_as_remembers_the_latest_views_of_the_file_left_behind() {
+    let (dir, path) = view_setup_project("view-left");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.execute("file.incrementAndSave", json!({})).unwrap();
+    assert_ne!(s.path.as_deref(), Some(path.as_str()));
     assert_eq!(reopened(&store, &path).state.view_layout, 2);
     let _ = std::fs::remove_dir_all(dir);
 }
