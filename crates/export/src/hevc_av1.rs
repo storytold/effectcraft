@@ -171,6 +171,46 @@ impl VideoEncoder for Av1 {
 mod tests {
     use super::*;
 
+    fn check_hevc(profile: CodecProfile, mode: RateControlMode, interval: u32, frames: &[u8]) {
+        let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
+        om.codec.profile = profile;
+        om.codec.rate_control = mode;
+        om.bitrate_kbps = 50;
+        om.keyframe_interval = interval;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let mut movie = Hevc::new(16, 16, FrameRate::new(30, 1), &om, codes).unwrap();
+        let mut reference = craft_video::hevc::Encoder::new(movie.enc.config().clone()).unwrap();
+        let mut p = Planes::default();
+        for (i, &id) in frames.iter().enumerate() {
+            // C and D have the same rounded luma at both bit depths, but different chroma.
+            let color = match id {
+                b'C' => [255, 0, 0, 255],
+                b'D' => [0, 54, 216, 255],
+                b'A' => [0, 0, 0, 255],
+                _ => [255; 4],
+            };
+            let rgba = color.repeat(16 * 16);
+            rgba_to_yuv420_bits(&rgba, 16, 16, movie.bits, &mut p.y, &mut p.u, &mut p.v);
+            let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: 16, uv_stride: 8 };
+            let expected = reference.encode(&frame).unwrap();
+            let packets = movie.encode(&rgba, i as u64).unwrap();
+            assert_eq!(packets.len(), 1);
+            let actual = &packets[0];
+            assert_eq!((&actual.data, actual.key, actual.cto), (&expected.data, expected.keyframe, 0), "frame {i}");
+        }
+        assert!(movie.flush().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hevc_matches_continuous_encoding_across_gop_boundaries() {
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            check_hevc(profile, RateControlMode::Quality, 3, b"ABCABCABDABDA");
+        }
+        check_hevc(CodecProfile::Main, RateControlMode::Quality, 1, b"AAABB");
+        check_hevc(CodecProfile::Main, RateControlMode::Bitrate, 3, b"ABCABCABCABD");
+        check_hevc(CodecProfile::Main, RateControlMode::Quality, 3, b"ABCABDABCABDABCABD");
+    }
+
     #[test]
     fn ten_bit_planes_scale_eight_bit_ones() {
         let rgba = [255u8, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255];
