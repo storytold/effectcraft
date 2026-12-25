@@ -4037,6 +4037,27 @@ mod tests {
     }
 
     #[test]
+    fn sweep_grows_for_incomplete_lists_and_stops_on_invalid_tags() {
+        use crate::reads::{FileStamp, ReadFile};
+        let dir = tmpdir("growing-sweep");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let paths: ReadFiles = (0..32).map(|i| ReadFile::new(format!("/{i}/{}", "x".repeat(20_000)), FileStamp::Missing)).collect();
+        let files = EntryFiles::of(&paths, None).unwrap();
+        let mut bytes = Vec::new();
+        files.encode(&mut bytes);
+        dc.write_format(Kind::Layer, 1, FORMAT_LAYER_FILES, &bytes);
+        assert_eq!(dc.entry_files(Kind::Layer, 1).as_ref(), Some(&files));
+        let valid_read = dc.head_bytes.swap(0, Ordering::Relaxed);
+        // A damaged tag well inside the first fallback block must stop growth.
+        let tag = 4 + 4 + files.files()[0].path.len();
+        bytes[tag] = 255;
+        dc.write_format(Kind::Layer, 2, FORMAT_LAYER_FILES, &bytes);
+        assert!(dc.entry_files(Kind::Layer, 2).is_none());
+        assert!(dc.head_bytes.load(Ordering::Relaxed) < valid_read);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn long_sweep_lists_reopen_and_stop_before_pixels() {
         use crate::reads::{FileStamp, ReadFile};
         let dir = tmpdir("long-sweep");
