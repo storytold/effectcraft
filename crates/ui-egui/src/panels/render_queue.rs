@@ -18,9 +18,9 @@
 
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::project::render_queue::{
-    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, OPUS_RATE, OpusApplication,
-    OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus, ResizeQuality,
-    SwitchOverride, TimeSpan, WebmVideoCodec,
+    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, H264Preset, OPUS_RATE,
+    OpusApplication, OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus,
+    ResizeQuality, SwitchOverride, TimeSpan, WebmVideoCodec,
 };
 use effectcraft_engine::project::render_templates::RenderTemplates;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -263,6 +263,14 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
         }
         OutputFormat::ExrSequence => exr_menu(o, &mut v),
         OutputFormat::H264 => {
+            v.push(("-".into(), Value::Null));
+            for (preset, label) in [
+                (H264Preset::Speed, tr("Encoder: Speed (no B-frames)")),
+                (H264Preset::Balanced, tr("Encoder: Balanced")),
+                (H264Preset::Quality, tr("Encoder: Quality")),
+            ] {
+                v.push((mark(o.h264_preset == preset, label), json!({"h264Preset": preset})));
+            }
             v.push(("-".into(), Value::Null));
             for kbps in [2_000, 5_000, 10_000, 15_000, 20_000, 40_000] {
                 v.push((mark(o.bitrate_kbps == kbps, &format!("Bitrate: {} Mbps", kbps / 1000)), json!({"bitrate": kbps})));
