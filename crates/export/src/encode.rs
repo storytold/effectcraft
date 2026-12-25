@@ -651,6 +651,28 @@ mod tests {
     }
 
     #[test]
+    fn direct_ten_bit_packing_matches_byte_input_at_exact_byte_colours() {
+        use effectcraft_project::render_queue::AlphaMode;
+        // All four kinds of 4:2:0 cell (full, right, bottom, corner) have
+        // different colours. 4:2:2 also has an unpaired pixel in every row.
+        let mut img = effectcraft_raster::Image::new(3, 3);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [(i * 27) as f32 / 255.0, (i % 2) as f32, (i * 11) as f32 / 255.0, 1.0];
+        }
+        let src = crate::deep::Source { img: &img, channels: Channels::Rgb, mode: AlphaMode::Straight, bg: [0.0; 3] };
+        let rgba = img.to_rgba8_over_dithered(src.bg);
+        let (mut y, mut u, mut v) = (vec![0; 9], vec![0; 6], vec![0; 6]);
+        rgba_to_yuv_10(&rgba, 3, 3, false, &mut y, &mut u, &mut v);
+        let frame = src.prores(3, 3, ChromaFormat::Yuv422).unwrap();
+        assert_eq!((&frame.y, &frame.cb, &frame.cr), (&y, &u, &v));
+
+        crate::hevc_av1::rgba_to_yuv420_bits(&rgba, 3, 3, 10, &mut y, &mut u, &mut v);
+        let (mut luma, mut cb, mut cr) = ([0; 9], [0; 4], [0; 4]);
+        src.pack::<2, 2>(3, &mut luma, &mut cb, &mut cr);
+        assert_eq!((luma.as_slice(), cb.as_slice(), cr.as_slice()), (y.as_slice(), u.as_slice(), v.as_slice()));
+    }
+
+    #[test]
     fn yuv_of_primaries() {
         let rgba = [255u8, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255];
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);

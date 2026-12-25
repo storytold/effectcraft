@@ -304,8 +304,15 @@ fn deep_mattes_survive_movie_packing() {
                 options: Default::default(),
             };
             export(&job, &mut |_| true).unwrap();
-            std::fs::read(path).unwrap()
+            let footage = effectcraft_media::probe(&path).unwrap();
+            let frame = MediaPool::new().frame_at(&footage, Tick::ZERO).unwrap();
+            let centre = crate::support::px(&frame, W / 2, H / 2)[0];
+            (std::fs::read(path).unwrap(), centre)
         };
-        assert!(encode(50.02) != encode(50.36), "{format:?} lost sub-8-bit coverage");
+        let (low, a) = encode(50.02);
+        let (high, b) = encode(50.36);
+        assert!(low != high, "{format:?} lost sub-8-bit coverage");
+        // File metadata alone could change the bytes. Check the actual matte too.
+        assert!(a < b, "{format:?} decoded coverage {a} did not increase at {b}");
     }
 }
