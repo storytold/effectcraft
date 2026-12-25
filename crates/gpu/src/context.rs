@@ -136,15 +136,21 @@ const UPLOAD_OWNER: u64 = 0;
 /// Readback staging buffers kept for reuse across sizes (bytes).
 const STAGING_BUDGET: u64 = 256 << 20;
 
-/// Concurrent reads can return several buffers of the same size. Only evict other
-/// sizes if retaining this one is possible even with those earlier returns.
+/// Buffers of one size kept for reuse: GPU frames in flight read back at the same size at once,
+/// and each takes one.
+const STAGING_PER_SIZE: usize = 2;
+
+/// Keep up to [`STAGING_PER_SIZE`] buffers of one size, even when together they pass
+/// [`STAGING_BUDGET`] (a 4K f32 frame is 133 MB, so two are 265 MB): a single one must fit,
+/// and every other size is evicted first when the total would pass the budget. Dropping the
+/// second buffer would allocate and free a mapped buffer of that size on every frame.
 fn keep_staging<T>(pool: &mut HashMap<u64, Vec<T>>, size: u64, buf: T) {
     let same = pool.get(&size).map_or(0, Vec::len);
-    if same >= 2 || size.saturating_mul(same as u64 + 1) > STAGING_BUDGET {
+    if same >= STAGING_PER_SIZE || size > STAGING_BUDGET {
         return;
     }
     let held: u64 = pool.iter().map(|(k, v)| k * v.len() as u64).sum();
-    if held + size > STAGING_BUDGET {
+    if held.saturating_add(size) > STAGING_BUDGET {
         pool.retain(|k, _| *k == size);
     }
     pool.entry(size).or_default().push(buf);
@@ -156,13 +162,18 @@ fn staging_counts_concurrent_returns_of_the_same_size() {
     let large = STAGING_BUDGET / 2 + 1;
     keep_staging(&mut pool, large, ());
     keep_staging(&mut pool, large, ());
-    assert!(pool[&large].len() as u64 * large <= STAGING_BUDGET);
+    keep_staging(&mut pool, large, ());
+    assert_eq!(pool[&large].len(), STAGING_PER_SIZE, "two frames in flight each reuse one");
     keep_staging(&mut pool, STAGING_BUDGET + 1, ());
     assert!(pool.contains_key(&large), "an uncacheable buffer shouldn't evict reusable ones");
+    assert!(!pool.contains_key(&(STAGING_BUDGET + 1)));
+    let other = STAGING_BUDGET / 4;
+    keep_staging(&mut pool, other, ());
+    assert!(!pool.contains_key(&large), "another size evicts the over-budget pair");
     let small = STAGING_BUDGET / 2;
     keep_staging(&mut pool, small, ());
     keep_staging(&mut pool, small, ());
-    assert!(!pool.contains_key(&large));
+    assert!(!pool.contains_key(&other));
     assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
 }
 

@@ -168,9 +168,40 @@ impl FileExporter {
     }
 }
 
-/// The memory the system can hand out now, for an export's Auto CPU frames in flight (#1615).
+/// How long a free-memory reading is reused. Reading it starts a subprocess on some systems
+/// (PowerShell on Windows, `vm_stat` on macOS), and every multi-frame export job reads it for
+/// batch admission: a Render Queue of short items would pay that for each output module.
+const FREE_MEMORY_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A reading and when it was taken.
+type Reading = Option<(std::time::Instant, Option<u64>)>;
+
+/// The memory the system can hand out, for an export's batch admission and Auto CPU frames in
+/// flight (#1615): a reading at most [`FREE_MEMORY_TTL`] old, shared by every job (and one
+/// system query at a time).
 fn free_memory() -> Option<u64> {
-    effectcraft_engine::sysinfo::memory().map(|m| m.available)
+    let read = || effectcraft_engine::sysinfo::memory().map(|m| m.available);
+    // The browser has no clock in `std` and no system query to save.
+    if cfg!(target_arch = "wasm32") {
+        return read();
+    }
+    static LAST: std::sync::Mutex<Reading> = std::sync::Mutex::new(None);
+    cached_reading(&LAST, std::time::Instant::now(), FREE_MEMORY_TTL, read)
+}
+
+/// `slot`'s reading when it is younger than `ttl` at `now`, else a fresh `read` (kept in `slot`,
+/// even when the system gave none). The lock stays held while reading, so concurrent callers
+/// share one query.
+fn cached_reading(slot: &std::sync::Mutex<Reading>, now: std::time::Instant, ttl: std::time::Duration, read: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, value)) = *slot
+        && now.saturating_duration_since(at) < ttl
+    {
+        return value;
+    }
+    let value = read();
+    *slot = Some((now, value));
+    value
 }
 
 /// A new session with media, import, expressions, scripting and export enabled.

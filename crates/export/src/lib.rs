@@ -155,8 +155,9 @@ pub struct JobOptions<'a> {
     pub gpu_frames: Option<usize>,
     /// Available system RAM in bytes. Sampled at most once per job for batch admission, and
     /// read again when Auto settles its CPU frames in flight, after a GPU frame has
-    /// measured its memory. Unknown memory uses a conservative batch budget (admission) and
-    /// leaves CPU frames uncapped.
+    /// measured its memory. The reader may answer from a reading a few seconds old, so a job
+    /// need not start a system query. Unknown memory uses a conservative batch budget
+    /// (admission) and leaves CPU frames uncapped.
     pub free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// What each of the job's own two layer caches (one per compositor) may hold when it has no
     /// Render Queue run's caches (#3941): the session's budget for an export's caches. Both are
