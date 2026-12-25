@@ -958,3 +958,33 @@ fn dirty_spans_follow_nested_edits_through_shared_layers() {
     q.comp_mut(inner).unwrap().layers[0].out_point = cut;
     assert_eq!(q.dirty_spans(&p, id, &p.heard_layers(), false), Some(vec![(cut + offset - fd, end)]));
 }
+
+#[test]
+fn match_paths_count_only_matching_siblings_at_each_level() {
+    use crate::{PropGroup, Property};
+
+    let effects = PropGroup::new(1, "effects", "").with(PropGroup::new(2, "ec.blur", "")).with(PropGroup::new(3, "other", "")).with(
+        PropGroup::new(4, "ec.blur", "").with(Property::new(5, "amount", "", Value::Scalar(0.0))).with(Property::new(6, "amount", "", Value::Scalar(1.0))),
+    );
+    assert_eq!(effects.match_path_of(2).as_deref(), Some("ec.blur"));
+    assert_eq!(effects.match_path_of(4).as_deref(), Some("ec.blur#2"));
+    assert_eq!(effects.match_path_of(6).as_deref(), Some("ec.blur#2/amount#2"));
+    assert_eq!(effects.match_path_of(7), None);
+}
+
+#[test]
+fn property_visitors_follow_walk_order_and_stop_inside_a_group() {
+    let (project, cid) = project_with_layer();
+    let root = &project.comp(cid).unwrap().layers[0].props;
+    let mut expected = vec![];
+    root.walk("", &mut |_, p| expected.push(p.uid));
+    let mut visited = vec![];
+    root.visit_props(&mut |p| visited.push(p.uid));
+    assert_eq!(visited, expected);
+    visited.clear();
+    assert!(root.any_prop(&mut |p| {
+        visited.push(p.uid);
+        p.uid == expected[1]
+    }));
+    assert_eq!(visited, expected[..2]);
+}

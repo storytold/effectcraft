@@ -59,6 +59,7 @@ pub(crate) fn tag_nclx_limited(entry: &mut SampleEntry, c: Codes) {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Packet {
     pub(crate) data: Vec<u8>,
     pub(crate) key: bool,
@@ -388,10 +389,11 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         c => c,
     };
     let codes = output_codes(&job.project.settings, channels);
-    let mut gops = crate::gop::Gops::new(job, job.output.keyint(rate.as_f64()), w, h, st.total, || -> Result<Box<dyn VideoEncoder>> {
+    let total = st.total;
+    let mut gops = crate::gop::Gops::new(job, job.output.keyint(rate.as_f64()), w, h, total, || -> Result<Box<dyn VideoEncoder + '_>> {
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, total, job.job.options.stop)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
@@ -411,18 +413,16 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let batch_frames = async |ks: Vec<u64>| -> Vec<Pixels> {
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
-    let encode = |venc: &mut Box<dyn VideoEncoder>, px: &Pixels, index: u64| match px {
+    let encode = |venc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, index: u64| match px {
         Pixels::Rgba(rgba) => venc.encode(rgba, index),
         Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
     };
-
-    let total = st.total;
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     // Single-stream encoders overlap each batch with the next render.
     let first_end = batch.min(total);
     let rgba = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
-    let cq = |enc: &mut Box<dyn VideoEncoder>, px: &[u8], k| encode_gop_frame(enc.as_mut(), px, k);
+    let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &[u8], k| encode_gop_frame(enc.as_mut(), px, k);
     let (pending, mut ready) = if gops.parallel() {
         let packets = gops.batch(job, comp, 0..first_end, rgba, cq, |n| st.advance(n)).await?;
         (packets.into_iter().flatten().collect(), Vec::new())
