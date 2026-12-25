@@ -7,6 +7,7 @@
 //! it reports progress through [`JobShared`], and [`Session::poll_render`] copies item status /
 //! start time / render time back into the project.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -487,6 +488,28 @@ pub(crate) async fn run_items(
     run_work(work, shared, notify).await;
 }
 
+/// Positions belong to a single snapshot. As with a linear search, the first
+/// occurrence wins if a project contains duplicate queue IDs.
+fn queue_positions(queue: &[RenderQueueItem]) -> HashMap<u64, usize> {
+    let mut positions = HashMap::with_capacity(queue.len());
+    for (index, item) in queue.iter().enumerate() {
+        positions.entry(item.id).or_insert(index);
+    }
+    positions
+}
+
+#[test]
+fn queue_positions_follow_order_and_keep_the_first_duplicate() {
+    let mut queue = [8, 3, 8, 1].map(|id| RenderQueueItem::new(id, ItemId(1)));
+    for _ in 0..2 {
+        let positions = queue_positions(&queue);
+        for id in [1, 3, 8, 99] {
+            assert_eq!(positions.get(&id).copied(), queue.iter().position(|item| item.id == id));
+        }
+        queue.reverse();
+    }
+}
+
 async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
     let t0 = web_time::Instant::now();
     {
@@ -495,6 +518,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     }
     let caches = RunCaches::new(w.cache_budget);
     let _run_end = RunEnd(w.accel.as_deref());
+    let positions = queue_positions(&w.project.render_queue);
     for (k, modules) in w.items.iter().enumerate() {
         let Some((item, output)) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
@@ -527,7 +551,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         for (mi, (mitem, path)) in modules.iter().enumerate() {
             let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
-            let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
+            let index = positions.get(&mitem.id).map_or(0, |i| i + 1);
             if mi != 0 {
                 {
                     let mut s = lock(&shared.state);
@@ -893,22 +917,28 @@ impl Session {
             let any_solo = !rules.solo_off && comp.any_solo();
             let mut counted: Vec<bool> =
                 candidates.iter().map(|l| l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (rules.guides || !l.switches.guide)).collect();
-            loop {
-                let read: Vec<_> = candidates
-                    .iter()
-                    .zip(&counted)
-                    .filter(|(_, counted)| **counted)
-                    .flat_map(|(l, _)| l.track_matte.iter().map(|m| m.layer).chain(l.picked_layers()))
-                    .collect();
-                let mut changed = false;
-                for (layer, counted) in candidates.iter().zip(counted.iter_mut()) {
-                    if !*counted && read.contains(&layer.id) {
-                        *counted = true;
-                        changed = true;
-                    }
+            // A read includes every sampled layer with that ID, even in a damaged
+            // project with duplicate IDs. Remove the whole group on its first read.
+            let mut hidden: HashMap<_, Vec<usize>> = HashMap::new();
+            let mut pending = Vec::new();
+            for (i, layer) in candidates.iter().enumerate() {
+                if counted[i] {
+                    pending.push(*layer);
+                } else {
+                    hidden.entry(layer.id).or_default().push(i);
                 }
-                if !changed {
+            }
+            while let Some(layer) = pending.pop() {
+                if hidden.is_empty() {
                     break;
+                }
+                for id in layer.track_matte.iter().map(|m| m.layer).chain(layer.picked_layers()) {
+                    if let Some(indices) = hidden.remove(&id) {
+                        for i in indices {
+                            counted[i] = true;
+                            pending.push(candidates[i]);
+                        }
+                    }
                 }
             }
             for layer in candidates.into_iter().zip(counted).filter_map(|(layer, counted)| counted.then_some(layer)) {
@@ -1139,33 +1169,38 @@ impl Session {
                 self.last_render_item = Some(last);
             }
             self.edit_without_undo(|p| {
+                // The live queue may have moved since the worker started. Avoid
+                // rebuilding an index on every poll for just one or two updates.
+                let positions = (updates.len() >= 16).then(|| queue_positions(&p.render_queue));
                 for u in &updates {
+                    let (ItemUpdate::Started { id, .. } | ItemUpdate::Finished { id, .. }) = u;
+                    let item = match &positions {
+                        Some(map) => map.get(id).and_then(|&index| p.render_queue.get_mut(index)),
+                        None => p.render_queue.iter_mut().find(|i| i.id == *id),
+                    };
+                    let Some(i) = item else { continue };
                     match u {
-                        ItemUpdate::Started { id, unix } => {
-                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                                i.status = RenderStatus::Rendering;
-                                i.started = Some(*unix);
-                                i.render_time = None;
-                                i.last_timing = None;
-                            }
+                        ItemUpdate::Started { unix, .. } => {
+                            i.status = RenderStatus::Rendering;
+                            i.started = Some(*unix);
+                            i.render_time = None;
+                            i.last_timing = None;
                         }
                         ItemUpdate::Finished { id, status, seconds, output, timing } => {
-                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                                i.status = status.clone();
-                                // A rendered item is done: untick Render so the next Render does not take it again.
-                                if matches!(status, RenderStatus::Done) {
-                                    i.render = false;
-                                }
-                                i.render_time = Some(*seconds);
-                                if output.is_some() {
-                                    i.last_output = output.clone();
-                                }
-                                i.last_timing = timing.clone();
-                                if let (RenderStatus::Done, Some(o)) = (status, output)
-                                    && !i.post_render.is_none()
-                                {
-                                    post.push((*id, o.clone()));
-                                }
+                            i.status = status.clone();
+                            // A rendered item is done: untick Render so the next Render does not take it again.
+                            if matches!(status, RenderStatus::Done) {
+                                i.render = false;
+                            }
+                            i.render_time = Some(*seconds);
+                            if output.is_some() {
+                                i.last_output = output.clone();
+                            }
+                            i.last_timing = timing.clone();
+                            if let (RenderStatus::Done, Some(o)) = (status, output)
+                                && !i.post_render.is_none()
+                            {
+                                post.push((*id, o.clone()));
                             }
                         }
                     }

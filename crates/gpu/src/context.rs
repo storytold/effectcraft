@@ -1,5 +1,6 @@
 //! Device, pipelines, textures, uploads and readback.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -728,6 +729,37 @@ struct Uploads {
     clock: u64,
 }
 
+/// Keep ordinary insertions allocation-free. If two victims aren't enough,
+/// order the rest once, breaking ties as repeated min_by_key scans would.
+fn evict_uploads<T>(map: &mut HashMap<usize, T>, mut bytes: usize, budget: usize, mut age: impl FnMut(&T) -> u64, mut size: impl FnMut(&T) -> usize) -> usize {
+    let mut removed = 0;
+    while bytes > budget {
+        if removed == 2 {
+            let mut order = Vec::new();
+            if order.try_reserve_exact(map.len()).is_ok() {
+                order.extend(map.iter().enumerate().map(|(i, (&key, entry))| (age(entry), i, key)));
+                order.sort_unstable();
+                for (_, _, key) in order {
+                    if bytes <= budget {
+                        break;
+                    }
+                    if let Some(entry) = map.remove(&key) {
+                        bytes -= size(&entry);
+                    }
+                }
+                break;
+            }
+            // Allocation failed: continue scanning one victim at a time.
+        }
+        let Some((&key, _)) = map.iter().min_by_key(|(_, entry)| age(entry)) else { break };
+        if let Some(entry) = map.remove(&key) {
+            bytes -= size(&entry);
+        }
+        removed += 1;
+    }
+    bytes
+}
+
 /// The device and everything compiled for it.
 pub struct GpuContext {
     pub device: wgpu::Device,
@@ -849,6 +881,21 @@ pub(crate) fn init_resource<T>(device: &wgpu::Device, label: &str, create: impl 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn init_resource<T>(_device: &wgpu::Device, _label: &str, create: impl FnOnce() -> T) -> Result<T, String> {
     Ok(create())
+}
+
+/// Float storage bindings need at least 16 bytes. Larger tables on little-endian
+/// hosts already have the exact byte layout consumed by the queue.
+pub(crate) fn float_bytes(values: &[f32]) -> Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    if values.len() >= 4 {
+        return Cow::Borrowed(bytemuck::cast_slice(values));
+    }
+    let mut bytes = Vec::with_capacity(values.len().max(4) * 4);
+    for x in values {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    bytes.resize(bytes.len().max(16), 0);
+    Cow::Owned(bytes)
 }
 
 /// A buffer holding `contents` (padded to 4 bytes), written through the queue. Unlike
@@ -1960,12 +2007,8 @@ impl GpuContext {
                     budget >> 20
                 );
             }
-            while u.bytes > budget {
-                let Some(k) = u.map.iter().min_by_key(|(_, e)| e.last_use).map(|(k, _)| *k) else { break };
-                if let Some(e) = u.map.remove(&k) {
-                    u.bytes -= e.bytes;
-                }
-            }
+            let bytes = u.bytes;
+            u.bytes = evict_uploads(&mut u.map, bytes, budget, |e| e.last_use, |e| e.bytes);
         }
         Some(img)
     }
@@ -2338,20 +2381,26 @@ impl<'g> Enc<'g> {
 
     /// Read an image back to the CPU (submits and waits). `None` where readback is impossible.
     pub fn download(&mut self, img: &GpuImage) -> Option<Image> {
-        if self.resident_only {
+        self.download_rect(img, [0, 0, img.width, img.height])
+    }
+
+    /// Read only the requested RGBA float pixels, with the same residency and lifetime
+    /// checks as a full download.
+    pub fn download_rect(&mut self, img: &GpuImage, rect: [u32; 4]) -> Option<Image> {
+        let [x, y, width, height] = rect;
+        if self.resident_only || x.checked_add(width)? > img.width || y.checked_add(height)? > img.height {
             return None;
         }
         self.uses(img);
-        let layout = crate::readback::Layout::new(img.width, img.height, 16, self.g.device.limits().max_buffer_size)
-            .map_err(|e| log::error!("gpu image readback: {e}"))
-            .ok()?;
+        let layout =
+            crate::readback::Layout::new(width, height, 16, self.g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu image readback: {e}")).ok()?;
         // The mapped rows go straight into the image's pixels: one copy (#3335).
-        let data: Vec<[f32; 4]> = self.read_texture_with(&img.texture, [0, 0, img.width, img.height], 16, crate::readback::rows::<[f32; 4]>)?;
+        let data: Vec<[f32; 4]> = self.read_texture_with(&img.texture, rect, 16, crate::readback::rows::<[f32; 4]>)?;
         if data.len() != layout.len / 16 {
             log::error!("gpu image readback size mismatch");
             return None;
         }
-        Some(Image { width: img.width, height: img.height, data })
+        Some(Image { width, height, data })
     }
 
     pub fn without_downloads<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -2488,11 +2537,7 @@ impl<'g> Enc<'g> {
 
     /// A data buffer for kernels that read tables (curves).
     pub fn data(&self, v: &[f32]) -> wgpu::Buffer {
-        let mut bytes = Vec::with_capacity(v.len().max(4) * 4);
-        for x in v {
-            bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        self.bytes(bytes)
+        self.g.buffer_init(Some("data"), &float_bytes(v), wgpu::BufferUsages::STORAGE)
     }
 
     /// Copy an image into a storage buffer (RGBA f32 rows) for kernels that read a third image
@@ -2588,6 +2633,60 @@ fn map_for_read(
         crate::readback::finish_map(r, &callback_mapping, ticket, || b.unmap(), || on_mapped(&b, &callback_mapping));
     });
     mapping
+}
+
+#[cfg(test)]
+#[test]
+fn bulk_upload_eviction_matches_repeated_scans_including_ties() {
+    let entries: HashMap<_, _> = (0..128usize).map(|i| (i, ((i % 5) as u64, i % 13, i))).collect();
+    let total = entries.values().map(|e| e.1).sum::<usize>();
+    for budget in [0, 1, total / 3, total - 1, total] {
+        let mut expected = entries.clone();
+        let mut bytes = total;
+        let mut victims = vec![];
+        while bytes > budget {
+            let &key = expected.keys().min_by_key(|k| expected[*k].0).unwrap();
+            bytes -= expected.remove(&key).unwrap().1;
+            victims.push(key);
+        }
+        let mut actual = entries.clone();
+        let mut removed = vec![];
+        let mut visits = 0;
+        let remaining = evict_uploads(
+            &mut actual,
+            total,
+            budget,
+            |e| {
+                visits += 1;
+                e.0
+            },
+            |e| {
+                removed.push(e.2);
+                e.1
+            },
+        );
+        assert_eq!(remaining, bytes);
+        assert_eq!(removed, victims);
+        assert_eq!(actual, expected);
+        assert!(visits <= 3 * entries.len());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn float_storage_preserves_bits_and_only_pads_short_tables() {
+    let table = [-0.0f32, f32::from_bits(0x7fc01234), f32::NEG_INFINITY, 3.25, 1.0];
+    for len in 0..=table.len() {
+        let values = &table[..len];
+        let mut expected: Vec<_> = values.iter().copied().flat_map(f32::to_le_bytes).collect();
+        expected.resize(expected.len().max(16), 0);
+        let bytes = float_bytes(values);
+        assert_eq!(&*bytes, expected);
+        #[cfg(target_endian = "little")]
+        if len >= 4 {
+            assert_eq!(bytes.as_ptr(), values.as_ptr().cast());
+        }
+    }
 }
 
 #[cfg(test)]

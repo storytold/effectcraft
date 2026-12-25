@@ -296,8 +296,14 @@ fn sample_times(t0: f64, t1: f64, n: usize, keys: &[(f64, bool)]) -> Vec<f64> {
     ts
 }
 
+enum CurveUse {
+    Interactive,
+    Reference,
+}
+
 /// Build the curves for the visible time span.
-fn curves<'a>(app: &EffectcraftApp, comp: &'a Comp, ectx: &EvalCtx, tm: TMap, plot: Rect, speed: bool, pal: &GraphPalette) -> Vec<Curve<'a>> {
+fn curves<'a>(app: &EffectcraftApp, view: GraphView<'a>, plot: Rect, speed: bool, usage: CurveUse, pal: &GraphPalette) -> Vec<Curve<'a>> {
+    let GraphView { comp, ectx, tm } = view;
     let sel = KeySelection::new(&app.session.state.selected_keys);
     let n = ((plot.width() / 2.0) as usize).max(2);
     let mut out = vec![];
@@ -310,6 +316,11 @@ fn curves<'a>(app: &EffectcraftApp, comp: &'a Comp, ectx: &EvalCtx, tm: TMap, pl
         // holds its value up to the next one.
         let active: Vec<(f64, bool)> = pr.keys.iter().filter(|k| !k.muted).map(|k| (l.comp_time(k.time).seconds(), k.out_interp == Interp::Hold)).collect();
         let times = sample_times(tm.t(plot.min.x), tm.t(plot.max.x), n, &active);
+        // Reference graphs scale and draw only the sampled polylines.
+        let keyframes = match usage {
+            CurveUse::Interactive => pr.keys.as_slice(),
+            CurveUse::Reference => &[],
+        };
         for d in 0..dims {
             let color = if dims > 1 { pal.dims[d % pal.dims.len()] } else { pal.props[pi % pal.props.len()] };
             let mut pts = Vec::with_capacity(times.len());
@@ -319,21 +330,26 @@ fn curves<'a>(app: &EffectcraftApp, comp: &'a Comp, ectx: &EvalCtx, tm: TMap, pl
                 pts.push((ct, v));
             }
             let mut keys = vec![];
-            for (i, k) in pr.keys.iter().enumerate() {
+            for (i, k) in keyframes.iter().enumerate() {
                 let ks = sel.contains(&KeyRef { layer: lid, prop: uid, time: k.time });
                 let kt = l.comp_time(k.time).seconds();
                 let ed = if spatial { 0 } else { d };
                 let mut handles = vec![];
                 let mut side_speeds = vec![];
                 for out_side in [false, true] {
+                    // Speed keys average both sides. Value keys only need easing for visible
+                    // handles, and a linear spatial side would measure the whole path segment.
+                    let interp = if out_side { k.out_interp } else { k.in_interp };
+                    if !speed && (spatial || !ks || k.muted || interp != Interp::Bezier) {
+                        continue;
+                    }
                     let Some(e) = side_ease(&pr.keys, i, ed, pr.spatial, out_side) else { continue };
                     let j = if out_side { i + 1 } else { i - 1 };
                     let dur = (pr.keys[j].time.seconds() - k.time.seconds()).abs();
                     side_speeds.push(e.speed.abs());
                     let dt = e.influence * dur * if out_side { 1.0 } else { -1.0 };
-                    let (hv, show) = if speed { (e.speed.abs(), true) } else { (k.value.components().get(d).copied().unwrap_or(0.0) + e.speed * dt, !spatial) };
-                    let bezier = if out_side { k.out_interp == Interp::Bezier } else { k.in_interp == Interp::Bezier };
-                    if ks && !k.muted && show && (bezier || speed) {
+                    if ks && !k.muted {
+                        let hv = if speed { e.speed.abs() } else { k.value.components().get(d).copied().unwrap_or(0.0) + e.speed * dt };
                         handles.push(Handle { out: out_side, t: kt + dt, v: hv, speed: e.speed, dur });
                     }
                 }
@@ -472,8 +488,8 @@ pub(crate) struct GraphView<'a> {
 
 /// Show Reference Graph: the other graph type, faint, scaled to the plot.
 fn reference_graph(app: &EffectcraftApp, view: GraphView, plot: Rect, speed: bool, pc: &egui::Painter, pal: &GraphPalette) {
-    let GraphView { comp, ectx, tm } = view;
-    let other = curves(app, comp, ectx, tm, plot, !speed, pal);
+    let tm = view.tm;
+    let other = curves(app, view, plot, !speed, CurveUse::Reference, pal);
     let (mut rlo, mut rhi) = (f64::INFINITY, f64::NEG_INFINITY);
     for c in &other {
         for (_, v) in &c.pts {
@@ -659,7 +675,7 @@ fn fit_on_open(app: &mut EffectcraftApp, ctx: &egui::Context, cs: &[Curve], tm: 
 
 /// Draw the Graph Editor into `area` (the right side of the Timeline) and queue edits.
 pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, view: GraphView, area: Rect, actions: &mut Actions) {
-    let GraphView { comp, ectx, tm } = view;
+    let GraphView { comp, tm, .. } = view;
     let t = app.tokens;
     let pal = GraphPalette::new(&t);
     let ctx = ui.ctx().clone();
@@ -672,7 +688,7 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     p.rect_filled(area, 0.0, pal.bg);
     app.auto.add("timeline.graph", plot, &app.ui.timeline.graph_mode.clone());
     let speed = speed_graph(app, comp);
-    let cs = curves(app, comp, ectx, tm, plot, speed, &pal);
+    let cs = curves(app, view, plot, speed, CurveUse::Interactive, &pal);
     fit_on_open(app, &ctx, &cs, tm, plot, speed);
 
     // Vertical range: auto-zoom to the curves + handles, or the stored manual range.
@@ -1225,6 +1241,63 @@ mod tests {
     use super::{HOLD_EDGE, sample_times};
     use effectcraft_engine::keyframe::{Keyframe, Value, evaluate};
     use effectcraft_engine::time::Tick;
+
+    #[test]
+    fn interactive_handles_and_reference_polylines() {
+        use super::*;
+        use effectcraft_engine::project::{ItemId, LayerSource, build};
+        use effectcraft_engine::time::FrameRate;
+
+        let mut app = EffectcraftApp::new(Default::default());
+        let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(4.0));
+        let mut layer = build::layer(&mut Default::default(), &comp, "Layer", LayerSource::Null, (64, 64), None);
+        layer.stretch = -100.0;
+        layer.start_time = comp.duration;
+        let lid = layer.id;
+        let tr = layer.transform_mut().unwrap();
+        app.session.state.selected_props.push((lid, tr.get("scale").unwrap().uid));
+        for name in ["position", "opacity"] {
+            let prop = tr.get_mut(name).unwrap();
+            for i in 0..4 {
+                let time = Tick::from_seconds_f64(i as f64);
+                let value = if name == "position" { Value::Vec3([i as f64, 0.0, 0.0]) } else { Value::Scalar(i as f64) };
+                let mut k = Keyframe::new(time, value);
+                k.out_interp = if name == "opacity" && i == 0 { Interp::Hold } else { Interp::Bezier };
+                k.muted = i == 2;
+                if i != 0 {
+                    app.session.state.selected_keys.push(KeyRef { layer: lid, prop: prop.uid, time });
+                }
+                prop.keys.push(k);
+            }
+        }
+        comp.layers.push(layer);
+        app.ui.timeline.graph_show_selected = true;
+        let ctx = EvalCtx::new(&app.session.project, ItemId(1), &comp, Tick::ZERO);
+        let plot = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+        let tm = TMap { x0: 0.0, start: 0.0, pps: 25.0 };
+        let pal = GraphPalette::new(&app.tokens);
+        let view = GraphView { comp: &comp, ectx: &ctx, tm };
+        let values = curves(&app, view, plot, false, CurveUse::Interactive, &pal);
+        let mut handles = vec![];
+        for c in &values {
+            for k in &c.keys {
+                handles.extend(k.handles.iter().map(|h| (c.editable, k.time, h.out)));
+            }
+        }
+        assert_eq!(handles, [(true, Tick::from_seconds_f64(1.0), true)]);
+        let speeds = curves(&app, view, plot, true, CurveUse::Interactive, &pal);
+        assert!(speeds.iter().any(|c| !c.editable && c.keys[1].handles.len() == 2));
+
+        for (speed, full) in [(false, values), (true, speeds)] {
+            let reference = curves(&app, view, plot, speed, CurveUse::Reference, &pal);
+            assert_eq!(reference.len(), full.len());
+            for (r, c) in reference.iter().zip(full) {
+                assert!(r.keys.is_empty());
+                assert_eq!(r.color, c.color);
+                assert_eq!(r.pts, c.pts);
+            }
+        }
+    }
 
     /// The value-graph polyline of `keys` (layer time = comp time) sampled at `times`.
     fn polyline(keys: &[Keyframe], times: &[f64]) -> Vec<(f64, f64)> {
