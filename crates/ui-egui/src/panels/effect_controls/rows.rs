@@ -65,7 +65,7 @@ pub(crate) fn toggle_pick(app: &mut EffectcraftApp, kind: &str, layer: &Layer, p
             let keys = crate::panels::crypto_pick::remove_keys(egui::os::OperatingSystem::from_target_os());
             crate::i18n::tr_args("Click IDs in the Composition panel: Shift adds, {} removes, Esc ends", &[&keys])
         } else {
-            format!("Click in the Composition panel to sample {}", prop.name)
+            format!("Click in the Composition or Layer panel to sample {}", prop.name)
         };
     }
 }
@@ -397,7 +397,7 @@ fn value_color(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
     let er = Rect::from_center_size(pos2(sr.max.x + 14.0, cy), vec2(18.0, 18.0));
     let active = app.ui.fx_pick.as_ref().is_some_and(|k| k.prop == uid && k.kind == "color");
     if fw::eyedropper_button(ui, er, active, egui::Id::unique(("ec-eye", uid)), &t)
-        .on_hover_text(crate::i18n::tr("Eyedropper: click, then click in the Composition panel"))
+        .on_hover_text(crate::i18n::tr("Eyedropper: click, then click in the Composition or Layer panel"))
         .clicked()
     {
         toggle_pick(app, "color", layer, prop);

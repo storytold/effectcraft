@@ -69,7 +69,7 @@ pub fn color_popup(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, c: &mut [f32; 3])
             out.close = Some(false);
         }
     }
-    // A press outside closes the picker, unless it is the armed eyedropper's press on the viewer.
+    // A press outside closes the picker, unless it is the armed eyedropper's press on a viewer.
     let on_viewer = armed && eyedropper_point(ui.ctx()).is_some();
     // A press in the pass that first draws the picker must not close it: an Area's rect is only
     // at its requested position from its second pass on (the first pass reports it at the
@@ -162,7 +162,8 @@ fn armed_for(ctx: &egui::Context, popup: egui::Id) -> bool {
     armed_record(ctx).is_some_and(|a| a.popup == popup)
 }
 
-/// Some picker's eyedropper is armed: a press on the Composition viewer samples the frame for it.
+/// Some picker's eyedropper is armed: a press on the Composition viewer or the Layer panel samples
+/// its picture for it.
 pub fn eyedropper_armed(ctx: &egui::Context) -> bool {
     armed_record(ctx).is_some()
 }
@@ -208,10 +209,29 @@ fn viewer_key() -> egui::Id {
     egui::Id::unique("color-picker-viewer")
 }
 
-/// The Composition viewer's rect as it was drawn this pass: where an armed eyedropper samples.
+/// A viewer's rect as it was drawn this pass (the Composition viewer's, the Layer panel's): where
+/// an armed eyedropper samples.
 pub fn note_viewer(ctx: &egui::Context, rect: Rect) {
+    note_rect(ctx, viewer_key(), rect);
+}
+
+/// Adds `rect` to the ones noted under `key`, keeping this pass's and the last's: what reads them
+/// may be drawn before what notes them in a pass.
+fn note_rect(ctx: &egui::Context, key: egui::Id, rect: Rect) {
     let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.insert_temp(viewer_key(), (pass, rect)));
+    ctx.data_mut(|d| {
+        let mut rects = d.get_temp::<Vec<(u64, Rect)>>(key).unwrap_or_default();
+        rects.retain(|(p, _)| p.saturating_add(1) >= pass);
+        rects.push((pass, rect));
+        d.insert_temp(key, rects);
+    });
+}
+
+/// Whether `pos` is in a rect noted under `key` this pass or the last.
+fn in_noted_rect(ctx: &egui::Context, key: egui::Id, pos: egui::Pos2) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let rects: Option<Vec<(u64, Rect)>> = ctx.data(|d| d.get_temp(key));
+    rects.unwrap_or_default().iter().any(|(p, r)| p.saturating_add(1) >= pass && r.contains(pos))
 }
 
 fn overlay_key() -> egui::Id {
@@ -220,37 +240,26 @@ fn overlay_key() -> egui::Id {
 
 /// A popup or dialog drawn over the viewer: a press inside `rect` is not a sample.
 pub fn note_overlay(ctx: &egui::Context, rect: Rect) {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| {
-        // This pass's and the last's: the viewer may be drawn before an overlay in a pass.
-        let mut rects = d.get_temp::<Vec<(u64, Rect)>>(overlay_key()).unwrap_or_default();
-        rects.retain(|(p, _)| p.saturating_add(1) >= pass);
-        rects.push((pass, rect));
-        d.insert_temp(overlay_key(), rects);
-    });
+    note_rect(ctx, overlay_key(), rect);
 }
 
 /// Whether `pos` is over a popup or dialog drawn this pass or the last.
 fn overlaid(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    let pass = ctx.cumulative_pass_nr();
-    let rects: Option<Vec<(u64, Rect)>> = ctx.data(|d| d.get_temp(overlay_key()));
-    rects.unwrap_or_default().iter().any(|(p, r)| p.saturating_add(1) >= pass && r.contains(pos))
+    in_noted_rect(ctx, overlay_key(), pos)
 }
 
-/// Where an armed eyedropper samples: the pointer, if it is over the viewer and not over a popup or
+/// Where an armed eyedropper samples: the pointer, if it is over a viewer and not over a popup or
 /// dialog. The pointer is read rather than the viewer's responses, since a modal dialog over the
 /// viewer takes its clicks.
 pub fn eyedropper_point(ctx: &egui::Context) -> Option<egui::Pos2> {
     if armed_record(ctx).is_some_and(|armed| armed.dialog != current_dialog(ctx)) {
         return None;
     }
-    let viewer: Option<(u64, Rect)> = ctx.data(|d| d.get_temp(viewer_key()));
-    let viewer = viewer.filter(|(p, _)| p.saturating_add(1) >= ctx.cumulative_pass_nr())?.1;
     let pos = ctx.input(|i| i.pointer.interact_pos())?;
-    (viewer.contains(pos) && !overlaid(ctx, pos)).then_some(pos)
+    (in_noted_rect(ctx, viewer_key(), pos) && !overlaid(ctx, pos)).then_some(pos)
 }
 
-/// The press that samples for an armed eyedropper this frame, if there is one.
+/// The press that samples for an armed eyedropper this frame, in whichever viewer, if there is one.
 pub fn sample_press(ctx: &egui::Context) -> Option<egui::Pos2> {
     if ctx.input(|i| i.pointer.primary_pressed()) { eyedropper_point(ctx) } else { None }
 }
@@ -275,11 +284,11 @@ pub fn take_automation(ctx: &egui::Context) -> Option<Rect> {
 }
 
 /// The eyedropper of the hex row. A press arms it, or disarms it while armed; the next press on the
-/// Composition viewer then samples the colour under the pointer into this picker.
+/// Composition viewer or the Layer panel then samples the colour under the pointer into this picker.
 fn eyedropper(ui: &mut Ui, popup: egui::Id) {
     let armed = armed_for(ui.ctx(), popup);
     let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-    let resp = resp.on_hover_text(tr("Eyedropper: click, then click in the Composition panel"));
+    let resp = resp.on_hover_text(tr("Eyedropper: click, then click in the Composition or Layer panel"));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), "Eyedropper"));
     let fill = if armed {
         ui.visuals().selection.bg_fill
