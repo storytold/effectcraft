@@ -732,6 +732,22 @@ fn sample_extreme(img: &Image, brightest: bool) -> Option<[f32; 3]> {
 /// for the colour samples.
 fn sample_color(img: &Image, how: u32, clip: f64) -> ([f32; 3], f32) {
     let clip = clip.clamp(0.0, 0.49);
+    if how == 0 && clip == 0.0 {
+        // Plain Average is alpha-weighted. Keep the f32 product before summing in f64.
+        let mut wsum = [0.0f64; 4];
+        for &px in &img.data {
+            let (c, a) = unpremul(px);
+            if a <= 1e-3 {
+                continue;
+            }
+            for k in 0..3 {
+                wsum[k] += (c[k] * a) as f64;
+            }
+            wsum[3] += a as f64;
+        }
+        let c = if wsum[3] == 0.0 { [0.0; 3] } else { [0, 1, 2].map(|k| (wsum[k] / wsum[3]) as f32) };
+        return (c, 1.0);
+    }
     if clip == 0.0
         && matches!(how, 2 | 3)
         && let Some(c) = sample_extreme(img, how == 2)
@@ -742,7 +758,6 @@ fn sample_color(img: &Image, how: u32, clip: f64) -> ([f32; 3], f32) {
     let mut ch: [Vec<f32>; 3] = Default::default();
     let mut lum: Vec<(f32, [f32; 3])> = vec![];
     let mut alphas: Vec<f32> = Vec::with_capacity(img.data.len());
-    let mut wsum = [0.0f64; 4];
     for px in &img.data {
         let (c, a) = unpremul(*px);
         alphas.push(a);
@@ -753,10 +768,6 @@ fn sample_color(img: &Image, how: u32, clip: f64) -> ([f32; 3], f32) {
             ch[k].push(c[k]);
         }
         lum.push((luminance(c[0], c[1], c[2]), c));
-        for k in 0..3 {
-            wsum[k] += (c[k] * a) as f64;
-        }
-        wsum[3] += a as f64;
     }
     if alpha_mode {
         alphas.sort_by(f32::total_cmp);
@@ -785,8 +796,6 @@ fn sample_color(img: &Image, how: u32, clip: f64) -> ([f32; 3], f32) {
             v.sort_by(f32::total_cmp);
             quantile(v, if how == 4 { 1.0 - clip } else { clip })
         }),
-        // Plain Average is alpha-weighted.
-        0 if clip <= 0.0 => [0, 1, 2].map(|k| (wsum[k] / wsum[3]) as f32),
         _ => ch.each_mut().map(|v| trimmed_mean(v, clip)),
     };
     (c, 1.0)

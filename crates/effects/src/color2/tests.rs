@@ -323,6 +323,25 @@ fn run_host(id: &str, img: &Image, over: &[(&str, Value)], host: &ImgHost) -> Im
 }
 
 #[test]
+fn color_link_average_weights_visible_pixels_in_source_order() {
+    let mut img = Image::new(5, 1);
+    assert_eq!(sample_color(&img, 0, 0.0), ([0.0; 3], 1.0));
+    img.data.copy_from_slice(&[
+        [4.0, 2.0, 1.0, 0.001],
+        [1e9, -1.0, 0.5, 0.25],
+        [0.5, 2.0, -0.25, 0.5],
+        [-1e9, 1.0, 0.0, 0.25],
+        [f32::NAN, f32::INFINITY, 1.0, 0.0],
+    ]);
+    assert_eq!(sample_color(&img, 0, 0.0), ([0.5, 2.0, 0.25], 1.0));
+    img.data[4][3] = 1.0;
+    let (c, _) = sample_color(&img, 0, 0.0);
+    assert!(c[0].is_nan());
+    assert_eq!(c[1], f32::INFINITY);
+    assert_eq!(c[2], 0.625);
+}
+
+#[test]
 fn color_link_extremes_preserve_ties_and_ignore_transparent_pixels() {
     // Swapping the red and green luminance coefficients gives distinct colours with equal luma.
     let mut img = Image::new(4, 1);
