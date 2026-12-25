@@ -1445,6 +1445,96 @@ fn a_partially_failing_tracker_falls_back_to_the_classic_engine() {
     }
 }
 
+/// A long shot's tracking in a project file: the memory cache drops every tracked frame while Propagate still runs
+/// (what its limit does to all but the last frames of a long 1080p shot), and a reopened project still has the early
+/// and the late frames, each with both objects' own mattes. The reopened session has no footage to segment again.
+#[test]
+fn frames_dropped_during_propagate_reopen_with_both_objects_mattes() {
+    use effectcraft_segment::{ClipFrame, MaskModel, ModelInfo, ObjectTracker, Prompt, TrackRequest, TrackedFrame};
+    use std::sync::Arc;
+    const SMALL: f64 = 25.0;
+    /// Where each object is on frame `f`: its centre and radius.
+    fn object(o: usize, f: u32) -> ([f64; 2], f64) {
+        if o == 0 { (center(f), R) } else { ([260.0, 60.0 + 4.0 * f as f64], SMALL) }
+    }
+    fn disc(o: usize, f: u32, w: usize, h: usize) -> Vec<u8> {
+        let (c, r) = object(o, f);
+        (0..w * h).map(|i| (((i % w) as f64 + 0.5 - c[0]).hypot((i / w) as f64 + 0.5 - c[1]) <= r) as u8).collect()
+    }
+    fn iou(a: &[u8], b: &[u8]) -> f64 {
+        let both = a.iter().zip(b).filter(|(a, b)| **a != 0 && **b != 0).count();
+        let any = a.iter().zip(b).filter(|(a, b)| **a != 0 || **b != 0).count();
+        both as f64 / any as f64
+    }
+    struct Forgetful;
+    impl MaskModel for Forgetful {
+        fn info(&self) -> &'static ModelInfo {
+            &effectcraft_segment::SAM2_TINY
+        }
+        fn segment(&self, _: &[[f32; 3]], _: usize, _: usize, _: &Prompt) -> effectcraft_segment::Result<Vec<f32>> {
+            Err("no weights".into())
+        }
+        fn tracker(&self) -> Option<&dyn ObjectTracker> {
+            Some(self)
+        }
+    }
+    impl ObjectTracker for Forgetful {
+        fn track(
+            &self,
+            req: &TrackRequest,
+            frame: &mut dyn FnMut(i64) -> Option<Arc<ClipFrame>>,
+            _: &dyn Fn() -> bool,
+            out: &mut dyn FnMut(usize, i64, TrackedFrame),
+        ) -> effectcraft_segment::Result<()> {
+            for g in req.first..req.first + req.count as i64 {
+                let img = frame(g).ok_or("missing test frame")?;
+                for o in 0..req.objects.len() {
+                    let prob = disc(o, g as u32, img.w, img.h).into_iter().map(f32::from).collect();
+                    out(o, g, TrackedFrame { prob, w: img.w, h: img.h, confidence: 0.99, occluded: false });
+                }
+                effectcraft_effects::roto::purge();
+            }
+            Ok(())
+        }
+    }
+
+    let (mut s, clip, uid) = painted(center, "disk-dropped-during-propagate.mov");
+    s.execute_checked("roto.stroke", json!({"layer": clip.0, "object": 1, "points": [object(1, 0).0], "radius": 6})).unwrap();
+    effectcraft_effects::roto::set_model(Some(Arc::new(Forgetful)));
+    let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    assert_eq!(r.unwrap()["frames"], 21);
+    let dir = std::env::temp_dir().join(format!("ec-roto-dropped-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tracked.ecproj").to_string_lossy().to_string();
+    s.execute_checked("file.saveAs", json!({"path": path})).unwrap();
+    drop(s);
+    effectcraft_effects::roto::purge();
+
+    let mut s = Session::default();
+    s.execute_checked("file.open", json!({"path": path})).unwrap();
+    let st = s.execute("roto.status", json!({"layer": clip.0, "frame": 0})).unwrap();
+    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 21, "every tracked frame is in the file: {st}");
+    let comp = s.active_comp().unwrap();
+    let l = comp.layer(clip).unwrap();
+    let size = crate::roto::layer_size(&s.project, comp, l);
+    let (params, fps) = (crate::roto::params_static(l.props.find_group(uid).unwrap()), comp.frame_rate.as_f64());
+    let chain = effectcraft_effects::roto::Chain::new(&params, size, fps, 1.0);
+    for f in [0, 10, 20] {
+        let own = effectcraft_effects::roto::object_mattes(&params, size, fps, f);
+        assert_eq!(own.iter().map(|(o, _)| *o).collect::<Vec<_>>(), [0, 1], "frame {f}: both objects");
+        for (o, seg) in &own {
+            let j = iou(&seg.matte, &disc(*o as usize, f as u32, seg.w, seg.h));
+            assert!(j > 0.9, "frame {f}, object {o}: IoU {j}");
+        }
+        let shown = chain.ensure(f, &mut |_| None, &|| false).unwrap_or_else(|| panic!("frame {f} is read from the file"));
+        let together: Vec<u8> = disc(0, f as u32, shown.w, shown.h).iter().zip(disc(1, f as u32, shown.w, shown.h)).map(|(a, b)| a | b).collect();
+        let j = iou(&shown.matte, &together);
+        assert!(j > 0.9, "frame {f}, both objects together: IoU {j}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Without a tracking model the Roto Brush chain is exactly the classic engine: every frame
 /// equals a direct call of `segment_with` / `propagate_with` (no model), bit for bit.
 #[test]
