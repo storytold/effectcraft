@@ -233,6 +233,31 @@ fn layer_timing_with_in_and_out_deltas_in_one_call_moves_both_points_by_their_de
     assert_times(&s, ids[2], (0.0, 10.0 - 1.0 / 30.0, 10.0));
 }
 
+/// A point that had to stop short (at the other point, at the comp's end) or that fell between two
+/// frames is told to the caller, who asked for another time.
+#[test]
+fn layer_timing_answers_the_times_each_layer_has_now() {
+    let (mut s, ids) = session([(0.0, 10.0), (2.0, 8.0), (0.0, 9.0)]);
+    let frame = 1.0 / 30.0;
+    // The commands that move layers through `layer.timing` answer the same.
+    for (cmd, params, want) in [
+        ("layer.timing", json!({"layers": [ids[1], ids[0]], "out": 1.01}), vec![(ids[0], (0.0, 0.0, 1.0)), (ids[1], (0.0, 2.0, 2.0 + frame))]),
+        ("layer.timing", json!({"layers": [ids[2]], "outDelta": 5.0}), vec![(ids[2], (0.0, 0.0, 10.0))]),
+        ("layer.moveInToStart", json!({"layers": [ids[1]]}), vec![(ids[1], (-2.0, 0.0, frame))]),
+        ("layer.moveLater", json!({"layers": [ids[1]]}), vec![(ids[1], (frame - 2.0, frame, 2.0 * frame))]),
+    ] {
+        let r = s.execute(cmd, params).unwrap();
+        let told = r["layers"].as_array().unwrap_or_else(|| panic!("{cmd}: {r}"));
+        assert_eq!(told.iter().map(|l| l["layer"].as_u64()).collect::<Vec<_>>(), want.iter().map(|(id, _)| Some(*id)).collect::<Vec<_>>(), "{cmd}: {r}");
+        for (told, (id, want)) in told.iter().zip(want) {
+            assert_times(&s, id, want);
+            for (key, want) in [("start", want.0), ("in", want.1), ("out", want.2)] {
+                assert!(told[key].as_f64().is_some_and(|got| (got - want).abs() < 1e-9), "{cmd}, {key}: {r}");
+            }
+        }
+    }
+}
+
 #[test]
 fn masks_are_stepped_through_and_wrap() {
     let (mut s, ids) = session([(0.0, 10.0); 3]);
