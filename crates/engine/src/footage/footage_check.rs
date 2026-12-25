@@ -52,12 +52,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     // for a linked project, the folder of the file it led to when the project was opened or last
     // saved, as for its relative footage: a link pointed elsewhere since must not move the search
     // for moved footage into another project's folder
-    let document = s.path.as_deref().and_then(|path| match s.project_document.as_ref() {
-        Some((at, document)) if at == path => Some(document.clone()),
-        // no record for this path: where it leads now
-        _ => crate::doc_path::document_of(path).ok(),
-    });
-    let project_dir = document.as_deref().and_then(crate::commands::relink_moved::project_dir);
+    let project_dir = s.document().as_deref().and_then(crate::commands::relink_moved::project_dir);
     let n = jobs.len();
     s.spawn_task("footageCheck", format!("Checking footage ({n} items)"), wait, move |ctl| {
         let mut found: Vec<(super::availability::Source, Found)> = Vec::with_capacity(jobs.len());

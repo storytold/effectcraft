@@ -44,6 +44,7 @@ Commands (CLI, MCP, control channel):
 - `startup.windowGraphics`: Window Graphics (`auto` / `gl`), what the desktop window draws with from the next launch. `auto` lets the platform pick (DirectX 12, Vulkan or Metal); `gl` uses OpenGL, with CPU compositing, for graphics drivers that crash with the others. A launch leaves a `launch-pending` marker in the settings folder until its window has been drawing for a few seconds (or the app quits normally before that); a launch that stops earlier (a graphics driver crashing as the window opens or as its surface is re-created) leaves the marker behind, and the next launch switches to `gl` and says so (not on macOS, which has no OpenGL backend). `WGPU_BACKEND` overrides both.
 - `project.useTemplate`: New Project Loads Template
 - `project.templatePath`: Template Project
+- `project.defaultOcioConfig`: Default OCIO Config (empty by default). A `.ocio` file that new projects (File ▸ New ▸ New Project, and the untitled project at launch) get as Project Settings ▸ Color ▸ OCIO Config, with the OCIO color engine and the working space of the config's `scene_linear` role. Used in the desktop app only for now: the browser can't read configs. The path must be absolute (a new project has no folder to take a relative one from). A config that can't be read is kept on the new project, which uses the built-in ACES config until the file is back; a config whose `scene_linear` space isn't ACEScg or ACES2065-1 leaves new projects as they were, with a notice. A template (New Project Loads Template) keeps its own settings. The `OCIO` environment variable overrides every OCIO-managed project's config, see [Project OCIO config](architecture.md#project-ocio-config).
 - `project.compactProjectFiles`: Save Compact Project Files (default off). Off: File ▸ Save writes `.ecproj` files as indented JSON, one value per line, easy to read and diff in version control. On: compact JSON on one line, smaller and faster to save and open. Either opens the same; auto-saves, XML copies and template packages are not affected.
 - `autoSave.enabled`: Automatically Save Projects
 - `autoSave.intervalMinutes`: Save Every
@@ -369,7 +370,7 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   leads to, every link on the way, and the file it led to when the project was opened or last
   saved.
 - A project opened, imported or used as the New Project template through a symbolic link takes its
-  relative footage paths, and looks for footage moved with it, from the folder of the file the link
+  relative footage paths and OCIO config path, and looks for footage moved with it, from the folder of the file the link
   points to, not the link's folder, so a save through the link keeps them pointing at the same
   files.
 - The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
