@@ -47,7 +47,9 @@ fn selection_command_skips_locked_keys(command: &str, path: &str, values: [serde
     }
     let locked_selection = s.state.selected_keys.clone();
     let project = serde_json::to_value(&*s.project).unwrap();
-    let _ = s.execute_checked(command, params);
+    if let Err(e) = s.execute_checked(command, params) {
+        assert!(matches!(e, crate::EngineError::BadParams { .. }), "{e}");
+    }
     assert_eq!(serde_json::to_value(&*s.project).unwrap(), project);
     assert_eq!(s.state.selected_keys, locked_selection);
 }

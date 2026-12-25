@@ -14,7 +14,7 @@ fn session() -> Session {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 2})).unwrap();
     s.execute("layer.newSolid", json!({"color": "#ff8000", "width": 100, "height": 60})).unwrap();
-    s.execute("layer.newShape", json!({})).ok();
+    s.execute("layer.newShape", json!({})).unwrap();
     s
 }
 

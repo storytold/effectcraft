@@ -191,7 +191,7 @@ fn picks_on_a_precomp_of_a_3d_comp() {
     let l = s.execute("layer.newSolid", json!({"name": "Red, Ball", "width": 40, "height": 20})).unwrap()["layer"].clone();
     s.execute("layer.setSwitch", json!({"layers": [l], "switch": "threeD", "value": true})).unwrap();
     s.execute("layer.precompose", json!({"layers": [l], "name": "Inner"})).unwrap();
-    s.execute("layer.select", json!({"layers": [s.active_comp().unwrap().layers[0].id.0]})).ok();
+    s.execute("layer.select", json!({"layers": [s.active_comp().unwrap().layers[0].id.0]})).unwrap();
     s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
     let r = s.execute_checked("effect.pickCryptomatte", json!({"effect": 1, "x": 20, "y": 10})).unwrap();
     assert_eq!((r["name"].as_str(), r["selection"].as_str()), (Some("Red, Ball"), Some("\"Red, Ball\"")), "{r}");
@@ -361,7 +361,7 @@ fn pick_matches_the_render_on_precomps_with_and_without_preserve_resolution() {
         s.execute("layer.precompose", json!({"layers": [a, b], "name": "Inner"})).unwrap();
         let inner = *s.project.items.iter().find(|(_, i)| i.name == "Inner").unwrap().0;
         s.execute_checked("comp.settings", json!({"comp": inner.0, "preserveResolution": preserve})).unwrap();
-        s.execute("layer.select", json!({"layers": [s.active_comp().unwrap().layers[0].id.0]})).ok();
+        s.execute("layer.select", json!({"layers": [s.active_comp().unwrap().layers[0].id.0]})).unwrap();
         s.execute_checked("effect.apply", json!({"effect": "Gaussian Blur"})).unwrap();
         s.execute_checked("effect.toggle", json!({"effect": 1, "value": false})).unwrap();
         s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
