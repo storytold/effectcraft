@@ -234,3 +234,23 @@ fn project_link_is_unavailable_and_cannot_be_enabled() {
     let restored: effectcraft_project::render_queue::OutputModule = serde_json::from_value(legacy).unwrap();
     assert!(!restored.include_project_link);
 }
+
+#[test]
+fn webm_opus_rate_follows_the_resolved_format() {
+    let mut s = session();
+    for params in [json!({"format": "webm", "sampleRate": 44100}), json!({"output": "movie.webm", "sampleRate": 96000})] {
+        let err = s.execute("renderQueue.add", params).unwrap_err();
+        assert!(err.to_string().contains("48000"), "{err}");
+    }
+    assert!(s.project.render_queue.is_empty());
+    let a = s.execute("renderQueue.add", json!({"format": "wav", "sampleRate": 44100})).unwrap();
+    assert_eq!(a["output"]["audio_sample_rate"], 44100);
+    let b = s.execute("renderQueue.setOutput", json!({"item": a["item"], "path": "movie.webm"})).unwrap();
+    assert_eq!(b["output"]["audio_sample_rate"], 48000);
+    let log = s.project.render_queue[0].output.describe();
+    assert!(log.iter().any(|(_, line)| line.contains("48000 Hz") && line.contains("Opus")), "{log:?}");
+    let back = s.execute("renderQueue.setOutput", json!({"item": a["item"], "path": "sound.wav"})).unwrap();
+    assert_eq!(back["output"]["audio_sample_rate"], a["output"]["audio_sample_rate"]);
+    let c = s.execute("renderQueue.add", json!({"format": "webm", "webmCodec": "av1", "sampleRate": 48000})).unwrap();
+    assert_eq!(c["output"]["audio_sample_rate"], b["output"]["audio_sample_rate"]);
+}

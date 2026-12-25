@@ -18,7 +18,7 @@
 
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::project::render_queue::{
-    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, OpusApplication,
+    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, OPUS_RATE, OpusApplication,
     OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus, ResizeQuality,
     SwitchOverride, TimeSpan, WebmVideoCodec,
 };
@@ -341,10 +341,16 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
                 AudioOutput::On => "Audio Output: On",
                 AudioOutput::Off => "Audio Output: Off",
             };
-            v.push((mark(o.audio == a, label), json!({"audio": l})));
+            let label = match o.format {
+                OutputFormat::WebM if a != AudioOutput::Off => tr_args("{} (Opus, fixed {} Hz)", &[&tr(label), &OPUS_RATE]),
+                _ => tr(label).to_string(),
+            };
+            v.push((mark(o.audio == a, &label), json!({"audio": l})));
         }
-        for sr in [44_100u32, 48_000, 96_000] {
-            v.push((mark(o.audio_sample_rate == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
+        if o.format != OutputFormat::WebM {
+            for sr in [44_100u32, 48_000, 96_000] {
+                v.push((mark(o.audio_sample_rate == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
+            }
         }
         v.push((mark(o.audio_channels == 1, "Audio Channels: Mono"), json!({"audioChannels": "mono"})));
         v.push((mark(o.audio_channels != 1, "Audio Channels: Stereo"), json!({"audioChannels": "stereo"})));

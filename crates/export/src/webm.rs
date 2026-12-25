@@ -18,15 +18,13 @@ use std::io::{Seek, SeekFrom, Write};
 use craft_audio::opus::encoder as opus;
 use craft_audio::pcm_export;
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{AudioFormat, Channels};
+use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use web_time::Instant;
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
 use crate::pipeline::Stage;
 use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
-
-pub(crate) const OPUS_RATE: u32 = 48_000;
 
 // Element ids (with their length markers).
 pub(crate) const EBML: u32 = 0x1A45_DFA3;
