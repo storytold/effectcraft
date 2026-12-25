@@ -511,3 +511,13 @@ fn file_dialog_filters_name_their_extensions() {
     assert!(filter_any("Audio:*.mp3,All files:*.*") && filter_any("Any|*"));
     assert!(!filter_any("*.jsx") && !filter_any(""));
 }
+
+#[test]
+fn call_system_follows_the_file_access_pref() {
+    let mut s = session();
+    let o = run_code(&mut s, "system.callSystem('echo hi')", "t.jsx");
+    assert!(o.error.as_ref().is_some_and(|e| e.message.contains("Allow Scripts to Write Files")), "{:?}", o.error);
+    s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
+    let o = run_code(&mut s, "system.callSystem('echo hi').replace(/\\s+$/, '')", "t.jsx");
+    assert_eq!(o.result, json!("hi"), "{:?}", o.error);
+}

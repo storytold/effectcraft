@@ -423,6 +423,47 @@ fn binary_bytes(data: &str) -> Result<Vec<u8>, String> {
 
 /// `__file(op, path, data)`: text and one-byte-per-character BINARY reads/writes,
 /// byte-for-byte copy, plus file and folder operations.
+/// `__system(command)`: ExtendScript's `system.callSystem`. As in After Effects it runs only while
+/// Allow Scripts to Write Files and Access Network is on; the command runs in the system shell
+/// (`cmd /C` on Windows, `sh -c` elsewhere), without a window, and its standard output comes back.
+fn native_system(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let command = arg_string(args, 0, ctx)?;
+    with_active(|a| {
+        if a.session.prefs.scripting.allow_scripts_write_files {
+            Ok(())
+        } else {
+            Err(format!("system.callSystem: scripts can't run system commands unless {GATE} is on"))
+        }
+    })
+    .map_err(throw)?;
+    run_system(&command).map(|out| JsValue::from(js_string!(out))).map_err(throw)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_system(command: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").raw_arg(command);
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    let out = c.stdin(std::process::Stdio::null()).output().map_err(|e| format!("system.callSystem: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn run_system(_: &str) -> Result<String, String> {
+    Err("system.callSystem: there are no system commands in the web build".into())
+}
+
 fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = arg_string(args, 0, ctx)?;
     let path = arg_string(args, 1, ctx)?;
@@ -577,7 +618,7 @@ pub(crate) fn new_context() -> Result<Context, String> {
     let limits = ctx.runtime_limits_mut();
     limits.set_loop_iteration_limit(200_000_000);
     limits.set_recursion_limit(2000);
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 12] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 13] = [
         (js_string!("__exec"), 2, native_exec),
         (js_string!("__query"), 2, native_query),
         (js_string!("__print"), 1, native_print),
@@ -585,6 +626,7 @@ pub(crate) fn new_context() -> Result<Context, String> {
         (js_string!("__task"), 4, native_task),
         (js_string!("__file"), 3, native_file),
         (js_string!("__evalFile"), 2, native_eval_file),
+        (js_string!("__system"), 1, native_system),
         (js_string!("__sock"), 3, crate::socket::native_sock),
         (js_string!("__uiNewId"), 0, crate::ui::native_new_id),
         (js_string!("__uiModal"), 1, crate::ui::native_modal),
