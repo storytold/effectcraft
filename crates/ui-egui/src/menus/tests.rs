@@ -1481,3 +1481,63 @@ fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
     invoke(&mut app, &ctx, &id, params).unwrap();
     assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
 }
+
+/// #3586: a maximized frame shows its own front tab or open stacked panels, whichever panel it was maximized from, and
+/// hides every other frame and window.
+#[test]
+fn a_panel_counts_as_on_screen_exactly_when_the_workspace_draws_it() {
+    use crate::dock::{docked, hsplit, stack, tabs};
+    use PanelKind::{Align, Audio, Composition, EffectControls, Info, Paragraph, Project};
+    use craft_behavior::dock::{Action, SplitSize};
+    use std::collections::HashSet;
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(effectcraft_engine::Session::default()));
+    let tabbed = || tabs(&[Project, EffectControls], 1);
+    let stacked = || stack(&[(Info, true, None), (Audio, true, None), (Paragraph, false, None)]);
+    for (frame, maximized, on_screen) in [
+        (tabbed(), None, &[EffectControls, Composition, Align][..]),
+        (tabbed(), Some(Project), &[EffectControls]),
+        (stacked(), None, &[Info, Audio, Composition, Align]),
+        (stacked(), Some(Info), &[Info, Audio]),
+    ] {
+        let app = h.state_mut();
+        app.ui.start_screen = false;
+        app.ui.dock = docked(hsplit(SplitSize::Ratio(0.4), frame, tabs(&[Composition, Align], 0)));
+        app.apply_dock(Action::float(Align, crate::dock_command::rect_of([700.0, 300.0, 300.0, 200.0]))).unwrap();
+        app.ui.maximized = maximized;
+        h.run_steps(3);
+        let app = h.state();
+        let drawn: HashSet<PanelKind> = app.dock_rects.iter().map(|(p, _)| *p).collect();
+        assert_eq!(drawn, on_screen.iter().copied().collect(), "drawn with {maximized:?} maximized");
+        let shown: HashSet<PanelKind> = app.ui.dock.panels().into_iter().filter(|p| panel_shown(app, *p)).collect();
+        assert_eq!(shown, drawn, "on screen with {maximized:?} maximized");
+    }
+}
+
+/// #3586: Window ▸ `<panel>` closes the front tab of a frame that was maximized from another tab, and brings up a
+/// floating panel that the maximized frame hides.
+#[test]
+fn window_menu_choices_go_by_what_a_maximized_frame_shows() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let choose = |app: &mut EffectcraftApp, panel: &str| {
+        let (id, params) = menu_choice(app, "window.panel".into(), json!({"panel": panel}));
+        invoke(app, &ctx, &id, params).unwrap();
+        id
+    };
+    app.show_panel(PanelKind::Align);
+    app.apply_dock(craft_behavior::dock::Action::float(PanelKind::Align, crate::dock_command::rect_of([50.0, 60.0, 400.0, 200.0]))).unwrap();
+    app.show_panel(PanelKind::Project);
+    app.show_panel(PanelKind::EffectControls);
+    app.toggle_maximize(PanelKind::Project);
+    app.show_panel(PanelKind::EffectControls);
+    assert_eq!(app.ui.maximized, Some(PanelKind::Project), "Effect Controls is on screen in the maximized frame");
+    assert_eq!(choose(&mut app, "effectControls"), "window.closePanel");
+    assert!(!app.ui.dock.is_open(PanelKind::EffectControls));
+    assert_eq!(app.ui.maximized, Some(PanelKind::Project));
+    assert_eq!(choose(&mut app, "align"), "window.panel");
+    assert!(app.ui.maximized.is_none() && panel_shown(&app, PanelKind::Align), "the frame gave way to the floating panel");
+    assert_eq!(choose(&mut app, "align"), "window.closePanel");
+}

@@ -44,16 +44,12 @@ pub(crate) fn entry_shortcut(app: &EffectcraftApp, e: &MenuEntry) -> Option<Stri
     app.session.shortcuts().shortcut_of(&e.command, &e.params).map(str::to_string)
 }
 
-/// Whether panel `p` is on screen: the front tab of a floating window, or of a docked group
-/// (an open frame in a stack) that a maximized panel does not cover.
+/// Whether panel `p` is on screen: the front tab of a group, or an open frame in a stack. While a
+/// frame is maximized only its own panels are, whichever of them it was maximized from: it covers
+/// the other frames, and no window floats over it.
 pub(crate) fn panel_shown(app: &EffectcraftApp, p: PanelKind) -> bool {
-    if app.ui.dock.is_floating(p) {
-        return app.ui.dock.is_visible(p);
-    }
-    match app.ui.maximized.filter(|m| app.ui.dock.is_docked(*m)) {
-        Some(m) => m == p,
-        None => app.ui.dock.is_visible(p),
-    }
+    let dock = &app.ui.dock;
+    dock.is_visible(p) && app.ui.maximized.filter(|m| dock.is_docked(*m)).is_none_or(|m| dock.layout().place(&m) == dock.layout().place(&p))
 }
 
 /// Whether panel `p` is loaded in the workspace: docked in a group (front tab or not, covered by a
