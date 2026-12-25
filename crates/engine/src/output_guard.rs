@@ -1195,7 +1195,7 @@ mod tests {
         for id in 1..=256 {
             item.id = id;
             queue.push(item.clone());
-            outputs.push((item.clone(), "/shared.mp4".into()));
+            outputs.push(PlannedOutput { item: item.clone(), path: "/shared.mp4".into(), module: 0, segment: 0 });
         }
         queue.remove(1);
         queue.last_mut().unwrap().id = 1;
