@@ -1272,6 +1272,7 @@ pub struct OutputModule {
     pub quality: u8,
     /// H.264 target bitrate (and WebM's when `webm_bitrate`; HEVC / AV1 with [`RateControlMode::Bitrate`]).
     pub bitrate_kbps: u32,
+    pub h264_preset: H264Preset,
     /// WebM: rate control by `bitrate_kbps` instead of `quality`.
     pub webm_bitrate: bool,
     /// Movies: frames between key frames (0 = automatic, two seconds).
@@ -1302,6 +1303,15 @@ pub struct OutputModule {
     pub include_project_link: bool,
 }
 
+/// Software H.264 compression effort. Speed also avoids frame reordering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum H264Preset {
+    Speed,
+    #[default]
+    Balanced,
+    Quality,
+}
+
 impl Default for OutputModule {
     fn default() -> Self {
         OutputModule {
@@ -1312,6 +1322,7 @@ impl Default for OutputModule {
             output: DEFAULT_TEMPLATE.into(),
             quality: 90,
             bitrate_kbps: 10_000,
+            h264_preset: H264Preset::Balanced,
             webm_bitrate: false,
             keyframe_interval: 0,
             prores_profile: ProResProfile::Hq,
@@ -1371,7 +1382,12 @@ impl OutputModule {
             v.insert(3, ("Color", format!("{:?}", self.alpha_mode)));
         }
         match self.format {
-            OutputFormat::H264 => v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps))),
+            OutputFormat::H264 => {
+                v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps)));
+                if self.h264_preset != H264Preset::Balanced {
+                    v.push(("Encoder Preset", format!("{:?}", self.h264_preset)));
+                }
+            }
             OutputFormat::ProRes => v.push(("Codec", self.prores_profile.label().into())),
             OutputFormat::ExrSequence => {
                 v.push(("Compression", self.exr_compression_label()));
