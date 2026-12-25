@@ -865,6 +865,32 @@ fn the_active_comps_frames_render_before_an_inactive_comps() {
     assert_eq!(order, [(2, 2), (1, 1), (1, 3), (1, 4)], "the active comp first, then prefetch before idle caching");
 }
 
+/// #5141: remote renderers take every frame from one queue. The frames that passive viewers wait for
+/// render before the active comp's idle caching, also when two of them show one comp. A frame that
+/// no viewer waits for any more is prefetch like any other.
+#[test]
+fn the_frames_passive_viewers_wait_for_render_before_idle_caching() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    let src = idle_source();
+    f.focus_comp(Some(ItemId(2)));
+    for frame in [1, 2] {
+        f.request_background(&src, FrameKey { comp: 2, ..key(1, frame, 0) }, ItemId(2), Tick::ZERO, RenderOpts::default());
+    }
+    for frame in 3..=6 {
+        f.request(&src, key(1, frame, 0), ItemId(1), Tick::ZERO, RenderOpts::default());
+    }
+    for waits in [[3, 4], [5, 6]] {
+        f.set_passive_waits(waits.map(|frame| key(1, frame, 0)).to_vec());
+    }
+    let mut q = f.queue.lock().unwrap();
+    let mut order = vec![];
+    while let Some(i) = q.best() {
+        order.push(q.jobs.swap_remove(i).key.frame);
+    }
+    assert_eq!(order, [5, 6, 1, 2, 3, 4], "the frames viewers wait for, idle caching, then the prefetch nobody waits for");
+}
+
 /// #4185: once the viewer asks for a queued or running background frame, it is no longer
 /// background work, so playback does not call it off.
 #[test]
