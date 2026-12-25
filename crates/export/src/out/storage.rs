@@ -788,12 +788,19 @@ impl Written {
     #[cfg(unix)]
     pub(crate) fn reserve_log(&mut self, path: &str, policy: impl Into<Policy>) -> bool {
         let dir = parent(Path::new(path));
-        !self.refused_folder && fs::create_dir_all(dir).is_ok() && self.reserve_folder(dir, policy.into()).is_ok()
+        let mut policy = policy.into();
+        // A new log is staged and published without replacing anything, so it can share the
+        // folder. Only updating a log that exists (or one we cannot tell about) in place needs
+        // the folder to itself.
+        if policy == Policy::Strict && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            policy = Policy::Shared;
+        }
+        !self.refused_folder && fs::create_dir_all(dir).is_ok() && self.reserve_folder(dir, policy).is_ok()
     }
 
     /// A job holds a shared lock on each output folder from its first claim there until the
     /// job ends. A strict job takes the exclusive lock instead as soon as it replaces an
-    /// existing file there, or reserves its render log there.
+    /// existing file there, or updates an existing render log there.
     /// Cleanup and rollback can only check file identity and bytes, which
     /// cannot tell this job's output from a later export's in-place write of
     /// the same file. So a cooperating export must not replace files there
@@ -2085,12 +2092,29 @@ mod tests {
         let mut other = Written::default();
         assert!(owner.reserve_log(path, true));
         assert!(folder.is_dir(), "the log can precede the first output");
+        // Once the log exists, updating it in place needs the folder to itself.
+        fs::write(&log, b"previous log").unwrap();
+        assert!(owner.reserve_log(path, true));
         assert!(busy(other.frame(folder.join("shot.mov").to_str().unwrap(), true, b"x")));
         assert!(owner.reserve_log(path, true));
         assert!(!other.reserve_log(path, true));
         drop(owner);
         assert!(!other.reserve_log(path, true));
         assert!(Written::default().reserve_log(path, true));
+    }
+
+    #[test]
+    fn a_new_render_log_shares_its_folder_but_an_existing_one_is_updated_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first_RenderLog.txt"), dir.path().join("second_RenderLog.txt"));
+        let (mut one, mut two) = (Written::default(), Written::default());
+        one.stream(dir.path().join("first").to_str().unwrap(), true).unwrap();
+        // A job writing new files there does not cost the other job its new log.
+        assert!(two.reserve_log(second.to_str().unwrap(), true));
+        assert!(one.reserve_log(first.to_str().unwrap(), true));
+        // Updating a log that exists in place would need the folder to itself.
+        fs::write(&first, b"previous log").unwrap();
+        assert!(!one.reserve_log(first.to_str().unwrap(), true));
     }
 
     // A strict job reached through a symlink to its own folder must reuse

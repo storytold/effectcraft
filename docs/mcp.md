@@ -152,10 +152,11 @@ fails and the exporter removes the partial files for that output module.
 On Unix, exports open each output directory for reading and share it with other
 exports as long as they only create new files, so renders and Save Current Preview
 with different file names can run side by side. An export that replaces an existing
-file, or writes a render log, requests an exclusive lock on that directory instead.
-If another export holds the directory, it fails with "another export is writing to"
-and leaves the file as it was, so wait for the other export to finish. A render log
-that cannot get the lock is skipped. An image sequence rendered with **Skip Existing
+file, or updates an existing render log in place, requests an exclusive lock on that
+directory instead. If another export holds the directory, a replacement fails with
+"another export is writing to" and leaves the file as it was, so wait for the other
+export to finish. An existing render log that cannot get the lock is skipped with a
+warning; a new log needs no exclusive lock. An image sequence rendered with **Skip Existing
 Files** only creates files, so several machines can render one sequence into one
 folder. On filesystems without directory locking, the exporter still checks
 individual files and locks replacements.

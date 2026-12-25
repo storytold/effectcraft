@@ -1186,6 +1186,7 @@ impl<'a> Cx<'a> {
         // A diagnostic log is independent of the render, even on failure.
         #[cfg(unix)]
         if self.sink.is_none() && !self.written().reserve_log(&path, self.write_policy()) {
+            log::warn!(target: "effectcraft_export", "Skipped render log {path}: its folder is in use by another export or cannot be reserved");
             return Ok(None);
         }
         if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
