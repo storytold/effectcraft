@@ -545,6 +545,6 @@ fn paste_before_existing_keys_preserves_metadata_and_converted_selection_order()
         assert_eq!(s.state.selected_keys, selection);
         assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().props.find(prop).unwrap().keys, expected.into_values().collect::<Vec<_>>());
         assert!(s.undo());
-        assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().props.find(prop).unwrap().keys, [original.clone()]);
+        assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().props.find(prop).unwrap().keys, std::slice::from_ref(&original));
     }
 }
