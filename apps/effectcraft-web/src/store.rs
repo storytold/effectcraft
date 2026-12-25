@@ -455,13 +455,13 @@ impl Mirror {
         self.entries.get(key)
     }
 
+    fn under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a String, &'a Entry)> {
+        self.entries.range(prefix.to_string()..).take_while(move |(k, _)| k.starts_with(prefix))
+    }
+
     /// Entries under `prefix`: (key, size, modified, persisted).
     pub fn list(&self, prefix: &str) -> Vec<(String, usize, f64, bool)> {
-        self.entries
-            .range(prefix.to_string()..)
-            .take_while(|(k, _)| k.starts_with(prefix))
-            .map(|(k, e)| (k.clone(), e.data.len(), e.modified, e.persist))
-            .collect()
+        self.under(prefix).map(|(k, e)| (k.clone(), e.data.len(), e.modified, e.persist)).collect()
     }
 
     /// Exclude this flush's failures until retry, preserving first-change order.
@@ -1062,11 +1062,11 @@ impl FileOps for WebFiles {
         let dir = path_str(dir);
         let dir = dir.trim_end_matches('/');
         self.0
-            .files()
-            .into_iter()
-            .filter_map(|(p, _, m, _)| {
-                let (parent, name) = p.rsplit_once('/')?;
-                (parent == dir).then(|| (name.to_string(), std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(m.max(0.0) / 1000.0)))
+            .lock()
+            .under(&format!("{FILES}{dir}/"))
+            .filter_map(|(key, entry)| {
+                let (parent, name) = key_path(key)?.rsplit_once('/')?;
+                (parent == dir).then(|| (name.to_string(), std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(entry.modified.max(0.0) / 1000.0)))
             })
             .collect()
     }
@@ -1186,6 +1186,26 @@ mod tests {
                 assert_eq!(p.key, failed[i]);
                 assert_eq!(p.data.is_some(), i % 2 != 0);
             }
+        }
+    }
+
+    #[test]
+    fn template_and_autosave_ranges_match_direct_file_children() {
+        let s = store();
+        for (i, k) in ["files", "filesA/foo", "files/", "files/A/", "files/A/a", "files/A/子/b", "files/Aa/x", "files//A/y", "files/A//c"].iter().enumerate() {
+            s.lock().put(k, Arc::from([]), i as f64, i % 2 == 0);
+        }
+        for raw in ["/", "", "A", "/A", "/A//", r"\A\子", "//A", "/missing"] {
+            let dir = path_str(Path::new(raw));
+            let expected: Vec<_> = s
+                .files()
+                .into_iter()
+                .filter_map(|(path, _, m, _)| {
+                    let (parent, name) = path.rsplit_once('/')?;
+                    (parent == dir.trim_end_matches('/')).then(|| (name.to_owned(), std::time::UNIX_EPOCH + std::time::Duration::from_millis(m as u64)))
+                })
+                .collect();
+            assert_eq!(WebFiles(s.clone()).list(Path::new(raw)), expected, "{raw}");
         }
     }
 
