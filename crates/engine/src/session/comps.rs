@@ -27,6 +27,21 @@ fn parent_layers(project: &crate::Project) -> HashMap<ItemId, Vec<(ItemId, &Laye
     parents
 }
 
+fn retain_selection(
+    c: &Comp,
+    layers: &mut Vec<LayerId>,
+    props: &mut Vec<(LayerId, crate::Uid)>,
+    keys: &mut Vec<crate::KeyRef>,
+    vertices: &mut Vec<crate::VertexRef>,
+) {
+    let position = crate::doc_state::layer_positions(c, layers.len() + props.len() + keys.len() + vertices.len());
+    let layer = |id| position(id).map(|i| &c.layers[i]);
+    layers.retain(|id| position(*id).is_some());
+    props.retain(|(id, uid)| layer(*id).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
+    keys.retain(|k| layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
+    vertices.retain(|v| position(v.layer).is_some());
+}
+
 impl Session {
     /// Keep selections valid after the project was replaced by another state (undo, redo, a
     /// history jump, a rollback): the same layer id can name a different document, so the
@@ -104,11 +119,7 @@ impl Session {
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
         self.state.comp_selections.retain(|cid, sel| {
             let Some(c) = p.comp(*cid) else { return false };
-            let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
-            sel.layers.retain(|l| ids.contains(l));
-            sel.props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
-            sel.keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
-            sel.vertices.retain(|v| ids.contains(&v.layer));
+            retain_selection(c, &mut sel.layers, &mut sel.props, &mut sel.keys, &mut sel.vertices);
             !sel.is_empty()
         });
         if self.state.active_comp.is_some_and(|c| p.comp(c).is_none()) {
@@ -121,11 +132,8 @@ impl Session {
             }
         }
         if let Some(c) = self.state.active_comp.and_then(|cid| p.comp(cid)) {
-            let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
-            self.state.selected_layers.retain(|l| ids.contains(l));
-            self.state.selected_props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
-            self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
-            self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
+            let st = &mut self.state;
+            retain_selection(c, &mut st.selected_layers, &mut st.selected_props, &mut st.selected_keys, &mut st.selected_vertices);
         }
         if let Some((l, t)) = self.state.current_track
             && self.active_comp().and_then(|c| c.layer(l)).and_then(|l| l.tracker(t)).is_none()
