@@ -144,7 +144,7 @@ pub(crate) fn reid(layer: &mut Layer, next: &mut u64) {
     *next += 1;
 }
 
-/// `edit.duplicate`: copies the targets in place. Without `layers` the targets are, in order:
+/// `edit.duplicate`: copies the targets in place. Without `layers` or `layer` the targets are, in order:
 /// during a text edit the edited layer (the edit is committed first, as `text.endEdit` does),
 /// else the selected effects, shape items or text animators, else the selected layers. Layer
 /// copies are selected and their ids returned; the other paths return their delegated result.
@@ -153,7 +153,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     // Effects selected → duplicate them (Edit ▸ Duplicate in Effect Controls). An open text edit
     // comes first, as it does for Clear: opening the editor keeps the property selection, but
     // while typing, Duplicate means the edited layer, not an effect or item selected before.
-    if p.get("layers").is_none() && !editing {
+    let explicit_layers = p.get("layers").is_some() || p.get("layer").is_some_and(|v| !v.is_null());
+    if !explicit_layers && !editing {
         let fx = super::effect::selected_effects(s);
         if !fx.is_empty() {
             let mut out = vec![];
@@ -1189,7 +1190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate",
             ["Edit"],
             Some("Cmd+D"),
-            "{layers?, merge?} (without layers: during a text edit the edited layer, else the selected effects, shape items or text animators, else the selected layers)",
+            "{layers?, layer?, merge?} (without a layer target: during a text edit the edited layer, else the selected effects, shape items or text animators, else the selected layers)",
             layers_or_text_edit,
             duplicate
         ),
