@@ -173,7 +173,7 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
         if let RowKind::Prop { uid } = r.kind
             && !tl.expr_closed.contains(&uid)
         {
-            wanted.entry(r.layer).or_default().insert(uid);
+            wanted.entry(r.layer.0).or_default().insert(uid);
         }
     }
     let mut layers = comp.layers.iter();
@@ -190,7 +190,7 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
             }
             let prop = cur.and_then(|l| {
                 // Avoid indexing a layer for a few revealed properties.
-                let Some(want) = wanted.get(&r.layer).filter(|w| w.len() >= 32) else {
+                let Some(want) = wanted.get(&r.layer.0).filter(|w| w.len() >= 32) else {
                     return l.props.find(uid);
                 };
                 let props = index.get_or_insert_with(|| {
