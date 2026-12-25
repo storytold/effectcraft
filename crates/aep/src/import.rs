@@ -29,6 +29,7 @@ pub(crate) mod build;
 mod camera;
 mod color_lut;
 mod effects;
+mod legacy;
 mod lumetri;
 mod markers;
 mod masks;
