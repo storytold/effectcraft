@@ -4830,3 +4830,11 @@ fn preview_pool_threads_have_room_for_a_deep_frame() {
     let sum = pool.install(|| recurse(std::hint::black_box(768)));
     assert!(sum > 0, "the deep frame finished");
 }
+
+#[test]
+fn a_preview_canvas_past_the_budget_is_refused_at_full_but_not_at_a_lower_resolution() {
+    assert!(super::preview_canvas_too_large(30000, 30000, 1.0, false));
+    assert!(!super::preview_canvas_too_large(30000, 30000, 0.25, false));
+    assert!(!super::preview_canvas_too_large(30000, 30000, 1.0, true), "a region of interest renders a part");
+    assert!(!super::preview_canvas_too_large(1920, 1080, 1.0, false));
+}
