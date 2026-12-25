@@ -29,7 +29,8 @@
 //! parameter kinds. External effect helpers (`effectcraft-helper-host`) are built on it.
 //!
 //! The WebAssembly ABI is versioned separately ([`WASM_API_VERSION`]): ABI 1 is `ec_render`;
-//! ABI 2 adds `ec_render2`, which receives the layer's previous and next frames.
+//! ABI 2 adds `ec_render2`, which receives the layer's previous and next frames, and the
+//! optional `ec.param_at` import for reading this effect's own parameter at another layer time.
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -42,8 +43,9 @@ use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, Params, RenderFn};
 /// The plug-in API version this build implements (manifests with API 1 or 2 are accepted).
 pub const PLUGIN_API_VERSION: u32 = 2;
 /// The newest WebAssembly ABI this build implements (a module's `ec_api_version`). ABI 1 is
-/// `ec_render`; ABI 2 adds `ec_render2` and the layer's neighbouring frames. This is separate
-/// from the plug-in API version: a module's manifest `api` stays 1 or 2.
+/// `ec_render`; ABI 2 adds `ec_render2`, the layer's neighbouring frames, and the optional
+/// `ec.param_at` import. This is separate from the plug-in API version: a module's manifest
+/// `api` stays 1 or 2.
 pub const WASM_API_VERSION: u32 = 2;
 /// The oldest WebAssembly ABI this build still loads.
 pub const MIN_WASM_API_VERSION: u32 = 1;
@@ -184,6 +186,10 @@ pub struct PluginManifest {
     pub author: String,
     #[serde(default)]
     pub description: String,
+    /// WebAssembly ABI 2 host imports the module uses. Only `param_at` is allowed; the
+    /// module must import exactly what it declares here.
+    #[serde(default)]
+    pub imports: Vec<String>,
     #[serde(default)]
     pub params: Vec<PluginParam>,
 }
@@ -192,7 +198,7 @@ impl PluginManifest {
     /// Check the manifest against this API version.
     pub fn validate(&self) -> Result<(), String> {
         // API 2 effects from large third-party suites can declare far more parameters.
-        let max_params: usize = if self.api >= 2 { 4096 } else { 256 };
+        let max_params: usize = if self.api >= 2 { 1024 } else { 256 };
         // Opaque plug-in data can be large (some effects keep look-up tables of a few MB).
         const MAX_TEXT: usize = 64 << 20;
         if !(1..=PLUGIN_API_VERSION).contains(&self.api) {
@@ -207,6 +213,18 @@ impl PluginManifest {
         }
         if self.params.len() > max_params {
             return Err(format!("plug-in `{}` has {} parameters (at most {max_params})", self.id, self.params.len()));
+        }
+        let mut seen_imports = std::collections::HashSet::new();
+        for name in &self.imports {
+            if name != "param_at" {
+                return Err(format!(
+                    "plug-in `{}`: unknown import `{name}` (only `param_at` is allowed)",
+                    self.id
+                ));
+            }
+            if !seen_imports.insert(name.as_str()) {
+                return Err(format!("plug-in `{}`: duplicate import `{name}`", self.id));
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for p in &self.params {
@@ -305,10 +323,6 @@ pub trait PluginHost {
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage>;
     /// All flattened parameter values (and texts) at another layer time.
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)>;
-    /// Stored keyframe times of a declared parameter, in ascending layer-time seconds.
-    fn param_key_times(&self, _id: &str) -> Vec<f64> {
-        Vec::new()
-    }
     /// Composition frame rate (30 when unknown).
     fn frame_rate(&self) -> f64;
     /// Layer time of the current render, seconds.
@@ -318,6 +332,12 @@ pub trait PluginHost {
     /// state between frames pool their native instances by it. 0 when unknown.
     fn instance_key(&self) -> u64 {
         0
+    }
+    /// This effect's own parameter `id` at another **layer time**, or `None`. Native effects have
+    /// the same call on [`EffectHost`](crate::EffectHost); it lets a plug-in integrate a keyframed
+    /// Speed so a speed ramp plays on instead of jumping to `time × speed`.
+    fn param_at(&self, _id: &str, _layer_time: f64) -> Option<f64> {
+        None
     }
     /// The layer's source time range in **layer time** seconds as (first, end): the first source
     /// frame starts at `first` and the source ends at `end` (see [`crate::EffectEnv::layer_span`]).
@@ -696,8 +716,9 @@ impl PluginHost for RenderHost<'_, '_> {
         Some((flatten_params(self.manifest, &p, self.offset, self.scale, self.ctx.layer_size), flatten_texts(self.manifest, &p)))
     }
 
-    fn param_key_times(&self, id: &str) -> Vec<f64> {
-        self.ctx.env.host.map_or_else(Vec::new, |host| host.param_key_times(id))
+    fn param_at(&self, id: &str, layer_time: f64) -> Option<f64> {
+        let host = self.ctx.env.host?;
+        host.param_at(self.ctx.env.effect_index, id, layer_time).map(|v| v.as_f64())
     }
 
     fn frame_rate(&self) -> f64 {
