@@ -896,7 +896,7 @@ fn mask_motion_blur(layer: &Layer, blur: bool) -> bool {
     })
 }
 
-pub(super) fn has_expression(g: &PropGroup) -> bool {
+pub(crate) fn has_expression(g: &PropGroup) -> bool {
     g.children.iter().any(|c| match c {
         Node::Prop(p) => p.has_expression(),
         Node::Group(sub) => has_expression(sub),

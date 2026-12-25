@@ -34,6 +34,28 @@ fn frontend_events(s: &mut Session) -> Vec<(String, Value)> {
 }
 
 #[test]
+fn large_selection_keeps_order_and_uses_the_first_matching_lock() {
+    let mut s = comp_640x360();
+    let locked = LayerId(solid(&mut s, "#ff0000"));
+    let a = LayerId(solid(&mut s, "#00ff00"));
+    let b = LayerId(solid(&mut s, "#0000ff"));
+    let cid = s.active_comp_id().unwrap();
+    let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    let duplicate = c.layer(locked).unwrap().clone();
+    c.layer_mut(locked).unwrap().switches.locked = true;
+    for _ in 0..32 {
+        c.layers.push(duplicate.clone());
+    }
+    let missing = LayerId(u64::MAX);
+    let fallback = [a, missing, locked, b, a].repeat(32);
+    let (_, ids) = crate::cmd::layers_or(&s, &json!({}), &fallback).unwrap();
+    assert_eq!(ids, [a, locked, b, a].repeat(32));
+    assert_eq!(crate::cmd::unlocked(&s, cid, ids, "test").unwrap(), [a, b, a].repeat(32));
+    assert!(crate::cmd::unlocked(&s, cid, vec![locked; 32], "test").is_err());
+    assert!(crate::cmd::layers_or(&s, &json!({"layers": [missing.0]}), &fallback).is_err());
+}
+
+#[test]
 fn layer_quality_rejects_an_unknown_value() {
     let mut s = comp_640x360();
     solid(&mut s, "#ff0000");
@@ -790,6 +812,27 @@ fn layer_markers_lock_and_delete() {
 }
 
 #[test]
+fn show_and_unlock_all_share_unchanged_layers_with_undo() {
+    let mut s = comp_640x360();
+    let unchanged = LayerId(solid(&mut s, "#ff0000"));
+    let changed = solid(&mut s, "#00ff00");
+    s.execute("layer.setSwitch", json!({"layers": [changed], "switch": "video", "value": false})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [changed], "switch": "locked", "value": true})).unwrap();
+    let before = s.active_comp_arc().unwrap();
+    for command in ["layer.showAllVideo", "layer.unlockAll"] {
+        s.execute(command, json!({})).unwrap();
+        assert!(std::ptr::eq(before.layer(unchanged).unwrap(), s.active_comp().unwrap().layer(unchanged).unwrap()));
+        s.execute(command, json!({})).unwrap();
+    }
+    assert!(layer(&s, changed).switches.video);
+    assert!(!layer(&s, changed).switches.locked);
+    assert!(s.undo());
+    assert!(layer(&s, changed).switches.locked);
+    assert!(s.undo());
+    assert!(!layer(&s, changed).switches.video);
+}
+
+#[test]
 fn track_matte_menu() {
     let mut s = comp_640x360();
     let below = solid(&mut s, "#ff0000");
@@ -798,6 +841,8 @@ fn track_matte_menu() {
     s.execute("layer.trackMatte", json!({"op": "luma"})).unwrap();
     let m = layer(&s, below).track_matte.unwrap();
     assert_eq!((m.layer.0, m.kind), (top, MatteKind::Luma));
+    assert!(!layer(&s, top).switches.video);
+    s.execute("layer.showAllVideo", json!({})).unwrap();
     assert!(!layer(&s, top).switches.video);
     s.execute("layer.trackMatte", json!({"op": "none"})).unwrap();
     assert!(layer(&s, below).track_matte.is_none());

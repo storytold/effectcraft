@@ -298,12 +298,24 @@ impl MixEnv<'_> {
         }
         let reversed = plays_backwards(l);
         let pre_s: f64 = fx.iter().map(|(id, _, p)| audio_fx::preroll(id, p)).sum::<f64>().clamp(0.0, MAX_PREROLL_SECONDS);
-        let pre = (pre_s * self.rate as f64).ceil() as usize;
+        let mut pre = (pre_s * self.rate as f64).ceil() as usize;
+        // Before the in point layer_raw supplies silence. Only trim it for a lone
+        // compressor: an earlier effect could generate sound or depend on its start time.
+        if let [("ec.audio.compressor", _, params)] = fx.as_slice()
+            && audio_fx::compressor_idle_on_silence(params)
+        {
+            let available = i0.saturating_sub(units_ceil(l.in_point, self.rate)).max(0);
+            pre = pre.min(usize::try_from(available).unwrap_or(usize::MAX));
+        }
         let b0 = i0 - pre as i64;
         let mut buf = self.layer_raw(l, b0, n + pre, reversed);
         let start = fx_clock(l, sample_tick(b0, self.rate));
-        for (id, g, p) in &fx {
-            if audio_fx::per_sample(id) && animated(g) {
+        for (index, (id, g, p)) in fx.iter().enumerate() {
+            // Only the last effect can discard history output. Earlier stages feed it downstream.
+            if index + 1 == fx.len() && *id == "ec.audio.compressor" {
+                let (history, output) = buf.split_at_mut(pre * 2);
+                audio_fx::compressor(p, history, output, self.rate);
+            } else if audio_fx::per_sample(id) && animated(g) {
                 self.process_stepped(l, id, g, &mut buf, b0);
             } else {
                 audio_fx::process(id, p, &mut buf, self.rate, start);
