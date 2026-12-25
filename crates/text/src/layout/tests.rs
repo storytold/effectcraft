@@ -232,6 +232,20 @@ fn bidi_reorders_rtl_runs() {
 }
 
 #[test]
+fn a_selected_letter_beside_right_to_left_text_is_highlighted_alone() {
+    let width = |text: &str| layout(text, &st(40.0), &ParagraphStyle::default()).lines[0].width;
+    let (hebrew, latin) = ("\u{5d0}\u{5d1}", "H");
+    let text = format!("{hebrew}{latin}");
+    for rtl in [false, true] {
+        let l = layout(&text, &st(40.0), &ParagraphStyle { rtl: Some(rtl), ..Default::default() });
+        let [x0, _, x1, _] = l.selection_rects(hebrew.len(), text.len())[0];
+        // The paragraph's direction decides which of the two stands on the left.
+        let left = l.lines[0].x + if rtl { 0.0 } else { width(hebrew) };
+        assert!((x0 - left).abs() < 0.01 && (x1 - x0 - width(latin)).abs() < 0.01, "right-to-left paragraph {rtl}: {x0}..{x1}, not from {left}");
+    }
+}
+
+#[test]
 fn all_caps_baseline_shift_and_underline() {
     let s = st(50.0);
     let up = measure("HELLO", &s);
