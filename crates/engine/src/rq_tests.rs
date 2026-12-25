@@ -425,3 +425,78 @@ fn output_history_survives_a_later_failure_and_an_interrupted_save() {
     s.execute("renderQueue.duplicate", json!({"index":1})).unwrap();
     assert!(s.project.render_queue[1].last_outputs.is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_paused_export_resumes_in_place_or_stops_without_starting_another_module() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    struct Gate {
+        entered: mpsc::Sender<()>,
+        advance: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Exporter for Gate {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            if job.path.ends_with(".gif") {
+                self.entered.send(()).unwrap();
+                self.advance.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+                if !progress(1, 2) {
+                    return Err(CANCELLED.into());
+                }
+            }
+            Ok(ExportResult { path: job.path.to_string(), frames: 2, ..Default::default() })
+        }
+    }
+
+    for stop in [false, true] {
+        let (entered, ready) = mpsc::channel();
+        let (advance, gate) = mpsc::channel();
+        let mut s = demo();
+        s.exporter = Some(Arc::new(Gate { entered, advance: Mutex::new(gate) }));
+        s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("pause/first.mp4")})).unwrap();
+        s.execute("render.addOutputModule", json!({"format":"gif", "output":crate::tests::stubs::tmp_out("pause/second.gif")})).unwrap();
+        s.execute("render.addOutputModule", json!({"format":"h264", "output":crate::tests::stubs::tmp_out("pause/third.mp4")})).unwrap();
+        let start = s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+        let shared = s.render_job.as_ref().unwrap().shared.clone();
+        shared.retain_reply_items(start["items"].as_array().unwrap().clone());
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(s.execute("renderQueue.preflight", json!({})).is_err());
+        s.execute("renderQueue.pause", json!({})).unwrap();
+        assert_eq!(s.execute("renderQueue.progress", json!({})).unwrap()["stage"], "Pausing");
+        advance.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let p = s.execute("renderQueue.progress", json!({})).unwrap();
+            if p["stage"] == "Paused" {
+                assert_eq!(p["module"], 2);
+                assert_eq!(p["segment"], 1);
+                assert_eq!(p["framesDone"], 1);
+                assert!(p["remaining"].is_null());
+                break;
+            }
+            assert!(p["rendering"] == true && Instant::now() < deadline, "{p}");
+            std::thread::yield_now();
+        }
+        let live = s.execute("renderQueue.list", json!({})).unwrap();
+        let outputs = &live["items"][0]["last_outputs"];
+        assert_eq!(outputs[0]["state"], "Done");
+        assert_eq!(outputs[1]["state"], "Paused");
+        assert_eq!(outputs[1]["frames_done"], 1);
+        assert_eq!(outputs[2]["state"], "NotRun");
+        s.execute(if stop { "renderQueue.stop" } else { "renderQueue.resume" }, json!({})).unwrap();
+        while s.is_rendering() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let list = s.execute("renderQueue.list", json!({})).unwrap();
+        let outputs = &list["items"][0]["last_outputs"];
+        assert_eq!(outputs, &shared.completed_items().unwrap()[0]["last_outputs"]);
+        assert_eq!(outputs[0]["state"], "Done");
+        assert_eq!(outputs[1]["state"], if stop { "UserStopped" } else { "Done" });
+        assert_eq!(outputs[2]["state"], if stop { "NotRun" } else { "Done" });
+        assert!(!s.is_enabled("renderQueue.resume"));
+    }
+}

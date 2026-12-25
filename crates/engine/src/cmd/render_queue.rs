@@ -938,6 +938,16 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"rendering": s.is_rendering(), "items": items}))
 }
 
+fn pause_enabled(s: &Session, pause: bool) -> std::result::Result<(), String> {
+    s.render_job.as_ref().ok_or("not rendering")?.can_pause(pause)
+}
+
+fn request_pause(s: &Session, pause: bool) -> Result<Value> {
+    let job = s.render_job.as_ref().ok_or_else(|| EngineError::Other("not rendering".into()))?;
+    job.request_pause(pause).map_err(EngineError::Other)?;
+    Ok(json!({"pauseRequested":pause}))
+}
+
 fn stop(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"stopped": s.stop_render()}))
 }
@@ -961,8 +971,24 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 fn progress(s: &mut Session, _: &Value) -> Result<Value> {
     poll_render_query(s);
     if let Some(p) = s.render_progress().filter(|p| !p.finished) {
+        let stage = if s.render_job.as_ref().is_some_and(|job| job.shared.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+            "Stopping"
+        } else if p.paused {
+            "Paused"
+        } else if p.pause_requested {
+            "Pausing"
+        } else if p.total > 0 && p.done >= p.total {
+            "FramesComplete"
+        } else if p.total == 0 {
+            "Starting"
+        } else {
+            "Rendering"
+        };
         return Ok(json!({
             "rendering": true,
+            "stage": stage,
+            "module": p.module,
+            "segment": p.segment,
             "item": p.current,
             "compName": p.comp_name,
             "output": p.output,
@@ -1386,6 +1412,8 @@ pub fn specs() -> Vec<CommandSpec> {
             has_queued,
             render
         ),
+        cmd!("renderQueue.pause", "Pause Rendering", [], None, "{}", |s| pause_enabled(s, true), |s, _| request_pause(s, true)),
+        cmd!("renderQueue.resume", "Resume Rendering", [], None, "{}", |s| pause_enabled(s, false), |s, _| request_pause(s, false)),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),
         query!("renderQueue.preflight", "Check Render Queue", "{allowMissing?: bool (default false)}", preflight),
         query!("renderQueue.list", "Render Queue Items", "{}", list),

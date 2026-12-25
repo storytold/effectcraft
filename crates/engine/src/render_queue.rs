@@ -179,6 +179,16 @@ pub struct JobState {
     pub comp_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// One-based position in this item's plan.
+    #[serde(default)]
+    pub module: Option<usize>,
+    #[serde(default)]
+    pub segment: Option<usize>,
+    /// A request is acknowledged only at a worker checkpoint.
+    #[serde(default)]
+    pub pause_requested: bool,
+    #[serde(default)]
+    pub paused: bool,
     /// Frames in successful outputs and segments before the current one, within this item.
     /// Only the in-process CLI needs this offset. Keep the control protocol unchanged.
     #[serde(skip)]
@@ -189,7 +199,7 @@ pub struct JobState {
     /// Seconds since the job started / since the current item started.
     pub elapsed: f64,
     pub item_elapsed: f64,
-    /// Seconds since the current output module started.
+    /// Active seconds in this output segment, excluding time paused.
     #[serde(default)]
     pub output_elapsed: f64,
     /// Estimated seconds left for the current output module.
@@ -251,6 +261,7 @@ impl ItemUpdate {
 pub struct JobShared {
     pub cancel: AtomicBool,
     pub state: Mutex<JobState>,
+    wake: std::sync::Condvar,
     pub updates: Mutex<Vec<ItemUpdate>>,
     /// A waiting control request retains its own items across requeue/removal/project edits.
     reply: Mutex<Option<RenderReply>>,
@@ -280,6 +291,34 @@ fn interrupted(status: &RenderStatus) -> Option<OutputState> {
 }
 
 impl JobShared {
+    /// Wake a paused worker as well as signalling the exporter.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        lock(&self.state).pause_requested = false;
+        self.wake.notify_all();
+    }
+
+    // Called between modules and at progress callbacks. The worker owns the
+    // open encoder throughout. Never hold the updates lock while waiting.
+    fn checkpoint(&self, mut state: std::sync::MutexGuard<'_, JobState>, outcome: &mut OutputOutcome, report: &impl Fn(OutputOutcome)) -> f64 {
+        if !state.pause_requested || self.cancel.load(Ordering::Relaxed) {
+            return 0.0;
+        }
+        let start = web_time::Instant::now();
+        state.paused = true;
+        state.remaining = None;
+        outcome.state = OutputState::Paused;
+        outcome.seconds = state.output_elapsed;
+        report(outcome.clone());
+        state = self.wake.wait_while(state, |s| s.pause_requested && !self.cancel.load(Ordering::Relaxed)).unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.paused = false;
+        if !self.cancel.load(Ordering::Relaxed) {
+            outcome.state = OutputState::Rendering;
+            report(outcome.clone());
+        }
+        start.elapsed().as_secs_f64()
+    }
+
     /// Retain the requesting command's items before the UI can edit or replace the queue.
     pub fn retain_reply_items(&self, items: Vec<Value>) {
         // The reply is a fixed snapshot. Index once across polls, keeping the
@@ -397,12 +436,47 @@ impl RenderJob {
         lock(&self.shared.state).finished
     }
     pub fn cancel(&self) {
-        self.shared.cancel.store(true, Ordering::Relaxed);
+        self.shared.cancel();
+    }
+
+    fn pause_control(&self, pause: bool) -> Result<std::sync::MutexGuard<'_, JobState>, String> {
+        if self.thread.is_none() {
+            return Err("Pause and resume require a native background render".into());
+        }
+        let state = lock(&self.shared.state);
+        if state.finished || self.shared.cancel.load(Ordering::Relaxed) {
+            return Err("The render is stopping or finished".into());
+        }
+        if state.pause_requested == pause {
+            return Err(if pause { "Pause already requested" } else { "No pause requested" }.into());
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn can_pause(&self, pause: bool) -> Result<(), String> {
+        self.pause_control(pause).map(drop)
+    }
+
+    pub(crate) fn request_pause(&self, pause: bool) -> Result<(), String> {
+        self.pause_control(pause)?.pause_requested = pause;
+        if !pause {
+            self.shared.wake.notify_all();
+        }
+        Ok(())
     }
     /// Block until the worker thread ends.
     pub fn wait(&mut self) {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+impl Drop for RenderJob {
+    fn drop(&mut self) {
+        // No session remains to resume a detached paused worker.
+        if self.thread.is_some() && lock(&self.shared.state).pause_requested {
+            self.cancel();
         }
     }
 }
@@ -572,27 +646,13 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let caches = RunCaches::new(w.cache_budget);
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
-        let Some(PlannedOutput { item, path: output, .. }) = modules.first() else { continue };
+        let Some(PlannedOutput { item, .. }) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
             lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
             continue;
         }
         let t1 = web_time::Instant::now();
         lock(&shared.updates).push(ItemUpdate::Started { id: item.id, unix: unix_now() });
-        {
-            let mut s = lock(&shared.state);
-            s.current = Some(item.id);
-            s.comp_name = w.project.item(item.comp).map(|i| i.name.clone());
-            s.output = Some(output.clone());
-            s.completed_output_frames = 0;
-            s.done = 0;
-            s.total = 0;
-            s.items_done = k;
-            s.elapsed = t0.elapsed().as_secs_f64();
-            s.item_elapsed = 0.0;
-            s.output_elapsed = 0.0;
-            s.remaining = None;
-        }
         // Every output module encodes the same frames (Composition ▸ Add Output Module); the
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
@@ -611,8 +671,13 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
             let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
-            if mi != 0 {
+            let mut paused = {
                 let mut s = lock(&shared.state);
+                s.current = Some(item.id);
+                s.comp_name = Some(name.clone());
+                s.items_done = k;
+                s.module = Some(*module);
+                s.segment = Some(*segment);
                 s.output = Some(path.clone());
                 s.completed_output_frames = completed_output_frames;
                 s.done = 0;
@@ -621,6 +686,13 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 s.item_elapsed = t1.elapsed().as_secs_f64();
                 s.output_elapsed = 0.0;
                 s.remaining = None;
+                shared.checkpoint(s, &mut outcome, &report)
+            };
+            if shared.cancel.load(Ordering::Relaxed) {
+                outcome.state = OutputState::NotRun;
+                report(outcome);
+                r = Err(CANCELLED.into());
+                break;
             }
             // Send the active segment even if the exporter never calls progress.
             notify(shared);
@@ -654,8 +726,9 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                         s.total = total;
                         s.elapsed = t0.elapsed().as_secs_f64();
                         s.item_elapsed = t1.elapsed().as_secs_f64();
-                        s.output_elapsed = output_start.elapsed().as_secs_f64();
+                        s.output_elapsed = (output_start.elapsed().as_secs_f64() - paused).max(0.0);
                         s.remaining = (done > 0 && total > 0).then(|| s.output_elapsed / done as f64 * total.saturating_sub(done) as f64);
+                        paused += shared.checkpoint(s, &mut outcome, &report);
                     }
                     notify(shared);
                     !shared.cancel.load(Ordering::Relaxed)
@@ -705,6 +778,9 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let mut s = lock(&shared.state);
     s.items_done = w.items.len();
     s.current = None;
+    s.module = None;
+    s.segment = None;
+    s.pause_requested = false;
     s.comp_name = None;
     s.output = None;
     s.elapsed = t0.elapsed().as_secs_f64();
@@ -1339,7 +1415,7 @@ impl Session {
                 self.events.push(Event::Frontend { command: "renderQueue.notify".into(), params: serde_json::json!({"message": msg, "error": failed > 0}) });
             }
             self.events.push(Event::Toast { message: msg, error: failed > 0 });
-            completed = Some(job.shared);
+            completed = Some(job.shared.clone());
         }
         for (id, path) in post {
             if let Err(e) = self.post_render_action(id, &path) {
