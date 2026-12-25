@@ -755,6 +755,28 @@ fn comp_settings_anchor_start_timecode_renderer() {
     assert_eq!(c.renderer, crate::project::Renderer::Advanced3D);
 }
 
+/// A resized composition keeps its place in the layers that show it (measured in After Effects):
+/// Anchor Point keys, mask paths and effect points scale with it, Position and feather don't.
+#[test]
+fn a_resized_comp_scales_the_layers_that_show_it() {
+    let mut s = Session::default();
+    let inner = s.execute("comp.new", json!({"name": "Inner", "width": 600, "height": 400})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Outer", "width": 960, "height": 540})).unwrap();
+    let l = s.execute("layer.addItem", json!({"item": inner})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("mask.new", json!({"layer": l, "vertices": [[100, 50], [400, 50], [400, 300]], "closed": true})).unwrap();
+    s.execute("prop.addKey", json!({"layer": l, "path": "transform/anchor", "time": 0.0, "value": [10, 20]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": l, "path": "transform/anchor", "time": 1.0, "value": [500, 300]})).unwrap();
+    let props = |s: &Session| s.active_comp().unwrap().layer(crate::project::LayerId(l)).unwrap().props.clone();
+    let before = props(&s);
+    s.execute("comp.settings", json!({"comp": inner, "width": 300, "height": 200})).unwrap();
+    let after = props(&s);
+    let anchor = after.prop("transform/anchor").unwrap();
+    assert_eq!(anchor.keys.iter().map(|k| k.value.components()[..2].to_vec()).collect::<Vec<_>>(), [[5.0, 10.0], [250.0, 150.0]]);
+    let mask = after.prop("masks/#1/path").unwrap();
+    assert!(matches!(&mask.value, crate::project::Value::Path(p) if p.vertices == [[50.0, 25.0], [200.0, 25.0], [200.0, 150.0]]), "{:?}", mask.value);
+    assert_eq!(after.prop("transform/position"), before.prop("transform/position"));
+}
+
 /// `advanced3D` is a value of `renderer`, not a key: comp.new / comp.settings don't advertise it
 /// in their schemas and reject it as unknown instead of ignoring it (#177).
 #[test]
