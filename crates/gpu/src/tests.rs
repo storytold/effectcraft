@@ -52,6 +52,7 @@ mod fx_tone;
 mod fx_transition;
 mod fx_vr;
 mod fx_warp;
+mod image_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod init;
 mod inpaint;
@@ -492,14 +493,18 @@ pub(crate) fn tolerance(depth: BitDepth) -> f32 {
 
 /// Render on the CPU and the GPU; `Some(diff)` (None without an adapter).
 pub(crate) fn compare_at(s: &Scene, opts: RenderOpts, t: Tick) -> Option<Diff> {
-    let g = gpu()?;
+    Some(compare_on(gpu()?, s, opts, t))
+}
+
+/// The frame rendered by `g` against the CPU's.
+pub(crate) fn compare_on(g: &Gpu, s: &Scene, opts: RenderOpts, t: Tick) -> Diff {
     let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts }).comp_frame_cpu(s.cid, t);
     let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts });
     r.accel = Some(g);
     let img = g.render(&r, s.cid, t).expect("the GPU renders the frame");
     let mut d = diff(&cpu, &img, tolerance(s.p.settings.bit_depth));
     d.quantized = s.p.settings.bit_depth != BitDepth::Bpc32;
-    Some(d)
+    d
 }
 
 pub(crate) fn opts() -> RenderOpts {
