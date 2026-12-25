@@ -704,13 +704,21 @@ impl Session {
         let ext = p.extension().map(|s| s.to_string_lossy().to_string());
         let rate = item.settings.rate(comp);
         let f0 = item.settings.first_frame(comp);
+        let (span_start, span_end) = item.settings.span(comp);
         let mut out = vec![];
         let mut i = 0;
         let mut k = 1;
         while i < frames {
             let n = per.min(frames - i);
             let mut m = item.clone();
-            let (start, end) = (rate.tick_of(f0 + i as i64), rate.tick_of(f0 + (i + n) as i64));
+            // Only interior cuts snap to output frames. Preserve the audio endpoints and
+            // sample fields on the original film grid even across a partial cadence.
+            let start = if i == 0 { span_start } else { rate.tick_of(f0 + i as i64) };
+            let end = if i + n == frames { span_end } else { rate.tick_of(f0 + (i + n) as i64) };
+            if item.settings.pulldown != effectcraft_project::render_queue::Pulldown::Off {
+                let (origin, offset) = item.settings.pulldown_origin.unwrap_or((span_start, 0));
+                m.settings.pulldown_origin = Some((origin, offset.saturating_add(i)));
+            }
             m.settings.time_span = effectcraft_project::render_queue::TimeSpan::Custom { start, end };
             let seg = if fmt.is_sequence() {
                 let base = stem.trim_end_matches(['#', '[', ']', '_']).to_string();

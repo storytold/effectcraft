@@ -943,3 +943,30 @@ fn replace_with_precomp_swaps_every_use_of_the_item_for_one_new_comp() {
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": other.0})).is_err());
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": 999_999})).is_err());
 }
+
+#[test]
+fn segmented_pulldown_matches_unsplit_fields_and_span() {
+    use effectcraft_project::render_queue::{FieldRender, OutputFormat, Pulldown, RenderQueueItem, TimeSpan};
+    let mut s = session();
+    s.prefs.export.segment_sequences = true;
+    let mut item = RenderQueueItem::new(1, s.active_comp_id().unwrap());
+    item.output.format = OutputFormat::PngSequence;
+    item.settings.field_render = FieldRender::UpperFirst;
+    // Both audio endpoints fall between output frames.
+    item.settings.time_span = TimeSpan::Custom { start: Tick::from_seconds_f64(0.15), end: Tick::from_seconds_f64(1.83) };
+    for size in [1, 2, 3, 7] {
+        s.prefs.export.segment_sequence_files = size;
+        let comp = s.active_comp().unwrap();
+        let samples = |it: &RenderQueueItem| (0..it.settings.frame_count(comp)).map(|i| it.settings.sample(comp, i)).collect::<Vec<_>>();
+        for phase in Pulldown::ALL {
+            item.settings.pulldown = phase;
+            let parts = s.segments(&item, "test_[#####].png");
+            let split: Vec<_> = parts.iter().flat_map(|(it, _)| samples(it)).collect();
+            let whole = samples(&item);
+            assert_eq!(split, whole, "{phase:?} with {size} frames per segment");
+            let start = parts.first().unwrap().0.settings.span(comp).0;
+            let end = parts.last().unwrap().0.settings.span(comp).1;
+            assert_eq!((start, end), item.settings.span(comp));
+        }
+    }
+}

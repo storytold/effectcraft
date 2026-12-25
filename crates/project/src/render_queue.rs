@@ -343,6 +343,10 @@ pub struct RenderSettings {
     pub field_render: FieldRender,
     /// 3:2 Pulldown phase (with field rendering).
     pub pulldown: Pulldown,
+    /// For a split render only, the original span start and the number of output frames
+    /// preceding this segment. The film grid and cadence both start at the original span.
+    #[serde(skip)]
+    pub pulldown_origin: Option<(Tick, u64)>,
     /// Effects: Current Settings / All On / All Off.
     pub effects: EffectsMode,
     /// Solo Switches: Current Settings / All Off.
@@ -374,6 +378,7 @@ impl Default for RenderSettings {
             frame_blending: SwitchOverride::Current,
             field_render: FieldRender::Off,
             pulldown: Pulldown::Off,
+            pulldown_origin: None,
             effects: EffectsMode::Current,
             solo: CurrentOrOff::Current,
             guide_layers: CurrentOrOff::AllOff,
@@ -398,10 +403,12 @@ impl RenderSettings {
             FieldRender::LowerFirst => false,
         };
         let r = self.rate(comp);
-        if let Some((a, b)) = self.pulldown.fields(i) {
+        let offset = self.pulldown_origin.map_or(0, |(_, offset)| offset);
+        if let Some((a, b)) = self.pulldown.fields(offset.saturating_add(i)) {
             // Film frames at 4/5 of the output rate, from the first one starting in the span.
             let film = FilmGrid::new(r);
-            let f0 = film.ceil_frame(self.span(comp).0);
+            let start = self.pulldown_origin.map_or_else(|| self.span(comp).0, |(start, _)| start);
+            let f0 = film.ceil_frame(start);
             return FrameSample::Fields { first: film.tick_of(f0.saturating_add(a)), second: film.tick_of(f0.saturating_add(b)), upper_first };
         }
         let f = self.first_frame(comp).saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
