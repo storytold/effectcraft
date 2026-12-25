@@ -467,8 +467,8 @@ mod tests {
         ]
     }
 
-    /// A dialog's number field reads its own unit typed after the number ("200 px", "200px"); it used to keep its
-    /// value. A unit that is not the field's is still no value.
+    /// A dialog's number field reads its own unit in text that arrives at once (a paste, automation's `ui.type`):
+    /// "200 px", "200px". It used to keep its value. A unit that is not the field's is still no value.
     #[test]
     fn a_drag_value_reads_its_unit_typed_by_hand() {
         use egui::{Rect, pos2, vec2};
@@ -483,6 +483,29 @@ mod tests {
             );
             assert_eq!(value, want, "{typed:?} typed into a field of px");
         }
+    }
+
+    /// A number corrected after the unit was typed is read too: "200 px" key by key, then its 2 replaced by 3.
+    /// The field used to stay at 200, the last text it could read.
+    #[test]
+    fn a_drag_value_reads_a_number_corrected_after_its_unit() {
+        use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
+        let mut value = 10.0_f64;
+        let field = Rect::from_min_size(pos2(100.0, 100.0), vec2(80.0, 20.0));
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        // The click that opens the field and the Enter that leaves it, with the typing between them.
+        let mut events = click_type_enter(field.center(), "2");
+        let leave = events.split_off(5);
+        events.extend(["0", "0", " ", "p", "x"].map(|c| vec![Event::Text(c.into())]));
+        events.extend([key(Key::Home), key(Key::Delete), vec![Event::Text("3".into())]]);
+        events.extend(leave);
+        passes(
+            |ui| {
+                ui.put(field, crate::widgets::drag_value_unit(egui::DragValue::new(&mut value).speed(1.0), " px"));
+            },
+            events,
+        );
+        assert_eq!(value, 300.0);
     }
 
     /// Hot text reads its unit typed without the space or in another case ("-3dB" in a field that writes "-3.0 dB");

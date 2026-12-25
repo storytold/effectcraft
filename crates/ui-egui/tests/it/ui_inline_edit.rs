@@ -1248,8 +1248,9 @@ fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
     assert_eq!(undo_steps(&h), before + 2, "{field}: the value typed before the field was hidden is its own step");
 }
 
-/// "50%" typed into the first Scale field, in the Timeline and in Essential Graphics, is taken:
-/// the % is written only after the last value.
+/// "50%" in the first Scale field is taken, in the Timeline and in Essential Graphics, though the
+/// % is written only after the last value. The text arrives in one piece, as a paste or
+/// `ui.type`; typed key by key, the Essential Graphics field already had the 50 before the %.
 #[test]
 fn a_percent_typed_into_the_first_scale_field_is_read() {
     let UndoFixture { mut h, layer, .. } = undo_fixture();
@@ -1268,7 +1269,7 @@ fn a_percent_typed_into_the_first_scale_field_is_read() {
     assert_eq!(value_of(&h, layer, "transform/scale")[0], 40.0, "Essential Graphics");
 }
 
-/// The VR editor's Pan reads a typed degree sign.
+/// The VR editor's Pan reads a degree sign in text that arrives in one piece (a paste, `ui.type`).
 #[test]
 fn the_vr_pan_reads_a_typed_degree_sign() {
     let (mut h, _) = harness();

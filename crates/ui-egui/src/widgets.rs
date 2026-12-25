@@ -298,7 +298,7 @@ pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
     drag_value_reading(value, "")
 }
 
-/// [`drag_value`] that also reads `unit` typed by hand after the number, without writing it in
+/// [`drag_value`] that also reads `unit` after the number, without writing it in
 /// the field: for a unit that a later field shows.
 pub(crate) fn drag_value_reading<'a>(value: egui::DragValue<'a>, unit: &'a str) -> impl egui::Widget + 'a {
     let value = value.custom_parser(move |text| crate::num_math::calc(crate::num_math::without_unit(text, unit), None));
@@ -310,8 +310,9 @@ pub(crate) fn drag_value_reading<'a>(value: egui::DragValue<'a>, unit: &'a str) 
     }
 }
 
-/// [`drag_value`] for a field that writes `suffix` after its number: the unit typed by hand after the number
-/// ("200 px", "200px") is read too.
+/// [`drag_value`] for a field that writes `suffix` after its number: text with that unit ("200 px", "200px") is
+/// read too. A drag value reads on every keystroke, so this counts for text that arrives at once (a paste,
+/// automation) and for a number corrected after the unit was typed.
 pub fn drag_value_unit<'a>(value: egui::DragValue<'a>, suffix: &'a str) -> impl egui::Widget + 'a {
     drag_value_reading(value.suffix(suffix), suffix)
 }
