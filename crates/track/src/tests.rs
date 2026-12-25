@@ -289,3 +289,44 @@ fn featureless_regions_stay_put() {
         }
     }
 }
+
+#[test]
+fn edge_point_reports_low_confidence_while_corner_stays_locked() {
+    let (w, h) = (320, 240);
+    let card = |f: usize| {
+        let (dx, dy) = (1.5 * f as f64, 0.6 * f as f64);
+        let (x0, y0, x1, y1) = (100.0 + dx, 80.0 + dy, 220.0 + dx, 170.0 + dy);
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut cov = 0.0;
+                for sy in [0.125, 0.375, 0.625, 0.875] {
+                    for sx in [0.125, 0.375, 0.625, 0.875] {
+                        let (px, py) = (x as f64 + sx, y as f64 + sy);
+                        if px >= x0 && px < x1 && py >= y0 && py < y1 {
+                            cov += 1.0 / 16.0;
+                        }
+                    }
+                }
+                let n = (effectcraft_raster::hash_noise(x, y.wrapping_add(f as u32 * 7919), 99) - 0.5) * 0.02;
+                let v = (0.3 + 0.5 * cov) as f32 + n;
+                img.set(x, y, [v, v, v, 1.0]);
+            }
+        }
+        img
+    };
+    let corner0 = [100.0, 80.0];
+    let edge0 = [160.0, 80.0];
+    let opts = TrackOptions { action: ConfidenceAction::Continue, ..Default::default() };
+    let threshold = opts.threshold;
+    let f0 = card(0);
+    let mut tr = Tracker::new(opts, &[spec(edge0, 24.0, 64.0), spec(corner0, 24.0, 64.0)], &Frame::new(&f0));
+    for f in 1..20 {
+        let img = card(f);
+        let r = tr.step(&Frame::new(&img));
+        let corner_truth = [corner0[0] + 1.5 * f as f64, corner0[1] + 0.6 * f as f64];
+        assert!(r[0].confidence < threshold, "frame {f}: edge point confidence should be below threshold, got {}", r[0].confidence);
+        assert!(r[1].confidence > 90.0, "frame {f}: corner confidence {}", r[1].confidence);
+        assert!(dist(r[1].center, corner_truth) < 0.5, "frame {f}: corner drifted {:?}", r[1].center);
+    }
+}
