@@ -53,6 +53,8 @@ pub(crate) struct State {
     pub(crate) max_in_flight: usize,
     /// A frame whose read panics off the UI thread, as a decoder can on a damaged file.
     panics_at: Option<i64>,
+    /// The gate holds reads of time zero too.
+    gate_zero: bool,
 }
 
 /// A source whose frames are a flat colour naming their index. Reads past time zero made off
@@ -78,7 +80,7 @@ impl Probe {
         self.changed.notify_all();
         let deaf = s.deaf;
         let called_off = || !deaf && cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
-        let gated = thread != self.ui && t > Tick::ZERO;
+        let gated = thread != self.ui && (t > Tick::ZERO || s.gate_zero);
         if gated {
             s.in_flight += 1;
             s.max_in_flight = s.max_in_flight.max(s.in_flight);
@@ -387,4 +389,58 @@ fn a_read_that_panics_does_not_stop_later_reads() {
     crate::support::click_at(&mut p.h, at);
     let next = index_of(p.time());
     p.until(|p| p.shown() == Some(next));
+}
+
+/// Replace the panel's project with a copy (the same item ids), as opening another project does,
+/// and show the item at time zero.
+fn replace_with_same_items(p: &mut Panel) {
+    let s = &mut p.h.state_mut().session;
+    let item = s.state.footage_panel.as_ref().map(|v| v.item).unwrap();
+    let project = (*s.project).clone();
+    s.replace_project(project, None);
+    s.execute("footage.open", json!({"item": item.0})).unwrap();
+    s.execute("footage.setTime", json!({"frame": 0})).unwrap();
+}
+
+/// A frame of a closed project never shows in the next one: an item there with the same id shows
+/// nothing of the old project while its own frame is read.
+#[test]
+fn a_replaced_project_shows_none_of_its_frames_in_the_next() {
+    let mut p = panel();
+    p.probe.open();
+    let at = p.at(10);
+    crate::support::click_at(&mut p.h, at);
+    p.until(|p| p.shown() == Some(10));
+    {
+        let mut s = p.probe.state.lock().unwrap();
+        s.open = false;
+        s.gate_zero = true;
+    }
+    replace_with_same_items(&mut p);
+    p.h.run_steps(4);
+    assert_ne!(p.shown(), Some(10), "the closed project's frame shows under the next project's item");
+    p.probe.open();
+    p.until(|p| p.shown() == Some(0));
+}
+
+/// A read left from a closed project, whose decode doesn't stop when called off, doesn't hold up
+/// the next project's first frame.
+#[test]
+fn a_read_left_from_a_replaced_project_does_not_hold_up_the_next() {
+    let mut p = panel();
+    p.probe.open();
+    let at = p.at(10);
+    crate::support::click_at(&mut p.h, at);
+    p.until(|p| p.shown() == Some(10));
+    {
+        let mut s = p.probe.state.lock().unwrap();
+        s.open = false;
+        s.deaf = true;
+    }
+    let at = p.at(20);
+    crate::support::click_at(&mut p.h, at);
+    p.until(|p| p.probe.reads().iter().any(|r| index_of(r.t) == 20));
+    replace_with_same_items(&mut p);
+    p.until(|p| p.shown() == Some(0));
+    p.probe.open();
 }

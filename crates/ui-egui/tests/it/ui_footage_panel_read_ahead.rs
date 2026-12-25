@@ -242,3 +242,18 @@ fn playing_short_footage_shows_its_frames_again_after_the_loop() {
     // Before the clock is back where it looped from, the picture follows it again.
     p.until(|p| frame_now(p) < highest && p.shown() == Some(frame_now(p)));
 }
+
+/// A time set from outside playback while playing (a script, an agent, a frame step) sticks, also
+/// when it is less than a frame from playback's own clock.
+#[test]
+fn playing_keeps_a_time_set_from_outside() {
+    let mut p = panel_at(Some(CREEP));
+    p.probe.open();
+    crate::support::click(&mut p.h, "footage.play");
+    p.h.run_steps(4);
+    assert_eq!(frame_now(&p), 0, "the clock left frame 0 before the test set the time");
+    p.h.state_mut().session.execute("footage.setTime", json!({"frame": 1})).unwrap();
+    p.h.run_steps(4);
+    let now = frame_now(&p);
+    assert!(now >= 1, "frame 1 was set while playing, but playback went back to frame {now}");
+}
