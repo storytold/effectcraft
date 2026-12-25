@@ -530,8 +530,7 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
     }
     let out = (canvas.width, canvas.height);
     let g = gather(r, ctx, run, out);
-    let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
-    composite(canvas, &g.items, &g.lights, &casters, run[0].id.0 as u32);
+    composite(canvas, &g.items, &g.lights, &g.casters(r), run[0].id.0 as u32);
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
         r.draw_layer(ctx, l, canvas, false);
     }
@@ -545,16 +544,25 @@ struct Gathered<'a> {
     lights: Vec<LightState>,
 }
 
-fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32)) -> Gathered<'a> {
-    // A collapsed precomp's 3D layers are lit by the outer comp's lights.
-    let lights = scene_lights(&r.collapse3d.map_or(*ctx, |c| c.parent));
+impl<'a> Gathered<'a> {
+    /// The planes that cast shadows.
+    fn casters(&self, r: &Renderer) -> Vec<&Item<'a>> {
+        self.items.iter().chain(self.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect()
+    }
+}
+
+/// Stack orders each layer of a run takes: its own, then room for a collapsed precomp's layers.
+const ORDERS: usize = 1024;
+
+/// The prepared planes of a run's layers, in stack order. The run layer an item belongs to is
+/// `run[item.order / ORDERS]`: a collapsed precomp's items have its nested layers.
+fn planes<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32)) -> Vec<Item<'a>> {
     let mut items: Vec<Item> = run
         .par_iter()
         .enumerate()
         .filter(|(_, l)| ctx.opacity(l) > 0.0 && r.quality(l) != effectcraft_project::Quality::Wireframe)
         .flat_map_iter(|(i, l)| {
-            // Stack order with room for a collapsed precomp's layers in between.
-            let i = i * 1024;
+            let i = i * ORDERS;
             if let Some(collapsed) = r.collapsed(ctx, l) {
                 return collapsed_items(r, ctx, l, &collapsed, i, out);
             }
@@ -568,6 +576,14 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
             its
         })
         .collect();
+    items.sort_by_key(|i| i.order);
+    items
+}
+
+fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32)) -> Gathered<'a> {
+    // A collapsed precomp's 3D layers are lit by the outer comp's lights.
+    let lights = scene_lights(&r.collapse3d.map_or(*ctx, |c| c.parent));
+    let items = planes(r, ctx, run, out);
     // Shadow casters outside this run (other 3D layers of the comp).
     let mut extra: Vec<Item> = vec![];
     if lights.iter().any(|l| l.casts_shadows && l.kind != LightKind::Ambient) {
@@ -582,7 +598,6 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
             .flat_map_iter(|l| prepare_all(r, ctx, l, 0, out, false))
             .collect();
     }
-    items.sort_by_key(|i| i.order);
     Gathered { items, extra, lights }
 }
 
@@ -607,7 +622,7 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
         if nctx.opacity(l) <= 0.0 {
             continue;
         }
-        let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(1022), out, true);
+        let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(ORDERS - 2), out, true);
         if !its.is_empty() {
             let m = matte_for(&sub, &nctx, l, out);
             for it in &mut its {
@@ -688,14 +703,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                     if frags.is_empty() {
                         continue;
                     }
-                    // Far → near; (near-)coplanar fragments in stack order (lower layer first).
-                    for i in 1..frags.len() {
-                        let mut j = i;
-                        while j > 0 && before(&frags[j], &frags[j - 1]) {
-                            frags.swap(j, j - 1);
-                            j -= 1;
-                        }
-                    }
+                    depth_sort(frags, |f| (f.0, f.1));
                     let mut d = *pixel;
                     for (_, _, px, k) in frags.iter() {
                         let it = candidates[*k];
@@ -705,12 +713,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                             *c *= op;
                         }
                         let mode = it.layer.blend_mode;
-                        let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
-                            hash_noise(x as u32, y as u32, seed ^ it.layer.id.0 as u32)
-                        } else {
-                            0.5
-                        };
-                        d = blend_pixel(mode, d, s, n);
+                        d = blend_pixel(mode, d, s, dissolve_noise(mode, x, y, seed ^ it.layer.id.0 as u32));
                     }
                     *pixel = d;
                 }
@@ -719,38 +722,77 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
     );
 }
 
+/// The noise by which Dissolve shows or hides a pixel; the other modes don't read it.
 #[inline]
-fn before(a: &(f64, usize, Px, usize), b: &(f64, usize, Px, usize)) -> bool {
+fn dissolve_noise(mode: BlendMode, x: usize, y: usize, seed: u32) -> f32 {
+    if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise(x as u32, y as u32, seed) } else { 0.5 }
+}
+
+/// Sort the fragments of a pixel, whose depth and stack order `key` returns, far → near;
+/// (near-)coplanar ones in stack order (lower layer first).
+#[inline]
+fn depth_sort<T>(frags: &mut [T], key: impl Fn(&T) -> (f64, usize)) {
+    for i in 1..frags.len() {
+        let mut j = i;
+        while j > 0 && before(key(&frags[j]), key(&frags[j - 1])) {
+            frags.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
+#[inline]
+fn before(a: (f64, usize), b: (f64, usize)) -> bool {
     let tol = 1e-6 * a.0.abs().max(b.0.abs()).max(1.0);
     if (a.0 - b.0).abs() <= tol { a.1 < b.1 } else { a.0 > b.0 }
 }
 
+/// A motion-blur sub-sample of a plane at an output pixel centre where the plane shows: the layer
+/// point there, its depth and its texel.
+struct Shown<'a> {
+    geo: &'a Geo,
+    u: f64,
+    v: f64,
+    z: f64,
+    texel: Px,
+}
+
+/// The sub-samples in which a plane shows at an output pixel centre, in shutter order. Each weighs
+/// [`share`].
+fn shown<'a>(it: &'a Item, sx: f64, sy: f64) -> impl Iterator<Item = Shown<'a>> {
+    it.geos.iter().filter_map(move |geo| {
+        let (u, v, z) = unproject(geo, sx, sy)?;
+        let texel = it.texel(u, v);
+        (texel[3] > 1e-6).then_some(Shown { geo, u, v, z, texel })
+    })
+}
+
+/// The weight of a sub-sample: 1/n of the n requested, including those dropped for having no
+/// geometry.
+fn share(it: &Item) -> f32 {
+    1.0 / it.samples.max(it.geos.len()).max(1) as f32
+}
+
 /// Shaded premultiplied fragment of a plane at an output pixel centre, with its depth.
 fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item]) -> Option<(f64, Px)> {
-    // Each requested sub-sample weighs 1/n, including those dropped for having no geometry.
-    let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    for g in &it.geos {
-        let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
-        let t = it.texel(u, v);
-        if t[3] <= 1e-6 {
-            continue;
-        }
-        depth.get_or_insert(z);
-        let px = shade_texel(it, g, u, v, t, lights, casters);
+    for s in shown(it, sx, sy) {
+        depth.get_or_insert(s.z);
+        let px = shade_texel(it, s.geo, s.u, s.v, s.texel, lights, casters);
         for c in 0..4 {
             acc[c] += px[c];
         }
     }
-    let depth = depth?;
-    if n > 1 {
-        let k = 1.0 / n as f32;
-        for c in acc.iter_mut() {
-            *c *= k;
-        }
-    }
-    Some((depth, acc))
+    let k = share(it);
+    Some((depth?, acc.map(|c| c * k)))
+}
+
+/// The plane's normal in the space of the camera that sees it, facing the camera.
+fn facing_normal(g: &Geo) -> [f32; 3] {
+    let n = g.cam.view.apply_vec(g.normal);
+    let n = [n.x as f32, n.y as f32, n.z as f32];
+    if n[2] > 0.0 { n.map(|v| -v) } else { n }
 }
 
 fn shade_texel(it: &Item, g: &Geo, u: f64, v: f64, t: Px, lights: &[LightState], casters: &[&Item]) -> Px {
@@ -939,8 +981,12 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
 /// One surface seen through an output pixel (aux pass).
 #[derive(Clone, Copy)]
 struct AuxFrag {
-    z: f32,
-    a: f32,
+    z: f64,
+    /// Its colour at its opacity, and how the picture blends that with what is behind it.
+    px: Px,
+    mode: BlendMode,
+    preserve: bool,
+    noise: f32,
     obj: f32,
     mat: f32,
     n: [f32; 3],
@@ -949,15 +995,40 @@ struct AuxFrag {
     mat_hash: u32,
 }
 
+/// Blends a pixel's surfaces, given near to far, as the picture does. Returns the alpha that each
+/// one adds with the part it leaves of what is behind it, and the alpha of the picture.
+fn blend_surfaces(surfaces: &[AuxFrag]) -> (Vec<(f32, f32)>, f32) {
+    let mut below = [0.0; 4];
+    let mut parts = vec![(0.0, 1.0); surfaces.len()];
+    for (f, part) in surfaces.iter().zip(&mut parts).rev() {
+        let alpha = below[3];
+        let px = if f.preserve { f.px.map(|c| c * alpha) } else { f.px };
+        below = blend_pixel(f.mode, below, px, f.noise);
+        let adds = match f.mode {
+            BlendMode::Dissolve | BlendMode::DancingDissolve => f32::from(u8::from(f.noise < px[3])),
+            mode if mode.is_stencil() => 0.0,
+            _ => px[3],
+        };
+        *part = (adds, if alpha > 0.0 { (below[3] - adds) / alpha } else { 1.0 });
+    }
+    (parts, below[3])
+}
+
 /// The comp's auxiliary channels at the context time, at output resolution: camera-space depth
 /// (`Z`), `ObjectID` (layer number), `MaterialID` (source item id), `Coverage`, camera-space
 /// normals (`N.X/Y/Z`), texture coordinates (`UV.U/V`) and Cryptomatte `CryptoObject` (layer
 /// names) / `CryptoMaterial` (source names) with two ranks each, plus their manifests.
 ///
-/// Layers are gathered in stack order (top first); a run of 3D layers contributes its planes
-/// sorted near → far at each pixel, a 2D layer its coverage on the plane of the comp. The
-/// front-most surface with ≥ 50 % opacity (else the strongest one) provides depth, IDs, normal
-/// and UV; Cryptomatte coverage is each surface's visible share (`α · Π(1 − α_front)`).
+/// Layers are gathered in stack order (top first), as the picture has them ([`draw_run`]): a run of
+/// 3D layers contributes its planes sorted near → far at each pixel, split at adjustment layers and
+/// with an environment background behind it; a 2D layer its coverage on the plane of the comp. The
+/// surfaces are blended as in the picture ([`blend_surfaces`]), so `Coverage` is its alpha. The
+/// front-most surface with ≥ 50 % opacity (else the strongest one) provides depth, IDs, normal and
+/// UV; Cryptomatte coverage is each surface's visible share (`α · Π(1 − α_front)`). The planes of a
+/// collapsed precomp have the precomp layer's IDs.
+///
+/// A motion-blurred layer has the opacity its trail is drawn with. Its depth, normal and UV are
+/// those of the first sub-sample that shows at the pixel, whose depth the trail is sorted by.
 pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxChannels {
     use effectcraft_raster::channels3d::{BACKGROUND_DEPTH, crypto_float, crypto_hash};
     let s = r.opts.scale;
@@ -965,13 +1036,13 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
     let out = (w, h);
     let (wu, n) = (w as usize, w as usize * h as usize);
     let cam = camera_for(r, ctx);
-    let visible: Vec<&Layer> = r.visible_layers(ctx).into_iter().filter(|l| !l.switches.adjustment).collect();
+    let visible = r.visible_layers(ctx);
     let number = |l: &Layer| ctx.comp.layers.iter().position(|x| x.id == l.id).map_or(0.0, |i| i as f32 + 1.0);
     let source_name = |l: &Layer| l.source.item().and_then(|i| r.project.item(i)).map(|it| it.name.clone()).unwrap_or_else(|| l.name.clone());
     let source_id = |l: &Layer| l.source.item().map_or(0.0, |i| i.0 as f32);
     let mut manifest_obj: Vec<(String, u32)> = vec![];
     let mut manifest_mat: Vec<(String, u32)> = vec![];
-    for l in &visible {
+    for l in visible.iter().filter(|l| !l.switches.adjustment) {
         let (on, mn) = (l.name.clone(), source_name(l));
         if !manifest_obj.iter().any(|(x, _)| *x == on) {
             manifest_obj.push((on.clone(), crypto_hash(&on)));
@@ -980,40 +1051,54 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
             manifest_mat.push((mn.clone(), crypto_hash(&mn)));
         }
     }
-    // Groups in stack order: runs of 3D layers, single 2D layers.
-    let mut groups: Vec<&[&Layer]> = vec![];
-    let mut i = 0;
-    while i < visible.len() {
-        let mut j = i + 1;
-        if visible[i].is_3d() {
-            while j < visible.len() && visible[j].is_3d() {
-                j += 1;
-            }
-        }
-        groups.push(&visible[i..j]);
-        i = j;
-    }
     let mut frags: Vec<Vec<AuxFrag>> = vec![Vec::new(); n];
-    let plane_z = cam.depth(vec3(ctx.comp.width as f64 * 0.5, ctx.comp.height as f64 * 0.5, 0.0)) as f32;
-    for g in groups.iter().rev() {
-        if g[0].is_3d() {
-            let items: Vec<Item> = g.iter().enumerate().flat_map(|(k, l)| prepare_all(r, ctx, l, k, out, true)).collect();
-            let meta: Vec<(f32, f32, u32, u32, [f32; 3], [f64; 2])> = items
+    // A layer that faces the camera all over: `img` as it is drawn, its mode and whether it
+    // preserves transparency. A stencil clears what is behind it where it has no pixels, too.
+    let flat = |frags: &mut [Vec<AuxFrag>], l: &Layer, img: &Image, z: f64, (mode, preserve): (BlendMode, bool)| {
+        let (obj, mat, oh, mh) = (number(l), source_id(l), crypto_hash(&l.name), crypto_hash(&source_name(l)));
+        frags.par_chunks_mut(wu).zip(img.data.par_chunks(wu)).enumerate().for_each(|(y, (row, px))| {
+            for (x, (cell, p)) in row.iter_mut().zip(px).enumerate() {
+                if p[3] > 0.0 || mode.is_stencil() {
+                    let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+                    let noise = dissolve_noise(mode, x, y, l.id.0 as u32);
+                    cell.push(AuxFrag { z, px: *p, mode, preserve, noise, obj, mat, n: [0.0, 0.0, -1.0], uv, obj_hash: oh, mat_hash: mh });
+                }
+            }
+        });
+    };
+    let plane_z = cam.depth(vec3(ctx.comp.width as f64 * 0.5, ctx.comp.height as f64 * 0.5, 0.0));
+    // The runs of 3D layers and the 2D layers between them, as the picture has them.
+    for run in visible.chunk_by(|a, b| a.is_3d() && b.is_3d()).rev() {
+        if !run[0].is_3d() {
+            let l = run[0];
+            if !l.switches.adjustment
+                && let Some(b) = r.layer_buf(ctx, l)
+            {
+                let mut img = Image::new(w, h);
+                r.place(ctx, l, &b, &mut img, BlendMode::Normal, ctx.opacity(l) as f32);
+                r.apply_track_matte(ctx, l, &mut img, None);
+                flat(&mut frags, l, &img, plane_z, (l.blend_mode, l.preserve_transparency));
+            }
+            continue;
+        }
+        let (skies, solids): (Vec<&Layer>, Vec<&Layer>) = run.iter().partition(|l| l.environment_background);
+        for g in solids.split(|l| l.switches.adjustment).rev() {
+            let gathered = gather(r, ctx, g, out);
+            let casters = gathered.casters(r);
+            let seed = g.first().map_or(0, |l| l.id.0 as u32);
+            let items: Vec<&Item> = gathered.items.iter().filter(|it| it.draw).collect();
+            let meta: Vec<(f32, f32, u32, u32, [f64; 2])> = items
                 .iter()
                 .map(|it| {
-                    let nrm = it.geos.first().map_or(vec3(0.0, 0.0, -1.0), |gm| cam.view.apply_vec(gm.normal));
-                    let mut nv = [nrm.x as f32, nrm.y as f32, nrm.z as f32];
-                    if nv[2] > 0.0 {
-                        nv = nv.map(|v| -v);
-                    }
+                    let l = g[it.order / ORDERS];
                     let (sw, sh) = ctx.source_size(it.layer);
                     let size = if sw == 0 { [ctx.comp.width as f64, ctx.comp.height as f64] } else { [sw as f64, sh as f64] };
-                    (number(it.layer), source_id(it.layer), crypto_hash(&it.layer.name), crypto_hash(&source_name(it.layer)), nv, size)
+                    (number(l), source_id(l), crypto_hash(&l.name), crypto_hash(&source_name(l)), size)
                 })
                 .collect();
             frags.par_chunks_mut(wu).enumerate().for_each(|(y, row)| {
                 let yi = y as i64;
-                let mut local: Vec<AuxFrag> = Vec::new();
+                let mut local: Vec<(usize, AuxFrag)> = Vec::new();
                 for (x, cell) in row.iter_mut().enumerate() {
                     let xi = x as i64;
                     local.clear();
@@ -1021,33 +1106,31 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
                         if xi < it.bbox[0] || xi >= it.bbox[2] || yi < it.bbox[1] || yi >= it.bbox[3] {
                             continue;
                         }
-                        let Some(gm) = it.geos.first() else { continue };
-                        let Some((u, v, z)) = unproject(gm, x as f64 + 0.5, y as f64 + 0.5) else { continue };
-                        let a = it.texel(u, v)[3] * it.opacity;
-                        if a > 1e-4 {
-                            let uv = [(u / m.5[0]) as f32, (v / m.5[1]) as f32];
-                            local.push(AuxFrag { z: z as f32, a: a.min(1.0), obj: m.0, mat: m.1, n: m.4, uv, obj_hash: m.2, mat_hash: m.3 });
+                        let (sx, sy) = (x as f64 + 0.5, y as f64 + 0.5);
+                        let Some(first) = shown(it, sx, sy).next() else { continue };
+                        // Shading is costly, and the light changes the alpha at these planes only.
+                        let mode = it.layer.blend_mode;
+                        let lit = it.mat.accepts_shadows == 2 || matches!(mode, BlendMode::StencilLuma | BlendMode::SilhouetteLuma);
+                        let (lights, casters) = if lit { (gathered.lights.as_slice(), casters.as_slice()) } else { Default::default() };
+                        let Some((z, px)) = fragment(it, sx, sy, lights, casters) else { continue };
+                        let opacity = it.opacity * it.matte.as_ref().map_or(1.0, |f| f[y * wu + x]);
+                        let px = px.map(|c| c * opacity);
+                        if px.iter().any(|c| *c != 0.0) {
+                            let uv = [(first.u / m.4[0]) as f32, (first.v / m.4[1]) as f32];
+                            let (n, noise) = (facing_normal(first.geo), dissolve_noise(mode, x, y, seed ^ it.layer.id.0 as u32));
+                            let surface = AuxFrag { z, px, mode, preserve: it.preserve, noise, obj: m.0, mat: m.1, n, uv, obj_hash: m.2, mat_hash: m.3 };
+                            local.push((it.order, surface));
                         }
                     }
-                    local.sort_by(|p, q| p.z.total_cmp(&q.z));
-                    cell.extend_from_slice(&local);
+                    depth_sort(&mut local, |(order, f)| (f.z, *order));
+                    cell.extend(local.iter().rev().map(|(_, f)| *f));
                 }
             });
-        } else {
-            let l = g[0];
+        }
+        for l in skies.into_iter().rev() {
             let mut img = Image::new(w, h);
-            if let Some(b) = r.layer_buf(ctx, l) {
-                r.place(ctx, l, &b, &mut img, BlendMode::Normal, ctx.opacity(l) as f32);
-            }
-            let (obj, mat, oh, mh) = (number(l), source_id(l), crypto_hash(&l.name), crypto_hash(&source_name(l)));
-            frags.par_chunks_mut(wu).zip(img.data.par_chunks(wu)).enumerate().for_each(|(y, (row, px))| {
-                for (x, (cell, p)) in row.iter_mut().zip(px).enumerate() {
-                    if p[3] > 1e-4 {
-                        let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
-                        cell.push(AuxFrag { z: plane_z, a: p[3].min(1.0), obj, mat, n: [0.0, 0.0, -1.0], uv, obj_hash: oh, mat_hash: mh });
-                    }
-                }
-            });
+            draw_sky(r, ctx, l, &mut img);
+            flat(&mut frags, l, &img, f64::from(BACKGROUND_DEPTH), (BlendMode::Normal, false));
         }
     }
     // Resolve per pixel.
@@ -1058,17 +1141,19 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
         .map(|fs| {
             let mut o = [BACKGROUND_DEPTH, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             let mut crypto = [0.0f32; CRYPTO];
-            if fs.is_empty() {
+            let (parts, coverage) = blend_surfaces(fs);
+            if coverage <= 1e-4 {
                 return (o, crypto);
             }
-            let mut t = 1.0f32;
+            // What the surfaces in front leave of the ones behind, and what the stencils among them do.
+            let (mut t, mut kept) = (1.0f32, 1.0f32);
             let mut obj: Vec<(u32, f32)> = vec![];
             let mut mat: Vec<(u32, f32)> = vec![];
             let mut best: Option<(usize, f32)> = None;
             let mut front: Option<usize> = None;
-            for (k, f) in fs.iter().enumerate() {
-                let c = f.a * t;
-                if front.is_none() && f.a >= 0.5 {
+            for (k, (f, (adds, leaves))) in fs.iter().zip(parts).enumerate() {
+                let c = adds * t;
+                if front.is_none() && adds * kept >= 0.5 {
                     front = Some(k);
                 }
                 if best.is_none_or(|(_, bc)| c > bc) {
@@ -1077,16 +1162,20 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
                 for (list, hsh) in [(&mut obj, f.obj_hash), (&mut mat, f.mat_hash)] {
                     match list.iter_mut().find(|(x, _)| *x == hsh) {
                         Some(e) => e.1 += c,
-                        None => list.push((hsh, c)),
+                        None if c > 0.0 => list.push((hsh, c)),
+                        None => {}
                     }
                 }
-                t *= 1.0 - f.a;
+                t *= leaves;
+                if f.mode.is_stencil() {
+                    kept *= leaves;
+                }
                 if t <= 1e-5 {
                     break;
                 }
             }
             let f = fs[front.or(best.map(|b| b.0)).unwrap_or(0)];
-            o = [f.z, f.obj, f.mat, 1.0 - t, f.n[0], f.n[1], f.n[2], f.uv[0], f.uv[1]];
+            o = [f.z as f32, f.obj, f.mat, coverage, f.n[0], f.n[1], f.n[2], f.uv[0], f.uv[1]];
             for (base, list) in [(0usize, &mut obj), (8usize, &mut mat)] {
                 list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                 for (rank, (hsh, c)) in list.iter().take(4).enumerate() {
