@@ -37,6 +37,7 @@ fn named_and_current_workspaces_survive_frontend_restart() {
     app.apply_dock(Action::resize_split(vec![], SplitSize::FixedFirst(390.0))).unwrap();
     app.ui.focused = PanelKind::Layer;
     let current = app.ui.dock.clone();
+    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "timeline.column", json!({"column": "comment", "visible": true})).unwrap();
     eframe::App::on_exit(&mut app);
     assert!(store.read("workspaces.json").is_some(), "workspace data must reach the configured store");
     let mut restarted = EffectcraftApp::new(Session { config: Some(store), ..Default::default() });
@@ -47,6 +48,7 @@ fn named_and_current_workspaces_survive_frontend_restart() {
     restarted.set_workspace("Default");
     restarted.set_workspace("Restart layout");
     assert_eq!(restarted.ui.dock, saved, "the named snapshot is separately available after restart");
+    assert!(restarted.ui.timeline.columns.contains("comment"), "columns belong to the app, whatever the workspace");
 }
 
 fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {

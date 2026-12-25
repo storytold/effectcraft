@@ -176,7 +176,8 @@ focused panel; it is separate from keyboard widget focus. `windowFocused` report
 window focus received by egui, which can differ from the retained widget focus.
 
 When a configuration store is available, current dock and floating geometry, focused and
-maximized panels, and named workspace snapshots persist in `workspaces.json`. The current
+maximized panels, named workspace snapshots, and the Timeline's and Project panel's columns
+(shown, order, widths, Project sort) persist in `workspaces.json`. The current
 layout and named snapshots are independent: changing a divider does not overwrite the named
 snapshot until `window.saveWorkspace` runs. Changes save after pointer release, at most once
 per second, with a final save on normal exit. Version 1 files are limited to 1 MiB and bounded
