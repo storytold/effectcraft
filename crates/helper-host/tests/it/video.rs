@@ -41,6 +41,9 @@ struct Fake {
     file: Option<File>,
     slots: Vec<Slot>,
     held: Option<(u64, Vec<u8>)>,
+    /// `bounded` only: the reply to an even frame, sent once the next frame's request is here, so
+    /// the host gets no further unless it has two frames in flight.
+    unsent: Option<VideoReply>,
 }
 
 impl Fake {
@@ -104,7 +107,6 @@ impl Fake {
             ("device_lost", 1) => return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "gone".into() }),
             ("wrong_order", 0) => return say(&VideoReply::EncodePackets { job, frame: Some(5), packets: vec![] }),
             ("never_issued", 0) => return say(&VideoReply::EncodePackets { job: 9999, frame: Some(0), packets: vec![] }),
-            ("bounded", _) => std::thread::sleep(Duration::from_millis(10)),
             ("slow", _) => std::thread::sleep(Duration::from_millis(100)),
             _ => {}
         }
@@ -117,7 +119,15 @@ impl Fake {
             self.write(out.offset, &bytes);
             packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
-        say(&VideoReply::EncodePackets { job, frame: Some(frame), packets });
+        let reply = VideoReply::EncodePackets { job, frame: Some(frame), packets };
+        if self.is("bounded") && frame.is_multiple_of(2) {
+            self.unsent = Some(reply);
+            return;
+        }
+        if let Some(earlier) = self.unsent.take() {
+            say(&earlier);
+        }
+        say(&reply);
     }
 
     fn flush(&mut self, job: u64, out: Region) {
@@ -152,6 +162,7 @@ impl Fake {
             VideoRequest::EncodeOpen(open) => {
                 self.slots = open.slots;
                 self.held = None;
+                self.unsent = None;
                 say(&VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 1 });
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes.map(|p| p.offset)),
@@ -172,7 +183,7 @@ impl Fake {
 }
 
 pub fn serve_fake() -> Result<(), String> {
-    let mut fake = Fake { scenario: std::env::var(SCENARIO).unwrap_or_default(), file: None, slots: vec![], held: None };
+    let mut fake = Fake { scenario: std::env::var(SCENARIO).unwrap_or_default(), file: None, slots: vec![], held: None, unsent: None };
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         let request: VideoRequest = serde_json::from_str(&line).map_err(|e| format!("bad request {line}: {e}"))?;

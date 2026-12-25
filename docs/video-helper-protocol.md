@@ -142,8 +142,8 @@ and the helper carries on; it does not count.
 | Reply | EffectCraft |
 |---|---|
 | `encode.opened` for an open job with an `encode.open` outstanding | Accepts it; the job can take frames. |
-| `encode.packets` or `error` for an open job, for the oldest outstanding frame, with every packet inside its region | Accepts it. |
-| After `encode.flush`: the first `encode.packets` with `"frame":null`, every packet inside the `out` region of that `encode.flush` | Accepts it. |
+| `encode.packets` or `error` for an open job, for the oldest outstanding frame, with every packet (if any) nonempty, inside its region and not overlapping another packet of the same reply | Accepts it. |
+| After `encode.flush`: the first `encode.packets` with `"frame":null`, every packet (if any) nonempty, inside the `out` region of that `encode.flush` and not overlapping another packet of the same reply | Accepts it. |
 | After that batch: `encode.flushed` | Accepts it; the job is complete and EffectCraft sends `encode.close`. |
 | `encode.packets` with `"frame":null` or `encode.flushed` when no `encode.flush` is outstanding; a second `encode.packets` with `"frame":null`; `encode.flushed` before the batch; `encode.opened` when no `encode.open` is outstanding | Protocol break. |
 | No reply to `encode.open`, `encode.frame`, or `encode.flush` (the batch and `encode.flushed` both count) in time | Protocol break: EffectCraft stops the helper ([timeouts](#timeouts-and-errors)). |
