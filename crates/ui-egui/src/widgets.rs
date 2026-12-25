@@ -464,13 +464,14 @@ fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens, sea
     resp
 }
 
-/// Dropdown-looking control ("Full ▾").
-pub fn dropdown(ui: &mut Ui, rect: Rect, text: &str, t: &Tokens, id: egui::Id) -> Response {
-    dropdown_tip(ui, rect, text, None, t, id)
+/// Dropdown-looking control ("Full ▾"). `list` is the id its [`popup_menu`] or [`popup_list`]
+/// opens under, for telling assistive technology whether it is open (`None`: it has no list).
+pub fn dropdown(ui: &mut Ui, rect: Rect, text: &str, t: &Tokens, id: egui::Id, list: impl Into<Option<egui::Id>>) -> Response {
+    dropdown_tip(ui, rect, text, None, t, id, list)
 }
 
 /// [`dropdown`] with a tooltip `tip` (shown always; it replaces the elided text's tooltip).
-pub fn dropdown_tip(ui: &mut Ui, rect: Rect, text: &str, tip: Option<&str>, t: &Tokens, id: egui::Id) -> Response {
+pub fn dropdown_tip(ui: &mut Ui, rect: Rect, text: &str, tip: Option<&str>, t: &Tokens, id: egui::Id, list: impl Into<Option<egui::Id>>) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
     // A combo box shows its current value; with no separate label widget that value is also the
     // name a screen reader announces. An empty value falls back to the tooltip (or a generic name)
@@ -481,6 +482,9 @@ pub fn dropdown_tip(ui: &mut Ui, rect: Rect, text: &str, tip: Option<&str>, t: &
         _ => crate::i18n::tr("Options").to_string(),
     };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), &name));
+    if let Some(list) = list.into() {
+        crate::a11y::expanded(&resp, popup_is_open(ui, list));
+    }
     ui.painter().rect_filled(rect, 3.0, if resp.hovered() { t.hover } else { t.field_bg });
     ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     // Text that doesn't fit before the arrow is elided (narrow panels).
@@ -1214,7 +1218,7 @@ pub fn layer_picker(
     let current_index = current.and_then(index_of);
     let label = current_index.and_then(entry).unwrap_or_else(|| crate::i18n::tr("None").to_string());
     let pop = id.with("pop");
-    if dropdown(ui, rect, &label, t, id).clicked() {
+    if dropdown(ui, rect, &label, t, id, pop).clicked() {
         open_popup(ui, pop);
     }
     if !popup_is_open(ui, pop) {
@@ -1609,8 +1613,8 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, add_cont
 }
 
 /// Whether a [`popup_menu`] is open (build its options only then: they can be long).
-pub fn popup_is_open(ui: &Ui, id: egui::Id) -> bool {
-    ui.data(|d| d.get_temp(id.with("open")).unwrap_or(false))
+pub fn popup_is_open(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp(id.with("open")).unwrap_or(false))
 }
 
 pub fn open_popup(ui: &Ui, id: egui::Id) {
