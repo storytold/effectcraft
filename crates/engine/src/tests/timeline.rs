@@ -398,6 +398,35 @@ fn graph_handle_drag_keeps_unedited_auto_bezier_slopes() {
 }
 
 #[test]
+fn graph_handle_batch_preserves_order_across_stretched_links() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.timeStretch", json!({"layers": [b], "percent": 200})).unwrap();
+    let path = "transform/opacity";
+    animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    select_prop_keys(&mut s, a, path);
+    s.execute("keys.interpolation", json!({"interpolation": "autoBezier"})).unwrap();
+    let control = s.execute("essential.addProperty", json!({"layer": a, "path": path})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"control": control, "layer": b, "path": path})).unwrap();
+    let updates = [
+        json!({"layer": a, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": b, "path": path, "time": 0.5, "side": "out", "speed": 40}),
+        json!({"layer": a, "path": path, "time": 1, "side": "out", "influence": 70}),
+        json!({"layer": b, "path": path, "time": 0, "side": "out", "speed": 60}),
+    ];
+    for mut update in updates.clone() {
+        update["merge"] = json!("reference");
+        s.execute("keys.setEase", update).unwrap();
+    }
+    let expected = s.project.clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    let revision = s.revision;
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    assert_eq!(s.revision, revision + 1);
+    assert!(s.project.same_content(&expected));
+}
+
+#[test]
 fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
     let (mut s, l) = setup();
     let path = "transform/scale";

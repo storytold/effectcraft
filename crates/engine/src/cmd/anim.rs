@@ -385,15 +385,34 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad("keys.setEase", "`updates` must be a non-empty array")),
     };
     let targets = updates.iter().map(|item| prop_ref(s, item, "keys.setEase")).collect::<Result<Vec<_>>>()?;
+    // Only peers also being edited need intermediate changes. Session::edit syncs the rest.
+    let mut drivers = std::collections::HashMap::new();
+    let mut groups = std::collections::HashMap::new();
+    if targets.len() > 1 {
+        for target @ (cid, lid, uid) in targets.iter().copied() {
+            if let Some(eg) = s.project.comp(cid).and_then(|c| c.essential.as_ref()) {
+                drivers.entry(target).or_insert_with(|| {
+                    let control = eg.driver_of(lid, uid)?;
+                    if control.as_type == Some(effectcraft_project::essential::ControlType::Font) {
+                        return None;
+                    }
+                    let id = control.id;
+                    groups.entry((cid, id)).or_insert_with(Vec::new).push((lid, uid));
+                    Some((cid, id))
+                });
+            }
+        }
+    }
     s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
         for (target, item) in targets.into_iter().zip(updates) {
-            apply_ease(proj, target, item)?;
+            let peers = drivers.get(&target).and_then(|id| id.as_ref()).and_then(|id| groups.get(id)).map_or(&[][..], Vec::as_slice);
+            apply_ease(proj, target, item, peers)?;
         }
         Ok(Value::Null)
     })
 }
 
-fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &Value) -> Result<()> {
+fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &Value, peers: &[(LayerId, Uid)]) -> Result<()> {
     let t = Tick::from_seconds_f64(f_p(p, "time").ok_or_else(|| bad("keys.setEase", "missing `time`"))?);
     let out = match str_p(p, "side") {
         Some("in") => false,
@@ -462,6 +481,27 @@ fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &V
         }
         k.in_interp = Interp::Bezier;
         k.out_interp = Interp::Bezier;
+    }
+    // sync_links copies keys in order, converting only their times. Share this edit at
+    // the same index so the next handle sees it in its own layer time, even under stretch.
+    if peers.len() > 1 {
+        let (inn, out) = (k.in_interp, k.out_interp);
+        let (in_ease, out_ease) = (k.in_ease.clone(), k.out_ease.clone());
+        for &(layer, prop) in peers {
+            if (layer, prop) == (lid, uid) {
+                continue;
+            }
+            let key = super::layer_mut(proj, cid, layer)?
+                .props
+                .find_mut(prop)
+                .and_then(|p| p.keys.get_mut(i))
+                .ok_or_else(|| bad("keys.setEase", "missing linked keyframe"))?;
+            key.in_interp = inn;
+            key.out_interp = out;
+            key.in_ease.clone_from(&in_ease);
+            key.out_ease.clone_from(&out_ease);
+            key.auto_bezier = false;
+        }
     }
     Ok(())
 }
