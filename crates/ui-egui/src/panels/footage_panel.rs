@@ -18,8 +18,9 @@ use super::panel_kit as kit;
 use crate::EffectcraftApp;
 use crate::theme::Tokens;
 
-/// What a picture of the panel is of: (item, time, session revision, read size in pixels).
-type FrameKey = (u64, i64, u64, [u32; 2]);
+/// What a picture of the panel is of: (item, time, session revision, footage reloads, read size
+/// in pixels). Reloads leave the revision as it is, so they are counted apart, as thumbnails do.
+type FrameKey = (u64, i64, u64, u64, [u32; 2]);
 /// The last read that finished and its frame (`None`: that read gave none).
 type Shown = (FrameKey, Option<(egui::TextureHandle, [u32; 2])>);
 /// A read in flight: its key, its cancel flag, and the slot its frame lands in.
@@ -81,8 +82,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         // they are drawn, the footage's own at most; until the next lands the last stays up.
         let fit = ((area.width() - 20.0) / f.width as f32).min((area.height() - 20.0) / f.height as f32).max(0.01) * ctx.pixels_per_point();
         let size = (f.width > 0 && f.height > 0)
-            .then(|| [(f.width as f32 * fit).min(f.width as f32).max(1.0) as u32, (f.height as f32 * fit).min(f.height as f32).max(1.0) as u32]);
-        let key = (view.item.0, view.time.0, app.session.revision, size.unwrap_or_default());
+            .then(|| [(f.width as f32 * fit).min(f.width as f32).max(1.0) as u32, (f.height as f32 * fit).min(f.height as f32).max(1.0) as u32])
+            // At the footage's own size, an unsized read shares the frame the viewer caches.
+            .filter(|&[w, h]| (w, h) != (f.width, f.height));
+        let reloads = app.session.footage_reloads.load(Ordering::Relaxed);
+        let key = (view.item.0, view.time.0, app.session.revision, reloads, size.unwrap_or_default());
         let (sid, pid) = (egui::Id::unique("footage-panel-tex"), egui::Id::unique("footage-panel-read"));
         let mut shown: Option<Shown> = ctx.data(|d| d.get_temp(sid));
         let pending: Option<Pending> = ctx.data(|d| d.get_temp(pid));
