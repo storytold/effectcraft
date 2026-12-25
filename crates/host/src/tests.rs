@@ -669,9 +669,9 @@ fn helpers_start_with_the_session_only_when_opted_in() {
         helpers: Some(effectcraft_engine::HelperHooks { scan, load: |_| Err(String::new()), list: || json!({}) }),
         ..Default::default()
     };
-    assert!(super::start_helpers_when(&mut s, false).is_empty());
+    assert!(super::start_helpers_when(&mut s, false, false).is_empty());
     assert_eq!(SCANS.load(Ordering::SeqCst), 0, "no opt-in, no scan");
-    assert_eq!(super::start_helpers_when(&mut s, true), ["/helpers/effectcraft-helper-x: cannot start"]);
+    assert_eq!(super::start_helpers_when(&mut s, true, false), ["/helpers/effectcraft-helper-x: cannot start"]);
     assert_eq!(SCANS.load(Ordering::SeqCst), 1);
 }
 

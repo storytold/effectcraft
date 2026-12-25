@@ -13,8 +13,8 @@
 //! example) runs in **its** process. If it crashes, hangs or talks nonsense, EffectCraft stops
 //! it, shows the error on the effect, leaves the frame as it was and starts the helper again
 //! for the next render; an effect that keeps taking its helper down is turned off
-//! ([`blocklist`]). This crate is safe Rust (`unsafe_code = "forbid"`, like the rest of the
-//! workspace), loads no native code and opens no network connection.
+//! ([`blocklist`]). This crate is safe Rust except one call that maps the frame
+//! exchange file ([`frames`]), loads no native code and opens no network connection.
 //!
 //! [`serve`] is the helper side, for helper programs written in Rust.
 //!
@@ -176,7 +176,8 @@ pub fn scan_paths(paths: &[PathBuf], retry: bool) -> Value {
 }
 
 /// Load a file or folder through the helpers that accept its extension (a folder goes to every
-/// helper that loads anything). Returns `{loaded, errors}`.
+/// helper that loads anything; "" asks each of those for what its start left out, its own
+/// folders' effects that weren't ready). Returns `{loaded, errors}`.
 pub fn load_path(path: &str) -> Result<Value, String> {
     let p = Path::new(path);
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
@@ -187,13 +188,18 @@ pub fn load_path(path: &str) -> Result<Value, String> {
         .into_iter()
         .filter(|h| {
             let s = h.status();
-            if p.is_dir() && parts.is_empty() { !s.loads.is_empty() } else { h.loads(&ext) || parts.iter().any(|x| h.loads(x)) }
+            if (p.is_dir() || path.is_empty()) && parts.is_empty() { !s.loads.is_empty() } else { h.loads(&ext) || parts.iter().any(|x| h.loads(x)) }
         })
         .collect();
     if takers.is_empty() {
         return Err(format!("no effect helper loads `{path}` (installed helpers: Effect ▸ Scan for Effect Helpers)"));
     }
     let (mut loaded, mut errors) = (vec![], vec![]);
+    // One load at a time, through to its registration: a helper answers a load with only the
+    // effects it hasn't sent yet, so a second load must not return before the first one's
+    // effects are registered.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _one = lock(&LOADING);
     for h in takers {
         match h.load(path) {
             Ok((effects, errs)) => {
@@ -209,6 +215,77 @@ pub fn load_path(path: &str) -> Result<Value, String> {
     Ok(json!({"loaded": loaded, "errors": errors}))
 }
 
+/// Extensions of the preset files the running helpers read.
+pub fn preset_extensions() -> Vec<String> {
+    let mut v: Vec<String> = lock(helpers()).iter().flat_map(|h| h.status().presets).map(|e| e.to_ascii_lowercase()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The running helpers that read presets, as "name version: extensions": it changes when a helper is
+/// replaced or updated, so presets are listed again.
+pub fn preset_readers() -> Vec<String> {
+    let running = lock(helpers()).clone();
+    let mut v: Vec<String> =
+        running.iter().map(|h| h.status()).filter(|s| !s.presets.is_empty()).map(|s| format!("{} {}: {}", s.name, s.version, s.presets.join(" "))).collect();
+    v.sort();
+    v
+}
+
+/// For each of `paths`: (effect id, preset name, pick) for the presets it holds, from the helpers
+/// that read its extension; `None` when a helper that reads it failed to answer.
+pub fn preset_targets(paths: &[String]) -> Vec<Option<Vec<(String, String, Option<String>)>>> {
+    let mut out = vec![Some(vec![]); paths.len()];
+    let ext = |p: &str| Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+    // A copy: the registry stays unlocked while the helpers answer.
+    let running = lock(helpers()).clone();
+    for h in running {
+        let mine: Vec<usize> = (0..paths.len()).filter(|&i| h.reads_presets(&ext(&paths[i]))).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let asked: Vec<String> = mine.iter().map(|&i| paths[i].clone()).collect();
+        match h.preset_targets(&asked) {
+            Ok(mut t) => {
+                t.truncate(mine.len());
+                for (k, i) in mine.into_iter().enumerate() {
+                    match (t.get_mut(k), &mut out[i]) {
+                        (Some(list), Some(o)) => o.extend(list.drain(..).map(|t| (t.effect, t.name, t.pick))),
+                        // A short answer: the files it left out are not known yet.
+                        _ => out[i] = None,
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("helper {}: listing presets: {e}", h.program().display());
+                for i in mine {
+                    out[i] = None;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The effects preset `path` holds, as (effect id, values by parameter id), and the values no
+/// parameter took; `None` when no helper reads its kind of file.
+pub fn read_preset(path: &str, pick: Option<&str>, layer_size: [f64; 2]) -> Option<Result<PresetValues, String>> {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+    let takers: Vec<Arc<Helper>> = lock(helpers()).iter().filter(|h| h.reads_presets(&ext)).cloned().collect();
+    let mut last = None;
+    for h in takers {
+        match h.read_preset(path, pick, layer_size) {
+            Ok((effects, skipped)) => return Some(Ok((effects.into_iter().map(|e| (e.effect, e.values)).collect(), skipped))),
+            Err(e) => last = Some(e),
+        }
+    }
+    last.map(Err)
+}
+
+/// What [`read_preset`] gives: effects with their values, and the values no parameter took.
+pub type PresetValues = (Vec<(String, Vec<(String, effectcraft_keyframe::Value)>)>, Vec<String>);
+
 /// The helpers and their state: `{helpers: [{program, name, version, loads, running, effects,
 /// restarts, error}], blocked}`.
 pub fn list() -> Value {
@@ -221,6 +298,7 @@ pub fn list() -> Value {
                 "name": s.name,
                 "version": s.version,
                 "loads": s.loads,
+                "presets": s.presets,
                 "running": s.running,
                 "effects": s.effects,
                 "restarts": s.restarts,

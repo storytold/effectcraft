@@ -49,6 +49,9 @@ pub enum ParamUi {
     Gradient,
     /// Not shown in Effect Controls / the timeline (internal data).
     Hidden,
+    /// A plug-in's push button (its value is unused): Effect Controls draws a button that runs
+    /// `effect.pressButton`.
+    Button,
 }
 
 /// Expression attached to a property.

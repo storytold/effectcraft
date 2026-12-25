@@ -165,6 +165,10 @@ impl Backend {
         if let Target::Headless(s) = &mut self.target {
             s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
             s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
+            // What a command does on the caller's behalf (a plug-in button loading the plug-ins its
+            // helper found) is checked like the command itself would be.
+            let gate = confinement.clone();
+            s.command_gate = Some(std::sync::Arc::new(move |_, id, params| gate.check_command(id, params).map(drop).map_err(|e| e.to_string())));
         }
         self.confinement = Some(confinement);
     }

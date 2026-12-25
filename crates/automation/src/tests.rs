@@ -2463,6 +2463,79 @@ fn confined_repro_export_requires_an_explicit_writable_path() {
     assert!(store.list("Repros").is_empty());
 }
 
+/// A confined headless agent presses a plug-in button whose helper found a plug-in folder: the
+/// folder is not loaded, as `effect.helpers.load` itself would be refused.
+#[test]
+fn a_confined_button_press_loads_no_plug_ins() {
+    use crate::confine::Confinement;
+    use effectcraft_engine::effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOADS: AtomicUsize = AtomicUsize::new(0);
+    const ID: &str = "org.test.automation.button-finds";
+    struct Fx(PluginManifest);
+    impl EffectPlugin for Fx {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn press(&self, _: &str, _: &PluginParams, _: f64, _: [f64; 2], _: u64) -> Result<Vec<ParamChange>, String> {
+            Ok(["ec.loadPaths", "ec.presetPaths"].map(|id| ParamChange { id: id.into(), values: vec![], text: Some("C:/elsewhere/plug-ins".into()) }).to_vec())
+        }
+    }
+    let m = PluginManifest {
+        api: 2,
+        id: ID.into(),
+        name: "Finder Fx".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: serde_json::from_value(json!([{"id": "go", "name": "Go", "type": "button"}])).unwrap(),
+    };
+    register_plugin(std::sync::Arc::new(Fx(m))).unwrap();
+    let session = Session {
+        helpers: Some(effectcraft_engine::HelperHooks {
+            scan: |_| json!({"helpers": [], "loaded": [], "errors": []}),
+            load: |_| {
+                LOADS.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"loaded": [], "errors": []}))
+            },
+            list: || json!({"helpers": [], "blocked": []}),
+        }),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = McpServer::new(Backend::headless(session));
+    s.backend().confine(Confinement::new(&[dir.path().to_path_buf()], &[]).unwrap());
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    let l = call_json(&mut s, "execute_command", json!({"command": "layer.newSolid", "params": {}}))["layer"].clone();
+    let fx = call_json(&mut s, "execute_command", json!({"command": "effect.apply", "params": {"layers": [l], "effect": ID}}))["effects"][0].clone();
+    let r = call_json(&mut s, "execute_command", json!({"command": "effect.pressButton", "params": {"layer": l, "effect": fx, "param": "go"}}));
+    assert_eq!(r["found"]["errors"].as_array().map(Vec::len), Some(2), "plug-in and preset folders refused: {r}");
+    // (the loading runs on its own thread: give it time to run if it wrongly got the folder)
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(LOADS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn confined_agents_get_no_plug_in_preset_list() {
+    use crate::confine::Confinement;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = McpServer::new(Backend::headless(Session::default()));
+    s.backend().confine(Confinement::new(&[dir.path().to_path_buf()], &[]).unwrap());
+    for (command, params) in [
+        ("anim.pluginPresets", json!({})),
+        ("anim.refreshPluginPresets", json!({})),
+        ("anim.refreshPluginPresets", json!({"folders": [dir.path()]})),
+        ("anim.refreshPluginPresets", json!({"background": true})),
+    ] {
+        let (content, error) = call(&mut s, "execute_command", json!({"command": command, "params": params}));
+        assert!(error, "{command} {params}: {content:?}");
+    }
+}
+
 // ------------------------------------------------------------------ contact sheets (#3593)
 
 /// A 64 × 64 comp with a white solid fading in from 0 s to 2 s: each time renders another grey.

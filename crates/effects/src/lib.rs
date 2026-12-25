@@ -698,6 +698,11 @@ pub trait EffectHost: Sync {
     fn param_is_static(&self, _effect_index: usize, _id: &str) -> bool {
         false
     }
+    /// The project's quantisation levels (255 at 8 bpc, 32768 at 16), `None` at 32 bpc float
+    /// or when unknown.
+    fn levels(&self) -> Option<f32> {
+        None
+    }
     /// A particle simulation backend (GPU particles; see [`psim`]). `None` = simulate on the
     /// CPU.
     fn particles(&self) -> Option<&dyn psim::ParticleSim> {
@@ -1076,7 +1081,7 @@ pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_
             pr.hold_only = true;
         }
         // (the channels an effect reads: not animatable, as in After Effects)
-        pr.static_only = channel3d::selects_channels(spec.id, ps.id);
+        pr.static_only = channel3d::selects_channels(spec.id, ps.id) || matches!(ps.ui, ParamUi::Button);
         match path.and_then(|path| nested_group(&mut g, ids, path)) {
             Some(sub) => sub.children.push(pr.into()),
             None => g.children.push(pr.into()),

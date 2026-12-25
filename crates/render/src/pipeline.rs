@@ -1133,7 +1133,7 @@ impl<'a> Renderer<'a> {
             linear_aux_encoding: (!self.pipe.linear).then(|| self.pipe.curve()),
             float_depth: self.pipe.levels.is_none(),
             shutter: self.mb_on(ctx, layer).then_some((ctx.comp.shutter_angle, ctx.comp.shutter_phase, ctx.comp.motion_blur_samples)),
-            layer_span: crate::eval::layer_span(self.project, layer),
+            layer_span: crate::eval::plugin_span(self.project, layer),
         };
         // Video effects in stack order (index, group, spec); disabled and audio effects skipped.
         let stack: Vec<(usize, &effectcraft_project::PropGroup, &'static effectcraft_effects::EffectSpec)> = fx

@@ -370,7 +370,7 @@ fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
     if !stable_services() {
         return;
     }
-    for e in effectcraft_host::start_helpers_if_opted_in(session) {
+    for e in effectcraft_host::start_helpers_in_background_if_opted_in(session) {
         log::warn!("effect helpers: {e}");
     }
 }

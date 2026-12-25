@@ -123,6 +123,10 @@ const REFUSED: &[&str] = &[
     "file.executeFile",
     "effect.helpers.scan",
     "effect.helpers.load",
+    // The plug-in preset list is shared by every caller and lists the names and paths of files in
+    // folders saved earlier (also by an unconfined caller): not filtered per read root.
+    "anim.pluginPresets",
+    "anim.refreshPluginPresets",
     "file.revealInFinder",
     "layer.openSource",
     "help.revealLogFile",
