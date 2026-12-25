@@ -6,10 +6,12 @@
 //! - **Text** (text layers): font family/style, size, leading, tracking, stroke width, fill and
 //!   stroke with enable checkboxes; "More" opens the Character panel.
 //! - **Paragraph** (text layers): the seven alignment buttons; "More" opens the Paragraph panel.
+//! - **Background** (text layers): the box behind the text: Show, Fit To, colour, padding,
+//!   corner radius and opacity.
 //! - **Text Animation** (text layers): Add Animator menu.
 
 use effectcraft_engine::keyframe::{Justify, TextDoc, Value};
-use effectcraft_engine::project::{Layer, LayerSource, Property};
+use effectcraft_engine::project::{Layer, LayerSource, ParamUi, Property};
 use effectcraft_engine::render::EvalCtx;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -137,6 +139,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         divider(&p, x0, w, y - 4.0, &t);
         y = paragraph_section(app, ui, &p, &layer, &doc, x0, w, y + 4.0, &mut actions);
         divider(&p, x0, w, y - 4.0, &t);
+        y = background_section(app, ui, &p, &layer, &ectx, x0, w, y + 4.0, &mut actions);
+        divider(&p, x0, w, y - 4.0, &t);
         section_header(app, &p, x0, w, y + 4.0, "Text Animation", "properties.textAnimation");
         y += ROW_H + 10.0;
         // Both buttons grow with their (translated) labels; English keeps its 116 / 84 px.
@@ -192,6 +196,98 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
     }
     watch.end(app, &ctx);
+}
+
+/// Background section of a text layer (a box behind the text that follows the text's size): a
+/// check box that turns it on and off, a line that says why it is not drawn when it can't be,
+/// and, while it is on, its Fit To choice and its numbers. Returns the y below it.
+#[allow(clippy::too_many_arguments)]
+fn background_section(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    layer: &Layer,
+    ectx: &EvalCtx,
+    x0: f32,
+    w: f32,
+    mut y: f32,
+    actions: &mut Actions,
+) -> f32 {
+    let t = app.tokens;
+    let group = layer.props.group("text/background");
+    let on = group.is_some_and(|g| g.get("enabled").is_none_or(|q| q.value.as_bool()));
+    let title = tr("Background");
+    // The check box heads the section; its name is the section's title.
+    app.auto.add("properties.textBackground", Rect::from_min_size(pos2(x0, y), vec2(w, ROW_H)), title);
+    let cr = Rect::from_min_size(pos2(x0, y + (ROW_H - 14.0) / 2.0), vec2(14.0, 14.0));
+    let resp = widgets::checkbox(ui, cr, on, &t, egui::Id::unique("props-text-background"));
+    crate::a11y::check_box(&resp, title, on, true);
+    if resp.changed() {
+        actions.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !on})));
+    }
+    app.auto.add("properties.textBackground.show", cr, title);
+    p.text(pos2(cr.max.x + 8.0, y + ROW_H / 2.0), Align2::LEFT_CENTER, title, Tokens::semibold(12.0), t.text);
+    y += ROW_H + 4.0;
+    let Some(group) = group.filter(|_| on) else { return y + 6.0 };
+    // Where a straight box would be wrong none is drawn: say so, in the normal text colour.
+    if let effectcraft_engine::render::text::BackgroundState::NotDrawn(why) = effectcraft_engine::render::text::background(ectx, layer) {
+        let why = tr(why);
+        let r = Rect::from_min_size(pos2(x0, y), vec2(w, ROW_H));
+        widgets::text_fit(p, r.left_center(), Align2::LEFT_CENTER, why, Tokens::ui(12.0), w, t.text);
+        crate::a11y::readout(ui, egui::Id::unique("props-text-background-note"), r, why);
+        app.auto.add("properties.textBackground.note", r, why);
+        y += ROW_H + 2.0;
+    }
+    if let Some(fit) = group.get("fit")
+        && let ParamUi::Popup { options } = &fit.ui
+    {
+        let label = tr(&fit.name);
+        p.text(pos2(x0, y + 11.0), Align2::LEFT_CENTER, label, Tokens::ui(12.0), t.text);
+        let labels: Vec<String> = options.iter().map(|o| tr(o).to_string()).collect();
+        let cur = (fit.value.as_enum() as usize).min(labels.len().saturating_sub(1));
+        let shown = labels.get(cur).cloned().unwrap_or_default();
+        let lx = x0 + 90f32.max(p.layout_no_wrap(label.to_string(), Tokens::ui(12.0), t.text).size().x + 12.0);
+        let dr = Rect::from_min_size(pos2(lx, y), vec2((x0 + w - lx).clamp(60.0, 160.0), 22.0));
+        let dresp = widgets::dropdown(ui, dr, &shown, &t, egui::Id::unique("props-text-background-fit"));
+        crate::a11y::combo_box(&dresp, label, &shown, true);
+        app.auto.add("properties.textBackground.fit", dr, label);
+        let pop = egui::Id::unique("props-text-background-fit-pop");
+        if dresp.clicked() {
+            widgets::open_popup(ui, pop);
+        }
+        if let Some(i) = widgets::popup_menu(ui, pop, dr.left_bottom(), &labels, Some(cur)) {
+            actions.push(("prop.set".into(), json!({"layer": layer.id.0, "path": "text/background/fit", "value": i, "selected": true})));
+        }
+        y += 26.0;
+    }
+    if let Some(pr) = group.get("color") {
+        let label = tr(&pr.name);
+        p.text(pos2(x0, y + 11.0), Align2::LEFT_CENTER, label, Tokens::ui(12.0), t.text);
+        let c = ectx.value(layer, pr).as_color();
+        let lx = x0 + 90f32.max(p.layout_no_wrap(label.to_string(), Tokens::ui(12.0), t.text).size().x + 12.0);
+        let sw = Rect::from_min_size(pos2(lx, y + 3.0), vec2(16.0, 16.0));
+        let resp = widgets::swatch(ui, sw, c, egui::Id::unique("props-text-background-color"), &t);
+        crate::a11y::role_name(&resp, egui::accesskit::Role::Button, label);
+        app.auto.add("properties.textBackground.color", sw, label);
+        let pop = egui::Id::unique("props-text-background-color-pop");
+        if resp.clicked() {
+            widgets::open_popup(ui, pop);
+        }
+        let mut rgb = [c[0], c[1], c[2]];
+        if crate::widgets::color_popup(ui, pop, sw.left_bottom(), &mut rgb) {
+            actions.push((
+                "prop.set".into(),
+                json!({"layer": layer.id.0, "path": "text/background/color", "value": [rgb[0], rgb[1], rgb[2], c[3]], "merge": "props-text-background-color", "selected": true}),
+            ));
+        }
+        y += 26.0;
+    }
+    for m in ["paddingX", "paddingY", "radius", "opacity"] {
+        let Some(pr) = group.get(m) else { continue };
+        transform_row(app, ui, p, layer, pr, ectx, Rect::from_min_size(pos2(x0, y), vec2(w, ROW_H)), actions);
+        y += ROW_H;
+    }
+    y + 10.0
 }
 
 fn section_header(app: &mut EffectcraftApp, p: &egui::Painter, x0: f32, w: f32, y: f32, title: &str, auto: &str) {

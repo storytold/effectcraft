@@ -663,6 +663,122 @@ pub struct TextGeom {
     /// all fills.
     pub fill_stroke: u32,
     pub blend: BlendMode,
+    /// The layer's Background (`text/background`), measured from the layout before any animator.
+    pub background: BackgroundState,
+}
+
+/// A text layer's Background as it is drawn: filled rectangles behind the letters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextBackground {
+    /// The boxes in layer space, padding included.
+    pub rects: Vec<kurbo::Rect>,
+    /// Corner radius, at most half of a box's short side.
+    pub radius: f64,
+    /// Straight RGBA, alpha already times Opacity.
+    pub color: [f32; 4],
+}
+
+/// What a text layer's Background does at the context time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BackgroundState {
+    /// No Background group, Show is off, or the text shows no character.
+    #[default]
+    None,
+    Drawn(TextBackground),
+    /// On, but not drawn, with the reason in English (the panels translate it): a straight box
+    /// would be wrong for this text.
+    NotDrawn(&'static str),
+}
+
+/// Why a Background that is on is not drawn (see [`BackgroundState::NotDrawn`]).
+pub const BACKGROUND_NOT_ON_PATH: &str = "Not drawn for text on a path";
+pub const BACKGROUND_NOT_VERTICAL: &str = "Not drawn for vertical text";
+pub const BACKGROUND_NOT_PER_CHAR_3D: &str = "Not drawn with per-character 3D";
+pub const BACKGROUND_NOT_EXTRUDED: &str = "Not drawn for extruded text";
+
+/// The layer's Background at the context time (see [`BackgroundState`]).
+pub fn background(ctx: &EvalCtx, layer: &Layer) -> BackgroundState {
+    // (Without a Background that is on, the text is not laid out for this.)
+    if !background_on(ctx, layer) {
+        return BackgroundState::None;
+    }
+    let state = text_geom(ctx, layer).map(|g| g.background).unwrap_or_default();
+    // The Advanced 3D renderer draws extruded text from its outlines, not from the layer's
+    // picture, so the box is not seen there. (A layer in a collapsed precomp is judged by its
+    // own comp's renderer.)
+    if matches!(state, BackgroundState::Drawn(_))
+        && ctx.comp.renderer == effectcraft_project::Renderer::Advanced3D
+        && layer.is_3d()
+        && crate::three_d::adv::scene::extrusion_params(ctx, layer).is_some()
+    {
+        return BackgroundState::NotDrawn(BACKGROUND_NOT_EXTRUDED);
+    }
+    state
+}
+
+/// Whether the layer has a Background group with Show on.
+fn background_on(ctx: &EvalCtx, layer: &Layer) -> bool {
+    layer.props.group("text/background").is_some_and(|bg| bg.get("enabled").is_none_or(|p| ctx.value(layer, p).as_bool()))
+}
+
+/// The Background of `text` laid out as `lay`: the plain layout, before any animator moves,
+/// hides or swaps a character.
+fn background_state(ctx: &EvalCtx, layer: &Layer, text: &PropGroup, lay: &TextLayout) -> BackgroundState {
+    let Some(bg) = text.sub("background").filter(|_| background_on(ctx, layer)) else { return BackgroundState::None };
+    let lines = lay.line_content_rects();
+    let Some(all) = lines.iter().copied().reduce(|a, b| a.union(b)) else { return BackgroundState::None };
+    // A straight box behind bent, turned or separately placed characters would be wrong: none
+    // is drawn, and the layer looks as it does without a Background.
+    if text_path(ctx, layer, text).is_some() {
+        return BackgroundState::NotDrawn(BACKGROUND_NOT_ON_PATH);
+    }
+    if lay.vertical {
+        return BackgroundState::NotDrawn(BACKGROUND_NOT_VERTICAL);
+    }
+    if per_char_3d(ctx, layer) {
+        return BackgroundState::NotDrawn(BACKGROUND_NOT_PER_CHAR_3D);
+    }
+    // Values from keys, expressions or a file can be anything: a number that is not finite
+    // counts as 0, and each is limited to its range, so no huge buffer is asked for.
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let limit = |m: &str, d: f64| finite(ctx.f(layer, bg, m, d)).clamp(0.0, effectcraft_project::build::TEXT_BACKGROUND_MAX);
+    let (px, py) = (limit("paddingX", 12.0), limit("paddingY", 12.0));
+    let rects: Vec<kurbo::Rect> = match bg.get("fit").map(|p| ctx.value(layer, p).as_enum()) {
+        Some(1) => lines.iter().map(|r| r.inflate(px, py)).collect(),
+        // Whole Text, also for a value this build does not know.
+        _ => vec![all.inflate(px, py)],
+    };
+    let short = rects.iter().map(|r| r.width().min(r.height())).fold(f64::INFINITY, f64::min);
+    let radius = limit("radius", 0.0).min(short / 2.0).max(0.0);
+    let mut color =
+        bg.get("color").map_or([0.0, 0.0, 0.0, 1.0], |p| ctx.value(layer, p).as_color()).map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+    color[3] *= (finite(ctx.f(layer, bg, "opacity", 75.0)).clamp(0.0, 100.0) / 100.0) as f32;
+    BackgroundState::Drawn(TextBackground { rects, radius, color })
+}
+
+/// `b` grown to hold `r`, on the left and at the top by whole buffer pixels at scale `s`: what
+/// was drawn into the buffer of `b` lands on the same pixel grid in the larger one, so letters
+/// keep their pixels when a Background is put behind them.
+fn grown_by_pixels(b: kurbo::Rect, r: kurbo::Rect, s: f64) -> kurbo::Rect {
+    let step = |d: f64| (d.max(0.0) * s).ceil() / s;
+    kurbo::Rect::new(b.x0 - step(b.x0 - r.x0), b.y0 - step(b.y0 - r.y0), b.x1.max(r.x1), b.y1.max(r.y1))
+}
+
+/// Fill the Background's boxes under what `img` already holds (boxes mapped by `to_px` from
+/// layer space). All boxes are one shape, so where two overlap the fill is not doubled; and the
+/// letters are not blended with it, they only let it show where they are not solid.
+fn fill_background(bg: &TextBackground, img: &mut Image, to_px: &Mat3) {
+    use kurbo::Shape as _;
+    let path = |r: &kurbo::Rect| if bg.radius > 0.0 { kurbo::RoundedRect::from_rect(*r, bg.radius).to_path(0.1) } else { r.to_path(0.1) };
+    let paths: Vec<BezPath> = bg.rects.iter().map(path).collect();
+    let cov = effectcraft_path::fill_coverage(&paths, to_px, img.width, img.height, FillRule::NonZero);
+    let [r, g, b, a] = bg.color;
+    for (d, c) in img.data.iter_mut().zip(&cov.data) {
+        let k = c * a * (1.0 - d[3]).max(0.0);
+        if k > 0.0 {
+            *d = [d[0] + r * k, d[1] + g * k, d[2] + b * k, d[3] + k];
+        }
+    }
 }
 
 fn adjust_color(base: [f32; 4], rgb: Option<[f32; 4]>, k: f32, hsb: [f64; 3], opacity: f64) -> [f32; 4] {
@@ -919,6 +1035,7 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     let text = layer.props.sub("text")?;
     let lay = layout_doc(&doc);
     note_fonts(ctx, &lay);
+    let background = background_state(ctx, layer, text, &lay);
     let xfs = char_transforms(ctx, layer, text, &lay);
     let three = per_char_3d(ctx, layer);
     let more = text.sub("moreOptions");
@@ -1144,7 +1261,7 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     }
     let fallback = empty_text_frame(&lay, on_path.as_ref(), align);
     let placed = Placed { layout: lay, frames, fallback, on_path: on_path.is_some() };
-    Some((TextGeom { doc, glyphs, fill_stroke, blend }, placed))
+    Some((TextGeom { doc, glyphs, fill_stroke, blend, background }, placed))
 }
 
 fn keep_first_frame(slot: Option<&mut Option<Mat3>>, m: &Mat4, rest: [f64; 2]) {
@@ -1415,12 +1532,29 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>
             bounds = Some(bounds.map_or(b, |a| a.union(b)));
         }
     }
-    let Some(b) = bounds else { return empty() };
+    let background = match &geom.background {
+        BackgroundState::Drawn(bg) if bg.color[3] > 0.0 => Some(bg),
+        _ => None,
+    };
+    // No glyph and no Background: nothing to draw (text that shows no character has no
+    // Background). A Background without glyphs is still drawn: the box is measured from the
+    // text before a Character Value or Offset animator puts in spaces, as when an Opacity
+    // animator hides every letter.
+    let bounds = bounds.or_else(|| background.and_then(|bg| bg.rects.iter().copied().reduce(|a, r| a.union(r))));
+    let Some(mut b) = bounds else { return empty() };
+    if let Some(bg) = background {
+        for r in &bg.rects {
+            b = grown_by_pixels(b, *r, s);
+        }
+    }
     let b = b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0));
     let Some((w, h, offset)) = raster_window(b, s, clip) else { return empty() };
     let mut img = Image::new(w, h);
     let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
     draw_glyphs(&geom, &mut img, &base, s, None);
+    if let Some(bg) = background {
+        fill_background(bg, &mut img, &base);
+    }
     Buf { img, offset, scale: s }
 }
 

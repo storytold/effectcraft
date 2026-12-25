@@ -159,6 +159,28 @@ pub fn text(ids: &mut Ids, doc: TextDoc) -> PropGroup {
     ids.group("text", "Text").with(st).with(pc3).with(path_opts).with(more).with(ids.group("animators", "Animators"))
 }
 
+/// The Background group of a text layer (`text/background`): a filled box behind the text that
+/// follows the text's laid-out size. A layer has none until it is turned on
+/// (`layer.setTextBackground`), so a project without one saves as it always did.
+///
+/// Show and Fit To are fixed choices; the numbers and the colour take keys and expressions. The
+/// renderer limits each value again when it draws (a key, an expression or a file can hold
+/// anything), so the ranges here are what the panels show and what `prop.set` limits a typed
+/// number to.
+pub fn text_background(ids: &mut Ids) -> PropGroup {
+    ids.group("background", "Background")
+        .with(fixed(ids.prop("enabled", "Show", Value::Bool(true)).with_ui(ParamUi::Checkbox)))
+        .with(fixed(ids.prop("fit", "Fit To", Value::Enum(0)).with_ui(popup(&["Whole Text", "Each Line"]))))
+        .with(ids.prop("paddingX", "Padding X", Value::Scalar(12.0)).with_ui(slider(0.0, TEXT_BACKGROUND_MAX, 0.0, 200.0, 1)))
+        .with(ids.prop("paddingY", "Padding Y", Value::Scalar(12.0)).with_ui(slider(0.0, TEXT_BACKGROUND_MAX, 0.0, 200.0, 1)))
+        .with(ids.prop("radius", "Roundness", Value::Scalar(0.0)).with_ui(slider(0.0, TEXT_BACKGROUND_MAX, 0.0, 100.0, 1)))
+        .with(ids.prop("color", "Color", Value::Color([0.0, 0.0, 0.0, 1.0])).with_ui(ParamUi::Color))
+        .with(pct_slider(ids, "opacity", "Opacity", 75.0, 0.0))
+}
+
+/// The largest Padding and Roundness of a text Background, in pixels.
+pub const TEXT_BACKGROUND_MAX: f64 = 1000.0;
+
 /// A text animator with one range selector and the given properties.
 pub fn text_animator(ids: &mut Ids, name: &str, props: Vec<Property>) -> PropGroup {
     let mut g = ids.group("animator", name);
