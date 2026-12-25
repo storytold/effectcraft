@@ -126,6 +126,9 @@ const REFUSED: &[&str] = &[
     "file.revealInFinder",
     "layer.openSource",
     "help.revealLogFile",
+    // Opens its log in the settings folder, or in the temporary folder without one: a path the
+    // agent does not give, so it is not checked. In the open window the log is the person's own.
+    "help.enableLogging",
     // Hands the footage file to the platform's default application.
     "edit.editOriginal",
     "file.autoSave",
@@ -1544,13 +1547,19 @@ mod tests {
         assert!(read(&footage(&inside)).1.is_complete());
     }
 
+    /// These reach files no parameter names, so there is no path to check. Enable Logging's log goes
+    /// to the settings folder, or to the temporary folder without one.
     #[test]
-    fn watch_folder_and_edit_original_are_refused_while_confined() {
+    fn commands_that_reach_files_they_are_not_given_are_refused_while_confined() {
         let dir = std::env::temp_dir();
         let c = Confinement::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
-        for id in ["file.watchFolder", "file.watchFolder.poll", "edit.editOriginal"] {
-            let e = c.check_command(id, &serde_json::json!({"folder": dir.to_string_lossy()})).unwrap_err().to_string();
-            assert!(e.contains("not available while file access is confined"), "{id}: {e}");
+        for id in ["file.watchFolder", "file.watchFolder.poll", "edit.editOriginal", "help.enableLogging"] {
+            let params = serde_json::json!({"folder": dir.to_string_lossy()});
+            let batch = serde_json::json!({"steps": [{"command": id, "params": params}]});
+            for (command, params) in [(id, &params), ("engine.batch", &batch)] {
+                let e = c.check_command(command, params).expect_err(id).to_string();
+                assert!(e.contains(&format!("`{id}` is not available while file access is confined")), "{command}: {e}");
+            }
         }
     }
 
