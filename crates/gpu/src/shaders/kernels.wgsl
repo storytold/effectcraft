@@ -449,7 +449,7 @@ fn glow_ab_t(l: f32) -> f32 {
     return pow(max(t, 0.0), log(0.5) / log(m));
 }
 
-// Glow bright pass. u[0].x = A & B colours; u[0].y = based on alpha; f[0].x = threshold;
+// Glow bright pass. u[0].x = A & B colours; u[0].y = based on alpha; u[0].w = 32 bpc; f[0].x = threshold;
 // f[1] = colour A; f[2] = colour B.
 @compute @workgroup_size(16, 16)
 fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -487,13 +487,15 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Original colours, per channel (effects::misc::glow_bright_channel): gain 8.0 is
         // effects::GLOW_GAIN, 0.0611 is effects::GLOW_KNEE (checked by the test
         // glow_constants_match_the_cpu).
-        let c = max(8.0 * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
+        let v = unpremul_rgb(px.xyz, a);
+        let lo = max(thr - 0.0611, 0.0);
+        let c = clamp((v - vec3<f32>(lo)) / (thr - 0.0611 + 1.0 / 8.0 - lo), vec3<f32>(0.0), vec3<f32>(select(1.0, 3.4e38, P.u[0].w != 0u)));
         textureStore(out, p, vec4<f32>(c * a, ga));
     }
 }
 
-// Glow composite: original `src` with the blurred glow `aux`. u[0].x = 0 on top, 1 behind,
-// 2 none (glow only); u[0].y = based on alpha (intensity also scales the glow's alpha);
+// Glow composite: original `src` with the blurred glow `aux`. u[0].x = 0 the original on top,
+// 1 behind (added), 2 none (glow only); u[0].y = based on alpha (intensity also scales the glow's alpha);
 // f[0].x = intensity.
 @compute @workgroup_size(16, 16)
 fn glow_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -510,7 +512,7 @@ fn glow_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (P.u[0].x == 2u) {
         o = g;
-    } else if (P.u[0].x == 1u) {
+    } else if (P.u[0].x == 0u) {
         let k = 1.0 - o.w;
         o = o + g * k;
     } else {

@@ -209,9 +209,13 @@ pub fn glow_sigma(radius: f64) -> f64 {
 /// 0.65 / 0.8 / 0.9 / 1, orange and light-blue solids at Threshold 40 / 60 / 80 % and Radius 10
 /// / 30 (36 channel values, exact to the 8-bit capture): the glow is linear in each channel,
 /// its gain is the same at every threshold and radius, and channels below the threshold add
-/// nothing (an orange solid glows red only).
-pub fn glow_bright_channel(v: f32, thr: f32) -> f32 {
-    (GLOW_GAIN * (v - thr + GLOW_KNEE)).max(0.0)
+/// nothing (an orange solid glows red only). After Effects 2027 at Intensity 0.25, where nothing
+/// clips, on greys 0 to 1 at Threshold 0 to 50 %: the ramp stops at full strength (in 8 and 16 bpc
+/// projects; a 32 bpc one keeps going, as in the 2026 renders), and near
+/// Threshold 0 it starts at black and is steeper, so black never glows.
+pub fn glow_bright_channel(v: f32, thr: f32, float_depth: bool) -> f32 {
+    let lo = (thr - GLOW_KNEE).max(0.0);
+    ((v - lo) / (thr - GLOW_KNEE + 1.0 / GLOW_GAIN - lo)).clamp(0.0, if float_depth { f32::MAX } else { 1.0 })
 }
 
 /// [`glow_bright_channel`]'s gain and threshold offset. `kernels.wgsl` repeats both as literals;
@@ -220,7 +224,7 @@ pub const GLOW_GAIN: f32 = 8.0;
 pub const GLOW_KNEE: f32 = 0.0611;
 
 /// Glow Operation options (blend modes the glow is applied with).
-pub const GLOW_OPERATIONS: [&str; 17] = [
+pub const GLOW_OPERATIONS: [&str; 18] = [
     "Normal",
     "Add",
     "Multiply",
@@ -238,12 +242,15 @@ pub const GLOW_OPERATIONS: [&str; 17] = [
     "Saturation",
     "Color",
     "Luminosity",
+    // Came later: a saved operation is its place in the list.
+    "None",
 ];
 
-/// Glow's Glow Operation as a blend mode (Add for projects saved before it existed).
-pub fn glow_operation(ctx: &EffectCtx) -> effectcraft_color::BlendMode {
+/// Glow's Glow Operation as a blend mode (Add for projects saved before it existed), or `None` for the
+/// glow alone.
+pub fn glow_operation(ctx: &EffectCtx) -> Option<effectcraft_color::BlendMode> {
     let name = GLOW_OPERATIONS.get(ctx.params.get("glowOperation").map(|v| v.as_enum()).unwrap_or(1) as usize).copied().unwrap_or("Add");
-    effectcraft_color::BlendMode::ALL.iter().copied().find(|m| m.label() == name).unwrap_or(effectcraft_color::BlendMode::Add)
+    (name != "None").then(|| effectcraft_color::BlendMode::ALL.iter().copied().find(|m| m.label() == name).unwrap_or(effectcraft_color::BlendMode::Add))
 }
 
 /// Glow's Arbitrary Map: red, green and blue curves of the glow brightness, as Curves point
@@ -297,35 +304,38 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
             *px = [px[0] * k, px[1] * k, px[2] * k, ga];
         } else {
             // Original colours: each channel of the straight colour against the threshold.
-            let c = [px[0] / a, px[1] / a, px[2] / a].map(|v| glow_bright_channel(v, thr) * a);
+            let c = [px[0] / a, px[1] / a, px[2] / a].map(|v| glow_bright_channel(v, thr, ctx.env.float_depth) * a);
             *px = [c[0], c[1], c[2], ga];
         }
     });
     let s = glow_sigma(radius);
     let blurred = gaussian_blur(&bright, s * kx, s * ky, false);
-    let mode = ctx.params.e("operation");
+    let mode = ctx.params.e("compositeOriginal");
     b.img.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, g)| {
         // Intensity scales the glow's colour; with the colour channels its coverage stays.
         let g = [g[0] * intensity, g[1] * intensity, g[2] * intensity, if alpha_based { g[3] * intensity } else { g[3] }];
         match mode {
-            // Behind: the glow shows only where the original is transparent.
-            1 => {
+            // The original on top: the glow shows only where it is transparent.
+            0 => {
                 let k = 1.0 - o[3];
                 for c in 0..4 {
                     o[c] += g[c] * k;
                 }
             }
-            // None: the glow alone.
-            2 => *o = [g[0], g[1], g[2], g[3]],
-            // On Top with another Glow Operation: that blend mode.
-            _ if glow_op != effectcraft_color::BlendMode::Add => *o = effectcraft_color::blend_pixel(glow_op, *o, g, 0.0),
-            // On Top: add (screen-like add on premultiplied colour; alpha grows by the glow's alpha).
-            _ => {
-                for c in 0..3 {
-                    o[c] += g[c];
+            // Behind (After Effects' default) and None, which look the same in After Effects 2027: the
+            // original blended over the glow by Glow Operation, so Normal hides the glow under an opaque
+            // layer and None leaves the glow alone.
+            _ => match glow_op {
+                None => *o = g,
+                // Add (screen-like add on premultiplied colour; alpha grows by the glow's alpha).
+                Some(effectcraft_color::BlendMode::Add) => {
+                    for c in 0..3 {
+                        o[c] += g[c];
+                    }
+                    o[3] = (o[3] + g[3] * (1.0 - o[3])).min(1.0);
                 }
-                o[3] = (o[3] + g[3] * (1.0 - o[3])).min(1.0);
-            }
+                Some(op) => *o = effectcraft_color::blend_pixel(op, g, *o, 0.0),
+            },
         }
         o[3] = o[3].clamp(0.0, 1.0);
     });
@@ -891,7 +901,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("threshold", "Glow Threshold", num(60.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("radius", "Glow Radius", num(10.0), slider(0.0, 1000.0, 0.0, 100.0, 1)),
                 p("intensity", "Glow Intensity", num(1.0), slider(0.0, 255.0, 0.0, 4.0, 1)),
-                p("operation", "Composite Original", Value::Enum(0), popup(&["On Top", "Behind", "None"])),
+                p("compositeOriginal", "Composite Original", Value::Enum(1), popup(&["On Top", "Behind", "None"])),
                 p("glowOperation", "Glow Operation", Value::Enum(1), popup(&GLOW_OPERATIONS)),
                 p("colors", "Glow Colors", Value::Enum(0), popup(&["Original Colors", "A & B Colors", "Arbitrary Map"])),
                 // Arbitrary Map: "red points | green points | blue points" (Curves format).
@@ -1310,7 +1320,7 @@ mod tests {
                 ("threshold", num(60.0)),
                 ("radius", num(radius)),
                 ("intensity", num(intensity)),
-                ("operation", Value::Enum(operation)),
+                ("compositeOriginal", Value::Enum(operation)),
             ];
             let o = run_fx("ec.stylize.glow", &set, grey.clone(), 0.0, EffectEnv::default());
             for &(d, red) in profile {
@@ -1324,7 +1334,36 @@ mod tests {
         }
     }
 
-    /// After Effects 2026, Glow at Threshold 60 %, Radius 10, Intensity 0.25 on 200 × 200
+    /// Greys 0.02 to 0.7 in After Effects 2027 at Radius 10, Intensity 0.25: what the glow adds.
+    #[test]
+    fn glow_never_lifts_black_and_stops_at_full_strength() {
+        for (thr, want) in
+            [(0.0, [0.0, 20.0, 52.0, 64.0, 64.0]), (0.05, [0.0, 11.0, 29.0, 58.0, 64.0]), (0.1, [0.0, 0.0, 7.0, 33.0, 64.0]), (0.5, [0.0, 0.0, 0.0, 0.0, 64.0])]
+        {
+            for (v, w) in [0.0, 5.0, 13.0, 26.0, 179.0].iter().zip(want) {
+                let got = glow_bright_channel(v / 255.0, thr, false) * 0.25 * 255.0;
+                assert!((got - w).abs() < 2.5, "threshold {thr} grey {v}: {got} for {w}");
+            }
+        }
+    }
+
+    /// After Effects 2027 on an opaque layer: Composite Original On Top hides the glow, Behind (its
+    /// default) shows it through Glow Operation, and there Normal hides it too.
+    #[test]
+    fn glow_shows_on_an_opaque_layer_only_with_the_original_behind() {
+        let plain = scene();
+        let run = |set: &[(&str, Value)]| {
+            let set: Vec<_> = set.iter().cloned().chain([("radius", num(8.0))]).collect();
+            let o = run_fx("ec.stylize.glow", &set, plain.clone(), 0.0, EffectEnv::default());
+            let (x, y) = o.to_px([6.5, 12.5]);
+            o.img.get(x.floor() as i64, y.floor() as i64)[0]
+        };
+        assert!(run(&[]) > 0.4, "the default glows");
+        assert!((run(&[("compositeOriginal", Value::Enum(0))]) - 0.3).abs() < 1e-5);
+        assert!((run(&[("glowOperation", Value::Enum(0))]) - 0.3).abs() < 1e-5);
+    }
+
+    /// After Effects 2026 at 32 bpc, Glow at Threshold 60 %, Radius 10, Intensity 0.25 on 200 × 200
     /// solids over red: the glow 1.5 px outside the left edge, premultiplied (the green / blue
     /// channels of the render, where the red background adds nothing), and its alpha 0.353.
     #[test]
@@ -1342,7 +1381,7 @@ mod tests {
         for (c, ch, ae) in cases {
             let img = effectcraft_raster::Image::filled(200, 200, [c[0], c[1], c[2], 1.0]);
             let set = [("threshold", num(60.0)), ("radius", num(10.0)), ("intensity", num(0.25))];
-            let o = run_fx("ec.stylize.glow", &set, img, 0.0, EffectEnv::default());
+            let o = run_fx("ec.stylize.glow", &set, img, 0.0, EffectEnv { float_depth: true, ..Default::default() });
             let (bx, by) = o.to_px([-1.5, 100.0]);
             let p = o.img.get(bx.floor() as i64, by.floor() as i64);
             assert!((p[ch] * 255.0 - ae).abs() <= 2.5, "{c:?} channel {ch}: {} vs AE {ae}", p[ch] * 255.0);
@@ -1350,7 +1389,8 @@ mod tests {
         }
         // Intensity scales the colour linearly: white at Intensity 1 is 3.7 × its alpha.
         let white = effectcraft_raster::Image::filled(200, 200, [1.0, 1.0, 1.0, 1.0]);
-        let o = run_fx("ec.stylize.glow", &[("threshold", num(60.0)), ("radius", num(10.0))], white, 0.0, EffectEnv::default());
+        let o =
+            run_fx("ec.stylize.glow", &[("threshold", num(60.0)), ("radius", num(10.0))], white, 0.0, EffectEnv { float_depth: true, ..Default::default() });
         let (bx, by) = o.to_px([-1.5, 100.0]);
         let p = o.img.get(bx.floor() as i64, by.floor() as i64);
         assert!((p[1] / p[3] - 3.69).abs() < 0.05, "{p:?}");
@@ -1545,11 +1585,13 @@ mod tests {
                 adjustment: false,
                 env: Default::default()
             }),
-            effectcraft_color::BlendMode::Add
+            Some(effectcraft_color::BlendMode::Add)
         );
         // Arbitrary Map: the glow takes the mapped colour (here pure red for every brightness).
-        let red = run(&[("colors", Value::Enum(2)), ("arbitraryMap", Value::Str("0,1 1,1|0,0 1,0|0,0 1,0".into())), ("operation", Value::Enum(2))]);
+        let red = run(&[("colors", Value::Enum(2)), ("arbitraryMap", Value::Str("0,1 1,1|0,0 1,0|0,0 1,0".into())), ("glowOperation", Value::Enum(17))]);
         let p = red.get(6, 12);
         assert!(p[0] > 0.05 && p[1] < 1e-4 && p[2] < 1e-4, "{p:?}");
+        // Composite Original None looks like Behind, as in After Effects 2027.
+        assert_eq!(run(&[("compositeOriginal", Value::Enum(2))]).0.img.data, add.0.img.data);
     }
 }

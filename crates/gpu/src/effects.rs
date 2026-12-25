@@ -458,7 +458,7 @@ fn directional(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     // Other Glow Operations and the Arbitrary Map render on the CPU.
-    if ctx.params.e("colors") == 2 || effectcraft_effects::glow_operation(ctx) != effectcraft_color::BlendMode::Add {
+    if ctx.params.e("colors") == 2 || effectcraft_effects::glow_operation(ctx) != Some(effectcraft_color::BlendMode::Add) {
         return None;
     }
     let thr = ctx.params.f("threshold") as f32 / 100.0;
@@ -472,7 +472,7 @@ fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         b.pad(e, (radius * 1.5).ceil() as u32 + 2)?;
     }
     let mut p = Params::default();
-    p.u[0] = [use_colors as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), 0];
+    p.u[0] = [use_colors as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), ctx.env.float_depth as u32];
     p.f[0] = [thr, ctx.params.f("colorLoops") as f32, (ctx.params.f("colorPhase") / 360.0) as f32, ctx.params.f("abMidpoint") as f32 / 100.0];
     p.f[1] = ca;
     p.f[2] = cb;
@@ -481,7 +481,7 @@ fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let s = effectcraft_effects::glow_sigma(radius);
     let blurred = gaussian_blur(e, &bright, s * kx, s * ky, false);
     let mut p = Params::default();
-    p.u[0][0] = ctx.params.e("operation").min(2);
+    p.u[0][0] = ctx.params.e("compositeOriginal").min(1);
     p.u[0][1] = (ctx.params.e("based") == 0) as u32;
     p.f[0][0] = intensity;
     let out = e.scratch(b.img.width, b.img.height);

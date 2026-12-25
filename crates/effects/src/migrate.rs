@@ -297,6 +297,20 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         pr.keys.clear();
         pr.ui = ParamUi::Layer;
     }
+    // Glow's Composite Original was called `operation` and had On Top and Behind the wrong way
+    // round: each project keeps its look.
+    if spec.id == "ec.stylize.glow"
+        && let Some(pr) = g.get_mut("operation")
+    {
+        pr.match_id = "compositeOriginal".into();
+        let swap = |v: &mut Value| {
+            if let Value::Enum(i @ (0 | 1)) = v {
+                *i = 1 - *i;
+            }
+        };
+        swap(&mut pr.value);
+        pr.keys.iter_mut().for_each(|k| swap(&mut k.value));
+    }
     // Card Wipe's Y and Z jitter speeds are new: earlier projects moved every axis at the
     // single Jitter Speed, so the new speeds start from it, keyframes and expression included.
     let mut jitter_seed: Vec<(&str, Property)> = Vec::new();
@@ -607,6 +621,20 @@ mod tests {
         assert!(pr.static_only && pr.keys.is_empty());
         assert_eq!(pr.value, Value::Enum(2));
         assert!(g.get_mut("layerName").unwrap().expr.is_none());
+    }
+
+    #[test]
+    fn a_saved_glow_keeps_its_look() {
+        let spec = crate::find("ec.stylize.glow").unwrap();
+        for (old, new) in [(0, 1), (1, 0), (2, 2)] {
+            let mut next = 1;
+            let mut g = crate::instantiate(spec, &mut Ids(&mut next), "Glow", [100.0, 50.0]);
+            let pr = g.get_mut("compositeOriginal").unwrap();
+            (pr.match_id, pr.value) = ("operation".into(), Value::Enum(old));
+            assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+            assert_eq!(g.get("compositeOriginal").unwrap().value, Value::Enum(new));
+            assert!(g.get("operation").is_none());
+        }
     }
 
     #[test]

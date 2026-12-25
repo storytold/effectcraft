@@ -1004,7 +1004,7 @@ fn fxs_glow_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (P.u[0].y != 0u) {
         g.w = gs.w * P.f[0].x;
     }
-    var o = blend_pixel(P.u[0].x, textureLoad(src, p, 0), g, 0.0);
+    var o = blend_pixel(P.u[0].x, g, textureLoad(src, p, 0), 0.0);
     o.w = clamp(o.w, 0.0, 1.0);
     textureStore(out, p, o);
 }

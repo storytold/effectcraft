@@ -894,7 +894,7 @@ fn corner_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 /// Glow settings the base kernel in `effects.rs` leaves to the CPU (another Glow Operation or
 /// the Arbitrary Map) and [`glow`] implements.
 pub(crate) fn glow_extra(ctx: &EffectCtx) -> bool {
-    ctx.params.e("colors") == 2 || effectcraft_effects::glow_operation(ctx) != BlendMode::Add
+    ctx.params.e("colors") == 2 || effectcraft_effects::glow_operation(ctx) != Some(BlendMode::Add)
 }
 
 /// misc::glow with any Glow Operation and the Arbitrary Map.
@@ -908,7 +908,7 @@ pub(crate) fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         b.pad(e, (radius * 1.5).ceil() as u32 + 2)?;
     }
     let mut p = Params::default();
-    p.u[0] = [(colors == 1) as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), 0];
+    p.u[0] = [(colors == 1) as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), ctx.env.float_depth as u32];
     p.f[0] = [thr, ctx.params.f("colorLoops") as f32, (ctx.params.f("colorPhase") / 360.0) as f32, ctx.params.f("abMidpoint") as f32 / 100.0];
     let bright = e.image(b.img.width, b.img.height);
     if colors == 2 {
@@ -937,17 +937,18 @@ pub(crate) fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     }
     let s = effectcraft_effects::glow_sigma(radius);
     let blurred = gaussian_blur(e, &bright, s * kx, s * ky, false);
-    let operation = ctx.params.e("operation");
+    let composite = ctx.params.e("compositeOriginal");
     let glow_op = effectcraft_effects::glow_operation(ctx);
     let mut p = Params::default();
     p.u[0][1] = (ctx.params.e("based") == 0) as u32;
     p.f[0][0] = intensity;
     let out = e.scratch(b.img.width, b.img.height);
-    if operation == 0 && glow_op != BlendMode::Add {
-        p.u[0][0] = ops::mode_id(glow_op);
+    if let Some(op) = glow_op.filter(|op| composite != 0 && *op != BlendMode::Add) {
+        p.u[0][0] = ops::mode_id(op);
         e.pixels("fxs_glow_op", &p, &b.img, Some(&blurred), &out, None);
     } else {
-        p.u[0][0] = operation.min(2);
+        // 2: the glow alone (Glow Operation None).
+        p.u[0][0] = if composite != 0 && glow_op.is_none() { 2 } else { composite.min(1) };
         e.pixels("glow_combine", &p, &b.img, Some(&blurred), &out, None);
     }
     b.img = out;
