@@ -56,9 +56,10 @@ const CHANNEL_PARAMS: [(&str, &[&str]); 5] = [
     ("ec.3d.identifier", &["channelType"]),
 ];
 
-/// Does parameter `param` of effect `effect` pick the channels it reads ([`CHANNEL_PARAMS`])?
+/// Does parameter `param` of effect `effect` pick the channels it reads ([`CHANNEL_PARAMS`], or a
+/// plug-in's channel parameter, [`crate::layer_channel::is_channel_param`])?
 pub fn selects_channels(effect: &str, param: &str) -> bool {
-    CHANNEL_PARAMS.iter().any(|(e, ps)| *e == effect && ps.contains(&param))
+    CHANNEL_PARAMS.iter().any(|(e, ps)| *e == effect && ps.contains(&param)) || crate::layer_channel::is_channel_param(effect, param)
 }
 
 /// Does effect `id` read its layer's auxiliary channels ([`crate::EffectHost::aux`])? The media

@@ -407,3 +407,40 @@ fn importing_a_keyed_channel_selection_says_so() {
     assert!(said, "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A plug-in effect's channel parameter (manifest type `channel`) on another layer declares the
+/// group it reads for the footage of the layer it points at: that file's channels are given
+/// with the group, so only it is decoded with the picture.
+#[test]
+fn a_plugin_channel_parameter_declares_its_group_for_the_chosen_footage() {
+    use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_raster::channels3d::{AuxLookup, AuxNeed};
+    struct Reader(PluginManifest);
+    impl EffectPlugin for Reader {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let m: PluginManifest =
+        serde_json::from_value(json!({"api": 2, "id": "org.test.auxfootage.channel", "name": "Channel Reader", "category": "Test", "params": [
+            {"id": "src", "name": "Passes", "type": "layer"},
+            {"id": "ch", "name": "Albedo", "type": "channel", "layer": "src", "default": "albedo"}
+        ]}))
+        .unwrap();
+    register_plugin(Arc::new(Reader(m))).unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut s = session(&rec);
+    let item = import(&mut s, "/renders/passes.exr");
+    let shot = add_layer(&mut s, &item);
+    let solid = s.execute("layer.newSolid", json!({"color": "#000000", "width": 8, "height": 4})).unwrap()["layer"].as_u64().unwrap();
+    let fx = s.execute_checked("effect.apply", json!({"effect": "org.test.auxfootage.channel", "layers": [solid]})).unwrap()["effects"][0].as_u64().unwrap();
+    assert_eq!(rec.last(), paths(&[]), "no layer chosen yet: nothing is read");
+    let src = s.active_comp().unwrap().layer(effectcraft_project::LayerId(solid)).unwrap().props.find_group(fx).unwrap().get("src").unwrap().uid;
+    s.execute_checked("prop.set", json!({"layer": solid, "prop": src, "value": shot})).unwrap();
+    assert_eq!(rec.last(), paths(&["/renders/passes.exr"]));
+    let needs = rec.needs.lock().unwrap().clone();
+    assert_eq!(needs, vec![("/renders/passes.exr".to_string(), AuxNeed::Lookups(vec![AuxLookup::Layer("albedo".into())]))]);
+}
