@@ -40,9 +40,17 @@ fn comps_are_added_together_and_undone_together() {
     assert_eq!(r["items"].as_array().map(Vec::len), Some(3));
     let names: Vec<String> = queue.iter().filter_map(|i| s.resolve_output(i)).map(|o| file_name(&o).to_string()).collect();
     assert_eq!(names, ["Alpha.mp4", "Beta.mp4", "Gamma.mp4"], "each output is named after its comp");
+    let mut listed = s.execute("renderQueue.list", json!({})).unwrap();
+    // Only the add command also returns the new id under "item".
+    for row in listed["items"].as_array_mut().unwrap() {
+        assert!(row.get("item").is_none());
+        row["item"] = row["id"].clone();
+    }
+    assert_eq!(listed["items"], r["items"]);
     assert_eq!(s.history.undo.len(), steps + 1, "one undo step");
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.project.render_queue.is_empty(), "one undo removes all three");
+    assert_eq!(s.execute("renderQueue.list", json!({})).unwrap()["items"], json!([]));
 }
 
 #[test]
