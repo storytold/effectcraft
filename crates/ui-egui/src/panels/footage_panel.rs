@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use effectcraft_engine::commands::footage_panel;
 use effectcraft_engine::project::{FootageKind, ItemKind};
 use effectcraft_engine::render::CancellableFootage;
-use effectcraft_engine::time::Tick;
+use effectcraft_engine::time::{FrameRate, Tick};
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
@@ -26,6 +26,49 @@ type FrameKey = (u64, i64, u64, u64, [u32; 2]);
 type Shown = (FrameKey, Option<(egui::TextureHandle, [u32; 2])>);
 /// A read in flight: its key, its cancel flag, and the slot its frame lands in.
 type Pending = (FrameKey, Arc<AtomicBool>, Arc<Mutex<Option<Option<egui::ColorImage>>>>);
+/// Playback's read-ahead: the last frame asked for, and the frames read but not yet due, oldest first.
+type Ahead = (FrameKey, Vec<Shown>);
+/// Frames playback may read ahead of its clock.
+const AHEAD: i64 = 4;
+
+/// Drops playback's frames read ahead and calls off the read in flight with them.
+fn drop_read_ahead(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        if d.remove_temp::<Ahead>(egui::Id::unique("footage-panel-ahead")).is_some()
+            && let Some((_, cancel, _)) = d.get_temp::<Pending>(egui::Id::unique("footage-panel-read"))
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+/// Playback's read-ahead at frame `key` (clock frame `now`); pause, another item, a reload, a new
+/// size or a jump back (the loop to the start) drops it.
+fn read_ahead(ctx: &egui::Context, playing: bool, key: FrameKey, now: i64, fr: FrameRate) -> Option<Ahead> {
+    let ahead: Ahead = ctx.data(|d| d.get_temp(egui::Id::unique("footage-panel-ahead")))?;
+    let last = ahead.0;
+    if playing && (last.0, last.2, last.3, last.4) == (key.0, key.2, key.3, key.4) && fr.frame_at(Tick(last.1)) <= now.saturating_add(AHEAD) {
+        return Some(ahead);
+    }
+    drop_read_ahead(ctx);
+    None
+}
+
+/// The frame playback reads next, at clock frame `now`: the one after `last` (the last asked for;
+/// `None`: none yet, and `now` is up if `now_shown`), or `now` once that is more than AHEAD behind;
+/// none more than AHEAD ahead or past the end.
+fn next_read(fr: FrameRate, last: Option<i64>, now: i64, now_shown: bool, dur: Tick) -> Option<Tick> {
+    let next = last.map_or(if now_shown { now.saturating_add(1) } else { now }, |l| l.saturating_add(1));
+    let next = if next.saturating_add(AHEAD) < now { now } else { next };
+    let at = fr.tick_of(next);
+    (next <= now.saturating_add(AHEAD) && at < dur).then_some(at)
+}
+
+/// Takes the latest of `frames` read ahead that the clock (at tick `t`) has got to, dropping older ones.
+fn take_due(frames: &mut Vec<Shown>, t: i64) -> Option<Shown> {
+    let i = frames.iter().rposition(|(k, _)| k.1 <= t)?;
+    frames.drain(..=i).next_back()
+}
 
 /// The Footage panel for the item opened into it: the frame at the panel's current time (read off
 /// the UI thread at its drawn size, kept per item, time and session revision), a ruler with the
@@ -59,7 +102,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let (dur, fr) = match &footage {
         Some(f) if f.kind != FootageKind::Still && f.duration > Tick::ZERO => (f.duration, f.frame_rate),
         Some(f) => (Tick::from_seconds_f64(10.0), f.frame_rate),
-        None => (Tick::from_seconds_f64(10.0), effectcraft_engine::time::FrameRate::FPS_30),
+        None => (Tick::from_seconds_f64(10.0), FrameRate::FPS_30),
     };
     // Title strip.
     let top = Rect::from_min_size(rect.min, vec2(rect.width(), 24.0));
@@ -87,9 +130,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             // At the footage's own size, an unsized read shares the frame the viewer caches.
             .filter(|&[w, h]| (w, h) != (f.width, f.height));
         let reloads = app.session.footage_reloads.load(Ordering::Relaxed);
-        let key = (view.item.0, view.time.0, app.session.revision, reloads, size.unwrap_or_default());
-        let (sid, pid) = (egui::Id::unique("footage-panel-tex"), egui::Id::unique("footage-panel-read"));
+        let revision = app.session.revision;
+        let key_at = |at: Tick| (view.item.0, at.0, revision, reloads, size.unwrap_or_default());
+        let key = key_at(view.time);
+        let (sid, pid, aid) = (egui::Id::unique("footage-panel-tex"), egui::Id::unique("footage-panel-read"), egui::Id::unique("footage-panel-ahead"));
         let mut shown: Option<Shown> = ctx.data(|d| d.get_temp(sid));
+        let now = fr.frame_at(view.time);
+        let mut ahead = read_ahead(&ctx, playing, key, now, fr);
         let pending: Option<Pending> = ctx.data(|d| d.get_temp(pid));
         let mut busy = pending.is_some();
         if let Some((pkey, cancel, slot)) = pending {
@@ -105,11 +152,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         (crate::frames::load_fitted(&ctx, "footage-panel", ci, egui::TextureOptions::LINEAR), wh)
                     });
                     let done: Shown = (pkey, tex);
-                    ctx.data_mut(|d| {
-                        d.insert_temp(sid, done.clone());
-                        d.remove::<Pending>(pid);
-                    });
-                    (shown, busy) = (Some(done), false);
+                    ctx.data_mut(|d| d.remove::<Pending>(pid));
+                    busy = false;
+                    // Playing, a frame read ahead waits for the clock.
+                    match &mut ahead {
+                        Some((_, frames)) if pkey != key => frames.push(done),
+                        _ => {
+                            ctx.data_mut(|d| d.insert_temp(sid, done.clone()));
+                            shown = Some(done);
+                        }
+                    }
                 }
                 // A later time replaces the read: call it off, but wait for it to end, so footage
                 // that decodes to the end anyway (stills, EXR, sequences) runs one read at a time.
@@ -118,9 +170,17 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 None => {}
             }
         }
+        // The latest frame read ahead that the clock has got to goes up; older ones are dropped.
+        if let Some(due) = ahead.as_mut().and_then(|(_, frames)| take_due(frames, key.1)) {
+            ctx.data_mut(|d| d.insert_temp(sid, due.clone()));
+            shown = Some(due);
+        }
+        // Playing reads ahead of the clock; paused, the frame at the panel's time.
+        let up = shown.as_ref().is_some_and(|(k, _)| *k == key);
+        let want = if playing { next_read(fr, ahead.as_ref().map(|(last, _)| fr.frame_at(Tick(last.1))), now, up, dur) } else { (!up).then_some(view.time) };
         // ponytail: a thread per read, as Project panel thumbnails do; a long-lived worker if spawning shows up in profiles.
-        if !busy && shown.as_ref().is_none_or(|(k, _)| *k != key) {
-            let (source, item, f, t) = (app.session.footage.clone(), view.item, f.clone(), view.time);
+        if !busy && let Some(at) = want {
+            let (source, item, f, t) = (app.session.footage.clone(), view.item, f.clone(), at);
             let settings = app.session.project.settings.clone();
             let (cancel, slot) = (Arc::<AtomicBool>::default(), Arc::<Mutex<_>>::default());
             let (job_cancel, job_slot, wake, viewport) = (cancel.clone(), Arc::clone(&slot), ctx.clone(), ctx.viewport_id());
@@ -148,8 +208,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 std::thread::Builder::new().name("footage-panel".into()).spawn(job).is_ok()
             };
             if started {
-                ctx.data_mut(|d| d.insert_temp::<Pending>(pid, (key, cancel, slot)));
+                ctx.data_mut(|d| d.insert_temp::<Pending>(pid, (key_at(at), cancel, slot)));
+                // (Paused, there is no read-ahead.)
+                let frames = ahead.map(|(_, frames)| frames).unwrap_or_default();
+                ahead = playing.then(|| (key_at(at), frames));
             }
+        }
+        if let Some(a) = ahead {
+            ctx.data_mut(|d| d.insert_temp(aid, a));
         }
         if let Some((tex, [w, h])) = shown.filter(|(k, _)| k.0 == view.item.0).and_then(|(_, tex)| tex) {
             let s = ((area.width() - 20.0) / w as f32).min((area.height() - 20.0) / h as f32).max(0.01);
@@ -179,6 +245,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     p.rect_filled(Rect::from_min_max(pos2(x_of(a), ruler.max.y - 4.0), pos2(x_of(b), ruler.max.y)), 0.0, t.work_area);
     let cx = x_of(view.time);
     p.line_segment([pos2(cx, ruler.min.y), pos2(cx, ruler.max.y)], Stroke::new(1.5, t.cti));
+    let pos_id = egui::Id::unique("footage-play-clock");
     let resp = ui.interact(ruler, egui::Id::unique("footage-ruler"), Sense::click_and_drag());
     app.auto.add("footage.ruler", ruler, "Time ruler");
     if (resp.clicked() || resp.dragged())
@@ -186,6 +253,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     {
         let s = ((pt.x - ruler.min.x) / ruler.width()).clamp(0.0, 1.0) as f64 * dur.seconds();
         kit::exec(app, "footage.setTime", json!({"time": s}));
+        // Playback goes on from the scrubbed time, without the frames read ahead before it.
+        ctx.data_mut(|d| d.remove::<f64>(pos_id));
+        if app.session.state.footage_panel.as_ref().is_some_and(|v| v.time != view.time) {
+            drop_read_ahead(&ctx);
+        }
     }
     // Playback.
     if playing {
@@ -193,15 +265,18 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         // clock: adding one repaint's dt to the snapped time rounds back to the same frame
         // whenever dt is at most half a frame (60 Hz on 30 fps), and playback would stall.
         // A clock more than a frame from the panel's time is stale (a scrub, a new item): restart there.
-        let pos_id = egui::Id::unique("footage-play-clock");
         let frame = fr.frame_duration().seconds();
-        let pos: f64 = ctx.data(|d| d.get_temp(pos_id)).filter(|p: &f64| (p - view.time.seconds()).abs() < frame).unwrap_or(view.time.seconds());
+        // (The time now: a scrub this frame has moved it.)
+        let now = app.session.state.footage_panel.as_ref().map_or(view.time, |v| v.time).seconds();
+        let pos: f64 = ctx.data(|d| d.get_temp(pos_id)).filter(|p: &f64| (p - now).abs() < frame).unwrap_or(now);
         let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
         let next = pos + dt;
         let next = if next >= dur.seconds() - frame { 0.0 } else { next };
         ctx.data_mut(|d| d.insert_temp(pos_id, next));
         let _ = app.session.execute("footage.setTime", json!({"time": next}));
-        ctx.request_repaint();
+        // Repaint when the next frame is due: when the clock passes the midpoint `footage.setTime` rounds at.
+        let due = ((next / frame).round() + 0.5) * frame - next;
+        ctx.request_repaint_after(std::time::Duration::try_from_secs_f64(due).unwrap_or_default());
     }
     // Controls.
     let y = bar.min.y + 5.0;
