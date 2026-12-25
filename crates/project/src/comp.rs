@@ -161,6 +161,12 @@ pub struct Comp {
     pub preserve_resolution: bool,
     #[serde(default)]
     pub poster_time: Tick,
+    /// The poster time was chosen (Composition ▸ Set Poster Time), so a `poster_time` of 0 is
+    /// the chosen first frame rather than "none chosen". Absent (false) in older projects and
+    /// until a poster time is set, where a nonzero `poster_time` still counts as chosen
+    /// ([`Comp::poster_chosen`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub poster_set: bool,
     /// Global Light for layer styles (Layer ▸ Layer Styles ▸ Blending Options).
     #[serde(default)]
     pub global_light: styles::GlobalLight,
@@ -243,6 +249,7 @@ impl Comp {
             preserve_frame_rate: false,
             preserve_resolution: false,
             poster_time: Tick::ZERO,
+            poster_set: false,
             guides: vec![],
             global_light: styles::GlobalLight::default(),
             essential: None,
@@ -254,6 +261,12 @@ impl Comp {
     /// starts or after it ends (a precomp layer trimmed or remapped past it).
     pub fn covers(&self, t: Tick) -> bool {
         t >= Tick::ZERO && t < self.duration
+    }
+
+    /// Whether `poster_time` was chosen: set with Set Poster Time (also at 0), or nonzero, as
+    /// projects saved before [`Comp::poster_set`] existed only stored a time.
+    pub fn poster_chosen(&self) -> bool {
+        self.poster_set || self.poster_time != Tick::ZERO
     }
 
     /// A new, empty composition with this one's settings (frame rate, pixel aspect, background,
@@ -396,6 +409,7 @@ impl Comp {
             preserve_frame_rate,
             preserve_resolution,
             poster_time,
+            poster_set,
             global_light,
             guides,
             essential,
@@ -420,6 +434,7 @@ impl Comp {
             && *preserve_frame_rate == o.preserve_frame_rate
             && *preserve_resolution == o.preserve_resolution
             && *poster_time == o.poster_time
+            && *poster_set == o.poster_set
             && *global_light == o.global_light
             && *guides == o.guides
             && *essential == o.essential
