@@ -34,9 +34,16 @@ fn trim_half_square() {
 
 #[test]
 fn trim_empty_keeps_slot() {
-    let t = trim(&[sq(0.0, 0.0, 10.0)], 30.0, 30.0, 0.0);
-    assert_eq!(t.len(), 1);
-    assert!(t[0].elements().is_empty());
+    let paths = [sq(0.0, 0.0, 10.0), circle(20.0, 0.0, 5.0)];
+    for op in [trim, trim_individually] {
+        for (s, e) in [(30.0, 30.0), (30.0 + 5e-8, 30.0), (-50.0, -1.0)] {
+            let t = op(&paths, s, e, -450.0);
+            assert_eq!(t.len(), paths.len());
+            assert!(t.iter().all(|p| p.elements().is_empty()));
+        }
+        assert_eq!(op(&paths, 100.0, 5e-8, 720.0), paths);
+        assert!(matches!(trim_range(30.0 + 2e-7, 30.0), TrimRange::Partial(..)));
+    }
 }
 
 #[test]
