@@ -12,6 +12,13 @@ pub(crate) struct Source<'a> {
     pub bg: [f32; 3],
 }
 
+/// Clamp to 0..=1, mapping NaN to 0 (`f32::clamp` passes NaN through) so a NaN render
+/// sample is black or transparent, as on the 8-bit path.
+#[inline]
+fn unit(v: f32) -> f32 {
+    if v > 0.0 { v.min(1.0) } else { 0.0 }
+}
+
 impl Source<'_> {
     /// Codec padding is black even over a coloured background, as in `fit`.
     #[inline]
@@ -21,7 +28,7 @@ impl Source<'_> {
             return [0.0; 4];
         }
         let p = self.img.data[y * w + x];
-        let a = p[3].clamp(0.0, 1.0);
+        let a = unit(p[3]);
         let rgb = match self.channels {
             Channels::Alpha => [a; 3],
             Channels::Rgb => [0, 1, 2].map(|i| p[i] + self.bg[i] * (1.0 - a)),
@@ -31,7 +38,7 @@ impl Source<'_> {
                 AlphaMode::Premultiplied => [0, 1, 2].map(|i| p[i].min(a)),
             },
         };
-        let [r, g, b] = rgb.map(|v| v.clamp(0.0, 1.0));
+        let [r, g, b] = rgb.map(unit);
         [r, g, b, a]
     }
 
@@ -165,6 +172,19 @@ mod tests {
         assert!(frame.y[0] < frame.y[1], "{:?}", frame.y);
         let alpha = frame.alpha.unwrap();
         assert!(alpha[0] < alpha[1], "{alpha:?}");
+    }
+
+    #[test]
+    fn nan_samples_pack_as_black_and_transparent() {
+        let mut img = Image::new(1, 1);
+        img.data[0] = [f32::NAN; 4];
+        for (channels, bg) in [(Channels::Rgb, [f32::NAN; 3]), (Channels::Alpha, [0.0; 3]), (Channels::Rgba, [0.0; 3])] {
+            let source = Source { img: &img, channels, mode: AlphaMode::Premultiplied, bg };
+            assert_eq!(source.pixel(0, 0), [0.0; 4]);
+            let (mut y, mut u, mut v) = ([0; 1], [0; 1], [0; 1]);
+            source.pack::<1, 1>(1, &mut y, &mut u, &mut v);
+            assert_eq!((y[0], u[0], v[0]), (64 * 4, 512 * 4, 512 * 4));
+        }
     }
 
     #[test]

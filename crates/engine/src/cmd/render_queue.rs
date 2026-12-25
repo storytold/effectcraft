@@ -976,7 +976,7 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
         .map(|f| {
             json!({
                 "id": format!("{f:?}"),
-                "label": if *f == OutputFormat::WebM { "WebM" } else { f.label() },
+                "label": f.label(),
                 "extension": f.extension(),
                 "sequence": f.is_sequence(),
                 "bitDepths": f.bit_depths(),

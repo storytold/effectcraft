@@ -125,7 +125,7 @@ impl GopCache {
         Some(Self { frames: Vec::new(), interval, end: total - total % interval, misses: 0 })
     }
 
-    fn remember(&mut self, p: &mut Planes, packet: &Packet, budget: usize) -> bool {
+    fn remember(&mut self, p: &Planes, packet: &Packet, budget: usize) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
         }
@@ -138,7 +138,7 @@ impl GopCache {
         if bytes > budget {
             return false;
         }
-        let input = held.map_or_else(|| Arc::new(std::mem::take(p)), |f| Arc::clone(&f.input));
+        let input = held.map_or_else(|| Arc::new(p.clone()), |f| Arc::clone(&f.input));
         self.frames.push(CachedFrame { input, packet: packet.clone(), bytes });
         true
     }
@@ -197,12 +197,8 @@ impl VideoEncoder for Hevc<'_> {
     }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         let (w, h) = (self.w as usize, self.h as usize);
-        match pixels {
-            Pixels::Main10(p) if self.bits == 10 => self.planes = p.clone(),
-            Pixels::Rgba(rgba) => rgba_to_yuv420_bits(rgba, w, h, self.bits, &mut self.planes.y, &mut self.planes.u, &mut self.planes.v),
-            _ => return Err(enc_err("unexpected HEVC/AV1 input")),
-        }
-        let p = &mut self.planes;
+        // Main10 planes are encoded where they are; only a frame the GOP cache keeps is copied.
+        let p = self.planes.prepare(pixels, w, h, self.bits)?;
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
         // may be skipped: on divergence rebuild the prefix in the same encoder.
@@ -378,10 +374,10 @@ mod tests {
         let input = || Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] };
         let mut packet = Packet { data: vec![0; 10], key: true, cto: 0 };
         let budget = 16 * 16 * 3 + 2 * packet.data.len();
-        assert!(cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
         packet.key = false;
-        assert!(cache.remember(&mut input(), &packet, budget));
-        assert!(!cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
+        assert!(!cache.remember(&input(), &packet, budget));
     }
 
     #[test]
