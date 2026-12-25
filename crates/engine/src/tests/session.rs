@@ -421,33 +421,55 @@ fn skip_imported_keeps_the_picked_order_of_held_and_new_files() {
 }
 
 /// A held file picked again may have been written again: the item that holds it shows the file as it is now, one undo
-/// step when something changed, and its pictures are read again.
+/// step when something changed, and its pictures are read again. An unchanged file keeps its cached pictures; a file
+/// whose state on disk can't be told does not.
 #[test]
 fn skip_imported_reads_a_held_file_again() {
     use effectcraft_project::{ItemId, ItemKind};
+    let dir = std::env::temp_dir().join(format!("ec-test-held-again-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.png").to_str().unwrap().to_string();
+    let purged = |s: &mut Session| s.drain_events().iter().any(|e| matches!(e, crate::Event::PurgeCaches));
     for background in [false, true] {
+        std::fs::write(&path, b"first").unwrap();
         let (mut s, probe) = stills();
-        let held = ItemId(s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap()["items"][0].as_u64().unwrap());
+        let held = ItemId(s.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap());
         let width = |s: &Session| match s.project.item(held).map(|i| &i.kind) {
             Some(ItemKind::Footage(f)) => f.width,
             _ => 0,
         };
-        let again = json!({"paths": ["/drop/a.png"], "skipImported": true, "background": background});
+        let again = json!({"paths": [path], "skipImported": true, "background": background});
+        let import = |s: &mut Session| {
+            s.execute("file.import", again.clone()).unwrap();
+            s.execute("jobs.wait", json!({})).unwrap();
+        };
         let (first, undo) = (width(&s), s.history.undo.len());
+        s.drain_events();
         s.take_reloaded_paths();
-        s.execute("file.import", again.clone()).unwrap();
-        s.execute("jobs.wait", json!({})).unwrap();
-        assert!(s.take_reloaded_paths().contains("/drop/a.png"), "its pixels are read again");
+        import(&mut s);
+        assert!(!purged(&mut s) && s.take_reloaded_paths().is_empty(), "background {background}: an unchanged file keeps the previews");
         assert_eq!(s.history.undo.len(), undo, "an unchanged file changes nothing");
+        if background {
+            assert_eq!(s.job_log.last().unwrap().message, "Already in the project: a.png");
+        }
 
+        std::fs::write(&path, b"written again").unwrap();
         probe.width.store(200, std::sync::atomic::Ordering::SeqCst);
-        s.execute("file.import", again).unwrap();
-        s.execute("jobs.wait", json!({})).unwrap();
+        import(&mut s);
+        assert!(purged(&mut s) && s.take_reloaded_paths().contains(&path), "background {background}: its pixels are read again");
         assert!(width(&s) > first, "background {background}: the item follows its file");
         assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
         s.execute("edit.undo", json!({})).unwrap();
         assert_eq!(width(&s), first);
+        import(&mut s);
+        assert!(width(&s) > first, "picked again after Undo, the item follows its file again");
+
+        std::fs::remove_file(&path).unwrap();
+        s.drain_events();
+        import(&mut s);
+        assert!(purged(&mut s), "background {background}: nothing tells that it is the same file");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The page of an import is the page of its documents: a still picked with a PDF is still held.

@@ -431,6 +431,7 @@ fn dropped_files_show_import_progress_then_the_items_they_made() {
     step_until(&mut h, |h| h.state().session.state.project_selection == [first]);
     h.run_steps(2);
     assert_eq!(items(&h), 3, "no second copy");
+    assert_eq!(h.state().auto.find("toast").map(|e| e.label.as_str()), Some("Already in the project: a.png"), "not \"finished\"");
     assert!(h.state().ui.status.contains("a.png"), "the status line names it: {}", h.state().ui.status);
 }
 

@@ -257,19 +257,25 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 if !ctl.progress((sources.len() + k) as u64, total as u64) {
                     return Err(crate::render_queue::CANCELLED.into());
                 }
-                held.read = Some(pending.prober.probe(&held.src));
+                held.read = Some(pending.prober.probe_as(&held.src, held.clock));
             }
             ctl.progress(total as u64, total as u64);
             let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| {
                 drop_changed_held(s, &mut pending);
                 let made = pending.comps.len() + probed.iter().filter(|r| r.is_ok()).count();
-                let only_held = made == 0 && !pending.already.is_empty();
+                // Files that were all held already are no "Imported 0 items": the notice says what they are.
+                let only_held = match pending.already.as_slice() {
+                    _ if made > 0 => None,
+                    [] => None,
+                    [one] => Some(format!("Already in the project: {}", one.src.name())),
+                    held => Some(format!("Already in the project: {} files", held.len())),
+                };
                 let mut r = add_footage(s, pending, probed)?;
                 if let Some(w) = r.get_mut("warnings").and_then(Value::as_array_mut) {
                     w.splice(0..0, job_warnings.into_iter().map(Value::from));
                 }
                 finish_import(s, &mut r, target, &p);
-                let mut toast = format!("Imported {made} item{}", if made == 1 { "" } else { "s" });
+                let mut toast = only_held.unwrap_or_else(|| format!("Imported {made} item{}", if made == 1 { "" } else { "s" }));
                 let errors: Vec<&str> = r["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 match errors.as_slice() {
                     [] => {}
@@ -279,10 +285,7 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 if !notes.is_empty() {
                     toast = if errors.is_empty() { format!("{toast}. {notes}") } else { format!("{toast}\n{notes}") };
                 }
-                // Files that were all held already are no "Imported 0 items".
-                if !(only_held && errors.is_empty() && notes.is_empty()) {
-                    r["toast"] = json!(toast);
-                }
+                r["toast"] = json!(toast);
                 Ok(r)
             });
             Ok(apply)
@@ -433,6 +436,8 @@ struct Held {
     item: ItemId,
     /// How many of the files left to import were picked before it.
     at: usize,
+    /// A video's saved MPEG clock, which reading it again keeps (as File ▸ Reload Footage does).
+    clock: Option<bool>,
     /// The file as it is now: it may have been written again since the item read it.
     read: Option<std::result::Result<Probed, String>>,
 }
@@ -441,7 +446,7 @@ impl PendingImport {
     /// Read the files left to import, and the held ones again (on the calling thread).
     fn probe(&mut self) -> Vec<std::result::Result<Probed, String>> {
         for held in &mut self.already {
-            held.read = Some(self.prober.probe(&held.src));
+            held.read = Some(self.prober.probe_as(&held.src, held.clock));
         }
         self.sources.iter().map(|src| self.prober.probe(src)).collect()
     }
@@ -536,10 +541,10 @@ fn already_imported(s: &Session, already: &[Held]) -> Vec<Value> {
 fn drop_changed_held(s: &Session, pending: &mut PendingImport) {
     let page = pending.prober.page;
     let errors = &mut pending.errors;
-    pending.already.retain(|Held { src, item, .. }| {
+    pending.already.retain(|Held { src, item, clock, .. }| {
         let path = src.path();
         let same_file = |other: &str| other == path || real_path(path).is_some_and(|file| stored_real_path(s, other) == Some(file));
-        let holds = matches!(s.project.item(*item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page) && same_file(&f.path));
+        let holds = matches!(s.project.item(*item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page) && same_file(&f.path) && clock.is_none_or(|c| c == f.mpeg_picture_clock));
         if !holds {
             errors.push(format!("{path}: the project item holding it was deleted or changed during the import; import it again"));
         }
@@ -573,24 +578,41 @@ struct Probed {
     /// Its alpha is unlabeled and Settings say Ask User: open Interpret Footage.
     ask_alpha: bool,
     warning: Option<String>,
+    /// The size and modification time of the file (of every frame of a sequence) just before it
+    /// was read; `None` if one can't be told.
+    stamps: Option<Vec<crate::footage_reload::Stamp>>,
 }
 
 impl Prober {
     /// Probe a file or image sequence as footage; the error names the file.
     fn probe(&self, src: &Source) -> std::result::Result<Probed, String> {
+        self.probe_as(src, None)
+    }
+
+    /// [`Prober::probe`]; with `clock`, a held video is read again on its saved MPEG clock.
+    fn probe_as(&self, src: &Source, clock: Option<bool>) -> std::result::Result<Probed, String> {
         let path = src.path();
         let name = src.name();
         let fail = |e: String| format!("{path}: {e}");
+        let stamps = match src {
+            Source::Sequence { files, .. } => files.iter().map(|f| self.services.stamp(f)).collect(),
+            Source::File(_) => self.services.stamp(path).map(|stamp| vec![stamp]),
+        };
         // Data files (JSON, CSV, TSV) for data-driven animation: kept as text in the project.
         if let Source::File(_) = src
             && let Some(f) = data_footage(self.services.as_ref(), path)
         {
-            return f.map(|footage| Probed { name, footage, ask_alpha: false, warning: None }).map_err(fail);
+            return f.map(|footage| Probed { name, footage, ask_alpha: false, warning: None, stamps }).map_err(fail);
         }
         let importer = self.importer.as_ref().ok_or_else(|| fail("media import is not available in this build".into()))?;
         // What the file's own import left out (a model's textures over the limits) is a warning too.
         let (mut f, mut warning) = match src {
-            Source::File(_) => importer.probe_noting(path).map_err(fail)?,
+            Source::File(_) => match clock {
+                Some(picture) => importer.probe_reload(path, picture),
+                None => importer.probe_noting(path),
+            }
+            // a refused reload says why without the marker the caller of a reload reads
+            .map_err(|e| fail(e.strip_prefix(crate::footage_reload::PICTURE_CLOCK_SIBLING_CONFLICT).map(str::to_string).unwrap_or(e)))?,
             _ => (crate::sequence::probe(importer.as_ref(), src, self.sequence_rate).map_err(fail)?, None),
         };
         // The composite has already probed successfully. Optional canvas metadata must
@@ -651,7 +673,7 @@ impl Prober {
                 .ok_or_else(|| fail(format!("no layer {sel}")))?;
             f.layer = Some(effectcraft_project::SourceLayer { index: index as u32, name, layer_size: false, embedded: None, placed: false });
         }
-        Ok(Probed { name, footage: f, ask_alpha, warning })
+        Ok(Probed { name, footage: f, ask_alpha, warning, stamps })
     }
 }
 
@@ -789,7 +811,11 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         let mut at = 0_usize;
         sources.retain(|src| match held.find(s, src, page) {
             Some(item) => {
-                already.push(Held { src: src.clone(), item, at, read: None });
+                let clock = match s.project.item(item).map(|it| &it.kind) {
+                    Some(ItemKind::Footage(f)) if f.kind == FootageKind::Video => Some(f.mpeg_picture_clock),
+                    _ => None,
+                };
+                already.push(Held { src: src.clone(), item, at, clock, read: None });
                 false
             }
             None => {
@@ -797,6 +823,12 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
                 true
             }
         });
+    }
+    // As before a Reload Footage: a memory-backed importer reads a saved clock against this project.
+    if already.iter().any(|held| held.clock.is_some())
+        && let Some(importer) = &s.importer
+    {
+        importer.reload_begins(&s.project);
     }
     let prober = Prober {
         importer: s.importer.clone(),
@@ -835,9 +867,17 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
             Some(Ok(read)) => {
                 warnings.extend(read.warning);
                 s.stored_paths.allow(&f);
-                s.forget_decoded(&f);
-                s.events.push(crate::Event::PurgeCaches);
                 let now = crate::footage_reload::refreshed(s, &f, read.footage);
+                // Cached pictures go only when the file changed, or when that can't be told: an
+                // unchanged file dropped again keeps the previews.
+                let unchanged = read.stamps.is_some() && s.import_stamps.get(&f.path) == read.stamps.as_ref();
+                if !unchanged || now != f {
+                    s.forget_decoded(&f);
+                    s.events.push(crate::Event::PurgeCaches);
+                }
+                if let Some(stamps) = read.stamps {
+                    s.import_stamps.insert(f.path.clone(), stamps);
+                }
                 if now != f && !changed.iter().any(|(id, _)| *id == held.item) {
                     changed.push((held.item, now));
                 }
@@ -857,6 +897,11 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
         for (_, f) in &found {
             s.forget_decoded(&f.footage);
             s.stored_paths.allow(&f.footage);
+            // The oldest record stays: this import purges no preview, so a file that changed since
+            // must still count as changed when it is next picked as a held file.
+            if let Some(stamps) = &f.stamps {
+                s.import_stamps.entry(f.footage.path.clone()).or_insert_with(|| stamps.clone());
+            }
         }
         // One undo step for what arrives and what was read again; with nothing new, a reload.
         let new = !found.is_empty();

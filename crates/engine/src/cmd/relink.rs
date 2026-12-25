@@ -422,6 +422,20 @@ mod tests {
     }
 
     #[test]
+    fn importing_a_held_file_keeps_the_saved_ts_clock() {
+        for background in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = legacy_ts(&dir);
+            dir.file("old/clip.ts", b"valid");
+            let undo = s.history.undo.len();
+            s.execute("file.import", json!({"paths": [old.path], "skipImported": true, "background": background})).unwrap();
+            s.execute("jobs.wait", json!({})).unwrap();
+            assert_eq!(get(&s, id), old, "background {background}");
+            assert_eq!(s.history.undo.len(), undo, "background {background}: nothing to undo");
+        }
+    }
+
+    #[test]
     fn relink_rejects_a_different_clock_even_when_the_duration_matches() {
         let dir = Fixture::new();
         let (_, _, fresh) = setup(&dir, "clip.ts");
