@@ -231,6 +231,34 @@ fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
 }
 
 #[test]
+fn copied_cursor_layers_keep_typing_and_blinking_and_accept_the_preset_again() {
+    for command in ["edit.duplicate", "edit.paste", "edit.splitLayer", "project.duplicate"] {
+        let (mut s, t) = session();
+        let cid = s.active_comp_id().unwrap();
+        s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+        let (comp, copy) = if command == "project.duplicate" {
+            let items = s.execute(command, json!({"items": [cid.0]})).unwrap();
+            let comp = effectcraft_project::ItemId(items["items"][0].as_u64().unwrap());
+            s.execute("comp.open", json!({"comp": comp.0})).unwrap();
+            (comp, s.active_comp().unwrap().layers[0].id)
+        } else {
+            if command == "edit.paste" {
+                s.execute("edit.copy", json!({"layers": [t]})).unwrap();
+            } else if command == "edit.splitLayer" {
+                s.execute("time.set", json!({"time": 0.25})).unwrap();
+            }
+            let ids = s.execute(command, json!({"layers": [t]})).unwrap();
+            (cid, LayerId(ids[0].as_u64().unwrap()))
+        };
+        assert_ne!(copy, LayerId(t));
+        let sample = |time| effectcraft_expr::eval_property(&s.project, comp, copy, "text/sourceText", time).unwrap();
+        assert_ne!(sample(0.5), sample(1.5), "{command}: typing");
+        assert_ne!(sample(2.25), sample(2.75), "{command}: blink");
+        s.execute("layer.applyTextPreset", json!({"layer": copy.0, "preset": "typewriterCursor"})).unwrap();
+    }
+}
+
+#[test]
 fn cursor_preset_renames_animators_that_differ_from_its_names_only_by_case_or_spacing() {
     let (mut s, t) = session();
     s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["position"], "name": "typewriter cursor"})).unwrap();
@@ -279,6 +307,9 @@ fn cursor_preset_refuses_to_replace_an_edited_composed_expression() {
 
     assert!(s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).is_err());
     assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), animator_count);
+    let copy = LayerId(s.execute("edit.duplicate", json!({"layers": [t]})).unwrap()[0].as_u64().unwrap());
+    let source = |id| &s.active_comp().unwrap().layer(id).unwrap().props.prop("text/sourceText").unwrap().expr;
+    assert_eq!(source(copy), source(LayerId(t)));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Project panel item edits: select, rename, move into / out of folders, label and comment.
 //! Every edit is undoable.
 
-use effectcraft_project::{ItemId, Project};
+use effectcraft_project::{ItemId, Layer, Project, Uid};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, given_items, str_p, whole_u64};
@@ -249,13 +249,9 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
                     map.insert(l.id, new);
                     l.id = new;
                     let track = comp.essential.is_some() || l.props.sub(effectcraft_project::essential::GROUP).is_some();
-                    let before = track.then(|| tree_uids(&l.props));
                     let mut next = proj.next_id;
-                    l.props.reassign_uids(&mut next);
+                    uids.extend(reassign_layer_properties(l, &mut next, track));
                     proj.next_id = next + 1;
-                    if let Some(before) = before {
-                        uids.extend(before.into_iter().zip(tree_uids(&l.props)));
-                    }
                     // An instance's overridden master properties are its own (renumbered) children.
                     if let Some(g) = l.props.sub_mut(effectcraft_project::essential::GROUP)
                         && let effectcraft_project::GroupKind::Essential { overridden } = &mut g.kind
@@ -299,6 +295,23 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({"items": created.iter().map(|i| i.0).collect::<Vec<_>>()}))
+}
+
+/// Renumber a copied layer and translate the cursor preset's embedded property references.
+/// Only Essential Graphics and layers with cursor bindings need an old-to-new map.
+pub(super) fn reassign_layer_properties(layer: &mut Layer, next: &mut Uid, track: bool) -> std::collections::HashMap<Uid, Uid> {
+    let cursor = super::text_anim::has_composed_cursor(layer);
+    let before = (track || cursor).then(|| tree_uids(&layer.props));
+    layer.props.reassign_uids(next);
+    let Some(before) = before else { return std::collections::HashMap::new() };
+    let uids = before.into_iter().zip(tree_uids(&layer.props)).collect();
+    if cursor
+        && let Some(expr) = layer.props.prop_mut("text/sourceText").and_then(|p| p.expr.as_mut())
+        && let Some(text) = super::text_anim::copied_cursor_expression(&expr.text, &uids)
+    {
+        expr.text = text;
+    }
+    uids
 }
 
 /// Every uid of a property tree in the order [`effectcraft_project::PropGroup::reassign_uids`]
