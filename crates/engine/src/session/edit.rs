@@ -81,6 +81,7 @@ impl Session {
         }
         // Roto Brush Input Keys follow the frames; edited instances propagate again.
         for r in roto::sync(&before, &mut p) {
+            self.segmented = true;
             if !self.roto_pending.contains(&r) {
                 self.roto_pending.push(r);
             }
@@ -312,6 +313,11 @@ impl Session {
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();
+        // Its segmentations go too (#3588). They are cached for the whole process, so a session whose project had none
+        // (one that renders a template's thumbnail) leaves the open project's where they are.
+        if std::mem::replace(&mut self.segmented, roto::has_instances(&p)) {
+            effectcraft_effects::roto::purge();
+        }
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         // A saved project can contain a live render snapshot. Its worker and

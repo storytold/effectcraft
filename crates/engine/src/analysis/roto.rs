@@ -197,6 +197,11 @@ pub(crate) fn is_object_matte(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == effectcraft_effects::object_matte::ID)
 }
 
+/// Whether `p` has a Roto Brush or an Object Matte.
+pub(crate) fn has_instances(p: &Project) -> bool {
+    p.comps().flat_map(|(_, c)| &c.layers).filter_map(Layer::effects).flat_map(PropGroup::groups).any(|g| is_roto(g) || is_object_matte(g))
+}
+
 /// What an Object Matte's segmentation is made from besides its frames: the prompt and tracking
 /// parameters (static values), for queueing it after edits and guarding a Freeze.
 pub(crate) fn om_prompt(g: &PropGroup) -> String {

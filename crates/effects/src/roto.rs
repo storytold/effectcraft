@@ -333,7 +333,7 @@ pub fn forget(keys: impl IntoIterator<Item = u64>) {
     c.order.retain(|k| !keys.contains(&k.0));
 }
 
-/// Drop every cached segmentation (Edit ▸ Purge).
+/// Drop every cached segmentation (Edit ▸ Purge, and closing the project they are of).
 pub fn purge() {
     trust_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
