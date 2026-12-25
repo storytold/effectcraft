@@ -198,6 +198,10 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             *byte = (seed >> 24) as u8;
         }
+        // Two cells from a seeded RGB search with order-sensitive Cb ties
+        // at 8 and 10 bits respectively.
+        rgba[..16].copy_from_slice(&[182, 111, 196, 255, 157, 35, 177, 255, 78, 225, 55, 255, 85, 120, 168, 255]);
+        rgba[w * 4..][..16].copy_from_slice(&[88, 80, 243, 255, 215, 23, 101, 255, 176, 237, 59, 255, 79, 37, 94, 255]);
         let mut padded = rgba.clone();
         padded.resize(padded.len() + w * 4, 255);
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
