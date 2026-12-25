@@ -1086,31 +1086,40 @@ impl<'a> Cx<'a> {
 
     /// Streamed movies and animations need a destination before their final length is known.
     /// Estimate the payload, allowing for headers and per-frame container records. This is
-    /// advisory: variable-rate encoders and muxing can exceed the estimate.
+    /// advisory: variable-rate encoders and muxing can exceed the estimate. When no folder has room
+    /// for all of it, a full output volume still redirects to a folder with any room.
     pub fn place_stream(&self, w: u32, h: u32, frames: u64, fps: f64, with_audio: bool) -> String {
         if self.options.storage.is_none() || !self.settings.storage_overflow {
             return self.path.to_string();
         }
         let bytes = stream_bytes(self.output, w, h, frames, fps, with_audio);
-        self.place(self.path, bytes)
+        // The estimate can exceed the real size. When neither the output volume nor an overflow
+        // folder has room for all of it, ask for one byte: a full volume still redirects to a
+        // folder with any space.
+        self.fit(self.path, bytes).unwrap_or_else(|| self.place(self.path, 1))
     }
 
     /// Where a file goes: `path`, or (Use Storage Overflow) the first overflow folder with room
     /// for `bytes` when the quota hook says the output volume is full.
     pub fn place(&self, path: &str, bytes: u64) -> String {
-        let Some(q) = self.job.options.storage else { return path.to_string() };
+        self.fit(path, bytes).unwrap_or_else(|| path.to_string())
+    }
+
+    /// `path` or the first overflow folder with room for `bytes`; `None` when none has room.
+    fn fit(&self, path: &str, bytes: u64) -> Option<String> {
+        let Some(q) = self.job.options.storage else { return Some(path.to_string()) };
         if !self.job.settings.storage_overflow || q.has_room(path, bytes) {
-            return path.to_string();
+            return Some(path.to_string());
         }
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
         for dir in &self.job.options.overflow {
             let p = std::path::Path::new(dir).join(&name).to_string_lossy().to_string();
             if q.has_room(&p, bytes) {
                 self.overflowed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.clone());
-                return p;
+                return Some(p);
             }
         }
-        path.to_string()
+        None
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.

@@ -288,6 +288,18 @@ fn render_logs() {
     assert!(log_of(&files).is_none());
 }
 
+/// Fixed room per volume: `primary` bytes in `/primary`, `overflow` bytes elsewhere.
+struct Volumes {
+    primary: u64,
+    overflow: u64,
+}
+
+impl StorageQuota for Volumes {
+    fn has_room(&self, path: &str, bytes: u64) -> bool {
+        bytes <= if std::path::Path::new(path).starts_with("/primary") { self.primary } else { self.overflow }
+    }
+}
+
 /// The primary folder holds `limit` bytes; overflow folders are unlimited.
 struct Quota {
     limit: u64,
@@ -363,8 +375,15 @@ fn storage_overflow_estimates_streamed_outputs_before_creation() {
         assert!(long > short, "{format:?} {webm_codec:?}: {short} vs {long}");
         assert!(primary.overflow.is_empty());
         let (_, moved) = estimate(0.12, short);
-        assert!(std::path::Path::new(&moved.path).starts_with("/overflow"), "{format:?} {webm_codec:?}");
+        assert!(std::path::Path::new(&moved.path).starts_with("/overflow"), "{format:?} {webm_codec:?}: {} short {short} long {long}", moved.path);
         assert_eq!(moved.overflow, [moved.path]);
+        // A full output volume and an overflow folder with room for less than the estimate: the
+        // estimate may be generous, so the folder still beats the full volume.
+        let room = Volumes { primary: 0, overflow: long - 1 };
+        let opts = JobOptions { storage: Some(&room), overflow: vec!["/overflow".into()], ..Default::default() };
+        let (r, _) = run_with(&p, cid, &custom(0.0, 0.12), &om, "/primary/movie", opts, false);
+        let full = r.unwrap();
+        assert!(std::path::Path::new(&full.path).starts_with("/overflow"), "{format:?} {webm_codec:?}: {} long {long} short {short}", full.path);
     }
 }
 

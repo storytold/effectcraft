@@ -384,9 +384,34 @@ fn apply_exr(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// Audio options skipped on an item whose format cannot use them, with the error a single item gets.
+type AudioSkips = Vec<(&'static str, EngineError)>;
+
+/// An audio option the format cannot use: the error, or a skip record when `skips` collects them.
+fn refuse_audio(skips: &mut Option<&mut AudioSkips>, option: &'static str, e: EngineError) -> Result<()> {
+    match skips {
+        Some(list) => {
+            list.push((option, e));
+            Ok(())
+        }
+        None => Err(e),
+    }
+}
+
 /// Apply Output Module parameters (`template` first). `roi`: the viewer's region of interest
 /// (captured by `crop.useRoi`).
-fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<[f64; 4]>, p: &Value, cmd: &str) -> Result<bool> {
+///
+/// `skips` is `Some` when the same parameters go to several items: an audio option the resolved
+/// format cannot use (`sampleRate` on WebM, `opusApplication` / `audioBitrate` off WebM) is then
+/// left unapplied and recorded there instead of failing, and the caller decides.
+fn apply_output(
+    om: &mut OutputModule,
+    templates: &RenderTemplates,
+    roi: Option<[f64; 4]>,
+    p: &Value,
+    cmd: &str,
+    mut skips: Option<&mut AudioSkips>,
+) -> Result<bool> {
     let mut any = false;
     if let Some(t) = str_p(p, "template") {
         let t = templates.output_module(t).ok_or_else(|| bad(cmd, format!("no Output Module template “{t}”")))?;
@@ -484,23 +509,38 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
     // Output To can select the codec by extension. Check audio options only once it is known.
     if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
         if om.format == OutputFormat::WebM && r != OPUS_RATE {
-            return Err(bad(cmd, format!("WebM Opus requires sampleRate {OPUS_RATE} Hz")));
+            refuse_audio(&mut skips, "sampleRate", bad(cmd, format!("WebM Opus requires sampleRate {OPUS_RATE} Hz")))?;
         }
         // WebM reports OPUS_RATE already; keep the saved PCM preference.
         if om.format != OutputFormat::WebM {
             om.audio_sample_rate = r.clamp(8_000, 192_000);
         }
     }
-    if p.get("opusApplication").is_some_and(|v| !v.is_null()) && om.format != OutputFormat::WebM {
-        return Err(bad(cmd, "opusApplication is for WebM Opus only."));
+    if p.get("opusApplication").is_some_and(|v| !v.is_null()) {
+        use effectcraft_project::render_queue::OpusApplication;
+        let application = match str_p(p, "opusApplication") {
+            Some(a) => Some(match a.to_ascii_lowercase().as_str() {
+                "audio" | "music" => OpusApplication::Audio,
+                "voip" | "voice" | "speech" => OpusApplication::Voip,
+                _ => return Err(bad(cmd, "opusApplication: audio|voice")),
+            }),
+            None => None,
+        };
+        if om.format != OutputFormat::WebM {
+            refuse_audio(&mut skips, "opusApplication", bad(cmd, "opusApplication is for WebM Opus only."))?;
+        } else if let Some(a) = application {
+            om.opus_application = a;
+        }
     }
     if let Some(value) = p.get("audioBitrate").filter(|v| !v.is_null()) {
         if om.format != OutputFormat::WebM {
-            return Err(bad(cmd, format!("audioBitrate is for WebM Opus only. MP4 uses a fixed AAC target of {AAC_KBPS_PER_CHANNEL} kbps per channel.")));
+            let e = bad(cmd, format!("audioBitrate is for WebM Opus only. MP4 uses a fixed AAC target of {AAC_KBPS_PER_CHANNEL} kbps per channel."));
+            refuse_audio(&mut skips, "audioBitrate", e)?;
+        } else {
+            let kbps = value.as_f64().ok_or_else(|| bad(cmd, "audioBitrate must be a number in kbps"))?;
+            om.opus_bitrate_kbps = kbps.clamp(6.0, 510.0) as u32;
+            any = true;
         }
-        let kbps = value.as_f64().ok_or_else(|| bad(cmd, "audioBitrate must be a number in kbps"))?;
-        om.opus_bitrate_kbps = kbps.clamp(6.0, 510.0) as u32;
-        any = true;
     }
     if *om != before {
         // Output To alone doesn't make the module custom.
@@ -514,9 +554,9 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
     Ok(any)
 }
 
-/// HEVC / AV1 codec options, the WebM video codec and the Opus audio options.
+/// HEVC / AV1 codec options and the WebM video codec.
 fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bool> {
-    use effectcraft_project::render_queue::{CodecProfile, OpusApplication, RateControlMode, VideoCodecOptions, WebmVideoCodec};
+    use effectcraft_project::render_queue::{CodecProfile, RateControlMode, VideoCodecOptions, WebmVideoCodec};
     let mut any = false;
     if let Some(c) = str_p(p, "webmCodec") {
         om.webm_codec = match c.to_ascii_lowercase().as_str() {
@@ -554,14 +594,6 @@ fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bo
     }
     if let Some(q) = f_p(p, "quality") {
         om.codec.quality = q.clamp(1.0, 100.0) as u8;
-    }
-    if let Some(a) = str_p(p, "opusApplication") {
-        om.opus_application = match a.to_ascii_lowercase().as_str() {
-            "audio" | "music" => OpusApplication::Audio,
-            "voip" | "voice" | "speech" => OpusApplication::Voip,
-            _ => return Err(bad(cmd, "opusApplication: audio|voice")),
-        };
-        any = true;
     }
     Ok(any)
 }
@@ -692,7 +724,7 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
     if let Some(object) = output_params.as_object_mut() {
         object.remove("template");
     }
-    apply_output(&mut it.output, &templates, s.state.region_of_interest, &output_params, "renderQueue.add")?;
+    apply_output(&mut it.output, &templates, s.state.region_of_interest, &output_params, "renderQueue.add", None)?;
     if str_p(p, "output").or(str_p(p, "path")).is_none() {
         s.avoid_sources(&mut it);
     }
@@ -772,7 +804,8 @@ fn set_render_settings(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The same Output Module changes for the item or every one of `items` (at `module`); each keeps
-/// its own output name unless `output` is given.
+/// its own output name unless `output` is given. With several items, `sampleRate`, `opusApplication`
+/// and `audioBitrate` apply only to the items whose format uses them; they fail only when no item does.
 fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.setOutputModule";
     let ix = item_indices(s, p, C)?;
@@ -782,11 +815,20 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut modules = Vec::with_capacity(ix.len());
     let mut any = false;
+    // With several items an audio option goes to the items whose format can use it; the error a
+    // single item gets is kept for an option no item can use.
+    let mut skipped = AudioSkips::new();
     for i in &ix {
         let m = module_p(s, *i, p, C)?;
-        let (om, changed) = output_module_change(s, *i, m, p)?;
+        let (om, changed) = output_module_change(s, *i, m, p, (ix.len() > 1).then_some(&mut skipped))?;
         any |= changed;
         modules.push((*i, m, om));
+    }
+    for n in 0..skipped.len() {
+        let option = skipped[n].0;
+        if skipped.iter().filter(|(o, _)| *o == option).count() == ix.len() {
+            return Err(skipped.swap_remove(n).1);
+        }
     }
     if !any && post.is_none() {
         return Err(bad(C, "nothing to change"));
@@ -805,10 +847,11 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(items_json(s, p, &ix))
 }
 
-/// Item `i`'s module `m` with the changes of `p`, and whether there were any.
-fn output_module_change(s: &Session, i: usize, m: usize, p: &Value) -> Result<(OutputModule, bool)> {
+/// Item `i`'s module `m` with the changes of `p`, and whether there were any. `skips`: see
+/// [`apply_output`].
+fn output_module_change(s: &Session, i: usize, m: usize, p: &Value, skips: Option<&mut AudioSkips>) -> Result<(OutputModule, bool)> {
     let mut om = module_ref(&s.project.render_queue[i], m).clone();
-    let changed = apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule")?;
+    let changed = apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule", skips)?;
 
     // When aspect is locked, an explicit height-only edit must drive the size.
     // frame_size() derives height from width; calculate the matching width from the
@@ -847,7 +890,7 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
             (None, Some(path)) => path.to_string(),
             (None, None) => return Err(bad(C, "pass `path` (file path or template) or `folder`")),
         };
-        apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C)?;
+        apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C, None)?;
         modules.push((*i, m, om));
     }
     s.edit("Output To", None, |proj, _| {
@@ -1039,7 +1082,7 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
             None => format!("{}_{n}", om.output),
         };
     }
-    apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule")?;
+    apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule", None)?;
     s.edit("Add Output Module", None, |proj, _| {
         let it = &mut proj.render_queue[i];
         it.extra_outputs.push(om);
@@ -1060,7 +1103,7 @@ fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
     it.settings = templates.default_render_settings(TemplateSlot::PreRender);
     it.output = templates.default_output_module(TemplateSlot::PreRender);
     it.output.output = "[compName]_prerender.[fileExtension]".into();
-    apply_output(&mut it.output, &templates, s.state.region_of_interest, p, "render.preRender")?;
+    apply_output(&mut it.output, &templates, s.state.region_of_interest, p, "render.preRender", None)?;
     if str_p(p, "output").or(str_p(p, "path")).is_none() {
         s.avoid_sources(&mut it);
     }
@@ -1191,7 +1234,7 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
                 (None, None) => t.default_output_module(TemplateSlot::Movie),
             };
             if params.is_object() {
-                apply_output(&mut om, &t, s.state.region_of_interest, &params, C)?;
+                apply_output(&mut om, &t, s.state.region_of_interest, &params, C, None)?;
             }
             // Templates name files after the composition, not a particular path.
             om.output = if om.format.is_sequence() { DEFAULT_SEQUENCE_TEMPLATE } else { DEFAULT_TEMPLATE }.into();
