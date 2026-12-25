@@ -267,7 +267,6 @@ impl Drop for CleanupDir {
 }
 
 enum Direct {
-    Plain,
     Owned(Identity),
     // If initial capture failed, keep the original descriptor for cleanup.
     Uncaptured(File),
@@ -276,7 +275,6 @@ enum Direct {
 impl Direct {
     fn remove(self, path: &str, cleanup: Option<&CleanupDir>, index: usize, before_move: impl FnOnce()) -> io::Result<()> {
         let id = match self {
-            Self::Plain => return fs::remove_file(path),
             Self::Owned(id) => id,
             Self::Uncaptured(file) => {
                 #[cfg(unix)]
@@ -553,15 +551,12 @@ impl Written {
         capture: impl FnOnce(&File) -> io::Result<Identity>,
         #[cfg(unix)] lock: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
     ) -> Result<Option<Out<'static>>> {
+        #[cfg(not(unix))]
+        let _ = strict;
         let folder = parent(Path::new(path));
         fs::create_dir_all(folder).map_err(export_io)?;
         #[cfg(unix)]
         self.reserve_folder_with(folder, strict, lock)?;
-        if !strict {
-            let out = super::create(None, None, path)?;
-            self.direct.push((path.to_owned(), Direct::Plain));
-            return Ok(Some(out));
-        }
         match fs::symlink_metadata(path) {
             Ok(_) => return self.replace(path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -803,10 +798,7 @@ impl Written {
         for (index, (path, guard)) in self.direct.drain(..).enumerate() {
             // A missing name cannot confirm cleanup of a tracked frame:
             // its parent may have moved before strict publication failed.
-            let tracked = !matches!(guard, Direct::Plain);
-            if let Err(e) = guard.remove(&path, self.cleanup.get(parent(Path::new(&path))), index, || {})
-                && (tracked || e.kind() != io::ErrorKind::NotFound)
-            {
+            if let Err(e) = guard.remove(&path, self.cleanup.get(parent(Path::new(&path))), index, || {}) {
                 failures.push(format!("{path}: {e}"));
             }
         }

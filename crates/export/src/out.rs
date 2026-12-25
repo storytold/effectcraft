@@ -107,18 +107,9 @@ pub(crate) enum Out<'a> {
     Mem { path: String, cur: Cursor<Vec<u8>>, delivery: Delivery<'a>, budget: Option<&'a SinkBudget> },
 }
 
-/// Create `path` (parent directories included) or an in-memory file for `sink`, charged to
-/// `budget` as it grows.
-pub(crate) fn create<'a>(sink: Option<&'a Sink>, budget: Option<&'a SinkBudget>, path: &str) -> Result<Out<'a>> {
-    match sink {
-        Some(sink) => Ok(Out::Mem { path: path.to_string(), cur: Cursor::new(Vec::new()), delivery: Delivery::Now(sink), budget }),
-        None => {
-            if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir).map_err(io)?;
-            }
-            Ok(Out::File(BufWriter::new(std::fs::File::create(path).map_err(io)?)))
-        }
-    }
+/// Create an in-memory file for immediate delivery. Native writers must go through `Written`.
+pub(crate) fn create<'a>(sink: &'a Sink, budget: Option<&'a SinkBudget>, path: &str) -> Out<'a> {
+    Out::Mem { path: path.to_string(), cur: Cursor::new(Vec::new()), delivery: Delivery::Now(sink), budget }
 }
 
 /// Write a diagnostic file such as the render log. A sink receives it now, outside any strict
@@ -320,12 +311,12 @@ mod tests {
         let delivered = got.clone();
         let sink: &Sink = &move |path: &str, data: Vec<u8>| delivered.lock().unwrap().push((path.to_owned(), data));
         let budget = SinkBudget::new(8);
-        let mut a = create(Some(sink), Some(&budget), "a").unwrap();
+        let mut a = create(sink, Some(&budget), "a");
         a.write_all(b"12345").unwrap();
         a.seek(SeekFrom::Start(1)).unwrap();
         a.write_all(b"xy").unwrap();
         assert_eq!(a.finish().unwrap(), 5);
-        let mut b = create(Some(sink), Some(&budget), "b").unwrap();
+        let mut b = create(sink, Some(&budget), "b");
         b.write_all(b"678").unwrap();
         assert!(!budget.exceeded(), "rewriting the header did not consume more space");
         assert!(b.write_all(b"9").is_err(), "one byte past the budget");

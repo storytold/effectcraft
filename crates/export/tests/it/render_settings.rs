@@ -553,7 +553,13 @@ fn wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success() {
 }
 
 #[test]
-fn strict_export_publishes_replacements_only_after_the_last_draw() {
+fn export_publishes_replacements_only_after_the_last_draw() {
+    for strict_footage in [false, true] {
+        check_replacement(strict_footage);
+    }
+}
+
+fn check_replacement(strict_footage: bool) {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     let settings = custom(0.0, 0.12);
     for (format, pattern, first, magic) in
@@ -575,7 +581,7 @@ fn strict_export_publishes_replacements_only_after_the_last_draw() {
             path: path.to_str().unwrap(),
             sink: None,
             nested_switches: true,
-            options: JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
+            options: JobOptions { strict_footage, stop: Some(&stop), ..Default::default() },
         };
         let result = export(&job, &mut |progress| {
             assert_eq!(std::fs::read(&prior).unwrap(), b"old");
@@ -721,6 +727,35 @@ fn failed_or_panicked_export_removes_only_files_it_opened() {
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep", "{name}");
         }
     }
+}
+
+#[test]
+fn failed_sequence_preserves_prior_frames_and_reports_the_blocked_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    let path = dir.path().join("clip_[#####].png");
+    let first = dir.path().join("clip_00000.png");
+    let blocked = dir.path().join("clip_00020.png");
+    std::fs::write(&first, b"prior frame").unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    let job = Job {
+        project: &project,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings::default(),
+        output: &OutputModule::for_format(OutputFormat::PngSequence),
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let error = export(&job, &mut |_| true).unwrap_err().to_string();
+    assert_eq!(std::fs::read(&first).unwrap(), b"prior frame");
+    assert!(error.contains("clip_00020.png"), "{error}");
+    assert!(blocked.is_dir());
+    assert!(!dir.path().join("clip_00001.png").exists());
 }
 
 /// Skip Existing keeps a frame that is already in the overflow folder the frame is placed in

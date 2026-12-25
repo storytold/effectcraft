@@ -1015,7 +1015,7 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        if self.sink.is_some() {
+        if let Some(sink) = self.sink {
             if self.job.options.strict_footage {
                 return Ok(out::Out::Mem {
                     path: path.to_owned(),
@@ -1024,9 +1024,10 @@ impl<'a> Cx<'a> {
                     budget: self.job.options.sink_budget,
                 });
             }
-            return out::create(self.sink, self.job.options.sink_budget, path);
+            return Ok(out::create(sink, self.job.options.sink_budget, path));
         }
-        self.written().stream(path, self.job.options.strict_footage)
+        // The footage policy never authorizes truncating a deliverable.
+        self.written().stream(path, !self.job.options.staged_timeline)
     }
 
     fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
@@ -1038,7 +1039,7 @@ impl<'a> Cx<'a> {
         let mut file = if self.sink.is_some() {
             self.create(path)?
         } else {
-            match self.written().frame(path, self.job.options.strict_footage, data)? {
+            match self.written().frame(path, !self.job.options.staged_timeline, data)? {
                 Some(file) => file,
                 None => return Ok(data.len() as u64),
             }
@@ -1167,7 +1168,7 @@ impl<'a> Cx<'a> {
         }
         // A diagnostic log is independent of the render, even on failure.
         #[cfg(unix)]
-        if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
+        if self.sink.is_none() && !self.written().reserve_log(&path, !self.job.options.staged_timeline) {
             return Ok(None);
         }
         if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
