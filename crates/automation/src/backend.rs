@@ -165,6 +165,7 @@ impl Backend {
         if let Target::Headless(s) = &mut self.target {
             s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
             s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
+            s.autosave_confined = true;
         }
         self.confinement = Some(confinement);
     }

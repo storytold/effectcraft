@@ -950,6 +950,7 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
     // Settings ▸ Project ▸ Auto-Save ▸ Save When Starting Render Queue.
     if s.prefs.auto_save.enabled
         && s.prefs.auto_save.save_on_render_start
+        && s.autosave_allowed()
         && s.is_dirty()
         && let Err(e) = s.autosave_now()
     {
