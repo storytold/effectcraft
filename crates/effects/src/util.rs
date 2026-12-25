@@ -872,6 +872,33 @@ pub fn point_in_poly(pts: &[[f64; 2]], x: f64, y: f64) -> bool {
     inside
 }
 
+/// Like `point_in_poly` at a fixed y, queried in nondecreasing x order.
+/// Reuse the crossing storage across rows, including both subpixel rows of Fill.
+pub(crate) fn poly_scanline<'a>(pts: &[[f64; 2]], y: f64, crossings: &'a mut Vec<f64>) -> impl FnMut(f64) -> bool + 'a {
+    crossings.clear();
+    if pts.len() >= 3 {
+        let mut b = pts[pts.len() - 1];
+        for &a in pts {
+            if (a[1] > y) != (b[1] > y) {
+                let x = (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0];
+                // A NaN crossing never satisfies the strict ray test.
+                if !x.is_nan() {
+                    crossings.push(x);
+                }
+            }
+            b = a;
+        }
+    }
+    crossings.sort_unstable_by(f64::total_cmp);
+    let mut right = crossings.as_slice();
+    move |x| {
+        while right.first().is_some_and(|&edge| edge <= x) {
+            right = &right[1..];
+        }
+        !x.is_nan() && right.len() % 2 == 1
+    }
+}
+
 /// Distance from a point to a polyline (closed adds the last→first segment).
 pub fn dist_to_poly(pts: &[[f64; 2]], closed: bool, x: f64, y: f64) -> f64 {
     let n = pts.len();
