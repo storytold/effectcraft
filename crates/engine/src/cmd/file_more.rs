@@ -1190,7 +1190,7 @@ fn folder_reads(s: &mut Session, p: &Value) -> Result<Value> {
 fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     use super::relink_moved::Candidate;
     let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
-    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
+    let item = replaced_item(s, p, "file.replaceFootage")?;
     let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
     let was_sequence = matches!(s.project.item(item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence);
     let existing = s.project.item(item).map(|it| &it.kind);
@@ -1412,6 +1412,17 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"relinked": relinked}))
 }
 
+/// The item that a Replace Footage command `cmd` is for: the given one, else the selected footage.
+/// A composition or a folder is refused, as it would lose what is in it.
+fn replaced_item(s: &Session, p: &Value, cmd: &str) -> Result<ItemId> {
+    let item = *items_p(s, p)?.first().ok_or_else(|| bad(cmd, "select footage"))?;
+    match s.project.item(item).map(|x| &x.kind) {
+        Some(ItemKind::Footage(_) | ItemKind::Solid(_)) => Ok(item),
+        Some(ItemKind::Comp(_) | ItemKind::Folder) => Err(bad(cmd, "the item is not footage or a solid")),
+        None => Err(bad(cmd, "no such item")),
+    }
+}
+
 /// Point every layer using `item` at a new source kind.
 fn retarget_layers(proj: &mut Project, item: ItemId, src: impl Fn(&LayerSource) -> LayerSource) {
     let ids: Vec<ItemId> = proj.comps().map(|(id, _)| *id).collect();
@@ -1533,7 +1544,7 @@ fn reshape_layers(
 }
 
 fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceWithPlaceholder", "select footage"))?;
+    let item = replaced_item(s, p, "file.replaceWithPlaceholder")?;
     let base = match s.project.item(item).map(|x| &x.kind) {
         Some(ItemKind::Footage(f)) => json!({"width": f.width, "height": f.height, "frameRate": f.frame_rate.as_f64(), "duration": f.duration.seconds()}),
         _ => json!({}),
@@ -1555,7 +1566,7 @@ fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
-    let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.replaceWithSolid", "select footage"))?;
+    let item = replaced_item(s, p, "file.replaceWithSolid")?;
     let mut so = solid_from(p, s)?;
     if let Some((w, h)) = s.project.item(item).and_then(|x| x.dimensions())
         && p.get("width").is_none()
