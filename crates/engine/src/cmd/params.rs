@@ -9,19 +9,7 @@ pub(crate) fn frontend(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// Match path of a node (`transform/position`, `effects/#2/blurriness` style with `match#n`
 /// occurrences) so it can be found again on another layer.
 pub fn match_path_of(g: &effectcraft_project::PropGroup, uid: effectcraft_project::Uid) -> Option<String> {
-    for c in &g.children {
-        let nth = g.children.iter().take_while(|x| !std::ptr::eq(*x, c)).filter(|x| x.match_id() == c.match_id()).count() + 1;
-        let seg = if nth == 1 { c.match_id().to_string() } else { format!("{}#{nth}", c.match_id()) };
-        if c.uid() == uid {
-            return Some(seg);
-        }
-        if let effectcraft_project::Node::Group(sub) = c
-            && let Some(rest) = match_path_of(sub, uid)
-        {
-            return Some(format!("{seg}/{rest}"));
-        }
-    }
-    None
+    g.match_path_of(uid)
 }
 
 /// Turn `effects/<match name>[#n]/<property>` (as [`match_path_of`] writes it) into a uid path on

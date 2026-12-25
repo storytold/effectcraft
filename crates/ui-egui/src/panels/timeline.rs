@@ -141,6 +141,24 @@ fn expr_buf_id(prop: u64) -> egui::Id {
     egui::Id::unique(("expr-buf", prop))
 }
 
+/// Match PropGroup::find's first depth-first hit, even when it has no expression.
+/// Only requested UIDs are indexed, and traversal stops once all are resolved, so a
+/// sparsely expanded layer never pays to index its closed tail.
+fn index_properties<'a>(group: &'a PropGroup, wanted: &std::collections::HashSet<u64>, index: &mut std::collections::HashMap<u64, &'a Property>) {
+    for node in &group.children {
+        if index.len() == wanted.len() {
+            return;
+        }
+        match node {
+            Node::Group(g) => index_properties(g, wanted, index),
+            Node::Prop(p) if wanted.contains(&p.uid) => {
+                index.entry(p.uid).or_insert(p);
+            }
+            Node::Prop(_) => {}
+        }
+    }
+}
+
 /// Insert an expression editor row after every property that has an expression: as many lines
 /// as its text (the text being edited, so it grows while typing), up to 8, or the height its
 /// bottom edge was dragged to.
@@ -149,8 +167,18 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
     // Rows come grouped by layer: look each layer up once (a linear search per property row
     // made twirling open many layers of a big comp quadratic).
     // build_rows emits a subsequence of comp order, including for shy and filtered layers.
+    // Requested UIDs per layer, so a bounded index never walks a closed tail.
+    let mut wanted: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
+    for r in &rows {
+        if let RowKind::Prop { uid } = r.kind
+            && !tl.expr_closed.contains(&uid)
+        {
+            wanted.entry(r.layer.0).or_default().insert(uid);
+        }
+    }
     let mut layers = comp.layers.iter();
     let mut cur: Option<&Layer> = None;
+    let mut index = None;
     for r in rows {
         let mut extra = None;
         if let RowKind::Prop { uid } = r.kind
@@ -158,8 +186,21 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
         {
             if cur.is_none_or(|l| l.id != r.layer) {
                 cur = layers.find(|l| l.id == r.layer);
+                index = None;
             }
-            extra = cur.and_then(|l| l.props.find(uid)).and_then(|p| p.expr.as_ref()).map(|e| {
+            let prop = cur.and_then(|l| {
+                // Avoid indexing a layer for a few revealed properties.
+                let Some(want) = wanted.get(&r.layer.0).filter(|w| w.len() >= 32) else {
+                    return l.props.find(uid);
+                };
+                let props = index.get_or_insert_with(|| {
+                    let mut props = std::collections::HashMap::with_capacity(want.len());
+                    index_properties(&l.props, want, &mut props);
+                    props
+                });
+                props.get(&uid).copied()
+            });
+            extra = prop.and_then(|p| p.expr.as_ref()).map(|e| {
                 let lines = tl.expr_lines.get(&uid).copied().unwrap_or_else(|| {
                     let edited = ctx.data(|d| d.get_temp::<String>(expr_buf_id(uid)));
                     edited.as_deref().unwrap_or(&e.text).split('\n').count().min(EXPR_AUTO_LINES)
@@ -1339,6 +1380,43 @@ fn timeline_rows_reuse_and_invalidation() {
     app.session.execute("layer.newSolid", json!({"name":"Second","color":"#e04020","width":80,"height":80})).unwrap();
     let changed = app.session.active_comp_arc().unwrap();
     assert_eq!(timeline_rows(&app, &changed, &ctx, None).len(), 3);
+}
+
+#[test]
+fn expression_rows_on_large_layers_follow_first_match_and_live_text() {
+    use effectcraft_engine::project::{Expression, build};
+    use effectcraft_engine::time::FrameRate;
+
+    let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let mut layer = build::layer(&mut Project::default(), &comp, "Layer", LayerSource::Null, (64, 64), None);
+    let id = layer.id;
+    let prop = |uid| Property::new(uid, "amount", "Amount", Value::Scalar(0.0));
+    let mut group = PropGroup::new(100, "effects", "Effects");
+    let mut rows = Vec::new();
+    for uid in 101..2101 {
+        group.children.push(prop(uid).into());
+        rows.push(Row { layer: id, depth: 1, kind: RowKind::Prop { uid } });
+    }
+    // The first matching property has no expression, even though a later duplicate does.
+    let mut duplicate = prop(2100);
+    duplicate.expr = Some(Expression { text: "value".into(), enabled: true });
+    layer.props = PropGroup::new(1, "layer", "Layer").with(group).with(duplicate);
+    rows.push(Row { layer: id, depth: 1, kind: RowKind::Prop { uid: 9999 } });
+    comp.layers.push(layer);
+    let before = comp.clone();
+    let uid = 2099;
+    comp.layers[0].props.find_mut(uid).unwrap().expr = Some(Expression { text: "value".into(), enabled: false });
+    let ctx = egui::Context::default();
+    let mut tl = crate::state::TimelineState::default();
+    let project = |comp: &Comp, tl: &crate::state::TimelineState| with_expr_rows(rows.clone(), comp, tl, &ctx);
+    let first = project(&comp, &tl);
+    assert_eq!(first.len(), rows.len() + 1);
+    let editor = first.iter().position(|r| r.kind == RowKind::Expr { uid, lines: 1 }).unwrap();
+    ctx.data_mut(|d| d.insert_temp(expr_buf_id(uid), "value\n+ 1".to_owned()));
+    assert_eq!(project(&comp, &tl)[editor].kind, RowKind::Expr { uid, lines: 2 });
+    assert_eq!(project(&before, &tl), rows);
+    tl.expr_closed.insert(uid);
+    assert_eq!(project(&comp, &tl), rows);
 }
 
 /// Project the property tree into Timeline rows; explicit search takes precedence over collapse and shortcut reveals.

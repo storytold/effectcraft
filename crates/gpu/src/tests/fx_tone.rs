@@ -417,3 +417,24 @@ fn levels_ic_is_finite_at_the_ends_of_its_ranges() {
         .expect("the GPU runs Levels (Individual Controls)");
     assert!(out.img.data.iter().flatten().all(|v| v.is_finite()), "{:?}", out.img.data.iter().find(|p| p.iter().any(|v| !v.is_finite())));
 }
+
+#[test]
+fn zero_equalize_keeps_input_resident() {
+    let Some((extra, _)) = super::effect_readback_bytes("ec.color.equalize", &[("amount", n(0.0))]) else { return };
+    assert_eq!(extra, 0);
+}
+
+#[test]
+fn manual_shadows_only_read_back_for_clipping() {
+    for clip in [0.0, 2.0] {
+        let vals = [
+            ("autoAmounts", off()),
+            ("shadowAmount", n(70.0)),
+            ("highlightAmount", n(30.0)),
+            ("moreOptions/blackClip", n(0.0)),
+            ("moreOptions/whiteClip", n(clip)),
+        ];
+        let Some((extra, _)) = super::effect_readback_bytes("ec.color.shadowhighlight", &vals) else { return };
+        assert_eq!(extra > 0, clip > 0.0);
+    }
+}
