@@ -278,6 +278,14 @@ impl VideoEncoder for ProRes {
     }
 }
 
+// Only for the limited-range codes below (nominally 64..=960). In this range adding
+// half a unit before truncation agrees with round(), even just below a half step.
+// This does not hold for arbitrary positive floats, e.g. the float just below 0.5.
+fn prores_sample(code: f32) -> u16 {
+    debug_assert!((1.0..=1024.0).contains(&code));
+    (code + 0.5).clamp(4.0, 1019.0) as u16
+}
+
 /// BT.709 limited-range 10-bit 4:2:2 (horizontal chroma average) or 4:4:4 from RGBA8.
 fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
     let cw = if full_chroma { w } else { w.div_ceil(2) };
@@ -289,7 +297,7 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
         for x in 0..w {
             let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
             let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            yr[x] = (64.0 + 876.0 * l).round().clamp(4.0, 1019.0) as u16;
+            yr[x] = prores_sample(64.0 + 876.0 * l);
             us[x] = (b - l) / 1.8556;
             vs[x] = (r - l) / 1.5748;
         }
@@ -300,8 +308,8 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
                 let (a, b2) = (cx * 2, (cx * 2 + 1).min(w - 1));
                 ((us[a] + us[b2]) * 0.5, (vs[a] + vs[b2]) * 0.5)
             };
-            cbr[cx] = (512.0 + 896.0 * u).round().clamp(4.0, 1019.0) as u16;
-            crr[cx] = (512.0 + 896.0 * v).round().clamp(4.0, 1019.0) as u16;
+            cbr[cx] = prores_sample(512.0 + 896.0 * u);
+            crr[cx] = prores_sample(512.0 + 896.0 * v);
         }
     });
 }
@@ -587,6 +595,16 @@ mod tests {
             }
         }
         (y, u, v)
+    }
+
+    #[test]
+    fn prores_samples_match_round_at_every_half_step_and_its_neighbours() {
+        for n in 1..1024 {
+            let half = n as f32 + 0.5;
+            for code in [half.next_down(), half, half.next_up()] {
+                assert_eq!(prores_sample(code), code.round().clamp(4.0, 1019.0) as u16, "{code}");
+            }
+        }
     }
 
     #[test]
