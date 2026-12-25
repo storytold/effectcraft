@@ -582,6 +582,70 @@ mod tests {
         let direct = build::layer(&mut p, &base, "direct", LayerSource::Comp { item: audible }, (0, 0), None);
         let root = mk(&mut p, vec![via_chain, direct]);
         assert!(comp_has_audio(&p, root));
+        let expected = mix_comp(&p, &Dc, None, audible, Tick::ZERO, 32, 8000);
+        assert_eq!(mix_comp(&p, &Dc, None, root, Tick::ZERO, 32, 8000), expected);
+
+        // Discovery excludes missing footage, but a source may still provide samples for it.
+        let ItemKind::Footage(f) = &mut p.item_mut(fid).unwrap().kind else { panic!("expected footage") };
+        f.missing = true;
+        assert!(!comp_has_audio(&p, root));
+        assert_eq!(mix_comp(&p, &Dc, None, root, Tick::ZERO, 32, 8000), expected);
+    }
+
+    #[test]
+    fn silent_precomp_can_solo_against_a_tone_on_the_same_source() {
+        let mut p = Project::default();
+        let mut c = Comp::new(8, 8, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+        let empty = p.add_item("Empty", effectcraft_color::Label::Red, None, ItemKind::Comp(c.clone().into()));
+        let mut silent = build::layer(&mut p, &c, "Silent", LayerSource::Comp { item: empty }, (8, 8), None);
+        silent.stretch = -100.0;
+        silent.start_time = silent.out_point;
+        let mut tone = build::layer(&mut p, &c, "Tone", LayerSource::Comp { item: empty }, (8, 8), None);
+        let spec = effectcraft_effects::find("ec.audio.tone").unwrap();
+        let fx = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [8.0, 8.0]);
+        tone.props.sub_mut("effects").unwrap().children.push(fx.into());
+        c.layers = vec![silent, tone].into();
+        let root = p.add_item("Root", effectcraft_color::Label::Red, None, ItemKind::Comp(c.into()));
+        let mix = |p: &Project| mix_comp(p, &Dc, None, root, Tick::ZERO, 32, 8000);
+        assert!(mix(&p).iter().any(|&s| s != 0.0));
+        p.comp_mut(root).unwrap().layers[0].switches.solo = true;
+        assert!(mix(&p).iter().all(|&s| s == 0.0));
+    }
+
+    fn nest(p: &mut Project, base: &Comp, child: ItemId, copies: usize) -> ItemId {
+        let mut c = base.clone();
+        for _ in 0..copies {
+            c.layers.push(build::layer(p, base, "Pre", LayerSource::Comp { item: child }, (8, 8), None));
+        }
+        p.add_item("C", effectcraft_color::Label::Red, None, ItemKind::Comp(c.into()))
+    }
+
+    #[test]
+    fn silent_source_still_evaluates_nested_levels() {
+        use effectcraft_project::{Expression, Property, Value};
+
+        struct Levels;
+        impl ExprHost for Levels {
+            fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, _: &Value) -> Result<Value, String> {
+                Ok(Value::Vec2([f64::INFINITY, 0.0]))
+            }
+        }
+
+        let mut p = Project::default();
+        let base = Comp::new(8, 8, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+        let empty = p.add_item("Empty", effectcraft_color::Label::Red, None, ItemKind::Comp(base.clone().into()));
+        let inner = nest(&mut p, &base, empty, 1);
+        let root = nest(&mut p, &base, inner, 1);
+        let levels = p.comp_mut(inner).unwrap().layers[0].props.prop_mut("audio/levels").unwrap();
+        levels.expr = Some(Expression { enabled: true, text: "levels".into() });
+        // Multiplying silence by infinite gain produces NaN on the affected channel.
+        let mix = mix_comp(&p, &Dc, Some(&Levels), root, Tick::ZERO, 1, 8000);
+        assert!(mix[0].is_nan() && mix[1] == 0.0);
+        let levels = p.comp_mut(inner).unwrap().layers[0].props.prop_mut("audio/levels").unwrap();
+        levels.expr = None;
+        levels.value = Value::Vec2([0.0, f64::MAX]);
+        let mix = mix_comp(&p, &Dc, None, root, Tick::ZERO, 1, 8000);
+        assert!(mix[0] == 0.0 && mix[1].is_nan());
     }
 
     #[test]
