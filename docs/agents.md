@@ -180,7 +180,7 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `add_effect {layer, effect, values?, comp?}` | Apply an effect and set its parameters in one call and one undo step (a failing value leaves nothing applied); returns the instance path (`effects/#n`) and its parameter paths. |
 | `render_frame {comp?, time? \| times?, columns?, labels?, max_side?, path?, inline?, transparent?}` | Returns a PNG image of a frame; `transparent: true` keeps the alpha (as an RGB + Alpha render writes it) instead of compositing over the comp background. `times` (1 to 64 comp seconds, not with `time`) returns one contact-sheet PNG instead, the frames tiled row by row in the order given: `columns` sets the grid width (default near-square), `max_side` applies to each cell (default 320; a sheet is at most 7680 pixels on a side), `labels` (default true) draws each cell's time. The metadata gives `comp`, `times`, `columns`, `rows`, `cellWidth`, `cellHeight`, `width` and `height`. `path` writes the sheet in a headless session; bridged, a sheet comes back inline only. |
 | `open_project {path \| demo \| new}` / `save_project {path?}` | Open and save files. |
-| `undo {steps?, expect?}` / `redo {steps?, expect?}` | History. `steps` (default 1) are taken as one engine command (`edit.undo` / `edit.redo` with `steps`), so no edit by the window or another controller can fall between two of them; the answer is `{steps, undoStack}`, `steps` being how many were done (fewer than asked when the history runs out). `expect` is a state id from `history`: the call refuses, changing nothing, when that state is not the current one (see History below). |
+| `undo {steps?, expect?, merge?}` / `redo {steps?, expect?}` | History. `steps` (default 1) are taken as one engine command (`edit.undo` / `edit.redo` with `steps`), so no edit by the window or another controller can fall between two of them; the answer is `{steps, undoStack}`, `steps` being how many were done (fewer than asked when the history runs out). `expect` is a state id from `history`: the call refuses, changing nothing, when that state is not the current one. `merge` is the merge key of the edit to take back: `undo` refuses, changing nothing, when the last step does not have that key (see History below). |
 | `history {goto?, expect?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others; `expect` (a state id) makes the jump refuse, changing nothing, unless that state is the current one. |
 | `script_ui {action?, window?, widget?, value?, result?}` | Drive ScriptUI windows that scripts opened: `list` (default) the open windows, `get` a window's control tree, `click` a button / checkbox / radio button, `set` text, a slider or a list item, `close` a window (`result`: what a dialog's `show()` returns, default 2 = Cancel). |
 | `batch {steps: [{command, params}], label?, atomic?}` | Several commands in one call and one undo step (`engine.batch`); `"$N.key"` in a param is step N's result (`"$1.layer"`). A failing step rolls the batch back and names the step. |
@@ -525,7 +525,18 @@ build real projects through these interfaces; they are worked examples of everyt
   those done. A wrong `expect` is refused even when there is nothing to undo or redo. An edit
   that folds into the previous step (the same `merge` key, as in a drag) adds no undo step but
   gives the current state a new id, so an id read before it is stale. A command that changes
-  nothing (a value set to what it already is) records no undo step. `get_state` reports `dirty`
+  nothing (a value set to what it already is) records no undo step, so after it the last step may
+  be another controller's, and `expect` does not tell whose it is. To cancel an edit safely, make
+  it with a `merge` key you use for no other edit (`prop.set {…, "merge": "fade-1"}`, the same key
+  for every edit of a drag) and undo it by that key: `undo {"merge": "fade-1"}` (`edit.undo`)
+  takes back the last step when it has that key, with all the edits folded into it, and otherwise
+  refuses, changing nothing. It names one step (`steps` above 1 is refused). Only the last step
+  has a key (the step of a `batch` has none), and it can lose it with no new step on top: at an
+  undo, a redo or a jump, at some commands that change nothing, and in the desktop app when the
+  user ends a drag or a typed value. The undo is then refused, and the next edit of a drag starts
+  a new step: a drag cut in two like that, or by another controller's step, is two steps, and the
+  undo takes back only the second. A repro script does not record the end of the user's drag, so
+  its replay can fold both halves into one step and take back both. `get_state` reports `dirty`
   (unsaved changes); it follows undo, so undoing back to the saved state clears it.
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the
   desktop app, `ui.menu.invoke` of a command that closes a modified project (`file.open`,
@@ -892,7 +903,8 @@ in the Plug-in Library: [publishing-plugins.md](publishing-plugins.md).
   states as a branch); `edit.history.goto {"index": n}` (or `id`, or `steps`) jumps to any of
   them. MCP: the `history` tool. A listed id names that state for the whole session; `edit.undo`,
   `edit.redo`, `edit.history` and `edit.history.goto` take an optional `expect` (the id of the
-  state the caller thinks is current) and refuse, changing nothing, when it is not.
+  state the caller thinks is current) and refuse, changing nothing, when it is not. `edit.undo`
+  also takes `merge` and refuses, changing nothing, when the last step does not have that merge key.
 * `puppet.recordPin {"layer": "#1", "pin": "Puppet Pin 1", "samples": [[t, x, y]…]}` records a
   drag (t = seconds since it began, effect space) into Position keys at the comp frame rate from the
   current time; `puppet.recordOptions {speed, smoothing, useDraftDeformation, showMesh}`.

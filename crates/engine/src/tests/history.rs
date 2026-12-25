@@ -758,3 +758,37 @@ fn a_wrong_expect_is_refused_even_when_there_is_nothing_to_undo_or_redo() {
     let err = s.execute("edit.redo", json!({"expect": now})).unwrap_err();
     assert!(matches!(err, EngineError::Disabled(..)), "{err}");
 }
+
+/// `merge` names the step to take back by the key it was made under. An edit that changed nothing
+/// made no step, so the undo that cancels it is refused, also with the right `expect`, and the step
+/// another caller made meanwhile stays.
+#[test]
+fn an_undo_that_names_its_merge_key_leaves_another_callers_step() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "U", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "Box");
+    let fade = |value: f64| json!({"layer": "Box", "path": "transform/opacity", "value": value, "merge": "fade-1"});
+    let refused = |s: &mut Session, params: Value, why: &str| {
+        let before = list(s);
+        let err = s.execute_checked("edit.undo", params.clone()).unwrap_err();
+        assert!(matches!(err, EngineError::BadParams { .. }) && err.to_string().contains(why), "{params}: {err}");
+        assert_eq!(list(s), before, "{params}: a refused call changes nothing");
+    };
+    // One caller sets the value the property has already; another adds a layer.
+    s.execute("prop.set", fade(opacity(&s, "Box"))).unwrap();
+    solid(&mut s, "Title");
+    let now = current_id(&mut s);
+    refused(&mut s, json!({"merge": "fade-1"}), "`fade-1`");
+    refused(&mut s, json!({"merge": "fade-1", "expect": now}), "`fade-1`");
+
+    // Its own step it does take back, however many edits were folded into it, and only that one.
+    let before = opacity(&s, "Box");
+    s.execute("prop.set", fade(50.0)).unwrap();
+    s.execute("prop.set", fade(20.0)).unwrap();
+    refused(&mut s, json!({"merge": "fade-1", "steps": 2}), "`steps`");
+    refused(&mut s, json!({"merge": "fade-2"}), "`fade-2`");
+    let r = s.execute_checked("edit.undo", json!({"merge": "fade-1", "steps": 1})).unwrap();
+    assert_eq!(r["steps"], 1, "{r}");
+    assert_eq!(opacity(&s, "Box"), before);
+    assert_eq!(names(&s), ["Title", "Box"]);
+}

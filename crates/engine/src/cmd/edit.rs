@@ -75,10 +75,21 @@ fn steps_param(p: &Value, cmd: &str) -> Result<u64> {
 /// `edit.undo`: takes back `steps` edits (default 1) as one command, so no other controller's edit
 /// can come between two of them. `expect` is checked once, before the first; a wrong one refuses
 /// the whole call. The steps stop early when the history runs out: `steps` in the answer is how
-/// many were taken back, `undone` the label of the first.
+/// many were taken back, `undone` the label of the first. `merge` names the step to take back by
+/// the merge key it was made under: an edit that changed nothing made no step, so the last one can
+/// be another caller's, which its state id does not tell.
 fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     check_expect(s, p, "edit.undo")?;
     let steps = steps_param(p, "edit.undo")?;
+    if let Some(key) = merge_p(p) {
+        // The history keeps the key of the last step only, so the steps before it can't be checked.
+        if steps != 1 {
+            return Err(super::bad("edit.undo", "`merge` names the last step only: leave out `steps`"));
+        }
+        if s.history.merge_key.as_deref() != Some(key) {
+            return Err(super::bad("edit.undo", format!("the last step does not have the merge key `{key}`; nothing was changed")));
+        }
+    }
     let label = s.history.undo.last().map(|u| u.0.clone());
     let mut done = 0u64;
     while done < steps && s.undo() {
@@ -1096,7 +1107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Undo",
             ["Edit"],
             Some("Cmd+Z"),
-            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
+            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state), merge?: merge key of the edit to take back (one no other edit uses; refused, changing nothing, when the last step does not have it, and with steps above 1)}",
             can_undo,
             undo
         ),
