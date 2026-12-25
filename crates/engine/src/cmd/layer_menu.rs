@@ -557,16 +557,16 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
         for lid in &ids {
             let Some(masks) = comp.layer(*lid).and_then(|l| l.masks()) else { continue };
             let g = match m {
-                Value::Number(_) => match super::whole_u64(m) {
-                    Some(n) => masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize)),
-                    // A number that is not whole (`2.5`) names no mask: refused, never mask 1.
+                Value::Number(_) => match super::whole_u64(m).filter(|n| *n > 0) {
+                    Some(n) => masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(usize::try_from(n.checked_sub(1)?).ok()?)),
+                    // 0 or a number that is not whole (`2.5`) names no mask: refused, never mask 1.
                     None => return Err(bad("mask", format!("no mask {m} on the given layers"))),
                 },
                 Value::String(name) => match super::id_ref(m) {
                     Some(r) => masks.children.iter().find(|c| Some(c.uid()) == r.uid()),
                     None => masks.children.iter().find(|c| c.name() == name),
                 },
-                _ => None,
+                _ => return Err(bad("mask", format!("no mask {m} on the given layers"))),
             };
             if let Some(g) = g {
                 out.push((*lid, g.uid()));
