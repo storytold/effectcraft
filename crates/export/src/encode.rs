@@ -392,6 +392,14 @@ fn mov_workers(w: u32, h: u32, prores: Option<ProResProfile>, alpha: bool) -> us
     (192 * 1024 * 1024 / bytes.max(1)).clamp(1, 4) as usize
 }
 
+// Whether a batch's encode may run while the next batch renders. The render holds up to the CPU
+// frames in flight and a parallel encode up to as many again, so under a cap that lets both
+// sides run at once (2 or more, with parallel encoders) they take turns instead. A cap of 1,
+// or serial encoding, keeps the one render beside one encode of a serial export.
+fn overlaps_render(workers: usize, cap: Option<usize>) -> bool {
+    workers <= 1 || cap.is_none_or(|n| n <= 1)
+}
+
 fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result<Vec<Packet>> {
     match px {
         Pixels::Rgba(rgba) => venc.encode(rgba, index),
@@ -473,7 +481,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let encode_cap = || if workers > 1 { job.cpu_cap() } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);
 
-    let beside = crate::pipeline::Beside::shared();
+    let beside_for = |cap: Option<usize>| if overlaps_render(workers, cap) { crate::pipeline::Beside::shared() } else { crate::pipeline::Beside::turns() };
     let total = st.total;
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
@@ -481,10 +489,11 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let first_end = batch.min(total);
     let first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
     let next_end = (first_end + batch).min(total);
+    let cap = encode_cap();
     let (pending, mut ready) = job
-        .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
+        .beside(beside_for(cap), batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
-            encode_batch(&mut encoders, &first, 0, encode_cap(), encoded, |ps| {
+            encode_batch(&mut encoders, &first, 0, cap, encoded, |ps| {
                 pending.extend(ps);
                 Ok(())
             })?;
@@ -602,9 +611,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let end = (i + batch).min(total);
         let next_end = (end + batch).min(total);
         let frames = std::mem::take(&mut ready);
+        let cap = encode_cap();
         let (done, next) = job
-            .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
-                encode_batch(&mut encoders, &frames, i, encode_cap(), encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, ps)))?;
+            .beside(beside_for(cap), batch_frames((end..next_end).collect()), || -> Result<()> {
+                encode_batch(&mut encoders, &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, ps)))?;
                 audio_until(&mut mux, frame_end_time(end), &mut cursor)
             })
             .await?;
@@ -711,6 +721,20 @@ mod tests {
             let expected: Vec<(u8, u8)> = (0..7).map(|k| (k % used, 10 + k)).collect();
             assert_eq!(got, expected, "cap {cap:?}");
         }
+    }
+
+    #[test]
+    fn parallel_encodes_take_turns_with_renders_under_a_cpu_cap() {
+        // Serial encoding is the base's one encode beside the render, whatever the cap.
+        for cap in [None, Some(1), Some(2), Some(8)] {
+            assert!(overlaps_render(1, cap), "one encoder, cap {cap:?}");
+        }
+        // Parallel encoders overlap only where no cap bounds the frames, or the cap is 1
+        // (then one frame encodes at a time).
+        assert!(overlaps_render(4, None));
+        assert!(overlaps_render(4, Some(1)));
+        assert!(!overlaps_render(4, Some(2)));
+        assert!(!overlaps_render(2, Some(8)));
     }
 
     /// The conversion as first written (per-pixel division and `f32::round`).
