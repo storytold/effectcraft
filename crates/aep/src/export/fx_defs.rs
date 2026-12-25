@@ -711,8 +711,8 @@ pub(crate) static FX_DEFS: &[FxDef] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::effect_map::by_match_name;
-    use effectcraft_project::ParamUi;
+    use crate::container::effect_map::{by_match_name, script_names};
+    use effectcraft_project::{ParamUi, Value};
 
     /// Effect parameters whose hard range (`ParamUi::Slider` min..max, which `prop.set` and the
     /// value editors clamp to) is still narrower than After Effects' recorded valid range, each
@@ -791,5 +791,58 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// The types (`PDef::code`) that stand for a parameter of ours.
+    fn codes(ps: &effectcraft_effects::ParamSpec) -> &'static [u8] {
+        match (&ps.ui, &ps.default) {
+            (ParamUi::Angle, _) => &[3],
+            (ParamUi::Mask, _) => &[12],
+            (_, Value::Layer(_)) => &[0],
+            (_, Value::Scalar(_)) => &[1, 2, 10],
+            (_, Value::Bool(_)) => &[4],
+            (_, Value::Color(_)) => &[5],
+            (_, Value::Vec2(_)) => &[6],
+            (_, Value::Enum(_)) => &[7],
+            _ => &[11],
+        }
+    }
+
+    /// #1943: scripts find a parameter, and the groups that it is in, by the numbers recorded here,
+    /// each by its own. Of a parameter that the importer doesn't read, the recorded type is compared.
+    #[test]
+    fn scripts_number_effect_parameters_as_recorded() {
+        let mut wrong = Vec::new();
+        for fx in FX_DEFS {
+            // (scripts call some of the effects by our id)
+            let Some(map) = by_match_name(fx.match_name).filter(|map| effectcraft_project::matchnames::effect(map.effect) == fx.match_name) else { continue };
+            // The parameter or group that has a name.
+            let mut named = std::collections::HashMap::new();
+            for ps in &effectcraft_effects::find(map.effect).unwrap().params {
+                let names = script_names(map.effect, ps.id);
+                let right = if let Some(pm) = map.params.iter().find(|pm| pm.target == ps.id) {
+                    let mut path: Vec<&PDef> = Vec::new();
+                    for def in &fx.params[..pm.index] {
+                        match def.code {
+                            13 => path.push(def),
+                            14 => drop(path.pop()),
+                            _ => {}
+                        }
+                    }
+                    path.push(&fx.params[pm.index]);
+                    names.iter().eq(path.iter().map(|def| fx.record(def)).collect::<Vec<_>>().iter())
+                } else {
+                    let code = |name: &String| fx.params.iter().find(|def| fx.record(def) == *name).map(|def| def.code);
+                    let (last, groups) = names.split_last().unwrap();
+                    code(last).is_none_or(|c| codes(ps).contains(&c)) && groups.iter().all(|g| code(g).is_none_or(|c| c == 13))
+                };
+                let ids = ps.id.match_indices('/').map(|(end, _)| &ps.id[..end]).chain([ps.id]);
+                let own = names.iter().zip(ids).all(|(name, id)| *named.entry(name.clone()).or_insert(id) == id);
+                if !right || !own {
+                    wrong.push(format!("{} {}: {names:?}", map.effect, ps.id));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "number these in `PARAM_NUMBERS` (matchnames.rs):\n{}", wrong.join("\n"));
     }
 }

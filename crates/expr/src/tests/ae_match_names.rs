@@ -64,3 +64,20 @@ fn case_only_legacy_effects_and_parameters_by_match_name() {
     assert_close!(on_b("effect('ADBE Grow Bounds')('ADBE Grow Bounds-0001')"), 7.0);
     assert_close!(on_b("thisLayer('ADBE Effect Parade')('ADBE Grow Bounds')('ADBE Grow Bounds-0001')"), 7.0);
 }
+
+/// #1943: the numbers of an effect's parameters run on through its groups, so the effect finds
+/// those in a group too.
+#[test]
+fn parameters_in_an_effects_groups_by_match_name() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.time.timewarp").unwrap();
+    let mut timewarp = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "Timewarp", [20.0, 20.0]));
+    timewarp.prop_mut("tuning/weighting/greenWeighting").unwrap().value = Value::Scalar(0.25);
+    let b = f.b;
+    f.layer_mut(b).props.sub_mut("effects").unwrap().children.push(timewarp.into());
+    let on_b = |e: &str| f.ev(f.b, ROT, e, 0.0).map(|v| v.as_f64());
+    assert_eq!(on_b("effect('ADBE Timewarp')('ADBE Timewarp-0019')"), Ok(0.25));
+    assert_eq!(on_b("effect('ADBE Timewarp')('ADBE Timewarp-0005')('ADBE Timewarp-0017')('ADBE Timewarp-0019')"), Ok(0.25));
+    assert_eq!(on_b("effect('ADBE Timewarp')('ADBE Timewarp-0017').propertyIndex"), Ok(8.0), "Weighting's place in Tuning");
+    assert!(on_b("thisLayer('ADBE Effect Parade')('ADBE Timewarp-0019')").is_err(), "the group of effects finds only them");
+}
