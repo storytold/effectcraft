@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
-    CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, PostRenderAction, ProxyUse, RenderQueueItem, RenderSettings, RenderStatus,
-    RenderTiming, TemplateVars, expand_template,
+    CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse, RenderQueueItem,
+    RenderSettings, RenderStatus, RenderTiming, TemplateVars, expand_template,
 };
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
@@ -222,6 +222,11 @@ pub enum ItemUpdate {
         id: u64,
         unix: u64,
     },
+    Output {
+        id: u64,
+        index: usize,
+        outcome: OutputOutcome,
+    },
     Finished {
         id: u64,
         status: RenderStatus,
@@ -237,7 +242,7 @@ impl ItemUpdate {
     fn outcome(&self) -> Option<LastRenderItem> {
         match self {
             Self::Finished { id, status, seconds, .. } => Some(LastRenderItem { id: *id, status: status.clone(), seconds: *seconds }),
-            Self::Started { .. } => None,
+            Self::Started { .. } | Self::Output { .. } => None,
         }
     }
 }
@@ -263,6 +268,29 @@ struct RenderReply {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Workers report in order. A repeated index updates the same segment, including
+// when the frontend retained its reply after the first poll.
+fn update_output<T>(outputs: &mut Vec<T>, index: usize, value: T) {
+    // The first update can be NotRun (cancelled before Started).
+    if index == 0 {
+        outputs.clear();
+    }
+    if index == outputs.len() {
+        outputs.push(value);
+    } else if let Some(slot) = outputs.get_mut(index) {
+        *slot = value;
+    }
+}
+
+// A worker may be terminated or panic before it reports its active output.
+fn interrupted(status: &RenderStatus) -> Option<OutputState> {
+    match status {
+        RenderStatus::Failed(error) => Some(OutputState::Failed(error.clone())),
+        RenderStatus::UserStopped => Some(OutputState::UserStopped),
+        _ => None,
+    }
 }
 
 impl JobShared {
@@ -313,7 +341,7 @@ impl JobShared {
         let Some(reply) = reply.as_mut() else { return };
         for update in updates {
             let id = match update {
-                ItemUpdate::Started { id, .. } | ItemUpdate::Finished { id, .. } => *id,
+                ItemUpdate::Started { id, .. } | ItemUpdate::Output { id, .. } | ItemUpdate::Finished { id, .. } => *id,
             };
             let row = match &reply.first {
                 Some(index) => index.get(&id).and_then(|&i| reply.items.get_mut(i)),
@@ -327,8 +355,20 @@ impl JobShared {
                     item.insert("started".into(), json!(unix));
                     item.insert("render_time".into(), Value::Null);
                     item.remove("last_timing");
+                    item.remove("last_outputs");
+                }
+                ItemUpdate::Output { index, outcome, .. } => {
+                    if let Some(outputs) = item.entry("last_outputs").or_insert_with(|| json!([])).as_array_mut() {
+                        update_output(outputs, *index, json!(outcome));
+                    }
                 }
                 ItemUpdate::Finished { status, seconds, output, timing, .. } => {
+                    if let Some(last) = item.get_mut("last_outputs").and_then(Value::as_array_mut).and_then(|v| v.last_mut())
+                        && matches!(last["state"].as_str(), Some("Rendering" | "Paused"))
+                        && let Some(state) = interrupted(status)
+                    {
+                        last["state"] = json!(state);
+                    }
                     // Each finish reports its own run: an item stopped before it started has no timing
                     match timing {
                         Some(timing) => item.insert("last_timing".into(), json!(timing)),
@@ -389,6 +429,25 @@ pub struct PlannedOutput {
     pub path: String,
     pub module: usize,
     pub segment: usize,
+}
+
+impl PlannedOutput {
+    fn outcome(&self, project: &Project, state: OutputState) -> OutputOutcome {
+        let comp = project.comp(self.item.comp);
+        let settings = &self.item.settings;
+        OutputOutcome {
+            module: self.module,
+            segment: self.segment,
+            path: self.path.clone(),
+            first_frame: comp.filter(|_| self.item.output.format.is_sequence()).map(|c| settings.first_frame(c)),
+            frames_total: comp.map_or(0, |c| settings.frame_count(c)),
+            frames_done: 0,
+            state,
+            seconds: 0.0,
+            file: None,
+            bytes: None,
+        }
+    }
 }
 
 pub(crate) struct RenderPlan {
@@ -529,7 +588,15 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
         let Some(PlannedOutput { item, path: output, .. }) = modules.first() else { continue };
+        let skipped = |start| {
+            lock(&shared.updates).extend(modules.iter().enumerate().skip(start).map(|(index, planned)| ItemUpdate::Output {
+                id: item.id,
+                index,
+                outcome: planned.outcome(&w.project, OutputState::NotRun),
+            }));
+        };
         if shared.cancel.load(Ordering::Relaxed) {
+            skipped(0);
             lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
             continue;
         }
@@ -556,7 +623,16 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let renderer = Mutex::new(None);
         let object_matte_warning = std::sync::Once::new();
         let mut completed_output_frames = 0u64;
-        for (mi, PlannedOutput { item: mitem, path, module, segment }) in modules.iter().enumerate() {
+        for (mi, planned) in modules.iter().enumerate() {
+            if shared.cancel.load(Ordering::Relaxed) {
+                skipped(mi);
+                r = Err(CANCELLED.into());
+                break;
+            }
+            let PlannedOutput { item: mitem, path, module, segment } = planned;
+            let mut outcome = planned.outcome(&w.project, OutputState::Rendering);
+            let report = |outcome| lock(&shared.updates).push(ItemUpdate::Output { id: item.id, index: mi, outcome });
+            report(outcome.clone());
             let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
             let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
@@ -598,6 +674,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 .export_async(&job, &mut |done, total| {
                     {
                         let mut s = lock(&shared.state);
+                        outcome.frames_done = done;
+                        outcome.frames_total = total;
                         s.done = done;
                         s.total = total;
                         s.elapsed = t0.elapsed().as_secs_f64();
@@ -609,6 +687,18 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
+            outcome.seconds = output_start.elapsed().as_secs_f64();
+            outcome.state = match &rr {
+                Ok(res) => {
+                    outcome.file = Some(res.path.clone());
+                    outcome.bytes = Some(res.bytes);
+                    outcome.frames_done = res.frames;
+                    OutputState::Done
+                }
+                Err(e) if e == CANCELLED => OutputState::UserStopped,
+                Err(e) => OutputState::Failed(e.clone()),
+            };
+            report(outcome);
             // (the item's timing and output are those of the first output module's export; the
             // others, and the later segments of a split output, are not part of it)
             match rr {
@@ -621,6 +711,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     }
                 }
                 Err(e) => {
+                    skipped(mi + 1);
                     r = Err(e);
                     break;
                 }
@@ -826,6 +917,8 @@ impl Session {
         let mut modules = vec![];
         for (module, om) in it.output_modules().enumerate() {
             let mut m = it.clone();
+            // Never copy the last run's history into each segment.
+            m.last_outputs.clear();
             m.output = om.clone();
             match self.resolve_output(&m) {
                 Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
@@ -1007,6 +1100,7 @@ impl Session {
             self.edit_without_undo(|p| {
                 for (id, st) in problems {
                     if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
+                        i.last_outputs.clear();
                         i.status = st;
                     }
                 }
@@ -1170,10 +1264,22 @@ impl Session {
                                 i.started = Some(*unix);
                                 i.render_time = None;
                                 i.last_timing = None;
+                                i.last_outputs.clear();
+                            }
+                        }
+                        ItemUpdate::Output { id, index, outcome } => {
+                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
+                                update_output(&mut i.last_outputs, *index, outcome.clone());
                             }
                         }
                         ItemUpdate::Finished { id, status, seconds, output, timing } => {
                             if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
+                                if let Some(last) = i.last_outputs.last_mut()
+                                    && matches!(last.state, OutputState::Rendering | OutputState::Paused)
+                                    && let Some(state) = interrupted(status)
+                                {
+                                    last.state = state;
+                                }
                                 i.status = status.clone();
                                 // A rendered item is done: untick Render so the next Render does not take it again.
                                 if matches!(status, RenderStatus::Done) {

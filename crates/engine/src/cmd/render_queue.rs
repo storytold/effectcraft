@@ -866,6 +866,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         it.render_time = None;
         it.last_output = None;
         it.last_timing = None;
+        it.last_outputs.clear();
         let id = it.id;
         proj.render_queue.insert(i + 1, it);
         Ok(id)

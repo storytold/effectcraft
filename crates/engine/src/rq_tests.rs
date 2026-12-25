@@ -394,3 +394,34 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }
+
+#[test]
+fn output_history_survives_a_later_failure_and_an_interrupted_save() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ex) = rq_session();
+    s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("rq/first.mp4")})).unwrap();
+    for path in ["rq/fail.gif", "rq/unattempted.gif"] {
+        s.execute("render.addOutputModule", json!({"format":"gif","output":crate::tests::stubs::tmp_out(path)})).unwrap();
+    }
+    let result = s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(ex.log.lock().unwrap().len(), 2);
+    let outputs = &result["items"][0]["last_outputs"];
+    assert_eq!(outputs[0]["state"], "Done");
+    assert_eq!(outputs[0]["frames_done"], outputs[0]["frames_total"]);
+    assert_eq!(outputs[1]["state"]["Failed"], "boom");
+    assert_eq!(outputs[2]["state"], "NotRun");
+    let mut saved = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    let item = &mut saved.render_queue[0];
+    assert_eq!(item.last_outputs[1].module, 2);
+    assert_eq!(item.last_outputs[1].state, OutputState::Failed("boom".into()));
+    item.status = RenderStatus::Rendering;
+    item.last_outputs[1].state = OutputState::Paused;
+    s.replace_project(saved, None);
+    let item = &s.project.render_queue[0];
+    assert!(matches!(item.status, RenderStatus::Failed(_)));
+    assert_eq!(item.last_outputs[0].state, OutputState::Done);
+    assert!(matches!(item.last_outputs[1].state, OutputState::Failed(_)));
+    assert!(!s.is_rendering());
+    s.execute("renderQueue.duplicate", json!({"index":1})).unwrap();
+    assert!(s.project.render_queue[1].last_outputs.is_empty());
+}
