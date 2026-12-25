@@ -1015,6 +1015,16 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
+        self.create_with(path, false)
+    }
+
+    /// [`Cx::create`] for a file that is also read back: an MP4 moves its media data forward in
+    /// place to put the index first. Other direct outputs keep their usual access mode.
+    pub(crate) fn create_readable(&self, path: &str) -> crate::Result<out::Out<'_>> {
+        self.create_with(path, true)
+    }
+
+    fn create_with(&self, path: &str, readable: bool) -> crate::Result<out::Out<'_>> {
         if self.sink.is_some() {
             if self.job.options.strict_footage {
                 return Ok(out::Out::Mem {
@@ -1024,9 +1034,9 @@ impl<'a> Cx<'a> {
                     budget: self.job.options.sink_budget,
                 });
             }
-            return out::create(self.sink, self.job.options.sink_budget, path);
+            return out::create(self.sink, self.job.options.sink_budget, path, readable);
         }
-        self.written().stream(path, self.job.options.strict_footage)
+        self.written().stream(path, self.job.options.strict_footage, readable)
     }
 
     fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {

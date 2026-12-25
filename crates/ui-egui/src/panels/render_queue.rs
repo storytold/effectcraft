@@ -254,6 +254,9 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
         v.push((mark(o.alpha_mode == AlphaMode::Straight, "Color: Straight (Unmatted)"), json!({"color": "straight"})));
         v.push((mark(o.alpha_mode == AlphaMode::Premultiplied, "Color: Premultiplied (Matted)"), json!({"color": "premultiplied"})));
     }
+    if o.format.is_mp4() {
+        v.push((mark(o.fast_start, tr("Fast Start (MP4 for Web)")), json!({"fastStart": !o.fast_start})));
+    }
     match o.format {
         OutputFormat::ProRes => {
             v.push(("-".into(), Value::Null));

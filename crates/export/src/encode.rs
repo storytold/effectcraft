@@ -422,7 +422,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     st.advance(first_end)?;
 
     let path = job.place(job.path, 1);
-    let mut file = job.timed(Stage::Write, || job.create(&path))?;
+    let fast_start = brand == Brand::Mp4 && job.output.fast_start;
+    let mut file = job.timed(Stage::Write, || if fast_start { job.create_readable(&path) } else { job.create(&path) })?;
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let (span_start, span_end) = job.settings.span(comp);
     let mut cursor = span_start.to_units_floor(i64::from(sr));
@@ -550,7 +551,22 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         audio_step(job, &mut mux, *at, || Ok(e.flush().into_iter().map(|au| (au, 1024)).collect()))?;
     }
     let t = Instant::now();
-    let finished = mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
+    // Fast Start puts the index first for progressive playback. Other exports append the
+    // index and avoid reading and rewriting their completed media data.
+    // Moving the media can take a while on a long movie, so it also answers Stop.
+    let mut running = Ok(());
+    let finished = if fast_start {
+        mux.finish_faststart_with_progress(|_, _| {
+            running = st.advance(0);
+            running.is_ok()
+        })
+    } else {
+        mux.finish().map(Some)
+    };
+    let finished = finished.map_err(mux_err).and_then(|out| match out {
+        Some(out) => out.flush().map_err(mux_err),
+        None => running,
+    });
     job.add_time(Stage::Write, t);
     finished?;
     let bytes = job.timed(Stage::Write, || file.finish())?;

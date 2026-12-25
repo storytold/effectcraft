@@ -1,7 +1,7 @@
 //! Output files: the file system, or an in-memory [`Sink`] chosen per job (the web app, which
 //! offers every written file as a download; tests).
 
-use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 
 use crate::{ExportError, Result, io};
 
@@ -108,15 +108,16 @@ pub(crate) enum Out<'a> {
 }
 
 /// Create `path` (parent directories included) or an in-memory file for `sink`, charged to
-/// `budget` as it grows.
-pub(crate) fn create<'a>(sink: Option<&'a Sink>, budget: Option<&'a SinkBudget>, path: &str) -> Result<Out<'a>> {
+/// `budget` as it grows. Fast-start files also need read access to move the media.
+pub(crate) fn create<'a>(sink: Option<&'a Sink>, budget: Option<&'a SinkBudget>, path: &str, readable: bool) -> Result<Out<'a>> {
     match sink {
         Some(sink) => Ok(Out::Mem { path: path.to_string(), cur: Cursor::new(Vec::new()), delivery: Delivery::Now(sink), budget }),
         None => {
             if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir).map_err(io)?;
             }
-            Ok(Out::File(BufWriter::new(std::fs::File::create(path).map_err(io)?)))
+            let file = std::fs::OpenOptions::new().read(readable).write(true).create(true).truncate(true).open(path).map_err(io)?;
+            Ok(Out::File(BufWriter::new(file)))
         }
     }
 }
@@ -210,6 +211,18 @@ impl Write for Out<'_> {
         match self {
             Out::File(w) => w.flush(),
             Out::Mem { .. } => Ok(()),
+        }
+    }
+}
+
+impl Read for Out<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Out::File(w) => {
+                w.flush()?;
+                w.get_mut().read(buf)
+            }
+            Out::Mem { cur, .. } => cur.read(buf),
         }
     }
 }
@@ -320,12 +333,12 @@ mod tests {
         let delivered = got.clone();
         let sink: &Sink = &move |path: &str, data: Vec<u8>| delivered.lock().unwrap().push((path.to_owned(), data));
         let budget = SinkBudget::new(8);
-        let mut a = create(Some(sink), Some(&budget), "a").unwrap();
+        let mut a = create(Some(sink), Some(&budget), "a", false).unwrap();
         a.write_all(b"12345").unwrap();
         a.seek(SeekFrom::Start(1)).unwrap();
         a.write_all(b"xy").unwrap();
         assert_eq!(a.finish().unwrap(), 5);
-        let mut b = create(Some(sink), Some(&budget), "b").unwrap();
+        let mut b = create(Some(sink), Some(&budget), "b", false).unwrap();
         b.write_all(b"678").unwrap();
         assert!(!budget.exceeded(), "rewriting the header did not consume more space");
         assert!(b.write_all(b"9").is_err(), "one byte past the budget");
