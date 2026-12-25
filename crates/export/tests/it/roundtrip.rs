@@ -645,7 +645,7 @@ fn movies_carry_audio() {
     }
 }
 
-fn check_aac_edit(name: &str, fmt: OutputFormat, sr: u32, rate: FrameRate, frames: i64) {
+fn check_aac_edit(name: &str, fmt: OutputFormat, sr: u32, channels: u8, rate: FrameRate, frames: i64) {
     use craft_media::isobmff::{TrackKind, open};
 
     let d = out_dir(name);
@@ -653,7 +653,7 @@ fn check_aac_edit(name: &str, fmt: OutputFormat, sr: u32, rate: FrameRate, frame
     write_tone(&wav, 2.0);
     let (p, cid) = project(Some(&wav));
     let path = d.join("audio.mp4");
-    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: sr, ..OutputModule::for_format(fmt) };
+    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: sr, audio_channels: channels, ..OutputModule::for_format(fmt) };
     let time_span = TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(1 + frames) };
     let settings = RenderSettings { time_span, frame_rate: Some(rate), ..settings() };
     assert!(run_span(&p, cid, &MediaPool::new(), &om, &path, frames as u64, &settings).audio);
@@ -686,16 +686,23 @@ fn check_aac_edit(name: &str, fmt: OutputFormat, sr: u32, rate: FrameRate, frame
 
     let f = effectcraft_media::probe(&path).expect("reimport MP4");
     let pcm = MediaPool::new().audio_samples(&f, Tick::ZERO, samples as usize, sr);
+    // The fixture has a tone only on the left. Averaging to mono halves its amplitude.
+    let min_rms = if channels == 1 { 0.1 } else { 0.2 };
     for window in [&pcm[..1024], &pcm[pcm.len() - 1024..]] {
-        assert!(rms(window.iter().step_by(2).copied()) > 0.2, "tone at both ends of {name}");
+        assert!(rms(window.iter().step_by(2).copied()) > min_rms, "tone at both ends of {name}");
     }
 }
 
 #[test]
+fn mp4_aac_low_sample_rate_mono() {
+    check_aac_edit("aac-low-mono", OutputFormat::H264, 22_050, 1, FrameRate::FPS_25, 6);
+}
+
+#[test]
 fn mp4_aac_partial_packet_edit() {
-    check_aac_edit("aac-partial", OutputFormat::H264, 48_000, FrameRate::FPS_29_97, 6);
-    check_aac_edit("aac-hevc", OutputFormat::Hevc, 44_100, FrameRate::FPS_29_97, 6);
-    check_aac_edit("aac-av1", OutputFormat::Av1, 48_000, FrameRate::FPS_29_97, 6);
+    check_aac_edit("aac-partial", OutputFormat::H264, 48_000, 2, FrameRate::FPS_29_97, 6);
+    check_aac_edit("aac-hevc", OutputFormat::Hevc, 44_100, 2, FrameRate::FPS_29_97, 6);
+    check_aac_edit("aac-av1", OutputFormat::Av1, 48_000, 2, FrameRate::FPS_29_97, 6);
 }
 
 #[test]
@@ -714,7 +721,7 @@ fn mp4_aac_omits_empty_sample_spans() {
 #[test]
 fn mp4_aac_aligned_packet_edit() {
     // Exactly 1024 samples per frame, yet eight frames are not a whole number of milliseconds.
-    check_aac_edit("aac-aligned", OutputFormat::H264, 48_000, FrameRate::new(375, 8), 8);
+    check_aac_edit("aac-aligned", OutputFormat::H264, 48_000, 2, FrameRate::new(375, 8), 8);
 }
 
 /// `src`'s audio decoded by ffmpeg as interleaved stereo `f32` at 48 kHz (external oracle).

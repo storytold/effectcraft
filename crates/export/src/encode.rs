@@ -366,6 +366,26 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
 
 type Writer<'f, 's> = Mp4Writer<&'f mut crate::out::Out<'s>>;
 
+fn aac_encoder(sr: u32, channels: u32) -> Result<craft_audio::aac::Encoder> {
+    use craft_audio::aac::{Encoder, EncoderConfig};
+    use craft_audio::{CodecId, EncodeFormat, EncodeOptions, PacketEncoder};
+
+    let target = 160_000 * channels;
+    let open = |bps| Encoder::new(EncoderConfig::cbr(sr, channels as usize, bps));
+    open(target)
+        .or_else(|original| {
+            // Low sample rates can carry less than our usual bitrate. Ask the codec to fit
+            // it without changing the requested sample rate or hiding unrelated errors.
+            let opts = EncodeOptions::new(EncodeFormat::Aac).with_bitrate(target);
+            let fitted = PacketEncoder::new(CodecId::Aac, &opts, sr, channels as u16).ok().and_then(|e| e.bitrate());
+            match fitted {
+                Some(bps) if bps < target => open(bps),
+                _ => Err(original),
+            }
+        })
+        .map_err(enc)
+}
+
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
@@ -468,7 +488,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut audio = None;
     if with_audio {
         let (a, entry, start) = if brand == Brand::Mp4 {
-            let e = craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, 160_000 * chans)).map_err(enc)?;
+            let e = aac_encoder(sr, chans)?;
             let entry = SampleEntry::aac(e.audio_specific_config(), chans, sr);
             let priming = e.priming_samples() as i64;
             (Audio::Aac(Box::new(e)), entry, Some(priming))
