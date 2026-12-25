@@ -314,6 +314,20 @@ impl Session {
         self.roto_pending.clear();
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
+        // A saved project can contain a live render snapshot. Its worker and
+        // staged files don't belong to the new session. Preserve completed outputs.
+        for item in &mut p.render_queue {
+            use effectcraft_project::render_queue::{OutputState, RenderStatus};
+            if item.status == RenderStatus::Rendering {
+                let reason = "Render interrupted. Queue the item again to restart.".to_owned();
+                item.status = RenderStatus::Failed(reason.clone());
+                for output in &mut item.last_outputs {
+                    if matches!(output.state, OutputState::Rendering | OutputState::Paused) {
+                        output.state = OutputState::Failed(reason.clone());
+                    }
+                }
+            }
+        }
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
