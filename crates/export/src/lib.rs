@@ -122,7 +122,8 @@ pub struct JobOptions<'a> {
     /// required movie (footage or proxy) could not be opened or decoded.
     pub strict_footage: bool,
     /// Render Queue stop requests can arrive after the last progress callback,
-    /// while a strict export is replacing existing files.
+    /// while a strict export is replacing existing files. HEVC also checks it between
+    /// progress callbacks, while it re-encodes a reused group's frames.
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
     pub log: RenderLog,
