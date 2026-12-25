@@ -30,7 +30,7 @@ use effectcraft_time::Tick;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::commands::essential::{TEMPLATE_FORMAT, TEMPLATE_VERSION, read_template};
+use crate::commands::essential::{TEMPLATE_FORMAT, TEMPLATE_VERSION, parse_template, read_template};
 use crate::commands::{CommandSpec, always, bad, str_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -510,7 +510,7 @@ pub fn thumbnail(s: &Session, id: &str) -> Result<String> {
         if let Some((_, t)) = entries.iter().find(|(k, _)| k == "thumb.txt") {
             return Ok(String::from_utf8_lossy(t).into_owned());
         }
-        let (_, p, _) = read_template(&bytes).map_err(|e| bad("templates.thumbnail", e))?;
+        let (_, p) = parse_template(&entries).map_err(|e| bad("templates.thumbnail", e))?;
         return render_thumb(&p).ok_or_else(|| bad("templates.thumbnail", "nothing to render"));
     }
     if let Some(Some(t)) = cache().lock().ok().and_then(|c| c.get(id).map(|e| e.1.clone())) {
@@ -1104,6 +1104,30 @@ mod tests {
         let e = s.execute("templates.saveAs", json!({"name": "Past Limit"})).unwrap_err();
         assert!(e.to_string().contains("can't be saved"), "{e}");
         assert!(list(&s).iter().all(|t| t.builtin || t.name == "At Limit"));
+    }
+
+    #[test]
+    fn missing_thumbnail_validates_the_first_project_entry_and_renders_legacy_json() {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        s.execute("comp.new", json!({"name":"Legacy","width":16,"height":16})).unwrap();
+        let thumb = |entries: &[(String, Vec<u8>)]| {
+            write_user(&s, "old.ectemplate", &effectcraft_lottie::zip::try_store(entries).unwrap()).unwrap();
+            thumbnail(&s, "user/old.ectemplate")
+        };
+        let mut entries = vec![("manifest.json".into(), json!({"format": TEMPLATE_FORMAT, "version": TEMPLATE_VERSION}).to_string().into_bytes())];
+        assert!(thumb(&entries).unwrap_err().to_string().contains("no project.ecproj"));
+        entries.push(("project.ecproj".into(), s.project.to_json().into_bytes()));
+        let expected = render_thumb(&s.project).unwrap();
+        assert_eq!(thumb(&entries).unwrap(), expected);
+        // The writer refuses duplicate names, but the reader may encounter them.
+        entries.push(("project.ecproj".into(), vec![0xff]));
+        assert_eq!(render_thumb(&parse_template(&entries).unwrap().1).unwrap(), expected);
+        entries.swap(1, 2);
+        assert!(parse_template(&entries).is_err());
+        entries.pop();
+        assert!(thumb(&entries).is_err());
+        entries.push(("thumb.txt".into(), b"stored".to_vec()));
+        assert_eq!(thumb(&entries).unwrap(), "stored");
     }
 
     #[test]
