@@ -253,7 +253,9 @@ pub fn wants_audio(job: &Job) -> bool {
         }
 }
 
-/// Run the export (blocking). `progress` is called after every batch; returning `false` cancels.
+/// Run the export (blocking). `progress` is called after every batch and, while closed GOPs encode
+/// in parallel, after each pass within one: `done` then includes frames encoded ahead of the muxer.
+/// Returning `false` cancels.
 pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     effectcraft_render::passes::block_on(export_async(job, progress))
 }
