@@ -423,7 +423,16 @@ impl Mirror {
     /// A key a prior gate holds back from this flush: the replacement until both the prior
     /// bytes and their identity are confirmed stored, the identity until the bytes are.
     fn held(&self, key: &str) -> bool {
-        self.prior_gates.iter().any(|(path, gate)| key == file_key(path) || (gate.stage == PriorStage::Prior && key == prior_against_key(path)))
+        if self.prior_gates.is_empty() {
+            return false;
+        }
+        if let Some(path) = key_path(key) {
+            return self.prior_gates.contains_key(path);
+        }
+        key.strip_prefix(PRIOR_AGAINST)
+            .filter(|path| path.starts_with('/'))
+            .and_then(|path| self.prior_gates.get(path))
+            .is_some_and(|gate| gate.stage == PriorStage::Prior)
     }
 
     fn next_version(&mut self) -> u64 {
@@ -1119,6 +1128,17 @@ mod tests {
             m.remove("prior/1");
             m.retry(&keys[0]);
             assert_eq!(m.take_pending().into_iter().map(|p| p.key).collect::<Vec<_>>(), [keys[1].clone(), keys[0].clone()]);
+        }
+    }
+
+    #[test]
+    fn only_exact_replacement_and_identity_keys_are_held() {
+        let mut m = Mirror::default();
+        for stage in [PriorStage::Prior, PriorStage::Against] {
+            m.gate_prior("α/x", 3, 4, stage);
+            for key in ["files/α/x", "filesα/x", "files//α/x", "prior-against/α/x", "prior/α/x", "prior-againstα/x", "files/α/x/"] {
+                assert_eq!(m.held(key), key == "files/α/x" || (stage == PriorStage::Prior && key == "prior-against/α/x"), "{key}");
+            }
         }
     }
 
