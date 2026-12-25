@@ -934,6 +934,9 @@ impl FootageSource for ConfinedFootage {
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.access_problem(footage).or_else(|| self.inner.problem(footage))
     }
+    fn take_read_error(&self, footage: &Footage) -> Option<String> {
+        self.readable(footage).then(|| self.inner.take_read_error(footage)).flatten()
+    }
     fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
         self.access_problem(footage).or_else(|| self.inner.render_problem(footage, usage))
     }

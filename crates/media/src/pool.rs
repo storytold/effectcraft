@@ -625,6 +625,9 @@ struct Findings {
     /// right, or for a file put in its place at the same size and time, which has the same
     /// conformed name.
     conform_failed: HashMap<std::path::PathBuf, Arc<str>>,
+    /// The I/O error the last failed frame read of a footage path ended on, until it is asked for
+    /// ([`FootageSource::take_read_error`]).
+    read_errors: HashMap<String, String>,
 }
 
 /// What was found wrong with a file (readable reasons), by the work that found it, as each lasts
@@ -726,6 +729,7 @@ impl Sources {
             problems.remove(path);
         }
         self.findings.conform_failed.retain(|_, of| &**of != path);
+        self.findings.read_errors.remove(path);
     }
 }
 
@@ -1245,6 +1249,15 @@ impl MediaPool {
             Err(MediaError::Cancelled) => None,
             // (a movie's failure is logged once per file and clock, when it is recorded)
             Err(e) => {
+                if matches!(e, MediaError::Io(_)) {
+                    let findings = &mut lock(&self.inner.sources).findings;
+                    // (a movie its last open refused also ends here, as "cannot open": reading it
+                    // again won't help)
+                    let refused = findings.problems[usize::from(footage.mpeg_picture_clock)].get(footage.path.as_str()).is_some_and(|p| p.open.is_some());
+                    if !refused {
+                        findings.read_errors.insert(footage.path.clone(), e.to_string());
+                    }
+                }
                 if !lock(&self.inner.sources).findings.problems[usize::from(footage.mpeg_picture_clock)].contains_key(footage.path.as_str()) {
                     log::warn!("media: frame of {} at {:?}: {e}", footage.path, t);
                 }
@@ -2508,6 +2521,10 @@ impl FootageSource for MediaPool {
             return None;
         }
         lock(&self.inner.sources).findings.problem(&footage.path, footage.mpeg_picture_clock)
+    }
+
+    fn take_read_error(&self, footage: &Footage) -> Option<String> {
+        lock(&self.inner.sources).findings.read_errors.remove(&footage.path)
     }
 
     fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
@@ -4088,6 +4105,30 @@ mod tests {
     /// A flight of `pool`'s current generation (one requests join).
     fn current_flight(pool: &MediaPool) -> Arc<Flight> {
         Arc::new(Flight { generation: lock(&pool.inner.cache).generation, ..Flight::default() })
+    }
+
+    /// #5145: a frame read that failed with an I/O error hands the error over once, and the next
+    /// read tries the file again; a decode error or a refused movie is no reason to try again.
+    #[test]
+    fn an_io_error_is_handed_over_once_and_the_frame_reads_again() {
+        let pool = MediaPool::new();
+        let f = plate(&pool, "/share/plate.exr");
+        let read = || FootageSource::frame(&pool, ItemId(1), &f, Tick::ZERO);
+        gate(&pool, 0, || Some(Err(MediaError::Io("os error 59".into()))));
+        assert!(read().is_none());
+        assert!(pool.take_read_error(&f).is_some_and(|why| why.contains("os error 59")));
+        assert_eq!(pool.take_read_error(&f), None);
+        gate(&pool, 0, || Some(Err(MediaError::Decode("damaged".into()))));
+        assert!(read().is_none());
+        assert_eq!(pool.take_read_error(&f), None);
+        *lock(&pool.inner.gate) = None;
+        assert!(read().is_some());
+        // A movie that opening refused fails its reads as "cannot open".
+        let refused = plate(&pool, "/share/refused.exr");
+        lock(&pool.inner.sources).findings.failed(&refused.path.as_str().into(), Work::Open, refused.mpeg_picture_clock, "not supported".into());
+        gate(&pool, 0, || Some(Err(MediaError::Io("cannot open".into()))));
+        assert!(FootageSource::frame(&pool, ItemId(2), &refused, Tick::ZERO).is_none());
+        assert_eq!(pool.take_read_error(&refused), None);
     }
 
     /// #3270 review: a request made after a file was forgotten (it changed on disk) while its
