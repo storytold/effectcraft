@@ -545,15 +545,9 @@ impl VideoHelper {
         self.shared = None;
         let _ = conn.child.kill();
         let started = Instant::now();
-        loop {
-            match conn.child.try_wait() {
-                Ok(None) if started.elapsed() < self.opts.stop_wait => std::thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    log::warn!("video helper: still running {} s after it was killed; giving up on it", self.opts.stop_wait.as_secs());
-                    break;
-                }
-                Ok(Some(_)) | Err(_) => break,
-            }
+        let stopped = poll_exit(|| matches!(conn.child.try_wait(), Ok(None)), || self.opts.stop_wait.saturating_sub(started.elapsed()), std::thread::sleep);
+        if !stopped {
+            log::warn!("video helper: still running {} s after it was killed; giving up on it", self.opts.stop_wait.as_secs());
         }
         if count && blocklist::note_crash(BLOCK_ID) {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
@@ -586,6 +580,21 @@ impl Drop for VideoHelper {
     fn drop(&mut self) {
         self.stop(false);
     }
+}
+
+/// Poll once even at a zero timeout so an already exited child is reaped. Most
+/// helpers exit promptly, but a slow exit should not keep a CPU busy.
+fn poll_exit(mut running: impl FnMut() -> bool, mut remaining: impl FnMut() -> Duration, mut sleep: impl FnMut(Duration)) -> bool {
+    let mut delay = Duration::from_micros(100);
+    while running() {
+        let left = remaining();
+        if left.is_zero() {
+            return false;
+        }
+        sleep(delay.min(left));
+        delay = (delay * 2).min(Duration::from_millis(10));
+    }
+    true
 }
 
 fn align(n: u64) -> u64 {
@@ -717,6 +726,20 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_polls_back_off_and_never_sleep_past_the_remaining_budget() {
+        let mut waits = vec![];
+        let mut polls = [true, true, true, false].into_iter();
+        assert!(poll_exit(|| polls.next().unwrap(), || Duration::from_secs(1), |d| waits.push(d)));
+        assert!(waits[0] < waits[1] && waits[1] < waits[2]);
+
+        let mut left = [Duration::from_nanos(1), Duration::ZERO].into_iter();
+        assert!(!poll_exit(|| true, || left.next().unwrap(), |d| waits.push(d)));
+        assert_eq!(waits.last(), Some(&Duration::from_nanos(1)));
+        assert!(poll_exit(|| false, || Duration::ZERO, |_| panic!("already exited")));
+        assert!(!poll_exit(|| true, || Duration::ZERO, |_| panic!("no time left")));
+    }
 
     #[test]
     fn base64_decodes_with_and_without_padding_and_refuses_other_characters() {
