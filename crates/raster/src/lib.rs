@@ -467,7 +467,8 @@ mod tests {
         let full = img.to_rgba8();
         let (size, bytes) = img.thumbnail_rgba8(4);
         assert_eq!(size, [3, 4]);
-        let expected: Vec<_> = full.chunks_exact(5 * 4).step_by(2).flat_map(|row| row.chunks_exact(4).step_by(2).flatten().copied()).collect();
+        let expected: Vec<_> =
+            full.as_chunks::<{ 5 * 4 }>().0.iter().step_by(2).flat_map(|row| row.as_chunks::<4>().0.iter().step_by(2).flatten().copied()).collect();
         assert_eq!(bytes, expected);
         assert_eq!(img.thumbnail_rgba8(7), ([5, 7], full));
         assert_eq!(img.thumbnail_rgba8(0), ([1, 1], bytes[..4].to_vec()));
