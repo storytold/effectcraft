@@ -898,8 +898,10 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         manifest["linkedFootage"] = json!(e.skipped);
     }
     let t = s.time_of(cid);
-    let mut entries: Vec<(String, Vec<u8>)> =
-        vec![("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()), ("project.ecproj".into(), proj.to_json().into_bytes())];
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()),
+        ("project.ecproj".into(), proj.to_json_compact().into_bytes()),
+    ];
     entries.extend(media_entries);
     if let Ok((w, h, rgba)) = s.render_rgba8(cid, t, 320) {
         if let Ok(png) = crate::commands::comp_more::encode_png(&rgba, w, h) {
@@ -1112,6 +1114,9 @@ mod tests {
         s.execute("templates.create", json!({"id": "lower-third"})).unwrap();
         s.execute("templates.saveAs", json!({"name": "On Disk"})).unwrap();
         let f = dir.join(TEMPLATES_DIR).join("On Disk.ectemplate");
+        let entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&f).unwrap());
+        let project = &entries.iter().find(|(n, _)| n == "project.ecproj").unwrap().1;
+        assert!(project.len() < serde_json::to_vec_pretty(&serde_json::from_slice::<Value>(project).unwrap()).unwrap().len());
         // A real template file: the Essential Graphics reader understands it too.
         let info = s.execute("essential.templateInfo", json!({"path": f.to_string_lossy()})).unwrap();
         assert_eq!((info["kind"].as_str(), info["name"].as_str()), (Some("project"), Some("On Disk")));
