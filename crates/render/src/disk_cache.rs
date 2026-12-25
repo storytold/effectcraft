@@ -1860,7 +1860,16 @@ impl DiskCache {
     fn made_of_dropped(&self, files: &EntryFiles, drops: &(u64, Vec<Arc<str>>)) -> bool {
         let (since, pending) = drops;
         let paths = || files.files().iter().map(|f| &f.path);
-        paths().any(|p| pending.contains(p)) || self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drops.stale(paths(), *since)
+        // Index only the smaller dependency list for large cross products. Keep
+        // the snapshot intact and outside both locks, including on allocation failure.
+        let mut sources = std::collections::HashSet::new();
+        let overlaps = if files.len() >= 32 && pending.len() >= 128 && files.len() <= pending.len() && sources.try_reserve(files.len()).is_ok() {
+            sources.extend(paths().map(AsRef::as_ref));
+            pending.iter().any(|p| sources.contains(p.as_ref()))
+        } else {
+            paths().any(|p| pending.contains(p))
+        };
+        overlaps || self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drops.stale(paths(), *since)
     }
 
     /// The writer's part of [`DiskCache::drop_files`]: delete the entries made of `paths`, then
@@ -4121,6 +4130,30 @@ mod tests {
         assert!(!dc.link_frame(1, 2));
         assert!(dc.get_frame(1, None).is_none() && !dc.contains(Kind::Frame, 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_pending_snapshots_remember_overlaps_after_duplicate_drops_end() {
+        use crate::reads::{FileStamp, ReadFile};
+        let dir = tmpdir("many-pending");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let sources: ReadFiles = (0..128).map(|i| ReadFile::new(format!("/source{i}"), FileStamp::Missing)).collect();
+        let files = EntryFiles::of(&sources, None).unwrap();
+        let path: Arc<str> = "/source127".into();
+        dc.dropping.lock().unwrap().extend((0..1024).map(|i| (format!("/other{i}").into(), 1)));
+        let before = dc.drops_now();
+        dc.dropping.lock().unwrap().insert(path.clone(), 2);
+        dc.end_drop(std::slice::from_ref(&path));
+        let during = dc.drops_now();
+        dc.end_drop(&[path]);
+        assert!(!dc.made_of_dropped(&files, &before));
+        assert!(dc.made_of_dropped(&files, &during));
+        let after = dc.drops_now();
+        assert!(!dc.made_of_dropped(&files, &after));
+        dc.drop_files(["/source0"]);
+        dc.flush();
+        assert!(dc.made_of_dropped(&files, &after));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An entry read while its file's drop was pending is a miss even when the writer ends the
