@@ -585,6 +585,16 @@ mod tests {
     }
 
     #[test]
+    fn remove_grain_matte_reads_source_before_mask() {
+        let reads = MatteReads::default();
+        let env = EffectEnv { host: Some(&reads), comp_time: 1.0, ..Default::default() };
+        let vals = [("viewingMode", Value::Enum(2)), ("blendWithOriginal/amount", num(50.0)), (MASK_LAYER, Value::Layer(Some(7)))];
+        let matte = run("ec.noise.removegrain", &vals, Image::new(4, 4), 1.0, env);
+        assert_eq!(*reads.0.lock().unwrap(), ["own", "mask"]);
+        assert_eq!(matte.get(1, 1), [0.5, 0.5, 0.5, 1.0]);
+    }
+
+    #[test]
     fn match_grain_matte_keeps_historical_reads_and_mask() {
         let reads = MatteReads::default();
         let env = EffectEnv { host: Some(&reads), comp_time: 1.0, ..Default::default() };

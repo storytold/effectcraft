@@ -576,15 +576,6 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let view = pr.get("viewingMode").map(|v| v.as_enum()).unwrap_or(3);
     // Sampling ▸ Source Frame: the frame the grain is measured in (`None`: this one).
     let sample = crate::grain_shared::own_sample_frame(ctx, &b);
-    let boxes = sampling_boxes(ctx, sample.as_ref().unwrap_or(&b.img), b.scale, b.offset);
-    if view == 1 {
-        let c = pr.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
-        if let Some(img) = sample {
-            b.img = img;
-        }
-        draw_boxes(&mut b.img, &boxes, c);
-        return b;
-    }
     if view == 2 {
         // Blending Matte: where the noise reduction applies (white), less where Blend with
         // Original brings the original back.
@@ -593,6 +584,15 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let v = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
             *p = [v, v, v, 1.0];
         });
+        return b;
+    }
+    let boxes = sampling_boxes(ctx, sample.as_ref().unwrap_or(&b.img), b.scale, b.offset);
+    if view == 1 {
+        let c = pr.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
+        if let Some(img) = sample {
+            b.img = img;
+        }
+        draw_boxes(&mut b.img, &boxes, c);
         return b;
     }
     let temporal = pr.b("temporalFiltering/enabled");
