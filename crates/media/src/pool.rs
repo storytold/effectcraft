@@ -3235,6 +3235,7 @@ mod tests {
             parent: None,
             kind: effectcraft_project::ItemKind::Footage(footage.clone()),
             proxy: None,
+            swatch: None,
         };
         assert_eq!(FootageSource::problem(&pool, &footage), None, "the old movie's refusal was kept");
         assert_eq!(FootageSource::item_problem(&pool, &item), None);

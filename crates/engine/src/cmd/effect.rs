@@ -1132,9 +1132,13 @@ pub(crate) fn unique_name(fx: &PropGroup, base: &str) -> String {
 /// key lands at the destination comp's CTI; all other keys keep their comp-time offsets.
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "effect.paste";
-    let clip = s.state.effect_clipboard.clone();
+    let mut clip = s.state.effect_clipboard.clone();
     if clip.is_empty() {
         return Err(bad("effect.paste", "no effects on the clipboard"));
+    }
+    // An effect copied before its swatch was deleted keeps its colour but not the link (#3362).
+    for g in &mut clip {
+        effectcraft_project::swatches::unlink_missing(&s.project.swatches, g);
     }
     let (cid, ids) = layers_p(s, p)?;
     if ids.is_empty() {
