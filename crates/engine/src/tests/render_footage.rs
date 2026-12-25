@@ -724,7 +724,7 @@ fn strict_preflight_keeps_each_job_even_when_picture_sound_and_queue_ids_repeat(
     let pool = Arc::new(Refusing::default());
     f.s.footage = pool.clone();
     let clip = f.footage("both.mov");
-    let ItemKind::Footage(source) = &mut Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().kind else { unreachable!() };
+    let ItemKind::Footage(source) = &mut Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().kind else { panic!("expected a footage item") };
     source.has_audio = true;
     queue(&mut f, "Both", clip, "both.mp4");
     let job = f.s.outputs_of(&f.s.project.render_queue[0], None).unwrap();
