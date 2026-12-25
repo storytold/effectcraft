@@ -235,15 +235,29 @@ impl Default for Placement {
 pub(crate) fn modal_placed(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &Tokens, place: Placement, body: impl FnOnce(&mut egui::Ui)) {
     let max_height = (modal_space(ctx).y - 84.0).max(40.0);
     modal_fit_placed(ctx, title, size, t, place, |ui, _| {
-        egui::ScrollArea::both().max_height(max_height).auto_shrink([false, true]).show(ui, body);
+        scroll_both(ui, max_height, body);
+    });
+}
+
+/// A dialog's content, scrolling both ways when the window is too small for it. The content is
+/// laid out a point narrower than the view: a row that fills the width rounds past it at some
+/// interface scales, and the horizontal bar that shows then takes the height that hides it
+/// again, on every frame (#4404).
+fn scroll_both(ui: &mut egui::Ui, max_height: f32, body: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::both().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+        ui.set_max_width(ui.available_width() - 1.0);
+        body(ui);
     });
 }
 
 fn modal_with_scroll(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &Tokens, vertical_only: bool, body: impl FnOnce(&mut egui::Ui)) {
     let max_height = (modal_space(ctx).y - 84.0).max(40.0);
     modal_fit(ctx, title, size, t, |ui, _| {
-        let scroll = if vertical_only { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
-        scroll.max_height(max_height).auto_shrink([false, true]).show(ui, body);
+        if vertical_only {
+            egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, body);
+        } else {
+            scroll_both(ui, max_height, body);
+        }
     });
 }
 
