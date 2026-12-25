@@ -28,9 +28,9 @@ impl DragWatch {
     /// While the primary button drags (moved past a click, or held past one), a change of the
     /// current frame or of the active comp's pixels since [`Self::begin`] sets
     /// `property_interacting`, which stays set until the button is up (`App::frame`). Pixels are
-    /// compared as the frame cache does: markers count when an expression reads them, a layer's
-    /// audio when something draws it, before or after the edit. A click, or a drag that draws
-    /// the same pixels (scrolling, zooming, the work area, selecting) keeps Full.
+    /// compared as the frame cache does ([`crate::frames::same_picture`]), so a solid or a precomp
+    /// that the comp draws counts too. A click, or a drag that draws the same pixels (scrolling,
+    /// zooming, the work area, selecting) keeps Full.
     pub(crate) fn end(self, app: &mut EffectcraftApp, ctx: &egui::Context) {
         let Some((id, project, frame)) = self.before else { return };
         if app.ui.viewer.property_interacting || !ctx.input(|i| i.pointer.primary_down() && i.pointer.is_decidedly_dragging()) {
@@ -39,14 +39,10 @@ impl DragWatch {
         if app.session.active_comp_id() != Some(id) {
             return;
         }
-        let (Some(was), Some(now)) = (project.comp_arc(id), app.session.project.comp_arc(id)) else { return };
+        let Some(was) = project.comp_arc(id) else { return };
         let moved = was.frame_rate.frame_at(app.session.time()) != frame;
-        let edited = || {
-            let current = &app.session.project;
-            let heard = current.heard_layers().union(&project.heard_layers());
-            !now.same_pixels_with(&was, current.reads_markers(), &|l| heard.contains(id, l))
-        };
-        if moved || (!Arc::ptr_eq(&was, &now) && edited()) {
+        let edited = || !crate::frames::same_picture(&project, &app.session.project, id);
+        if moved || (!Arc::ptr_eq(&project, &app.session.project) && edited()) {
             app.ui.viewer.property_interacting = true;
             ctx.request_repaint();
         }
