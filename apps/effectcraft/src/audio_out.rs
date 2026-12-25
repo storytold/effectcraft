@@ -279,9 +279,11 @@ impl AudioDevice for CpalOut {
                 drop(stream);
             })
             .map_err(|e| e.to_string())?;
+        // Only a running output needs a later stop and join.
+        ready_rx.recv().map_err(|e| e.to_string())??;
         self.stop = Some(stop_tx);
         self.thread = Some(thread);
-        ready_rx.recv().map_err(|e| e.to_string())?
+        Ok(())
     }
 
     fn stop(&mut self) {

@@ -120,6 +120,11 @@ pub struct ReadFiles {
     /// Made of values a layer's cache key doesn't capture (a text Expression Selector evaluates
     /// per character): such a buffer is not stored on disk.
     unkeyed: bool,
+    /// A live Object Matte was used where a saved matte did not match the frame.
+    object_matte_mismatch: bool,
+    /// Made without a picture it needs (a frame blend's missing neighbour, shown in preview):
+    /// such a buffer is not kept at all.
+    partial: bool,
 }
 
 impl PartialEq for ReadFiles {
@@ -158,12 +163,25 @@ impl ReadFiles {
         }
     }
 
-    /// Note every file of `other` (whether it is incomplete or unkeyed, and its generation).
+    /// Note every file of `other` (whether it is incomplete, unkeyed or partial, and its generation).
     pub fn extend(&mut self, other: &ReadFiles) {
         self.incomplete |= other.incomplete;
         self.unkeyed |= other.unkeyed;
+        self.object_matte_mismatch |= other.object_matte_mismatch;
+        self.partial |= other.partial;
         if let Some(g) = other.since {
             self.note_since(g);
+        }
+        // Both lists are already sorted, unique and bounded. Repeated buffers often
+        // have exactly the same dependencies, but their provenance above can differ.
+        if other.len() >= 16 {
+            if self.is_empty() {
+                self.files.extend_from_slice(&other.files);
+                return;
+            }
+            if self.files == other.files {
+                return;
+            }
         }
         for f in &other.files {
             self.add(f.clone());
@@ -196,10 +214,27 @@ impl ReadFiles {
         self.unkeyed = true;
     }
 
+    /// Made without a picture it needs ([`ReadFiles::is_partial`]); the list is incomplete too, so
+    /// whatever is made of it is never stored on disk.
+    pub fn mark_partial(&mut self) {
+        self.partial = true;
+        self.incomplete = true;
+    }
+
+    /// Made without a picture it needs (a read failed and the render went on without it): a
+    /// layer cache keeps it neither in memory nor on disk, so a later render reads it again.
+    pub fn is_partial(&self) -> bool {
+        self.partial
+    }
+
     /// Made of values a layer cache key doesn't capture: kept in memory, never stored on disk as
     /// a layer buffer. (A frame's key captures them: frame entries are not affected.)
     pub fn is_unkeyed(&self) -> bool {
         self.unkeyed
+    }
+
+    pub(crate) fn object_matte_mismatch(&self) -> bool {
+        self.object_matte_mismatch
     }
 
     /// The files, sorted by path.
@@ -268,7 +303,7 @@ impl ReadLog {
 
     /// Note every file of `files` (and whether it is incomplete).
     pub fn note_all(&self, files: &ReadFiles) {
-        if files.is_empty() && files.is_complete() && files.since.is_none() && !files.unkeyed {
+        if files.is_empty() && files.is_complete() && files.since.is_none() && !files.unkeyed && !files.partial {
             return;
         }
         self.lock().extend(files);
@@ -279,10 +314,23 @@ impl ReadLog {
         self.lock().mark_incomplete();
     }
 
+    /// What is read lacks a picture it needs ([`ReadFiles::is_partial`]).
+    pub fn mark_partial(&self) {
+        self.lock().mark_partial();
+    }
+
     /// What is read is made of values a layer cache key doesn't capture
     /// ([`ReadFiles::is_unkeyed`]).
     pub fn mark_unkeyed(&self) {
         self.lock().mark_unkeyed();
+    }
+
+    /// Replay this warning when the cached pixels serve another render. Keep the buffer in
+    /// memory because layer entries on disk only store the source files.
+    pub(crate) fn note_object_matte_mismatch(&self) {
+        let mut files = self.lock();
+        files.object_matte_mismatch = true;
+        files.mark_unkeyed();
     }
 
     /// The files noted so far.
@@ -366,6 +414,36 @@ mod tests {
     }
 
     #[test]
+    fn repeated_dependencies_still_merge_read_provenance_and_detect_conflicts() {
+        let mut files: ReadFiles = (0..MAX_READ_FILES).map(|i| ReadFile::new(format!("/{i:06}"), FileStamp::Virtual)).collect();
+        let log = ReadLog::starting_at(5);
+        log.note_all(&files);
+        assert_eq!(log.files(), files);
+
+        let mut changed = files.clone();
+        changed.files.last_mut().unwrap().stamp = FileStamp::Missing;
+        let mut conflict = log.files();
+        conflict.extend(&changed);
+        assert!(!conflict.is_complete());
+        assert_eq!(conflict.files(), files.files());
+
+        files.note_since(3);
+        files.mark_partial();
+        files.mark_unkeyed();
+        files.object_matte_mismatch = true;
+        log.note_all(&files);
+        let all = log.into_files();
+        assert_eq!(all.since(), Some(3));
+        assert!(all.is_partial() && !all.is_complete() && all.is_unkeyed() && all.object_matte_mismatch());
+
+        let mut capped = ReadFiles::default();
+        capped.add(file("/extra", 1));
+        capped.extend(&files);
+        assert_eq!(capped.len(), MAX_READ_FILES);
+        assert!(capped.get("/extra").is_some());
+    }
+
+    #[test]
     fn the_list_is_bounded() {
         let files: ReadFiles = (0..MAX_READ_FILES + 3).map(|i| file(&format!("/f{i:06}"), 1)).collect();
         assert_eq!(files.len(), MAX_READ_FILES);
@@ -382,5 +460,16 @@ mod tests {
         let all = log.into_files();
         assert_eq!(all.len(), 1);
         assert!(!all.is_complete());
+    }
+
+    #[test]
+    fn partiality_carries_over() {
+        let log = ReadLog::new();
+        log.note(file("/a", 1));
+        let inner = ReadLog::new();
+        inner.mark_partial();
+        log.note_all(&inner.into_files());
+        let all = log.into_files();
+        assert!(all.is_partial() && !all.is_complete(), "{all:?}");
     }
 }

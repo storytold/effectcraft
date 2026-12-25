@@ -87,6 +87,8 @@ var PropertyValueType = __enum("PropertyValueType", [
   "NO_VALUE", "ThreeD_SPATIAL", "ThreeD", "TwoD_SPATIAL", "TwoD", "OneD", "COLOR", "CUSTOM_VALUE", "MARKER",
   "LAYER_INDEX", "MASK_INDEX", "SHAPE", "TEXT_DOCUMENT"], 6412);
 var PropertyType = __enum("PropertyType", ["PROPERTY", "INDEXED_GROUP", "NAMED_GROUP"], 6212);
+// TextDocument.autoKernType (numbers as After Effects 26.3 gives them).
+var AutoKernType = __enum("AutoKernType", ["NO_AUTO_KERN", "METRIC_KERN", "OPTICAL_KERN"], 11412);
 var LayerQuality = __enum("LayerQuality", ["BEST", "DRAFT", "WIREFRAME"], 4612);
 var LayerSamplingQuality = __enum("LayerSamplingQuality", ["BILINEAR", "BICUBIC"], 4812);
 var FrameBlendingType = __enum("FrameBlendingType", ["NO_FRAME_BLEND", "FRAME_MIX", "PIXEL_MOTION"], 4012);
@@ -628,6 +630,26 @@ TextDocument.prototype = {
     if (v) this.__set("baseline", "subscript");
     else if (this.subscript) this.__set("baseline", "normal");
   },
+  // Automatic kerning: `kerning` is "metrics", "optical" or a manual amount (no automatic kerning).
+  get autoKernType() {
+    var k = this.__style("kerning", "metrics");
+    if (k === "optical") return AutoKernType.OPTICAL_KERN;
+    if (k === "metrics") return AutoKernType.METRIC_KERN;
+    return AutoKernType.NO_AUTO_KERN;
+  },
+  set autoKernType(v) {
+    // "none" is decided per character by the document being written (`textdoc` in model.rs):
+    // manual amounts stay, metrics and optical become 0. A new layer reads it as 0.
+    var map = { 11412: "none", 11413: "metrics", 11414: "optical" };
+    if (typeof v !== "number" || !Object.prototype.hasOwnProperty.call(map, v)) throw __err("Bad AutoKernType value " + v);
+    var pending = this.__changed.kerning;
+    if (v === AutoKernType.NO_AUTO_KERN && pending !== undefined) {
+      // A pending mode already covers every character, so leaving it means 0 everywhere.
+      if (pending === "metrics" || pending === "optical") this.__set("kerning", 0);
+      return;
+    }
+    this.__set("kerning", map[v]);
+  },
   get tsume() { return this.__style("tsume", 0); },
   set tsume(v) { this.__set("tsume", __num(v)); },
   get boxText() { return !!this.__base?.box_size; },
@@ -899,11 +921,7 @@ Property.prototype.property = function () { return null; };
   def("isSeparationLeader", function () { return this.__info().matchId === "position" && this.__info().depth === 2; });
   def("separationDimension", function () { var m = this.__info().matchId; return m === "positionY" ? 1 : m === "positionZ" ? 2 : 0; });
   def("separationLeader", function () { return this.isSeparationFollower ? this.parentProperty.property("ADBE Position") : null; });
-  def("selectedKeys", function () {
-    var k = this.__keys(), out = [];
-    for (var i = 0; i < k.length; i++) if (k[i].selected) out.push(i + 1);
-    return out;
-  });
+  def("selectedKeys", function () { return this.__keys("selected"); });
   def("isDropdownEffect", function () { return false; });
 
   // Essential Graphics: expose this property in `comp` (its own composition).
@@ -922,7 +940,7 @@ Property.prototype.property = function () { return null; };
   P.getSeparationFollower = function (dim) {
     return this.parentProperty.property(["ADBE Position_0", "ADBE Position_1", "ADBE Position_2"][dim]);
   };
-  P.__keys = function () { return __get("keys", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid }); };
+  P.__keys = function (field) { return __get("keys", { field: field, comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid }); };
   P.__key = function (i) {
     i = __num(i, "keyIndex");
     // Only the key asked for: fetching the whole list made every key call linear (#814).
@@ -999,7 +1017,7 @@ Property.prototype.property = function () { return null; };
   P.setValueAtTime = function (t, v) {
     var info = this.__info();
     t = __num(t, "time");
-    __call("prop.addKey", this.__ref({ time: this.__layer.__layerTime(t), value: this.__toEngine(v, info, t) }));
+    __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false, value: this.__toEngine(v, info, t) }));
   };
   P.setValuesAtTimes = function (ts, vs) {
     if (!(ts instanceof Array) || !(vs instanceof Array) || ts.length !== vs.length) throw __err("setValuesAtTimes: times and values must be arrays of the same length");
@@ -1011,14 +1029,13 @@ Property.prototype.property = function () { return null; };
   };
   P.addKey = function (t) {
     t = __num(t, "time");
-    __call("prop.addKey", this.__ref({ time: this.__layer.__layerTime(t) }));
-    return this.nearestKeyIndex(t);
+    return __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false })).index + 1;
   };
   P.nearestKeyIndex = function (t) {
-    var k = this.__keys(), best = 0, d = Infinity;
+    var k = this.__keys("times"), best = 0, d = Infinity;
     if (!k.length) throw __err("\"" + this.name + "\" has no keyframes");
     for (var i = 0; i < k.length; i++) {
-      var e = Math.abs(k[i].time - t);
+      var e = Math.abs(k[i] - t);
       if (e < d) { d = e; best = i + 1; }
     }
     return best;
@@ -1038,10 +1055,10 @@ Property.prototype.property = function () { return null; };
   // EffectCraft extension: remove an inclusive range with one engine edit instead of
   // cloning the project for every removed key. Indices are one-based as in removeKey.
   P.removeKeys = function (first, last) {
-    var keys = this.__keys();
+    var count = this.__keys("count");
     first = __num(first, "first key");
     last = __num(last, "last key");
-    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last > keys.length)
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last > count)
       throw __err("removeKeys: key range is out of bounds");
     var targets = [];
     for (var i = first; i <= last; i++)
@@ -1206,11 +1223,6 @@ Layer.prototype = {
     return o;
   },
   __switch: function (sw, v) { __call("layer.setSwitch", this.__p({ "switch": sw, value: !!v })); },
-  // Comp seconds → layer seconds (keyframe times are layer time).
-  __layerTime: function (t) {
-    var i = this.__info();
-    return (t - i.startTime) * 100 / (i.stretch || 100);
-  },
   toString: function () { return "[object " + this.__kind + "]"; },
   get id() { return this.__id; },
   get name() { return this.__info().name; },
@@ -1264,7 +1276,7 @@ Layer.prototype = {
   set selected(v) {
     var sel = this.containingComp.__info().selectedLayers;
     var on = sel.indexOf(this.__id) >= 0;
-    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true });
+    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true, keepProperties: true });
   },
   get selectedProperties() {
     var c = this.containingComp.__info().selectedProperties, out = [];
@@ -1457,8 +1469,11 @@ function LayerCollection(comp) {
 LayerCollection.prototype = {
   constructor: LayerCollection,
   __ids: function () { return __get("item", { id: this.__comp }).layers; },
-  get length() { return this.__ids().length; },
-  __at: function (i) { var ids = this.__ids(); return i >= 1 && i <= ids.length ? __layer(this.__comp, ids[i - 1]) : undefined; },
+  get length() { return __get("layers", { id: this.__comp }).count; },
+  __at: function (i) {
+    var r = __get("layers", { id: this.__comp, index: i });
+    return i >= 1 && i <= r.count ? __layer(this.__comp, r.id) : undefined;
+  },
   __new: function (r) { return __layer(this.__comp, r.layer); },
   __dur: function (layer, duration) {
     if (duration !== undefined && duration !== null) {
@@ -1536,8 +1551,15 @@ ItemCollection.prototype = {
     if (this.__folder === 0) return __get("project").items;
     return __get("item", { id: this.__folder }).children;
   },
-  get length() { return this.__ids().length; },
-  __at: function (i) { var ids = this.__ids(); return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined; },
+  get length() { return this.__folder === 0 ? __get("items").count : this.__ids().length; },
+  __at: function (i) {
+    if (this.__folder === 0) {
+      var r = __get("items", { index: i });
+      return i >= 1 && i <= r.count ? __item(r.id) : undefined;
+    }
+    var ids = this.__ids();
+    return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined;
+  },
   __place: function (id) {
     if (this.__folder) __call("project.move", { items: [id], folder: this.__folder });
     return __item(id);
@@ -1649,7 +1671,7 @@ CompItem.prototype.constructor = CompItem;
   P.__settings = function (o) { o.comp = this.__id; __call("comp.settings", o); };
   def("typeName", function () { return "Composition"; });
   def("layers", function () { return new LayerCollection(this.__id); });
-  def("numLayers", function () { return this.__info().layers.length; });
+  def("numLayers", function () { return __get("layers", { id: this.__id }).count; });
   def("selectedLayers", function () { var c = this.__id; return this.__info().selectedLayers.map(function (l) { return __layer(c, l); }); });
   def("selectedProperties", function () {
     var c = this.__id, out = [];
@@ -1685,6 +1707,8 @@ CompItem.prototype.constructor = CompItem;
   def("shutterAngle", function () { return this.__info().shutterAngle; }, function (v) { this.__settings({ shutterAngle: __num(v) }); });
   def("shutterPhase", function () { return this.__info().shutterPhase; }, function (v) { this.__settings({ shutterPhase: __num(v) }); });
   def("motionBlurSamplesPerFrame", function () { return this.__info().motionBlurSamplesPerFrame; }, function (v) { this.__settings({ motionBlurSamples: __num(v) }); });
+  // The Adaptive Sample Limit of Composition Settings ▸ Advanced (16 to 256; a value outside, a negative one too, is clamped here).
+  def("motionBlurAdaptiveSampleLimit", function () { return this.__info().motionBlurAdaptiveSampleLimit; }, function (v) { this.__settings({ adaptiveSampleLimit: Math.min(256, Math.max(16, Math.round(__num(v, "motionBlurAdaptiveSampleLimit")))) }); });
   def("preserveNestedFrameRate", function () { return this.__info().preserveNestedFrameRate; }, function (v) { this.__settings({ preserveFrameRate: !!v }); });
   def("preserveNestedResolution", function () { return this.__info().preserveNestedResolution; }, function (v) { this.__settings({ preserveResolution: !!v }); });
   def("renderer", function () { return this.__info().renderer; }, function (v) {
@@ -1694,15 +1718,16 @@ CompItem.prototype.constructor = CompItem;
   def("markerProperty", function () { return new MarkerProperty(this.__id, null); });
   def("hasVideo", function () { return true; });
   P.layer = function (a, b) {
-    var ids = this.__info().layers;
     if (typeof a === "number") {
+      var r = __get("layers", { id: this.__id, index: a });
       if (b !== undefined) {
         // layer(otherLayer, relIndex)
         throw __err("layer(index, relIndex) is not supported");
       }
-      if (a < 1 || a > ids.length || Math.floor(a) !== a) throw __err("layer index " + a + " is out of range 1.." + ids.length);
-      return __layer(this.__id, ids[a - 1]);
+      if (a < 1 || a > r.count || Math.floor(a) !== a) throw __err("layer index " + a + " is out of range 1.." + r.count);
+      return __layer(this.__id, r.id);
     }
+    var ids = this.__info().layers;
     if (a?.__id !== undefined && typeof b === "number") {
       var j = a.index + b;
       return j >= 1 && j <= ids.length ? __layer(this.__id, ids[j - 1]) : null;
@@ -1815,7 +1840,7 @@ AVItem.prototype.setProxy = function (f) { __call("file.setProxy", { item: this.
 AVItem.prototype.setProxyWithSequence = function (f) { __call("file.setProxy", { item: this.__id, path: __str(f) }); };
 AVItem.prototype.setProxyToNone = function () { __call("file.setProxyNone", { item: this.__id }); };
 FootageItem.prototype.replaceWithSolid = function (color, name, w, h) {
-  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: w, height: h });
+  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h });
   if (name !== undefined) this.name = name;
 };
 FootageItem.prototype.openInViewer = function () { return null; };
@@ -1984,7 +2009,7 @@ Project.prototype = {
   constructor: Project,
   __info: function () { return __get("project"); },
   get items() { return new ItemCollection(0); },
-  get numItems() { return this.__info().items.length; },
+  get numItems() { return __get("items").count; },
   get rootFolder() { return __item(0); },
   get activeItem() { return __item(this.__info().active); },
   get selection() { return this.__info().selection.map(__item); },
@@ -2055,7 +2080,7 @@ Project.prototype = {
   },
   importFileWithDialog: function () { return null; },
   importPlaceholder: function (name, w, h, rate, dur) {
-    var r = __call("file.importPlaceholder", { name: String(name), width: w, height: h, frameRate: rate, duration: dur });
+    var r = __call("file.importPlaceholder", { name: String(name), width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h, frameRate: rate, duration: dur });
     var id = r && typeof r === "object" ? (r.item || r.id) : r;
     return __item(id);
   },
@@ -2118,7 +2143,7 @@ var app = {
   endUndoGroup: function () { __undo("end", ""); },
   beginSuppressDialogs: function () {},
   endSuppressDialogs: function () {},
-  purge: function () { __call("edit.purge", { what: "all" }); },
+  purge: function () { __call("edit.purge", { what: "all", wait: true }); },
   findMenuCommandId: function (name) {
     // Well-known After Effects ids must not shift when EffectCraft registers a command.
     if (String(name) === "Undo") return 16;

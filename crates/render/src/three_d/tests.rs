@@ -325,6 +325,30 @@ fn caster_shadows_receiver() {
     assert!(close(lit, expect, 1e-3), "lit {lit} vs {expect}");
     assert!(img.get(115, 50)[0] < 1e-3, "shadowed {:?}", img.get(115, 50));
     assert!(close(img.get(60, 50)[0], expect, 1e-3), "caster itself is lit");
+
+    // Split the receiver from its caster. Repeating an invisible layer ID in
+    // the run must neither lose the external shadow nor add another caster.
+    let c = p.comp(cid).unwrap();
+    let ctx = EvalCtx::new(&p, cid, c, Tick::ZERO);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let mut hidden = c.layers[2].clone();
+    set(&mut hidden, "transform/opacity", Value::Scalar(0.0));
+    let mut run = vec![&c.layers[2]];
+    let mut split = effectcraft_raster::Image::new(W, H);
+    r.draw_3d_run(&ctx, &run, &mut split);
+    assert_eq!(split.get(115, 50), img.get(115, 50));
+    run.resize(512, &hidden);
+    let mut indexed = effectcraft_raster::Image::new(W, H);
+    r.draw_3d_run(&ctx, &run, &mut indexed);
+    assert_eq!(split, indexed);
+
+    // An in-run caster filtered out by opacity must not come back as an extra.
+    hidden.id = c.layers[1].id;
+    let mut run = vec![&hidden; 512];
+    run[0] = &c.layers[2];
+    let mut unshadowed = effectcraft_raster::Image::new(W, H);
+    r.draw_3d_run(&ctx, &run, &mut unshadowed);
+    assert!(unshadowed.get(115, 50)[0] > split.get(115, 50)[0]);
 }
 
 #[test]
@@ -393,6 +417,38 @@ fn default_camera_layer_matches_comp_camera() {
     p.comp_mut(cid).unwrap().layers.insert(0, cam);
     let b = render(&p, cid);
     assert_eq!(a, b);
+}
+
+#[test]
+fn shutter_follows_animated_parent_and_a_camera_starting_mid_exposure() {
+    let (mut p, cid, comp) = setup();
+    let mut parent = solid3(&mut p, &comp, [0.0; 3], W, H, [100.0, 50.0, 0.0]);
+    parent.switches.video = false;
+    parent.props.prop_mut("transform/position").unwrap().keys = vec![
+        effectcraft_keyframe::Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
+        effectcraft_keyframe::Keyframe::new(comp.frame_duration(), Value::Vec3([140.0, 50.0, 0.0])),
+    ];
+    let mut plane = solid3(&mut p, &comp, [1.0; 3], 10, 10, [100.0, 50.0, 0.0]);
+    plane.parent = Some(parent.id);
+    plane.switches.motion_blur = true;
+    push(&mut p, cid, plane);
+    push(&mut p, cid, parent);
+    let t = Tick::from_seconds_f64(0.25 / 30.0);
+    let samples = |p: &Project| {
+        let c = p.comp(cid).unwrap();
+        let ctx = EvalCtx::new(p, cid, c, t);
+        let r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.prepare_3d_run(&ctx, &[&c.layers[0]], (W, H)).unwrap().planes.remove(0).geos
+    };
+    let geos = samples(&p);
+    assert_ne!(geos.first().unwrap().world, geos.last().unwrap().world);
+    let mut cam = camera(&mut p, &comp);
+    cam.in_point = Tick::from_seconds_f64(0.4 / 30.0);
+    set(&mut cam, "cameraOptions/zoom", Value::Scalar(zoom() * 2.0));
+    push(&mut p, cid, cam);
+    let cut = samples(&p);
+    assert_eq!(cut.first().unwrap().cam, geos.first().unwrap().cam);
+    assert_ne!(cut.last().unwrap().cam, geos.last().unwrap().cam);
 }
 
 #[test]
@@ -978,6 +1034,54 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     let c = super::camera::bounds_center(&[vec3(0.0, 0.0, 0.0), vec3(100.0, 50.0, -40.0), vec3(20.0, 10.0, 60.0)]).unwrap();
     assert!((c - vec3(50.0, 25.0, 10.0)).length() < 1e-12);
     assert!(super::camera::bounds_center(&[]).is_none());
+}
+
+#[test]
+fn repeated_unlit_samples_match_scalar_additions_including_clipped_and_translucent_pixels() {
+    use effectcraft_keyframe::Keyframe;
+
+    let (mut p, cid, comp) = setup();
+    let pos = [100.5, 50.0, 0.0];
+    let mut l = solid3(&mut p, &comp, [1.7, 0.1, 0.3], 10, 10, pos);
+    // Hold through all but the final sample, then step out of the frame.
+    l.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3(pos)).hold(), Keyframe::new(comp.frame_duration(), Value::Vec3([500.0, 50.0, 0.0]))];
+    push(&mut p, cid, l);
+    let single = render(&p, cid);
+    let c = p.comp_mut(cid).unwrap();
+    c.shutter_angle = 360.0;
+    c.shutter_phase = 0.0;
+    c.motion_blur_samples = 64;
+    c.layers[0].switches.motion_blur = true;
+    let blurred = render(&p, cid);
+    assert!(single.data.iter().any(|px| px[3] > 0.0 && px[3] < 1.0));
+    for (px, got) in single.data.iter().zip(&blurred.data) {
+        let expected = px.map(|v| (0..63).fold(0.0, |sum, _| sum + v) / 64.0);
+        assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "materialOptions/acceptsShadows", Value::Enum(2));
+    assert!(render(&p, cid).data.iter().all(|px| px[3] == 0.0));
+}
+
+/// A motion-blurred 3D layer that leaves the frame during the shutter: each sub-sample keeps its
+/// share of the requested count, so the one sub-sample that sees a pixel doesn't take the weight
+/// of the sub-samples that fell outside the frame.
+#[test]
+fn a_blurred_plane_leaving_the_frame_keeps_each_samples_share() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid3(&mut p, &comp, [1.0; 3], 10, 10, [100.0, 50.0, 0.0]);
+    l.switches.motion_blur = true;
+    // Over the shutter at frame ¼ (frames 0 to ½) the solid sweeps x 100 → 1600: the first
+    // sub-sample is at x 100, the second at the right edge, the rest beyond it.
+    l.props.prop_mut("transform/position").unwrap().keys = vec![
+        effectcraft_keyframe::Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
+        effectcraft_keyframe::Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([3100.0, 50.0, 0.0])),
+    ];
+    push(&mut p, cid, l);
+    let samples = comp.motion_blur_samples as f32;
+    let img = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() }).comp_frame(cid, Tick::from_seconds_f64(0.25 / 30.0));
+    let a = img.get(100, 50)[3];
+    assert!(a > 0.0 && a < 2.0 / samples, "one of {samples} sub-samples covers the pixel: alpha {a}");
 }
 
 #[test]

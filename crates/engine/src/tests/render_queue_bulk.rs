@@ -40,9 +40,48 @@ fn comps_are_added_together_and_undone_together() {
     assert_eq!(r["items"].as_array().map(Vec::len), Some(3));
     let names: Vec<String> = queue.iter().filter_map(|i| s.resolve_output(i)).map(|o| file_name(&o).to_string()).collect();
     assert_eq!(names, ["Alpha.mp4", "Beta.mp4", "Gamma.mp4"], "each output is named after its comp");
+    let mut listed = s.execute("renderQueue.list", json!({})).unwrap();
+    // Only the add command also returns the new id under "item".
+    for row in listed["items"].as_array_mut().unwrap() {
+        assert!(row.get("item").is_none());
+        row["item"] = row["id"].clone();
+    }
+    assert_eq!(listed["items"], r["items"]);
     assert_eq!(s.history.undo.len(), steps + 1, "one undo step");
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.project.render_queue.is_empty(), "one undo removes all three");
+    assert_eq!(s.execute("renderQueue.list", json!({})).unwrap()["items"], json!([]));
+}
+
+#[test]
+fn extra_module_descriptions_match_each_module_as_primary() {
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    s.prefs.export.default_output_folder = "renders".into();
+    let queue = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    let mut resized = queue[0].output.clone();
+    resized.format = OutputFormat::ProRes;
+    resized.resize.enabled = true;
+    resized.output = "[compName]_[width]x[height]".into();
+    let mut empty = resized.clone();
+    empty.output.clear();
+    queue[1].comp = effectcraft_project::ItemId(u64::MAX);
+    for item in queue.iter_mut() {
+        item.extra_outputs = vec![resized.clone(), empty.clone()];
+    }
+    let reply = s.execute("renderQueue.list", json!({})).unwrap();
+    for (i, item) in s.project.render_queue.iter().enumerate() {
+        let expected: Vec<_> = item
+            .extra_outputs
+            .iter()
+            .map(|module| {
+                let mut primary = item.clone();
+                primary.output = module.clone();
+                json!({"summary": module.summary(), "outputPath": s.resolve_output(&primary)})
+            })
+            .collect();
+        assert_eq!(reply["items"][i]["extraOutputs"], Value::Array(expected));
+    }
 }
 
 /// A comp named twice is queued once; an unknown comp or an empty list queues nothing.
@@ -141,6 +180,56 @@ fn remove_render_and_move_act_on_the_selection() {
     assert_eq!(ids(&s), [all[3], all[2]]);
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(ids(&s), [all[3], all[0], all[2], all[1]], "one undo brings both back in place");
+}
+
+#[test]
+fn removing_a_prefix_and_tail_preserves_whole_jobs_through_undo_and_redo() {
+    let (mut s, comps) = three_comps();
+    for _ in 0..3 {
+        s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    }
+    let all = ids(&s);
+    let before = s.project.render_queue.clone();
+    let r = s.execute("renderQueue.remove", json!({"items": [all[8], all[1], all[0], all[2], all[1]]})).unwrap();
+    let kept = &before[3..8];
+    assert_eq!(r, json!({"remaining": kept.len(), "removed": before.len() - kept.len()}));
+    assert_eq!(s.project.render_queue, kept);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project.render_queue, before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.project.render_queue, kept);
+    let remaining = ids(&s);
+    s.execute("renderQueue.remove", json!({"items": remaining})).unwrap();
+    assert!(s.project.render_queue.is_empty());
+}
+
+#[test]
+fn bulk_ids_validate_in_request_order_and_change_only_the_first_matching_job() {
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    let q = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    for id in 4..=64 {
+        let mut job = q[0].clone();
+        job.id = id;
+        q.push(job);
+    }
+    q[63].id = q[0].id;
+    let before = q.clone();
+    let mut picked: Vec<_> = before.iter().rev().step_by(2).map(|job| json!(job.id)).collect();
+    picked.push(json!(before[0].id));
+    for (a, b) in [(json!(999), json!("invalid")), (json!("invalid"), json!(999))] {
+        let mut bad = picked.clone();
+        bad.extend([a.clone(), b]);
+        let error = |s: &mut Session, items: Value| s.execute("renderQueue.remove", json!({"items": items})).unwrap_err().to_string();
+        assert_eq!(error(&mut s, json!(bad)), error(&mut s, json!([a])));
+        assert_eq!(s.project.render_queue, before);
+    }
+    let reply = s.execute("renderQueue.setRenderSettings", json!({"items": picked, "quality": "draft"})).unwrap();
+    let changed: Vec<_> = reply["items"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    let expected: Vec<_> = before[..63].iter().filter(|it| picked.contains(&json!(it.id))).map(|it| it.id).collect();
+    assert_eq!(changed, expected);
+    assert_eq!(s.project.render_queue[63], before[63]);
+    assert_eq!(s.project.render_queue[0].settings.quality, RenderQuality::Draft);
 }
 
 /// An unknown or malformed `items` changes nothing.
@@ -272,4 +361,101 @@ fn progress_reports_a_script_held_workers_result_without_applying_queue_edits() 
     assert!(matches!(s.project.render_queue[0].status, RenderStatus::Failed(_)));
     assert!(s.render_job.is_none());
     assert_eq!(poll(&mut s)["lastItem"]["item"].as_u64(), Some(id));
+}
+
+/// A worker job holding queue items `ids`, fed through `inbox`.
+fn remote_job(s: &mut Session, ids: Vec<u64>) -> std::sync::Arc<crate::offload::Inbox> {
+    use crate::offload::{Inbox, RemoteRender};
+    use crate::render_queue::{JobShared, RenderJob};
+    let inbox = std::sync::Arc::new(Inbox::default());
+    let mut job = RenderJob::detached(std::sync::Arc::new(JobShared::default()));
+    job.remote = Some(RemoteRender { id: 1, inbox: inbox.clone(), ids });
+    s.render_job = Some(job);
+    inbox
+}
+
+fn toasts(s: &Session) -> Vec<(String, bool)> {
+    s.events.iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message.clone(), *error)) } else { None }).collect()
+}
+
+#[test]
+fn remote_stop_respects_late_finishes_and_preserves_unfinished_worker_order() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::{ItemUpdate, lock};
+
+    let (mut s, comps) = three_comps();
+    for _ in 0..2 {
+        s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    }
+    let q = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    let [failed, done, late, active, missing] = [0, 1, 2, 3, 5].map(|i| q[i].id);
+    q[1].status = RenderStatus::Done;
+    // Even a later matching job with a terminal status protects the ID from cancellation.
+    q[4].id = failed;
+    q[4].status = RenderStatus::Failed("disk full".into());
+    q.pop();
+    for n in [1, 10] {
+        let inbox = remote_job(&mut s, [active, done, missing, failed, late, active].repeat(n));
+        inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id: late, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None } });
+        inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: active, unix: 2 } });
+        assert!(s.stop_render());
+        let job = s.render_job.as_ref().unwrap();
+        let stopped: Vec<_> = lock(&job.shared.updates)
+            .iter()
+            .filter_map(|u| match u {
+                ItemUpdate::Finished { id, status: RenderStatus::UserStopped, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, [active, missing, active].repeat(n));
+    }
+}
+
+#[test]
+fn a_worker_failure_belongs_to_the_item_after_the_last_finished_one() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::{ItemUpdate, JobState};
+
+    let (mut s, comps) = three_comps();
+    for comp in &comps[..2] {
+        s.execute("renderQueue.add", json!({"comp": comp})).unwrap();
+    }
+    let [a, b] = [0, 1].map(|i| s.project.render_queue[i].id);
+    let inbox = remote_job(&mut s, vec![a, b]);
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: a, unix: 1 } });
+    inbox.push(WorkerReply::Render { state: JobState { current: Some(a), ..Default::default() } });
+    s.poll_render();
+    // Progress snapshots are throttled: none names `b` before its transfer fails.
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id: a, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None } });
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: b, unix: 2 } });
+    inbox.push(WorkerReply::Failed { error: "could not receive output".into() });
+    inbox.push(WorkerReply::Done);
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Done);
+    assert_eq!(s.project.render_queue[1].status, RenderStatus::Failed("could not receive output".into()));
+}
+
+#[test]
+fn the_completion_toast_reports_a_failure_applied_by_an_earlier_poll() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::ItemUpdate;
+
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comp": comps[0]})).unwrap();
+    let id = s.project.render_queue[0].id;
+    let inbox = remote_job(&mut s, vec![id]);
+    inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id, unix: 1 } });
+    inbox.push(WorkerReply::Item {
+        update: ItemUpdate::Finished { id, status: RenderStatus::Failed("downloads full".into()), seconds: 1.0, output: None, timing: None },
+    });
+    s.poll_render();
+    assert!(s.render_job.is_some(), "the job is still waiting for Done");
+    s.events.clear();
+    inbox.push(WorkerReply::Done);
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    let toasts = toasts(&s);
+    assert!(toasts.iter().any(|(m, error)| *error && m.contains("downloads full")), "{toasts:?}");
+    assert!(!toasts.iter().any(|(m, _)| m.starts_with("Rendered")), "{toasts:?}");
 }

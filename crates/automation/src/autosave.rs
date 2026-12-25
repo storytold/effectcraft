@@ -24,9 +24,17 @@ pub fn base_folder(root: &Path, prefs: &Prefs) -> PathBuf {
     }
 }
 
+/// The folder a session confined to automation roots keeps its checkpoints in: inside its
+/// write root, so they stay within what the session may write (#4364).
+pub fn confined_base_folder(write_root: &Path) -> PathBuf {
+    write_root.join(autosave::AUTOSAVE_FOLDER).join("MCP")
+}
+
 impl AutoSave {
-    pub fn new(root: &Path, prefs: &Prefs) -> std::io::Result<Self> {
-        let base = base_folder(root, prefs);
+    /// Checkpoints in a session folder of its own under `base` ([`base_folder`] or
+    /// [`confined_base_folder`]).
+    pub fn in_folder(base: &Path) -> std::io::Result<Self> {
+        let base = base.to_path_buf();
         if base.to_str().is_none() {
             return Err(std::io::Error::other("the MCP auto-save folder must be valid UTF-8; set EFFECTCRAFT_CONFIG_DIR to a UTF-8 path"));
         }
