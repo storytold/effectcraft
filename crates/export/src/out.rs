@@ -154,7 +154,8 @@ impl Out<'_> {
             Out::File(mut w) => {
                 w.flush().map_err(io)?;
                 let f = w.into_inner().map_err(|e| ExportError::Io(e.to_string()))?;
-                Ok(f.metadata().map(|m| m.len()).unwrap_or(0))
+                f.sync_data().map_err(io)?;
+                Ok(f.metadata().map_err(io)?.len())
             }
             Out::Mem { path, cur, delivery, budget } => {
                 if let Some(budget) = budget.filter(|b| b.exceeded()) {

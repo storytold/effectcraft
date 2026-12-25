@@ -1,5 +1,5 @@
 //! The files owned by one output module. New files are published without clobbering a late arrival. For
-//! replacements, append encoded frames to one private file, then append the
+//! replacements, append encoded frames to a private file per folder, then append the
 //! originals as an undo journal during publication. A movie uses the same spool
 //! as its seekable encoder output and is always the module's only file.
 
@@ -17,9 +17,7 @@ pub(crate) struct Written {
     created: Vec<NewOutput>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     replacements: Vec<Replacement>,
-    spool: Option<File>,
-    #[cfg(not(target_arch = "wasm32"))]
-    journal: Option<tempfile::TempPath>,
+    journals: std::collections::HashMap<PathBuf, Journal>,
     #[cfg(unix)]
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
@@ -384,11 +382,53 @@ impl Direct {
     }
 }
 
+// Overflow folders can be on other volumes. Keep their staged bytes and
+// undo data local while rolling back the whole module in publication order.
+struct Journal {
+    file: File,
+    #[cfg(not(target_arch = "wasm32"))]
+    path: tempfile::TempPath,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A replacement at the old recovery name belongs to someone else.
+        if self.verify().is_err() {
+            self.path.disable_cleanup(true);
+        }
+    }
+}
+
+impl Journal {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn verify(&self) -> io::Result<()> {
+        single_link(&self.file)?;
+        if !Identity::capture(&self.file)?.matches(&self.path)? {
+            return Err(io::Error::other("recovery file replaced during export"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retain(&mut self) -> String {
+        self.path.disable_cleanup(true);
+        if Identity::capture(&self.file).and_then(|id| id.matches(&self.path)).unwrap_or(false) {
+            format!("recovery file: {}", self.path.display())
+        } else {
+            let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+            format!("recovery file location unknown (search for filename {name})")
+        }
+    }
+}
+
 struct Replacement {
     path: String,
     identity: Identity,
     version: OutputVersion,
     start: u64,
+    // A seekable movie is the only output and runs to the end of its spool.
+    end: Option<u64>,
 }
 
 /// A lock protects publication, but not the render that precedes it. Also compare
@@ -692,28 +732,27 @@ impl Written {
         let identity = Identity::capture(&original).map_err(export_io)?;
         let version = snapshot(&mut original, io::sink()).map_err(|e| export_io(format!("{path}: {e}")))?;
         let start = self.spool(path)?.stream_position().map_err(export_io)?;
-        self.replacements.push(Replacement { path: path.to_owned(), identity, version, start });
+        self.replacements.push(Replacement { path: path.to_owned(), identity, version, start, end: None });
         Ok(None)
     }
 
     fn spool(&mut self, path: &str) -> Result<&mut File> {
-        match self.spool {
-            Some(ref mut file) => Ok(file),
-            None => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    // Allocate the recovery name before touching any originals. A failed
-                    // restore may leave no space to create another copy.
-                    let (file, path) = recovery_file(parent(Path::new(path))).map_err(export_io)?.into_parts();
-                    self.journal = Some(path);
-                    Ok(self.spool.insert(file))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let folder = parent(Path::new(path));
+            let journal = match self.journals.entry(folder.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (file, name) = recovery_file(folder).map_err(|e| export_io(format!("cannot stage {path}: {e}")))?.into_parts();
+                    entry.insert(Journal { file, path: name })
                 }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = path;
-                    Err(export_io("file replacement requires native storage"))
-                }
-            }
+            };
+            Ok(&mut journal.file)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Err(export_io("file replacement requires native storage"))
         }
     }
 
@@ -727,7 +766,9 @@ impl Written {
     pub fn frame(&mut self, path: &str, strict: bool, data: &[u8]) -> Result<Option<Out<'static>>> {
         let direct = self.open(path, strict)?;
         if direct.is_none() {
-            self.spool(path)?.write_all(data).map_err(export_io)?;
+            self.spool(path)?.write_all(data).map_err(|e| export_io(format!("cannot stage {path}: {e}")))?;
+            let output = self.replacements.last_mut().ok_or_else(|| export_io("missing staged frame"))?;
+            output.end = Some(output.start + data.len() as u64);
         }
         Ok(direct)
     }
@@ -736,7 +777,16 @@ impl Written {
         self.publish_with(stop, |_| {})
     }
 
-    fn publish_with(&mut self, stop: Option<&AtomicBool>, mut before_write: impl FnMut(&str)) -> Result<()> {
+    fn publish_with(&mut self, stop: Option<&AtomicBool>, before_write: impl FnMut(&str)) -> Result<()> {
+        self.publish_using(stop, before_write, overwrite)
+    }
+
+    fn publish_using(
+        &mut self,
+        stop: Option<&AtomicBool>,
+        mut before_write: impl FnMut(&str),
+        mut write: impl FnMut(&mut File, &mut File, Range<u64>) -> io::Result<()>,
+    ) -> Result<()> {
         let check_stop = || {
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
         };
@@ -749,10 +799,7 @@ impl Written {
             output.publish(dir).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
             check_stop()?;
         }
-        let Some(mut spool) = self.spool.take() else { return Ok(()) };
-        #[cfg(not(target_arch = "wasm32"))]
-        let journal = self.journal.take();
-        let end = spool.metadata().map_err(export_io)?.len();
+        let mut journals = std::mem::take(&mut self.journals);
         // On Unix only a partial write keeps a descriptor. Do not release its lock
         // and reopen a possibly changed file for an unconditional restore.
         // Windows has no folder reservation, so a complete write keeps its
@@ -765,8 +812,7 @@ impl Written {
             Complete(Range<u64>, Option<LockedOutput>),
         }
         let mut undo = Vec::with_capacity(self.replacements.len());
-        for (i, output) in self.replacements.iter().enumerate() {
-            let next = self.replacements.get(i + 1).map_or(end, |r| r.start);
+        for output in &self.replacements {
             before_write(&output.path);
             let mut publish = || -> Result<()> {
                 let failed = |e: io::Error| export_io(format!("cannot publish {}: {e}", output.path));
@@ -774,11 +820,18 @@ impl Written {
                 let mut output_file = output.identity.lock_output(&output.path).map_err(failed)?;
                 single_link(&output_file.0).map_err(failed)?;
                 let dst = &mut output_file.0;
+                let journal = journals.get_mut(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing recovery file"))?;
+                #[cfg(not(target_arch = "wasm32"))]
+                journal.verify().map_err(failed)?;
+                let spool = &mut journal.file;
                 let start = spool.seek(SeekFrom::End(0)).map_err(failed)?;
-                let saved = snapshot(dst, &mut spool).map_err(failed)?;
+                let next = output.end.unwrap_or(start);
+                let saved = snapshot(dst, &mut *spool).map_err(failed)?;
                 if saved != output.version {
                     return Err(failed(io::Error::other("output changed since staging, left in place")));
                 }
+                // A delayed storage failure must surface before modifying the original.
+                spool.sync_data().map_err(failed)?;
                 let len = saved.len;
                 // Backing up a long movie can outlast the final progress callback.
                 check_stop()?;
@@ -786,7 +839,8 @@ impl Written {
                 // Another process can rename the locked file during the backup.
                 // Never write into a displaced output or report it published.
                 still_named(&output.identity, &output.path).map_err(failed)?;
-                if let Err(error) = overwrite(dst, &mut spool, output.start..next).and_then(|()| still_named(&output.identity, &output.path)) {
+                single_link(dst).map_err(failed)?;
+                if let Err(error) = write(dst, spool, output.start..next).and_then(|()| still_named(&output.identity, &output.path)) {
                     undo.push((output, original, Undo::Partial(output_file)));
                     return Err(failed(error));
                 }
@@ -804,22 +858,22 @@ impl Written {
             if let Err(error) = publish() {
                 let mut failures = String::new();
                 for (prior, bytes, write) in undo.into_iter().rev() {
+                    let Some(journal) = journals.get_mut(parent(Path::new(&prior.path))) else {
+                        failures.push_str(&format!("; cannot restore {}: missing recovery file", prior.path));
+                        continue;
+                    };
+                    let spool = &mut journal.file;
                     let restore = match write {
-                        Undo::Partial(mut dst) => restore(&mut dst.0, &mut spool, bytes.clone(), None),
+                        Undo::Partial(mut dst) => restore(&mut dst.0, spool, bytes.clone(), None),
                         Undo::Complete(published, held) => held
                             .map_or_else(|| prior.identity.lock_output(&prior.path), Ok)
-                            .and_then(|mut dst| restore(&mut dst.0, &mut spool, bytes.clone(), Some(published))),
+                            .and_then(|mut dst| restore(&mut dst.0, spool, bytes.clone(), Some(published))),
                     };
                     if let Err(err) = restore {
                         failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        failures.push_str(&format!("; {}", journal.retain()));
                     }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if !failures.is_empty()
-                    && let Some(mut path) = journal
-                {
-                    path.disable_cleanup(true);
-                    failures.push_str(&format!("; recovery file: {}", path.display()));
                 }
                 return Err(match error {
                     ExportError::Io(reason) => export_io(format!("{reason}{failures}")),
@@ -832,9 +886,7 @@ impl Written {
     }
 
     pub fn remove(&mut self) -> Option<String> {
-        self.spool = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        self.journal.take();
+        self.journals.clear();
         self.replacements.clear();
         let mut failures = Vec::new();
         for (index, NewOutput { path, staged, guard }) in self.created.drain(..).enumerate() {
@@ -1080,7 +1132,71 @@ fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
     if io::copy(&mut spool.take(len), dst)? != len {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short export spool"));
     }
-    dst.set_len(len)
+    dst.set_len(len)?;
+    dst.sync_data()
+}
+
+#[test]
+fn write_failure_in_overflow_restores_the_partial_and_previous_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("primary/one");
+    let second = dir.path().join("overflow/two");
+    let mut files = Written::default();
+    for path in [&first, &second] {
+        fs::create_dir(parent(path)).unwrap();
+        fs::write(path, b"original frame").unwrap();
+        files.frame(path.to_str().unwrap(), true, b"replacement").unwrap();
+    }
+    let mut writes = 0;
+    let result = files.publish_using(
+        None,
+        |_| {},
+        |dst, spool, bytes| {
+            writes += 1;
+            if writes == 1 {
+                return overwrite(dst, spool, bytes);
+            }
+            dst.rewind()?;
+            dst.write_all(b"partial")?;
+            Err(io::ErrorKind::StorageFull.into())
+        },
+    );
+    let reason = result.unwrap_err().to_string();
+    assert!(reason.contains(second.to_str().unwrap()) && !reason.contains("cannot restore"), "{reason}");
+    for path in [first, second] {
+        assert_eq!(fs::read(path).unwrap(), b"original frame");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_reports_a_moved_journal_without_pointing_to_its_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("output");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("movie");
+    fs::write(&path, b"prior").unwrap();
+    let mut files = Written::default();
+    files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+    let name = files.journals[&folder].path.to_path_buf();
+    let moved = dir.path().join("moved");
+    let result = files.publish_using(
+        None,
+        |_| {},
+        |dst, _, _| {
+            dst.rewind()?;
+            dst.write_all(b"x")?;
+            fs::rename(&name, &moved)?;
+            fs::write(&name, b"successor")?;
+            fs::hard_link(&path, folder.join("other"))?;
+            Err(io::ErrorKind::StorageFull.into())
+        },
+    );
+    let reason = result.unwrap_err().to_string();
+    assert!(reason.contains("location unknown") && reason.contains("offset 3, length 5"), "{reason}");
+    assert!(reason.contains(name.file_name().unwrap().to_str().unwrap()) && !reason.contains(name.to_str().unwrap()), "{reason}");
+    assert_eq!(fs::read(name).unwrap(), b"successor");
+    assert!(fs::read(moved).unwrap().ends_with(b"prior"));
 }
 
 #[test]
