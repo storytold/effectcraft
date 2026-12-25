@@ -342,10 +342,16 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Drop Shadow's blur: a Gaussian of σ = 3/16 × Softness, fitted to After Effects 2027 at Softness 5
+/// to 200 (a red solid over white; it was Softness / 2).
+pub fn drop_shadow_sigma(softness: f64) -> f64 {
+    softness * 0.1875
+}
+
 /// The margin Drop Shadow asks for around a layer: its Distance and its blur's reach (three
-/// boxes of radius about σ = Softness / 2), both in buffer pixels. Shared with the GPU path.
+/// boxes of radius about σ), both in buffer pixels. Shared with the GPU path.
 pub fn drop_shadow_pad(dist: f64, soft: f64) -> u32 {
-    ((dist + soft * 1.5).ceil() as u32).saturating_add(2)
+    ((dist + 3.0 * drop_shadow_sigma(soft)).ceil() as u32).saturating_add(2)
 }
 
 fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -354,6 +360,7 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let dir = ctx.params.f("direction").to_radians();
     let dist = ctx.params.f("distance") * b.scale;
     let soft = ctx.params.f("softness") * b.scale;
+    let sigma = drop_shadow_sigma(soft);
     let only = ctx.params.b("shadowOnly");
     let pad = drop_shadow_pad(dist, soft);
     // Whether the buffer holds the whole blur. The pixel budget (#2261) cuts the margin of a
@@ -384,11 +391,11 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let (ix, iy) = (dx.floor(), dy.floor());
         let mut near = Image::new(src.width.saturating_add(1), src.height.saturating_add(1));
         shadow(&mut near, (dx - ix, dy - iy));
-        gaussian_blur_unbounded_at(&near, soft / 2.0, soft / 2.0, [ix as i64, iy as i64], src.width, src.height)
+        gaussian_blur_unbounded_at(&near, sigma, sigma, [ix as i64, iy as i64], src.width, src.height)
     } else {
         let mut sh = Image::new(src.width, src.height);
         shadow(&mut sh, (dx, dy));
-        if soft > 0.0 { gaussian_blur(&sh, soft / 2.0, soft / 2.0, false) } else { sh }
+        if soft > 0.0 { gaussian_blur(&sh, sigma, sigma, false) } else { sh }
     };
     if !only {
         sh.data.par_iter_mut().zip(b.img.data.par_iter()).for_each(|(s, o)| {
@@ -1141,18 +1148,32 @@ mod tests {
         }
     }
 
+    /// The shadow beside a 500 x 400 solid in After Effects 2027, at the edge's middle: how far out
+    /// it falls to 10 %, per Softness.
+    #[test]
+    fn drop_shadow_is_as_soft_as_in_after_effects() {
+        for (softness, want) in [(25.0, 7.0), (50.0, 13.0), (100.0, 24.0), (200.0, 48.0)] {
+            let layer = effectcraft_raster::Image::filled(500, 400, [1.0, 1.0, 1.0, 1.0]);
+            let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(0.0)), ("shadowOnly", Value::Bool(true))];
+            let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
+            let at = |d: u32| out.img.get((out.offset[0] - 1.0) as i64 - i64::from(d), (out.offset[1] + 200.0) as i64)[3];
+            let far = f64::from((0..150).find(|d| at(*d) < 0.1).unwrap());
+            assert!((far / want - 1.0).abs() < 0.15, "softness {softness}: {far} px for {want}");
+        }
+    }
+
     /// #3464: with the margin cut, a Distance that takes the whole layer past the buffer's edge
     /// still leaves the shadow's blur inside it. A 64 × 48 layer moved 3000 px right, Softness
-    /// 8000: at the layer's centre the shadow is the Gaussian's share there (it was 0 when the
+    /// 21333: at the layer's centre the shadow is the Gaussian's share there (it was 0 when the
     /// layer was moved out of the buffer before the blur).
     #[test]
     fn drop_shadow_moved_past_a_cut_margin_keeps_its_blur() {
-        let (w, h, dist, softness) = (64u32, 48u32, 3000.0, 8000.0);
+        let (w, h, dist, softness) = (64u32, 48u32, 3000.0, 21333.0);
         let layer = effectcraft_raster::Image::filled(w, h, [1.0, 1.0, 1.0, 1.0]);
         let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(dist)), ("direction", num(90.0)), ("shadowOnly", Value::Bool(true))];
         let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
         assert!(out.offset[0] + f64::from(w) + dist > f64::from(out.img.width), "the move takes the layer past the buffer");
-        let sigma = softness / 2.0;
+        let sigma = drop_shadow_sigma(softness);
         // The Gaussian's share of a `len`-pixel side, at `d` pixels from its centre.
         let share = |len: u32, d: f64| {
             let sum: f64 = (0..len).map(|i| (-((f64::from(i) + 0.5 - f64::from(len) / 2.0 + d) / sigma).powi(2) / 2.0).exp()).sum();
@@ -1172,7 +1193,7 @@ mod tests {
             let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(0.0)), ("shadowOnly", Value::Bool(true))];
             let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
             assert!(out.img.data.iter().flatten().all(|v| v.is_finite()), "softness {softness}");
-            let sigma = softness / 2.0;
+            let sigma = drop_shadow_sigma(softness);
             let share = |len: u32| {
                 let sum: f64 = (0..len).map(|i| (-((f64::from(i) + 0.5 - f64::from(len) / 2.0) / sigma).powi(2) / 2.0).exp()).sum();
                 sum / (sigma * (2.0 * std::f64::consts::PI).sqrt())

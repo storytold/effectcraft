@@ -512,7 +512,8 @@ fn drop_shadow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let mut sh = e.image(b.img.width, b.img.height);
     e.pixels("shadow_make", &p, &b.img, None, &sh, None);
     if soft > 0.0 {
-        sh = gaussian_blur(e, &sh, soft / 2.0, soft / 2.0, false);
+        let sigma = effectcraft_effects::drop_shadow_sigma(soft);
+        sh = gaussian_blur(e, &sh, sigma, sigma, false);
     }
     if !only {
         let out = e.scratch(b.img.width, b.img.height);
