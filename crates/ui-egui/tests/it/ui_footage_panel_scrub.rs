@@ -27,28 +27,30 @@ const SECONDS: f64 = 2.0;
 /// Green and blue of every frame's picture; red is its frame index.
 const MARK: [u8; 2] = [200, 77];
 
-fn index_of(t: Tick) -> i64 {
+pub(crate) fn index_of(t: Tick) -> i64 {
     (t.seconds() * FPS).round() as i64
 }
 
 #[derive(Clone)]
-struct Read {
-    thread: ThreadId,
-    t: Tick,
+pub(crate) struct Read {
+    pub(crate) thread: ThreadId,
+    pub(crate) t: Tick,
     size: Option<(u32, u32)>,
     cancel: Option<Arc<AtomicBool>>,
-    done: bool,
+    pub(crate) done: bool,
 }
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     reads: Vec<Read>,
     open: bool,
+    /// Gated reads still let through while the gate is shut, one each.
+    permits: usize,
     /// Reads ignore their cancel flag, as still, EXR and image-sequence decodes do.
     deaf: bool,
     /// Gated reads in progress now, and the most there ever were at once.
     in_flight: usize,
-    max_in_flight: usize,
+    pub(crate) max_in_flight: usize,
     /// A frame whose read panics off the UI thread, as a decoder can on a damaged file.
     panics_at: Option<i64>,
 }
@@ -56,9 +58,9 @@ struct State {
 /// A source whose frames are a flat colour naming their index. Reads past time zero made off
 /// `ui` (the thread running the egui frames) wait at a gate until it opens or they are called
 /// off; reads on `ui` never wait, as that would hang the test.
-struct Probe {
-    ui: ThreadId,
-    state: Mutex<State>,
+pub(crate) struct Probe {
+    pub(crate) ui: ThreadId,
+    pub(crate) state: Mutex<State>,
     changed: Condvar,
 }
 
@@ -81,8 +83,11 @@ impl Probe {
             s.in_flight += 1;
             s.max_in_flight = s.max_in_flight.max(s.in_flight);
             // Polls the cancel flag at the gate, as a decode does between packets.
-            while !s.open && !called_off() {
+            while !s.open && s.permits == 0 && !called_off() {
                 s = self.changed.wait_timeout(s, Duration::from_millis(5)).unwrap().0;
+            }
+            if !s.open && !called_off() {
+                s.permits -= 1;
             }
             s.in_flight -= 1;
         }
@@ -98,19 +103,37 @@ impl Probe {
         Some(Arc::new(Image::filled(16, 9, px)))
     }
 
-    fn reads(&self) -> Vec<Read> {
+    pub(crate) fn reads(&self) -> Vec<Read> {
         self.state.lock().unwrap().reads.clone()
     }
 
-    fn open(&self) {
+    pub(crate) fn open(&self) {
         self.state.lock().unwrap().open = true;
         self.changed.notify_all();
     }
 
+    /// Let `n` more gated reads through the shut gate.
+    pub(crate) fn release(&self, n: usize) {
+        self.state.lock().unwrap().permits += n;
+        self.changed.notify_all();
+    }
+
     /// Wait (bounded, so a failure can't hang) until some read changes.
-    fn wait_change(&self) {
+    pub(crate) fn wait_change(&self) {
         let s = self.state.lock().unwrap();
         drop(self.changed.wait_timeout(s, Duration::from_millis(20)).unwrap());
+    }
+
+    /// Wait (bounded) until the reads so far satisfy `done`, without stepping the interface.
+    pub(crate) fn wait_for(&self, done: impl Fn(&[Read]) -> bool) -> bool {
+        let mut s = self.state.lock().unwrap();
+        for _ in 0..100 {
+            if done(&s.reads) {
+                return true;
+            }
+            s = self.changed.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
+        }
+        done(&s.reads)
     }
 }
 
@@ -155,14 +178,19 @@ impl TestRenderer for Capture {
     }
 }
 
-struct Panel {
-    h: Harness<'static, EffectcraftApp>,
-    probe: Arc<Probe>,
+pub(crate) struct Panel {
+    pub(crate) h: Harness<'static, EffectcraftApp>,
+    pub(crate) probe: Arc<Probe>,
     images: Images,
 }
 
 /// A 4K movie opened into the Footage panel of a 1600 × 1000 window.
 fn panel() -> Panel {
+    panel_at(None)
+}
+
+/// [`panel`], its harness stepping the clock by `step_dt` seconds a frame (kittest's own if `None`).
+pub(crate) fn panel_at(step_dt: Option<f32>) -> Panel {
     let probe = Arc::new(Probe { ui: std::thread::current().id(), state: Mutex::default(), changed: Condvar::new() });
     let mut s = Session { footage: probe.clone(), ..Default::default() };
     let footage = Footage {
@@ -178,11 +206,11 @@ fn panel() -> Panel {
     let clip = Arc::make_mut(&mut s.project).add_item("Clip", Default::default(), None, ItemKind::Footage(footage));
     s.execute("footage.open", json!({"item": clip.0})).unwrap();
     let images = Images::default();
-    let h = Harness::builder()
-        .with_size(egui::vec2(1600.0, 1000.0))
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .renderer(Capture(images.clone()))
-        .build_eframe(|_| EffectcraftApp::new(s));
+    let mut b = Harness::builder().with_size(egui::vec2(1600.0, 1000.0));
+    if let Some(dt) = step_dt {
+        b = b.with_step_dt(dt);
+    }
+    let h = b.with_context_setup(effectcraft_ui_egui::framework::install_headless).renderer(Capture(images.clone())).build_eframe(|_| EffectcraftApp::new(s));
     let mut p = Panel { h, probe, images };
     p.until(|p| p.shown() == Some(0));
     p
@@ -210,7 +238,7 @@ impl Panel {
     }
 
     /// The frame index of the picture the panel paints, from its texture's colour.
-    fn shown(&self) -> Option<i64> {
+    pub(crate) fn shown(&self) -> Option<i64> {
         let area = self.area();
         let mut found = Vec::new();
         for c in &self.h.output().shapes {
@@ -224,12 +252,12 @@ impl Panel {
         })
     }
 
-    fn time(&self) -> Tick {
+    pub(crate) fn time(&self) -> Tick {
         self.h.state().session.state.footage_panel.as_ref().map(|v| v.time).unwrap()
     }
 
     /// The point on the ruler for frame `i` (a quarter frame in, so it snaps to `i`).
-    fn at(&self, i: i64) -> Pos2 {
+    pub(crate) fn at(&self, i: i64) -> Pos2 {
         let r = self.rect("footage.ruler");
         pos2(r.min.x + ((i as f64 + 0.25) / (FPS * SECONDS)) as f32 * r.width(), r.center().y)
     }
