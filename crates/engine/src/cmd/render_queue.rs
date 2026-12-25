@@ -43,6 +43,28 @@ fn rendering(s: &Session) -> std::result::Result<(), String> {
     if s.is_rendering() { Ok(()) } else { Err("not rendering".into()) }
 }
 
+impl Session {
+    /// An ID for a new render queue item. The ID of a removed item is not given again while the
+    /// project is open: a script or an automation client may still hold it.
+    pub(super) fn new_queue_id(&mut self) -> u64 {
+        let highest = self.project.render_queue.iter().map(|i| i.id).max().unwrap_or(0);
+        self.last_queue_id = self.last_queue_id.max(highest) + 1;
+        self.last_queue_id
+    }
+
+    /// Count on from the IDs of `p`, which is about to be opened. IDs start again with each
+    /// project, so a replay that starts there gives the same ones. A damaged file's huge ID, after
+    /// which there would be none left to give, is replaced.
+    pub(crate) fn start_queue_ids(&mut self, p: &mut effectcraft_project::Project) {
+        let huge = |id: u64| id >= 1 << 52;
+        self.last_queue_id = p.render_queue.iter().map(|i| i.id).filter(|id| !huge(*id)).max().unwrap_or(0);
+        for item in p.render_queue.iter_mut().filter(|i| huge(i.id)) {
+            self.last_queue_id += 1;
+            item.id = self.last_queue_id;
+        }
+    }
+}
+
 /// Index of the item named by `item` (id) or `index` (1-based).
 fn item_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     let q = &s.project.render_queue;
@@ -672,11 +694,11 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
     if let Some(l) = enum_p(p, "log", "renderQueue.add", RenderLog::parse, "errorsOnly|plusSettings|plusPerFrameInfo")? {
         it.log = l;
     }
-    let id = s.edit("Add to Render Queue", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        let id = it.id;
+    it.id = s.new_queue_id();
+    let id = it.id;
+    s.edit("Add to Render Queue", None, |proj, _| {
         proj.render_queue.push(it);
-        Ok(id)
+        Ok(())
     })?;
     let idx = s.project.render_queue.len() - 1;
     let mut v = item_json(s, &s.project.render_queue[idx], idx);
@@ -857,18 +879,18 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_index(s, p, "renderQueue.duplicate")?;
-    let id = s.edit("Duplicate Render Item", None, |proj, _| {
+    let id = s.new_queue_id();
+    s.edit("Duplicate Render Item", None, |proj, _| {
         let mut it = proj.render_queue[i].clone();
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        it.id = id;
         it.render = true;
         it.status = RenderStatus::Queued;
         it.started = None;
         it.render_time = None;
         it.last_output = None;
         it.last_timing = None;
-        let id = it.id;
         proj.render_queue.insert(i + 1, it);
-        Ok(id)
+        Ok(())
     })?;
     Ok(json!({"item": id, "index": i + 2}))
 }
@@ -1032,11 +1054,11 @@ fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
         s.avoid_sources(&mut it);
     }
     it.post_render = PostRenderAction::ImportAndReplace;
-    let id = s.edit("Pre-render", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        let id = it.id;
+    it.id = s.new_queue_id();
+    let id = it.id;
+    s.edit("Pre-render", None, |proj, _| {
         proj.render_queue.push(it);
-        Ok(id)
+        Ok(())
     })?;
     let idx = s.project.render_queue.len() - 1;
     let mut v = item_json(s, &s.project.render_queue[idx], idx);

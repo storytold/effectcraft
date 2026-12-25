@@ -315,6 +315,7 @@ impl Session {
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
+        self.start_queue_ids(&mut p);
         let lost = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
         // An in-memory snapshot (a clone of a project in use) may carry identities; drop them so

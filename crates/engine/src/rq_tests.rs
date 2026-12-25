@@ -394,3 +394,101 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }
+
+/// What still names a removed item must not reach the next one.
+#[test]
+fn a_new_item_does_not_get_the_id_of_a_removed_one() {
+    let mut s = demo();
+    let comp = s.active_comp_id().unwrap();
+    s.state.project_selection = vec![comp];
+    let mut ids = vec![];
+    for (command, params) in [
+        ("renderQueue.add", json!({})),
+        ("renderQueue.duplicate", json!({"index": 1})),
+        ("render.preRender", json!({})),
+        ("comp.saveFrameAs", json!({"queue": true, "path": "[compName]_frame.png"})),
+        ("file.createProxy", json!({"kind": "still", "comp": comp})),
+        ("renderQueue.add", json!({})),
+    ] {
+        let id = s.execute(command, params).unwrap()["item"].clone();
+        assert!(!ids.contains(&id), "{command} gave {id} again");
+        if command != "renderQueue.add" || !ids.is_empty() {
+            s.execute("renderQueue.remove", json!({"item": id})).unwrap();
+            assert!(s.execute("renderQueue.remove", json!({"item": id})).is_err());
+        }
+        ids.push(id);
+    }
+}
+
+#[test]
+fn queue_ids_stay_taken_after_undo_and_do_not_use_up_project_ids() {
+    let mut s = demo();
+    let next = s.project.next_id;
+    let undone = s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
+    s.undo();
+    let id = s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
+    assert_eq!((undone, id), (1, 2));
+    assert_eq!(s.project.next_id, next);
+}
+
+#[test]
+fn the_id_of_a_removed_item_of_a_loaded_project_stays_taken() {
+    let mut s = demo();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    let mut project = (*s.project).clone();
+    project.render_queue[0].id = 7;
+    let mut s = Session::default();
+    s.replace_project(project, None);
+    s.execute("renderQueue.remove", json!({"item": 7})).unwrap();
+    s.state.active_comp = s.project.items.values().find(|i| i.as_comp().is_some()).map(|i| i.id);
+    assert_eq!(s.execute("renderQueue.add", json!({})).unwrap()["item"], 8);
+}
+
+/// Opens the demo project with queue items that have `ids`.
+fn demo_with_queue(ids: &[u64]) -> Session {
+    let mut s = demo();
+    for _ in ids {
+        s.execute("renderQueue.add", json!({})).unwrap();
+    }
+    let mut project = (*s.project).clone();
+    for (item, id) in project.render_queue.iter_mut().zip(ids) {
+        item.id = *id;
+    }
+    let project = effectcraft_project::Project::from_json(&project.to_json()).unwrap();
+    s.replace_project(project, None);
+    s.state.active_comp = s.project.items.values().find(|i| i.as_comp().is_some()).map(|i| i.id);
+    s
+}
+
+fn queue_ids(s: &Session) -> Vec<u64> {
+    s.project.render_queue.iter().map(|i| i.id).collect()
+}
+
+#[test]
+fn a_huge_queue_id_in_a_file_is_replaced() {
+    for (ids, want) in
+        [(vec![u64::MAX], vec![1]), (vec![1 << 52, 5, u64::MAX - 1], vec![6, 5, 7]), (vec![(1 << 52) - 1, 1 << 52], vec![(1 << 52) - 1, 1 << 52])]
+    {
+        let mut s = demo_with_queue(&ids);
+        assert_eq!(queue_ids(&s), want);
+        let last = *want.iter().max().unwrap();
+        s.execute("renderQueue.remove", json!({"item": last})).unwrap();
+        let mut add = || s.execute("renderQueue.add", json!({})).unwrap()["item"].as_u64().unwrap();
+        assert_eq!([add(), add()], [last + 1, last + 2], "after {ids:?}");
+    }
+}
+
+/// An exported journal starts at the last project that was opened, and names queue items by ID.
+#[test]
+fn a_replay_gives_queue_items_the_same_ids() {
+    let mut s = demo();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    let first = s.execute("renderQueue.add", json!({})).unwrap()["item"].clone();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    s.execute("renderQueue.remove", json!({"item": first})).unwrap();
+    let mut again = Session::new();
+    let report = crate::replay::run(&mut again, &crate::replay::export(&s, None), &Default::default());
+    assert!(report.ok, "{report:?}");
+    assert_eq!((queue_ids(&s), queue_ids(&again)), (vec![2], vec![2]));
+}

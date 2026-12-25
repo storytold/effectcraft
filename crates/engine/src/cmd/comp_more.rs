@@ -260,11 +260,11 @@ fn queue_frame(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.avoid_sources(&mut it);
     }
-    let id = s.edit("Save Frame As", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        let id = it.id;
+    it.id = s.new_queue_id();
+    let id = it.id;
+    s.edit("Save Frame As", None, |proj, _| {
         proj.render_queue.push(it);
-        Ok(id)
+        Ok(())
     })?;
     let path = s.project.render_queue.last().and_then(|i| s.resolve_output(i));
     Ok(json!({"item": id, "queued": true, "output": path, "time": t.seconds()}))
