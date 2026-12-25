@@ -2668,3 +2668,42 @@ fn precomp_cycle_checks_distinguish_direction_and_snapshot() {
         }
     }
 }
+
+#[test]
+fn track_matte_bounds_match_full_frame_bits() {
+    use effectcraft_project::{Quality, Sampling};
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.6], 16, 13);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([6.25, 7.5, 0.0]);
+    matte.switches.video = false;
+    let mut fill = solid(&mut p, &comp, [0.25, 0.4, 1.0], 11, 9);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    let c = p.comp_mut(cid).unwrap();
+    c.layers.push(matte);
+    c.layers.push(fill);
+    let r = crate::Renderer::new(&p, &crate::NoFootage, Default::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut layer = ctx.comp.layers[1].clone();
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: ctx.comp.layers[0].id, kind });
+        for (quality, sampling) in [(Quality::Draft, Sampling::Bilinear), (Quality::Best, Sampling::Bilinear), (Quality::Best, Sampling::Bicubic)] {
+            layer.switches.quality = quality;
+            layer.switches.sampling = sampling;
+            for (x, preserve) in [(0.25, true), (12.75, false), (1e9, false)] {
+                layer.preserve_transparency = preserve;
+                layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 5.25, 0.0]);
+                let mut actual = crate::Image::filled(200, 100, [0.2, -0.0, -0.1, 0.63]);
+                let mut full = actual.clone();
+                let mut iso = crate::Image::new(200, 100);
+                let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+                r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+                r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?} {quality:?} {sampling:?} at {x}"
+                );
+            }
+        }
+    }
+}
