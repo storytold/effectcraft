@@ -2513,12 +2513,14 @@ impl MediaSource for CraftMediaSource {
         // reset and clear their cache for the same full-quality picture.
         let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
         let want_draft = req.scale < 0.99 && supports_draft;
+        // Release an over-budget warm block even on an active-cache hit, so a
+        // zero-budget request does not retain it until the next miss.
+        if state.warm.bytes > budget / 2 {
+            state.warm.clear();
+        }
         if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
             stats::hit();
             return Ok(hit.frame.clone());
-        }
-        if state.warm.bytes > budget / 2 {
-            state.warm.clear();
         }
         if !want_draft
             && !state.warm.frames.is_empty()
