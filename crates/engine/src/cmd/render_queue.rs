@@ -1074,7 +1074,8 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut item = RenderQueueItem::new(0, cid);
     item.output = OutputModule::for_format(format);
     item.output.output = path.clone();
-    if let Some(refusal) = s.check_outputs(&[vec![(item.clone(), path.clone())]]).first() {
+    let preview = crate::render_queue::PlannedOutput { item: item.clone(), path: path.clone(), module: 1, segment: 1 };
+    if let Some(refusal) = s.check_outputs(&[vec![preview]]).first() {
         return Err(EngineError::Other(refusal.reason.clone()));
     }
     let job = crate::ExportJob {
