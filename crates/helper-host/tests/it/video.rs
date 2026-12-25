@@ -104,6 +104,7 @@ impl Fake {
             ("device_lost", 1) => return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "gone".into() }),
             ("wrong_order", 0) => return say(&VideoReply::EncodePackets { job, frame: Some(5), packets: vec![] }),
             ("never_issued", 0) => return say(&VideoReply::EncodePackets { job: 9999, frame: Some(0), packets: vec![] }),
+            ("bounded", _) => std::thread::sleep(Duration::from_millis(10)),
             ("slow", _) => std::thread::sleep(Duration::from_millis(100)),
             _ => {}
         }
@@ -145,6 +146,9 @@ impl Fake {
             VideoRequest::EncodeOpen(open) if self.is("open_unsupported") => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Unsupported, message: "no".into() });
             }
+            VideoRequest::EncodeOpen(open) if self.is("bounded") && (open.slots.len() != 2 || !self.slots.is_empty()) => {
+                say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong slot count or previous job still open".into() });
+            }
             VideoRequest::EncodeOpen(open) => {
                 self.slots = open.slots;
                 self.held = None;
@@ -159,7 +163,8 @@ impl Fake {
                 }
             }
             VideoRequest::Cancel { job } if !self.is("ignore_cancel") => say(&VideoReply::Cancelled { job }),
-            VideoRequest::Cancel { .. } | VideoRequest::EncodeClose { .. } => {}
+            VideoRequest::EncodeClose { .. } => self.slots.clear(),
+            VideoRequest::Cancel { .. } => {}
             VideoRequest::Shutdown => return false,
         }
         true
@@ -249,6 +254,26 @@ fn expected(frame: u8) -> Vec<u8> {
     vec![0, 0, 0, 4, frame, 10 + frame, 20 + frame, 30 + frame]
 }
 
+fn bounded_jobs(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    // An unaligned input, two output slots and another two outputs for a delay of one.
+    let p = EncodeParams { width: 130, height: 66, ..params() };
+    let pixels = (p.width * p.height) as usize;
+    let input = (pixels as u64 * 3 / 2).next_multiple_of(64);
+    let budget = 2 * input + (4 << 20);
+    for limit in [0, budget - 1] {
+        if !matches!(h.open_encoder_bounded(&p, limit), Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) {
+            return Ok(false);
+        }
+    }
+    let job = h.open_encoder_bounded(&p, budget)?.job;
+    let uv = vec![0; pixels / 4];
+    for f in 0..6 {
+        h.submit(job, &Picture { y: &vec![f; pixels], u: &uv, v: &uv })?;
+    }
+    let packets = h.finish(job)?;
+    Ok(packets.len() == 6 && packets.iter().enumerate().all(|(i, packet)| packet.data.get(5) == Some(&(i as u8))))
+}
+
 fn failure(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Option<(VideoError, bool)> {
     let mut h = start(exe, scenario, frame_timeout_ms).ok()?;
     let e = encode(&mut h, 6).err()?;
@@ -309,6 +334,9 @@ pub fn run_checks(exe: &Path) -> bool {
     let opened = h.as_mut().map(|h| h.open_encoder(&params()).map(|o| (o.codec_config, o.delay)));
     all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
     drop(h);
+
+    let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));
+    all &= check("video: the exchange budget includes alignment and delayed output, and a refusal closes the job", matches!(bounded, Ok(Ok(true))), &bounded);
 
     all &= check_capabilities(exe);
 

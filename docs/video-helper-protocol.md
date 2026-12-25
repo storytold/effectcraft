@@ -99,7 +99,10 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
   out.
 - **Backpressure.** At most 8 frames, and at most 256 MiB, are queued plus in flight together. When
   the budget is used up EffectCraft waits for a reply before sending the next frame, so a slow GPU
-  slows the export and does not use more memory.
+  slows the export and does not use more memory. For helpers that acknowledge inputs promptly
+  even while buffering output, the host can opt into at most two slots. This mode also bounds
+  the aligned input, output and flush regions per job. If the reported delay makes the flush
+  exceed that budget, the host cancels and closes the job before sending any pictures.
 - **Replies are in frame order,** `error` replies included.
 - **Control lines** are at most 1 MiB. Pictures and packets never go through the pipe.
 
