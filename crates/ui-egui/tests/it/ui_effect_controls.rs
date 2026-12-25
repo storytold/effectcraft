@@ -1677,8 +1677,13 @@ fn locked_effect_controls_keep_their_layer_until_it_is_deleted() {
     h.run_steps(4);
     assert!(shows_effect(&h, fa) && !shows_effect(&h, fb), "A is shown before locking");
     let comp = h.state().session.active_comp_id().unwrap().0;
+    // #5090: the shared tab strip must identify which panel the lock controls and its state.
+    use egui::accesskit::{Role, Toggled};
+    let pressed = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(Role::Button, "Lock Effect Controls").accesskit_node().toggled();
+    assert_eq!(pressed(&h), Some(Toggled::False));
     let lock = rect_of(&h, "panel.tab.EffectControls.lock").center();
     click(&mut h, lock);
+    assert_eq!(pressed(&h), Some(Toggled::True));
     assert_eq!(h.state().ui.effect_controls_lock, Some(effectcraft_ui_egui::state::EffectControlsLock { comp, layer: a }));
     // Selecting B keeps A in the panel and its tab.
     select_layer(&mut h, b);

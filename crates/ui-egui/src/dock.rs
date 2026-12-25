@@ -3,14 +3,14 @@
 //! windows. craft-ui owns the layout model, its validation and every transaction; EffectCraft
 //! owns the panel ids, the built-in workspaces and the viewer locks in its group headers.
 
-use egui::{Align2, Rect, Sense, pos2, vec2};
+use egui::{Align2, Rect, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 pub use craft_behavior::dock::SplitSize;
 pub use craft_behavior::dock::{Floating, Node, PanelState, Permissions, StackEntry};
 pub use craft_behavior::flow::Axis;
 
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
 use crate::theme::Tokens;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -486,17 +486,12 @@ pub fn referenced_panels(workspace: &Workspace) -> Vec<PanelKind> {
 /// Effect Controls its layer): a closed padlock while locked, an open one while unlocked.
 /// Returns true when clicked. Automation: `panel.tab.<panel>.lock`.
 pub fn lock_button(ui: &mut egui::Ui, rect: Rect, panel: PanelKind, locked: bool, t: &Tokens, reg: &mut crate::automation::Registry) -> bool {
-    let resp = ui.interact(rect, egui::Id::unique(("tab-lock", panel.id())), Sense::click());
-    let color = if locked {
-        t.tab_text_active
-    } else if resp.hovered() {
-        t.tab_text
-    } else {
-        t.text_faint
-    };
-    icons::paint(ui.painter(), rect.shrink(2.0), if locked { Icon::Lock } else { Icon::LockOpen }, color);
-    reg.add_response(&format!("panel.tab.{}.lock", panel.id()), &resp, if locked { "Unlock" } else { "Lock" });
-    crate::widgets::focus_outline(ui, &resp, t);
+    let icon = if locked { Icon::Lock } else { Icon::LockOpen };
+    let name = crate::i18n::command_label("window.panel", panel.title());
+    let label = crate::i18n::tr_args("Lock {}", &[&name]);
+    let resp = crate::widgets::icon_button(ui, rect, icon, locked, t, egui::Id::unique(("tab-lock", panel.id()))).on_hover_text(&label);
+    let action = if locked { crate::i18n::tr_args("Unlock {}", &[&name]) } else { label };
+    reg.add_response(&format!("panel.tab.{}.lock", panel.id()), &resp, &action);
     resp.clicked()
 }
 
