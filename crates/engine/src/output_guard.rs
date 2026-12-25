@@ -618,6 +618,7 @@ struct Clash<'a> {
 #[derive(Default)]
 struct Writes {
     all: Vec<Write>,
+    has_sequences: bool,
     path_bytes: usize,
     /// The first output to write a file, by name.
     files: HashMap<String, usize>,
@@ -747,6 +748,10 @@ impl Writes {
                 if let Some(at) = at {
                     return Some(Clash { earlier: self.all.get(at)?, files: 1, first: 0 });
                 }
+                // After the file and drive lookups only a sequence can still collide.
+                if !self.has_sequences {
+                    return None;
+                }
                 let resolving = self.resolving(key);
                 let key = self.place(key, resolving);
                 self.all.iter().enumerate().find_map(|(at, earlier)| {
@@ -811,6 +816,7 @@ impl Writes {
                 self.files.entry(key.clone()).or_insert(at);
             }
             Target::Frames { key, .. } => {
+                self.has_sequences = true;
                 #[cfg(not(windows))]
                 let _ = key;
                 #[cfg(windows)]
@@ -1219,6 +1225,19 @@ mod tests {
         assert_eq!(clash(&job, &movie(9, "other/a.mp4")), None);
         assert_eq!(clash(&job, &frames(9, "out/a.mp4", 0, 5)), None, "a sequence is not a movie");
         assert!(Writes::default().is_empty() && !job.is_empty());
+    }
+
+    #[test]
+    fn files_check_sequences_from_the_first_pattern_but_prefer_exact_matches() {
+        let mut job = job_of([movie(1, "out/a.mp4"), movie(2, "out/a.mp4")]);
+        let file = movie(5, "out/a_00003.png");
+        assert_eq!(clash(&job, &file), None);
+        let mut sequence = frames(3, "out/a_[#####].png", 2, 4);
+        sequence.skips = true;
+        job.push(sequence).unwrap();
+        assert_eq!(clash(&job, &file), Some((3, 1, 3)));
+        job.push(movie(4, &file.path)).unwrap();
+        assert_eq!(clash(&job, &file), Some((4, 1, 0)));
     }
 
     #[test]
