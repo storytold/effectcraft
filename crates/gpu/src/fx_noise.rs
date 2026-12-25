@@ -16,7 +16,7 @@ use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_keyframe::Value;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, box_passes, dims_xy, gaussian_blur, kernel};
+use crate::effects::{GBuf, box_passes, dims_xy, gaussian_blur, kernel, sampled_gaussian};
 
 /// Compute entry points in `fx_noise.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -401,7 +401,11 @@ fn smart_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 
 /// misc::unsharp_core (Sharpen, Unsharp Mask).
 fn unsharp(e: &mut Enc, b: GBuf, amount: f32, sigma: f64, threshold: f32) -> Option<GBuf> {
-    let blurred = gaussian_blur(e, &b.img, sigma, sigma, true);
+    let blurred = if effectcraft_raster::boxes_are_identity(sigma) {
+        sampled_gaussian(e, &b.img, sigma, sigma, true)?
+    } else {
+        gaussian_blur(e, &b.img, sigma, sigma, true)
+    };
     let mut p = Params::default();
     p.f[0] = [amount, threshold, 0.0, 0.0];
     let img = kernel(e, "fxn_unsharp", &p, &b.img, Some(&blurred), None);

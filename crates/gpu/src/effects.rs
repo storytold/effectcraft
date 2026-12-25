@@ -352,8 +352,9 @@ pub(crate) fn f4(v: [f64; 4]) -> [f32; 4] {
 }
 
 /// Small Gaussian Blur uses the sampled kernel from raster::blur::gauss_pass (#1939).
-/// Normalize in f64 before packing the uniform. Other effects intentionally use box passes.
-fn sampled_gaussian(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> Option<GpuImage> {
+/// Normalize in f64 before packing the uniform. Sharpen and Unsharp Mask use it where a box is
+/// too wide (#3812); other effects intentionally use box passes.
+pub(crate) fn sampled_gaussian(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> Option<GpuImage> {
     let mut cur = img.clone();
     for (horizontal, sigma) in [(true, sx), (false, sy)] {
         if sigma.is_nan() || sigma <= 1e-3 {
