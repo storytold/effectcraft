@@ -57,12 +57,13 @@ impl Source<'_> {
     }
 
     #[inline]
-    fn yuv(&self, x: usize, row: usize) -> (u16, f32, f32) {
+    fn yuv(&self, x: usize, row: usize) -> (f32, f32, f32) {
         let [r, g, b, _] = self.pixel(x, row);
         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        (sample(64.0 + 876.0 * l), (b - l) / 1.8556, (r - l) / 1.5748)
+        (64.0 + 876.0 * l, (b - l) / 1.8556, (r - l) / 1.5748)
     }
 
+    /// Use 12 bits for ProRes 4:4:4 and 10 for 4:2:2 and 4:2:0.
     /// One chroma cell covers DX × DY pixels. At odd edges only actual samples count.
     pub fn pack<const DX: usize, const DY: usize>(&self, w: usize, y: &mut [u16], u: &mut [u16], v: &mut [u16]) {
         let cw = w.div_ceil(DX);
@@ -70,9 +71,9 @@ impl Source<'_> {
             if DX == 1 && DY == 1 {
                 for (x, ((y, u), v)) in ys.iter_mut().zip(us).zip(vs).enumerate() {
                     let (l, cb, cr) = self.yuv(x, cy);
-                    *y = l;
-                    *u = sample(512.0 + 896.0 * cb);
-                    *v = sample(512.0 + 896.0 * cr);
+                    *y = sample(l, 4.0);
+                    *u = sample(512.0 + 896.0 * cb, 4.0);
+                    *v = sample(512.0 + 896.0 * cr, 4.0);
                 }
                 return;
             }
@@ -85,30 +86,31 @@ impl Source<'_> {
                     for dx in 0..cols {
                         let x = cx * DX + dx;
                         let (l, u, v) = self.yuv(x, cy * DY + dy);
-                        ys[dy * w + x] = l;
+                        ys[dy * w + x] = sample(l, 1.0);
                         cb += u;
                         cr += v;
                     }
                 }
                 let count = (cols * rows) as f32;
-                us[cx] = sample(512.0 + 896.0 * cb / count);
-                vs[cx] = sample(512.0 + 896.0 * cr / count);
+                us[cx] = sample(512.0 + 896.0 * cb / count, 1.0);
+                vs[cx] = sample(512.0 + 896.0 * cr / count, 1.0);
             }
         });
     }
 }
 
-// Clipped RGB gives nominal video codes in 64..=960. In this range adding
+// Scale the nominal 10-bit codes (64..=960) before rounding. In this range adding
 // half before truncation agrees with round(), even either side of a tie.
 #[inline]
-fn sample(code: f32) -> u16 {
-    (code + 0.5).clamp(4.0, 1019.0) as u16
+fn sample(code: f32, scale: f32) -> u16 {
+    (code * scale + 0.5).clamp(4.0 * scale, 1020.0 * scale - 1.0) as u16
 }
 
 impl Source<'_> {
     pub fn prores(&self, w: u32, h: u32, chroma: craft_video::prores::ChromaFormat) -> craft_video::prores::Result<craft_video::prores::Frame> {
         use craft_video::prores::{ChromaFormat, Frame};
-        let mut frame = Frame::new(w, h, chroma, 10, self.channels == Channels::Rgba)?;
+        let bits = if chroma == ChromaFormat::Yuv444 { 12 } else { 10 };
+        let mut frame = Frame::new(w, h, chroma, bits, self.channels == Channels::Rgba)?;
         let w = w as usize;
         let (y, u, v) = (&mut frame.y, &mut frame.cb, &mut frame.cr);
         match chroma {
@@ -116,9 +118,10 @@ impl Source<'_> {
             ChromaFormat::Yuv422 => self.pack::<2, 1>(w, y, u, v),
         }
         if let Some(alpha) = frame.alpha.as_mut() {
+            let max = ((1u16 << bits) - 1) as f32;
             alpha.par_chunks_mut(w).enumerate().for_each(|(row, dst)| {
                 for (x, a) in dst.iter_mut().enumerate() {
-                    *a = (self.pixel(x, row)[3] * 1023.0).round() as u16;
+                    *a = (self.pixel(x, row)[3] * max).round() as u16;
                 }
             });
         }
@@ -140,7 +143,7 @@ mod tests {
         let straight = source.prores(3, 1, ChromaFormat::Yuv444).unwrap();
         let alpha = straight.alpha.unwrap();
         assert!(alpha[0] < alpha[1]);
-        assert_eq!(straight.y, [940, 940, 64]);
+        assert_eq!(straight.y, [940 * 4, 940 * 4, 64 * 4]);
         source.mode = AlphaMode::Premultiplied;
         let premul = source.prores(3, 1, ChromaFormat::Yuv444).unwrap();
         assert!(premul.y[0] < premul.y[1] && premul.y[1] < straight.y[1]);
@@ -148,6 +151,20 @@ mod tests {
         let rgb = source.prores(3, 1, ChromaFormat::Yuv422).unwrap();
         assert!(rgb.cr[1] > rgb.cr[0], "the unpaired transparent pixel should be red over the background");
         assert!(rgb.alpha.is_none());
+    }
+
+    #[test]
+    fn prores_4444_keeps_steps_smaller_than_a_ten_bit_code() {
+        let mut img = Image::new(2, 1);
+        // Both colours and both coverages fall in one 10-bit bin.
+        for (p, v) in img.data.iter_mut().zip([0.5001, 0.5005]) {
+            *p = [v * v, v * v, v * v, v];
+        }
+        let source = Source { img: &img, channels: Channels::Rgba, mode: AlphaMode::Straight, bg: [0.0; 3] };
+        let frame = source.prores(2, 1, ChromaFormat::Yuv444).unwrap();
+        assert!(frame.y[0] < frame.y[1], "{:?}", frame.y);
+        let alpha = frame.alpha.unwrap();
+        assert!(alpha[0] < alpha[1], "{alpha:?}");
     }
 
     #[test]

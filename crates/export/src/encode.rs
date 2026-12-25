@@ -68,7 +68,7 @@ pub(crate) struct Packet {
     pub(crate) cto: i32,
 }
 
-/// Negotiate once per job. Only deep renders going to a 10-bit encoder bypass
+/// Negotiate once per job. Only deep renders going to a 10- or 12-bit encoder bypass
 /// RGBA8. Keep 8-bpc renders byte-compatible even with a Main 10 profile.
 #[derive(Clone, Copy)]
 pub(crate) enum Input {
@@ -411,7 +411,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let input = venc.input(job.project.settings.bit_depth);
     // Two batches can coexist. Keep the same byte ceiling as the old RGBA8 batches
-    // even with full-resolution 10-bit chroma and alpha (up to 8 bytes/pixel).
+    // even with full-resolution 12-bit chroma and alpha (up to 8 bytes/pixel).
     let batch = match input {
         Input::ProRes(ChromaFormat::Yuv444) => batch_size() / 2,
         Input::ProRes(ChromaFormat::Yuv422) if !w.is_multiple_of(2) => batch_size() / 2,
