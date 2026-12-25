@@ -378,6 +378,26 @@ fn a_handle_drag_on_one_dimension_keeps_the_others_ease() {
 }
 
 #[test]
+fn graph_handle_drag_keeps_unedited_auto_bezier_slopes() {
+    let (mut s, l) = setup();
+    let path = "transform/scale";
+    animate(&mut s, l, path, &[(0.0, json!([100, 100])), (1.0, json!([200, 50])), (2.0, json!([150, 80]))]);
+    select_prop_keys(&mut s, l, path);
+    s.execute("keys.interpolation", json!({"interpolation": "autoBezier"})).unwrap();
+    let before = prop(&s, l, path);
+    let presented = |d, out| effectcraft_keyframe::side_ease(&before.keys, 1, d, false, out).unwrap();
+    s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 1, "side": "out", "dim": 0, "speed": 80})).unwrap();
+    let k = &prop(&s, l, path).keys[1];
+    assert!(!k.auto_bezier);
+    for d in 0..before.keys[1].value.dims() {
+        assert_eq!(k.in_ease[d], presented(d, false));
+    }
+    assert_eq!(k.out_ease[1], presented(1, true));
+    assert_eq!(k.out_ease[0].influence, presented(0, true).influence);
+    assert_eq!(k.out_ease[0].speed, 80.0);
+}
+
+#[test]
 fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
     let (mut s, l) = setup();
     let path = "transform/scale";

@@ -415,15 +415,25 @@ fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &V
     } else {
         pr.keys[i].value.dims().max(1)
     };
-    // Only materialize the presented ease when the side lacks per-dimension values.
+    // Auto-Bezier stores placeholders on both sides. Capture the slopes before switching to manual ease.
     let key = &pr.keys[i];
     let side = if out { &key.out_ease } else { &key.in_ease };
-    let initial = (side.len() != n).then(|| (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect());
+    let presented = |out| (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect();
+    if key.auto_bezier {
+        let both = (presented(false), presented(true));
+        let k = &mut pr.keys[i];
+        (k.in_ease, k.out_ease) = both;
+    } else if side.len() != n {
+        let initial = presented(out);
+        let k = &mut pr.keys[i];
+        if out {
+            k.out_ease = initial;
+        } else {
+            k.in_ease = initial;
+        }
+    }
     let k = &mut pr.keys[i];
     let (list, other) = if out { (&mut k.out_ease, &mut k.in_ease) } else { (&mut k.in_ease, &mut k.out_ease) };
-    if let Some(initial) = initial {
-        *list = initial;
-    }
     for (d, e) in list.iter_mut().enumerate() {
         if dim.is_some_and(|x| x != d) && n > 1 {
             continue;
