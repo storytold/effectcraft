@@ -1020,22 +1020,35 @@ fn ssaa_for(r: &Renderer, out: (u32, u32)) -> u32 {
     if r.opts.draft || (out.0 as u64 * out.1 as u64) > 8_000_000 { 1 } else { 2 }
 }
 
+/// Whether a layer is one the scene can hold (not an environment image, an adjustment layer or a
+/// hidden one).
+fn drawable(layer: &Layer) -> bool {
+    !layer.environment && !layer.switches.adjustment && layer.has_video()
+}
+
+/// The context a layer's own properties are evaluated in: `sub`, the motion-blur sub-sample,
+/// when its own motion is blurred, else `ctx`, the frame.
+fn own_time<'c, 'a>(r: &Renderer, ctx: &'c EvalCtx<'a>, sub: Option<&'c EvalCtx<'a>>, layer: &Layer) -> &'c EvalCtx<'a> {
+    sub.filter(|_| r.mb_on(ctx, layer)).unwrap_or(ctx)
+}
+
 /// Add one layer of a run: a model or primitive mesh, an extruded text/shape layer, the nested
 /// layers of a collapsed precomp, or a textured card.
-fn emit_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, b: &mut Builder) {
-    if layer.environment || layer.switches.adjustment || ctx.opacity(layer) <= 0.0 || !layer.has_video() {
+fn emit_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, sub: Option<&EvalCtx<'a>>, layer: &Layer, b: &mut Builder) {
+    let own = own_time(r, ctx, sub, layer);
+    if !drawable(layer) || own.opacity(layer) <= 0.0 {
         return;
     }
     if let Some(collapsed) = r.collapsed(ctx, layer) {
-        collapsed_layer(r, ctx, layer, &collapsed, b);
+        collapsed_layer(r, ctx, sub, layer, &collapsed, b);
     } else if layer.source.is_model() {
-        model_layer(r, ctx, layer, b);
+        model_layer(r, own, layer, b);
     } else if matches!(layer.source, LayerSource::Text | LayerSource::Shape)
-        && let Some(p) = extrusion_params(ctx, layer)
+        && let Some(p) = extrusion_params(own, layer)
     {
-        extruded_layer(r, ctx, layer, &p, b);
+        extruded_layer(r, own, layer, &p, b);
     } else {
-        card_layer(r, ctx, layer, b);
+        card_layer(r, own, layer, b);
     }
 }
 
@@ -1043,25 +1056,38 @@ fn emit_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, b: &mut Bu
 /// (meshes, extrusions, cards) placed by the precomp layer's world transform, so they
 /// intersect, occlude and shadow the parent's layers. Nested 2D layers lie on the precomp
 /// layer's plane; nested lights and cameras are ignored (the parent's light the scene).
-fn collapsed_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, collapsed: &crate::Collapsed, b: &mut Builder) {
-    let op = ctx.opacity(layer) as f32 * r.opacity_mul();
-    let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return };
+///
+/// The precomp layer's Motion Blur switch moves only its own transform and opacity to `sub`'s
+/// time; each nested layer moves by its own switch, to the nested time that `sub`'s maps to.
+fn collapsed_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, sub: Option<&EvalCtx<'a>>, layer: &Layer, collapsed: &crate::Collapsed, b: &mut Builder) {
+    let own = own_time(r, ctx, sub, layer);
+    let op = own.opacity(layer) as f32 * r.opacity_mul();
+    let Some((nested, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return };
+    // Text and shapes are rasterised for the size they have at the sub-sample.
+    let l2c = own.layer_to_comp(layer).0;
+    let nested = Renderer { outer: Some(r.outer.map_or(l2c, |o| o * l2c)), ..nested };
+    // Essential Properties overrides are nested layers' values: a blurred one takes them at the
+    // sub-sample too. Whether the precomp is collapsed and which layers show is decided at the frame
+    // time, as for the run itself, so a shutter that opens before the nested comp starts drops none.
+    let moved = sub.and_then(|s| Some((crate::pipeline::collapsed_instance(s, layer, collapsed.item)?, s.nested_time(layer))));
+    let nsub = moved.as_ref().map(|((property, media), time)| EvalCtx { time: *time, property_overrides: property, media_overrides: media, ..nctx });
     let saved = b.outer;
-    b.outer = saved * ctx.world_matrix(layer);
-    let t = nctx.time;
-    let any_solo = nctx.comp.any_solo();
-    for l in nctx.comp.layers.iter().rev() {
-        if !l.is_active_at(t)
-            || l.is_light()
-            || matches!(l.source, LayerSource::Camera)
-            || (any_solo && !l.switches.solo)
-            || (!sub.opts.guides && l.switches.guide)
-        {
-            continue;
-        }
-        emit_layer(&sub, &nctx, l, b);
+    b.outer = saved * own.world_matrix(layer);
+    for l in nested_layers(&nested, &nctx) {
+        emit_layer(&nested, &nctx, nsub.as_ref(), l, b);
     }
     b.outer = saved;
+}
+
+/// The layers a collapsed precomp adds to the scene, bottom to top (`r` and `ctx` from
+/// `Renderer::collapse_into`).
+fn nested_layers<'a>(r: &Renderer, ctx: &EvalCtx<'a>) -> impl Iterator<Item = &'a Layer> {
+    let (t, any_solo, guides) = (ctx.time, ctx.comp.any_solo(), r.opts.guides);
+    ctx.comp
+        .layers
+        .iter()
+        .rev()
+        .filter(move |l| drawable(l) && l.is_active_at(t) && !l.is_light() && !l.is_camera() && (!any_solo || l.switches.solo) && (guides || !l.switches.guide))
 }
 
 /// Build the scene of a run of 3D layers.
@@ -1069,14 +1095,24 @@ pub(crate) fn build(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)
     build_at(r, ctx, None, run, out)
 }
 
-/// Whether a layer's motion is blurred (the renderer's gate: Motion Blur switch, the comp's
-/// switch in effect and the render option; see `Renderer::mb_on`).
+/// Whether a layer needs motion-blur sub-samples: its own motion is blurred (the renderer's gate:
+/// Motion Blur switch, the comp's switch in effect and the render option; see `Renderer::mb_on`),
+/// or that of a layer inside a collapsed precomp that shows, at any depth.
 pub(crate) fn motion_blurred(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> bool {
+    // Nested comps follow this comp's switch: with it off there is nothing to look for in them.
+    if !r.opts.motion_blur || (r.opts.nested_switches && !r.comp_motion_blur(ctx)) {
+        return false;
+    }
     r.mb_on(ctx, layer)
+        || (ctx.opacity(layer) > 0.0
+            && r.collapsed(ctx, layer).is_some_and(|c| {
+                r.collapse_into(ctx, layer, &c, 1.0).is_some_and(|(nested, nctx)| nested_layers(&nested, &nctx).any(|l| motion_blurred(&nested, &nctx, l)))
+            }))
 }
 
-/// [`build`] at a motion-blur sub-sample: layers with Motion Blur on, the camera and the lights
-/// are evaluated at `sub`'s time; the other layers stay at `ctx`'s.
+/// [`build`] at a motion-blur sub-sample: layers with Motion Blur on (in a collapsed precomp,
+/// each nested layer by its own switch), the camera and the lights are evaluated at `sub`'s time;
+/// the other layers stay at `ctx`'s.
 pub(crate) fn build_at(r: &Renderer, ctx: &EvalCtx, sub: Option<&EvalCtx>, run: &[&Layer], out: (u32, u32)) -> Scene {
     let base = ctx;
     let at = sub.unwrap_or(ctx);
@@ -1092,8 +1128,7 @@ pub(crate) fn build_at(r: &Renderer, ctx: &EvalCtx, sub: Option<&EvalCtx>, run: 
         outer: r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world),
     };
     for layer in run {
-        let ctx = if sub.is_some() && motion_blurred(r, base, layer) { at } else { base };
-        emit_layer(r, ctx, layer, &mut b);
+        emit_layer(r, base, sub, layer, &mut b);
     }
     b.sort_triangles();
     // Lights, environment, shadows (Draft 3D: unlit, like After Effects). A collapsed

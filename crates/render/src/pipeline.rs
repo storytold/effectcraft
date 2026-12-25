@@ -201,7 +201,7 @@ fn blended_frames_distinguish_mpeg_picture_clocks() {
 /// The property and media overrides of a collapsed precomp layer. `None` when its Essential
 /// Properties group or the source comp's definitions are missing (the flattened path then
 /// preserves the old behaviour).
-fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec<PropertyOverride>, Vec<MediaOverride>)> {
+pub(crate) fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec<PropertyOverride>, Vec<MediaOverride>)> {
     use effectcraft_project::essential::{self, ControlType, EgKind};
     let over = essential::overridden(layer);
     if over.is_empty() {
