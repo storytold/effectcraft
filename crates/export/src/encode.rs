@@ -421,8 +421,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             let mut pending = Vec::new();
             for (k, px) in first.iter().enumerate() {
                 let packets = job.timed(Stage::Encode, || encode(&mut venc, px, k as u64))?;
-                // The encoder may be running in a different Rayon pool.
-                if reuse.is_some() && (rayon::current_num_threads() != 1 || !independent_sample(&packets)) {
+                // This closure is the slot's only user and runs batches sequentially,
+                // whatever pool it lands in; admission already required one render worker.
+                if reuse.is_some() && !independent_sample(&packets) {
                     reuse = None;
                 }
                 pending.extend(packets);

@@ -1,8 +1,8 @@
 //! Compare native output to the same export without room for retained frames.
 use std::fs;
 
-use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan, sequence_path};
-use effectcraft_export::{Job, JobOptions, export};
+use effectcraft_export::render_queue::{sequence_path, AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan};
+use effectcraft_export::{export, Job, JobOptions};
 use effectcraft_render::NoFootage;
 
 use super::support::project;
@@ -71,7 +71,10 @@ fn repeated_prores_samples_match_fresh_movies_with_pcm_across_profiles() {
                 audio: AudioOutput::On,
                 ..OutputModule::for_format(OutputFormat::ProRes)
             };
-            assert!(render(&output, None) == render(&output, Some(0)), "{profile:?} MOV, progress or byte count changed");
+            let hits = effectcraft_export::REUSE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            let actual = render(&output, None);
+            assert!(effectcraft_export::REUSE_HITS.load(std::sync::atomic::Ordering::Relaxed) > hits, "{profile:?} reuse never engaged");
+            assert!(actual == render(&output, Some(0)), "{profile:?} MOV, progress or byte count changed");
         }
     });
 }

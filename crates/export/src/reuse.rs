@@ -9,6 +9,10 @@ use crate::{Channels, Cx, JobRenderer, OutputFormat, batch_size};
 
 const PAIR_BYTES: usize = 12 << 20;
 
+/// Reuse hits since process start, so tests can prove the slot engaged.
+#[doc(hidden)]
+pub static REUSE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Non-evictable while the encoder borrows the bytes. Reserve the peak, including
 /// any staged replacement, so other caches can give way as they grow.
 struct Reservation(usize);
@@ -72,6 +76,7 @@ impl<T> Reuse<T> {
     }
 
     pub(crate) fn hit(&mut self) {
+        REUSE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.missed = false;
     }
 

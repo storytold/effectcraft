@@ -39,6 +39,8 @@ mod hevc_av1;
 mod out;
 mod pipeline;
 mod reuse;
+#[doc(hidden)]
+pub use reuse::REUSE_HITS;
 mod uncompressed;
 mod webm;
 mod webm_av1;
