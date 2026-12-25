@@ -1481,3 +1481,19 @@ fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
     invoke(&mut app, &ctx, &id, params).unwrap();
     assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
 }
+
+/// Select All Keyframes takes the properties the Timeline shows, which are the active
+/// composition's: a command that names another one finds its own.
+#[test]
+fn select_all_keyframes_works_in_the_composition_it_names() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let s = &mut app.session;
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36, "duration": 1})).unwrap();
+    s.execute("layer.newSolid", json!({})).unwrap();
+    s.execute("prop.addKey", json!({"path": "transform/opacity", "time": 0, "value": 50})).unwrap();
+    let main = s.active_comp_id().unwrap();
+    s.execute("comp.new", json!({"name": "Other", "width": 64, "height": 36, "duration": 1})).unwrap();
+    invoke(&mut app, &ctx, "keys.selectAll", json!({"comp": "Main"})).unwrap();
+    assert_eq!(app.session.state.comp_selections[&main].keys.len(), 1);
+}

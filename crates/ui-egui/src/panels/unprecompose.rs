@@ -38,12 +38,11 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> Result<bool,
     }
     // The layer the warnings are about, whatever is selected by the time the prompt is answered.
     let mut pinned = params.as_object().cloned().unwrap_or_default();
+    let comp = app.session.resolve_comp(params.get("comp")).map_err(|e| e.to_string())?;
     if !pinned.contains_key("layer") && !pinned.contains_key("layers") {
-        pinned.insert("layers".into(), json!(app.session.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>()));
+        pinned.insert("layers".into(), json!(app.session.selected_layers_in(comp).iter().map(|l| format!("@{}", l.0)).collect::<Vec<_>>()));
     }
-    if let Some(comp) = app.session.active_comp_id().filter(|_| !pinned.contains_key("comp")) {
-        pinned.insert("comp".into(), json!(comp.0));
-    }
+    pinned.insert("comp".into(), json!(comp.0));
     app.dialog_state.unprecompose.command = Some((Value::Object(pinned), warnings));
     app.dialog = Some(Dialog::Unprecompose);
     Ok(true)
@@ -154,6 +153,26 @@ mod tests {
         finish(&mut app, &ctx, true);
         assert!(app.dialog.is_none());
         assert_eq!(layer_count(&app.session), 2, "the two solids are back");
+    }
+
+    /// The prompt keeps no layer of the active composition for a command that names another one.
+    #[test]
+    fn unpack_anyway_unpacks_in_the_composition_the_command_names() {
+        let (ctx, mut app) = fresh();
+        let pre = scene(&mut app);
+        app.session.execute("prop.set", json!({"layer": pre, "path": "transform/opacity", "value": 50})).unwrap();
+        let main = app.session.active_comp_id().unwrap();
+        app.session.execute("comp.new", json!({"name": "Other", "width": 64, "height": 36, "duration": 1})).unwrap();
+        app.session.execute("layer.newSolid", json!({})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, COMMAND, json!({"comp": "Main"})).unwrap();
+        assert_eq!(app.dialog, Some(Dialog::Unprecompose));
+        // A bare number would mean a place in the stack once the layer is gone.
+        assert_eq!(app.dialog_state.unprecompose.command.as_ref().unwrap().0["layers"], json!([format!("@{pre}")]));
+        // Something else is selected there by the time the prompt is answered.
+        app.session.execute("layer.newNull", json!({"comp": "Main"})).unwrap();
+        finish(&mut app, &ctx, true);
+        assert_eq!(app.session.project.comp(main).unwrap().layers.len(), 3);
+        assert_eq!(layer_count(&app.session), 1);
     }
 
     #[test]

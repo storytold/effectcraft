@@ -157,6 +157,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let id = comp_id(s, p)?;
+    s.end_visits();
     s.state.open_comps.retain(|c| *c != id);
     if s.state.active_comp == Some(id) {
         if let Some(next) = s.state.open_comps.last().copied() {

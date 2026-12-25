@@ -1,6 +1,38 @@
-use super::{EngineError, Event, Result, Session, Value, commands, guard};
+use super::{EngineError, Event, ItemId, Result, Session, Value, commands, guard};
+
+/// Commands that run in the active comp also when `comp` names another one.
+pub(crate) const IN_ACTIVE_COMP: &[&str] = &[
+    // They tell which comp is active, and its selection and current time.
+    "editor.state",
+    "project.summary",
+    // They select in the active comp only, or change the keys selected there: `comp` with `keys`
+    // names other keys, and alone it is refused.
+    "keys.select",
+    "keys.delete",
+    "keys.velocity",
+    "keys.interpolation",
+    // The still of a comp that is not active is its poster frame.
+    "file.createProxy",
+];
 
 impl Session {
+    /// The comp a command has to run in when `comp` names one.
+    fn named_comp(&self, spec: &commands::CommandSpec, params: &Value) -> Result<Option<ItemId>> {
+        let named = params.get("comp").is_some_and(|c| c.is_number() || c.is_string());
+        if !named || IN_ACTIVE_COMP.contains(&spec.id) {
+            return Ok(None);
+        }
+        match commands::comp_id(self, params) {
+            Ok(comp) => Ok(Some(comp)),
+            // A command that takes `comp` says itself what is wrong with it. One that does not would
+            // go on in the active comp.
+            Err(e) => match commands::accepted_params(spec.params) {
+                Some(keys) if keys.iter().any(|k| k == "comp") => Ok(None),
+                _ => Err(e.in_command(spec.id)),
+            },
+        }
+    }
+
     pub fn new() -> Session {
         Session::default()
     }
@@ -41,17 +73,25 @@ impl Session {
                 return Err(EngineError::Disabled(id.to_string(), why));
             }
         }
+        // A command does the same in a comp whether that comp is active or `comp` names it.
+        let named = self.named_comp(spec, &params)?;
         // Last-resort guard: a panicking command reports an error instead of crashing the app.
         let nesting = crate::replay::Nesting::enter(spec.journal);
         let caught = guard::caught();
-        let r = guard::guarded(&format!("command `{id}`"), || {
-            let r = (spec.run)(self, &params);
-            // Helpers and plug-ins register their effects after a project opened (Scan for Effect
-            // Helpers, Load Effect Plug-in): the instances the project already has get their
-            // parameters.
-            self.upgrade_new_plugin_effects();
-            r
-        })
+        let run = |s: &mut Session| {
+            guard::guarded(&format!("command `{id}`"), || {
+                let r = (spec.run)(s, &params);
+                // Helpers and plug-ins register their effects after a project opened (Scan for Effect
+                // Helpers, Load Effect Plug-in): the instances the project already has get their
+                // parameters.
+                s.upgrade_new_plugin_effects();
+                r
+            })
+        };
+        let r = match named {
+            Some(comp) => self.in_comp(comp, run),
+            None => run(self),
+        }
         .map_err(|e| e.in_command(id));
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);

@@ -105,6 +105,7 @@ pub(super) fn paste(app: &mut EffectcraftApp, ctx: &egui::Context) -> Result<Val
                 props: state.selected_props.clone(),
                 keys: state.selected_keys.clone(),
                 vertices: state.selected_vertices.clone(),
+                ..Default::default()
             },
             copies: app.session.copies,
         });

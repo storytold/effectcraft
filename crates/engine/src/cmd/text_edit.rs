@@ -353,9 +353,14 @@ fn state_json(s: &Session) -> Value {
     }
 }
 
+/// [`target`] for a command that leaves an editor open, which only the comp a person sees can have.
+fn editor_target(s: &Session, p: &Value, cmd: &str) -> Result<LayerId> {
+    if s.seen_comp() == s.state.active_comp { target(s, p, cmd) } else { Err(bad(cmd, "`comp` is not the active composition: open it first")) }
+}
+
 /// `text.edit`: start editing a text layer.
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.edit")?;
+    let lid = editor_target(s, p, "text.edit")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
     let caret = uint_p(p, "caret")?;
     let (anchor, caret) = match p.get("select") {
@@ -393,7 +398,7 @@ pub(crate) fn end_edit(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn set_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.setSelection")?;
+    let lid = editor_target(s, p, "text.setSelection")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
     let g = |k: &str| -> Result<Option<usize>> { Ok(uint_p(p, k)?.map(|x| x.min(n as u64) as usize)) };
     let (a, c) = match (g("start")?.or(g("anchor")?), g("end")?.or(g("caret")?)) {
@@ -455,7 +460,7 @@ fn move_target(s: &Session, e: &TextEdit, doc: &TextDoc, to: &str) -> Result<(us
 }
 
 fn move_caret(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.moveCaret")?;
+    let lid = editor_target(s, p, "text.moveCaret")?;
     let doc = layer_doc(s, lid).ok_or_else(|| bad("text.moveCaret", "not a text layer"))?;
     let e = session_on(s, lid);
     let to =

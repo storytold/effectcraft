@@ -280,7 +280,8 @@ fn link_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, c: &EgCon
             .collect(),
         _ => vec![],
     };
-    let has_sel = !app.session.state.selected_props.is_empty();
+    // The selection a person sees is the active comp's, and the panel can show another one.
+    let has_sel = app.session.active_comp_id() == Some(cid) && !app.session.state.selected_props.is_empty();
     let r = crate::widgets::menu_button(ui, RichText::new("⋯").size(10.0), |ui| {
         if ui.button(tr("Add Mirror")).clicked() {
             actions.push(("essential.addMirror".into(), json!({"comp": cid.0, "control": c.id, "group": group})));

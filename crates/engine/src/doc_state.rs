@@ -43,25 +43,44 @@ pub struct VertexRef {
 }
 
 /// One composition's selection. The active comp's copy lives in [`EditorState::selected_layers`]
-/// (and the property, key, and vertex lists); every other comp keeps its own here (#1001).
+/// (and the property, key, and vertex lists); every other comp keeps its own here (#1001). So does
+/// the current track, while a command runs in another comp.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompSelection {
     pub layers: Vec<LayerId>,
     pub props: Vec<(LayerId, Uid)>,
     pub keys: Vec<KeyRef>,
     pub vertices: Vec<VertexRef>,
+    #[serde(default)]
+    pub current_track: Option<(LayerId, Uid)>,
 }
 
 impl CompSelection {
     pub(crate) fn is_empty(&self) -> bool {
-        self.layers.is_empty() && self.props.is_empty() && self.keys.is_empty() && self.vertices.is_empty()
+        self.layers.is_empty() && self.props.is_empty() && self.keys.is_empty() && self.vertices.is_empty() && self.current_track.is_none()
     }
+}
+
+/// The text editor of the comp a person sees, put away while a command runs in another one
+/// ([`crate::Session::visit_comp`]).
+#[derive(Clone, Debug)]
+pub(crate) struct ParkedEditor {
+    pub(crate) text_edit: commands::text_edit::TextEdit,
+    /// The document it showed, to see whether the command replaced it.
+    pub(crate) edited: Option<commands::text_edit::EditorSnapshot>,
 }
 
 /// Editing state that commands depend on (headless-relevant, serde for agents).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditorState {
     pub active_comp: Option<ItemId>,
+    /// The comps to go back to while a command runs in one that is not active: first the one a
+    /// person sees, innermost last. It is state, so a batch that rolls its steps back is in the comp
+    /// again that it began in.
+    #[serde(skip)]
+    pub(crate) visits: Vec<Option<ItemId>>,
+    #[serde(skip)]
+    pub(crate) parked_editor: Option<ParkedEditor>,
     /// Open compositions (viewer/timeline tabs), in tab order.
     pub open_comps: Vec<ItemId>,
     /// Compositions that were active before the current one, most recent first (Shift+Esc).

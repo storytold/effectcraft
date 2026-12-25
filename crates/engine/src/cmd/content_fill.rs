@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use super::scene_detect::LayerFrames;
 use super::{CommandSpec, always, b_p, bad, f_p, has_layers, layer_p, str_p};
 use crate::jobs::Apply;
+use crate::session::JobComp;
 use crate::{EngineError, Result, Session, cmd};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -518,10 +519,11 @@ pub(crate) async fn run_plan(
 
 /// Add the fill layer of a finished plan (one undo step).
 /// The plan comes back from a job worker, so an empty range is an error, not a crash.
-pub(crate) fn apply_plan(s: &mut Session, plan: &FillPlan, paths: Vec<String>) -> Result<Value> {
+pub(crate) fn apply_plan(s: &mut Session, comp: JobComp, plan: &FillPlan, paths: Vec<String>) -> Result<Value> {
     let importer = s.importer.clone();
     let start = plan.times.first().copied().ok_or_else(|| bad("contentFill.generate", "the fill has no frames"))?;
-    add_fill_layer(s, plan.comp, plan.layer, &plan.name, paths, (plan.width, plan.height), start, plan.times.len(), importer)
+    let size = (plan.width, plan.height);
+    s.in_job_comp(comp, |s| add_fill_layer(s, comp.id, plan.layer, &plan.name, paths, size, start, plan.times.len(), importer))
 }
 
 /// `contentFill.generate`: validate the layer and range, refuse a fill that cannot fit in
@@ -616,6 +618,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"job": "contentFill", "started": true, "worker": true}));
     }
     let lf = LayerFrames::new(s, cid, lid);
+    let job_comp = s.job_comp(cid);
     let services = s.services.clone();
     let importer = s.importer.clone();
     let name = layer.name.clone();
@@ -637,7 +640,9 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
             &mut |d, t| ctl.progress(d, t),
             &mut |m| ctl.message(m),
         ))?;
-        let apply: Apply = Box::new(move |s: &mut Session| add_fill_layer(s, cid, lid, &name, paths, (w, h), plan.times[0], plan.times.len(), importer));
+        let apply: Apply = Box::new(move |s: &mut Session| {
+            s.in_job_comp(job_comp, |s| add_fill_layer(s, cid, lid, &name, paths, (w, h), plan.times[0], plan.times.len(), importer))
+        });
         Ok(apply)
     })
 }

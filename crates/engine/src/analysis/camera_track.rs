@@ -288,7 +288,7 @@ impl Session {
 
     /// The tracker being analysed: (comp, layer, effect uid).
     pub fn camera_target(&self) -> Option<(ItemId, LayerId, Uid)> {
-        self.camera_job.as_ref().map(|j| (j.comp, j.layer, j.effect)).or_else(|| self.offloaded(JobKind::Camera).map(|j| (j.comp, j.layer, j.uid)))
+        self.camera_job.as_ref().map(|j| (j.comp, j.layer, j.effect)).or_else(|| self.offloaded(JobKind::Camera).map(|j| (j.comp.id, j.layer, j.uid)))
     }
 
     /// Cancel the running analysis (nothing is written).

@@ -270,6 +270,12 @@ fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>,
     }
 }
 
+/// Whether a command with `params` works in the active comp: the one whose selection and Timeline
+/// rows the interface may add to them.
+fn in_active_comp(app: &EffectcraftApp, params: &Value) -> bool {
+    app.session.resolve_comp(params.get("comp")).ok() == app.session.active_comp_id()
+}
+
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
@@ -429,6 +435,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // J / K and Select All Keyframes act on what the Timeline shows (its revealed properties).
     if matches!(id, "time.nextKey" | "time.previousKey" | "keys.selectAll")
         && ["visible", "layers", "layer", "prop"].iter().all(|k| params.get(*k).is_none())
+        && in_active_comp(app, &params)
         && let Some(c) = app.session.active_comp_arc()
     {
         let mut p = if params.is_object() { params.clone() } else { json!({}) };

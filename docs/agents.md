@@ -208,6 +208,24 @@ example `transform/position`, `transform/opacity`, `effects/#1/blurriness` or `@
 are in seconds. Keyframe times are layer time, which equals comp time unless the layer is offset or
 stretched.
 
+Every comp keeps its own selection and current time. A command that names a `comp` which is not the
+active one does there what it does while that comp is active: it acts on what is selected in that comp,
+at that comp's current time when `time` is left out, and what it makes is selected there, also when a
+background job makes it later. The comp is not opened, and the active comp keeps its selection, current
+time and open text editor. Only **Synchronize Time of All Related Items** moves the active comp's time, if
+nesting connects the two comps, also through a third one. So
+`edit.clear {"comp": "Main"}` deletes the keyframes, effects, masks or layers selected in `Main`, and
+`engine.batch {"comp": "Main", "steps": [...]}` runs its steps there. A new layer goes above the selected
+layer of its comp, or on top. `shape.newShape` and `shape.newPath` draw into the selected shape layer when
+there is one, and leave the layer selected, not the new group. `effect.apply` on several layers leaves
+only the effect on the last one selected.
+
+Some commands treat a `comp` which is not active in their own way. `comp.open` opens it. `text.edit`,
+`text.setSelection` and `text.moveCaret` refuse it, because only the active comp has an open text editor
+(`text.insert` and `text.delete` work). `keys.select` refuses it, and `keys.delete`, `keys.velocity` and
+`keys.interpolation` need `keys` with it. `file.createProxy` takes the poster frame for a still.
+`editor.state` and `project.summary` always tell about the active comp.
+
 Use MCP `execute_command` for engine commands `prop.set`, `prop.addKey`, `keys.set` and
 `keys.select` with `timeBase: "layer" | "comp"`; omitted means `layer`. The convenience tools
 `set_property` and `add_keyframe` take the same `timeBase` (layer time when omitted). The input base applies to

@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mask_track::MaskMethod;
 use crate::render_queue::{ItemUpdate, JobShared, JobState};
+use crate::session::JobComp;
 use crate::tracking::PointValues;
 use crate::{Event, Session};
 
@@ -724,7 +725,7 @@ impl OffloadProgress {
 pub struct OffloadedJob {
     pub id: u64,
     pub kind: JobKind,
-    pub comp: ItemId,
+    pub(crate) comp: JobComp,
     pub layer: LayerId,
     pub uid: Uid,
     pub inbox: Arc<Inbox>,
@@ -781,7 +782,7 @@ impl Session {
         self.offloaded.push(OffloadedJob {
             id,
             kind,
-            comp,
+            comp: self.job_comp(comp),
             layer,
             uid,
             inbox,
@@ -828,7 +829,7 @@ impl Session {
                         j.progress.total = total;
                     }
                     WorkerReply::Group { comp, layer, group, message } => results.push((j.id, j.kind, comp, layer, group, message, j.base.clone())),
-                    WorkerReply::Fill { plan, files } => fills.push((plan, files)),
+                    WorkerReply::Fill { plan, files } => fills.push((j.id, j.comp, plan, files)),
                     WorkerReply::WarpPlan { key, summary } => effectcraft_effects::warp_stab::store_summary(key, *summary),
                     WorkerReply::Segs { segs } => {
                         for sd in &segs {
@@ -843,11 +844,11 @@ impl Session {
             }
             j.progress.elapsed = j.started.elapsed().as_secs_f64();
         }
-        for (plan, files) in fills {
+        for (id, comp, plan, files) in fills {
             let n = files.len();
-            match crate::commands::content_fill::apply_plan(self, &plan, files) {
+            match crate::commands::content_fill::apply_plan(self, comp, &plan, files) {
                 Ok(_) => self.events.push(Event::Toast { message: format!("Content-Aware Fill: {n} frame(s) filled"), error: false }),
-                Err(e) => self.events.push(Event::Toast { message: format!("Content-Aware Fill: {e}"), error: true }),
+                Err(e) => self.reject_result(id, JobKind::ContentFill, &e),
             }
         }
         for (id, kind, comp, layer, group, message, base) in results {
@@ -885,16 +886,7 @@ impl Session {
             });
             match r {
                 Ok(()) => self.events.push(Event::Toast { message, error: false }),
-                Err(e) => {
-                    // Completion consumers read the job's error, not its toasts. Keep an apply
-                    // rejection on the originating job; Done logs and reports it just like a
-                    // WorkerReply::Failed, without failing another concurrent analysis.
-                    if let Some(job) = self.offloaded.iter_mut().find(|j| j.id == id) {
-                        job.progress.error = Some(e.to_string());
-                    } else {
-                        self.events.push(Event::Toast { message: format!("{}: {e}", kind.label()), error: true });
-                    }
-                }
+                Err(e) => self.reject_result(id, kind, &e),
             }
         }
         let mut done = vec![];
@@ -926,6 +918,17 @@ impl Session {
             }
         }
         changed
+    }
+
+    /// The result of job `id` could not be applied. Completion consumers read the job's error, not
+    /// its toasts. Keep an apply rejection on the originating job; Done logs and reports it just like a
+    /// WorkerReply::Failed, without failing another concurrent analysis.
+    fn reject_result(&mut self, id: u64, kind: JobKind, e: &crate::EngineError) {
+        if let Some(job) = self.offloaded.iter_mut().find(|j| j.id == id) {
+            job.progress.error = Some(e.to_string());
+        } else {
+            self.events.push(Event::Toast { message: format!("{}: {e}", kind.label()), error: true });
+        }
     }
 
     /// Feed a remote render's replies into its [`JobShared`]; a cancelled one is wrapped up here
