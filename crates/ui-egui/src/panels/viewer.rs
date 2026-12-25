@@ -301,7 +301,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     phase_layout(app, ui, rect, &mut v);
     phase_frame(app, &mut v);
     let snap_project = app.session.project.clone();
-    let snap_expr = app.session.expr.clone();
+    let snap_expr = overlay_expressions(app, &ctx);
     let ectx = EvalCtx {
         project: &snap_project,
         comp_id: cid,
@@ -2597,6 +2597,7 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 }
 pub(crate) use crate::widgets::hex_rgb;
 
+mod expressions;
 mod frame;
 mod geometry;
 mod gesture;
@@ -2608,6 +2609,7 @@ mod shapes;
 mod tools;
 mod view;
 
+use expressions::overlay_expressions;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{

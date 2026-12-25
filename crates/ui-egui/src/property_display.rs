@@ -94,13 +94,16 @@ impl std::io::Write for SizeBudget {
     }
 }
 
-fn memoizable(result: &Result<Value, String>) -> bool {
-    match result {
-        Ok(Value::Scalar(_) | Value::Vec2(_) | Value::Vec3(_) | Value::Color(_) | Value::Bool(_) | Value::Enum(_) | Value::Layer(_)) => true,
+pub(crate) fn is_small(value: &Value) -> bool {
+    match value {
+        Value::Scalar(_) | Value::Vec2(_) | Value::Vec3(_) | Value::Color(_) | Value::Bool(_) | Value::Enum(_) | Value::Layer(_) => true,
         // Count through a capped writer rather than allocating a serialized large value.
-        Ok(v) => serde_json::to_writer(SizeBudget(MAX_VALUE_BYTES), v).is_ok(),
-        Err(s) => s.len() <= MAX_VALUE_BYTES,
+        v => serde_json::to_writer(SizeBudget(MAX_VALUE_BYTES), v).is_ok(),
     }
+}
+
+pub(crate) fn memoizable(result: &Result<Value, String>) -> bool {
+    result.as_ref().map_or_else(|e| e.len() <= MAX_VALUE_BYTES, is_small)
 }
 
 struct CachedExpressions {
