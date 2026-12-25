@@ -32,6 +32,7 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, Node, ParamUi, PropGroup};
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 use crate::util::hidden;
 use crate::{Buf, EffectCtx, EffectSpec, Params, p, pct, popup, slider};
@@ -704,24 +705,24 @@ fn paint_px(dst: &mut Px, col: [f32; 3], a: f32, k: f32, mode: BlendMode, channe
 }
 
 /// Where a clone stroke samples: its source buffer.
-fn clone_source(ctx: &EffectCtx, s: &Stroke, own: &Buf) -> Option<Buf> {
+fn clone_source<'a>(ctx: &EffectCtx, s: &Stroke, own: &'a Buf) -> Option<Cow<'a, Buf>> {
     let t = if s.lock_time { s.clone_time } else { ctx.time + s.clone_time_shift };
     let same_time = !s.lock_time && s.clone_time_shift == 0.0;
     match s.clone_source {
         None => {
             if same_time {
-                Some(own.clone())
+                Some(Cow::Borrowed(own))
             } else {
-                ctx.env.host.and_then(|h| h.self_at(t, 0)).or_else(|| Some(own.clone()))
+                ctx.env.host.and_then(|h| h.self_at(t, 0)).map(Cow::Owned).or(Some(Cow::Borrowed(own)))
             }
         }
         Some(id) => {
             let host = ctx.env.host?;
             if same_time {
-                host.layer(id, false).map(|l| l.buf)
+                host.layer(id, false).map(|l| Cow::Owned(l.buf))
             } else {
                 let comp_t = ctx.env.comp_time + (t - ctx.time);
-                host.layer_at(id, comp_t, false).map(|l| l.buf)
+                host.layer_at(id, comp_t, false).map(|l| Cow::Owned(l.buf))
             }
         }
     }

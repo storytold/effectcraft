@@ -1079,6 +1079,7 @@ impl<'a> Renderer<'a> {
             .collect();
         let accel = self.active_accel();
         let mut k = 0;
+        let mut previous_control = false;
         while k < stack.len() {
             let (i, g, spec) = stack[k];
             // A run of GPU effects goes to the accelerator in one go.
@@ -1111,6 +1112,7 @@ impl<'a> Renderer<'a> {
                         let ms = t0.elapsed().as_secs_f64() * 1e3 / run.len() as f64;
                         v.extend(run.iter().map(|(_, _, s)| (format!("{} (gpu)", s.id), ms)));
                     }
+                    previous_control = false;
                     k += run.len();
                     continue;
                 }
@@ -1121,10 +1123,16 @@ impl<'a> Renderer<'a> {
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
             let t0 = web_time::Instant::now();
+            // Built-in expression controls pass pixels through. Keep the first integer
+            // conversion (the input may be off-grid), then reuse it until the run ends.
+            let control = spec.id.starts_with("ec.control.");
+            let quantize = !(control && previous_control);
+            previous_control = control;
             target.cpu(&mut |buf| {
                 let mut buf = effectcraft_effects::apply(spec, &ectx, buf);
-                // 8/16 bpc effects write integer pixels.
-                self.pipe.quantize(&mut buf.img);
+                if quantize {
+                    self.pipe.quantize(&mut buf.img);
+                }
                 buf
             });
             if let Some(v) = timing.as_deref_mut() {
