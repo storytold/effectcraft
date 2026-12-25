@@ -340,6 +340,39 @@ fn toasts(s: &Session) -> Vec<(String, bool)> {
 }
 
 #[test]
+fn remote_stop_respects_late_finishes_and_preserves_unfinished_worker_order() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::{ItemUpdate, lock};
+
+    let (mut s, comps) = three_comps();
+    for _ in 0..2 {
+        s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    }
+    let q = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    let [failed, done, late, active, missing] = [0, 1, 2, 3, 5].map(|i| q[i].id);
+    q[1].status = RenderStatus::Done;
+    // Even a later matching job with a terminal status protects the ID from cancellation.
+    q[4].id = failed;
+    q[4].status = RenderStatus::Failed("disk full".into());
+    q.pop();
+    for n in [1, 10] {
+        let inbox = remote_job(&mut s, [active, done, missing, failed, late, active].repeat(n));
+        inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id: late, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None } });
+        inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: active, unix: 2 } });
+        assert!(s.stop_render());
+        let job = s.render_job.as_ref().unwrap();
+        let stopped: Vec<_> = lock(&job.shared.updates)
+            .iter()
+            .filter_map(|u| match u {
+                ItemUpdate::Finished { id, status: RenderStatus::UserStopped, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, [active, missing, active].repeat(n));
+    }
+}
+
+#[test]
 fn a_worker_failure_belongs_to_the_item_after_the_last_finished_one() {
     use crate::offload::WorkerReply;
     use crate::render_queue::{ItemUpdate, JobState};

@@ -1068,11 +1068,21 @@ impl Session {
                     self.drain_remote_render();
                     let Some(j) = self.render_job.as_ref() else { return true };
                     let Some(r) = j.remote.as_ref() else { return true };
-                    let finished: Vec<u64> =
+                    let pending: Vec<u64> =
                         lock(&j.shared.updates).iter().filter_map(|u| if let ItemUpdate::Finished { id, .. } = u { Some(*id) } else { None }).collect();
+                    // Index the snapshot outside the updates lock for bulk stops. A small
+                    // job can finish near the front of a long queue and needs no index.
+                    let queue = &self.project.render_queue;
+                    let terminal = |item: &RenderQueueItem| matches!(item.status, RenderStatus::Done | RenderStatus::Failed(_));
+                    let finished = (r.ids.len() > 32).then(|| {
+                        let done = queue.iter().filter(|item| terminal(item)).map(|item| item.id);
+                        pending.iter().copied().chain(done).collect::<std::collections::HashSet<_>>()
+                    });
                     for id in &r.ids {
-                        let done = finished.contains(id)
-                            || self.project.render_queue.iter().any(|i| i.id == *id && matches!(i.status, RenderStatus::Done | RenderStatus::Failed(_)));
+                        let done = match &finished {
+                            Some(ids) => ids.contains(id),
+                            None => pending.contains(id) || queue.iter().any(|item| item.id == *id && terminal(item)),
+                        };
                         if !done {
                             lock(&j.shared.updates).push(ItemUpdate::Finished {
                                 id: *id,
