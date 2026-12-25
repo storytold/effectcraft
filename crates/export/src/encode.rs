@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use web_time::Instant;
 
 use crate::pipeline::Stage;
+use crate::reuse::Reuse;
 use crate::{Cx, ExportError, Report, Result, State, batch_size, wants_audio};
 
 fn enc(e: impl std::fmt::Display) -> ExportError {
@@ -204,6 +205,12 @@ fn tag_fields(entry: &mut SampleEntry, fields: FieldRender, top: i32) {
         // Preserve the ProRes container convention. This does not change the codec's scan mode.
         v.field_info = Some(FieldInfo { fields: 2, detail: if upper { 1 } else { 6 } });
     }
+}
+
+// ProRes is intra-only with no delay. Do not retain a packet if the
+// encoder ever starts buffering, splitting or reordering samples.
+fn independent_sample(packets: &[Packet]) -> bool {
+    matches!(packets, [Packet { key: true, cto: 0, .. }])
 }
 
 struct ProRes {
@@ -415,18 +422,31 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     // Each batch encodes while the next one renders.
     let first_end = batch.min(total);
-    let first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
+    let mut first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
     let next_end = (first_end + batch).min(total);
+    let mut reuse = Reuse::<Packet>::new(job, w, h, total);
     let (pending, mut ready) = job
         .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
             for (k, px) in first.iter().enumerate() {
-                pending.extend(job.timed(Stage::Encode, || encode(&mut venc, px, k as u64))?);
+                let packets = job.timed(Stage::Encode, || encode(&mut venc, px, k as u64))?;
+                // This closure is the slot's only user and runs batches sequentially,
+                // whatever pool it lands in; admission already required one render worker.
+                if reuse.is_some() && !independent_sample(&packets) {
+                    reuse = None;
+                }
+                pending.extend(packets);
             }
             Ok(pending)
         })
         .await?;
-    let pending = pending?;
+    let mut pending = pending?;
+    // Keep only the last input until its sample is written. Reject oversized
+    // pairs now so they never extend an input's lifetime through track setup.
+    let seed = reuse.as_ref().and_then(|_| {
+        let Pixels::Rgba(rgba) = first.pop()? else { return None };
+        Reuse::<Packet>::fits(rgba.capacity(), pending.last()?.data.capacity()).then_some(rgba)
+    });
     drop(first);
     st.advance(first_end)?;
 
@@ -502,7 +522,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         audio = Some((a, at));
     }
 
-    let write_video = |mux: &mut Writer, ps: Vec<Packet>| -> Result<()> {
+    let write_video = |mux: &mut Writer, ps: &[Packet]| -> Result<()> {
         for p in ps {
             mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key }).map_err(mux_err)?;
         }
@@ -531,18 +551,42 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         })
     };
     let frame_end_time = |k: u64| -> Tick { if k >= total { span_end } else { job.settings.frame_time(comp, k) } };
-    job.timed(Stage::Write, || write_video(&mut mux, pending))?;
+    job.timed(Stage::Write, || write_video(&mut mux, &pending))?;
+    reuse = match (reuse, seed) {
+        (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
+            let capacity = packet.data.capacity();
+            slot.replacement(rgba, packet, capacity)
+        }),
+        _ => None,
+    };
+    drop(pending);
     audio_until(&mut mux, frame_end_time(first_end), &mut cursor)?;
     let mut i = first_end;
     while i < total {
         let end = (i + batch).min(total);
         let next_end = (end + batch).min(total);
-        let frames = std::mem::take(&mut ready);
+        let mut frames = std::mem::take(&mut ready);
         let (done, next) = job
             .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
-                for (k, px) in frames.iter().enumerate() {
-                    let ps = job.timed(Stage::Encode, || encode(&mut venc, px, i + k as u64))?;
-                    job.timed(Stage::Write, || write_video(&mut mux, ps))?;
+                for (k, px) in frames.iter_mut().enumerate() {
+                    if let (Some(slot), Pixels::Rgba(rgba)) = (&mut reuse, &*px)
+                        && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
+                    {
+                        job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet)))?;
+                        slot.hit();
+                        continue;
+                    }
+                    let mut ps = job.timed(Stage::Encode, || encode(&mut venc, px, i + k as u64))?;
+                    job.timed(Stage::Write, || write_video(&mut mux, &ps))?;
+                    if let Some(slot) = &reuse {
+                        reuse = match (px, ps.as_slice()) {
+                            (Pixels::Rgba(rgba), [packet]) if independent_sample(&ps) => {
+                                let capacity = packet.data.capacity();
+                                ps.pop().and_then(|p| slot.replacement(std::mem::take(rgba), p, capacity))
+                            }
+                            _ => None,
+                        };
+                    }
                 }
                 audio_until(&mut mux, frame_end_time(end), &mut cursor)
             })
@@ -553,7 +597,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         i = end;
     }
     let tail = job.timed(Stage::Encode, || venc.flush())?;
-    job.timed(Stage::Write, || write_video(&mut mux, tail))?;
+    job.timed(Stage::Write, || write_video(&mut mux, &tail))?;
+    drop(tail);
     audio_until(&mut mux, span_end, &mut cursor)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     if let Some((Audio::Aac(e), at)) = audio.as_mut() {

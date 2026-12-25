@@ -303,9 +303,32 @@ pub fn eval_property(project: &Project, comp: ItemId, layer: LayerId, path: &str
     }
 }
 
+// Cache only the pure rewrite checks. Boa already caches parse results (including
+// failures) and must compile again when its thread-local context is replaced.
+fn checked_nesting(text: &str) -> Result<(), String> {
+    thread_local! {
+        static CHECKS: std::cell::RefCell<std::collections::HashMap<String, Result<(), String>>> = std::cell::RefCell::default();
+    }
+    // Bound retained source to 4 MiB per thread and avoid hashing oversized inputs.
+    if text.len() > 16 * 1024 {
+        return rewrite::check_nesting(text);
+    }
+    CHECKS.with_borrow_mut(|checks| {
+        if let Some(result) = checks.get(text) {
+            return result.clone();
+        }
+        let result = rewrite::check_nesting(text);
+        if checks.len() >= 256 {
+            checks.clear();
+        }
+        checks.insert(text.to_owned(), result.clone());
+        result
+    })
+}
+
 /// Syntax-check an expression (after the array-maths rewrite) without evaluating it.
 pub fn check_syntax(text: &str) -> Result<(), String> {
-    rewrite::check_nesting(text)?;
+    checked_nesting(text)?;
     runtime::check(text)
 }
 

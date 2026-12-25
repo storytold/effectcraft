@@ -2534,3 +2534,63 @@ fn app_purge_throws_instead_of_continuing_after_failed_disk_cleanup() {
         assert!(job.result["left"].as_u64().is_some_and(|n| n > 0));
     }
 }
+
+#[test]
+fn script_key_summaries_preserve_comp_times_selection_and_coercion() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Keys", 100, 100, 1, 10, 25);
+        var l = c.layers.addNull(), p = l.transform.rotation;
+        var empty = false;
+        try { p.nearestKeyIndex(0); } catch (e) { empty = e.message.includes("has no keyframes"); }
+        p.setValuesAtTimes([0.25, 0.75], [1, 2]);
+        l.stretch = -100;
+        p.setSelectedAtKey(2, true);
+        var t = [p.keyTime(1), p.keyTime(2)], calls = 0;
+        var mid = { valueOf: function () { calls++; return (t[0] + t[1]) / 2; } };
+        [empty, p.__keys("count"), p.__keys("times"), t, p.selectedKeys,
+         p.nearestKeyIndex(mid), calls, p.nearestKeyIndex(String(t[1])), p.nearestKeyIndex(NaN)]
+        "#,
+    );
+    assert_eq!(o.result[2], o.result[3]);
+    let times = &o.result[3];
+    assert_eq!(o.result, json!([true, 2, times, times, [2], 1, 2, 2, 0]));
+}
+
+#[test]
+fn script_collection_queries_follow_mutations_and_report_bounds() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var p = app.project, items = p.items, f = items.addFolder("F");
+        var c = f.items.addComp("C", 100, 100, 1, 3, 25), layers = c.layers;
+        var before = [items.length, p.numItems, p.item("2") === c, f.item(1) === c, layers.length];
+        var a = layers.addNull(), b = layers.addNull();
+        var order = [c.numLayers, layers[1] === b, c.layer(2) === a, layers[0] === undefined];
+        var errors = [];
+        try { c.layer(1.5); } catch (e) { errors.push(e.message); }
+        b.remove();
+        try { c.layer(2); } catch (e) { errors.push(e.message); }
+        var live = [layers.length, layers[1] === a, layers[2] === undefined];
+        c.remove();
+        var deleted = false;
+        try { layers.length; } catch (e) { deleted = e.message.includes("deleted"); }
+        [before, order, errors, live, deleted, items.length === p.numItems, f.numItems]
+        "#,
+    );
+    assert_eq!(
+        o.result,
+        json!([
+            [2, 2, true, true, 0],
+            [2, true, true, true],
+            ["layer index 1.5 is out of range 1..2", "layer index 2 is out of range 1..1"],
+            [1, true, true],
+            true,
+            true,
+            0
+        ])
+    );
+}

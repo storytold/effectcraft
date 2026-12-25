@@ -260,6 +260,7 @@ impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
+            frame_lookup: None,
             project,
             cycle_checks: None,
             footage,
@@ -549,9 +550,9 @@ impl<'a> Renderer<'a> {
             media_overrides: &collapsed.media_overrides,
             ..*ctx
         };
-        let (l2c, _) = ctx.layer_to_comp(layer);
+        let (l2c, _) = self.layer_to_comp(ctx, layer);
         let outer = Some(self.outer.map_or(l2c, |o| o * l2c));
-        let world = ctx.world_matrix(layer);
+        let world = self.world_matrix(ctx, layer);
         let c3 = Collapse3d {
             world: self.collapse3d.map_or(world, |c| c.world * world),
             cam: three_d::compose::camera_for(self, ctx),
@@ -640,7 +641,7 @@ impl<'a> Renderer<'a> {
         if !continuous {
             return s;
         }
-        let (l2c, _) = ctx.layer_to_comp(layer);
+        let (l2c, _) = self.layer_to_comp(ctx, layer);
         let m = self.outer.map_or(l2c, |o| o * l2c);
         let a = layer.transform().map(|tr| ctx.v3(layer, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
         let p0 = m.apply(vec2(a[0], a[1]));
@@ -935,7 +936,12 @@ impl<'a> Renderer<'a> {
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
-    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
+    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, blank: bool) {
+        let lookup = crate::eval::FrameLookup::new(ctx.comp);
+        Renderer { frame_lookup: Some(&lookup), ..*self }.draw_layers(ctx, canvas, blank);
+    }
+
+    fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
@@ -1045,7 +1051,7 @@ impl<'a> Renderer<'a> {
         }
         let mut mask_shapes = masks::shapes(ctx, layer);
         if ctx.effects_in_comp(layer) {
-            let matrix = ctx.layer_to_comp(layer).0;
+            let matrix = self.layer_to_comp(ctx, layer).0;
             for point in mask_shapes.iter_mut().flat_map(|mask| mask.points.iter_mut()) {
                 let at = matrix.apply(vec2(point[0], point[1]));
                 *point = [at.x, at.y];
@@ -1531,12 +1537,14 @@ impl<'a> Renderer<'a> {
         }
         let fx_margin = effects_margin(ctx, layer)?;
         // (a source that reads whole frames anyway: the whole frame, which the layer cache keeps)
-        if comp_reads_pixels(ctx) || !self.footage.reads_rows(f, ctx.source_time(layer)) {
+        let reads_pixels = || comp_reads_pixels(ctx.comp);
+        let reads_pixels = self.lookup_for(ctx).map_or_else(reads_pixels, |lookup| *lookup.reads_pixels.get_or_init(reads_pixels));
+        if reads_pixels || !self.footage.reads_rows(f, ctx.source_time(layer)) {
             return None;
         }
         // (the transform the compositor places the 2D layer with: a 3D parent's matrix projected
         // to the comp's plane)
-        let inv = ctx.layer_to_comp(layer).0.inverse()?;
+        let inv = self.layer_to_comp(ctx, layer).0.inverse()?;
         let ys: Vec<f64> = [[roi[0], roi[1]], [roi[0] + roi[2], roi[1]], [roi[0], roi[1] + roi[3]], [roi[0] + roi[2], roi[1] + roi[3]]]
             .iter()
             .map(|p| inv.apply(effectcraft_geom::vec2(p[0], p[1])).y)
@@ -1756,7 +1764,7 @@ impl<'a> Renderer<'a> {
         };
         let times = self.effect_source_times_with(ctx, layer, Some(source.as_ref()));
         let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
-        let transforms: Vec<_> = times.iter().map(|time| ctx.at(*time).layer_to_comp(layer).0).collect();
+        let transforms: Vec<_> = times.iter().map(|time| self.layer_to_comp(&ctx.at(*time), layer).0).collect();
         let (size, origin) = ctx.effect_bounds(layer);
         let cover = kurbo::Rect::new(origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]);
         let to = Placement { scale: self.opts.scale, cover: Some(cover), perspective: None };
@@ -2015,14 +2023,14 @@ fn effects_margin(ctx: &EvalCtx, layer: &Layer) -> Option<f64> {
 
 /// Does anything in the comp read layers' pixels where it likes: an enabled effect with a layer
 /// parameter set, or an expression (`sampleImage`).
-fn comp_reads_pixels(ctx: &EvalCtx) -> bool {
+fn comp_reads_pixels(comp: &Comp) -> bool {
     fn group(g: &effectcraft_project::PropGroup, effects: bool) -> bool {
         g.children.iter().any(|c| match c {
             effectcraft_project::Node::Prop(p) => p.has_expression() || (effects && matches!(p.value, effectcraft_keyframe::Value::Layer(Some(_)))),
             effectcraft_project::Node::Group(sub) => group(sub, effects || matches!(sub.kind, effectcraft_project::GroupKind::Effect { .. })),
         })
     }
-    ctx.comp.layers.iter().any(|l| group(&l.props, false))
+    comp.layers.iter().any(|l| group(&l.props, false))
 }
 
 /// Snap cells can be finer than 1/16 unit: preserve every coordinate bit so visible
