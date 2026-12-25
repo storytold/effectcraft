@@ -1986,8 +1986,22 @@ fn layer_dependencies_remain_cacheable_and_invalidate_only_related_edits() {
     let owner_id = p.comp(cid).unwrap().layers[0].id;
     p.comp_mut(cid).unwrap().layers[1].props.prop_mut("effects/#1/blendWithLayer").unwrap().value = Value::Layer(Some(owner_id.0));
     let comp = p.comp(cid).unwrap();
-    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    let mut ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
     assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_none(), "cycles decline caching without recursion");
+
+    // An instance override or key can replace the back edge with a safe self read.
+    let source = &comp.layers[1];
+    let prop = source.props.prop("effects/#1/blendWithLayer").unwrap().uid;
+    let value = Value::Layer(Some(source.id.0));
+    let overrides = [crate::PropertyOverride { layer: source.id, prop, value: value.clone(), keys: vec![], font: false }];
+    ctx.property_overrides = &overrides;
+    assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_some());
+
+    let reference = p.comp_mut(cid).unwrap().layers[1].props.prop_mut("effects/#1/blendWithLayer").unwrap();
+    reference.keys.push(Keyframe::new(Tick::ZERO, value));
+    let comp = p.comp(cid).unwrap();
+    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_some());
 }
 
 #[test]
