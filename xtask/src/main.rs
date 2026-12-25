@@ -402,7 +402,7 @@ fn service_worker(dist: &std::path::Path) -> Result<(), String> {
 /// A tiny static file server for the web build (localhost only). Sends the cross-origin
 /// isolation headers so `crossOriginIsolated` is true, like a production deployment would.
 fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
     println!("serving {} on http://127.0.0.1:{port}/", dir.display());
     for stream in listener.incoming().flatten() {
@@ -412,20 +412,19 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
         // Out of threads: drop this connection rather than panic the server.
         let _ = std::thread::Builder::new().spawn(move || {
             let mut stream = stream;
-            let mut line = String::new();
-            let mut reader = BufReader::new(match stream.try_clone() {
+            let reader = BufReader::new(match stream.try_clone() {
                 Ok(s) => s,
                 Err(_) => return,
             });
-            if reader.read_line(&mut line).is_err() {
-                return;
-            }
-            loop {
-                let mut h = String::new();
-                if reader.read_line(&mut h).map(|n| n == 0).unwrap_or(true) || h.trim().is_empty() {
-                    break;
+            let line = match read_request_head(reader) {
+                Ok(line) => line,
+                Err(Some(status)) => {
+                    let reason = if status == 414 { "URI Too Long" } else { "Request Header Fields Too Large" };
+                    let _ = stream.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+                    return;
                 }
-            }
+                Err(None) => return,
+            };
             let path = line.split_whitespace().nth(1).unwrap_or("/").split(['?', '#']).next().unwrap_or("/").to_string();
             let file = served_file(&dir, &path);
             let (status, body) = match std::fs::read(&file) {
@@ -453,6 +452,35 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// The most bytes of request line plus headers the preview server reads from one connection.
+const MAX_REQUEST_HEAD: u64 = 8 * 1024;
+
+/// Reads the request line and skips the headers, never taking more than `MAX_REQUEST_HEAD` bytes
+/// in total. Returns the request line, `Err(Some(414))` when the request line is too long,
+/// `Err(Some(431))` when the headers are, and `Err(None)` when reading the request line failed.
+/// As before, a header that ends early or fails to read ends the headers.
+fn read_request_head<R: std::io::BufRead>(reader: R) -> Result<String, Option<u16>> {
+    use std::io::BufRead;
+    let mut reader = reader.take(MAX_REQUEST_HEAD);
+    let mut line = Vec::new();
+    if reader.read_until(b'\n', &mut line).is_err() {
+        return Err(None);
+    }
+    if line.last() != Some(&b'\n') && reader.limit() == 0 {
+        return Err(Some(414));
+    }
+    loop {
+        let mut h = String::new();
+        let end = reader.read_line(&mut h).map(|n| n == 0).unwrap_or(true) || h.trim().is_empty();
+        if !h.ends_with('\n') && reader.limit() == 0 {
+            return Err(Some(431));
+        }
+        if end {
+            return Ok(String::from_utf8_lossy(&line).into_owned());
+        }
+    }
 }
 
 /// The file under `dir` a request for `path` serves: only its normal components are kept (no
@@ -1049,6 +1077,21 @@ mod ci_env_tests {
 
 #[cfg(test)]
 mod serve_tests {
+    #[test]
+    fn an_oversized_request_line_or_header_is_refused() {
+        let ok = std::io::Cursor::new(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n".to_vec());
+        assert_eq!(super::read_request_head(ok), Ok("GET /a HTTP/1.1\r\n".to_string()));
+        let long_line = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(20_000));
+        assert_eq!(super::read_request_head(std::io::Cursor::new(long_line.into_bytes())), Err(Some(414)));
+        let split_char = format!("GET /{}€ HTTP/1.1\r\n\r\n", "a".repeat(8186));
+        assert_eq!(super::read_request_head(std::io::Cursor::new(split_char.into_bytes())), Err(Some(414)));
+        let long_header = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(20_000));
+        assert_eq!(super::read_request_head(std::io::Cursor::new(long_header.into_bytes())), Err(Some(431)));
+        let many_headers = format!("GET / HTTP/1.1\r\n{}\r\n", "X: y\r\n".repeat(5_000));
+        assert_eq!(super::read_request_head(std::io::Cursor::new(many_headers.into_bytes())), Err(Some(431)));
+        assert_eq!(super::read_request_head(std::io::Cursor::new(b"GET / HTTP/1.0\r\n".to_vec())), Ok("GET / HTTP/1.0\r\n".to_string()));
+    }
+
     #[test]
     fn served_files_stay_inside_the_served_folder() {
         let dir = std::path::Path::new("/srv/dist");
