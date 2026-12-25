@@ -550,16 +550,20 @@ impl PropGroup {
     /// with `uid`: portable between layers with the same structure (keyframe paste, pick-whip).
     pub fn match_path_of(&self, uid: Uid) -> Option<String> {
         for (i, c) in self.children.iter().enumerate() {
+            let rest = if c.uid() == uid {
+                None
+            } else if let Some(path) = c.as_group().and_then(|g| g.match_path_of(uid)) {
+                Some(path)
+            } else {
+                continue;
+            };
+            // Count siblings only on the target's ancestor chain.
             let n = self.children[..i].iter().filter(|o| o.match_id() == c.match_id()).count() + 1;
             let seg = if n == 1 { c.match_id().to_string() } else { format!("{}#{n}", c.match_id()) };
-            if c.uid() == uid {
-                return Some(seg);
-            }
-            if let Node::Group(g) = c
-                && let Some(p) = g.match_path_of(uid)
-            {
-                return Some(format!("{seg}/{p}"));
-            }
+            return Some(match rest {
+                Some(path) => format!("{seg}/{path}"),
+                None => seg,
+            });
         }
         None
     }

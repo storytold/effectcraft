@@ -838,3 +838,16 @@ fn creation_metadata_stays_out_of_debug_cache_keys() {
     tagged.merge_created_as_add = Some(true);
     assert_eq!(format!("{plain:?}"), format!("{tagged:?}"));
 }
+
+#[test]
+fn match_paths_count_only_matching_siblings_at_each_level() {
+    use crate::{PropGroup, Property};
+
+    let effects = PropGroup::new(1, "effects", "").with(PropGroup::new(2, "ec.blur", "")).with(PropGroup::new(3, "other", "")).with(
+        PropGroup::new(4, "ec.blur", "").with(Property::new(5, "amount", "", Value::Scalar(0.0))).with(Property::new(6, "amount", "", Value::Scalar(1.0))),
+    );
+    assert_eq!(effects.match_path_of(2).as_deref(), Some("ec.blur"));
+    assert_eq!(effects.match_path_of(4).as_deref(), Some("ec.blur#2"));
+    assert_eq!(effects.match_path_of(6).as_deref(), Some("ec.blur#2/amount#2"));
+    assert_eq!(effects.match_path_of(7), None);
+}
