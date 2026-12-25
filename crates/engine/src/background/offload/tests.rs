@@ -341,6 +341,24 @@ fn progress_hook_is_scoped() {
 }
 
 #[test]
+fn worker_proxy_decisions_do_not_leak_across_items_or_queues() {
+    use effectcraft_project::{Footage, Proxy};
+    let mut p = Project::default();
+    for (name, enabled, missing) in [("z", true, false), ("a", false, false), ("b", true, true), ("c", true, false)] {
+        let id = p.add_item(name, Default::default(), None, ItemKind::Footage(Footage { path: "original".into(), ..Default::default() }));
+        let footage = Footage { path: name.into(), missing, ..Default::default() };
+        p.items.get_mut(&id).unwrap().proxy = Some(Box::new(Proxy { footage, enabled }));
+    }
+    let mut modes = vec![ProxyUse::UseNone; 500];
+    assert_eq!(files_with_proxies(&p, &modes), ["original"]);
+    modes.extend([ProxyUse::UseCompOnly, ProxyUse::CurrentSettings]);
+    assert_eq!(files_with_proxies(&p, &modes), ["c", "original", "z"]);
+    modes.push(ProxyUse::UseAll);
+    assert_eq!(files_with_proxies(&p, &modes), ["a", "c", "original", "z"]);
+    assert_eq!(footage_files(&p), ["original"]);
+}
+
+#[test]
 fn worker_proxy_files_follow_queue_settings_and_include_sequence_frames() {
     use effectcraft_project::{Footage, Proxy};
     let mut s = Session::default();

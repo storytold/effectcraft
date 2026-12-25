@@ -326,12 +326,18 @@ pub(crate) fn files_with_proxies(p: &Project, modes: &[ProxyUse]) -> Vec<String>
             v.extend(f.sequence.iter().cloned());
         }
     };
+    // Only these two flags affect proxy selection. Scan on demand so a
+    // short-circuiting first mode stays cheap even for a long queue.
+    let mut decisions = [[None; 2]; 2];
+    let mut uses_proxy = |comp: bool, enabled: bool| {
+        *decisions[usize::from(comp)][usize::from(enabled)].get_or_insert_with(|| modes.iter().any(|mode| mode.uses(comp, enabled)))
+    };
     for item in p.items.values() {
         if let ItemKind::Footage(f) = &item.kind {
             add(f);
         }
         if let Some(proxy) = &item.proxy
-            && modes.iter().any(|mode| mode.uses(matches!(item.kind, ItemKind::Comp(_)), proxy.enabled))
+            && uses_proxy(matches!(item.kind, ItemKind::Comp(_)), proxy.enabled)
         {
             add(&proxy.footage);
         }
