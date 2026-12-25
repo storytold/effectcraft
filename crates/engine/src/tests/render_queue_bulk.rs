@@ -45,6 +45,37 @@ fn comps_are_added_together_and_undone_together() {
     assert!(s.project.render_queue.is_empty(), "one undo removes all three");
 }
 
+#[test]
+fn extra_module_descriptions_match_each_module_as_primary() {
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    s.prefs.export.default_output_folder = "renders".into();
+    let queue = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    let mut resized = queue[0].output.clone();
+    resized.format = OutputFormat::ProRes;
+    resized.resize.enabled = true;
+    resized.output = "[compName]_[width]x[height]".into();
+    let mut empty = resized.clone();
+    empty.output.clear();
+    queue[1].comp = effectcraft_project::ItemId(u64::MAX);
+    for item in queue.iter_mut() {
+        item.extra_outputs = vec![resized.clone(), empty.clone()];
+    }
+    let reply = s.execute("renderQueue.list", json!({})).unwrap();
+    for (i, item) in s.project.render_queue.iter().enumerate() {
+        let expected: Vec<_> = item
+            .extra_outputs
+            .iter()
+            .map(|module| {
+                let mut primary = item.clone();
+                primary.output = module.clone();
+                json!({"summary": module.summary(), "outputPath": s.resolve_output(&primary)})
+            })
+            .collect();
+        assert_eq!(reply["items"][i]["extraOutputs"], Value::Array(expected));
+    }
+}
+
 /// A comp named twice is queued once; an unknown comp or an empty list queues nothing.
 #[test]
 fn bad_comp_lists_queue_nothing() {

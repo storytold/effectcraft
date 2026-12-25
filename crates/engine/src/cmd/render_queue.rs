@@ -589,17 +589,9 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("outputPath".into(), json!(s.resolve_output(it)));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
-        let extra: Vec<Value> = it
-            .extra_outputs
-            .iter()
-            .map(|om| {
-                let mut c = it.clone();
-                c.output = om.clone();
-                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c)})
-            })
-            .collect();
+        let extra: Vec<Value> = it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.resolve_module_output(it, om)})).collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
-        o.insert("extraOutputs".into(), json!(extra));
+        o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
