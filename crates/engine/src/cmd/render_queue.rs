@@ -617,8 +617,9 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("index".into(), json!(index + 1));
         o.insert("compName".into(), json!(name));
         o.insert("statusLabel".into(), json!(it.status.label()));
-        let output_path = s.resolve_output(it);
-        // Version Number: the number the next render writes, and whether it is the automatic one.
+        let output_path = s.current_output(it);
+        // Version Number: the number the next render writes (for an item in the running render,
+        // the one it writes), and whether it is the automatic one.
         let (number, automatic) = match version_of_template(&it.output.output) {
             Version::Automatic => {
                 let stem = output_path.as_deref().and_then(|path| std::path::Path::new(path).file_stem()).and_then(|stem| stem.to_str());
@@ -632,7 +633,7 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("outputPath".into(), json!(output_path));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
-        let extra: Vec<Value> = it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.resolve_module_output(it, om)})).collect();
+        let extra: Vec<Value> = it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.current_module_output(it, om)})).collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
         o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
@@ -871,6 +872,12 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
     if path.is_none() && folder.is_none() && version.is_none() {
         return Err(bad(C, "pass `path` (file path or template), `folder` or `versionNumber`"));
     }
+    // Version Number on a selection passes over its image sequences, which number their own files.
+    // A selection of only sequences is refused.
+    let single_files = ix.iter().any(|i| {
+        let it = &s.project.render_queue[*i];
+        module_p(s, *i, p, C).is_ok_and(|m| !module_ref(it, m).format.is_sequence())
+    });
     let mut modules = Vec::with_capacity(ix.len());
     for i in &ix {
         let m = module_p(s, *i, p, C)?;
@@ -886,7 +893,11 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // After the path: a picked `Comp_r3.mp4` with `versionNumber: true` keeps one ending.
         // An image sequence numbers its own files and keeps none.
-        let version = if keep { (automatic && !om.format.is_sequence()).then_some(Version::Automatic) } else { version };
+        let version = match version {
+            _ if keep => (automatic && !om.format.is_sequence()).then_some(Version::Automatic),
+            Some(v) if v != Version::Off && om.format.is_sequence() && single_files => None,
+            v => v,
+        };
         if let Some(version) = version {
             apply_version(&mut om, version, C)?;
         }
@@ -1396,7 +1407,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output To...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n, path?: file path or template like [compName].[fileExtension], folder?: folder (each output keeps its file name), versionNumber?: true|false|1-9999 (version ending on the file name, as in Name_r2; true: each render takes the next free number; \"keep\" with path: each item on the automatic number stays on it)}",
+            "{item?|index?|items?: [id, …], module?: n, path?: file path or template like [compName].[fileExtension], folder?: folder (each output keeps its file name), versionNumber?: true|false|1-9999 (version ending on the file name, as in Name_r2; true: each render takes the next free number; \"keep\" with path: each item on the automatic number stays on it; image sequences among several items are passed over)}",
             has_items,
             set_output
         ),

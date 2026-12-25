@@ -674,7 +674,9 @@ fn a_file_that_must_be_new_is_not_replaced() {
             path.contains("overflow")
         }
     }
-    for overflow in [false, true] {
+    // (a strict job, as an automation render without missing footage, has its own way to open
+    // and to replace files)
+    for (overflow, strict) in [(false, false), (true, false), (false, true), (true, true)] {
         let output_dir = if overflow { dir.join("overflow") } else { dir.clone() };
         std::fs::create_dir_all(&output_dir).unwrap();
         std::fs::write(output_dir.join("clip_r1.mp4"), b"another render").unwrap();
@@ -692,14 +694,20 @@ fn a_file_that_must_be_new_is_not_replaced() {
             path: path.to_str().unwrap(),
             sink: None,
             nested_switches: true,
-            options: JobOptions { storage: Some(&Overflow), overflow: vec![output_dir.to_string_lossy().into_owned()], new_file, ..Default::default() },
+            options: JobOptions {
+                storage: Some(&Overflow),
+                overflow: vec![output_dir.to_string_lossy().into_owned()],
+                new_file,
+                strict_footage: strict,
+                ..Default::default()
+            },
         };
         let result = export(&job(true), &mut |_| true);
-        assert!(result.is_err(), "overflow {overflow}: {result:?}");
-        assert_eq!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}");
+        assert!(result.is_err(), "overflow {overflow}, strict {strict}: {result:?}");
+        assert_eq!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}, strict {strict}");
         // an ordinary job still replaces it
         export(&job(false), &mut |_| true).unwrap();
-        assert_ne!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}");
+        assert_ne!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}, strict {strict}");
     }
 }
 

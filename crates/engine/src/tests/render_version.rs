@@ -498,3 +498,110 @@ fn a_template_for_several_items_keeps_each_ones_version_number() {
     // `keep` alone changes nothing to keep
     f.s.execute("renderQueue.setOutput", json!({"item": plain, "versionNumber": "keep"})).unwrap_err();
 }
+
+/// Writes each file it is given, then waits at its `hold`th call until the test lets it go, so
+/// the test can look at the queue while a render is running.
+struct Holding {
+    hold: usize,
+    paths: std::sync::Mutex<Vec<String>>,
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl crate::Exporter for Holding {
+    fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+        effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+        std::fs::write(job.path, b"rendering").map_err(|e| e.to_string())?;
+        let calls = {
+            let mut paths = self.paths.lock().unwrap();
+            paths.push(job.path.to_string());
+            paths.len()
+        };
+        if calls == self.hold {
+            self.reached.send(()).map_err(|e| e.to_string())?;
+            self.release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60)).map_err(|e| e.to_string())?;
+        }
+        Ok(crate::ExportResult { path: job.path.to_string(), ..Default::default() })
+    }
+}
+
+/// While a render runs, its items name the files that render writes, for every output module,
+/// although those files are already in the folder. An item of the same run that has ended names
+/// the file its next render writes.
+#[test]
+fn an_item_that_renders_names_the_files_it_writes() {
+    let mut f = Fixture::new("version-running");
+    f.comp("A");
+    f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap();
+    f.comp("B");
+    let b = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC, "log": "plusSettings"})).unwrap()["item"].clone();
+    f.s.execute("render.addOutputModule", json!({"item": b})).unwrap();
+    let (reached, at_hold) = std::sync::mpsc::channel();
+    let (let_go, release) = std::sync::mpsc::channel();
+    // A, then both modules of B
+    let exporter = std::sync::Arc::new(Holding { hold: 3, paths: Default::default(), reached, release: release.into() });
+    f.s.exporter = Some(exporter.clone());
+    f.s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    at_hold.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    f.s.poll_render();
+    let list = f.s.execute("renderQueue.list", json!({})).unwrap();
+    let written = exporter.paths.lock().unwrap().clone();
+    let_go.send(()).unwrap();
+
+    let running = &list["items"][1];
+    assert_eq!(running["outputPath"].as_str(), Some(written[1].as_str()), "{list}");
+    assert_eq!(running["extraOutputs"][0]["outputPath"].as_str(), Some(written[2].as_str()), "{list}");
+    assert_eq!(running["versionNumber"], json!(version(&json!(written[1]))), "{list}");
+    let log = effectcraft_project::render_queue::log_path(&written[1]);
+    assert_eq!(running["logPath"].as_str(), Some(log.as_str()), "{list}");
+    assert!(version(&list["items"][0]["outputPath"]) > version(&json!(written[0])), "the ended item names its next file: {list}");
+
+    for _ in 0..6000 {
+        f.s.poll_render();
+        if f.s.render_job.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let after = f.s.execute("renderQueue.list", json!({})).unwrap();
+    assert!(version(&after["items"][1]["outputPath"]) > version(&json!(written[1])), "{after}");
+}
+
+/// A composition added again after it has rendered continues the numbering: the finished item
+/// does not hold its next number, so the new one does not start a second series (`Comp_1_r1`).
+#[test]
+fn a_composition_added_again_after_rendering_takes_the_next_number() {
+    let mut f = Fixture::new("version-add-again");
+    f.comp("Comp");
+    let first = f.s.execute("renderQueue.add", json!({"versionNumber": true})).unwrap();
+    let written = render(&mut f).unwrap()["items"][0]["last_output"].clone();
+    let second = f.s.execute("renderQueue.add", json!({"versionNumber": true})).unwrap();
+    assert_eq!(template(&second), template(&first), "{second}");
+    let next = render(&mut f).unwrap()["items"][0]["last_output"].clone();
+    assert!(version(&next) > version(&written), "{written} then {next}");
+}
+
+/// Version Number for several selected items passes over the image sequences among them; a
+/// selection of only sequences is refused.
+#[test]
+fn version_number_for_a_selection_passes_over_image_sequences() {
+    let mut f = Fixture::new("version-selection");
+    f.comp("A");
+    let movie = f.s.execute("renderQueue.add", json!({})).unwrap()["item"].clone();
+    f.comp("B");
+    let sequence = f.s.execute("renderQueue.add", json!({"format": "png"})).unwrap()["item"].clone();
+    let unchanged = f.s.project.render_queue[1].output.output.clone();
+    for on in [json!(true), json!(4), json!(false)] {
+        f.s.execute("renderQueue.setOutput", json!({"items": [movie, sequence], "versionNumber": on})).unwrap();
+        let queue = &f.s.project.render_queue;
+        assert_eq!(queue[1].output.output, unchanged, "{on}");
+        let list = f.s.execute("renderQueue.list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["versionNumber"].is_null(), on == json!(false), "{on}: {list}");
+    }
+    let queue = f.s.project.render_queue.clone();
+    let error = f.s.execute("renderQueue.setOutput", json!({"items": [sequence], "versionNumber": true})).unwrap_err().to_string();
+    assert!(error.contains(NO_SEQUENCES), "{error}");
+    assert_eq!(f.s.project.render_queue, queue);
+}

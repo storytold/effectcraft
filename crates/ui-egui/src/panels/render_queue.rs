@@ -543,7 +543,7 @@ fn chosen_output(it: &RenderQueueItem, path: &str) -> Value {
 /// second (while the project and the name template stay as they are) instead of asked on every
 /// frame. Panel state only: a render always asks the engine again.
 fn shown_output(app: &EffectcraftApp, ui: &egui::Ui, it: &RenderQueueItem) -> String {
-    let resolve = || app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into());
+    let resolve = || app.session.current_output(it).unwrap_or_else(|| "Not yet specified".into());
     if !it.output.output.contains(VERSION_TOKEN) {
         return resolve();
     }

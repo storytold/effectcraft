@@ -209,7 +209,7 @@ Commands (CLI, MCP, control channel):
   ends in `_r[versionNumber]`, so each render writes the next free version (`Comp 1_r1.mp4`,
   `Comp 1_r2.mp4`) and never lands on a file that is there. Not for image sequences, and not
   for a name a command gives. `renderQueue.setOutput {versionNumber: true|false|n}` switches it
-  for one item
+  for one item, or for several with `items` (image sequences among them are passed over)
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk

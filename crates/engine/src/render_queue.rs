@@ -260,6 +260,9 @@ pub struct JobShared {
     /// Each item's latest terminal status for this run, in finishing order. Polls drain
     /// `updates` before the job ends, so the completion message reads these instead.
     outcomes: Mutex<Vec<(u64, RenderStatus)>>,
+    /// The files this run writes for outputs on the automatic Version Number: item, output
+    /// module and path, as chosen when the run started.
+    held: Mutex<Vec<(u64, OutputModule, String)>>,
 }
 
 #[derive(Default)]
@@ -273,6 +276,20 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl JobShared {
+    /// Keep the paths of the run's outputs that are on the automatic Version Number.
+    fn hold_versions(&self, items: &[Vec<(RenderQueueItem, String)>]) {
+        let versioned = items.iter().flatten().filter(|(item, _)| item.output.output.contains(VERSION_TOKEN));
+        *lock(&self.held) = versioned.map(|(item, path)| (item.id, item.output.clone(), path.clone())).collect();
+    }
+
+    /// The file this run writes for `module` of item `id`, until the item has ended.
+    fn held_output(&self, id: u64, module: &OutputModule) -> Option<String> {
+        if self.ended(id) {
+            return None;
+        }
+        lock(&self.held).iter().find(|(item, om, _)| *item == id && om == module).map(|(_, _, path)| path.clone())
+    }
+
     /// Retain the requesting command's items before the UI can edit or replace the queue.
     pub fn retain_reply_items(&self, items: Vec<Value>) {
         *lock(&self.reply) = Some(RenderReply { items, finished: false });
@@ -783,6 +800,19 @@ impl Session {
         self.in_output_folder(&p)
     }
 
+    /// The file an item's Output To stands for now. An item of the running render on the automatic
+    /// Version Number names the file that render writes (counting the folder again would name the
+    /// next one); otherwise [`Session::resolve_output`].
+    pub fn current_output(&self, item: &RenderQueueItem) -> Option<String> {
+        self.current_module_output(item, &item.output)
+    }
+
+    /// [`Session::current_output`] for one of the item's output modules.
+    pub(crate) fn current_module_output(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
+        let held = self.render_job.as_ref().and_then(|job| job.shared.held_output(item.id, module));
+        held.or_else(|| self.resolve_module_output(item, module))
+    }
+
     /// The file the next render of an item with the Version Number token writes: the token is
     /// one more than the highest version of the name in the output folder
     /// ([`output_version::next_number`]), then stepped up until no file has the name, so the
@@ -1228,10 +1258,11 @@ impl Session {
                 id,
                 project: self.project.to_json_compact(),
                 files: crate::offload::files_with_proxies(&self.project, &modes),
-                job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
+                job: crate::offload::WorkerJob::Render { items: items.clone(), strict_footage: !allow_missing },
             };
             off.start(req, inbox.clone())?;
             let shared = Arc::new(JobShared::default());
+            shared.hold_versions(&items);
             lock(&shared.state).items_total = ids.len();
             self.render_job = Some(RenderJob { shared, thread: None, remote: Some(crate::offload::RemoteRender { id, inbox, ids: ids.clone() }) });
             self.poll_render();
@@ -1251,6 +1282,7 @@ impl Session {
             cache_budget: self.export_cache_budget(),
         };
         let shared = Arc::new(JobShared::default());
+        shared.hold_versions(&work.items);
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));
             self.render_job = Some(RenderJob { shared, thread: None, remote: None });

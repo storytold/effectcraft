@@ -36,7 +36,8 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use effectcraft_project::render_queue::{RenderQueueItem, log_path, numbered_template, sequence_frame, sequence_parts, sequence_path};
+use effectcraft_project::output_version::VERSION_TOKEN;
+use effectcraft_project::render_queue::{RenderQueueItem, RenderStatus, log_path, numbered_template, sequence_frame, sequence_parts, sequence_path};
 use effectcraft_project::{Footage, ItemKind};
 use serde_json::{Value, json};
 
@@ -1147,11 +1148,15 @@ impl Session {
     }
 
     /// What the items of the queue write (by name: a new item is not compared with what is on
-    /// disk).
+    /// disk). A rendered output on the
+    /// automatic Version Number holds no name: its next render takes a new number.
     fn queue_writes(&self) -> Result<Writes, String> {
         let mut writes = Writes::default();
         for outputs in self.project.render_queue.iter().filter_map(|it| self.outputs_of(it, None).ok()) {
             for (m, path) in &outputs {
+                if m.status == RenderStatus::Done && !m.render && m.output.output.contains(VERSION_TOKEN) {
+                    continue;
+                }
                 for path in self.write_paths(m, path)? {
                     writes.push(self.write_of(m, &path))?;
                 }
