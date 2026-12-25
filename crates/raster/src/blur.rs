@@ -448,27 +448,43 @@ pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
     out
 }
 
-/// Samples [`radial_blur`] averages per pixel at every amount, so the work per pixel stays the
-/// same up to Radial Blur's largest Amount (1000). The GPU path takes the same count.
-pub const RADIAL_BLUR_SAMPLES: usize = 32;
+/// The most samples [`radial_blur`] averages per pixel. Sums scale each sample down by it, so that
+/// very bright pixels don't overflow; a power of two, so that the scaling is exact.
+pub const RADIAL_BLUR_MAX_SAMPLES: usize = 256;
 
-/// Where sample `i` of [`RADIAL_BLUR_SAMPLES`] lies in the blur's spread, from −0.5 to 0.5.
-fn radial_blur_t(i: usize) -> f64 {
-    i as f64 / (RADIAL_BLUR_SAMPLES - 1) as f64 - 0.5
+/// How many samples [`radial_blur`] averages per pixel of a `w` × `h` image. The samples of the
+/// longest streak, the one through the corner farthest from `center`, lie at most two pixels apart
+/// (#3825). From 256 samples on they lie farther apart instead, which bounds the work: there one
+/// sample is at most one 8-bit level of the result. The GPU path takes the same count.
+pub fn radial_blur_samples(w: u32, h: u32, center: (f64, f64), amount: f64, zoom: bool) -> usize {
+    let far = |c: f64, side: u32| c.abs().max((side as f64 - c).abs());
+    let reach = far(center.0, w).hypot(far(center.1, h));
+    let spread = match (zoom, amount.abs()) {
+        (false, degrees) => degrees.to_radians(),
+        (true, a) if a <= 2.0 => a,
+        (true, a) => 1.0 + a / 2.0,
+    };
+    // A saturating cast, so any centre gives a count in range.
+    ((reach * spread / 2.0).ceil() as usize).saturating_add(1).clamp(32, RADIAL_BLUR_MAX_SAMPLES)
 }
 
-/// Spin sample `i`'s rotation in degrees for a spin of `amount` degrees.
-pub fn radial_blur_spin_degrees(i: usize, amount: f64) -> f64 {
-    radial_blur_t(i) * amount
+/// Where sample `i` of `n` lies in the blur's spread, from −0.5 to 0.5.
+fn radial_blur_t(i: usize, n: usize) -> f64 {
+    i as f64 / (n - 1) as f64 - 0.5
 }
 
-/// Zoom sample `i`'s scale about the centre for a zoom of `amount` (a fraction of the distance
+/// The rotation in degrees of sample `i` of `n` for a spin of `amount` degrees.
+pub fn radial_blur_spin_degrees(i: usize, n: usize, amount: f64) -> f64 {
+    radial_blur_t(i, n) * amount
+}
+
+/// The scale about the centre of sample `i` of `n` for a zoom of `amount` (a fraction of the distance
 /// to the centre): evenly over `1 ± amount / 2`. Past a spread of 2 (Radial Blur's Amount 200)
 /// that would reach below 0 and sample the point mirrored through the centre, so the samples
 /// spread evenly from the centre (0) to `1 + |amount| / 2` instead (#3467). That wider shape is
 /// EffectCraft's; After Effects has not been measured past Amount 200.
-pub fn radial_blur_zoom_scale(i: usize, amount: f64) -> f64 {
-    let t = radial_blur_t(i);
+pub fn radial_blur_zoom_scale(i: usize, n: usize, amount: f64) -> f64 {
+    let t = radial_blur_t(i, n);
     if amount.abs() <= 2.0 {
         return 1.0 + t * amount;
     }
@@ -480,7 +496,7 @@ pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> 
     if amount.abs() < 1e-6 {
         return img.clone();
     }
-    let n = RADIAL_BLUR_SAMPLES;
+    let n = radial_blur_samples(img.width, img.height, center, amount, zoom);
     let mut out = Image::new(img.width, img.height);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -488,20 +504,20 @@ pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> 
             let mut acc = [0.0f32; 4];
             for i in 0..n {
                 let (sx, sy) = if zoom {
-                    let k = radial_blur_zoom_scale(i, amount);
+                    let k = radial_blur_zoom_scale(i, n, amount);
                     (center.0 + vx * k, center.1 + vy * k)
                 } else {
-                    let (s, c) = radial_blur_spin_degrees(i, amount).to_radians().sin_cos();
+                    let (s, c) = radial_blur_spin_degrees(i, n, amount).to_radians().sin_cos();
                     (center.0 + vx * c - vy * s, center.1 + vx * s + vy * c)
                 };
                 // Samples outside the image repeat its edge: After Effects' Radial Blur keeps a
                 // layer's edges (cases 713, 829) instead of fading them toward transparency.
                 let p = img.sample_bilinear(sx.clamp(0.5, (img.width as f64 - 0.5).max(0.5)), sy.clamp(0.5, (img.height as f64 - 0.5).max(0.5)));
                 for ch in 0..4 {
-                    acc[ch] += p[ch];
+                    acc[ch] += p[ch] / RADIAL_BLUR_MAX_SAMPLES as f32;
                 }
             }
-            *px = acc.map(|v| v / n as f32);
+            *px = acc.map(|v| v / (n as f32 / RADIAL_BLUR_MAX_SAMPLES as f32));
         }
     });
     out
@@ -515,19 +531,39 @@ mod tests {
     /// from the centre (scale 0) out to `1 + spread / 2`, evenly and never below 0.
     #[test]
     fn radial_blur_zoom_scales_never_cross_the_centre() {
-        let n = RADIAL_BLUR_SAMPLES;
+        let n = 32;
         for amount in [0.2, 1.0, 2.0, -1.5] {
             for i in 0..n {
                 let t = i as f64 / (n - 1) as f64 - 0.5;
-                assert_eq!(radial_blur_zoom_scale(i, amount), 1.0 + t * amount, "amount {amount} sample {i}");
+                assert_eq!(radial_blur_zoom_scale(i, n, amount), 1.0 + t * amount, "amount {amount} sample {i}");
             }
         }
         for amount in [2.5, 10.0, -10.0] {
-            let k: Vec<f64> = (0..n).map(|i| radial_blur_zoom_scale(i, amount)).collect();
+            let k: Vec<f64> = (0..n).map(|i| radial_blur_zoom_scale(i, n, amount)).collect();
             assert_eq!(k[0], 0.0, "amount {amount}");
             assert!((k[n - 1] - (1.0 + amount.abs() / 2.0)).abs() < 1e-12, "amount {amount}: {k:?}");
             let step = k[n - 1] / (n - 1) as f64;
             assert!(k.windows(2).all(|w| (w[1] - w[0] - step).abs() < 1e-12), "amount {amount}: {k:?}");
+        }
+    }
+
+    /// A dot's streak is one piece at a large Amount, not a row of copies of the dot (#3825).
+    #[test]
+    fn radial_blur_streaks_have_no_gaps() {
+        let (side, radius) = (400u32, 150.0);
+        let center = (200.0, 200.0);
+        let mut img = Image::filled(side, side, [0.0, 0.0, 0.0, 1.0]);
+        for (x, y) in (0..16).map(|i| (348 + i % 4, 198 + i / 4)) {
+            img.set(x, y, [1.0; 4]);
+        }
+        // Spin 100 smears it along a circle, Zoom 100 along the line from the centre.
+        let on_circle = |i: i32| ((i as f64).to_radians().cos() * radius, (i as f64).to_radians().sin() * radius);
+        let on_line = |i: i32| (radius + i as f64, 0.0);
+        for (zoom, amount, at) in [(false, 100.0, &on_circle as &dyn Fn(i32) -> (f64, f64)), (true, 1.0, &on_line)] {
+            let out = radial_blur(&img, center, amount, zoom);
+            let streak: Vec<f32> = (-30..=30).map(at).map(|(x, y)| out.sample_bilinear(center.0 + x, center.1 + y)[0]).collect();
+            let (lo, hi) = streak.iter().fold((f32::MAX, 0.0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+            assert!(lo > hi / 2.0, "zoom {zoom}: {lo} to {hi} along the streak");
         }
     }
 
