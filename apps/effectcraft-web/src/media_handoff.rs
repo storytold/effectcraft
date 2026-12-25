@@ -459,7 +459,7 @@ impl Accepted {
             };
             return (sent != Some(entry.version)).then(|| (entry.bytes.clone(), entry.version));
         }
-        store.file_versioned(path).filter(|(_, version)| sent != Some(*version))
+        store.canonical_file_if_changed(key, sent)
     }
 }
 
@@ -706,6 +706,13 @@ mod tests {
         assert_eq!(dispatch(&mut sent, &picture), [1, 1]);
         sent.clear();
         assert_eq!(dispatch(&mut sent, &picture), [1, 1, 4]);
+        // The fallback table can lose and regain a file while the worker
+        // keeps its previous tag. A same-size reimport still needs sending.
+        s.remove_file("b");
+        assert!(dispatch(&mut sent, &picture).is_empty());
+        s.put_file("b", Arc::from([5]), true);
+        assert_eq!(dispatch(&mut sent, &picture), [5]);
+        assert!(dispatch(&mut sent, &picture).is_empty());
     }
 
     /// A frame job rendered from an older project snapshot is sent the revision its own

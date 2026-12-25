@@ -737,7 +737,12 @@ impl Store {
 
     /// The file under `path` with its [`Entry::version`].
     pub fn file_versioned(&self, path: &str) -> Option<(Arc<[u8]>, u64)> {
-        self.lock().get(&file_key(path)).map(|e| (e.data.clone(), e.version))
+        self.canonical_file_if_changed(&canonical_path(path), None)
+    }
+
+    /// Check the version and take the matching bytes under the same lock.
+    pub(crate) fn canonical_file_if_changed(&self, path: &str, sent: Option<u64>) -> Option<(Arc<[u8]>, u64)> {
+        self.lock().get(&format!("{FILES}{path}")).filter(|e| sent != Some(e.version)).map(|e| (e.data.clone(), e.version))
     }
 
     /// Use the table's write version in place of a filesystem modification time.
