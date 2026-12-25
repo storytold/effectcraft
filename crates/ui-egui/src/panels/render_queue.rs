@@ -333,6 +333,11 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
     ] {
         v.push((mark(it.post_render == a, &tr_args("Post-Render Action: {}", &[&(a.label())])), json!({"postRenderAction": k})));
     }
+    audio_menu(o, &mut v);
+    v
+}
+
+fn audio_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &mut Vec<(String, Value)>) {
     if o.format.supports_audio() {
         v.push(("-".into(), Value::Null));
         for (a, l) in [(AudioOutput::Auto, "auto"), (AudioOutput::On, "on"), (AudioOutput::Off, "off")] {
@@ -363,7 +368,6 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             }
         }
     }
-    v
 }
 
 /// OpenEXR options: compression (marked where lossy at the module's bit depth) and bit depth.
