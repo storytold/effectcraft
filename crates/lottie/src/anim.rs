@@ -93,7 +93,7 @@ pub(crate) fn export_prop(ex: &mut Ex, p: &Property, conv: &dyn Fn(&Value) -> Js
     Animated::keyed(&export_keys(ex, keys, is_spatial(p), p.hold_only, conv), expression)
 }
 
-fn export_keys(ex: &Ex, keys: &[Keyframe], spatial: bool, hold_only: bool, conv: &dyn Fn(&Value) -> Json) -> Vec<KeyOut> {
+fn export_keys(ex: &mut Ex, keys: &[Keyframe], spatial: bool, hold_only: bool, conv: &dyn Fn(&Value) -> Json) -> Vec<KeyOut> {
     let mut out = Vec::with_capacity(keys.len());
     for (i, k) in keys.iter().enumerate() {
         let mut o = KeyOut { t: ex.tb.frame(k.time), s: conv(&k.value), hold: false, ease: vec![], spatial: None };
@@ -101,6 +101,14 @@ fn export_keys(ex: &Ex, keys: &[Keyframe], spatial: bool, hold_only: bool, conv:
         if k.out_interp == Interp::Hold || hold_only || (!last && !k.value.interpolates()) {
             o.hold = true;
         } else if !last {
+            if spatial
+                && keys.get(i + 1).is_some_and(|b| {
+                    let (eo, ei) = kf::spatial_eases(keys, i, secs(b.time) - secs(k.time), kf::spatial_segment_length(keys, i));
+                    eo.influence.max(ei.influence) > 1.0 + 1e-6
+                })
+            {
+                ex.warn("A strong ease across roving keyframes is exported approximately");
+            }
             o.ease = segment_ease(keys, i, spatial);
             if spatial {
                 let (_, to) = kf::spatial_tangents(keys, i);
@@ -126,7 +134,8 @@ fn segment_ease(keys: &[Keyframe], i: usize, spatial: bool) -> Vec<Tangents> {
         .map(|d| {
             let (dv, eo, ei) = if spatial {
                 let len = kf::spatial_segment_length(keys, i);
-                (len, kf::side_ease(keys, i, 0, true, true), kf::side_ease(keys, i + 1, 0, true, false))
+                let (eo, ei) = kf::spatial_eases(keys, i, dur, len);
+                (len, Some(eo), Some(ei))
             } else if numeric {
                 (cb[d] - ca[d], kf::side_ease(keys, i, d, false, true), kf::side_ease(keys, i + 1, d, false, false))
             } else {

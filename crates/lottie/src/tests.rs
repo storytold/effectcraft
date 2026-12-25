@@ -248,6 +248,38 @@ fn spatial_tangents_and_separated_dimensions() {
     compare_renders(&p, cid, &q, nc, 2.0 / 255.0);
 }
 
+/// #1935: a run of roving keys under one ease moves the same after export (Lottie has no roving keys,
+/// so every segment gets its own part of the ease).
+#[test]
+fn an_eased_run_of_roving_keys_moves_the_same_after_export() {
+    let (mut p, cid) = setup();
+    let mut l = solid_layer(&mut p, cid, [1.0, 0.0, 0.0], 20, 20);
+    let mut keys: Vec<Keyframe> = [[10.0, 10.0, 0.0], [40.0, 60.0, 0.0], [150.0, 30.0, 0.0], [180.0, 100.0, 0.0]]
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Keyframe::new(s(i as f64 * 0.6), Value::Vec3(*v)).eased())
+        .collect();
+    // (Not the default influence: thirds cut into thirds, which hides a missing cut.)
+    keys[0].out_ease = vec![Ease { speed: 0.0, influence: 0.8 }];
+    keys[3].in_ease = vec![Ease { speed: 0.0, influence: 0.6 }];
+    keys[1].roving = true;
+    keys[2].roving = true;
+    effectcraft_keyframe::retime_roving(&mut keys, true);
+    l.props.sub_mut("transform").unwrap().get_mut("position").unwrap().keys = keys;
+    let id = push(&mut p, cid, l);
+    let warned = |p: &Project| export_comp(p, cid, &ExportOptions::default(), &no_read).unwrap().warnings.iter().any(|w| w.contains("roving"));
+    let (q, qid, _, _) = roundtrip(&p, cid, &ExportOptions::default());
+    assert!(compare_comps(&p, cid, &q, qid) > 0);
+    assert!(!warned(&p));
+    // A piece that would need an influence over 100 % can't be written exactly: that is reported.
+    let l = p.comp_mut(cid).unwrap().layer_mut(id).unwrap();
+    let keys = &mut l.props.prop_mut("transform/position").unwrap().keys;
+    keys.remove(1);
+    (keys[0].out_ease, keys[2].in_ease) = (vec![Ease { speed: 0.0, influence: 0.95 }], vec![Ease { speed: 0.0, influence: 0.95 }]);
+    effectcraft_keyframe::retime_roving(keys, true);
+    assert!(warned(&p));
+}
+
 // ---------------------------------------------------------------- shapes
 
 #[test]

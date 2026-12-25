@@ -283,6 +283,88 @@ fn spatial_bezier_gives_a_straight_path_handles() {
     }
 }
 
+/// #1935: a new ease on a fixed key (a Graph Editor handle drag) re-times the roving keys it carries.
+#[test]
+fn a_new_ease_on_a_fixed_key_moves_its_roving_keys() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/position", &[(0.0, json!([0, 0])), (0.3, json!([300, 0])), (2.0, json!([400, 0]))]);
+    select_prop_keys(&mut s, l, "transform/position");
+    s.execute("keys.easyEase", json!({})).unwrap();
+    let uid = prop(&s, l, "transform/position").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.3}]})).unwrap();
+    s.execute("keys.interpolation", json!({"roving": true})).unwrap();
+    let before = prop(&s, l, "transform/position").keys[1].time;
+    s.execute("keys.setEase", json!({"layer": l, "path": "transform/position", "time": 0.0, "side": "out", "influence": 80})).unwrap();
+    let after = prop(&s, l, "transform/position").keys[1].time;
+    assert!(after > before, "a slower start reaches the roving key later: {before:?} -> {after:?}");
+    assert_eq!(s.state.selected_keys[0].time, after, "the selection follows the roving key");
+    // The selection kept for a comp that is not open follows too.
+    let comp = s.active_comp_id().unwrap();
+    s.execute("comp.new", json!({"name": "Other"})).unwrap();
+    s.execute("keys.setEase", json!({"comp": comp.0, "layer": l, "path": "transform/position", "time": 0.0, "side": "out", "influence": 20})).unwrap();
+    assert!(s.state.comp_selections[&comp].keys[0].time < after);
+    assert!(s.undo());
+    // Undo before reopening the composition must not leave a selection at a missing time.
+    assert_eq!(s.state.comp_selections[&comp].keys[0].time, after);
+    assert!(s.redo());
+    s.execute("comp.open", json!({"comp": comp.0})).unwrap();
+    let back = prop(&s, l, "transform/position").keys[1].time;
+    assert!(back < after);
+    assert_eq!(s.state.selected_keys[0].time, back);
+}
+
+/// A previous project can have roving keys at stored times that do not yet follow the new ease.
+/// Editing the start of one run must not re-time the rest of the property.
+#[test]
+fn an_ease_edit_leaves_separate_roving_runs_alone() {
+    let (mut s, l) = setup();
+    let path = "transform/position";
+    animate(&mut s, l, path, &[(0.0, json!([0, 0])), (0.3, json!([150, 0])), (2.0, json!([200, 0])), (2.3, json!([350, 0])), (4.0, json!([400, 0]))]);
+    let comp = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(l)).unwrap();
+    let keys = &mut layer.props.prop_mut(path).unwrap().keys;
+    keys[1].roving = true;
+    keys[3].roving = true;
+    let before = [keys[1].time, keys[3].time];
+    s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 0.0, "side": "out", "speed": 0, "influence": 80})).unwrap();
+    let keys = prop(&s, l, path).keys;
+    assert_ne!(keys[1].time, before[0]);
+    assert_eq!(keys[3].time, before[1]);
+}
+
+#[test]
+fn editing_a_muted_endpoint_does_not_move_the_last_active_key() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/position", &[(0.0, json!([0, 0])), (0.3, json!([300, 0])), (2.0, json!([400, 0]))]);
+    select_prop_keys(&mut s, l, "transform/position");
+    s.execute("keys.easyEase", json!({})).unwrap();
+    let uid = prop(&s, l, "transform/position").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.3}]})).unwrap();
+    s.execute("keys.interpolation", json!({"roving": true})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(l)).unwrap();
+    let keys = &mut layer.props.find_mut(uid).unwrap().keys;
+    keys[2].muted = true;
+    let before = keys[1].time;
+    s.execute("keys.setEase", json!({"layer": l, "path": "transform/position", "time": 2.0, "side": "in", "influence": 80})).unwrap();
+    assert_eq!(prop(&s, l, "transform/position").keys[1].time, before);
+}
+
+/// Without a motion path there is no run to ease: an ease set on a roving key itself stays.
+#[test]
+fn an_ease_on_a_roving_key_without_a_motion_path_stays() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (0.5, json!(60)), (2.0, json!(100))]);
+    let uid = prop(&s, l, "transform/opacity").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.5}]})).unwrap();
+    s.execute("keys.interpolation", json!({"roving": true})).unwrap();
+    let time = prop(&s, l, "transform/opacity").keys[1].time.seconds();
+    s.execute("keys.setEase", json!({"layer": l, "path": "transform/opacity", "time": time, "side": "out", "influence": 80})).unwrap();
+    let k = prop(&s, l, "transform/opacity").keys[1].clone();
+    assert!(k.roving);
+    assert_eq!((k.out_interp, k.out_ease[0].influence), (Interp::Bezier, 0.8));
+}
+
 #[test]
 fn interpolation_dialog_temporal_spatial_and_roving() {
     let (mut s, l) = setup();
@@ -295,22 +377,23 @@ fn interpolation_dialog_temporal_spatial_and_roving() {
     s.execute("keys.interpolation", json!({"interpolation": "continuousBezier", "spatial": "linear"})).unwrap();
     let p = prop(&s, l, "transform/position");
     assert!(p.keys.iter().all(|k| k.continuous && !k.auto_bezier && !k.spatial_auto && k.spatial_out == [0.0; 3]));
-    // Rove the middle key: its time follows the path length (300 of 400 px → 1.5 s).
+    // Rove the middle key: it is where the ease from the first to the last key has gone 300 of 400 px
+    // (constant speed would be there at 1.5 s, #1935).
     let uid = p.uid;
     s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.3}]})).unwrap();
     s.execute("keys.interpolation", json!({"roving": true})).unwrap();
     let after = |s: &Session| {
         let p = prop(s, l, "transform/position");
         assert!(p.keys[1].roving);
-        assert!((p.keys[1].time.seconds() - 1.5).abs() < 0.01, "{}", p.keys[1].time.seconds());
+        assert!((p.keys[1].time.seconds() - 1.424).abs() < 0.01, "{}", p.keys[1].time.seconds());
         // The selection follows the roving key.
-        assert!((s.state.selected_keys[0].time.seconds() - 1.5).abs() < 0.01);
+        assert!((s.state.selected_keys[0].time.seconds() - 1.424).abs() < 0.01);
     };
     undo_redo_roundtrip(&mut s, after, |s| assert!(!prop(s, l, "transform/position").keys[1].roving));
     // Moving the last key re-times the roving key.
     s.execute("keys.set", json!({"layer": l, "path": "transform/position", "time": 2.0, "newTime": 4.0})).unwrap();
     let p = prop(&s, l, "transform/position");
-    assert!((p.keys[1].time.seconds() - 3.0).abs() < 0.02, "{}", p.keys[1].time.seconds());
+    assert!((p.keys[1].time.seconds() - 2.847).abs() < 0.02, "{}", p.keys[1].time.seconds());
     // Toggle hold on a key and back.
     s.execute("keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.0}]})).unwrap();
     s.execute("keys.toggleHold", json!({})).unwrap();

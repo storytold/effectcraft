@@ -187,6 +187,30 @@ impl Session {
     fn swap_current_state(&mut self, left: &Arc<Project>, id: u64) {
         let left_id = std::mem::replace(&mut self.history.current_id, id);
         self.history.register(left, left_id);
+        // An ease edit moves roving keys without changing their order. Follow those keys
+        // across undo and redo, including selections parked on inactive compositions.
+        let follow = |cid: ItemId, selection: &mut [crate::KeyRef]| {
+            let (Some(old), Some(new)) = (left.comp(cid), self.project.comp(cid)) else { return };
+            for r in selection {
+                let Some(from) = old.layer(r.layer).and_then(|l| l.props.find(r.prop)) else { continue };
+                let Some(i) = effectcraft_keyframe::key_at(&from.keys, r.time) else { continue };
+                if from.spatial
+                    && from.keys[i].roving
+                    && let Some(to) = new.layer(r.layer).and_then(|l| l.props.find(r.prop))
+                    && from.keys.len() == to.keys.len()
+                    && to.keys[i].roving
+                    && from.keys[i].value == to.keys[i].value
+                {
+                    r.time = to.keys[i].time;
+                }
+            }
+        };
+        if let Some(cid) = self.state.active_comp {
+            follow(cid, &mut self.state.selected_keys);
+        }
+        for (&cid, sel) in &mut self.state.comp_selections {
+            follow(cid, &mut sel.keys);
+        }
     }
 
     /// Undoes one step: the current project goes onto the redo stack, per-comp Resolution is kept
