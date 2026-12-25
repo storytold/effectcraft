@@ -429,20 +429,24 @@ fn cc_smear(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if l2 < 1e-12 || reach == 0.0 {
         return b;
     }
-    // Tip Type: Rounded smears beyond the end points (round caps); Flat stops at them.
+    // As measured in After Effects 2027: the pull grows from one Radius behind From to the tip, Reach
+    // of the way to To, and is gone one Radius past the tip and to either side. Tip Type decides
+    // whether the two falloffs multiply or meet in an ellipse.
     let flat = ctx.params.e("tipType") == 1;
+    let k = reach.signum() / l2.sqrt();
+    let (ux, uy) = (dx * k, dy * k);
+    let pull = reach.abs() * l2.sqrt();
+    let ease = |w: f64| {
+        let w = w.clamp(0.0, 1.0);
+        w * w * (3.0 - 2.0 * w)
+    };
     b.img = remap(&b.img, false, |x, y| {
-        let raw = ((x - from.0) * dx + (y - from.1) * dy) / l2;
-        if flat && !(0.0..=1.0).contains(&raw) {
-            return Some((x, y));
-        }
-        let t = raw.clamp(0.0, 1.0);
-        let (px, py) = (from.0 + dx * t, from.1 + dy * t);
-        let d = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
-        let w = (1.0 - d / radius).max(0.0);
-        let w = w * w * (3.0 - 2.0 * w);
-        let k = reach * w * t;
-        Some((x - dx * k, y - dy * k))
+        let (rx, ry) = (x - from.0, y - from.1);
+        let along = rx * ux + ry * uy;
+        let a = if along < pull { (along + radius) / (pull + radius) } else { 1.0 - (along - pull) / radius };
+        let s = 1.0 - (ry * ux - rx * uy).abs() / radius;
+        let w = if flat { ease(1.0 - (1.0 - a).hypot(1.0 - s)) } else { ease(a) * ease(s) };
+        Some((x - ux * pull * w, y - uy * pull * w))
     });
     b
 }

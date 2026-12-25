@@ -59,3 +59,16 @@ fn kaleidoscope() {
     let small = [("mirroring", Value::Enum(2)), ("size", num(20.0)), ("center", pt(250.0, 120.0))];
     check("ec.stylize.cckaleida", &small, &[((320, 180), Some((250.0, 120.0))), ((256, 180), Some((186.0, 120.0)))]);
 }
+
+#[test]
+fn directional_smear() {
+    let set = |reach: f64, radius: f64| [("from", pt(200.0, 180.0)), ("to", pt(400.0, 180.0)), ("reach", num(reach)), ("radius", num(radius))];
+    let from = |x: i64, y: i64, pull: f64| ((x, y), Some((x as f64 + pull, y as f64)));
+    check(
+        "ec.distort.ccsmear",
+        &set(50.0, 50.0),
+        &[from(160, 180, -1.0), from(240, 180, -65.0), from(300, 180, -100.0), from(300, 204, -53.0), from(360, 180, 0.0)],
+    );
+    check("ec.distort.ccsmear", &set(100.0, 50.0), &[from(300, 180, -130.0), from(420, 180, -128.0), from(460, 180, 0.0)]);
+    check("ec.distort.ccsmear", &set(-50.0, 50.0), &[from(120, 180, 95.0), from(200, 180, 26.0), from(300, 180, 0.0)]);
+}

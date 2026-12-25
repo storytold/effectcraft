@@ -293,7 +293,7 @@ fn cc_smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         5,
         |p| {
             p.f[0] = [from.0 as f32, from.1 as f32, dx as f32, dy as f32];
-            p.f[1] = [l2 as f32, reach as f32, radius as f32, 0.0];
+            p.f[1] = [l2.sqrt() as f32, reach as f32, radius as f32, 0.0];
         },
         b,
         None,
