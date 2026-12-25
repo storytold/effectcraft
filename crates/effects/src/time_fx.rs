@@ -879,6 +879,14 @@ fn tw_split(s: f64, fps: f64) -> (f64, f32) {
     (f0, ((f - f0) as f32).max(0.0))
 }
 
+/// Shutter steps look up their frames by time, so identical requests can
+/// share one image. Keep first occurrences in order: fetch still chooses
+/// the original request for each microsecond, including at frame boundaries.
+fn share_shutter_frames(times: &mut Vec<f64>) {
+    let mut seen = std::collections::HashSet::new();
+    times.retain(|t| seen.insert(t.to_bits()));
+}
+
 /// [`TimewarpPlan`] of a Timewarp instance. `None` without the effect host or source frames (the
 /// layer passes through). With a Matte Layer the frames the instants need (masked by the matte,
 /// or the matte itself for Show Matte) are prepared here and join [`TimewarpPlan::frames`].
@@ -886,7 +894,11 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
     ctx.env.host?;
     // Instants of source time (with weights) across the shutter; each needs the frame at or
     // before it and the next one.
-    let (instants, times, fps) = timewarp_instants(ctx);
+    let (instants, mut times, fps) = timewarp_instants(ctx);
+    // External layers are sampled per request, even for repeated times.
+    if ["matteLayer", "warpLayer"].iter().all(|id| ctx.params.get(id).and_then(Value::as_layer).is_none()) {
+        share_shutter_frames(&mut times);
+    }
     let method = ctx.params.e("method");
     let one = method > 0 && ctx.params.b("tuning/buildFromOneImage");
     // The source with its masks, without the effects above Timewarp.
@@ -1087,6 +1099,7 @@ pub fn pmb_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
         times.push(f0 / fps);
         times.push((f0 + 1.0) / fps);
     }
+    share_shutter_frames(&mut times);
     let fr = fetch(ctx, &times)?;
     let idx = |t: f64| times.iter().position(|q| (q - t).abs() < 1e-9).unwrap_or(0);
     let mut pm = PixelMotion::from(ctx, fr.grid.scale);
@@ -1206,6 +1219,32 @@ mod tests {
             let out = run_fx("ec.time.pixelmotionblur", &[], Image::filled(6, 4, [0.0, 0.0, 0.0, 1.0]), t, env);
             let shown = out.img.get(2, 2)[0] / 0.05;
             assert!((shown - n as f32).abs() < 0.5, "frame {n} is nearest source frame {n}, not {shown}");
+        }
+    }
+
+    #[test]
+    fn shutter_plans_share_source_frames_but_keep_each_instant() {
+        for (id, samples) in [("ec.time.timewarp", "motionBlur/shutterSamples"), ("ec.time.pixelmotionblur", "shutterSamples")] {
+            let spec = crate::find(id).unwrap();
+            let size = [6.0, 4.0];
+            let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+            params.values.insert(samples.into(), Value::Scalar(16.0));
+            let reverse = id == "ec.time.timewarp";
+            let time = if reverse { -2.0 } else { 2.0 } / 24.0;
+            if reverse {
+                params.values.insert("motionBlur/enableMotionBlur".into(), Value::Bool(true));
+                params.values.insert("speed".into(), Value::Scalar(-100.0));
+                params.values.insert("method".into(), Value::Enum(1));
+            }
+            let env = EffectEnv { host: Some(&Sequence24), frame_rate: 24.0, comp_time: time, ..Default::default() };
+            let ctx = EffectCtx { params: &params, time, layer_size: size, seed: 1, adjustment: false, env };
+            let plan = if reverse { timewarp_plan(&ctx) } else { pmb_plan(&ctx) }.unwrap();
+            assert_eq!(plan.steps.len(), 16);
+            // Both shutters touch the pairs (1, 2) and (2, 3), in opposite orders.
+            assert_eq!(plan.frames.len(), 3, "{id}");
+            let shown = plan.render_cpu().img.get(2, 2)[0] / 0.05;
+            let expected = if reverse { 1.75 } else { 2.0 };
+            assert!((shown - expected).abs() < 1e-5, "{id} showed {shown}");
         }
     }
 

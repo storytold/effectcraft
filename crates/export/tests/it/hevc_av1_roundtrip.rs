@@ -30,6 +30,24 @@ fn out_dir(name: &str) -> PathBuf {
 }
 
 fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule, path: &Path) -> effectcraft_export::Report {
+    let mut last = Progress::default();
+    let r = run_with_progress(p, cid, footage, om, path, &mut |pr| {
+        last = *pr;
+        true
+    })
+    .expect("export");
+    assert_eq!((last.done, r.frames), (FRAMES, FRAMES));
+    r
+}
+
+fn run_with_progress(
+    p: &Project,
+    cid: ItemId,
+    footage: &dyn FootageSource,
+    om: &OutputModule,
+    path: &Path,
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<effectcraft_export::Report, effectcraft_export::ExportError> {
     let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let path = path.to_string_lossy().to_string();
     let job = Job {
@@ -45,14 +63,36 @@ fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule,
         nested_switches: true,
         options: Default::default(),
     };
-    let mut last = Progress::default();
-    let r = export(&job, &mut |pr| {
-        last = *pr;
-        true
-    })
-    .expect("export");
-    assert_eq!((last.done, r.frames), (FRAMES, FRAMES));
-    r
+    export(&job, progress)
+}
+
+#[test]
+fn cancelling_during_repeated_hevc_gops_discards_the_movie() {
+    let (p, cid) = project(None);
+    let om = module(OutputFormat::Hevc, 2);
+    let path = out_dir("hevc-cancel").join("comp.mp4");
+    // Two threads => two-frame batches: the first progress call precedes file
+    // creation, so cancel on a later call and prove the partial movie existed.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let result = pool.install(|| {
+        run_with_progress(&p, cid, &NoFootage, &om, &path, &mut |pr| {
+            if pr.done < 4 {
+                true
+            } else {
+                // A new movie is staged privately until it is complete, so the partial
+                // file lives in the output folder's cleanup directory, not at its name.
+                let staged = std::fs::read_dir(path.parent().unwrap())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".effectcraft-cleanup-"))
+                    .any(|dir| std::fs::read_dir(dir.path()).is_ok_and(|mut files| files.next().is_some()));
+                assert!(staged, "cancel must happen after the movie file is created");
+                false
+            }
+        })
+    });
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+    assert!(!path.exists());
 }
 
 /// Import our file through the media layer and check every frame.
