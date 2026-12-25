@@ -1108,6 +1108,46 @@ fn a_partly_protected_queue_exits_1_under_render_run_and_exec() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// An item without an output path is skipped, not failed, while the rest of the queue renders
+/// (#5721). That is no success for the command either, as under `render --queue`.
+#[test]
+fn a_queue_with_an_item_without_an_output_exits_1_under_render_run_and_exec() {
+    let root = tmp("needs-output-queue");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("q.ecproj");
+    let p = project.to_str().unwrap();
+    let good = root.join("good.gif");
+    let valid = json!({"comp": "Good", "format": "gif", "output": good}).to_string();
+    ok_json(&[
+        "run",
+        "--empty",
+        "--save-as",
+        p,
+        "comp.new",
+        r#"{"name":"NoPath","width":16,"height":16,"frameRate":10,"duration":0.1}"#,
+        "comp.new",
+        r#"{"name":"Good","width":16,"height":16,"frameRate":10,"duration":0.1}"#,
+        "renderQueue.add",
+        r#"{"comp":"NoPath","format":"gif"}"#,
+        "renderQueue.add",
+        &valid,
+    ]);
+    // The first item's Output To is empty in the saved project.
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    saved["render_queue"][0]["output"]["output"] = json!("");
+    std::fs::write(&project, saved.to_string()).unwrap();
+    for args in [vec!["render", "--queue", "--project", p], vec!["run", p, "renderQueue.render", "{}"], vec!["exec", "renderQueue.render", "--project", p]] {
+        let _ = std::fs::remove_file(&good);
+        let (code, result) = run_json(&args);
+        assert_eq!(code, 1, "{args:?}: {result}");
+        let error = result["error"].as_str().unwrap_or_else(|| panic!("{args:?}: {result}"));
+        assert!(error.contains("NoPath: Needs Output") && !error.contains("Good"), "{args:?}: {error}");
+        assert!(std::fs::read(&good).unwrap().starts_with(b"GIF8"), "the valid item still rendered");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// `render --bitrate` (#440) targets the bitrate in VP9 WebM.
 #[test]
 fn render_bitrate_applies_to_vp9_webm() {

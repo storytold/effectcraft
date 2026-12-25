@@ -1006,8 +1006,9 @@ fn positional<const N: usize>(args: &Args, usage: &str) -> Result<[String; N], F
     Ok(std::array::from_fn(|i| args.pos[i].clone()))
 }
 
-/// `renderQueue.render` reports a failed item in its result, not as an error. Under `run`/`exec`
-/// that item fails the command (#1426), as it fails `render --queue`.
+/// `renderQueue.render` reports a failed item, or one skipped for having no output path, in its
+/// result, not as an error. Under `run`/`exec` that item fails the command (#1426, #5721), as it
+/// fails `render --queue`. Items still queued or rendering (`wait: false`) have not failed.
 fn failed_render(id: &str, r: &Value) -> Option<String> {
     if id != "renderQueue.render" {
         return None;
@@ -1016,7 +1017,13 @@ fn failed_render(id: &str, r: &Value) -> Option<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|i| Some(format!("{}: {}", i["compName"].as_str().unwrap_or("?"), i["status"].get("Failed")?.as_str().unwrap_or("failed"))))
+        .filter_map(|i| {
+            let reason = match i["status"].as_str() {
+                Some("NeedsOutput") => i["statusLabel"].as_str().unwrap_or("Needs Output"),
+                _ => i["status"].get("Failed")?.as_str().unwrap_or("failed"),
+            };
+            Some(format!("{}: {reason}", i["compName"].as_str().unwrap_or("?")))
+        })
         .collect();
     (!failed.is_empty()).then(|| failed.join("; "))
 }
