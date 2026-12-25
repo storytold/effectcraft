@@ -79,6 +79,7 @@ pub struct Renderer<'a> {
     /// renderers of a strict export. Preview leaves this unset.
     pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
     pub project: &'a Project,
+    cycle_checks: Option<&'a pipeline::CycleChecks>,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
     pub opts: RenderOpts,
