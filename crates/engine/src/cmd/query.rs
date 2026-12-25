@@ -124,7 +124,7 @@ fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, d
                     Node::Prop(p) => {
                         let mut o = json!({"path": cpath, "uid": p.uid, "match": p.match_id, "name": p.name, "type": p.value.kind_name(), "value": p.value_at(l.layer_time(t)).to_json()});
                         if !p.keys.is_empty() {
-                            o["keys"] = json!(
+                            o["keys"] = Value::Array(
                                 p.keys
                                     .iter()
                                     .map(|k| json!({"time": k.time.seconds(), "value": k.value.to_json(), "in": k.in_interp.label(), "out": k.out_interp.label()}))
@@ -144,7 +144,8 @@ fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, d
             })
             .collect()
     };
-    let mut o = json!({"path": path, "uid": g.uid, "match": g.match_id, "name": g.name, "enabled": g.enabled, "children": children});
+    let mut o = json!({"path": path, "uid": g.uid, "match": g.match_id, "name": g.name, "enabled": g.enabled});
+    o["children"] = Value::Array(children);
     if depth >= max_depth && !g.children.is_empty() {
         // Not expanded at this `depth`: ask again with a larger one (or for this group's layer).
         o["truncated"] = json!(true);
