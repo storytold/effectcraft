@@ -914,7 +914,12 @@ impl<'a> Renderer<'a> {
                         && let Some(mb) = self.layer_buf(ctx, m)
                     {
                         let mo = ctx.opacity(m) as f32;
-                        let drawn = Self::place_changed(self.placement(ctx, m, &mb), &mb, &mut mimg, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
+                        let drawn = Self::place_changed(
+                            self.placement(ctx, m, &mb),
+                            &mb,
+                            &mut mimg,
+                            PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None },
+                        );
                         bounds = bounds.filter(|&layer| matte_bounds_safe(&mimg, drawn, layer));
                     }
                     mimg
