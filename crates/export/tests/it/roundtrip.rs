@@ -571,6 +571,28 @@ fn gif_roundtrip() {
     }
 }
 
+/// Browsers, and EffectCraft's own import, show a frame delay under 2/100 s as 10/100 s: above
+/// 50 fps a GIF keeps its length with longer delays and fewer frames, not with such delays.
+#[test]
+fn a_gif_above_50_fps_plays_at_its_own_speed() {
+    for fps in [60, 120] {
+        let (mut p, cid) = project(None);
+        let c = p.comp_mut(cid).expect("comp");
+        c.frame_rate = FrameRate::new(fps, 1);
+        c.duration = Tick::from_seconds_f64(1.0);
+        let path = out_dir(&format!("gif-{fps}")).join("anim.gif");
+        run_frames(&p, cid, &NoFootage, &OutputModule::for_format(OutputFormat::Gif), &path, fps as u64);
+        let mut dec = gif::DecodeOptions::new().read_info(std::fs::File::open(&path).expect("open")).expect("gif header");
+        let mut delays = vec![];
+        while let Some(f) = dec.read_next_frame().expect("frame") {
+            delays.push(u32::from(f.delay));
+        }
+        assert!(delays.iter().all(|d| *d >= 2), "{fps} fps: {delays:?}");
+        assert!(delays.iter().sum::<u32>().abs_diff(100) <= 2, "{fps} fps: 1 s became {delays:?}");
+        assert!(delays.len() > 40, "{fps} fps: only {} frames", delays.len());
+    }
+}
+
 #[test]
 fn gif_matches_the_former_encoder_byte_for_byte() {
     // The shared writer must keep the complete output, quantization and LZW data included.

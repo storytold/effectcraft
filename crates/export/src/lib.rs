@@ -657,9 +657,16 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
         let t = Instant::now();
         let wrote = frames.into_iter().try_for_each(|frame| {
             clock += cs_per_frame;
-            let d = (clock.round() as u64).saturating_sub(emitted).max(1);
-            emitted += d;
             let frame = frame.map_err(|e| ExportError::Encode(e.to_string()))?;
+            // Players show a delay under 2/100 s as 10/100 s, so no frame gets less than 2. Above
+            // 50 fps the frames before then run ahead of the clock: one whose time is already
+            // taken is left out, and the animation keeps its length.
+            let due = (clock.round() as u64).saturating_sub(emitted);
+            if due == 0 && emitted > 0 {
+                return Ok(());
+            }
+            let d = due.max(2);
+            emitted += d;
             enc.write_prepared_frame(frame, d.min(u16::MAX as u64) as u16).map_err(|e| ExportError::Encode(e.to_string()))
         });
         // The GIF writer compresses as it writes: the two are not measured apart.
