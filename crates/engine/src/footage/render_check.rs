@@ -274,10 +274,10 @@ impl Session {
     /// read, each with why. Items in `skip` are already refused and are not looked at.
     pub(crate) fn unreadable_footage(&self, items: &[Vec<(RenderQueueItem, String)>], skip: &[Refused]) -> Vec<Refused> {
         // Check each distinct use once across the queue.
-        let mut files: BTreeMap<Read, Option<String>> = BTreeMap::new();
+        let mut files: BTreeMap<Read, (Option<String>, usize)> = BTreeMap::new();
         let mut reads: Vec<(u64, Vec<Read>)> = Vec::new();
         let mut expressions = None;
-        for modules in items {
+        for (ordinal, modules) in items.iter().enumerate() {
             let Some((queued, _)) = modules.first().filter(|(q, _)| !skip.iter().any(|r| r.item == q.id)) else { continue };
             let mut read = self.footage_read_by(queued, &mut expressions);
             // Sound is mixed from the originals, whatever proxy the picture is drawn from.
@@ -286,19 +286,11 @@ impl Session {
             }
             let mut keys = Vec::new();
             for (key, f) in read {
-                files.entry(key).or_insert_with(|| {
-                    // A gone movie needs relinking even if the pool has a cached
-                    // timing problem. Keep policy refusals distinct from absence.
-                    if f.mpeg_picture_clock && !f.missing && self.services.allows(&f.path) && !self.stored_paths.exists(self.services.as_ref(), &f.path) {
-                        return Some(missing_text(&f.path, key.proxy));
-                    }
-                    // A footage flagged missing is not read either, whatever the disk says now.
-                    self.read_problem(key, f)
-                        .or_else(|| f.mpeg_picture_clock.then(|| self.footage.clock_problem(f)).flatten())
-                        .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
-                        .or_else(|| f.missing.then(|| missing_text(&f.path, key.proxy)))
-                });
-                if !keys.contains(&key) {
+                // The same original may supply both picture and sound. Keep the
+                // first occurrence in traversal order per job, even if queue IDs repeat.
+                let (_, last) = files.entry(key).or_insert_with(|| (self.read_refusal(key, f), usize::MAX));
+                if *last != ordinal {
+                    *last = ordinal;
                     keys.push(key);
                 }
             }
@@ -307,7 +299,7 @@ impl Session {
         // The files nothing refuses yet: are they there?
         let (keys, sources): (Vec<Read>, Vec<availability::Source>) = files
             .iter()
-            .filter(|(_, why)| why.is_none())
+            .filter(|(_, (why, _))| why.is_none())
             .filter_map(|(&key, _)| {
                 let Read { id, proxy, .. } = key;
                 let item = self.project.item(id)?;
@@ -322,7 +314,7 @@ impl Session {
             .unzip();
         for (key, absent) in keys.iter().zip(availability::first_absent_file(&sources, self.services.as_ref())) {
             if let Some(absent) = absent
-                && let Some(entry) = files.get_mut(key)
+                && let Some((entry, _)) = files.get_mut(key)
             {
                 *entry = Some(missing_text(&absent, key.proxy));
             }
@@ -332,9 +324,22 @@ impl Session {
             .filter_map(|(item, keys)| {
                 // A missing file can affect both drawing modes of the same layer source.
                 let mut seen = BTreeSet::new();
-                let unreadable: Vec<&str> = keys.iter().filter_map(|key| files.get(key)?.as_deref()).filter(|why| seen.insert(*why)).collect();
+                let unreadable: Vec<&str> = keys.iter().filter_map(|key| files.get(key)?.0.as_deref()).filter(|why| seen.insert(*why)).collect();
                 (!unreadable.is_empty()).then(|| Refused { item, reason: reason(&unreadable) })
             })
             .collect()
+    }
+
+    fn read_refusal(&self, key: Read, f: &Footage) -> Option<String> {
+        // A gone movie needs relinking even if the pool has a cached
+        // timing problem. Keep policy refusals distinct from absence.
+        if f.mpeg_picture_clock && !f.missing && self.services.allows(&f.path) && !self.stored_paths.exists(self.services.as_ref(), &f.path) {
+            return Some(missing_text(&f.path, key.proxy));
+        }
+        // A footage flagged missing is not read either, whatever the disk says now.
+        self.read_problem(key, f)
+            .or_else(|| f.mpeg_picture_clock.then(|| self.footage.clock_problem(f)).flatten())
+            .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
+            .or_else(|| f.missing.then(|| missing_text(&f.path, key.proxy)))
     }
 }

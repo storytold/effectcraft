@@ -705,3 +705,32 @@ fn a_cold_audio_read_checks_the_saved_picture_clock_behind_a_proxy() {
     f.s.execute("renderQueue.setOutputModule", json!({"item": queued, "audio":"off"})).unwrap();
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
 }
+
+#[test]
+fn strict_preflight_keeps_each_job_even_when_picture_sound_and_queue_ids_repeat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Refusing(AtomicUsize);
+    impl effectcraft_render::FootageSource for Refusing {
+        fn frame(&self, _: ItemId, _: &Footage, _: effectcraft_time::Tick) -> Option<Arc<effectcraft_render::Image>> {
+            None
+        }
+        fn render_problem(&self, _: &Footage, _: RenderRead) -> Option<String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some("decode refused".into())
+        }
+    }
+    let mut f = Fixture::new("repeat-reads");
+    let pool = Arc::new(Refusing::default());
+    f.s.footage = pool.clone();
+    let clip = f.footage("both.mov");
+    let ItemKind::Footage(source) = &mut Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().kind else { unreachable!() };
+    source.has_audio = true;
+    queue(&mut f, "Both", clip, "both.mp4");
+    let job = f.s.outputs_of(&f.s.project.render_queue[0], None).unwrap();
+    let refused = f.s.unreadable_footage(&[job.clone(), job], &[]);
+    assert_eq!(refused.len(), 2);
+    assert_eq!(refused[0].reason, refused[1].reason);
+    assert_eq!(refused[0].reason.matches("decode refused").count(), 1);
+    assert_eq!(pool.0.load(Ordering::Relaxed), 1);
+}
