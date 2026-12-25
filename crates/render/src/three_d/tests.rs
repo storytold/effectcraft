@@ -325,6 +325,30 @@ fn caster_shadows_receiver() {
     assert!(close(lit, expect, 1e-3), "lit {lit} vs {expect}");
     assert!(img.get(115, 50)[0] < 1e-3, "shadowed {:?}", img.get(115, 50));
     assert!(close(img.get(60, 50)[0], expect, 1e-3), "caster itself is lit");
+
+    // Split the receiver from its caster. Repeating an invisible layer ID in
+    // the run must neither lose the external shadow nor add another caster.
+    let c = p.comp(cid).unwrap();
+    let ctx = EvalCtx::new(&p, cid, c, Tick::ZERO);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let mut hidden = c.layers[2].clone();
+    set(&mut hidden, "transform/opacity", Value::Scalar(0.0));
+    let mut run = vec![&c.layers[2]];
+    let mut split = effectcraft_raster::Image::new(W, H);
+    r.draw_3d_run(&ctx, &run, &mut split);
+    assert_eq!(split.get(115, 50), img.get(115, 50));
+    run.resize(512, &hidden);
+    let mut indexed = effectcraft_raster::Image::new(W, H);
+    r.draw_3d_run(&ctx, &run, &mut indexed);
+    assert_eq!(split, indexed);
+
+    // An in-run caster filtered out by opacity must not come back as an extra.
+    hidden.id = c.layers[1].id;
+    let mut run = vec![&hidden; 512];
+    run[0] = &c.layers[2];
+    let mut unshadowed = effectcraft_raster::Image::new(W, H);
+    r.draw_3d_run(&ctx, &run, &mut unshadowed);
+    assert!(unshadowed.get(115, 50)[0] > split.get(115, 50)[0]);
 }
 
 #[test]

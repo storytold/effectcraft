@@ -13,12 +13,13 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec3};
-use effectcraft_project::{Layer, LightKind, MatteKind, limits};
+use effectcraft_project::{Layer, LayerId, LightKind, MatteKind, limits};
 use effectcraft_raster::{Image, Px, hash_noise};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
@@ -591,13 +592,24 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
     // Shadow casters outside this run (other 3D layers of the comp).
     let mut extra: Vec<Item> = vec![];
     if lights.iter().any(|l| l.casts_shadows && l.kind != LightKind::Ambient) {
-        let in_run: Vec<_> = run.iter().map(|l| l.id).collect();
+        // Linear scans are cheaper for short runs. Index only membership, keeping
+        // both the draw order and the order of external casters intact.
+        enum RunIds {
+            Small(Vec<LayerId>),
+            Large(HashSet<LayerId>),
+        }
+        let ids = run.iter().map(|l| l.id);
+        let ids = if run.len() < 256 { RunIds::Small(ids.collect()) } else { RunIds::Large(ids.collect()) };
+        let in_run = |id| match &ids {
+            RunIds::Small(v) => v.contains(id),
+            RunIds::Large(set) => set.contains(id),
+        };
         extra = ctx
             .comp
             .layers
             .as_arcs()
             .par_iter()
-            .filter(|l| l.switches.three_d && l.has_video() && l.is_active_at(ctx.time) && !in_run.contains(&l.id) && !l.switches.adjustment)
+            .filter(|l| l.switches.three_d && l.has_video() && l.is_active_at(ctx.time) && !in_run(&l.id) && !l.switches.adjustment)
             .filter(|l| Material::of(ctx, l).casts_shadows != 0)
             .flat_map_iter(|l| prepare_all(r, ctx, l, 0, out, false, fixed_cam.as_ref()))
             .collect();
