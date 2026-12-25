@@ -250,6 +250,8 @@ fn prop_row(
         Value::Layer(_) => value_layer_ref(app, ui, &cx, &value, actions),
         // EXtractoR's red / green / blue / alpha: a popup of the footage's OpenEXR channels (#295).
         Value::Str(_) if crate::panels::fx_editors::is_extractor_channel(group, prop) => value_extractor(app, ui, &cx, &value, actions),
+        // A plug-in's push button.
+        Value::Str(_) if matches!(prop.ui, ParamUi::Button) => value_button(app, ui, &cx, actions),
         // A file parameter (Apply Color LUT's LUT, an OCIO config): its file name and Choose…,
         // as in After Effects.
         Value::Str(_) if matches!(prop.ui, ParamUi::File { .. }) => value_file(app, ui, &cx, &value, actions),
@@ -512,6 +514,32 @@ fn value_extractor(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, val
     let PropCx { cy, vx, r, layer, prop, .. } = *cx;
     let dr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - 56.0).clamp(80.0, 200.0), 18.0));
     crate::panels::fx_editors::channel_popup(app, ui, layer, prop, s, dr, actions);
+}
+
+/// A plug-in push button: pressing it runs `effect.pressButton`. While it shows, what the plug-in
+/// sets on its own (from a window the button opened) is pulled in about once a second.
+fn value_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, actions: &mut Actions) {
+    let PropCx { t, uid, cy, vx, r, layer, group, prop, .. } = *cx;
+    let br = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - 8.0).clamp(60.0, 180.0), 18.0));
+    // A plug-in's main action (an `ec_` id: Search for OFX Plug-ins) is blue, and gray while what
+    // a press started still runs; other plug-in buttons are plain, as in After Effects.
+    let busy = effectcraft_engine::cmd::plugin_job_running(group.uid);
+    let main = prop.match_id.starts_with("ec_");
+    // Disabled while busy, so screen readers announce it too.
+    let pressed =
+        ui.add_enabled_ui(!busy, |ui| widgets::text_button(ui, br, &prop.name, main && !busy, &t, egui::Id::unique(("ec-button", uid))).clicked()).inner;
+    if pressed {
+        actions.push(("effect.pressButton".into(), json!({"layer": layer.id.0, "effect": group.uid, "param": prop.match_id})));
+    }
+    app.auto.add(&format!("effectControls.prop.{uid}.button"), br, &prop.name);
+    let poll = egui::Id::unique(("ec-plugin-changes", group.uid));
+    let now = ui.input(|i| i.time);
+    let last = ui.ctx().data_mut(|d| *d.get_temp_mut_or(poll, now));
+    if now - last >= 1.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(poll, now));
+        actions.push(("effect.pluginChanges".into(), json!({"layer": layer.id.0, "effect": group.uid})));
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
 }
 
 fn value_file(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &Value, actions: &mut Actions) {

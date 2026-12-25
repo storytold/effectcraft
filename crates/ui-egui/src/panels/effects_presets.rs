@@ -384,13 +384,15 @@ fn preset_row(
     auto_id: &str,
     query: &str,
     preset: PresetRef,
+    level: usize,
     apply: &mut Option<Apply>,
 ) {
     let t = app.tokens;
     let r = Rect::from_min_size(pos2(list.min.x, *y), vec2(list.width(), ROW_H));
     let id = egui::Id::unique(("fxpreset", auto_id));
     let tab = nav.tab_stop(id);
-    let selected = nav.push(id, *y, 3, None, Some(Apply::Preset(preset.clone())));
+    let selected = nav.push(id, *y, level, None, Some(Apply::Preset(preset.clone())));
+    let x = 14.0 * (level as f32 - 3.0);
     *y += ROW_H;
     if r.max.y < list.min.y || r.min.y > list.max.y {
         return;
@@ -401,10 +403,10 @@ fn preset_row(
     } else if resp.hovered() {
         lp.rect_filled(r, 0.0, t.hover);
     }
-    icons::paint(lp, Rect::from_center_size(pos2(r.min.x + 58.0, r.center().y), vec2(12.0, 12.0)), Icon::Keyframe, t.text_dim);
-    highlighted(lp, pos2(r.min.x + 70.0, r.center().y), name, query, &t);
+    icons::paint(lp, Rect::from_center_size(pos2(r.min.x + 58.0 + x, r.center().y), vec2(12.0, 12.0)), Icon::Keyframe, t.text_dim);
+    highlighted(lp, pos2(r.min.x + 70.0 + x, r.center().y), name, query, &t);
     app.auto.add(auto_id, r, name);
-    a11y::tree_item(&resp, name, selected, 3, None);
+    a11y::tree_item(&resp, name, selected, level, None);
     row_focus(app, ui, lp, &resp, r, id);
     if resp.clicked() {
         nav_click(ui.ctx(), app, id);
@@ -533,6 +535,106 @@ fn list_keys(app: &mut EffectcraftApp, ctx: &egui::Context, nav: &Nav, list: Rec
     apply
 }
 
+/// Plug-in vendors' presets (`anim.pluginPresets`' list): the effects that have some, with how
+/// many, and while searching the matching presets. The list stays on disk; this keeps the counts
+/// and the presets of an open effect or a search.
+struct PluginPresets {
+    fx: Vec<(&'static effectcraft_engine::effects::EffectSpec, usize)>,
+    found: Option<Arc<std::collections::BTreeMap<String, Vec<PluginPreset>>>>,
+    store: Arc<dyn effectcraft_engine::config::ConfigStore>,
+    /// Changes when the list is built again.
+    stamp: usize,
+    query: String,
+}
+
+type PluginPreset = effectcraft_engine::commands::plugin_preset_index::Entry;
+
+impl PluginPresets {
+    fn is_empty(&self) -> bool {
+        self.fx.is_empty()
+    }
+}
+
+fn plugin_presets(app: &EffectcraftApp, ctx: &egui::Context, query: &str) -> PluginPresets {
+    use effectcraft_engine::commands::plugin_preset_index as ix;
+    let store = ix::store(&app.session);
+    let counts = ix::counts(&store);
+    let stamp = Arc::as_ptr(&counts) as usize;
+    let cache = egui::Id::unique("fx-plugin-search");
+    let found = if query.is_empty() {
+        ctx.data_mut(|d| d.remove_temp::<(String, usize, Arc<std::collections::BTreeMap<String, Vec<PluginPreset>>>)>(cache));
+        None
+    } else {
+        let hit = ctx.data(|d| d.get_temp::<(String, usize, Arc<std::collections::BTreeMap<String, Vec<PluginPreset>>>)>(cache));
+        Some(match hit {
+            Some((q, st, v)) if q == query && st == stamp => v,
+            _ => {
+                let v = Arc::new(ix::search(store.as_ref(), query));
+                ctx.data_mut(|d| d.insert_temp(cache, (query.to_string(), stamp, v.clone())));
+                v
+            }
+        })
+    };
+    let mut fx: Vec<_> = match &found {
+        Some(f) => f.iter().filter_map(|(id, v)| Some((effectcraft_engine::effects::find(id)?, v.len()))).collect(),
+        None => counts.iter().filter(|(_, n)| **n > 0).filter_map(|(id, n)| Some((effectcraft_engine::effects::find(id)?, *n))).collect(),
+    };
+    fx.sort_by_key(|(e, _)| (e.category, e.name.to_lowercase()));
+    PluginPresets { fx, found, store, stamp, query: query.to_string() }
+}
+
+/// "Plug-in Presets" inside Animation Presets: plug-in category, effect, then its presets.
+fn plugin_preset_rows(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    lp: &egui::Painter,
+    list: Rect,
+    y: &mut f32,
+    nav: &mut Nav,
+    pp: &PluginPresets,
+) -> Option<Apply> {
+    let (ctx, query) = (ui.ctx().clone(), pp.query.as_str());
+    let searching = !query.is_empty();
+    let mut apply = None;
+    if pp.is_empty() || !folder_row(app, ui, lp, list, y, nav, "presets/Plugins", "Plug-in Presets", 2, 14.0, searching, None) {
+        return None;
+    }
+    let mut cat = "";
+    let mut cat_open = false;
+    for (e, n) in &pp.fx {
+        if e.category != cat {
+            cat = e.category;
+            cat_open = folder_row(app, ui, lp, list, y, nav, &format!("presets/Plugins/{cat}"), cat, 3, 28.0, searching, None);
+        }
+        if !cat_open {
+            continue;
+        }
+        let label = format!("{} ({n})", e.name);
+        let cache = egui::Id::unique(("fx-plugin-list", e.id));
+        if !folder_row(app, ui, lp, list, y, nav, &format!("presets/Plugins/{cat}/{}", e.id), &label, 4, 42.0, searching, None) {
+            // Closed: its presets leave memory.
+            ctx.data_mut(|d| d.remove_temp::<(usize, Arc<Vec<PluginPreset>>)>(cache));
+            continue;
+        }
+        let entries: Arc<Vec<PluginPreset>> = match &pp.found {
+            Some(f) => Arc::new(f.get(e.id).cloned().unwrap_or_default()),
+            None => match ctx.data(|d| d.get_temp::<(usize, Arc<Vec<PluginPreset>>)>(cache)) {
+                Some((st, v)) if st == pp.stamp => v,
+                _ => {
+                    let v = Arc::new(effectcraft_engine::commands::plugin_preset_index::list(pp.store.as_ref(), e.id));
+                    ctx.data_mut(|d| d.insert_temp(cache, (pp.stamp, v.clone())));
+                    v
+                }
+            },
+        };
+        for (i, p) in entries.iter().enumerate() {
+            let preset = PresetRef::Plugin { path: p.path.clone(), pick: p.pick.clone() };
+            preset_row(app, ui, lp, list, y, nav, &p.name, &format!("effects.preset.plugin.{}.{i}", e.id), query, preset, 5, &mut apply);
+        }
+    }
+    apply
+}
+
 /// User preset files, rescanned every few seconds (and on Refresh List).
 fn user_presets(ctx: &egui::Context, force: bool, scan: impl FnOnce() -> Vec<PresetFile>) -> Arc<Vec<PresetFile>> {
     let id = egui::Id::unique("fx-user-presets");
@@ -625,7 +727,12 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
             4 => v.presets = !v.presets,
             6 => v.alphabetical = false,
             7 => v.alphabetical = true,
-            9 => force_scan = true,
+            9 => {
+                force_scan = true;
+                if let Err(e) = app.session.execute("anim.refreshPluginPresets", json!({"background": true})) {
+                    app.ui.status = e.to_string();
+                }
+            }
             10 => app.ui.effects_recent.clear(),
             _ => {}
         }
@@ -804,7 +911,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     // * Animation Presets: our own presets (Text, Transitions…) and the user's .ecpreset files.
     if view.presets {
-        let any = !cached.text_presets.is_empty() || !cached.builtin_categories.is_empty() || !cached.user_files.is_empty();
+        let plugin = plugin_presets(app, &ctx, &query);
+        let any = !cached.text_presets.is_empty() || !cached.builtin_categories.is_empty() || !cached.user_files.is_empty() || !plugin.is_empty();
         if any && folder_row(app, ui, &lp, list, &mut y, &mut nav, "presets", "* Animation Presets", 1, 0.0, searching, None) {
             if !cached.text_presets.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "presets/Text", "Text", 2, 14.0, searching, None) {
                 for (id, name) in &cached.text_presets {
@@ -819,6 +927,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         &format!("effects.preset.text.{id}"),
                         &query,
                         PresetRef::Text(id.clone()),
+                        3,
                         &mut apply,
                     );
                 }
@@ -839,6 +948,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         &format!("effects.preset.builtin.{id}"),
                         &query,
                         PresetRef::Builtin(id.clone()),
+                        3,
                         &mut apply,
                     );
                 }
@@ -856,10 +966,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         &format!("effects.preset.file.{}", f.name),
                         &query,
                         PresetRef::File(f.path.clone()),
+                        3,
                         &mut apply,
                     );
                 }
             }
+            apply = plugin_preset_rows(app, ui, &lp, list, &mut y, &mut nav, &plugin).or(apply);
         }
     }
 

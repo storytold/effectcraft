@@ -14,11 +14,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParams};
+use effectcraft_effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParams};
 
 use crate::blocklist;
 use crate::frames::Exchange;
-use crate::protocol::{HELPER_ARG, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, parse_reply, request_line};
+use crate::protocol::{
+    HELPER_ARG, ImageRef, MAX_LINE, PROTOCOL_VERSION, PresetEffect, PresetTarget, RemoteEffect, RenderRequest, Reply, Request, parse_reply, request_line,
+};
 
 /// How deep renders through one helper may nest (an effect asking for its input, which another
 /// effect of the same helper renders, ...).
@@ -55,6 +57,23 @@ fn render_timeout() -> Duration {
 /// (default 600: scanning large plug-in suites is slow).
 fn load_timeout() -> Duration {
     Duration::from_secs(env_secs("EFFECTCRAFT_HELPER_LOAD_TIMEOUT").unwrap_or(600))
+}
+
+/// The answer to a params-at-time callback: texts equal to the render request's (`base`) are sent
+/// empty and listed in `same_texts`; the helper refills them (a plug-in may ask for 100+ times
+/// per frame, and a hidden text can be megabytes).
+fn params_answer(values: Option<(Vec<f64>, Vec<String>)>, base: &[String]) -> Request {
+    let mut same_texts = vec![];
+    let values = values.map(|(flat, mut texts)| {
+        for (i, t) in texts.iter_mut().enumerate() {
+            if !t.is_empty() && base.get(i) == Some(t) {
+                t.clear();
+                same_texts.push(i);
+            }
+        }
+        (flat, texts)
+    });
+    Request::Params { values, same_texts }
 }
 
 fn env_secs(k: &str) -> Option<u64> {
@@ -180,6 +199,8 @@ pub struct HelperStatus {
     pub name: String,
     pub version: String,
     pub loads: Vec<String>,
+    /// Extensions of the preset files it reads.
+    pub presets: Vec<String>,
     pub running: bool,
     pub effects: usize,
     pub restarts: usize,
@@ -273,6 +294,34 @@ impl Helper {
             }
             Ok(Reply::Error { message }) => Err(message),
             Ok(other) => Err(format!("unexpected reply to load: {other:?}")),
+            Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),
+        }
+    }
+
+    /// Whether the helper reads preset files with extension `ext`.
+    pub fn reads_presets(&self, ext: &str) -> bool {
+        lock(&self.info).presets.iter().any(|e| e.eq_ignore_ascii_case(ext))
+    }
+
+    /// The presets each of `paths` holds for the helper's effects ([`Request::PresetTargets`]).
+    pub fn preset_targets(&self, paths: &[String]) -> Result<Vec<Vec<PresetTarget>>, String> {
+        let _turn = self.take_turn()?;
+        match self.with_conn(|c| c.call(&Request::PresetTargets { paths: paths.to_vec() }, load_timeout())) {
+            Ok(Reply::PresetTargets { targets }) if targets.len() == paths.len() => Ok(targets),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected reply to preset_targets: {other:?}")),
+            Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),
+        }
+    }
+
+    /// The effects preset `path` holds, with their values ([`Request::ReadPreset`]).
+    pub fn read_preset(&self, path: &str, pick: Option<&str>, layer_size: [f64; 2]) -> Result<(Vec<PresetEffect>, Vec<String>), String> {
+        let _turn = self.take_turn()?;
+        let req = Request::ReadPreset { path: path.to_string(), pick: pick.map(str::to_string), layer_size };
+        match self.with_conn(|c| c.call(&req, load_timeout())) {
+            Ok(Reply::Preset { effects, skipped }) => Ok((effects, skipped)),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected reply to read_preset: {other:?}")),
             Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),
         }
     }
@@ -474,10 +523,10 @@ impl Helper {
         };
         let mut c = Conn { child, input, written, rx, exchange, top: 0, last_used: Instant::now(), generation };
         let frames = c.exchange.path().to_string_lossy().into_owned();
-        match c.call(&Request::Hello { version: PROTOCOL_VERSION, frames }, load_timeout()) {
-            Ok(Reply::Hello { version, name, helper_version, loads }) if version == PROTOCOL_VERSION => {
+        match c.call(&Request::Hello { version: PROTOCOL_VERSION, frames, buttons: true }, load_timeout()) {
+            Ok(Reply::Hello { version, name, helper_version, loads, presets }) if version == PROTOCOL_VERSION => {
                 let mut i = lock(&self.info);
-                (i.name, i.version, i.loads) = (name, helper_version, loads);
+                (i.name, i.version, i.loads, i.presets) = (name, helper_version, loads, presets);
             }
             Ok(Reply::Hello { version, .. }) => {
                 c.stop();
@@ -511,6 +560,76 @@ impl Helper {
         Ok(c)
     }
 
+    fn press(&self, effect: &str, param: &str, params: &PluginParams, time: f64, layer_size: [f64; 2], instance: u64) -> Result<Vec<ParamChange>, String> {
+        let _turn = self.take_turn()?;
+        let req = Request::Press {
+            effect: effect.to_string(),
+            instance,
+            param: param.to_string(),
+            time,
+            layer_size,
+            flat: params.flat.to_vec(),
+            texts: params.texts.to_vec(),
+        };
+        match self.with_conn(|c| c.call(&req, load_timeout())) {
+            Ok(Reply::Changes { changes }) => Ok(changes),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected reply to press: {other:?}")),
+            Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),
+        }
+    }
+
+    /// What the instance set on its own, without waiting: nothing while another thread uses the
+    /// helper or it is not running (the caller asks again later). Meanwhile the helper may ask
+    /// `host` for the layer (a window a button opened reads frames).
+    fn changes(&self, effect: &str, instance: u64, host: &dyn PluginHost) -> Vec<ParamChange> {
+        let me = std::thread::current().id();
+        {
+            let mut t = lock(&self.turn);
+            if t.owner.is_some() {
+                return vec![];
+            }
+            t.owner = Some(me);
+            t.depth = 1;
+        }
+        let _turn = TurnGuard(self);
+        let (base, started) = {
+            let g = lock(&self.conn);
+            let Some(c) = g.as_ref() else { return vec![] };
+            (c.top, c.generation)
+        };
+        let mut next = Request::Changes { effect: effect.to_string(), instance };
+        let out = loop {
+            // (`with_running` logs and drops a broken process itself)
+            let reply = match self.with_running(started, |c| c.call(&next, HEARTBEAT_TIMEOUT)) {
+                Ok(r) => r,
+                Err(Failure::Refused(e)) => {
+                    self.note_error(&e);
+                    break vec![];
+                }
+                Err(Failure::Broken(_)) => break vec![],
+            };
+            let answer = match reply {
+                Reply::Changes { changes } => break changes,
+                Reply::InputAt { time } => self.send_image(host.input_at(time), started),
+                Reply::LayerInput { param, time } => self.send_image(host.layer_input(&param, time), started),
+                Reply::ParamsAt { time, .. } => Ok(Request::Params { values: host.params_at(time), same_texts: vec![] }),
+                _ => break vec![],
+            };
+            match answer {
+                Ok(q) => next = q,
+                Err(_) => break vec![],
+            }
+        };
+        // Free the images handed over (if the same process is still running).
+        if let Some(c) = lock(&self.conn).as_mut()
+            && c.generation == started
+        {
+            c.top = base;
+        }
+        out
+    }
+
     fn padding(&self, effect: &str, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], instance: u64) -> Result<u32, String> {
         let _turn = self.take_turn()?;
         let req = Request::Padding { effect: effect.to_string(), instance, time, scale, layer_size, flat: params.flat.to_vec(), texts: params.texts.to_vec() };
@@ -525,7 +644,8 @@ impl Helper {
     /// Render one frame through the helper. Images live on a stack in the exchange file: the
     /// frame first, then whatever the helper asks for, freed again when the render ends (nested
     /// renders stack above).
-    fn render(&self, effect: &str, frame: &mut PluginFrame, params: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<(), Failure> {
+    /// `Ok(varies)`: see [`Reply::Done`].
+    fn render(&self, effect: &str, frame: &mut PluginFrame, params: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<bool, Failure> {
         let _turn = self.take_turn().map_err(Failure::Refused)?;
         // The generation of the process this render runs on: taken inside `with_conn`, which
         // may start the process (after a crash or `stop`), so it is never that of a dead one.
@@ -558,6 +678,8 @@ impl Helper {
                 .collect(),
             frame_rate: host.frame_rate(),
             frame_range: host.frame_range(),
+            params_static: host.params_static(),
+            bit_depth: Some(host.bit_depth()),
         });
         let result = self.converse(req, frame, &at, host, started);
         // Free this render's images (if the same process is still running).
@@ -569,18 +691,24 @@ impl Helper {
         result
     }
 
-    fn converse(&self, req: Request, frame: &mut PluginFrame, at: &ImageRef, host: &dyn PluginHost, started: u64) -> Result<(), Failure> {
+    fn converse(&self, req: Request, frame: &mut PluginFrame, at: &ImageRef, host: &dyn PluginHost, started: u64) -> Result<bool, Failure> {
+        let base_texts = match &req {
+            Request::Render(r) => r.texts.clone(),
+            _ => vec![],
+        };
         let mut next = req;
         loop {
             let reply = self.with_running(started, |c| c.call(&next, render_timeout()))?;
             next = match reply {
-                Reply::Done => return self.with_running(started, |c| c.exchange.read_into(at, frame.pixels).map_err(Failure::Broken)),
+                Reply::Done { varies } => {
+                    return self.with_running(started, |c| c.exchange.read_into(at, frame.pixels).map_err(Failure::Broken)).map(|()| varies);
+                }
                 Reply::Error { message } => return Err(Failure::Refused(message)),
                 // Host callbacks run without holding the process, so they may render through
                 // this helper again (on this thread: the turn is re-entered).
                 Reply::InputAt { time } => self.send_image(host.input_at(time), started)?,
                 Reply::LayerInput { param, time } => self.send_image(host.layer_input(&param, time), started)?,
-                Reply::ParamsAt { time } => Request::Params { values: host.params_at(time) },
+                Reply::ParamsAt { time, texts_known } => params_answer(host.params_at(time), if texts_known { &base_texts } else { &[] }),
                 other => return Err(Failure::Broken(format!("unexpected reply during a render: {other:?}"))),
             };
         }
@@ -619,11 +747,13 @@ pub struct HelperEffect {
     helper: Arc<Helper>,
     manifest: PluginManifest,
     padding: bool,
+    /// A render reported that the picture changes over time on a still input.
+    varies: std::sync::atomic::AtomicBool,
 }
 
 impl HelperEffect {
     pub fn new(helper: Arc<Helper>, remote: RemoteEffect) -> HelperEffect {
-        HelperEffect { helper, manifest: remote.manifest, padding: remote.padding }
+        HelperEffect { helper, manifest: remote.manifest, padding: remote.padding, varies: std::sync::atomic::AtomicBool::new(false) }
     }
 }
 
@@ -661,6 +791,11 @@ impl EffectPlugin for HelperEffect {
         format!("helper: {}", self.helper.program.display())
     }
 
+    // The frame cache keys this layer by time once a render said so (the first frame may stay cached).
+    fn reads_other_times(&self) -> bool {
+        self.varies.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn padding(&self, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], instance_key: u64) -> u32 {
         if !self.padding || blocklist::is_blocked(&self.manifest.id) {
             return 0;
@@ -674,6 +809,18 @@ impl EffectPlugin for HelperEffect {
         }
     }
 
+    fn press(&self, id: &str, params: &PluginParams, time: f64, layer_size: [f64; 2], instance_key: u64) -> Result<Vec<ParamChange>, String> {
+        self.helper.press(&self.manifest.id, id, params, time, layer_size, instance_key)
+    }
+
+    fn changes(&self, instance_key: u64) -> Vec<ParamChange> {
+        self.helper.changes(&self.manifest.id, instance_key, &NoHost)
+    }
+
+    fn changes_with(&self, instance_key: u64, host: &dyn PluginHost) -> Vec<ParamChange> {
+        self.helper.changes(&self.manifest.id, instance_key, host)
+    }
+
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<(), String> {
         let id = &self.manifest.id;
         if blocklist::is_blocked(id) {
@@ -684,12 +831,34 @@ impl EffectPlugin for HelperEffect {
             ));
         }
         match self.helper.render(id, frame, params, time, host) {
-            Ok(()) => Ok(()),
+            Ok(varies) => {
+                if varies {
+                    self.varies.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            }
             Err(Failure::Refused(e)) => Err(e),
             Err(Failure::Broken(e)) => {
                 blocklist::note_crash(id);
                 Err(format!("{}: the effect helper failed: {e}", self.manifest.name))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_answer_omits_only_texts_equal_to_the_request() {
+        let base = vec!["big".to_string(), "x".into(), String::new()];
+        let got = params_answer(Some((vec![1.0], vec!["big".into(), "y".into(), String::new(), "extra".into()])), &base);
+        // Index 0 is unchanged (omitted); 1 changed at that time; empty and extra texts go as they are.
+        assert_eq!(got, Request::Params { values: Some((vec![1.0], vec![String::new(), "y".into(), String::new(), "extra".into()])), same_texts: vec![0] });
+        // Without a base (an older helper didn't ask for it) everything is sent.
+        let full = params_answer(Some((vec![], vec!["big".into()])), &[]);
+        assert_eq!(full, Request::Params { values: Some((vec![], vec!["big".into()])), same_texts: vec![] });
+        assert_eq!(params_answer(None, &base), Request::Params { values: None, same_texts: vec![] });
     }
 }

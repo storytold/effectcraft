@@ -234,6 +234,12 @@ fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
     fn scan(retry: bool) -> serde_json::Value {
         hh::scan_paths(&hh::default_search_paths(config_dir().as_deref()), retry)
     }
+    effectcraft_engine::commands::plugin_presets::set_reader(effectcraft_engine::commands::plugin_presets::PresetReader {
+        extensions: hh::preset_extensions,
+        readers: hh::preset_readers,
+        targets: hh::preset_targets,
+        read: hh::read_preset,
+    });
     Some(effectcraft_engine::HelperHooks { scan, load: hh::load_path, list: hh::list })
 }
 
@@ -247,14 +253,24 @@ fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
 /// folder can't set, starts them without a request (`docs/external-helpers.md`). The desktop app
 /// and the CLI share this. Returns what the scan reported as errors.
 pub fn start_helpers_if_opted_in(s: &mut Session) -> Vec<String> {
-    start_helpers_when(s, std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1"))
+    start_helpers_when(s, opted_in(), false)
 }
 
-fn start_helpers_when(s: &mut Session, opted_in: bool) -> Vec<String> {
+/// [`start_helpers_if_opted_in`] for the desktop app: the window opens without waiting for
+/// plug-ins a helper still has to open (their effects show when they are ready).
+pub fn start_helpers_in_background_if_opted_in(s: &mut Session) -> Vec<String> {
+    start_helpers_when(s, opted_in(), true)
+}
+
+fn opted_in() -> bool {
+    std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1")
+}
+
+fn start_helpers_when(s: &mut Session, opted_in: bool, background: bool) -> Vec<String> {
     if !opted_in || s.helpers.is_none() {
         return Vec::new();
     }
-    match s.execute("effect.helpers.scan", serde_json::json!({})) {
+    match s.execute("effect.helpers.scan", serde_json::json!({"background": background})) {
         Ok(r) => r["errors"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap_or("error").to_string()).collect(),
         Err(e) => vec![e.to_string()],
     }

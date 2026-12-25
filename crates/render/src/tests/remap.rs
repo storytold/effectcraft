@@ -76,6 +76,9 @@ fn layer_span_is_the_source_duration_in_layer_time() {
     let (first, end) = crate::eval::layer_span(&p, &pre).expect("a nested comp has a duration");
     assert!(first.abs() < 1e-9 && (end - 2.5).abs() < 1e-9);
     assert_eq!(crate::eval::layer_span(&p, &sol), None, "solids have no duration");
+    // Plug-ins get a solid's visible span instead (a 4 s comp's layer: 0 to 4 s).
+    let (first, end) = crate::eval::plugin_span(&p, &sol).expect("plug-ins get the visible span");
+    assert!(first.abs() < 1e-9 && (end - 4.0).abs() < 1e-9, "{first} {end}");
     // Time Remap: layer time is not source time any more, the visible span is reported.
     let mut next = p.next_id;
     let tr = Ids(&mut next).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
