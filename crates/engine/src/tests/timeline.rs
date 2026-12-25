@@ -427,6 +427,31 @@ fn graph_handle_batch_preserves_order_across_stretched_links() {
 }
 
 #[test]
+fn graph_handle_batch_tolerates_a_linked_property_with_fewer_keys() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let path = "transform/opacity";
+    animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let control = s.execute("essential.addProperty", json!({"layer": a, "path": path})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"control": control, "layer": b, "path": path})).unwrap();
+    // Put the link out of step without a sync: the peer lacks the last key.
+    let (cid, uid) = (s.active_comp_id().unwrap(), prop(&s, b, path).uid);
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(b)).unwrap().props.find_mut(uid).unwrap().keys.pop();
+    assert!(prop(&s, b, path).keys.len() < prop(&s, a, path).keys.len());
+    let updates = [
+        json!({"layer": a, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": b, "path": path, "time": 0, "side": "out", "speed": 40}),
+        json!({"layer": a, "path": path, "time": 2, "side": "in", "speed": 60}),
+        json!({"layer": b, "path": path, "time": 1, "side": "in", "speed": 80}),
+    ];
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    // The final sync brings the peer back in step with the lead.
+    let (lead, peer) = (prop(&s, a, path), prop(&s, b, path));
+    assert_eq!(peer.keys.len(), lead.keys.len());
+    assert_eq!(peer.keys[2].in_ease, lead.keys[2].in_ease);
+}
+
+#[test]
 fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
     let (mut s, l) = setup();
     let path = "transform/scale";

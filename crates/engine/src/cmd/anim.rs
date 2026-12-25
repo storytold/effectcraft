@@ -484,18 +484,25 @@ fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &V
     }
     // sync_links copies keys in order, converting only their times. Share this edit at
     // the same index so the next handle sees it in its own layer time, even under stretch.
+    // Like sync_links, skip a peer that is missing, not linkable or has no key at this index:
+    // the final sync in Session::edit copies the lead's keys to it.
     if peers.len() > 1 {
         let (inn, out) = (k.in_interp, k.out_interp);
         let (in_ease, out_ease) = (k.in_ease.clone(), k.out_ease.clone());
-        for &(layer, prop) in peers {
-            if (layer, prop) == (lid, uid) {
+        let comp = proj.comp(cid);
+        let src = comp.and_then(|c| c.layer(lid)).and_then(|l| l.props.find(uid));
+        let targets: Vec<(LayerId, Uid)> = peers
+            .iter()
+            .copied()
+            .filter(|&(layer, prop)| {
+                let dst = comp.and_then(|c| c.layer(layer)).and_then(|l| l.props.find(prop));
+                (layer, prop) != (lid, uid) && src.zip(dst).is_some_and(|(a, b)| effectcraft_project::essential::linkable(a, b) && b.keys.len() > i)
+            })
+            .collect();
+        for (layer, prop) in targets {
+            let Some(key) = super::layer_mut(proj, cid, layer).ok().and_then(|l| l.props.find_mut(prop)).and_then(|p| p.keys.get_mut(i)) else {
                 continue;
-            }
-            let key = super::layer_mut(proj, cid, layer)?
-                .props
-                .find_mut(prop)
-                .and_then(|p| p.keys.get_mut(i))
-                .ok_or_else(|| bad("keys.setEase", "missing linked keyframe"))?;
+            };
             key.in_interp = inn;
             key.out_interp = out;
             key.in_ease.clone_from(&in_ease);
