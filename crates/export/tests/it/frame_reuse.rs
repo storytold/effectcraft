@@ -1,7 +1,7 @@
 //! Compare native output to the same export without room for retained frames.
 use std::fs;
 
-use effectcraft_export::render_queue::{Channels, OutputFormat, OutputModule, RenderSettings, TimeSpan, sequence_path};
+use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan, sequence_path};
 use effectcraft_export::{Job, JobOptions, export};
 use effectcraft_render::NoFootage;
 
@@ -11,13 +11,16 @@ fn render(output: &OutputModule, budget: Option<usize>) -> (Vec<Vec<u8>>, Vec<u6
     // The solid starts mid-batch after a hold. Another hold follows the cut.
     let (project, comp) = project(None);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("test_[#####].png");
+    let png = output.format == OutputFormat::PngSequence;
+    let path = dir.path().join(if png { "test_[#####].png" } else { "test.mov" });
     let path = path.to_str().unwrap();
-    // A whole skipped batch and a missing batch end.
-    for k in [2, 3, 7] {
-        fs::write(sequence_path(path, k), b"existing").unwrap();
+    if png {
+        // A whole skipped batch and a missing batch end.
+        for k in [2, 3, 7] {
+            fs::write(sequence_path(path, k), b"existing").unwrap();
+        }
     }
-    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, skip_existing: true, ..Default::default() };
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, skip_existing: png, ..Default::default() };
     let job = Job {
         project: &project,
         comp,
@@ -37,7 +40,12 @@ fn render(output: &OutputModule, budget: Option<usize>) -> (Vec<Vec<u8>>, Vec<u6
         true
     })
     .unwrap();
-    let files = (0..report.frames).map(|k| fs::read(sequence_path(path, k as i64)).unwrap()).collect();
+    let files = if png {
+        (0..report.frames).map(|k| fs::read(sequence_path(path, k as i64)).unwrap()).collect()
+    } else {
+        assert!(report.audio);
+        vec![fs::read(path).unwrap()]
+    };
     (files, progress, report.bytes)
 }
 
@@ -49,5 +57,21 @@ fn repeated_pngs_match_fresh_files_across_skips_and_a_cut() {
         assert_ne!(actual.0[4], actual.0[5]);
         assert_eq!(actual.0[7], b"existing");
         assert_eq!(actual, render(&output, Some(0)));
+    });
+}
+
+#[test]
+fn repeated_prores_samples_match_fresh_movies_with_pcm_across_profiles() {
+    use ProResProfile::*;
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
+        for profile in [Proxy, Lt, Standard, Hq, P4444, P4444Xq] {
+            let output = OutputModule {
+                channels: if profile.is_4444() { Channels::Rgba } else { Channels::Rgb },
+                prores_profile: profile,
+                audio: AudioOutput::On,
+                ..OutputModule::for_format(OutputFormat::ProRes)
+            };
+            assert!(render(&output, None) == render(&output, Some(0)), "{profile:?} MOV, progress or byte count changed");
+        }
     });
 }

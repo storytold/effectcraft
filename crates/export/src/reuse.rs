@@ -41,6 +41,7 @@ impl<T> Reuse<T> {
     pub(crate) fn new(cx: &Cx, w: u32, h: u32, total: u64) -> Option<Self> {
         let bytes = match cx.output.format {
             OutputFormat::PngSequence if cx.output.channels == Channels::Rgba => 2 * PAIR_BYTES,
+            OutputFormat::ProRes => PAIR_BYTES,
             _ => return None,
         };
         let batch = batch_size();
@@ -74,10 +75,14 @@ impl<T> Reuse<T> {
         self.missed = false;
     }
 
+    pub(crate) fn fits(raw: usize, encoded: usize) -> bool {
+        raw.checked_add(encoded).is_some_and(|bytes| bytes <= PAIR_BYTES)
+    }
+
     /// Seeding is free. After two consecutive misses drop the slot for the
     /// remainder of this export, even if the motion eventually stops.
     pub(crate) fn replacement(&self, rgba: Vec<u8>, encoded: T, capacity: usize) -> Option<Self> {
-        if self.missed || rgba.capacity().checked_add(capacity)? > PAIR_BYTES {
+        if self.missed || !Self::fits(rgba.capacity(), capacity) {
             return None;
         }
         Some(Self { reservation: self.reservation.clone(), previous: Some((rgba, encoded)), missed: self.previous.is_some() })
