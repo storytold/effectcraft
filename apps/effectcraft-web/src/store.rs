@@ -464,6 +464,24 @@ impl Mirror {
             .collect()
     }
 
+    /// Exclude this flush's failures until retry, preserving first-change order.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn take_unfailed(&mut self, failed: &[String]) -> Vec<Pending> {
+        let mut pending = self.take_pending();
+        if failed.is_empty() {
+            return pending;
+        }
+        // Avoid building a large index for a small wave of edits.
+        let mut keys = HashSet::new();
+        if failed.len() >= 128 && pending.len() >= 128 && pending.len() >= failed.len().div_ceil(8) && keys.try_reserve(failed.len()).is_ok() {
+            keys.extend(failed.iter().map(String::as_str));
+            pending.retain(|p| !keys.contains(p.key.as_str()));
+        } else {
+            pending.retain(|p| !failed.contains(&p.key));
+        }
+        pending
+    }
+
     /// The writes to flush, one per changed key with its latest state (a put, or a delete when
     /// the key is gone or no longer persisted). Keys a prior gate holds back stay pending
     /// ([`Mirror::held`]): queue order alone would still write the replacement after a
@@ -1138,6 +1156,35 @@ mod tests {
             m.gate_prior("α/x", 3, 4, stage);
             for key in ["files/α/x", "filesα/x", "files//α/x", "prior-against/α/x", "prior/α/x", "prior-againstα/x", "files/α/x/"] {
                 assert_eq!(m.held(key), key == "files/α/x" || (stage == PriorStage::Prior && key == "prior-against/α/x"), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_edits_wait_for_retry_and_send_the_latest_state_in_order() {
+        for n in [4, 512] {
+            let mut m = Mirror::default();
+            let failed: Vec<_> = (0..n).map(|i| format!("files/{i}")).collect();
+            for (i, key) in failed.iter().enumerate() {
+                m.put(key, Arc::from([1]), 1.0, true);
+                if i % 2 == 0 {
+                    m.remove(key);
+                }
+                m.retry(&format!("other/{i}"));
+            }
+            let ready = m.take_unfailed(&failed);
+            assert_eq!(ready.len(), n);
+            for (i, p) in ready.iter().enumerate() {
+                assert_eq!(p.key, format!("other/{i}"));
+            }
+            for key in &failed {
+                m.retry(key);
+            }
+            let retry = m.take_unfailed(&[]);
+            assert_eq!(retry.len(), n);
+            for (i, p) in retry.iter().enumerate() {
+                assert_eq!(p.key, failed[i]);
+                assert_eq!(p.data.is_some(), i % 2 != 0);
             }
         }
     }
