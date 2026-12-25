@@ -342,7 +342,6 @@ fn storage_overflow_moves_files_to_the_overflow_folder() {
 #[test]
 fn storage_overflow_estimates_streamed_outputs_before_creation() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
-    let mut results = Vec::new();
     for (format, webm_codec) in [
         (OutputFormat::Uncompressed, WebmVideoCodec::Vp9),
         (OutputFormat::H264, WebmVideoCodec::Vp9),
@@ -357,14 +356,16 @@ fn storage_overflow_estimates_streamed_outputs_before_creation() {
             let (r, files) = run_with(&p, cid, &custom(0.0, end), &om, "/primary/movie", opts, false);
             let report = r.unwrap();
             assert_eq!(files.lock().unwrap()[0].0, report.path);
-            (q.used.into_inner().unwrap(), report.overflow)
+            (q.used.into_inner().unwrap(), report)
         };
-        let (short, _) = estimate(0.04, u64::MAX);
+        let (short, primary) = estimate(0.04, u64::MAX);
         let (long, _) = estimate(0.12, u64::MAX);
-        let (_, overflow) = estimate(0.12, short);
-        results.push((format, webm_codec, short, long, overflow.len()));
+        assert!(long > short, "{format:?} {webm_codec:?}: {short} vs {long}");
+        assert!(primary.overflow.is_empty());
+        let (_, moved) = estimate(0.12, short);
+        assert!(std::path::Path::new(&moved.path).starts_with("/overflow"), "{format:?} {webm_codec:?}");
+        assert_eq!(moved.overflow, [moved.path]);
     }
-    assert!(results.iter().all(|(_, _, short, long, overflow)| long > short && *overflow == 1), "{results:?}");
 }
 
 #[test]
