@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn yuv420_matches_the_reference() {
         // Every 8-bit level in every channel, odd sizes, and pseudo-random pixels.
-        for (w, h) in [(1, 1), (2, 2), (3, 5), (17, 9), (64, 33)] {
+        for (w, h) in [(1, 1), (1, 9), (2, 2), (3, 5), (17, 9), (64, 33), (512, 256)] {
             let mut rgba = vec![0u8; w * h * 4];
             let mut seed = (w * 31 + h) as u32;
             for (i, b) in rgba.iter_mut().enumerate() {
