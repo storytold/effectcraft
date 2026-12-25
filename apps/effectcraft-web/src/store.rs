@@ -915,22 +915,32 @@ impl Store {
     /// Stored (persisted) files by kind: `{projects, media, autoSaves}`, each `{count, bytes}`
     /// (the storage manager, `storage.info`).
     pub fn usage(&self) -> serde_json::Value {
+        let mut projects = (0u64, 0u64);
+        let mut media = (0u64, 0u64);
+        let mut autosaves = (0u64, 0u64);
+        {
+            let m = self.lock();
+            for (key, entry) in m.under(FILES) {
+                if !entry.persist {
+                    continue;
+                }
+                let Some(path) = key_path(key) else { continue };
+                let totals = match FileKind::of(path) {
+                    FileKind::Project => &mut projects,
+                    FileKind::Media => &mut media,
+                    FileKind::AutoSave => &mut autosaves,
+                };
+                totals.0 += 1;
+                totals.1 += entry.data.len() as u64;
+            }
+            // Count every kept prior, including orphans, without reading its identity.
+            for (_, entry) in m.under(&format!("{PRIOR}/")) {
+                media.0 += 1;
+                media.1 += entry.data.len() as u64;
+            }
+        }
         let mut out = serde_json::Map::new();
-        for k in [FileKind::Project, FileKind::Media, FileKind::AutoSave] {
-            let (mut count, mut bytes) = (0u64, 0u64);
-            for (path, n, _, persisted) in self.files() {
-                if persisted && FileKind::of(&path) == k {
-                    count += 1;
-                    bytes += n as u64;
-                }
-            }
-            if k == FileKind::Media {
-                // Kept prior revisions are media the storage holds too.
-                for (_, data, _) in self.priors() {
-                    count += 1;
-                    bytes += data.len() as u64;
-                }
-            }
+        for (k, (count, bytes)) in [(FileKind::Project, projects), (FileKind::Media, media), (FileKind::AutoSave, autosaves)] {
             out.insert(k.name().into(), serde_json::json!({"count": count, "bytes": bytes}));
         }
         out.into()
@@ -1254,6 +1264,19 @@ mod tests {
                 assert_eq!(tree(path).list(&dir, filter), full.list(&dir, filter));
             }
         }
+    }
+
+    #[test]
+    fn usage_counts_orphan_priors_but_excludes_identities_and_malformed_keys() {
+        let s = store();
+        for key in ["files/a.ECPROJ", "files/b Auto-Save 2.ecproj", "files", "filesX/a", "prior-against/a", "prior/a"] {
+            s.lock().load(key, Arc::from([1, 2]), 0.0);
+        }
+        s.lock().put("prior/b", Arc::from([1]), 0.0, false);
+        let u = s.usage();
+        assert_eq!(u["projects"], serde_json::json!({"count": 1, "bytes": 2}));
+        assert_eq!(u["autoSaves"], u["projects"]);
+        assert_eq!(u["media"], serde_json::json!({"count": 2, "bytes": 3}));
     }
 
     #[test]
