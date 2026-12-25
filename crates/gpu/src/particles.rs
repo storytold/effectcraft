@@ -152,6 +152,17 @@ fn uniforms(req: &SimRequest, n: u32, s0: u64, prev_n: u32) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Most particle updates (particles × steps from the latest checkpoint) one dispatch is given.
+/// An ordinary scene is orders of magnitude below it (a million particles over ten minutes of 30
+/// steps a second is 2e10); what a project's birth rate and lifetimes can ask for is not. Past it
+/// the simulation is left to the CPU path, which bounds its own.
+const MAX_UPDATES: u64 = 1 << 37;
+
+/// Whether `n` particles over the steps after checkpoint `s0` up to `steps` fit [`MAX_UPDATES`].
+fn within_update_budget(n: u32, steps: u64, s0: u64) -> bool {
+    u64::from(n).saturating_mul(steps.saturating_sub(s0)) <= MAX_UPDATES
+}
+
 /// Simulate `req` (see [`effectcraft_effects::psim::ParticleSim`]).
 ///
 /// With deferred readbacks (a browser worker) the state's readback is keyed by the request
@@ -219,6 +230,9 @@ pub(crate) fn simulate(g: &GpuContext, req: &SimRequest) -> Option<Vec<SimPartic
             None => (0, None, 0),
         }
     };
+    if !within_update_budget(n, req.steps, s0) {
+        return None;
+    }
     let d = &g.device;
     let births: Vec<u8> = req.births.iter().flat_map(|b| b.to_le_bytes()).collect();
     let births = g.buffer_init(Some("births"), &births, wgpu::BufferUsages::STORAGE);
@@ -323,3 +337,17 @@ fn keep_checkpoint(g: &GpuContext, req: &SimRequest, n: u32, next: wgpu::Buffer,
 
 pub(crate) type PipesCell = OnceLock<Pipes>;
 pub(crate) type StatesCell = Mutex<Checkpoints>;
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn the_update_budget_counts_particles_by_steps_since_the_checkpoint() {
+        assert!(within_update_budget(100_000, 30 * 3600, 0));
+        assert!(!within_update_budget(u32::MAX, 1 << 30, 0));
+        // A late checkpoint leaves little to run, however many steps the target is.
+        assert!(within_update_budget(u32::MAX, 1 << 30, (1 << 30) - 4));
+        assert!(!within_update_budget(1, u64::MAX, 0));
+    }
+}
