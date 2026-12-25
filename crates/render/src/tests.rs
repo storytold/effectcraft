@@ -2644,3 +2644,27 @@ fn elongated_solids_stay_within_the_pixel_cap_after_rounding() {
     let (s, pw, ph) = solid_size(5000, 5000, 1.0);
     assert!((s - 0.8).abs() < 0.01 && pw * ph <= 16_000_000);
 }
+
+#[test]
+fn precomp_cycle_checks_distinguish_direction_and_snapshot() {
+    let (mut p, root, comp) = setup();
+    let mut parent = root;
+    for _ in 0..64 {
+        let child = p.add_item("Nested", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+        let layer = build::layer(&mut p, &comp, "Child", LayerSource::Comp { item: child }, (200, 100), None);
+        p.comp_mut(parent).unwrap().layers.push(layer);
+        parent = child;
+    }
+    let mut cyclic = p.clone();
+    let back = build::layer(&mut cyclic, &comp, "Back", LayerSource::Comp { item: root }, (200, 100), None);
+    cyclic.comp_mut(parent).unwrap().layers.push(back);
+    for project in [&p, &cyclic] {
+        let checks = crate::pipeline::CycleChecks::default();
+        let r = crate::Renderer { cycle_checks: Some(&checks), ..crate::Renderer::new(project, &crate::NoFootage, Default::default()) };
+        for (outer, inner) in [(root, parent), (parent, root), (root, root), (root, ItemId(u64::MAX))] {
+            let expected = project.comp_contains(outer, inner);
+            assert_eq!(r.comp_contains(outer, inner), expected);
+            assert_eq!(r.nested().comp_contains(outer, inner), expected);
+        }
+    }
+}
