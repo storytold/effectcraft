@@ -684,12 +684,32 @@ impl<'a> Cx<'a> {
         // CPU after GPU pixels have already been written, including across output modules.
         let n = PROBE_FRAMES.min(ks.len().saturating_sub(1) / 2);
         if n == 0 {
-            self.decide(Choice {
-                renderer: crate::JobRenderer::Gpu,
-                gpu_ms: None,
-                cpu_ms: None,
-                why: "the project's renderer (too few pending frames to measure)",
-            });
+            // A memory-limited window (or a resumed sequence) can hand over
+            // one or two frames of a long job. Measure by re-rendering the
+            // first frame sequentially on each compositor, within the cap,
+            // rather than settling on the GPU unmeasured. Sequential CPU
+            // timing understates its parallel throughput, so the CPU still
+            // wins only when clearly faster per frame.
+            let first = ks[0];
+            let logged = || self.frame_times.as_ref().map_or(0, |ft| ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
+            let log0 = logged();
+            let measure = |on: crate::JobRenderer| {
+                drop(render(first, on));
+                let t0 = Instant::now();
+                for _ in 0..PROBE_FRAMES {
+                    drop(render(first, on));
+                }
+                t0.elapsed().as_secs_f64() * 1e3 / PROBE_FRAMES as f64
+            };
+            let gpu_ms = measure(crate::JobRenderer::Gpu);
+            let cpu_ms = measure(crate::JobRenderer::Cpu);
+            if let Some(ft) = &self.frame_times {
+                let mut v = ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                v.truncate(log0);
+            }
+            let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
+            let renderer = pick_renderer(gpu_ms, Some(cpu_ms));
+            self.decide(Choice { renderer, gpu_ms, cpu_ms: Some(cpu_ms), why: "measured on the first frame (memory-limited window)" });
             return vec![];
         }
         let (Some(&first), Some(gpu_ks), Some(cpu_ks)) = (ks.first(), ks.get(1..1 + n), ks.get(1 + n..ks.len().min(1 + n + PROBE_CPU_FRAMES))) else {

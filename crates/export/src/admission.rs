@@ -69,9 +69,15 @@ fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) ->
     let resized = pixels(size);
     let coded = pixels(output.format.coded_size(size.0, size.1));
     // Source and destination (including pad before a downsize), or two
-    // fields and their woven result.
+    // fields and their woven result. Crop then resize keeps three live:
+    // the original, the cropped image and the resized result.
     let source = pixels((w, h));
-    let surfaces = source.max(crop).max(resized).saturating_mul(2);
+    let cropped_dims = (cropped(w, l, r), cropped(h, t, b));
+    let surfaces = if (t, l, b, r) != (0, 0, 0, 0) && output.resize.enabled && size != (cropped_dims.0 as u32, cropped_dims.1 as u32) {
+        source.saturating_add(crop).saturating_add(resized)
+    } else {
+        source.max(crop).max(resized).saturating_mul(2)
+    };
     let surfaces = if settings.field_render == FieldRender::Off { surfaces } else { surfaces.max(source.saturating_mul(3)) };
     // RGBA conversion, plus the previous batch and its pending packets in
     // MP4/MOV. Use the larger footprint across codec rounding.
@@ -159,5 +165,16 @@ mod tests {
         output.crop.enabled = true;
         output.crop.left = -1024;
         assert!(frame_bytes(&comp, &settings, &output) > down);
+        // Crop one pixel, resize back: original, cropped and resized images
+        // are live together, so the estimate exceeds a plain same-size resize.
+        let mut plain = OutputModule::for_format(OutputFormat::PngSequence);
+        plain.resize.enabled = true;
+        plain.resize.width = 1920;
+        plain.resize.height = 1080;
+        plain.resize.lock_aspect = false;
+        let mut cropped = plain.clone();
+        cropped.crop.enabled = true;
+        cropped.crop.left = 1;
+        assert!(frame_bytes(&comp, &settings, &cropped) > frame_bytes(&comp, &settings, &plain));
     }
 }
