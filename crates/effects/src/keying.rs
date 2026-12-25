@@ -895,6 +895,27 @@ mod tests {
         assert!((out.get(0, 0)[1] - 0.8).abs() < 1e-5);
     }
 
+    /// Effect Controls shows the settings the chosen method uses, and only those (#2800).
+    #[test]
+    fn advanced_spill_shows_the_controls_its_method_uses() {
+        let img = Image::filled(1, 1, [0.4, 0.8, 0.1, 1.0]);
+        for method in [0, 1] {
+            let base = run("ec.key.advancedspill", &[("method", Value::Enum(method))], img.clone()).get(0, 0);
+            for (id, v) in [
+                ("ultraSettings/keyColor", Value::Color([0.0, 0.0, 1.0, 1.0])),
+                ("ultraSettings/tolerance", num(5.0)),
+                ("ultraSettings/desaturate", num(100.0)),
+                ("ultraSettings/spillRange", num(100.0)),
+                ("ultraSettings/spillColorCorrection", num(100.0)),
+                ("ultraSettings/lumaCorrection", num(100.0)),
+            ] {
+                let used = run("ec.key.advancedspill", &[("method", Value::Enum(method)), (id, v)], img.clone()).get(0, 0) != base;
+                let shown = crate::catalog::param_shown("ec.key.advancedspill", id, &|p| (p == "method").then_some(Value::Enum(method)));
+                assert_eq!(shown, used, "method {method}: {id}");
+            }
+        }
+    }
+
     #[test]
     fn key_cleaner_defaults_keep_opaque_pixels() {
         let img = green_screen();

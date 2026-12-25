@@ -58,6 +58,11 @@ pub fn param_shown(effect: &str, param: &str, value: &dyn Fn(&str) -> Option<eff
             "targetFullDomeFov" => e("targetProjection") == crate::vr::FULL_DOME,
             _ => true,
         },
+        // Standard finds the spill colour itself; Spill Range and Luma Correction shape its result too.
+        "ec.key.advancedspill" => match param {
+            "ultraSettings/keyColor" | "ultraSettings/tolerance" | "ultraSettings/desaturate" | "ultraSettings/spillColorCorrection" => e("method") == 1,
+            _ => true,
+        },
         "ec.sim.carddance" | "ec.transition.cardwipe" => crate::card3d::shown(param, &e).unwrap_or(true),
         "ec.sim.shatter" => match param {
             "shape/customShatterMap" | "shape/whiteTilesFixed" => e("shape/pattern") == 5,
