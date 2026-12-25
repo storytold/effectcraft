@@ -860,13 +860,17 @@ impl Session {
     /// the project's folder (an unsaved project's against ~/Movies or home). `None` when the comp is gone or the
     /// output is empty ("Needs Output").
     pub fn resolve_output(&self, item: &RenderQueueItem) -> Option<String> {
+        self.resolve_module_output(item, &item.output)
+    }
+
+    pub(crate) fn resolve_module_output(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
         let comp = self.project.comp(item.comp)?;
         let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
-        let tpl = item.output.output.trim();
+        let tpl = module.output.trim();
         if tpl.is_empty() {
             return None;
         }
-        let (w, h) = item.output.output_size(comp, &item.settings);
+        let (w, h) = module.output_size(comp, &item.settings);
         let rate = item.settings.rate(comp);
         let n = item.settings.frame_count(comp) as i64;
         let f0 = item.settings.first_frame(comp);
@@ -874,7 +878,7 @@ impl Session {
         let vars =
             TemplateVars { comp_name: &name, project_name: &pname, width: w, height: h, frame_rate: rate.as_f64(), start_frame: f0, end_frame: f0 + n - 1 };
         // The format's extension exactly once, whatever the name or a save dialog added (#293).
-        let p = item.output.format.with_extension(&expand_template(tpl, item.output.format, &vars));
+        let p = module.format.with_extension(&expand_template(tpl, module.format, &vars));
         let path = std::path::Path::new(&p);
         if path.is_absolute() {
             return Some(p);
@@ -1198,7 +1202,7 @@ impl Session {
             let modes: Vec<_> = items.iter().flatten().map(|o| o.item.settings.proxy_use).collect();
             let req = crate::offload::WorkerRequest {
                 id,
-                project: self.project.to_json(),
+                project: self.project.to_json_compact(),
                 files: crate::offload::files_with_proxies(&self.project, &modes),
                 job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
             };

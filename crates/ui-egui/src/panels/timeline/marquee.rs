@@ -83,7 +83,7 @@ pub(super) fn prepare(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Rw) {
         app.ui.timeline.marquee_preview = None;
     } else if let Some(p) = &app.ui.timeline.marquee_preview {
         g.selected.clone_from(&p.layers);
-        g.sel_keys.clone_from(&p.keys);
+        g.sel_keys = super::KeySelection::new(p.keys.clone());
         g.sel_props.clone_from(&p.props);
     }
     if pressed && ui.is_enabled() && focused && !escape {
@@ -237,13 +237,39 @@ fn preview(st: &effectcraft_engine::EditorState, comp: &Comp, layers: &[u64], ke
         p.props.clear();
     }
     if !keys.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(p.keys.len() + keys.len());
+        seen.extend(p.keys.iter().copied());
         for k in keys.iter().filter(|k| comp.layer(k.layer).is_some_and(|l| !l.switches.locked)) {
-            push(&mut p.keys, *k);
+            if seen.insert(*k) {
+                p.keys.push(*k);
+            }
         }
-        for k in p.keys.clone() {
+        for k in &p.keys {
             push(&mut p.props, (k.layer, k.prop));
             push(&mut p.layers, k.layer);
         }
     }
     p
+}
+
+#[test]
+fn additive_preview_preserves_order_and_distinguishes_keys_at_the_same_time() {
+    use effectcraft_engine::project::{LayerSource, Project, build};
+    use effectcraft_engine::time::{FrameRate, Tick};
+
+    let mut comp = Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(10.0));
+    let l = build::layer(&mut Project::default(), &comp, "Layer", LayerSource::Null, (0, 0), None);
+    let layer = l.id;
+    comp.layers.push(l);
+    let key = |prop, t| KeyRef { layer, prop, time: Tick(t) };
+    let mut state = effectcraft_engine::EditorState::default();
+    state.selected_keys.extend((0..64).rev().map(|t| key(1, t)));
+    let hits = [key(1, 0), key(2, 0), key(2, 0), key(1, -1)];
+    let shown = preview(&state, &comp, &[], &hits, true);
+    let selected = super::KeySelection::new(&shown.keys);
+    assert!(selected.contains(&key(2, 0)));
+    assert!(!selected.contains(&key(2, 1)));
+    let mut expected = state.selected_keys;
+    expected.extend([key(2, 0), key(1, -1)]);
+    assert_eq!(shown.keys, expected);
 }

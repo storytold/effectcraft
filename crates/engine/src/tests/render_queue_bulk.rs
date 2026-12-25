@@ -40,9 +40,48 @@ fn comps_are_added_together_and_undone_together() {
     assert_eq!(r["items"].as_array().map(Vec::len), Some(3));
     let names: Vec<String> = queue.iter().filter_map(|i| s.resolve_output(i)).map(|o| file_name(&o).to_string()).collect();
     assert_eq!(names, ["Alpha.mp4", "Beta.mp4", "Gamma.mp4"], "each output is named after its comp");
+    let mut listed = s.execute("renderQueue.list", json!({})).unwrap();
+    // Only the add command also returns the new id under "item".
+    for row in listed["items"].as_array_mut().unwrap() {
+        assert!(row.get("item").is_none());
+        row["item"] = row["id"].clone();
+    }
+    assert_eq!(listed["items"], r["items"]);
     assert_eq!(s.history.undo.len(), steps + 1, "one undo step");
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.project.render_queue.is_empty(), "one undo removes all three");
+    assert_eq!(s.execute("renderQueue.list", json!({})).unwrap()["items"], json!([]));
+}
+
+#[test]
+fn extra_module_descriptions_match_each_module_as_primary() {
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    s.prefs.export.default_output_folder = "renders".into();
+    let queue = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    let mut resized = queue[0].output.clone();
+    resized.format = OutputFormat::ProRes;
+    resized.resize.enabled = true;
+    resized.output = "[compName]_[width]x[height]".into();
+    let mut empty = resized.clone();
+    empty.output.clear();
+    queue[1].comp = effectcraft_project::ItemId(u64::MAX);
+    for item in queue.iter_mut() {
+        item.extra_outputs = vec![resized.clone(), empty.clone()];
+    }
+    let reply = s.execute("renderQueue.list", json!({})).unwrap();
+    for (i, item) in s.project.render_queue.iter().enumerate() {
+        let expected: Vec<_> = item
+            .extra_outputs
+            .iter()
+            .map(|module| {
+                let mut primary = item.clone();
+                primary.output = module.clone();
+                json!({"summary": module.summary(), "outputPath": s.resolve_output(&primary)})
+            })
+            .collect();
+        assert_eq!(reply["items"][i]["extraOutputs"], Value::Array(expected));
+    }
 }
 
 /// A comp named twice is queued once; an unknown comp or an empty list queues nothing.
