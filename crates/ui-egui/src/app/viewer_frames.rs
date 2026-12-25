@@ -420,11 +420,23 @@ mod tests {
     /// viewer in the process, so the tests that read frame keys run one at a time.
     static LUT_GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Looks at the LUT files once more when a test ends, by return or by panic. Declare it before
+    /// the test's temp directory, so it drops after the directory is gone and still under the lock:
+    /// no watcher sees the file vanish (and moves the generation) during a later test.
+    struct LutCheckOnDrop;
+
+    impl Drop for LutCheckOnDrop {
+        fn drop(&mut self) {
+            effectcraft_engine::lut_reload::check();
+        }
+    }
+
     /// #3493: the viewer shows the frame again once the LUT file it was graded with changes,
     /// though its key was otherwise the same (same project revision, frame and options).
     #[test]
     fn the_viewer_shows_a_lut_file_changed_on_disk() {
         let _serial = LUT_GENERATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _check = LutCheckOnDrop;
         let dir = tempfile::tempdir().unwrap();
         let lut = dir.path().join("viewer.cube");
         let write = |text: &str, secs: u64| {
@@ -460,6 +472,11 @@ mod tests {
         // (what the app's watcher does every two seconds)
         effectcraft_engine::lut_reload::check();
         settle(&mut harness, 255);
+        // The engine follows the LUT file for the whole process. When the test ends, the harness and
+        // the directory go first and `_check` looks last (also if an assertion fails). Frame jobs
+        // are detached: one still running could read the file and register it after that check, so
+        // wait for them first.
+        assert!(harness.state().frames.shutdown(std::time::Duration::from_secs(60)), "a frame job did not end");
     }
 
     /// #3539: a still re-saved at the same size and reloaded as changed on disk keeps the project
