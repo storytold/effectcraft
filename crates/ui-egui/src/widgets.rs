@@ -97,7 +97,8 @@ fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Co
 
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
-/// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
+/// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]); Up and
+/// Down step it by 1, with Shift by 10.
 /// Returns (response, Some(new value) when changed, drag finished).
 pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
     let (rect, out, done, _) = hot_number_step_at(ui, rect_min, id, value, spec, t);
@@ -142,15 +143,25 @@ pub fn hot_number_step_at(
     if let Some(mut buf) = editing {
         let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
+        let text_id = id.with("text");
+        let steps = if ui.is_enabled() && ui.memory(|m| m.has_focus(text_id)) { take_arrow_steps(ui) } else { Vec::new() };
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
         let r = child.add(
             egui::TextEdit::singleline(&mut buf)
-                .id(id.with("text"))
+                .id(text_id)
                 .desired_width(er.width())
                 .font(Tokens::ui(12.0))
                 .margin(egui::Margin::symmetric(2, 1))
                 .lock_focus(true),
         );
+        // After the text typed in the same pass, which the steps start from.
+        if !steps.is_empty()
+            && let Some(v) = crate::num_math::calc(buf.trim().trim_end_matches(suffix), Some(value))
+        {
+            buf = format!("{:.decimals$}", steps.iter().fold(v, |v, by| (v + by).clamp(range.0, range.1)));
+            select_all(ui.ctx(), text_id, &buf);
+            ui.ctx().request_repaint();
+        }
         // The field that holds the keyboard while typed: a hidden one ends its typed value (#4894).
         crate::pointer_wrap::track_typing(&r);
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
@@ -216,6 +227,24 @@ pub fn hot_number_step_at(
         ui.data_mut(|d| d.insert_temp(editing_id, format!("{value:.decimals$}")));
     }
     (rect, out, resp.drag_stopped(), None)
+}
+
+/// Takes the Up and Down presses in a number being typed, in order: 1 each, 10 with Shift, as in
+/// After Effects (#1072).
+fn take_arrow_steps(ui: &Ui) -> Vec<f64> {
+    let mut steps = Vec::new();
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            let egui::Event::Key { key: key @ (egui::Key::ArrowUp | egui::Key::ArrowDown), pressed: true, modifiers: m, .. } = e else { return true };
+            if m.alt || m.ctrl || m.command {
+                return true;
+            }
+            let by = if m.shift { 10.0 } else { 1.0 };
+            steps.push(if *key == egui::Key::ArrowUp { by } else { -by });
+            false
+        });
+    });
+    steps
 }
 
 /// Mark a queued `prop.set` (with `selected`) as the typed `step` it came from, so every other
