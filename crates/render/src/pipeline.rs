@@ -1510,7 +1510,9 @@ impl<'a> Renderer<'a> {
         }
         let fx_margin = effects_margin(ctx, layer)?;
         // (a source that reads whole frames anyway: the whole frame, which the layer cache keeps)
-        if comp_reads_pixels(ctx) || !self.footage.reads_rows(f, ctx.source_time(layer)) {
+        let reads_pixels = || comp_reads_pixels(ctx.comp);
+        let reads_pixels = self.lookup_for(ctx).map_or_else(reads_pixels, |lookup| *lookup.reads_pixels.get_or_init(reads_pixels));
+        if reads_pixels || !self.footage.reads_rows(f, ctx.source_time(layer)) {
             return None;
         }
         // (the transform the compositor places the 2D layer with: a 3D parent's matrix projected
@@ -1993,14 +1995,14 @@ fn effects_margin(ctx: &EvalCtx, layer: &Layer) -> Option<f64> {
 
 /// Does anything in the comp read layers' pixels where it likes: an enabled effect with a layer
 /// parameter set, or an expression (`sampleImage`).
-fn comp_reads_pixels(ctx: &EvalCtx) -> bool {
+fn comp_reads_pixels(comp: &Comp) -> bool {
     fn group(g: &effectcraft_project::PropGroup, effects: bool) -> bool {
         g.children.iter().any(|c| match c {
             effectcraft_project::Node::Prop(p) => p.has_expression() || (effects && matches!(p.value, effectcraft_keyframe::Value::Layer(Some(_)))),
             effectcraft_project::Node::Group(sub) => group(sub, effects || matches!(sub.kind, effectcraft_project::GroupKind::Effect { .. })),
         })
     }
-    ctx.comp.layers.iter().any(|l| group(&l.props, false))
+    comp.layers.iter().any(|l| group(&l.props, false))
 }
 
 /// Snap cells can be finer than 1/16 unit: preserve every coordinate bit so visible

@@ -217,7 +217,14 @@ fn a_footage_layer_read_by_rows_is_not_the_shared_picture() {
     assert!(whole.footage_picture(&ctx, &comp.layers[0]).is_some(), "no region: the shared picture");
     let region = Renderer::new(&p, &Rows, RenderOpts { roi: Some([0.0, 0.0, 96.0, 10.0]), ..Default::default() });
     let Some(ItemKind::Footage(f)) = p.item(item).map(|it| &it.kind) else { panic!("footage") };
+    let lookup = crate::eval::FrameLookup::new(comp);
+    let region = Renderer { frame_lookup: Some(&lookup), ..region };
     assert!(region.footage_rows(&ctx, &comp.layers[0], f).is_some(), "read by rows");
+    // A different snapshot with the same item ID must not inherit permission to read partial rows.
+    let mut edited = comp.clone();
+    edited.layers[0].props.prop_mut("transform/opacity").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    let changed = crate::EvalCtx { comp: &edited, ..ctx };
+    assert!(region.footage_rows(&changed, &edited.layers[0], f).is_none());
     assert!(region.footage_picture(&ctx, &comp.layers[0]).is_none(), "a part of the frame is never shared");
     // #3301 review: a caller that needs the whole layer (Layer panel, sampleImage, effect inputs)
     // reads the whole frame under a region too.
