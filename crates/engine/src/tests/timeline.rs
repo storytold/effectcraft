@@ -1436,6 +1436,39 @@ fn square_x(s: &Session, t: f64) -> f64 {
     (xs[0] + xs[xs.len() - 1]) as f64 / 2.0 + 0.5
 }
 
+/// #1703: a preset with descending source times plays a fresh precomp backwards from the CTI.
+#[test]
+fn a_reverse_time_remap_preset_works_on_a_fresh_layer() {
+    let (mut source, l) = precomp_setup();
+    source.execute("layer.enableTimeRemap", json!({})).unwrap();
+    source.execute("keys.set", json!({"layer": l, "path": "timeRemap", "time": 0.0, "value": 3.0})).unwrap();
+    source.execute("keys.set", json!({"layer": l, "path": "timeRemap", "time": 4.0, "newTime": 2.0, "value": 1.0})).unwrap();
+    select_prop_keys(&mut source, l, "timeRemap");
+    let file = std::env::temp_dir().join(format!("ec-remap-{}.ecpreset", std::process::id()));
+    source.execute("anim.savePreset", json!({"path": file})).unwrap();
+    let preset: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(preset["properties"][0]["path"], "timeRemap");
+
+    let (mut s, target) = precomp_setup();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let apply = json!({"preset": preset, "layers": [target]});
+    let result = s.execute("anim.applyPreset", apply.clone()).unwrap();
+    assert_eq!(result["skipped"], json!([]));
+    let check = |s: &Session| {
+        let p = prop(s, target, "timeRemap");
+        assert_eq!(p.keys.iter().map(|k| k.time.seconds()).collect::<Vec<_>>(), [1.0, 3.0]);
+        assert!((square_x(s, 1.0) - 70.0).abs() < 1.5);
+        assert!((square_x(s, 3.0) - 30.0).abs() < 1.5);
+    };
+    undo_redo_roundtrip(&mut s, check, |s| assert!(s.active_comp().unwrap().layers[0].props.get("timeRemap").is_none()));
+    let uid = prop(&s, target, "timeRemap").uid;
+    s.execute("anim.applyPreset", apply).unwrap();
+    assert_eq!(prop(&s, target, "timeRemap").uid, uid);
+    let (mut solid, layer) = setup();
+    assert!(solid.execute("anim.applyPreset", json!({"preset": preset, "layers": [layer]})).unwrap_err().to_string().contains("nothing in this preset fits"));
+}
+
 #[test]
 fn time_remap_enable_freeze_and_disable() {
     let (mut s, l) = precomp_setup();
