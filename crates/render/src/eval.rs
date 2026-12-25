@@ -4,11 +4,53 @@
 //! property at comp time `t` first maps `t` through the layer's start time and stretch.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec2, vec3};
 use effectcraft_keyframe::{Value, evaluate, evaluate_orientation};
 use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
+
+/// Shared by shutter samples of one immutable composition draw. (A collapsed precomp in an Advanced
+/// 3D run builds its own for each sample's scene.)
+pub(crate) struct FrameLookup<'a> {
+    comp: &'a Comp,
+    indices: OnceLock<HashMap<LayerId, usize>>,
+    pub(crate) reads_pixels: OnceLock<bool>,
+}
+
+impl<'a> FrameLookup<'a> {
+    pub(crate) fn new(comp: &'a Comp) -> Self {
+        Self { comp, indices: OnceLock::new(), reads_pixels: OnceLock::new() }
+    }
+
+    fn layer(&self, id: LayerId) -> Option<&'a Layer> {
+        let indices = self.indices.get_or_init(|| {
+            let mut indices = HashMap::with_capacity(self.comp.layers.len());
+            for (i, layer) in self.comp.layers.iter().enumerate() {
+                // Match Comp::layer even for duplicate IDs.
+                indices.entry(layer.id).or_insert(i);
+            }
+            indices
+        });
+        self.comp.layers.get(*indices.get(&id)?)
+    }
+}
+
+impl crate::Renderer<'_> {
+    pub(crate) fn lookup_for(&self, ctx: &EvalCtx) -> Option<&FrameLookup<'_>> {
+        self.frame_lookup.filter(|lookup| std::ptr::eq(lookup.comp, ctx.comp))
+    }
+
+    pub(crate) fn world_matrix(&self, ctx: &EvalCtx, layer: &Layer) -> Mat4 {
+        ctx.world_matrix_with(layer, self.lookup_for(ctx))
+    }
+
+    pub(crate) fn layer_to_comp(&self, ctx: &EvalCtx, layer: &Layer) -> (Mat3, f64) {
+        ctx.project_world(layer, self.world_matrix(ctx, layer))
+    }
+}
 
 /// Expression evaluation hook (implemented by `effectcraft-expr`).
 pub trait ExprHost: Send + Sync {
@@ -235,6 +277,10 @@ impl<'a> EvalCtx<'a> {
 
     /// Layer space → comp (world) space, including parents.
     pub fn world_matrix(&self, layer: &Layer) -> Mat4 {
+        self.world_matrix_with(layer, None)
+    }
+
+    fn world_matrix_with(&self, layer: &Layer, lookup: Option<&FrameLookup>) -> Mat4 {
         let mut m = self.local_matrix_par(layer, self.par_ratio(layer));
         let mut cur = layer.parent;
         let mut guard = 0;
@@ -243,7 +289,7 @@ impl<'a> EvalCtx<'a> {
             if guard > 64 {
                 break;
             }
-            let Some(p) = self.comp.layer(pid) else { break };
+            let Some(p) = lookup.map_or_else(|| self.comp.layer(pid), |index| index.layer(pid)) else { break };
             m = self.local_matrix(p) * m;
             cur = p.parent;
         }
@@ -263,7 +309,10 @@ impl<'a> EvalCtx<'a> {
     /// Layer space → comp pixel space as a 2D projective matrix, plus camera-space depth of the
     /// layer's anchor (for 3D sorting). 2D layers ignore the camera.
     pub fn layer_to_comp(&self, layer: &Layer) -> (Mat3, f64) {
-        let world = self.world_matrix(layer);
+        self.project_world(layer, self.world_matrix(layer))
+    }
+
+    fn project_world(&self, layer: &Layer, world: Mat4) -> (Mat3, f64) {
         if layer.is_3d() {
             let (cam, _, _) = self.camera();
             let full = cam * world;

@@ -92,7 +92,7 @@ fn picture_layers(comp: &Comp) -> BTreeSet<LayerId> {
         if let Some(matte) = layer.track_matte.and_then(|m| comp.layer(m.layer)) {
             pending.push(matte);
         }
-        layer.props.walk("", &mut |_, p| {
+        layer.props.visit_props(&mut |p| {
             pending.extend(std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)).filter_map(|v| comp.layer(LayerId(v.as_layer()?))));
         });
     }
@@ -103,13 +103,7 @@ impl Session {
     /// `sampleImage` can name a layer in another comp dynamically. In that case preserve preflight's
     /// conservative layer traversal instead of trying to infer read targets without evaluating it.
     fn has_picture_expressions(&self) -> bool {
-        self.project.comps().any(|(_, comp)| {
-            comp.layers.iter().any(|layer| {
-                let mut found = false;
-                layer.props.walk("", &mut |_, p| found |= p.has_expression());
-                found
-            })
-        })
+        self.project.comps().any(|(_, comp)| comp.layers.iter().any(|layer| layer.props.any_prop(&mut |p| p.has_expression())))
     }
     /// The footage an instance `layer` of the composition `nested` swaps in (its Media
     /// Replacement controls that the instance overrides). The render shows these in place of the
@@ -120,7 +114,7 @@ impl Session {
         let Some(g) = essential::group(layer).filter(|_| !over.is_empty()) else { return Vec::new() };
         let Some(eg) = self.project.comp(nested).and_then(|c| c.essential.as_ref()) else { return Vec::new() };
         let mut out = Vec::new();
-        g.walk("", &mut |_, p| {
+        g.visit_props(&mut |p| {
             if over.contains(&p.uid)
                 && let Some(control) = essential::control_of(&p.match_id)
                 && let Some(EgKind::Media { layer: target }) = eg.resolve(control).map(|c| &c.kind)
