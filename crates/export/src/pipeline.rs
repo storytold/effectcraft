@@ -233,15 +233,62 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     out
 }
 
-/// Threads that encode one batch of frames while the next renders ([`Cx::frames_beside`]).
-/// Their own pool: the encoder's parallel steps (colour conversion) would otherwise queue behind
-/// the render's work in the global pool. `None` where threads can't be started (a browser
-/// without them): encoding and rendering then take turns.
-pub(crate) struct Beside(Option<rayon::ThreadPool>);
+/// Separate pools keep encoding from queuing behind the next render batch.
+/// With one core or when threads cannot start, the stages take turns.
+pub(crate) struct Beside(Option<MoviePools>);
+
+struct MoviePools {
+    render: rayon::ThreadPool,
+    encode: rayon::ThreadPool,
+}
+
+/// The global Rayon pool's thread count, read from a thread outside every pool:
+/// `rayon::current_num_threads()` answers for the caller's pool, and the shared pools outlive
+/// whichever export built them. Falls back to the current pool when the probe thread cannot start.
+fn global_pool_threads() -> usize {
+    std::thread::Builder::new()
+        .name("export-pool-probe".into())
+        .spawn(rayon::current_num_threads)
+        .ok()
+        .and_then(|probe| probe.join().ok())
+        .unwrap_or_else(rayon::current_num_threads)
+}
+
+/// Stack size of an export render thread. A frame whose expressions look up compositions by name
+/// needs a little over rayon's 2 MiB default in a debug build, which aborted the process (#4982).
+/// The render queue's worker and the preview pools have the same 8 MiB; a batch of one frame runs
+/// on the pool thread that installed it, where the render queue's thread used to render it.
+const RENDER_STACK: usize = 8 << 20;
+
+/// The builder of the pool that renders movie frames: `threads` threads, each with [`RENDER_STACK`].
+fn render_pool_builder(threads: usize) -> rayon::ThreadPoolBuilder {
+    rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(RENDER_STACK).thread_name(|i| format!("export-render-{i}"))
+}
+
+fn movie_threads(cores: usize) -> Option<(usize, usize)> {
+    let encode = cores / 2;
+    (encode > 0).then_some((cores - encode, encode))
+}
 
 impl Beside {
+    pub const SERIAL: Self = Self(None);
+
     fn new() -> Beside {
-        Beside(rayon::ThreadPoolBuilder::new().thread_name(|i| format!("export-encode-{i}")).build().ok())
+        let cores = std::thread::available_parallelism().map_or(1, usize::from).min(global_pool_threads());
+        let pools = movie_threads(cores).and_then(|(render, encode)| {
+            let render = render_pool_builder(render).build().ok()?;
+            let encode = rayon::ThreadPoolBuilder::new().num_threads(encode).thread_name(|i| format!("export-encode-{i}")).build().ok()?;
+            Some(MoviePools { render, encode })
+        });
+        Beside(pools)
+    }
+
+    pub fn render_pool(&self) -> Option<&rayon::ThreadPool> {
+        self.0.as_ref().map(|p| &p.render)
+    }
+
+    pub fn encoder_threads(&self) -> Option<usize> {
+        self.0.as_ref().map(|p| p.encode.current_num_threads())
     }
 
     /// The process's encode threads, started by the first movie export and shared by all.
@@ -784,26 +831,23 @@ impl<'a> Cx<'a> {
         frames: impl std::future::Future<Output = Vec<T>>,
         encode: impl FnOnce() -> A + Send,
     ) -> crate::Result<(A, Vec<T>)> {
+        let guarded = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)).map_err(|panic| {
+                let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}"))
+            })
+        };
         match &beside.0 {
-            Some(pool) if !self.deferred() => {
+            Some(pools) if !self.deferred() => {
                 let mut done = None;
-                let frames = pool.in_place_scope(|s| {
-                    s.spawn(|_| done = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode))));
+                let frames = pools.encode.in_place_scope(|s| {
+                    s.spawn(|_| done = Some(guarded()));
                     effectcraft_render::passes::block_on(frames)
                 });
-                match done {
-                    Some(Ok(a)) => Ok((a, frames)),
-                    Some(Err(panic)) => {
-                        let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                        Err(crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}")))
-                    }
-                    None => Err(crate::ExportError::Encode("the encoder stopped unexpectedly".into())),
-                }
+                let result = done.ok_or_else(|| crate::ExportError::Encode("the encoder stopped unexpectedly".into()))?;
+                Ok((result?, frames))
             }
-            _ => {
-                let a = encode();
-                Ok((a, frames.await))
-            }
+            _ => Ok((guarded()?, frames.await)),
         }
     }
 
@@ -2359,6 +2403,45 @@ mod tests {
         let stats = cx.caches.of(cx.backend()).stats();
         assert_eq!(stats.misses, renders, "the solid rendered on the first frame only");
         assert!(stats.hits >= 9, "{stats:?}");
+    }
+
+    #[test]
+    fn overlapping_movies_share_one_worker_budget() {
+        assert!(movie_threads(0).is_none());
+        assert!(movie_threads(1).is_none());
+        for cores in [2, 3, 4, 17, usize::MAX] {
+            let (render, encode) = movie_threads(cores).unwrap();
+            assert!(render > 0 && encode > 0);
+            assert_eq!(render + encode, cores);
+        }
+    }
+
+    #[test]
+    fn worker_budget_ignores_the_pool_the_first_export_runs_in() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let narrow = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let beside = narrow.install(Beside::new);
+        let expected = movie_threads(cores.min(global_pool_threads())).map(|(_, encode)| encode);
+        assert_eq!(beside.encoder_threads(), expected);
+    }
+
+    /// #4982: an export render thread has an 8 MiB stack. The frame below recurses through 768
+    /// levels of 4 KiB each (about 3 MiB), more than rayon's 2 MiB default, so a pool built with
+    /// that default would overflow and abort the process. Only a reference to each level's array
+    /// goes through `black_box`, so a debug build does not copy it in and out.
+    #[test]
+    fn render_pool_threads_have_room_for_a_deep_frame() {
+        fn recurse(depth: usize) -> u64 {
+            let frame = [depth as u8; 4096];
+            let frame = std::hint::black_box(&frame);
+            if depth == 0 {
+                return 0;
+            }
+            recurse(depth - 1) + u64::from(frame[0])
+        }
+        let pool = render_pool_builder(1).build().expect("a render pool");
+        let sum = pool.install(|| recurse(std::hint::black_box(768)));
+        assert!(sum > 0, "the deep frame finished");
     }
 
     #[test]

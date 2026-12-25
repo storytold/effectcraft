@@ -799,9 +799,9 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
                     let dt = if time_ok { tm.t(pt.x) - tm.t(press.x) } else { 0.0 };
                     let dv = if value_ok { vmap(pt.y) - vmap(press.y) } else { 0.0 };
                     let merge = format!("ghandle-{uid}-{}", k.idx);
-                    for g in &grabs {
-                        actions.push(("keys.setEase".into(), g.ease(g.end.0 + dt, g.end.1 + dv, speed, &merge)));
-                    }
+                    let mut params = json!({"merge": merge});
+                    params["updates"] = grabs.iter().map(|g| g.ease(g.end.0 + dt, g.end.1 + dv, speed)).collect();
+                    actions.push(("keys.setEase".into(), params));
                 }
                 if hresp.drag_stopped() {
                     ctx.data_mut(|dd| {
@@ -1132,7 +1132,7 @@ struct HandleGrab {
 
 impl HandleGrab {
     /// `keys.setEase` putting the handle's end at (`t` comp seconds, `v` in the graph).
-    fn ease(&self, t: f64, v: f64, speed: bool, merge: &str) -> serde_json::Value {
+    fn ease(&self, t: f64, v: f64, speed: bool) -> serde_json::Value {
         let dir = if self.out { 1.0 } else { -1.0 };
         let dt = ((t - self.key.0) * dir).max(self.dur * 0.001);
         let influence = (dt / self.dur.max(1e-9) * 100.0).clamp(0.1, 100.0);
@@ -1143,8 +1143,7 @@ impl HandleGrab {
             (v - self.key.1) / dt * dir
         };
         let side = if self.out { "out" } else { "in" };
-        let mut params =
-            json!({"layer": self.layer.0, "prop": self.prop, "time": self.time.seconds(), "side": side, "speed": sp, "influence": influence, "merge": merge});
+        let mut params = json!({"layer": self.layer.0, "prop": self.prop, "time": self.time.seconds(), "side": side, "speed": sp, "influence": influence});
         if let Some(d) = self.dim {
             params["dim"] = json!(d);
         }
