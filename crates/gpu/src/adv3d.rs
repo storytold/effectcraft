@@ -13,7 +13,7 @@
 //! Wireframe-quality layers draw their outlines here too ([`wireframe`]).
 
 use effectcraft_render::three_d::Dof;
-use effectcraft_render::three_d::adv::{Prepared, Rendered, Scene, Target};
+use effectcraft_render::three_d::adv::{Prepared, Rendered, Scene, Target, Vertex};
 use effectcraft_render::three_d::bokeh;
 
 use crate::context::{Enc, GpuContext, GpuImage};
@@ -299,6 +299,18 @@ fn half_to_f32(h: u16) -> f32 {
     }
 }
 
+/// The vertex buffer and the deferred key must use the same packed layout.
+fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(vertices.len() * VERTEX_SIZE as usize);
+    for x in vertices {
+        for f in x.pos.iter().chain(&x.normal).chain(&x.uv).chain(&x.tangent) {
+            v.extend_from_slice(&f.to_le_bytes());
+        }
+        v.extend_from_slice(&x.material.to_le_bytes());
+    }
+    v
+}
+
 /// Record the render pass of one scene into `e`: (colour `Rgba16Float`, camera depth `R32Uint`
 /// with −1 where nothing was drawn) at the scene's raster size. `None` when the device can't
 /// (render targets, size or buffer limits).
@@ -327,18 +339,7 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     let p = pipes(g);
     let Some((bgl, opaque, transparent)) = &p.raster else { return None };
     let dev = &g.device;
-    let vb: Vec<u8> = s
-        .vertices
-        .iter()
-        .flat_map(|v| {
-            let mut b = Vec::with_capacity(VERTEX_SIZE as usize);
-            for x in v.pos.iter().chain(&v.normal).chain(&v.uv).chain(&v.tangent) {
-                b.extend_from_slice(&x.to_le_bytes());
-            }
-            b.extend_from_slice(&v.material.to_le_bytes());
-            b
-        })
-        .collect();
+    let vb = vertex_bytes(&s.vertices);
     let vbuf = g.buffer_init(Some("adv3d vertices"), &vb, wgpu::BufferUsages::VERTEX);
     let ib: Vec<u8> = s.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     let ibuf = g.buffer_init(Some("adv3d indices"), &ib, wgpu::BufferUsages::INDEX);
@@ -478,14 +479,7 @@ fn key_scene(k: &mut crate::deferred::Key, s: &Scene) {
         k.u64(b.len() as u64);
         k.bytes(&b);
     }
-    let mut v = Vec::with_capacity(s.vertices.len() * VERTEX_SIZE as usize);
-    for x in &s.vertices {
-        for f in x.pos.iter().chain(&x.normal).chain(&x.uv).chain(&x.tangent) {
-            v.extend_from_slice(&f.to_le_bytes());
-        }
-        v.extend_from_slice(&x.material.to_le_bytes());
-    }
-    k.bytes(&v);
+    k.bytes(&vertex_bytes(&s.vertices));
     k.bytes(&s.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
 }
 
@@ -1062,6 +1056,25 @@ mod capability_tests {
             counts[index] = u64::MAX;
             assert!(packed_bytes(counts, u64::MAX, u64::MAX, u64::MAX).is_none());
         }
+    }
+
+    #[test]
+    fn vertices_preserve_shader_field_order_and_float_bits() {
+        let v = Vertex {
+            pos: [-0.0, f32::INFINITY, f32::from_bits(0x7fc01234)],
+            normal: [1.0, 2.0, 3.0],
+            uv: [4.0, 5.0],
+            tangent: [6.0, 7.0, 8.0, 9.0],
+            material: u32::MAX,
+        };
+        assert!(vertex_bytes(&[]).is_empty());
+        let bytes = vertex_bytes(&[v, Vertex::default()]);
+        let mut expected: Vec<_> =
+            [-0.0f32, f32::INFINITY, v.pos[2], 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        expected.extend(u32::MAX.to_le_bytes());
+        assert_eq!(bytes.len(), 2 * VERTEX_SIZE as usize);
+        assert_eq!(&bytes[..expected.len()], expected);
+        assert!(bytes[expected.len()..].iter().all(|&b| b == 0));
     }
 
     #[test]
