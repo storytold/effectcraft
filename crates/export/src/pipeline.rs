@@ -1756,12 +1756,14 @@ mod tests {
             let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
             assert!(empty.is_empty());
             assert_eq!(cx.choice(), None, "skipped batches do not choose");
+            // A memory-limited window still measures: with no accelerator
+            // available the CPU is chosen, before any pixels are emitted.
             let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on);
-            assert_eq!(first, vec![crate::JobRenderer::Gpu; n as usize]);
-            assert_eq!(*shared.lock().unwrap(), Some(Backend::Gpu), "settled before any pixels are emitted");
+            assert_eq!(first, vec![crate::JobRenderer::Cpu; n as usize]);
+            assert_eq!(*shared.lock().unwrap(), Some(Backend::Cpu), "settled before any pixels are emitted");
             let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
-            assert!(later.iter().all(|on| *on == crate::JobRenderer::Gpu));
-            assert_eq!(Cx::new(&job).backend(), crate::JobRenderer::Gpu, "the next output module follows");
+            assert!(later.iter().all(|on| *on == crate::JobRenderer::Cpu));
+            assert_eq!(Cx::new(&job).backend(), crate::JobRenderer::Cpu, "the next output module follows");
         }
     }
 
