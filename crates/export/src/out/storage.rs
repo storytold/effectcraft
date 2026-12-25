@@ -805,6 +805,12 @@ impl Written {
             check_stop()?;
         }
         let mut journals = std::mem::take(&mut self.journals);
+        // One durable flush per journal, not per file: a delayed storage
+        // failure in the staged bytes surfaces before any original is
+        // modified, without making a PNG sequence sync once per frame.
+        for journal in journals.values_mut() {
+            journal.file.sync_data().map_err(|e| export_io(format!("cannot stage output: {e}")))?;
+        }
         // On Unix only a partial write keeps a descriptor. Do not release its lock
         // and reopen a possibly changed file for an unconditional restore.
         // Windows has no folder reservation, so a complete write keeps its
@@ -835,8 +841,6 @@ impl Written {
                 if saved != output.version {
                     return Err(failed(io::Error::other("output changed since staging, left in place")));
                 }
-                // A delayed storage failure must surface before modifying the original.
-                spool.sync_data().map_err(failed)?;
                 let len = saved.len;
                 // Backing up a long movie can outlast the final progress callback.
                 check_stop()?;
@@ -1101,7 +1105,9 @@ fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Op
     // The file can acquire a second name even after a partial write.
     // Keep the journal instead of restoring through either link.
     single_link(dst)?;
-    overwrite(dst, spool, original)
+    overwrite(dst, spool, original)?;
+    // Recovery is rare: make the restored original durable.
+    dst.sync_data()
 }
 
 fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<bool> {
@@ -1137,8 +1143,7 @@ fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
     if io::copy(&mut spool.take(len), dst)? != len {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short export spool"));
     }
-    dst.set_len(len)?;
-    dst.sync_data()
+    dst.set_len(len)
 }
 
 #[test]

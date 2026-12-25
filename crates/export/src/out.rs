@@ -154,7 +154,9 @@ impl Out<'_> {
             Out::File(mut w) => {
                 w.flush().map_err(io)?;
                 let f = w.into_inner().map_err(|e| ExportError::Io(e.to_string()))?;
-                f.sync_data().map_err(io)?;
+                // No per-file sync: a sequence finishes one file per frame, and
+                // publication syncs each journal once. Cancel/failure safety
+                // does not need a durable flush per frame.
                 Ok(f.metadata().map_err(io)?.len())
             }
             Out::Mem { path, cur, delivery, budget } => {
