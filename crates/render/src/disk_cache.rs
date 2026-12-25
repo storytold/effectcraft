@@ -4070,7 +4070,8 @@ mod tests {
         data.resize(8 << 20, 0);
         dc.write_format(Kind::Frame, 1, FORMAT_RGBA8_FILES, &data);
         assert_eq!(dc.entry_files(Kind::Frame, 1).as_ref(), Some(&expected));
-        assert!(dc.head_bytes.load(Ordering::Relaxed) < data.len() as u64);
+        let read = dc.head_bytes.load(Ordering::Relaxed);
+        assert!(read >= end as u64 && read < data.len() as u64);
         let path = dc.path(Kind::Frame, 1);
         let mut encoded = std::fs::read(&path).unwrap();
         std::fs::write(&path, &encoded[..8 + end - 1]).unwrap();
@@ -4087,6 +4088,16 @@ mod tests {
         }));
         let reopened = dc.entry_files(Kind::Frame, 1).unwrap();
         assert_eq!(reopened.files(), &expected.files()[..1]);
+        *dc.hook.lock().unwrap() = None;
+
+        // The last dependency is beyond the initial read. Only the layer
+        // still lists it, even though both files contain the same path bytes.
+        dc.write_format(Kind::Layer, 2, FORMAT_LAYER_FILES, &data[..end]);
+        assert!(dc.contains(Kind::Layer, 2));
+        dc.drop_files([expected.files().last().unwrap().path.clone()]);
+        dc.flush();
+        assert!(dc.contains(Kind::Frame, 1));
+        assert!(!dc.contains(Kind::Layer, 2));
         let _ = std::fs::remove_dir_all(dir);
     }
 
