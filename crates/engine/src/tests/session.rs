@@ -1459,3 +1459,129 @@ fn the_viewing_setup_is_remembered_for_each_project_without_a_save() {
     assert_eq!(store.read("view-setups.json"), before);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A comp in four views, in a session that remembers setups in `store`.
+fn remembering_session(store: &std::sync::Arc<crate::config::MemoryConfig>) -> Session {
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s
+}
+
+fn view_setup_project(name: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("ec-test-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.ecproj").to_string_lossy().to_string();
+    (dir, path)
+}
+
+fn reopened(store: &std::sync::Arc<crate::config::MemoryConfig>, path: &str) -> Session {
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.execute("file.open", json!({"path": path})).unwrap();
+    s
+}
+
+/// One view, and comps at the default views, are not listed in a setup: they still win over what
+/// the file was saved with, also when picked right after the Save, before any periodic look.
+#[test]
+fn going_back_to_one_view_is_remembered_too() {
+    let (dir, path) = view_setup_project("view-back");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 1})).unwrap();
+    s.state.views3d.remove(&cid);
+    s.sync_view_setup(1.0, true);
+
+    let s2 = reopened(&store, &path);
+    assert_eq!(s2.state.view_layout, 1);
+    assert_eq!(s2.state.views3d.get(&cid).cloned().unwrap_or_default(), Default::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A change made just before another project replaces this one is not lost.
+#[test]
+fn closing_a_project_remembers_its_latest_views() {
+    let (dir, path) = view_setup_project("view-close");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    assert_eq!(reopened(&store, &path).state.view_layout, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The setup remembered for a path belongs to the file it was remembered with: another project
+/// put at that path opens with its own views. Revert, also the reload after an external edit,
+/// keeps the views on screen.
+#[test]
+fn a_remembered_setup_is_not_put_on_another_file_at_the_same_path() {
+    let (dir, path) = view_setup_project("view-stamp");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    // Changed on disk by another program, then reloaded.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\n")).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(s.state.view_layout, 2, "the reload keeps the views on screen");
+    assert_eq!(reopened(&store, &path).state.view_layout, 2, "and the changed file is the remembered one now");
+    // Another project (4 views) is put at the path.
+    let mut other = Session::default();
+    other.execute("comp.new", json!({"name": "Another project", "width": 1920, "height": 1080})).unwrap();
+    other.execute("view.layout", json!({"views": 4})).unwrap();
+    other.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(reopened(&store, &path).state.view_layout, 4, "another file opens with its own views");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A store that can't be read is left as it is, and a full one makes room by dropping the oldest
+/// projects.
+#[test]
+fn remembering_a_setup_never_loses_the_others_to_the_size_limit() {
+    use crate::config::ConfigStore;
+    let (dir, path) = view_setup_project("view-size");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let limit = 4 << 20;
+    let entry = |name: &str, len: usize| json!({"path": name, "setup": {"pad": "a".repeat(len)}});
+    let too_big = json!({"projects": [entry("/old", limit)]}).to_string();
+    store.write("view-setups.json", &too_big).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.sync_view_setup(1.0, true);
+    assert_eq!(store.read("view-setups.json"), Some(too_big), "not written over");
+
+    let nearly_full = json!({"projects": [entry("/new", 10), entry("/old", limit - 200)]}).to_string();
+    assert!(nearly_full.len() <= limit);
+    store.write("view-setups.json", &nearly_full).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.sync_view_setup(3.0, true);
+    let text = store.read("view-setups.json").unwrap();
+    assert!(text.len() <= limit);
+    assert!(text.contains("p.ecproj") && text.contains("/new") && !text.contains("/old"), "the oldest goes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A change made just after a look is written by a later one, and the look that was put off says
+/// when, so an idle app knows to come back.
+#[test]
+fn a_look_that_is_put_off_says_when_to_come_back() {
+    use crate::config::ConfigStore;
+    let (dir, path) = view_setup_project("view-later");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(s.sync_view_setup(10.0, false), None);
+    let before = store.read("view-setups.json");
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    let wait = s.sync_view_setup(10.25, false).expect("put off");
+    assert_eq!(store.read("view-setups.json"), before);
+    assert_eq!(s.sync_view_setup(10.25 + wait, false), None);
+    assert_ne!(store.read("view-setups.json"), before);
+    let _ = std::fs::remove_dir_all(dir);
+}

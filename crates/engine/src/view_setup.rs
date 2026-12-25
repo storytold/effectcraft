@@ -1,8 +1,9 @@
 //! The viewing setup remembered for each project file, without a Save: how many views the viewer
 //! shows, the view of every position and the edited angles of each comp. It is written to the
 //! settings folder as it changes (the viewing setup is editor state, so changing it does not make
-//! the project unsaved) and put back when that file is opened again. The project file records the
-//! same setup when it is saved, for a copy opened elsewhere ([`effectcraft_project::SavedView`]).
+//! the project unsaved) and put back when that file is opened again, as long as it is still the
+//! file the setup was remembered with. The project file records the same setup when it is saved,
+//! for a copy opened elsewhere ([`effectcraft_project::SavedView`]).
 
 use serde_json::{Value, json};
 
@@ -10,9 +11,10 @@ use crate::Session;
 
 /// The settings entry holding the setups.
 const FILE: &str = "view-setups.json";
-/// The projects remembered, the most recently changed first.
+/// The projects remembered, the most recently opened or changed first.
 const MAX_PROJECTS: usize = 200;
-/// The largest store read back (bytes): a bigger one is ignored.
+/// The largest store (bytes): projects are dropped, the oldest first, to stay within it. A bigger
+/// one is not read, and not written over.
 const MAX_BYTES: usize = 4 << 20;
 /// Seconds between looks at whether the setup changed.
 const EVERY: f64 = 1.0;
@@ -21,13 +23,34 @@ const EVERY: f64 = 1.0;
 #[derive(Default)]
 pub struct Sync {
     checked: Option<f64>,
-    written: Option<(String, String)>,
+    /// The project's path, its file's stamp and the setup.
+    written: Option<(String, Option<String>, String)>,
 }
 
-fn read_store(s: &Session) -> Vec<Value> {
-    let Some(c) = &s.config else { return vec![] };
-    let Ok(Some(text)) = c.read_bounded(FILE, MAX_BYTES) else { return vec![] };
-    serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("projects").and_then(Value::as_array).cloned()).unwrap_or_default()
+/// The remembered setups; an error when there is a store that can't be read.
+fn read_store(s: &Session) -> std::io::Result<Vec<Value>> {
+    let Some(c) = &s.config else { return Ok(vec![]) };
+    let Some(text) = c.read_bounded(FILE, MAX_BYTES)? else { return Ok(vec![]) };
+    Ok(serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("projects").and_then(Value::as_array).cloned()).unwrap_or_default())
+}
+
+/// Drop entries, the oldest (last) ones first, until the store is within [`MAX_BYTES`].
+fn trim_to_size(projects: &mut Vec<Value>) {
+    let mut room = MAX_BYTES - r#"{"projects":[]}"#.len();
+    projects.retain(|e| {
+        // (one more for the comma)
+        let size = e.to_string().len() + 1;
+        let fits = size <= room;
+        if fits {
+            room -= size;
+        }
+        fits
+    });
+}
+
+/// The stamp of the open project's file as the store keeps it (`length:modified`).
+fn file_stamp(s: &Session) -> Option<String> {
+    s.project_stamp.map(|(len, modified)| format!("{len}:{modified}"))
 }
 
 impl Session {
@@ -38,53 +61,74 @@ impl Session {
     }
 
     /// Write the viewing setup of the open project to the settings folder when it changed. Call
-    /// every UI frame with wall-clock seconds (it looks once a second), and with `force` on exit.
-    /// Nothing is written for an untitled project or one still at the default views.
-    pub fn sync_view_setup(&mut self, now: f64, force: bool) {
-        if !force && self.view_sync.checked.is_some_and(|t| now - t < EVERY) {
-            return;
+    /// every UI frame with the app's time in seconds (it looks once a second), and with `force`
+    /// when the setup must be noted now (the project is opened, saved or closed, the app exits).
+    /// Nothing is written for an untitled project, or for one at the default views that was never
+    /// remembered. A look that was put off returns the seconds until it is due: the caller has to
+    /// come back then, or a change could stay unwritten while the app is idle.
+    pub fn sync_view_setup(&mut self, now: f64, force: bool) -> Option<f64> {
+        let (Some(path), Some(_)) = (self.path.clone(), self.config.as_ref()) else { return None };
+        if let Some(t) = self.view_sync.checked
+            && !force
+            && now - t < EVERY
+        {
+            return Some((EVERY - (now - t)).clamp(0.0, EVERY));
         }
         self.view_sync.checked = Some(now);
-        let (Some(path), Some(_)) = (self.path.clone(), self.config.as_ref()) else { return };
         let setup = self.view_setup();
-        let text = setup.to_string();
-        if self.view_sync.written.as_ref().is_some_and(|(p, t)| *p == path && *t == text) {
-            return;
+        let written = (path.clone(), file_stamp(self), setup.to_string());
+        if self.view_sync.written.as_ref() == Some(&written) {
+            return None;
         }
-        let mut projects = read_store(self);
+        let mut projects = match read_store(self) {
+            Ok(projects) => projects,
+            // Writing now would lose every other project's setup.
+            Err(e) => {
+                log::warn!("the remembered viewing setups can't be read, so they are not written: {e}");
+                self.view_sync.written = Some(written);
+                return None;
+            }
+        };
         let known = projects.iter().position(|e| e.get("path").and_then(Value::as_str) == Some(path.as_str()));
         let default = setup["viewLayout"].as_u64().is_none_or(|n| n == 1) && setup["views3d"].as_object().is_none_or(serde_json::Map::is_empty);
         if known.is_none() && default {
-            self.view_sync.written = Some((path, text));
-            return;
+            self.view_sync.written = Some(written);
+            return None;
         }
         if let Some(i) = known {
             projects.remove(i);
         }
-        projects.insert(0, json!({"path": path, "setup": setup}));
+        projects.insert(0, json!({"path": path, "stamp": written.1, "setup": setup}));
         projects.truncate(MAX_PROJECTS);
+        trim_to_size(&mut projects);
         if let Some(c) = &self.config {
             match c.write(FILE, &json!({"projects": projects}).to_string()) {
-                Ok(()) => self.view_sync.written = Some((path, text)),
+                Ok(()) => self.view_sync.written = Some(written),
                 Err(e) => log::warn!("saving the viewing setup: {e}"),
             }
         }
+        None
     }
 
     /// Put back the viewing setup remembered for the project file `path`, over the one its file
-    /// records (this one is the latest: it follows every change, the file only a Save).
+    /// records (this one is the latest: it follows every change, the file only a Save). Only for
+    /// the file it was remembered with, not another one found at that path later; File ▸ Revert
+    /// (also the reload after an external edit) puts it back though the file has changed.
     pub(crate) fn recall_view_setup(&mut self, path: &str) {
-        let entry = read_store(self).into_iter().find(|e| e.get("path").and_then(Value::as_str) == Some(path));
-        let Some(setup) = entry.and_then(|e| e.get("setup").cloned()) else { return };
-        let text = serde_json::to_string(&setup).unwrap_or_default();
-        let view = effectcraft_project::saved_view(&text);
-        self.restore_view(&effectcraft_project::SavedView {
-            views3d: setup
-                .get("views3d")
-                .and_then(Value::as_object)
-                .map_or_else(Default::default, |o| o.iter().filter_map(|(k, v)| Some((effectcraft_project::ItemId(k.parse().ok()?), v.clone()))).collect()),
-            view_layout: setup.get("viewLayout").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).filter(|n| matches!(n, 1 | 2 | 4)),
-            ..view
-        });
+        let entry = read_store(self).unwrap_or_default().into_iter().find(|e| e.get("path").and_then(Value::as_str) == Some(path));
+        let Some(entry) = entry else { return };
+        if !self.reverting && entry.get("stamp").and_then(Value::as_str) != file_stamp(self).as_deref() {
+            return;
+        }
+        let Some(setup) = entry.get("setup") else { return };
+        // The entry is the whole setup: it leaves out one view, and comps at the default views,
+        // so what the file records for those has to go.
+        self.state.view_layout = 1;
+        self.state.views3d.clear();
+        // This is the settings folder's memory, not the project file: logged, not listed with
+        // what the file needed.
+        for line in self.restore_view(&effectcraft_project::saved_view(&setup.to_string())) {
+            log::warn!("remembered viewing setup: {line}");
+        }
     }
 }

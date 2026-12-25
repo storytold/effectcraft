@@ -86,6 +86,8 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     s.stored_paths.add(&s.project, Some(&document));
     repaired.extend(s.restore_view(&effectcraft_project::saved_view(&text)));
     s.recall_view_setup(path);
+    // Noted now, so that going back to the default views before the next look is remembered.
+    s.sync_view_setup(0.0, true);
     s.note_project_path(path);
     // Values past the limits (a corrupt or hostile file) were brought within them (#788).
     if !repaired.is_empty() {
@@ -168,6 +170,8 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
     s.project_stamp_unverified = !ours;
     s.mark_saved();
     s.note_project_path(path);
+    // As on opening: the file's views are known from here on.
+    s.sync_view_setup(0.0, true);
     s.toast(format!("Saved {path}"));
     Ok(json!({"path": path, "bytes": json.len()}))
 }

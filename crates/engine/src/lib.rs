@@ -349,7 +349,8 @@ pub struct Session {
     /// Recovery follows the same project lifetime as the wrapped footage source.
     pub project_recovery: Option<ReadWrap<dyn Services>>,
     /// Set while `file.revert` reopens the open project from its own file (also the reload after
-    /// it changed on disk): an agent's project keeps the agent's footage limits then.
+    /// it changed on disk): an agent's project keeps the agent's footage limits then, and a
+    /// remembered viewing setup is kept though the file has changed.
     pub reverting: bool,
 }
 
