@@ -126,7 +126,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let (job_cancel, job_slot, wake, viewport) = (cancel.clone(), Arc::clone(&slot), ctx.clone(), ctx.viewport_id());
             let job = move || {
                 let read = CancellableFootage { inner: source.as_ref(), cancel: job_cancel.clone(), pictured: None };
-                let img = footage_panel::frame_sized(&settings, &read, item, &f, t, size.map(|[w, h]| (w, h)));
+                // A decoder that panics (a damaged file) gives no frame instead of leaving the slot
+                // empty, which would keep the panel waiting for this read for good.
+                let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    footage_panel::frame_sized(&settings, &read, item, &f, t, size.map(|[w, h]| (w, h)))
+                }))
+                .ok()
+                .flatten();
                 let ci = img
                     .filter(|_| !job_cancel.load(Ordering::SeqCst))
                     .map(|img| egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.to_rgba8()));
