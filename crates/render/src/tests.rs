@@ -68,6 +68,12 @@ fn frame_lookup_matches_parent_walk_across_edits_and_samples() {
         }
     };
     check(&comp);
+    // A malformed stack can repeat an ID. The first matching parent still wins.
+    let mut duplicate = comp.layers[1].clone();
+    duplicate.props.prop_mut("transform/position").unwrap().keys.clear();
+    comp.layers.push(duplicate);
+    check(&comp);
+    comp.layers.pop();
     comp.layers.reverse();
     check(&comp);
     comp.layers[0].parent = Some(comp.layers[1].id);
