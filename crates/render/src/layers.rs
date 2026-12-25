@@ -663,27 +663,43 @@ impl<'a> Renderer<'a> {
         None
     }
 
+    /// Cheap identity for the mixed-radii case: item plus resolved radius.
+    /// A mismatch against the retained buffer skips full validation (and
+    /// seeding) for this layer, bounding the overhead when radii vary and
+    /// reuse can never hit; the next layer seeds afresh.
+    fn blur_fingerprint(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(effectcraft_project::ItemId, u64)> {
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::Node;
+
+        let LayerSource::Solid { item } = layer.source else { return None };
+        let [Node::Group(g)] = layer.effects()?.children.as_slice() else { return None };
+        let Value::Scalar(radius) = ctx.value(layer, g.get("radius")?) else { return None };
+        Some((item, radius.to_bits()))
+    }
+
     fn solid_blur(&self, ctx: &EvalCtx, layer: &Layer) -> Option<SolidBlur> {
         use effectcraft_keyframe::Value;
         use effectcraft_project::{GroupKind, Node};
 
         let LayerSource::Solid { item } = layer.source else { return None };
-        let [Node::Group(g)] = layer.effects()?.children.as_slice() else { return None };
-        if !matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.blur.fastbox")
-            || layer.switches.adjustment
+        if layer.switches.adjustment
             || !layer.switches.effects
-            || !g.enabled
-            || g.children.len() != 4
-            || self.active_accel().is_some()
-            || self.profile.is_some()
-            || self.footage.called_off()
-            || !self.independent_2d(ctx, layer)
             || layer.switches.collapse
             || layer.track_matte.is_some()
             || layer.preserve_transparency
+            || self.active_accel().is_some()
+            || self.profile.is_some()
+            || self.footage.called_off()
+        {
+            return None;
+        }
+        let [Node::Group(g)] = layer.effects()?.children.as_slice() else { return None };
+        if !matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.blur.fastbox")
+            || !g.enabled
+            || g.children.len() != 4
+            || !self.independent_2d(ctx, layer)
             || layer.layer_styles().is_some()
             || layer.masks().is_some_and(|m| !m.children.is_empty())
-            || cache::has_expression(&layer.props)
         {
             return None;
         }
@@ -694,6 +710,9 @@ impl<'a> Renderer<'a> {
         let Value::Scalar(iterations) = value("iterations")? else { return None };
         let Value::Enum(dimensions) = value("dimensions")? else { return None };
         let Value::Bool(repeat_edge) = value("repeatEdge")? else { return None };
+        if cache::has_expression(&layer.props) {
+            return None;
+        }
         Some(SolidBlur { item, quality: self.quality(layer), radius: radius.to_bits(), iterations: iterations.to_bits(), dimensions, repeat_edge })
     }
 
@@ -734,7 +753,10 @@ impl<'a> Renderer<'a> {
         blank: bool,
         previous: &mut Option<(SolidBlur, Arc<Buf>)>,
     ) -> Region {
-        let blur = self.solid_blur(ctx, layer);
+        let blur = match previous.as_ref() {
+            Some((key, _)) if self.blur_fingerprint(ctx, layer) != Some((key.item, key.radius)) => None,
+            _ => self.solid_blur(ctx, layer),
+        };
         let shared = previous.take().filter(|(key, _)| Some(key) == blur.as_ref());
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if self.quality(layer) == Quality::Wireframe && !layer.switches.adjustment {
