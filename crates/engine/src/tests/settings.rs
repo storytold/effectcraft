@@ -1392,6 +1392,26 @@ fn background_autosave_commits_only_the_snapshot_that_finished() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn autosave_waits_for_a_running_render_but_not_for_a_paused_one() {
+    use crate::render_queue::{JobShared, RenderJob, lock};
+    let dir = tmp("autosave-paused-render");
+    let (mut s, _store) = background_autosave_session(&dir);
+    let shared = Arc::new(JobShared::default());
+    s.render_job = Some(RenderJob::detached(shared.clone()));
+    s.execute("layer.newNull", json!({"name": "edited during the pause"})).unwrap();
+    assert!(s.autosave_tick(1000.0).is_none());
+    assert!(s.autosave_tick(1061.0).is_none(), "frames are rendering");
+    // Asked to pause, but the worker is still on a frame.
+    lock(&shared.state).pause_requested = true;
+    assert!(s.autosave_tick(1122.0).is_none(), "the render has not paused yet");
+    lock(&shared.state).paused = true;
+    let path = s.autosave_tick(1183.0).expect("a paused render lets auto-save write").unwrap();
+    s.autosave_wait().unwrap();
+    assert!(std::fs::read_to_string(path).unwrap().contains("edited during the pause"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn autosave_project_transition_with_failed_reset(command: &str, reopen: bool) {
     let dir = tmp("autosave-project-transition");
     let a = dir.join("A.ecproj").to_string_lossy().into_owned();
