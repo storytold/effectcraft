@@ -230,6 +230,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 //    square → quad matrix (rows); f[5] = source rect in layer pixels (x0, y0, w, h);
 //    f[6] = (scale, buffer offset x, y); f[10] = (min u, min v, max u, max v), including expansion;
 //    f[11] = (forward projective denominator coefficients, perspective).
+// 13 Corner Pin with its horizon in the buffer (distort::corner_pin): f[0..3] = inverse matrix (rows)
 
 fn fxs_mesh_d(i: u32, j: u32) -> vec2<f32> {
     let k = (j * P.u[0].y + i) * 2u;
@@ -527,6 +528,15 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ly = rc.y + v * rc.w;
             let o = P.f[6];
             s = vec2<f32>(lx * o.x + o.y, ly * o.x + o.z);
+        }
+        case 13u: {
+            let h = vec3<f32>(q, 1.0);
+            let w = dot(P.f[2].xyz, h);
+            if (w <= 0.0) {
+                textureStore(out, p, vec4<f32>(0.0));
+                return;
+            }
+            s = vec2<f32>(dot(P.f[0].xyz, h), dot(P.f[1].xyz, h)) / w;
         }
         default: {}
     }

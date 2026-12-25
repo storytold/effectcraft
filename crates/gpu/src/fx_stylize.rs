@@ -884,6 +884,12 @@ fn corner_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let quad = Mat3::square_to_quad(q);
     let o = b.to_px([0.0, 0.0]);
     let m = quad * Mat3::scale(vec2(1.0 / (w * b.scale), 1.0 / (h * b.scale))) * Mat3::translate(vec2(-o.0, -o.1));
+    if effectcraft_effects::corner_pin_crosses_horizon(&quad, &m, [b.img.width, b.img.height])
+        && let Some(inv) = m.inverse()
+    {
+        let rows = inv.0.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
+        return warp(e, 13, |p| p.f[..3].copy_from_slice(&rows), b, None);
+    }
     let empty = e.image(b.img.width, b.img.height);
     b.img = ops::warp(e, &empty, &b.img, &m, ops::WarpOptions { sampling: Sampling::Bilinear, mode: BlendMode::Normal, opacity: 1.0, seed: 0 }, None);
     Some(b)
