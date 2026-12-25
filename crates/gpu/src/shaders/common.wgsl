@@ -583,8 +583,9 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
         }
         case 32u: { return dst * sa; }
         case 34u: { return dst * (1.0 - sa); }
-        case 33u: { return dst * luminance(src.xyz); }
-        case 35u: { return dst * (1.0 - luminance(src.xyz)); }
+        // Coverage: an HDR layer's luminance outside 0..1 counts as white or black.
+        case 33u: { return dst * clamp(luminance(src.xyz), 0.0, 1.0); }
+        case 35u: { return dst * (1.0 - clamp(luminance(src.xyz), 0.0, 1.0)); }
         case 36u: { return vec4<f32>(src.xyz + dst.xyz * (1.0 - sa), min(sa + da, 1.0)); }
         case 37u: { return vec4<f32>(src.xyz + dst.xyz * (1.0 - sa), sa + da - sa * da); }
         default: {}
