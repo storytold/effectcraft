@@ -141,28 +141,29 @@ fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.pad((maxs * 3.0).ceil() as u32 + 1);
     }
     // The buffer is padded with transparency (or edges repeat), so an edge-clamped plane blur fits both.
-    let blur = |pl: &Plane, s: f64| -> Plane { gauss_plane(pl, s * kx, s * ky) };
     let chans: [Plane; 4] = crate::util::split(&b.img);
-    let alpha = &chans[3];
-    let mut alpha_cache: Vec<(u64, Plane)> = Vec::new();
-    let mut get_alpha = |s: f64| -> Plane {
-        let key = s.to_bits();
-        if let Some((_, pl)) = alpha_cache.iter().find(|(k, _)| *k == key) {
-            return pl.clone();
+    let unpremultiplied = |c: &Plane, a: &Plane| c.zip_map(a, |v, a| if a > 1e-6 { v / a } else { 0.0 });
+    let mut new_a = chans[3].clone();
+    let mut straight = [0, 1, 2].map(|c| if sig[c] < 0.05 { unpremultiplied(&chans[c], &chans[3]) } else { Plane::default() });
+    // Each distinct sigma once, for every channel that has it.
+    for (n, &s) in sig.iter().enumerate() {
+        if s < 0.05 || sig[..n].contains(&s) {
+            continue;
         }
-        let pl = if s < 0.05 { alpha.clone() } else { blur(alpha, s) };
-        alpha_cache.push((key, pl.clone()));
-        pl
-    };
-    let new_a = get_alpha(sig[3]);
-    let mut straight: Vec<Plane> = Vec::with_capacity(3);
-    for c in 0..3 {
-        if sig[c] < 0.05 {
-            straight.push(chans[c].zip_map(alpha, |v, a| if a > 1e-6 { v / a } else { 0.0 }));
-        } else {
-            let bc = blur(&chans[c], sig[c]);
-            let ba = get_alpha(sig[c]);
-            straight.push(bc.zip_map(&ba, |v, a| if a > 1e-6 { v / a } else { 0.0 }));
+        // Small sigmas use the sampled kernel, like Gaussian Blur (#1939).
+        let small = effectcraft_raster::gaussian_is_exact(s * kx, s * ky).then(|| effectcraft_raster::gaussian_blur_exact(&b.img, s * kx, s * ky, true));
+        let blur = |c: usize| match &small {
+            Some(img) => Plane::from_image(img, |p| p[c]),
+            None => gauss_plane(&chans[c], s * kx, s * ky),
+        };
+        let alpha = blur(3);
+        for c in 0..3 {
+            if sig[c] == s {
+                straight[c] = unpremultiplied(&blur(c), &alpha);
+            }
+        }
+        if sig[3] == s {
+            new_a = alpha;
         }
     }
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
