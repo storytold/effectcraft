@@ -12,6 +12,23 @@ fn session() -> Session {
 }
 
 #[test]
+fn h264_preset_survives_edits_and_rejects_invalid_options() {
+    use effectcraft_project::render_queue::H264Preset;
+    let mut s = session();
+    let item = s.execute("renderQueue.add", json!({"format":"h264", "h264Preset":"speed"})).unwrap();
+    let id = &item["item"];
+    let set = "renderQueue.setOutputModule";
+    s.execute(set, json!({"item":id, "bitrate":5000})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Speed);
+    for bad in [json!("fastest"), json!(42), json!({})] {
+        assert!(s.execute(set, json!({"item":id, "h264Preset":bad})).is_err());
+    }
+    assert!(s.execute(set, json!({"item":id, "format":"hevc", "h264Preset":"speed"})).is_err());
+    s.execute(set, json!({"item":id, "h264Preset":"Quality"})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Quality);
+}
+
+#[test]
 fn hevc_and_av1_output_module_options() {
     let mut s = session();
     let a = s

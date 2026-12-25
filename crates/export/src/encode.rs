@@ -5,7 +5,7 @@
 use std::io::Write;
 
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
-use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile, ResizeQuality};
+use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, ResizeQuality};
 use effectcraft_project::{Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -127,15 +127,29 @@ struct H264 {
     v: Vec<u8>,
 }
 
+fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> craft_video::h264::EncoderConfig {
+    let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
+    cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
+    cfg.aud = false;
+    cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
+    let kbps = om.bitrate_kbps.max(100);
+    cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps.saturating_add(kbps / 2) };
+    cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
+    use craft_video::h264::Preset;
+    cfg.preset = match om.h264_preset {
+        H264Preset::Speed => {
+            cfg.bframes = 0;
+            Preset::Speed
+        }
+        H264Preset::Balanced => Preset::Balanced,
+        H264Preset::Quality => Preset::Quality,
+    };
+    cfg
+}
+
 impl H264 {
-    fn new(w: u32, h: u32, rate: FrameRate, kbps: u32, codes: Codes) -> Result<H264> {
-        let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
-        cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
-        cfg.aud = false;
-        cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
-        let kbps = kbps.max(100);
-        cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps * 3 / 2 };
-        cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
+    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> Result<H264> {
+        let cfg = h264_config(w, h, rate, om, codes);
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
         Ok(H264 { enc, w, h, rate, codes, y: vec![], u: vec![], v: vec![] })
     }
@@ -375,7 +389,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let codes = output_codes(&job.project.settings, channels);
     let mut venc: Box<dyn VideoEncoder> = match fmt {
-        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
+        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes)?),
         OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
         OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
         OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
@@ -562,6 +576,22 @@ mod tests {
     use effectcraft_raster::yuv::{UNIT8, round_pos};
 
     use super::*;
+
+    #[test]
+    fn h264_presets_preserve_rate_control_and_only_speed_removes_reordering() {
+        use craft_video::h264::{EncoderConfig, Preset};
+        let defaults = EncoderConfig::new(640, 360, 30, 1);
+        let mut om = OutputModule::default();
+        let config = |om: &OutputModule| h264_config(640, 360, FrameRate::new(30, 1), om, Codes { primaries: 1, transfer: 1, matrix: 1 });
+        let balanced = config(&om);
+        assert_eq!((balanced.preset, balanced.bframes), (defaults.preset, defaults.bframes));
+        om.h264_preset = H264Preset::Speed;
+        let speed = config(&om);
+        assert_eq!((speed.preset, speed.bframes, speed.rate), (Preset::Speed, 0, balanced.rate));
+        om.h264_preset = H264Preset::Quality;
+        let quality = config(&om);
+        assert_eq!((quality.preset, quality.bframes, quality.rate), (Preset::Quality, defaults.bframes, balanced.rate));
+    }
 
     /// The conversion as first written (per-pixel division and `f32::round`).
     fn yuv420_reference(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
