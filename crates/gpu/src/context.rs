@@ -136,6 +136,36 @@ const UPLOAD_OWNER: u64 = 0;
 /// Readback staging buffers kept for reuse across sizes (bytes).
 const STAGING_BUDGET: u64 = 256 << 20;
 
+/// Concurrent reads can return several buffers of the same size. Only evict other
+/// sizes if retaining this one is possible even with those earlier returns.
+fn keep_staging<T>(pool: &mut HashMap<u64, Vec<T>>, size: u64, buf: T) {
+    let same = pool.get(&size).map_or(0, Vec::len);
+    if same >= 2 || size.saturating_mul(same as u64 + 1) > STAGING_BUDGET {
+        return;
+    }
+    let held: u64 = pool.iter().map(|(k, v)| k * v.len() as u64).sum();
+    if held + size > STAGING_BUDGET {
+        pool.retain(|k, _| *k == size);
+    }
+    pool.entry(size).or_default().push(buf);
+}
+
+#[test]
+fn staging_counts_concurrent_returns_of_the_same_size() {
+    let mut pool = HashMap::new();
+    let large = STAGING_BUDGET / 2 + 1;
+    keep_staging(&mut pool, large, ());
+    keep_staging(&mut pool, large, ());
+    assert!(pool[&large].len() as u64 * large <= STAGING_BUDGET);
+    keep_staging(&mut pool, STAGING_BUDGET + 1, ());
+    assert!(pool.contains_key(&large), "an uncacheable buffer shouldn't evict reusable ones");
+    let small = STAGING_BUDGET / 2;
+    keep_staging(&mut pool, small, ());
+    keep_staging(&mut pool, small, ());
+    assert!(!pool.contains_key(&large));
+    assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
+}
+
 /// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
@@ -2366,14 +2396,7 @@ impl<'g> Enc<'g> {
         // Layers whose bounds change every frame read back at a new size each time: drop the
         // other sizes once over budget, or mapped host memory grows for the whole render (#2081).
         if let Ok(mut s) = self.g.staging.lock() {
-            let held: u64 = s.iter().map(|(k, v)| k.saturating_mul(v.len() as u64)).sum();
-            if held.saturating_add(size) > STAGING_BUDGET {
-                s.retain(|k, _| *k == size);
-            }
-            let v = s.entry(size).or_default();
-            if v.len() < 2 && size <= STAGING_BUDGET {
-                v.push(buf);
-            }
+            keep_staging(&mut s, size, buf);
         }
         Some(out)
     }
