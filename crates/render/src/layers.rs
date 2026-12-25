@@ -175,7 +175,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn window_matrix(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Mat3 {
-        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { ctx.layer_to_comp(layer).0 };
+        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { self.layer_to_comp(ctx, layer).0 };
         self.place_matrix(self.outer.map_or(l2c, |o| o * l2c), window)
     }
 
@@ -244,7 +244,7 @@ impl<'a> Renderer<'a> {
         }
         let (outer, t) = self.outer_at(ctx, dt);
         let lctx = if self.mb_on(ctx, layer) { ctx.at(t) } else { *ctx };
-        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { lctx.layer_to_comp(layer).0 };
+        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { self.layer_to_comp(&lctx, layer).0 };
         self.place_matrix(outer.map_or(l2c, |o| o * l2c), window)
     }
 
@@ -289,7 +289,7 @@ impl<'a> Renderer<'a> {
         }
         let preferred = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
         let probes = preferred.max(SHUTTER_PROBES);
-        let matrix = |i| ctx.at(self.outer_at(ctx, sh.offset(i, probes)).1).layer_to_comp(layer).0.0;
+        let matrix = |i| self.layer_to_comp(&ctx.at(self.outer_at(ctx, sh.offset(i, probes)).1), layer).0.0;
         let first = matrix(0);
         if !(1..probes).any(|i| matrix(i) != first) {
             return content;
@@ -349,12 +349,12 @@ impl<'a> Renderer<'a> {
         // bounded travel probes, while retaining finer preferred-time detection too.
         let samples = (if self.opts.draft { 4 } else { shutter.samples.clamp(2, 64) as usize }).max(SHUTTER_PROBES);
         let (first_outer, first_time) = self.outer_at(ctx, shutter.offset(0, samples));
-        let first_child = ctx.at(first_time).layer_to_comp(layer).0;
+        let first_child = self.layer_to_comp(&ctx.at(first_time), layer).0;
         let mut child_moves = false;
         let mut outer_moves = false;
         for i in 1..samples {
             let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
-            child_moves |= ctx.at(time).layer_to_comp(layer).0 != first_child;
+            child_moves |= self.layer_to_comp(&ctx.at(time), layer).0 != first_child;
             outer_moves |= outer != first_outer;
         }
         child_moves && outer_moves
@@ -491,7 +491,7 @@ impl<'a> Renderer<'a> {
         let shutter = self.shutter(ctx);
         let placements: [(Mat3, Mat3); SHUTTER_PROBES] = std::array::from_fn(|i| {
             let (outer, time) = self.outer_at(ctx, shutter.offset(i, SHUTTER_PROBES));
-            (outer.unwrap_or(Mat3::IDENTITY), ctx.at(time).layer_to_comp(layer).0)
+            (outer.unwrap_or(Mat3::IDENTITY), self.layer_to_comp(&ctx.at(time), layer).0)
         });
         let mut travel = self.window_shutter_travel(ctx, layer, window);
         travel = travel.max(Self::corner_travel(window, |i| self.place_matrix(placements[i].1, window)));

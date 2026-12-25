@@ -47,6 +47,36 @@ fn solid(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u32) -> effec
 }
 
 #[test]
+fn frame_lookup_matches_parent_walk_across_edits_and_samples() {
+    let (mut p, cid, mut comp) = setup();
+    let mut child = solid(&mut p, &comp, [1.0; 3], 10, 10);
+    let mut parent = build::layer(&mut p, &comp, "Parent", LayerSource::Null, (10, 10), None);
+    parent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([1.0; 3])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([5.0; 3]))];
+    child.parent = Some(parent.id);
+    comp.layers.push(child);
+    comp.layers.push(parent);
+
+    let check = |c: &Comp| {
+        let lookup = crate::eval::FrameLookup::new(c);
+        let r = crate::Renderer { frame_lookup: Some(&lookup), ..crate::Renderer::new(&p, &crate::NoFootage, Default::default()) };
+        for t in [Tick::ZERO, Tick::from_seconds_f64(0.5)] {
+            let ctx = crate::EvalCtx::new(&p, cid, c, t);
+            for layer in &c.layers {
+                assert_eq!(r.world_matrix(&ctx, layer), ctx.world_matrix(layer));
+            }
+        }
+    };
+    check(&comp);
+    comp.layers.reverse();
+    check(&comp);
+    comp.layers[0].parent = Some(comp.layers[1].id);
+    check(&comp);
+    comp.layers.remove(0);
+    check(&comp);
+}
+
+#[test]
 fn solid_fills_comp() {
     let (mut p, cid, comp) = setup();
     let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);

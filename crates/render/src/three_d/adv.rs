@@ -305,7 +305,7 @@ fn far_to_near<'p>(r: &Renderer, ctx: &EvalCtx, special: Vec<&'p Layer>) -> Vec<
         .into_iter()
         .map(|l| {
             let anchor = l.transform().map_or([0.0; 3], |tr| ctx.v3(l, tr, "anchor", [0.0; 3]));
-            (cam.depth(ctx.world_matrix(l).apply(effectcraft_geom::Vec3::from(anchor))), l)
+            (cam.depth(r.world_matrix(ctx, l).apply(effectcraft_geom::Vec3::from(anchor))), l)
         })
         .collect();
     order.sort_by(|a, b| b.0.total_cmp(&a.0));
