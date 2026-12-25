@@ -7374,16 +7374,15 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
     let pct = matches!(prop.ui, ParamUi::Percent);
     let (linkable, feather, levels, size) = vector_link(layer, prop);
     let range = if feather { (0.0, 1e9) } else { (-1e9, 1e9) };
-    let linked = linkable && app.ui.timeline.is_linked(uid, !size);
+    let mut linked = linkable && app.ui.timeline.is_linked(uid, !size);
     if linkable {
         let lr = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 14.0));
         let label = if levels { "Link Channels" } else { "Constrain Proportions" };
         let resp = ui.interact(lr, egui::Id::unique(("tl-link", uid)), Sense::click()).on_hover_text(crate::i18n::tr(label));
+        // Toggle first, so the chain is painted in its new state in the same frame.
+        linked = app.ui.timeline.click_link(uid, !size, resp.clicked());
         icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
         app.auto.add(&format!("timeline.prop.{uid}.link"), lr, label);
-        if resp.clicked() {
-            app.ui.timeline.toggle_link(uid, !size);
-        }
         x += PROPERTY_VECTOR_LINK_W;
     }
     for d in 0..n.min(c.len()) {
