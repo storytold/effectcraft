@@ -7,8 +7,10 @@
 use crate::ui_timeline_shapes::shared_harness;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
+use egui::accesskit::Role;
 use egui::{Event, Modifiers, MouseWheelUnit, Pos2, Vec2, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 /// A 20 s comp with 41 rows (so the layer outline can scroll) and a keyframed Plate in the
@@ -140,6 +142,72 @@ fn middle_drag_pans_the_value_axis() {
     assert!(!h.state().ui.timeline.graph_auto_zoom, "manual navigation turns Auto-zoom off");
     assert!((after.0 - before.0).abs() > 1.0, "the value range pans: {before:?} -> {after:?}");
     assert_eq!(h.state().ui.timeline.scroll_y, scroll, "the layer outline did not scroll");
+}
+
+/// The scroll bar beside the graph moves the graph, not the layer rows (#1979): up shows higher
+/// values, and it works from the keyboard. The layers' own bar is back once the graph closes.
+#[test]
+fn the_scroll_bar_beside_the_graph_pans_the_value_axis() {
+    let mut h = harness();
+    let scroll = outline_scroll(&mut h, 1.0);
+    let before = range(&h);
+    assert!(h.state().auto.find("timeline.scroll").is_none(), "no layers bar beside the graph");
+    let bar = h.get_by_role_and_label(Role::ScrollBar, "Graph scroll bar").rect();
+    drag(&mut h, egui::PointerButton::Primary, bar.center(), bar.center() - vec2(0.0, 20.0));
+    let up = range(&h);
+    assert!(up.0 > before.0 && up.1 > before.1, "dragging up shows higher values: {before:?} -> {up:?}");
+    assert!(((up.1 - up.0) - (before.1 - before.0)).abs() < 1e-3, "the value span is unchanged");
+    assert!(!h.state().ui.timeline.graph_auto_zoom, "manual navigation turns Auto-zoom off");
+    h.get_by_role_and_label(Role::ScrollBar, "Graph scroll bar").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert!(range(&h).0 < up.0, "the down arrow shows lower values: {up:?} -> {:?}", range(&h));
+    assert_eq!(h.state().ui.timeline.scroll_y, scroll, "the layer outline did not scroll");
+    // Zoomed far in, one key step is a tiny share of the whole track and must not round away.
+    let zoomed = (499.999995, 500.000005);
+    h.state_mut().ui.timeline.graph_range = Some(zoomed);
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert!(range(&h).0 < zoomed.0, "the down arrow still pans zoomed far in: {:?}", range(&h));
+    h.state_mut().ui.timeline.graph_editor = false;
+    h.run_steps(2);
+    assert!(h.state().auto.find("timeline.scroll").is_some(), "the layers bar is back with the layer bars");
+}
+
+/// A Bezier handle that reaches past the plot is not drawn there, so it must not take the drag from
+/// the scroll bar it lies under.
+#[test]
+fn a_handle_hidden_under_the_graph_scroll_bar_does_not_take_its_drag() {
+    let mut h = harness();
+    let plate = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().clone();
+    let (layer, uid) = (plate(&h).id.0, plate(&h).props.prop("transform/rotation").unwrap().uid);
+    let s = &mut h.state_mut().session;
+    s.execute("keys.select", json!({"keys": [{"layer": layer, "prop": uid, "time": 2.0}]})).unwrap();
+    s.execute("keys.easyEase", json!({})).unwrap();
+    h.run_steps(2);
+    // Zoom time until the first key's out handle lies on the bar.
+    let bar = h.get_by_role_and_label(Role::ScrollBar, "Graph scroll bar").rect();
+    let out_handle = |h: &Harness<'_, EffectcraftApp>| {
+        let e = h.state().auto.find(&format!("timeline.graph.handle.{uid}.0.0.out")).expect("out handle").clone();
+        egui::Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])).center()
+    };
+    h.state_mut().ui.timeline.start = 1.5;
+    let zoom = |h: &mut Harness<'_, EffectcraftApp>, pps: f32| {
+        h.state_mut().ui.timeline.pps = Some(pps.into());
+        h.run_steps(2);
+        out_handle(h).x
+    };
+    let (x100, x200) = (zoom(&mut h, 100.0), zoom(&mut h, 200.0));
+    zoom(&mut h, 100.0 + 100.0 * (bar.center().x - x100) / (x200 - x100));
+    let at = out_handle(&h);
+    assert!(bar.contains(at), "the fixture puts the handle {at:?} on the bar {bar:?}");
+    let ease = |h: &Harness<'_, EffectcraftApp>| plate(h).props.prop("transform/rotation").unwrap().keys[0].out_ease[0];
+    let before = (range(&h), ease(&h));
+    drag(&mut h, egui::PointerButton::Primary, at, at - vec2(0.0, 20.0));
+    assert_eq!(ease(&h), before.1, "the hidden handle did not move");
+    assert_ne!(range(&h), before.0, "the bar pans the graph");
 }
 
 /// The Spacebar hand pans the value axis over the plot, as it pans the viewer elsewhere.
