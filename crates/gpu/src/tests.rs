@@ -916,6 +916,15 @@ pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) 
     effect_direct_on(id, vals, adjustment, |w, h| pattern(7, w, h))
 }
 
+/// Check CPU parity at both scales and separate intermediate readbacks from the final images.
+fn effect_readback_bytes(id: &str, vals: &[(&str, Value)]) -> Option<(u64, u64)> {
+    let g = gpu()?;
+    let before = g.ctx.transfer_stats().readback_bytes;
+    let frames = effect_direct(id, vals, false);
+    let output = frames.iter().map(|img| std::mem::size_of_val(img.data.as_slice()) as u64).sum::<u64>();
+    Some((g.ctx.transfer_stats().readback_bytes - before - output, output))
+}
+
 pub(crate) fn direct_renders(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<DirectRender> {
     direct_renders_on(id, vals, adjustment, |w, h| pattern(7, w, h))
 }

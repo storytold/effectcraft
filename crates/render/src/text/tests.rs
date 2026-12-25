@@ -68,6 +68,40 @@ fn doc(text: &str, size: f64) -> TextDoc {
     TextDoc { text: text.into(), size, ..Default::default() }
 }
 
+thread_local! {
+    pub(super) static GLYPH_PATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn raster_scale_skips_only_redundant_plain_text_bounds() {
+    let (mut p, cid, comp) = setup(400, 200);
+    let mut layer = text_layer(&mut p, &comp, doc("Title", 30.0));
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, Default::default());
+    let log = crate::reads::ReadLog::new();
+    let c = EvalCtx { reads: Some(&log), ..ctx(&p, cid, 0.0) };
+    let measure = |c: &EvalCtx, l: &Layer| {
+        GLYPH_PATH_CALLS.set(0);
+        let scale = renderer.raster_scale(c, l);
+        (scale, GLYPH_PATH_CALLS.get() > 0)
+    };
+    assert_eq!(measure(&c, &layer), (1.0, false));
+    set(&mut layer, "transform/scale", Value::Vec3([100.01, 100.01, 100.0]));
+    let (scale, measured) = measure(&c, &layer);
+    assert!(scale > 1.0 && measured);
+    set(&mut layer, "transform/scale", Value::Vec3([50.0, 50.0, 100.0]));
+    assert_eq!(measure(&c, &layer), (0.5, false));
+
+    let source = layer.props.prop("text/sourceText").unwrap();
+    let missing = TextDoc { font: "Unavailable Bounds Test".into(), ..doc("Title", 30.0) };
+    let over = crate::PropertyOverride { layer: layer.id, prop: source.uid, value: Value::Text(Box::new(missing)), keys: vec![], font: false };
+    assert!(log.files().is_complete());
+    assert!(measure(&EvalCtx { property_overrides: &[over], ..c }, &layer).1);
+    assert!(!log.files().is_complete());
+
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    assert!(measure(&c, &layer).1);
+}
+
 #[test]
 fn range_based_on_words_and_lines() {
     let (mut p, cid, comp) = setup(400, 200);

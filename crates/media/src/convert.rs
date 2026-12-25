@@ -421,6 +421,24 @@ fn centred(i: usize, n: usize) -> (usize, usize) {
     (c, o)
 }
 
+/// Expand a centred, half-width chroma row. Each adjacent pair supplies
+/// the two pixels between the sample centres. Only even widths need a
+/// replicated right edge. Keep the weighted sums at both edges for rounding.
+fn expand_chroma(src: &[f32], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len().div_ceil(2));
+    let Some((first, rest)) = dst.split_first_mut() else { return };
+    *first = src[0] * 0.75 + src[0] * 0.25;
+    let (pairs, tail) = rest.as_chunks_mut::<2>();
+    for (out, pair) in pairs.iter_mut().zip(src.windows(2)) {
+        out[0] = pair[0] * 0.75 + pair[1] * 0.25;
+        out[1] = pair[1] * 0.75 + pair[0] * 0.25;
+    }
+    if let [last] = tail {
+        let v = src[src.len() - 1];
+        *last = v * 0.75 + v * 0.25;
+    }
+}
+
 /// Borrowed YUV planes and the geometry/range needed to interpret their samples.
 struct YuvSource<'a, T> {
     size: (usize, usize),
@@ -457,11 +475,8 @@ fn convert_yuv<T: Sample, O: Send>(out: &mut [O], source: YuvSource<'_, T>, k: &
             }
             // horizontal
             if sx == 1 {
-                for x in 0..w {
-                    let (c, o) = centred(x, cw);
-                    uf[x] = uc[c] * 0.75 + uc[o] * 0.25;
-                    vf[x] = vc[c] * 0.75 + vc[o] * 0.25;
-                }
+                expand_chroma(uc, uf);
+                expand_chroma(vc, vf);
             } else {
                 uf.copy_from_slice(&uc[..w]);
                 vf.copy_from_slice(&vc[..w]);
@@ -659,6 +674,20 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_chroma_matches_centred_sampling_at_both_edges() {
+        for width in 0usize..=129 {
+            let src: Vec<_> = (0..width.div_ceil(2)).map(|x| ((x * 79 % 256) as f32 - 128.0) * (1.0 / 224.0)).collect();
+            let mut dst = vec![f32::NAN; width];
+            expand_chroma(&src, &mut dst);
+            for (x, v) in dst.iter().enumerate() {
+                let (near, other) = centred(x, src.len());
+                let expected = src[near] * 0.75 + src[other] * 0.25;
+                assert_eq!(v.to_bits(), expected.to_bits(), "width {width}, pixel {x}");
+            }
+        }
+    }
+
+    #[test]
     fn scaled_conversion_matches_resampling_the_converted_frame() {
         let f = smooth_420(96, 64);
         let full = frame_to_image(&f, AlphaOp::new(AlphaMode::Straight, [0.0; 3]));
@@ -710,7 +739,7 @@ mod tests {
     }
 
     /// The 8-bit levels of a frame expand to the float frame quantised to 8 bpc, bit for bit:
-    /// 4:2:0 and 4:4:4 Y'CbCr with and without alpha, and RGBA, under every alpha interpretation.
+    /// 4:2:0, 4:2:2 and 4:4:4 Y'CbCr and RGBA, under every alpha interpretation.
     #[test]
     fn rgba8_levels_are_the_quantised_float_frame() {
         let (w, h) = (37usize, 18usize);
@@ -720,7 +749,8 @@ mod tests {
             let n = w.div_ceil(1 << chroma.shifts().0) * h.div_ceil(1 << chroma.shifts().1);
             frame(PixelData::Yuv8 { planes: [noise(w * h, 1), noise(n, 2), noise(n, 3)], chroma, alpha: alpha.then(|| noise(w * h, 4)) })
         };
-        let frames = [yuv(Chroma::C420, false), yuv(Chroma::C420, true), yuv(Chroma::C444, true), frame(PixelData::Rgba8(noise(w * h * 4, 5)))];
+        let frames =
+            [yuv(Chroma::C420, false), yuv(Chroma::C420, true), yuv(Chroma::C422, true), yuv(Chroma::C444, true), frame(PixelData::Rgba8(noise(w * h * 4, 5)))];
         for f in &frames {
             for mode in [AlphaMode::Straight, AlphaMode::Premultiplied, AlphaMode::Ignore] {
                 let op = AlphaOp::new(mode, [0.2, 0.5, 0.9]);

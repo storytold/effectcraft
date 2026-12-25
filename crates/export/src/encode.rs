@@ -59,6 +59,7 @@ pub(crate) fn tag_nclx_limited(entry: &mut SampleEntry, c: Codes) {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Packet {
     pub(crate) data: Vec<u8>,
     pub(crate) key: bool,
@@ -278,6 +279,14 @@ impl VideoEncoder for ProRes {
     }
 }
 
+// Only for the limited-range codes below (nominally 64..=960). In this range adding
+// half a unit before truncation agrees with round(), even just below a half step.
+// This does not hold for arbitrary positive floats, e.g. the float just below 0.5.
+fn prores_sample(code: f32) -> u16 {
+    debug_assert!((1.0..=1024.0).contains(&code));
+    (code + 0.5).clamp(4.0, 1019.0) as u16
+}
+
 /// BT.709 limited-range 10-bit 4:2:2 (horizontal chroma average) or 4:4:4 from RGBA8.
 fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
     let cw = if full_chroma { w } else { w.div_ceil(2) };
@@ -289,7 +298,7 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
         for x in 0..w {
             let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
             let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            yr[x] = (64.0 + 876.0 * l).round().clamp(4.0, 1019.0) as u16;
+            yr[x] = prores_sample(64.0 + 876.0 * l);
             us[x] = (b - l) / 1.8556;
             vs[x] = (r - l) / 1.5748;
         }
@@ -300,8 +309,8 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
                 let (a, b2) = (cx * 2, (cx * 2 + 1).min(w - 1));
                 ((us[a] + us[b2]) * 0.5, (vs[a] + vs[b2]) * 0.5)
             };
-            cbr[cx] = (512.0 + 896.0 * u).round().clamp(4.0, 1019.0) as u16;
-            crr[cx] = (512.0 + 896.0 * v).round().clamp(4.0, 1019.0) as u16;
+            cbr[cx] = prores_sample(512.0 + 896.0 * u);
+            crr[cx] = prores_sample(512.0 + 896.0 * v);
         }
     });
 }
@@ -408,7 +417,7 @@ fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result
 }
 
 // Indexed collect preserves frame order, including which error the writer encounters first.
-fn encode_window(encoders: &mut [Box<dyn VideoEncoder>], frames: &[Pixels], start: u64) -> Vec<Result<Vec<Packet>>> {
+fn encode_window(encoders: &mut [Box<dyn VideoEncoder + '_>], frames: &[Pixels], start: u64) -> Vec<Result<Vec<Packet>>> {
     debug_assert!(frames.len() <= encoders.len());
     encoders.par_iter_mut().zip(frames).enumerate().map(|(k, (v, px))| encode_pixels(v.as_mut(), px, start + k as u64)).collect()
 }
@@ -416,7 +425,7 @@ fn encode_window(encoders: &mut [Box<dyn VideoEncoder>], frames: &[Pixels], star
 // Packets reach `emit` in frame order. A window holds at most one frame per encoder and no more
 // than `cap` (CPU frames in flight, #1615), so at most that many are encoded at once.
 fn encode_batch(
-    encoders: &mut [Box<dyn VideoEncoder>],
+    encoders: &mut [Box<dyn VideoEncoder + '_>],
     frames: &[Pixels],
     start: u64,
     cap: Option<usize>,
@@ -451,10 +460,11 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         c => c,
     };
     let codes = output_codes(&job.project.settings, channels);
-    let make_encoder = || -> Result<Box<dyn VideoEncoder>> {
+    let total = st.total;
+    let make_encoder = || -> Result<Box<dyn VideoEncoder + '_>> {
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, total, job.job.options.stop)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
@@ -482,7 +492,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let encoded = |t| job.add_time(Stage::Encode, t);
 
     let beside = crate::pipeline::Beside::shared();
-    let total = st.total;
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     // Each batch encodes while the next one renders.
@@ -763,6 +772,16 @@ mod tests {
     }
 
     #[test]
+    fn prores_samples_match_round_at_every_half_step_and_its_neighbours() {
+        for n in 1..1024 {
+            let half = n as f32 + 0.5;
+            for code in [half.next_down(), half, half.next_up()] {
+                assert_eq!(prores_sample(code), code.round().clamp(4.0, 1019.0) as u16, "{code}");
+            }
+        }
+    }
+
+    #[test]
     fn round_pos_is_round() {
         for i in 0..2_000_000u32 {
             let v = i as f32 * 0.000_25;
@@ -783,7 +802,7 @@ mod tests {
     #[test]
     fn yuv420_matches_the_reference() {
         // Every 8-bit level in every channel, odd sizes, and pseudo-random pixels.
-        for (w, h) in [(1, 1), (2, 2), (3, 5), (17, 9), (64, 33)] {
+        for (w, h) in [(1, 1), (1, 9), (2, 2), (3, 5), (17, 9), (64, 33), (512, 256)] {
             let mut rgba = vec![0u8; w * h * 4];
             let mut seed = (w * 31 + h) as u32;
             for (i, b) in rgba.iter_mut().enumerate() {
@@ -794,6 +813,13 @@ mod tests {
             rgba_to_yuv420(&rgba, w, h, &mut y, &mut u, &mut v);
             assert_eq!((y, u, v), yuv420_reference(&rgba, w, h), "{w}x{h}");
         }
+        // A seeded search found this cell where summing the bottom row first
+        // changes Cb from 169.5 to just below the rounding boundary.
+        let tie = [182, 111, 196, 255, 157, 35, 177, 255, 88, 80, 243, 255, 215, 23, 101, 255];
+        let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
+        rgba_to_yuv420(&tie, 2, 2, &mut y, &mut u, &mut v);
+        assert_eq!((y, u, v), yuv420_reference(&tie, 2, 2));
+
         let grey: Vec<u8> = (0..=255u8).flat_map(|g| [g, g, g, 255, g, 255 - g, g / 2, 255]).collect();
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
         rgba_to_yuv420(&grey, 512, 1, &mut y, &mut u, &mut v);

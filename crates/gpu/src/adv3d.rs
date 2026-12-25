@@ -12,11 +12,13 @@
 //!
 //! Wireframe-quality layers draw their outlines here too ([`wireframe`]).
 
+use std::borrow::Cow;
+
 use effectcraft_render::three_d::Dof;
-use effectcraft_render::three_d::adv::{Prepared, Rendered, Scene, Target};
+use effectcraft_render::three_d::adv::{Prepared, Rendered, Scene, Target, Vertex};
 use effectcraft_render::three_d::bokeh;
 
-use crate::context::{Enc, GpuContext, GpuImage};
+use crate::context::{Enc, GpuContext, GpuImage, float_bytes};
 
 /// Pipelines (built on first use).
 pub(crate) struct Pipes {
@@ -180,7 +182,7 @@ fn f32s(v: impl IntoIterator<Item = f32>) -> Vec<u8> {
 }
 
 /// Pack the scene's arrays as the shader's storage buffers.
-fn pack(s: &Scene) -> [Vec<u8>; 7] {
+fn pack(s: &Scene) -> [Cow<'_, [u8]>; 7] {
     let mut globals: Vec<f32> = vec![];
     // Column-major clip matrix.
     for c in 0..4 {
@@ -249,7 +251,7 @@ fn pack(s: &Scene) -> [Vec<u8>; 7] {
     while tex.len() < 16 {
         tex.push(0);
     }
-    let texels = f32s(s.texels.iter().flatten().copied());
+    let texels = float_bytes(s.texels.as_flattened());
     let lights = s.lights.iter().flat_map(|l| {
         [
             l.pos[0],
@@ -279,7 +281,7 @@ fn pack(s: &Scene) -> [Vec<u8>; 7] {
         v.extend([m.focal, m.ortho as u32 as f32, f32::from_bits(m.size), f32::from_bits(m.offset), m.bias, m.radius, 0.0, 0.0]);
         v
     });
-    [f32s(globals), f32s(mats), tex, texels, f32s(lights), f32s(shadows), f32s(s.shadow_texels.iter().copied())]
+    [f32s(globals).into(), f32s(mats).into(), tex.into(), texels, f32s(lights).into(), f32s(shadows).into(), float_bytes(&s.shadow_texels)]
 }
 
 fn half_to_f32(h: u16) -> f32 {
@@ -297,6 +299,18 @@ fn half_to_f32(h: u16) -> f32 {
         }
         _ => s * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
     }
+}
+
+/// The vertex buffer and the deferred key must use the same packed layout.
+fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(vertices.len() * VERTEX_SIZE as usize);
+    for x in vertices {
+        for f in x.pos.iter().chain(&x.normal).chain(&x.uv).chain(&x.tangent) {
+            v.extend_from_slice(&f.to_le_bytes());
+        }
+        v.extend_from_slice(&x.material.to_le_bytes());
+    }
+    v
 }
 
 /// Record the render pass of one scene into `e`: (colour `Rgba16Float`, camera depth `R32Uint`
@@ -327,18 +341,7 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     let p = pipes(g);
     let Some((bgl, opaque, transparent)) = &p.raster else { return None };
     let dev = &g.device;
-    let vb: Vec<u8> = s
-        .vertices
-        .iter()
-        .flat_map(|v| {
-            let mut b = Vec::with_capacity(VERTEX_SIZE as usize);
-            for x in v.pos.iter().chain(&v.normal).chain(&v.uv).chain(&v.tangent) {
-                b.extend_from_slice(&x.to_le_bytes());
-            }
-            b.extend_from_slice(&v.material.to_le_bytes());
-            b
-        })
-        .collect();
+    let vb = vertex_bytes(&s.vertices);
     let vbuf = g.buffer_init(Some("adv3d vertices"), &vb, wgpu::BufferUsages::VERTEX);
     let ib: Vec<u8> = s.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     let ibuf = g.buffer_init(Some("adv3d indices"), &ib, wgpu::BufferUsages::INDEX);
@@ -478,14 +481,7 @@ fn key_scene(k: &mut crate::deferred::Key, s: &Scene) {
         k.u64(b.len() as u64);
         k.bytes(&b);
     }
-    let mut v = Vec::with_capacity(s.vertices.len() * VERTEX_SIZE as usize);
-    for x in &s.vertices {
-        for f in x.pos.iter().chain(&x.normal).chain(&x.uv).chain(&x.tangent) {
-            v.extend_from_slice(&f.to_le_bytes());
-        }
-        v.extend_from_slice(&x.material.to_le_bytes());
-    }
-    k.bytes(&v);
+    k.bytes(&vertex_bytes(&s.vertices));
     k.bytes(&s.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
 }
 
@@ -1061,6 +1057,39 @@ mod capability_tests {
             let mut counts = [0; 6];
             counts[index] = u64::MAX;
             assert!(packed_bytes(counts, u64::MAX, u64::MAX, u64::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn vertices_preserve_shader_field_order_and_float_bits() {
+        let v = Vertex {
+            pos: [-0.0, f32::INFINITY, f32::from_bits(0x7fc01234)],
+            normal: [1.0, 2.0, 3.0],
+            uv: [4.0, 5.0],
+            tangent: [6.0, 7.0, 8.0, 9.0],
+            material: u32::MAX,
+        };
+        assert!(vertex_bytes(&[]).is_empty());
+        let bytes = vertex_bytes(&[v, Vertex::default()]);
+        let mut expected: Vec<_> =
+            [-0.0f32, f32::INFINITY, v.pos[2], 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        expected.extend(u32::MAX.to_le_bytes());
+        assert_eq!(bytes.len(), 2 * VERTEX_SIZE as usize);
+        assert_eq!(&bytes[..expected.len()], expected);
+        assert!(bytes[expected.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn texture_and_shadow_bindings_match_deferred_bytes() {
+        let pixel = [-0.0, f32::INFINITY, f32::from_bits(0x7fc01234), 1.0];
+        let scene = Scene { texels: vec![pixel, [0.25; 4]], shadow_texels: pixel.to_vec(), ..Scene::default() };
+        let packed = pack(&scene);
+        assert_eq!(packed[3], f32s(scene.texels.iter().flatten().copied()));
+        assert_eq!(packed[6], f32s(scene.shadow_texels.iter().copied()));
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(packed[3].as_ptr(), scene.texels.as_ptr().cast());
+            assert_eq!(packed[6].as_ptr(), scene.shadow_texels.as_ptr().cast());
         }
     }
 

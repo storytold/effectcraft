@@ -1860,6 +1860,22 @@ fn syntax_error_reports_line() {
 }
 
 #[test]
+fn syntax_checks_follow_edits_and_reverts() {
+    let valid = "value + [1, 2]";
+    let deep = "(".repeat(crate::rewrite::MAX_NESTING + 1);
+    let invalid = "value + [1, 2";
+    let syntax_error = check_syntax(invalid).unwrap_err();
+    let nesting_error = check_syntax(&deep).unwrap_err();
+    for _ in 0..2 {
+        assert!(check_syntax(valid).is_ok());
+        assert_eq!(check_syntax(invalid), Err(syntax_error.clone()));
+        assert_eq!(check_syntax(&deep), Err(nesting_error.clone()));
+    }
+    let huge = " ".repeat(crate::rewrite::MAX_REWRITTEN_BYTES + 1);
+    assert!(check_syntax(&huge).unwrap_err().contains("rewrite limit"));
+}
+
+#[test]
 fn runtime_error_reports_line() {
     let f = fx();
     let e = f.err("var a = 1;\nfoo.bar + a");

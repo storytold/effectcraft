@@ -471,7 +471,14 @@ fn mask_contour(ctx: &EffectCtx, b: &Buf) -> Option<Contour> {
     let idx = ctx.params.f("waveMask/mask").round() as usize;
     let (pts, _, inverted) = crate::generate3::mask_px(ctx, b, idx)?;
     let (w, h) = (b.img.width as usize, b.img.height as usize);
-    let inside: Vec<bool> = (0..w * h).map(|i| crate::util::point_in_poly(&pts, (i % w) as f64 + 0.5, (i / w) as f64 + 0.5) != inverted).collect();
+    let mut inside = vec![false; w * h];
+    let mut crossings = Vec::new();
+    for (y, row) in inside.chunks_mut(w.max(1)).enumerate() {
+        let mut contains = crate::util::poly_scanline(&pts, y as f64 + 0.5, &mut crossings);
+        for (x, v) in row.iter_mut().enumerate() {
+            *v = contains(x as f64 + 0.5) != inverted;
+        }
+    }
     if !inside.iter().any(|v| *v) {
         return None;
     }
