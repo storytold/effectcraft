@@ -22,7 +22,7 @@ pub use blur::{
     gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
 };
 pub use channels3d::AuxChannels;
-pub use warp::{Sampling, WarpOpts, accumulate_warp, composite_warp, composite_warp_changed, composite_warp_reference, resample};
+pub use warp::{Sampling, WarpOpts, accumulate_warp, accumulate_warp_at, composite_warp, composite_warp_changed, composite_warp_reference, resample};
 
 pub type Px = [f32; 4];
 
@@ -356,10 +356,17 @@ impl Image {
     }
     /// Blend `src` (same size) onto self with a mode and opacity.
     pub fn blend_from(&mut self, src: &Image, mode: BlendMode, opacity: f32, seed: u32) {
-        let w = self.width as usize;
-        self.data.par_chunks_mut(w.max(1)).zip(src.data.par_chunks(w.max(1))).enumerate().for_each(|(y, (d, s))| {
-            for x in 0..d.len() {
-                let mut sp = s[x];
+        self.blend_from_at(src, [0, 0], mode, opacity, seed, None);
+    }
+    /// [`Self::blend_from`] of an image that covers a part of self, whose first pixel is the pixel
+    /// `at`. With `levels`, each pixel it blends is quantised ([`quantize_px`]).
+    pub fn blend_from_at(&mut self, src: &Image, at: [u32; 2], mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) {
+        let (w, sw) = (self.width as usize, src.width as usize);
+        let [x0, y0] = at.map(|v| v as usize);
+        let levels = levels.map(|l| (l, 1.0 / l));
+        self.data.par_chunks_mut(w.max(1)).enumerate().skip(y0).zip(src.data.par_chunks(sw.max(1))).for_each(|((y, d), s)| {
+            for (x, (d, s)) in d.iter_mut().skip(x0).zip(s).enumerate() {
+                let (x, mut sp) = (x + x0, *s);
                 if sp[3] <= 0.0 && !mode.is_stencil() {
                     continue;
                 }
@@ -367,7 +374,10 @@ impl Image {
                     *c *= opacity;
                 }
                 let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise(x as u32, y as u32, seed) } else { 0.5 };
-                d[x] = blend_pixel(mode, d[x], sp, n);
+                *d = blend_pixel(mode, *d, sp, n);
+                if let Some((l, inv)) = levels {
+                    quantize_px(d, l, inv);
+                }
             }
         });
     }

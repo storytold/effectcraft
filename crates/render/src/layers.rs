@@ -611,14 +611,20 @@ impl<'a> Renderer<'a> {
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
-        // Sub-samples sum straight into one buffer (each warp is row-parallel).
-        let mut acc = Image::new(target.width, target.height);
+        // Sub-samples sum straight into one buffer (each warp is row-parallel), as large as the
+        // part of the target they land on.
+        let r = pl.landing(buf, mode, (target.width, target.height));
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return Some([0; 4]);
+        }
+        let at = [r.x0, r.y0];
+        let mut acc = Image::new(r.x1 - r.x0, r.y1 - r.y0);
         let k = 1.0 / pl.matrices.len() as f32;
         for m in &pl.matrices {
-            effectcraft_raster::accumulate_warp(&mut acc, &buf.img, m, opts.sampling, k);
+            effectcraft_raster::accumulate_warp_at(&mut acc, at, &buf.img, m, opts.sampling, k);
         }
-        target.blend_from(&acc, mode, opacity, pl.seed);
-        None
+        target.blend_from_at(&acc, at, mode, opacity, pl.seed, quantize);
+        Some([r.x0, r.y0, r.x1, r.y1])
     }
 
     /// Draw a 2D layer into `canvas`; returns the region it may have changed.
@@ -883,6 +889,14 @@ pub struct Placement {
     pub sampling: effectcraft_raster::Sampling,
     /// Dissolve noise seed.
     pub seed: u32,
+}
+
+impl Placement {
+    /// The pixels of a `w` × `h` target that compositing `buf` in `mode` can change at any
+    /// sub-sample: where it lands, or all of them for a stencil mode, which clears the rest.
+    pub fn landing(&self, buf: &Buf, mode: BlendMode, (w, h): (u32, u32)) -> color::PxRect {
+        if mode.is_stencil() { color::PxRect { x0: 0, y0: 0, x1: w, y1: h } } else { land_rect(self, buf, w, h) }
+    }
 }
 
 /// The buffers of a styled layer placed at shared motion-blur sub-samples (see
