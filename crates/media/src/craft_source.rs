@@ -1140,6 +1140,17 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             return None;
         }
         let mut container_color = colr.map(color_from_isobmff);
+        // A VP9 picture can supply its own matrix and range, but never primaries or
+        // transfer. Use the track's vpcC for both the probe and the frame fallback.
+        if let Some(isobmff::CodecConfig::Vp9(cfg)) = entry.map(|e| &e.codec) {
+            let tags = ColorTags {
+                primaries: cfg.colour_primaries,
+                transfer: cfg.transfer_characteristics,
+                matrix: cfg.matrix_coefficients,
+                full_range: cfg.full_range,
+            };
+            container_color = Some(resolve_color(tags, container_color));
+        }
         // Match FilmCraft's MP4 reader. An explicit full-range apvC overrides
         // limited nclx range without replacing the container's other tags.
         if let Some(isobmff::CodecConfig::Apv(cfg)) = entry.map(|e| &e.codec)
@@ -4521,6 +4532,40 @@ mod tests {
         let mut parsed = demuxed;
         parsed.tracks[0].edits[1].segment_duration = u64::MAX;
         assert_eq!(ContainerFile::Isobmff(parsed).pcm_edit_packet_end(0, RATE), None, "unrepresentable native end");
+    }
+
+    #[test]
+    fn vp9_mp4_uses_the_vpcc_color_for_import_and_frames() {
+        use craft_video::vp9::{EncoderConfig, Vp9Encoder};
+        use effectcraft_project::ColorSpace;
+        use isobmff::{Brand, CodecConfig, FourCc, Mp4Writer, SampleEntry, TrackConfig, VpcConfig, WriteSample, WriterOptions};
+
+        let mut encoder = Vp9Encoder::new(EncoderConfig { width: 64, height: 64, ..Default::default() });
+        let picture = encoder.encode_yuv420(&[64; 4096], &[128; 1024], &[128; 1024]);
+        for (primaries, transfer, colr, profile) in [
+            (9, 18, None, ColorSpace::Rec2100Hlg),
+            (9, 16, None, ColorSpace::Rec2100Pq),
+            (2, 2, None, ColorSpace::Rec709),
+            // vpcC provides transfer and colr fills in the missing primaries.
+            (2, 18, Some(isobmff::ColorInfo::Nclx { primaries: 9, transfer: 1, matrix: 1, full_range: false }), ColorSpace::Rec2100Hlg),
+        ] {
+            let mut config = VpcConfig::parse(&encoder.vpcc()).unwrap();
+            config.colour_primaries = primaries;
+            config.transfer_characteristics = transfer;
+            let mut entry = SampleEntry::video(FourCc(*b"vp09"), CodecConfig::Vp9(config), 64, 64);
+            entry.video.as_mut().unwrap().color = colr;
+            let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
+            let track = writer.add_track(TrackConfig::new(entry, 25)).unwrap();
+            writer.write_sample(track, WriteSample { data: &picture, duration: 1, composition_offset: 0, is_sync: true }).unwrap();
+            let bytes: Arc<[u8]> = writer.finish().unwrap().into_inner().into();
+            let path = "vp9.mp4";
+            let shared = crate::stream::open_bytes(path, bytes.clone()).unwrap();
+            let crate::stream::MediaSource::Craft(source) = shared else { panic!("expected the shared VP9 reader") };
+            assert_eq!(crate::probe_bytes(path, bytes).unwrap().color_profile, Some(profile));
+            let color = source.info().video.as_ref().unwrap().color;
+            assert_eq!(crate::probe::profile_of(&color), Some(profile));
+            assert_eq!(source.video_frame(FrameRequest::full(Tick::ZERO)).unwrap().color, color);
+        }
     }
 
     #[test]
