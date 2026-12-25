@@ -14,6 +14,7 @@ mod ae_layer_order;
 mod aep_effect_map;
 mod auto_kern_type;
 mod callable;
+mod closed_project;
 mod ease_presets;
 mod evalfile;
 mod include;

@@ -316,6 +316,11 @@ pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: 
     }
 }
 
+/// `__epoch()`: a number that changes when another project replaces the open one, by any command.
+fn native_epoch(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with_active(|a| Ok(JsValue::from(a.session.script_ui.project_epoch as f64))).map_err(throw)
+}
+
 /// `__task("schedule", code, delayMs, repeat)` → id; `__task("cancel", id)` (see
 /// [`crate::tasks`]).
 fn native_task(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -577,11 +582,12 @@ pub(crate) fn new_context() -> Result<Context, String> {
     let limits = ctx.runtime_limits_mut();
     limits.set_loop_iteration_limit(200_000_000);
     limits.set_recursion_limit(2000);
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 12] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 13] = [
         (js_string!("__exec"), 2, native_exec),
         (js_string!("__query"), 2, native_query),
         (js_string!("__print"), 1, native_print),
         (js_string!("__undo"), 2, native_undo),
+        (js_string!("__epoch"), 0, native_epoch),
         (js_string!("__task"), 4, native_task),
         (js_string!("__file"), 3, native_file),
         (js_string!("__evalFile"), 2, native_eval_file),
