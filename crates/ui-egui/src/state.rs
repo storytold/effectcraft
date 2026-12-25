@@ -771,6 +771,12 @@ pub struct UiState {
     /// Saved workspace layouts (Save Changes to this Workspace / Save as New Workspace).
     #[serde(default)]
     pub saved_workspaces: std::collections::BTreeMap<String, crate::dock::Workspace>,
+    /// Custom workspace display order (Bar items first, then overflow items). Empty means default order.
+    #[serde(default)]
+    pub workspace_order: Vec<String>,
+    /// Number of leading workspaces from the ordered list shown in the top workspace bar.
+    #[serde(default)]
+    pub workspace_bar_count: Option<usize>,
     /// The panel maximized to fill the dock area (`~`), if any.
     #[serde(default)]
     pub maximized: Option<PanelKind>,
@@ -927,6 +933,8 @@ impl Default for UiState {
             workspace: "Default".into(),
             dock: crate::dock::Workspace::new(crate::dock::workspace("Default")),
             saved_workspaces: Default::default(),
+            workspace_order: Vec::new(),
+            workspace_bar_count: None,
             dock_locked: false,
             maximized: None,
             locked_tabs: BTreeSet::new(),

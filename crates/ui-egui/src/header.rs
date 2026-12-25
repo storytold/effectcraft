@@ -425,6 +425,12 @@ fn appearance_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+enum WsMenuItem {
+    Switch { name: String, label: String, active: bool },
+    Command { id: &'static str, label: String },
+    Separator,
+}
+
 /// The » button with the menu of all workspaces; returns the new `rx`.
 fn workspace_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, rx: f32, cy: f32) -> f32 {
     let t = app.tokens;
@@ -436,35 +442,100 @@ fn workspace_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     app.auto.add_response("header.workspaces", &mresp, "Workspaces");
     let current = app.ui.workspace.clone();
     crate::widgets::context_menu(&mresp, |ui| ws_menu(app, ui, &current));
+    let pop_id = egui::Id::unique("ws-pop");
     if mresp.clicked() {
-        widgets::open_popup(ui, egui::Id::unique("ws-pop"));
+        widgets::open_popup(ui, pop_id);
     }
-    let names: Vec<String> = crate::dock::WORKSPACES.iter().map(|s| crate::i18n::command_label("window.workspace", s).to_string()).collect();
-    if let Some(i) = widgets::popup_menu(
-        ui,
-        egui::Id::unique("ws-pop"),
-        more.left_bottom() - vec2(140.0, 0.0),
-        &names,
-        crate::dock::WORKSPACES.iter().position(|w| *w == app.ui.workspace),
-    ) {
-        app.set_workspace(crate::dock::WORKSPACES[i]);
+    if widgets::popup_is_open(ui, pop_id) {
+        let all = app.workspace_names();
+        let mut items: Vec<WsMenuItem> = Vec::with_capacity(all.len() + 6);
+        let mut row_count = 0usize;
+        let mut sep_count = 0usize;
+        for w in &all {
+            items.push(WsMenuItem::Switch { name: w.clone(), label: workspace_label(w).to_string(), active: *w == app.ui.workspace });
+            row_count += 1;
+        }
+        items.push(WsMenuItem::Separator);
+        sep_count += 1;
+        for (id, source) in [
+            ("window.resetWorkspace", "Reset to Saved Layout"),
+            ("window.saveWorkspace", "Save Changes to this Workspace"),
+            ("window.saveWorkspaceAs", "Save as New Workspace..."),
+        ] {
+            items.push(WsMenuItem::Command { id, label: crate::i18n::command_label(id, source).to_string() });
+            row_count += 1;
+        }
+        items.push(WsMenuItem::Separator);
+        sep_count += 1;
+        items.push(WsMenuItem::Command {
+            id: "window.editWorkspaces",
+            label: crate::i18n::command_label("window.editWorkspaces", "Edit Workspaces...").to_string(),
+        });
+        row_count += 1;
+
+        let any_active = items.iter().any(|it| matches!(it, WsMenuItem::Switch { active: true, .. }));
+        let chosen = widgets::popup_list(ui, pop_id, more.left_bottom() - vec2(140.0, 0.0), more, row_count, sep_count, |ui| {
+            ui.set_min_width(160.0);
+            let mut picked = None;
+            let mut first = true;
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    WsMenuItem::Separator => {
+                        ui.separator();
+                    }
+                    WsMenuItem::Switch { label, active, .. } => {
+                        let r = ui.selectable_label(*active, label);
+                        if *active || (!any_active && first) {
+                            widgets::focus_when_opened(ui, pop_id, &r);
+                        }
+                        first = false;
+                        if r.clicked() {
+                            picked = Some(idx);
+                        }
+                    }
+                    WsMenuItem::Command { label, .. } => {
+                        let r = ui.selectable_label(false, label);
+                        if !any_active && first {
+                            widgets::focus_when_opened(ui, pop_id, &r);
+                        }
+                        first = false;
+                        if r.clicked() {
+                            picked = Some(idx);
+                        }
+                    }
+                }
+            }
+            picked
+        });
+        if let Some(idx) = chosen {
+            match &items[idx] {
+                WsMenuItem::Switch { name, .. } => app.set_workspace(name),
+                WsMenuItem::Command { id, .. } => run_workspace_command(app, ui, id),
+                WsMenuItem::Separator => {}
+            }
+        }
     }
     more.min.x - 6.0
 }
 
-/// Workspace tabs, right to left from `rx`, stopping at `left`.
-/// After Effects 2026's order (right to left here): Default, Review, Learn, Small Screen, Standard.
+/// Workspace tabs, right to left from `rx`, skipping any tab that would extend past `left`.
 fn workspace_tabs(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, mut rx: f32, left: f32, cy: f32) {
+    const MAX_TAB_TEXT_W: f32 = 160.0;
     let t = app.tokens;
-    let shown = ["Standard", "Small Screen", "Learn", "Review", "Default"];
-    for name in shown {
-        let g = p.layout_no_wrap(crate::i18n::command_label("window.workspace", name).to_string(), Tokens::ui(12.0), t.text);
-        let w = g.size().x + 16.0;
+    let shown = app.bar_workspaces();
+    for name in shown.iter().rev() {
+        let mut job = egui::text::LayoutJob::simple_singleline(workspace_label(name).to_string(), Tokens::ui(12.0), t.text);
+        job.wrap.max_width = MAX_TAB_TEXT_W;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        let g = p.layout_job(job);
+        let w = g.size().x.min(MAX_TAB_TEXT_W) + 16.0;
         let r = Rect::from_min_max(pos2(rx - w, cy - 13.0), pos2(rx, cy + 13.0));
         if r.min.x < left {
-            break;
+            continue;
         }
-        let active = app.ui.workspace == name;
+        let active = app.ui.workspace == *name;
         let resp = ui.interact(r, egui::Id::unique(("ws", name)), Sense::click());
         let col = if active {
             t.hot_text
@@ -911,7 +982,7 @@ fn puppet_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
 
 /// A workspace's drawn name: built-ins read the menu bar's Window ▸ Workspace row; names the user
 /// saved stay verbatim, even when one matches a catalog source such as "Composition".
-fn workspace_label(name: &str) -> &str {
+pub(crate) fn workspace_label(name: &str) -> &str {
     if crate::dock::WORKSPACES.contains(&name) { crate::i18n::command_label("window.workspace", name) } else { name }
 }
 
@@ -1475,5 +1546,98 @@ mod tests {
             assert_eq!(g.sub("fill").expect("the fill").get("color").expect("color").value.as_color(), [1.0, 0.0, 0.0, 1.0]);
         }
         assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    }
+
+    fn shapes_contain_text(shapes: &[egui::Shape], target: &str) -> bool {
+        shapes.iter().any(|s| match s {
+            egui::Shape::Text(t) => t.galley.text() == target,
+            egui::Shape::Vec(v) => shapes_contain_text(v, target),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn overflow_workspace_menu_includes_saved_workspaces() {
+        let session =
+            effectcraft_engine::Session { config: Some(std::sync::Arc::new(effectcraft_engine::config::MemoryConfig::default())), ..Default::default() };
+        let mut app = EffectcraftApp::new(session);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        crate::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": "vfx"})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "window.workspace", json!({"name": "Default"})).unwrap();
+        frame(&mut app, &ctx, 0.0, vec![]);
+        let more = app.auto.elements.iter().find(|w| w.id == "header.workspaces").unwrap();
+        let at = egui::pos2(more.rect[0] + more.rect[2] / 2.0, more.rect[1] + more.rect[3] / 2.0);
+        let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, &ctx, 0.1, vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+        frame(&mut app, &ctx, 0.15, vec![pointer(at, false)]);
+        app.auto.begin_frame();
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(0.2), screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 800.0))), ..Default::default() },
+            |ui| show(&mut app, ui, Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 40.0))),
+        );
+        let shapes: Vec<egui::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+        out.textures_delta.clear();
+        assert!(shapes_contain_text(&shapes, "vfx"), "saved workspace must appear in the » overflow popup");
+        assert!(shapes_contain_text(&shapes, "Edit Workspaces..."), "Edit Workspaces... must appear in the » overflow popup");
+    }
+
+    #[test]
+    fn reordered_custom_workspace_appears_in_workspace_bar() {
+        let session =
+            effectcraft_engine::Session { config: Some(std::sync::Arc::new(effectcraft_engine::config::MemoryConfig::default())), ..Default::default() };
+        let mut app = EffectcraftApp::new(session);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        crate::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": "vfx"})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "window.workspace", json!({"name": "Default"})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "window.editWorkspaces", json!({"order": ["vfx", "Default", "Review"], "barCount": 3})).unwrap();
+        frame(&mut app, &ctx, 0.0, vec![]);
+        let tab = app.auto.elements.iter().find(|w| w.id == "header.workspace.vfx").expect("vfx tab in workspace bar");
+        let at = egui::pos2(tab.rect[0] + tab.rect[2] / 2.0, tab.rect[1] + tab.rect[3] / 2.0);
+        let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, &ctx, 0.1, vec![egui::Event::PointerMoved(at), pointer(at, true), pointer(at, false)]);
+        assert_eq!(app.ui.workspace, "vfx");
+    }
+
+    #[test]
+    fn workspace_named_dash_is_selectable_in_overflow_menu() {
+        let session =
+            effectcraft_engine::Session { config: Some(std::sync::Arc::new(effectcraft_engine::config::MemoryConfig::default())), ..Default::default() };
+        let mut app = EffectcraftApp::new(session);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        crate::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": "-"})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "window.workspace", json!({"name": "Default"})).unwrap();
+        frame(&mut app, &ctx, 0.0, vec![]);
+        let more = app.auto.elements.iter().find(|w| w.id == "header.workspaces").unwrap();
+        let at = egui::pos2(more.rect[0] + more.rect[2] / 2.0, more.rect[1] + more.rect[3] / 2.0);
+        let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, &ctx, 0.1, vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+        frame(&mut app, &ctx, 0.15, vec![pointer(at, false)]);
+        app.auto.begin_frame();
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(0.2), screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 800.0))), ..Default::default() },
+            |ui| show(&mut app, ui, Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 40.0))),
+        );
+        let shapes: Vec<egui::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+        out.textures_delta.clear();
+        assert!(shapes_contain_text(&shapes, "-"), "workspace named '-' must render as a selectable row");
+    }
+
+    #[test]
+    fn long_custom_tab_does_not_hide_earlier_workspace_tabs() {
+        let session =
+            effectcraft_engine::Session { config: Some(std::sync::Arc::new(effectcraft_engine::config::MemoryConfig::default())), ..Default::default() };
+        let mut app = EffectcraftApp::new(session);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let long_name = "W".repeat(200);
+        crate::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": long_name})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "window.editWorkspaces", json!({"order": ["Default", long_name], "barCount": 2})).unwrap();
+        frame(&mut app, &ctx, 0.0, vec![]);
+        assert!(app.auto.elements.iter().any(|w| w.id == "header.workspace.Default"), "Default must remain visible");
+        let long_tab = app.auto.elements.iter().find(|w| w.id == format!("header.workspace.{long_name}")).expect("long tab visible");
+        assert!(long_tab.rect[2] <= 180.0, "long tab width should be capped, got {}", long_tab.rect[2]);
     }
 }

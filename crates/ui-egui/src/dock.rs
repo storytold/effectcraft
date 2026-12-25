@@ -220,6 +220,9 @@ pub const WORKSPACES: &[&str] = &[
     "Undocked Panels",
 ];
 
+/// Workspaces shown in the top-right bar by default, left to right.
+pub const DEFAULT_WORKSPACE_BAR: &[&str] = &["Default", "Review", "Learn", "Small Screen", "Standard"];
+
 /// The floating windows a workspace starts with (Undocked Panels), in points for a window of
 /// about 1680×1020 (craft-ui keeps them inside the window when drawn). Each window has a fixed
 /// id, so a built-in layout built again is the same set of windows.
