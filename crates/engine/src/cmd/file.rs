@@ -8,6 +8,11 @@ use super::{CommandSpec, always, b_p, bad, inexact_decimal_hint, str_p, uint_p, 
 use crate::sequence::{SequenceOptions, Source};
 use crate::{EngineError, Result, Session, cmd};
 
+/// Largest project file `file.open` reads (JSON or XML). A project is text, so 1 GiB leaves wide
+/// room past any real document, while a hostile or sparse file that claims more is refused before
+/// the whole file is committed to memory (audit F4).
+const MAX_PROJECT_BYTES: u64 = 1 << 30;
+
 fn has_path(s: &Session) -> std::result::Result<(), String> {
     if s.path.is_some() { Ok(()) } else { Err("the project has not been saved yet".into()) }
 }
@@ -54,7 +59,7 @@ pub(crate) fn read_document(s: &Session, path: &str, cannot_read: &str) -> Resul
     loop {
         let document = crate::doc_path::document_of(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
         let before = s.services.stamp(&document);
-        let bytes = s.services.read_file(&document).map_err(|e| EngineError::Other(format!("{cannot_read}: {e}")))?;
+        let bytes = s.services.read_file_bounded(&document, MAX_PROJECT_BYTES).map_err(|e| EngineError::Other(format!("{cannot_read}: {e}")))?;
         let after = s.services.stamp(&document);
         if before == after {
             return Ok((bytes, document, after));
