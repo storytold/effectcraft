@@ -2615,7 +2615,7 @@ use geometry::{
     rotation_sign, selected_others, snap_handle, turn_delta, unproject,
 };
 #[cfg(test)]
-use geometry::{box_corners, project_clipped, project_segment};
+use geometry::{box_corners, gizmo_axis_lengths, project_clipped, project_segment};
 pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};

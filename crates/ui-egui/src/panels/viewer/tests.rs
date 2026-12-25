@@ -1,5 +1,5 @@
 use super::*;
-use effectcraft_engine::geom::{Mat4, vec3};
+use effectcraft_engine::geom::{Mat4, Vec3, vec3};
 
 /// #1544: Shift-clicking with the Pen keeps the new segment horizontal, vertical or diagonal.
 #[test]
@@ -143,6 +143,57 @@ fn axis_drag_follows_the_arrow_and_ignores_drag_across_it() {
     let at = |d: [f64; 2]| [0, 1, 2].map(|i| ax[i] * d[0] + ay[i] * d[1]);
     assert_eq!(at([24.0, -24.0]), [0.0, 0.0, 60.0]);
     assert_eq!(at([10.0, 10.0]), [0.0, 0.0, 0.0]);
+}
+
+/// #1910: the gizmo arrows keep their 60 px length when the layer (or a parent) is scaled, also per axis.
+#[test]
+fn gizmo_arrows_keep_their_length_when_the_layer_is_scaled() {
+    let scaled = |k: f64| Mat4([[k, 0.0, 0.0, 0.0], [0.0, k, 0.0, 0.0], [0.0, 0.0, k, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let o = vec3(0.0, 0.0, 0.0);
+    let gl = |m: &Mat4, zoom: f64| gizmo_axis_lengths(m, m, o, zoom);
+    let l = gl(&scaled(0.1), 1.0);
+    for v in l {
+        assert!((v * 0.1 - 60.0).abs() < 1e-9, "{l:?}");
+    }
+    assert_eq!(gl(&scaled(1.0), 2.0), [30.0; 3]);
+    assert_eq!(gl(&scaled(0.0), 1.0), [60.0; 3]);
+    let uneven = Mat4([[2.0, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0], [0.0, 0.0, 4.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    assert_eq!(gl(&uneven, 1.0), [30.0, 120.0, 15.0]);
+    // A turned child under a (2, 1, 1) parent in the front view: local X becomes (sqrt 2, 0, -sqrt 2 / 2), which covers
+    // sqrt 2 px on screen but is longer in the world; the arrow still spans 60 px there.
+    let r = std::f64::consts::SQRT_2;
+    let skewed = Mat4([[r, 0.0, 0.7, 0.0], [0.0, 1.0, 0.0, 0.0], [-r / 2.0, 0.0, 1.4, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let l = gl(&skewed, 1.0);
+    assert!((l[0] * r - 60.0).abs() < 1e-9, "{l:?}");
+    assert!((l[1] - 60.0).abs() < 1e-9, "{l:?}");
+}
+
+/// #1910: under perspective an axis turned toward the camera is shortened until it covers 60 px, and an
+/// orthographic view zoomed out does not mistake its short axes for ones that point at the camera.
+#[test]
+fn gizmo_arrows_cover_60_px_under_perspective_and_in_a_zoomed_out_view() {
+    let o = vec3(0.0, 0.0, 0.0);
+    let covered = |pc: &Mat4, u: Vec3, len: f64| project_segment(pc, o, u * len).map_or(0.0, |[a, b]| (b[0] - a[0]).hypot(b[1] - a[1]));
+    // X turned 45 degrees toward the camera; depth is 60 + z and the focal length 100.
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let turned = Mat4([[h, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-h, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let pc = Mat4([[100.0 * h, 0.0, 0.0, 0.0], [0.0, 100.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-h, 0.0, 1.0, 60.0]]);
+    let l = gizmo_axis_lengths(&turned, &pc, o, 1.0);
+    assert!((covered(&pc, vec3(1.0, 0.0, 0.0), l[0]) - 60.0).abs() < 1e-6, "{l:?}");
+    assert!((covered(&pc, vec3(0.0, 1.0, 0.0), l[1]) - 60.0).abs() < 1e-6, "{l:?}");
+    // X runs almost straight at the camera and covers a huge length at the near plane; Y is still sized to 60 px.
+    let steep = Mat4([[0.1, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let pc = Mat4([[10.0, 0.0, 0.0, 0.0], [0.0, 100.0, 0.0, 0.0], [-1.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 1.0, 60.0]]);
+    let l = gizmo_axis_lengths(&steep, &pc, o, 1.0);
+    assert!((covered(&pc, vec3(1.0, 0.0, 0.0), l[0]) - 60.0).abs() < 1e-6, "{l:?}");
+    assert!((covered(&pc, vec3(0.0, 1.0, 0.0), l[1]) - 60.0).abs() < 1e-6, "{l:?}");
+    // An orthographic view at 10 %: the in-plane axes show 6 px at their world length and are lengthened to 60 px;
+    // the axis pointing at the camera shows nothing and keeps its world length.
+    let id = Mat4([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let ortho = Mat4([[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let l = gizmo_axis_lengths(&id, &ortho, o, 1.0);
+    assert!((l[0] - 600.0).abs() < 1e-6 && (l[1] - 600.0).abs() < 1e-6, "{l:?}");
+    assert_eq!(l[2], 60.0);
 }
 
 #[test]
