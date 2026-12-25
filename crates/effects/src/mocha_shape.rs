@@ -103,11 +103,10 @@ const MAX_SHAPE_BYTES: u64 = 16 * 1024 * 1024;
 /// Reads a shape file only if it is a regular file (not a directory, FIFO or device) of at most `limit` bytes.
 /// The type is checked before opening, because opening a FIFO blocks until a writer appears.
 fn read_capped(path: &str, limit: u64) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > limit {
+    let (file, meta) = effectcraft_project::open_regular_file(std::path::Path::new(path)).ok()?;
+    if meta.len() > limit {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
     file.take(limit + 1).read_to_string(&mut text).ok()?;
     if text.len() as u64 > limit {
