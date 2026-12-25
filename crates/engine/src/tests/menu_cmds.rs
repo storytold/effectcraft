@@ -33,6 +33,23 @@ fn frontend_events(s: &mut Session) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// Reload Footage keeps a conformed clip's length: its frames at the conformed rate.
+#[test]
+fn reload_keeps_the_length_of_a_conformed_clip() {
+    let mut s = Session { importer: Some(std::sync::Arc::new(super::stubs::MockImporter)), ..Default::default() };
+    let clip = s.execute("file.import", json!({"paths": ["clip.mov"]})).unwrap()["items"][0].clone();
+    let length = |s: &Session| match &s.project.item(effectcraft_project::ItemId(clip.as_u64().unwrap())).unwrap().kind {
+        ItemKind::Footage(f) => f.duration.seconds(),
+        _ => panic!(),
+    };
+    let imported = length(&s);
+    // Half the file's rate: the same frames last twice as long.
+    s.execute("file.interpretFootage", json!({"item": clip, "frameRate": 15})).unwrap();
+    assert!((length(&s) - 2.0 * imported).abs() < 1e-6);
+    s.execute("file.reloadFootage", json!({"item": clip})).unwrap();
+    assert!((length(&s) - 2.0 * imported).abs() < 1e-6, "{} s after the reload", length(&s));
+}
+
 #[test]
 fn large_selection_keeps_order_and_uses_the_first_matching_lock() {
     let mut s = comp_640x360();
