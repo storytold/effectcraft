@@ -1567,7 +1567,7 @@ impl DiskCache {
 
     /// An entry's payload and its header's format byte.
     fn read_entry(&self, kind: Kind, key: u128) -> Option<(u8, Vec<u8>)> {
-        let entry = self.load(kind, key);
+        let entry = self.load(kind, key, &mut Vec::new()).map(|(format, payload)| (format, payload.to_vec()));
         match &entry {
             Some(_) => self.hit(kind, key),
             None => _ = self.misses.fetch_add(1, Ordering::Relaxed),
@@ -1577,25 +1577,25 @@ impl DiskCache {
 
     /// An entry's payload and format byte, without counting it as a hit or miss. A damaged file
     /// is deleted; a missing one forgotten.
-    fn load(&self, kind: Kind, key: u128) -> Option<(u8, Vec<u8>)> {
+    /// Borrow the verified payload from the caller's buffer so checked reads can
+    /// decode directly, without copying the compressed frame and dependency list.
+    fn load<'a>(&self, kind: Kind, key: u128, data: &'a mut Vec<u8>) -> Option<(u8, &'a [u8])> {
         if !self.contains(kind, key) {
             return None;
         }
         let path = self.path(kind, key);
         let t0 = web_time::Instant::now();
-        let data = std::fs::read(&path).ok();
-        let ok = data.as_deref().and_then(|d| Some((*d.get(5)?, verify(d, kind)?.to_vec())));
-        if let Some((_, payload)) = &ok {
-            self.note_read(payload.len(), u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-        }
-        if ok.is_none() {
-            // Gone (another process evicted it) or damaged: forget it.
-            if data.is_some() {
-                let _ = std::fs::remove_file(&path);
-            }
+        let Ok(bytes) = std::fs::read(&path) else {
             self.forget(kind, key);
-        }
-        ok
+            return None;
+        };
+        *data = bytes;
+        let Some(payload) = verify(data, kind) else {
+            self.discard(kind, key);
+            return None;
+        };
+        self.note_read(payload.len(), u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        Some((data[5], payload))
     }
 
     /// Count a hit: the entry becomes the most recently used, also for the next session.
@@ -1630,7 +1630,8 @@ impl DiskCache {
         // (before the file is read: the writer may finish a drop's sweep between the read and the
         // check below, and a drop may start meanwhile)
         let drops = self.drops_now();
-        let Some((found, payload)) = self.load(kind, key) else { return miss() };
+        let mut data = Vec::new();
+        let Some((found, payload)) = self.load(kind, key, &mut data) else { return miss() };
         if found != format {
             let other_frame_format = kind == Kind::Frame && (found == FORMAT_RGBA8_FILES || found == FORMAT_F16_FILES);
             if !other_frame_format {
@@ -1638,7 +1639,7 @@ impl DiskCache {
             }
             return miss();
         }
-        let Some((files, body)) = EntryFiles::decode(&payload) else {
+        let Some((files, body)) = EntryFiles::decode(payload) else {
             self.discard(kind, key);
             return miss();
         };
@@ -3783,6 +3784,24 @@ mod tests {
             }
         }
         n
+    }
+
+    #[test]
+    fn checked_reads_keep_other_frame_formats_but_discard_undecodable_bodies() {
+        let dir = tmpdir("checked-body");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.put_frame_now(5, 4, 4, &[1; 64], &ReadFiles::default());
+        assert!(dc.get_frame_f16(5, None).is_none());
+        assert_eq!(dc.get_frame(5, None).unwrap().0.rgba, [1; 64]);
+        let path = dc.path(Kind::Frame, 5);
+        let bytes = std::fs::read(&path).unwrap();
+        let payload = verify(&bytes, Kind::Frame).unwrap();
+        let (_, body) = EntryFiles::decode(payload).unwrap();
+        // Intact dependencies and checksum, missing the actual frame.
+        std::fs::write(&path, seal_format(Kind::Frame, FORMAT_RGBA8_FILES, &payload[..payload.len() - body.len()])).unwrap();
+        assert!(dc.get_frame(5, None).is_none());
+        assert!(!path.exists());
+        assert_eq!((dc.stats().hits, dc.stats().misses), (1, 2));
     }
 
     #[test]

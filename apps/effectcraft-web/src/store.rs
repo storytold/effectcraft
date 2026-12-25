@@ -899,6 +899,20 @@ impl Store {
         self.lock().list(FILES).into_iter().filter_map(|(k, n, m, p)| Some((key_path(&k)?.to_string(), n, m, p))).collect()
     }
 
+    /// Direct siblings for sequence imports, including transient files. Compare
+    /// literal table paths here: a relative directory must not become absolute.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn files_in_dir(&self, dir: &str) -> Vec<String> {
+        let dir = dir.trim_end_matches('/');
+        self.lock()
+            .under(&format!("{FILES}{dir}/"))
+            .filter_map(|(key, _)| {
+                let path = key_path(key)?;
+                (path.rsplit_once('/')?.0 == dir).then(|| path.to_owned())
+            })
+            .collect()
+    }
+
     /// Snapshot just the files needed to rebuild a Media Browser subtree. An
     /// exact file can shadow a folder inferred from its descendants.
     #[cfg(any(target_arch = "wasm32", test))]
@@ -1239,6 +1253,21 @@ mod tests {
                 })
                 .collect();
             assert_eq!(WebFiles(s.clone()).list(Path::new(raw)), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn sequence_siblings_match_literal_parents_in_table_order() {
+        let s = store();
+        for (i, k) in ["filesA/a", "files/", "files/A/", "files/A/b", "files/A/a", "files/A/子/c", "files/AB/z", "files//A/b", r"files/A\B/c", "files/clip"]
+            .iter()
+            .enumerate()
+        {
+            s.lock().put(k, Arc::from([]), i as f64, i % 2 == 0);
+        }
+        for dir in ["", "/", "A", "/A", "//A", "/A//", r"/A\B", "/A/子", "/missing"] {
+            let expected: Vec<_> = s.files().into_iter().map(|(p, ..)| p).filter(|p| p.rsplit_once('/').unwrap().0 == dir.trim_end_matches('/')).collect();
+            assert_eq!(s.files_in_dir(dir), expected, "{dir}");
         }
     }
 

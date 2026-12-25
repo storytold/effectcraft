@@ -636,8 +636,7 @@ impl Services for WebServices {
     /// The table's files in `dir` (picked and dropped files sit in `/`): picking or dropping a
     /// numbered file finds the other frames of its image sequence loaded before.
     fn list_dir(&self, dir: &str) -> Vec<String> {
-        let dir = dir.trim_end_matches('/');
-        list().into_iter().map(|(p, _)| p).filter(|p| p.rsplit_once('/').is_some_and(|(d, _)| d == dir)).collect()
+        STORE.files_in_dir(dir)
     }
     /// The table's files (the default asks `std::fs`, which has no files on wasm32).
     fn exists(&self, path: &str) -> bool {
