@@ -23,6 +23,7 @@ mod effect_ranges;
 mod effects;
 mod essential;
 mod essential_more;
+mod essential_text;
 mod export_overwrite;
 mod face;
 mod fidelity;

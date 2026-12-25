@@ -258,9 +258,9 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     // An instance's overridden master properties are its own (renumbered) children.
                     if let Some(g) = l.props.sub_mut(effectcraft_project::essential::GROUP)
-                        && let effectcraft_project::GroupKind::Essential { overridden } = &mut g.kind
+                        && let effectcraft_project::GroupKind::Essential { overridden, bases } = &mut g.kind
                     {
-                        for u in overridden {
+                        for u in overridden.iter_mut().chain(bases.iter_mut().map(|base| &mut base.prop)) {
                             *u = uids.get(u).copied().unwrap_or(*u);
                         }
                     }

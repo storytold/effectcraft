@@ -67,6 +67,41 @@ fn with_prop_inner(
     uid: Uid,
     f: &mut dyn FnMut(&mut Property, Tick) -> Result<()>,
 ) -> Result<()> {
+    with_layer_prop_inner(s, label, merge, cid, lid, uid, &mut |l, lt| {
+        let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
+        f(pr, lt)
+    })
+}
+
+fn with_layer_prop<T>(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    cid: ItemId,
+    lid: LayerId,
+    uid: Uid,
+    f: impl FnOnce(&mut Layer, Tick) -> Result<T>,
+) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    with_layer_prop_inner(s, label, merge, cid, lid, uid, &mut |l, lt| {
+        if let Some(f) = f.take() {
+            out = Some(f(l, lt)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| EngineError::Other(String::new()))
+}
+
+fn with_layer_prop_inner(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    cid: ItemId,
+    lid: LayerId,
+    uid: Uid,
+    f: &mut dyn FnMut(&mut Layer, Tick) -> Result<()>,
+) -> Result<()> {
     let t = s.time_of(cid);
     let linear = s.prefs.general.default_spatial_linear;
     s.edit(label, merge, |proj, state| {
@@ -74,9 +109,10 @@ fn with_prop_inner(
         let lt = l.layer_time(t);
         // Only an edit of this layer's Text Path Options ▸ Path can choose a mask as the path.
         let path_before = l.props.prop("text/pathOptions/path").filter(|p| p.uid == uid).map(|p| p.value.as_enum());
-        let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
+        let pr = l.props.find(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         let before: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
-        f(pr, lt)?;
+        f(l, lt)?;
+        let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         let chosen_path = path_before.map(|_| pr.value.as_enum()).filter(|&after| Some(after) != path_before);
         // Settings ▸ General ▸ Default Spatial Interpolation to Linear: new keys of spatial
         // properties get straight motion paths instead of Auto Bezier.
@@ -698,11 +734,17 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 fn toggle_anim(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.toggleAnimation")?;
     let on = b_p(p, "value");
-    with_prop(s, "Toggle Animation", merge_p(p), cid, lid, uid, |pr, lt| {
+    let owner = s.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| effectcraft_project::essential::text_base_owner(&s.project, l, uid));
+    with_layer_prop(s, "Toggle Animation", merge_p(p), cid, lid, uid, |l, lt| {
+        let pr = l.props.find(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         if pr.static_only {
             return Err(bad("prop.toggleAnimation", "this property can't be animated"));
         }
         let target = on.unwrap_or(pr.keys.is_empty());
+        if !target && let Some(owner) = owner {
+            effectcraft_project::essential::preserve_text_key_base(l, owner, lt);
+        }
+        let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         pr.set_animated(target, lt);
         Ok(json!(target))
     })
@@ -748,12 +790,29 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn toggle_key(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.toggleKey")?;
-    with_prop(s, "Add/Remove Keyframe", None, cid, lid, uid, |pr, lt| {
+    let owner = s.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| effectcraft_project::essential::text_base_owner(&s.project, l, uid));
+    with_layer_prop(s, "Add/Remove Keyframe", None, cid, lid, uid, |l, lt| {
+        let pr = l.props.find(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         if pr.static_only {
             return Err(bad("prop.toggleKey", "this property can't be animated"));
         }
+        let removed = key_at(&pr.keys, lt).and_then(|i| pr.keys.get(i)).map(|k| (k.time, pr.keys.len() == 1));
+        if let (Some(owner), Some((time, last))) = (owner, removed) {
+            drop_text_key_base(l, owner, time, last);
+        }
+        let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         Ok(json!(toggle_key_at(pr, lt)))
     })
+}
+
+/// An overridden Source Text drops the style base of its key at `time`, which is deleted; its
+/// `last` key leaves its base to the static value it becomes.
+fn drop_text_key_base(l: &mut Layer, owner: Uid, time: Tick, last: bool) {
+    if last {
+        effectcraft_project::essential::keep_text_key_base(l, owner, time);
+    } else {
+        effectcraft_project::essential::carry_text_key_bases(l, owner, &[(time, None)].into());
+    }
 }
 
 /// Add a keyframe at layer time `lt` (true), or remove the one there (false).
@@ -1309,17 +1368,49 @@ pub(crate) fn key_gesture(
     }
 }
 
+/// For the properties of `refs` that are overridden Source Texts of an instance: the property
+/// that holds their per-key style bases ([`effectcraft_project::essential::text_base_owner`]).
+pub(crate) type TextBaseOwners = std::collections::HashMap<(LayerId, Uid), Uid>;
+
+pub(crate) fn text_base_owners(project: &effectcraft_project::Project, cid: ItemId, refs: &[KeyRef]) -> TextBaseOwners {
+    let Some(comp) = project.comp(cid) else { return TextBaseOwners::new() };
+    refs.iter()
+        .filter_map(|k| {
+            let l = comp.layer(k.layer)?;
+            Some(((k.layer, k.prop), effectcraft_project::essential::text_base_owner(project, l, k.prop)?))
+        })
+        .collect()
+}
+
+/// For each of the edited properties `edited` (layer, property), the property whose style bases
+/// the edit carries along: its [`text_base_owners`] entry, except that a mirror of a source
+/// control that is edited too leaves the shared bases to the source's keys (they win over the
+/// mirror's when the edit is synced). The result is in the order of `edited`.
+pub(crate) fn carrying_owners(owners: &TextBaseOwners, edited: &[(LayerId, Uid)]) -> Vec<Option<Uid>> {
+    edited.iter().map(|&(lid, uid)| owners.get(&(lid, uid)).copied().filter(|owner| *owner == uid || !edited.contains(&(lid, *owner)))).collect()
+}
+
 /// Move keys `from` to the layer times `to` gives (from a key's layer and layer time). A key
 /// landing on another key of its property replaces it, roving keys follow their neighbours and
 /// keys of locked layers stay. Returns the keys' new references in `from`'s order: the selection
-/// keeps the order it was made in.
-pub(crate) fn move_key_refs(comp: &mut effectcraft_project::Comp, from: &[KeyRef], to: impl Fn(&Layer, Tick) -> Result<Tick>) -> Result<Vec<KeyRef>> {
+/// keeps the order it was made in. Overridden Source Texts (`owners`, from [`text_base_owners`])
+/// take each key's style base along.
+pub(crate) fn move_key_refs(
+    comp: &mut effectcraft_project::Comp,
+    from: &[KeyRef],
+    owners: &TextBaseOwners,
+    to: impl Fn(&Layer, Tick) -> Result<Tick>,
+) -> Result<Vec<KeyRef>> {
     let mut remapped: std::collections::HashMap<KeyRef, KeyRef> = Default::default();
     let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
     for k in from {
         groups.entry((k.layer, k.prop)).or_default().push(k.time);
     }
-    for ((lid, uid), times) in groups {
+    // A mirror and its source control share one set of bases: they move once, with the source's
+    // keys when those move too (they win over the mirror's when the edit is synced).
+    let mut carried_owners = std::collections::HashSet::new();
+    let carries = carrying_owners(owners, &groups.keys().copied().collect::<Vec<_>>());
+    for (((lid, uid), times), owner) in groups.into_iter().zip(carries) {
         let Some(l) = comp.layer_mut(lid) else { continue };
         let at = |time| KeyRef { layer: lid, prop: uid, time };
         if l.switches.locked {
@@ -1349,10 +1440,18 @@ pub(crate) fn move_key_refs(comp: &mut effectcraft_project::Comp, from: &[KeyRef
         // Resolve stored indices before roving keys change their times.
         let tracked: Vec<(Tick, usize)> = targets.into_iter().filter_map(|(t, old)| key_at(&pr.keys, t).map(|i| (old, i))).collect();
         effectcraft_keyframe::retime_roving(&mut pr.keys, pr.spatial);
+        // A moved key that another moved key replaced is gone.
+        let mut carried: std::collections::HashMap<Tick, Option<Tick>> = moves.iter().map(|(old, _)| (*old, None)).collect();
         for (old, i) in tracked {
             if let Some(key) = pr.keys.get(i) {
                 remapped.insert(at(old), at(key.time));
+                carried.insert(old, Some(key.time));
             }
+        }
+        if let Some(owner) = owner
+            && carried_owners.insert((lid, owner))
+        {
+            effectcraft_project::essential::carry_text_key_bases(l, owner, &carried);
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -1377,9 +1476,10 @@ pub(crate) fn shift_keys(s: &mut Session, label: &str, merge: Option<&str>, d: T
         if let Some(b) = base {
             *proj = (*b).clone();
         }
+        let owners = text_base_owners(proj, cid, &from);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let d = comp.frame_rate.snap_nearest(total);
-        st.selected_keys = move_key_refs(comp, &from, |l, t| Ok(t + layer_shift(l, d)))?;
+        st.selected_keys = move_key_refs(comp, &from, &owners, |l, t| Ok(t + layer_shift(l, d)))?;
         Ok(json!(st.selected_keys.len()))
     })?;
     // Only a step that applied counts towards the drag.
@@ -1401,6 +1501,7 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let time = s.time_of(cid);
     s.edit("Delete Keyframes", None, |proj, st| {
+        let owners = text_base_owners(proj, cid, &sel);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut removed = 0usize;
         let mut gone = std::collections::HashSet::new();
@@ -1410,17 +1511,22 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
             if comp.layer(k.layer).is_some_and(|l| l.switches.locked) {
                 continue;
             }
-            if let Some(pr) = comp.layer_mut(k.layer).and_then(|l| l.props.find_mut(k.prop))
+            let Some(l) = comp.layer_mut(k.layer) else { continue };
+            if let Some(pr) = l.props.find_mut(k.prop)
                 && let Some(i) = key_at(&pr.keys, k.time)
             {
-                if pr.keys.len() == 1 {
+                let last = pr.keys.len() == 1;
+                if last {
                     pr.value = pr.keys[0].value.clone();
                 }
-                pr.keys.remove(i);
+                let at = pr.keys.remove(i).time;
                 removed += 1;
                 gone.insert(*k);
                 if pr.match_id == "type" {
                     changed.insert((k.layer, k.prop));
+                }
+                if let Some(owner) = owners.get(&(k.layer, k.prop)) {
+                    drop_text_key_base(l, *owner, at, last);
                 }
             }
         }

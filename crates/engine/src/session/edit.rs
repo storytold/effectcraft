@@ -322,6 +322,8 @@ impl Session {
         p.instance_ids = Default::default();
         effectcraft_project::essential::assign_instance_ids(&mut p);
         effectcraft_project::assign_comp_ids(None, &mut p);
+        // Source Text overrides saved before they kept a base start from the master as it is.
+        effectcraft_project::essential::init_bases(&mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
