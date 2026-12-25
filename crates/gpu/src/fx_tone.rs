@@ -375,15 +375,13 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[4] = [f("darks") / 100.0, f("brights") / 100.0, 0.0, 0.0];
         }
         "ec.color.autolevels" | "ec.color.autocontrast" | "ec.color.autocolor" | "ec.color.equalize" => {
-            // The histograms are measured on the CPU.
-            let img = e.download(&b.img)?;
             if id == "ec.color.equalize" {
                 let amt = (pr.f("amount") / 100.0).clamp(0.0, 1.0) as f32;
                 if amt <= 0.0 {
                     return Some(b);
                 }
                 let style = pr.e("style");
-                let tables = effectcraft_effects::equalize_tables(&img, style);
+                let tables = effectcraft_effects::equalize_tables(&e.download(&b.img)?, style);
                 p.u[0] = [17, style, tables.first().map_or(0, |t| t.len()) as u32, 0];
                 p.f[0][0] = amt;
                 data = Some(tables.concat());
@@ -393,7 +391,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                     "ec.color.autocontrast" => 1,
                     _ => 2,
                 };
-                let (ranges, gam) = effectcraft_effects::auto_correct_settings(ctx, &img, kind);
+                let (ranges, gam) = effectcraft_effects::auto_correct_settings(ctx, &e.download(&b.img)?, kind);
                 p.u[0][0] = 16;
                 p.f[0] = [ranges[0].0, ranges[1].0, ranges[2].0, 0.0];
                 p.f[1] = [ranges[0].1, ranges[1].1, ranges[2].1, 0.0];
