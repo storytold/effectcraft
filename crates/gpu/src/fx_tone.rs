@@ -41,10 +41,14 @@ pub(crate) fn invert(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 /// on the CPU; the luminance bases are blurred and the image adjusted on the GPU.
 fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
-    let src = e.download(&b.img)?;
-    let (s_amt, h_amt) = effectcraft_effects::shadow_highlight_amounts(ctx, &src);
     let (bc, wc) = (pr.f("moreOptions/blackClip").clamp(0.0, 49.0) / 100.0, pr.f("moreOptions/whiteClip").clamp(0.0, 49.0) / 100.0);
-    let clip0 = (bc > 0.0 || wc > 0.0).then(|| effectcraft_effects::luma_clip_points(&src, bc, wc));
+    let clip = bc > 0.0 || wc > 0.0;
+    let ((s_amt, h_amt), clip0) = if clip || pr.b("autoAmounts") {
+        let src = e.download(&b.img)?;
+        (effectcraft_effects::shadow_highlight_amounts(ctx, &src), clip.then(|| effectcraft_effects::luma_clip_points(&src, bc, wc)))
+    } else {
+        (effectcraft_effects::manual_shadow_highlight_amounts(ctx), None)
+    };
     let s_r = pr.f("moreOptions/shadowRadius").max(0.0) * b.scale / 2.0;
     let h_r = pr.f("moreOptions/highlightRadius").max(0.0) * b.scale / 2.0;
     let (w, h) = (b.img.width, b.img.height);

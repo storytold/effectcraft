@@ -86,7 +86,10 @@ pub use color_fx::{
     fill_uses_masks, huesat_ranges_identity, levels_channel_ids, levels_channel_settings, levels_channels_identity, levels_clip,
 };
 pub use color_fx::{COLORAMA_PRESETS, ColoramaPalette};
-pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, shadow_highlight_amounts};
+pub use color2::{
+    Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, manual_shadow_highlight_amounts,
+    shadow_highlight_amounts,
+};
 pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};

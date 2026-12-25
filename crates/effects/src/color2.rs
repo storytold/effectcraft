@@ -504,15 +504,20 @@ fn equalize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Manual Shadow/Highlight settings need no frame analysis.
+pub fn manual_shadow_highlight_amounts(ctx: &EffectCtx) -> (f32, f32) {
+    (ctx.params.f("shadowAmount") as f32 / 100.0, ctx.params.f("highlightAmount") as f32 / 100.0)
+}
+
 /// Shadow/Highlight's shadow and highlight amounts for `img` (Auto Amounts measures them).
 pub fn shadow_highlight_amounts(ctx: &EffectCtx, img: &Image) -> (f32, f32) {
-    let (mut s_amt, mut h_amt) = (ctx.params.f("shadowAmount") as f32 / 100.0, ctx.params.f("highlightAmount") as f32 / 100.0);
-    if ctx.params.b("autoAmounts") {
-        // Temporal Smoothing / Scene Detect average the analysis over neighbouring frames.
-        let mean = if ctx.params.f("temporalSmoothing") > 0.0 { hist_mean(&smoothed_histograms(ctx, img)[3]) } else { hist_mean(&histograms(img)[3]) } as f32;
-        s_amt = ((0.6 - mean) * 1.5).clamp(0.0, 1.0) * 0.8 + 0.1;
-        h_amt = ((mean - 0.6) * 1.5).clamp(0.0, 1.0) * 0.8;
+    if !ctx.params.b("autoAmounts") {
+        return manual_shadow_highlight_amounts(ctx);
     }
+    // Temporal Smoothing / Scene Detect average the analysis over neighbouring frames.
+    let mean = if ctx.params.f("temporalSmoothing") > 0.0 { hist_mean(&smoothed_histograms(ctx, img)[3]) } else { hist_mean(&histograms(img)[3]) } as f32;
+    let s_amt = ((0.6 - mean) * 1.5).clamp(0.0, 1.0) * 0.8 + 0.1;
+    let h_amt = ((mean - 0.6) * 1.5).clamp(0.0, 1.0) * 0.8;
     (s_amt, h_amt)
 }
 
