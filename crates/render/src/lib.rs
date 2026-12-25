@@ -116,7 +116,8 @@ pub struct Renderer<'a> {
     /// precomp drawn straight into it): the region of interest's offset applies.
     top: bool,
     /// The collapsed precomp layers this comp is drawn through, outermost first: motion blur
-    /// re-evaluates their transforms at each sub-sample (see [`Renderer::buf_matrix_at`]).
+    /// re-evaluates their transforms at each sub-sample (see [`Renderer::buf_matrix_at`]
+    /// and [`Renderer::world_matrix_at`]).
     through: [Option<Through<'a>>; MAX_THROUGH],
     /// More collapsed levels than [`MAX_THROUGH`]: their motion is not blurred.
     through_lost: bool,

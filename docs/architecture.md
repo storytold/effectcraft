@@ -586,7 +586,9 @@ resolution (the buffer's scale places it).
 Blur, previews), the comp's Enable Motion Blur switch in effect and the layer's own switch. When
 switches affect nested comps, a nested comp follows the containing comp's switch (recursively)
 instead of its own; the precomp layer's switch blurs only the precomp's own motion, never gates
-the nested layers. Layer motion, mask motion blur (the comp's Samples Per Frame,
+the nested layers. A collapsed precomp's layers move with each precomp layer above them whose own
+gate is on, over the outermost comp's shutter, in 2D and in Classic 3D (where that comp's camera
+moves for them too). Layer motion, mask motion blur (the comp's Samples Per Frame,
 four in Draft), effects that read the shutter and Advanced 3D all follow it, and the layer cache
 key of a layer with masks or effects records it.
 

@@ -176,13 +176,25 @@ pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     if let Some(c) = r.collapse3d {
         return c.cam;
     }
+    outermost_camera(r, ctx)
+}
+
+/// The camera of the comp `r` draws into (`ctx`), itself not collapsed into another.
+fn outermost_camera(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     match r.opts.view {
-        Some(v) if r.depth == 0 => v,
-        _ => match r.opts.camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera() && r.depth == 0) {
+        Some(v) if r.top => v,
+        _ => match r.opts.camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera() && r.top) {
             Some(l) => layer_camera(ctx, l),
             None => active_camera(ctx),
         },
     }
+}
+
+/// [`camera_for`] at the motion-blur sub-sample `dt` seconds into the shutter: the camera moves
+/// for every blurred layer, those of a collapsed precomp too.
+fn camera_at(r: &Renderer, ctx: &EvalCtx, dt: f64) -> CameraState {
+    let outermost = r.collapse3d.map_or(*ctx, |c| c.parent);
+    outermost_camera(r, &outermost.at(outermost.time + Tick::from_seconds_f64(dt)))
 }
 
 /// The size of the comp the camera looks through: a collapsed precomp's layers are projected
@@ -240,7 +252,7 @@ pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option
 
 /// Number of motion-blur sub-samples for a layer.
 fn mb_samples(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> usize {
-    if r.mb_on(ctx, layer) { if r.opts.draft { 4 } else { ctx.comp.motion_blur_samples.clamp(2, 64) as usize } } else { 1 }
+    if r.blurred(ctx, layer) { if r.opts.draft { 4 } else { r.shutter(ctx).samples.clamp(2, 64) as usize } } else { 1 }
 }
 
 /// Prepare a layer (buffer, geometry, material). `None` when it shows nothing.
@@ -299,15 +311,11 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
     let geos: Vec<Geo> = if n <= 1 {
         geo(&cam, world, bounds, comp, s, out, r.out_offset()).into_iter().collect()
     } else {
-        let fd = ctx.comp.frame_duration().seconds();
-        let angle = ctx.comp.shutter_angle / 360.0;
-        let phase = ctx.comp.shutter_phase / 360.0;
+        let shutter = r.shutter(ctx);
         (0..n)
             .filter_map(|i| {
-                let f = phase + angle * i as f64 / (n - 1) as f64;
-                let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
-                let c = camera_for(r, &sub);
-                geo(&c, outer * sub.world_matrix(layer) * local, bounds, comp, s, out, r.out_offset())
+                let dt = shutter.offset(i, n);
+                geo(&camera_at(r, ctx, dt), r.world_matrix_at(ctx, layer, dt) * local, bounds, comp, s, out, r.out_offset())
             })
             .collect()
     };

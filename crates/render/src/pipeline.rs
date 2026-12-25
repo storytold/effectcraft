@@ -548,7 +548,7 @@ impl<'a> Renderer<'a> {
             parent: self.collapse3d.map_or(*ctx, |c| c.parent),
         };
         // Motion blur follows the precomp layer's own motion too.
-        let link = Through { comp_id: ctx.comp_id, comp: ctx.comp, time: ctx.time, layer, blur: self.mb_on(ctx, layer) };
+        let link = Through { ctx: *ctx, layer, blur: self.mb_on(ctx, layer) };
         let mut through = self.through;
         let slot = through.iter_mut().find(|t| t.is_none());
         let through_lost = self.through_lost || slot.is_none();
