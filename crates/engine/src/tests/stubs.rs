@@ -41,6 +41,49 @@ fn mask_kind(s: &Session, l: u64) -> GroupKind {
 }
 
 #[test]
+fn vertex_edits_leave_paths_on_locked_layers_unchanged() {
+    let mut s = comp();
+    let (locked, locked_mask) = masked(&mut s);
+    let (unlocked, unlocked_mask) = masked(&mut s);
+    let locked_point = json!({"layer": locked, "mask": locked_mask, "index": 0});
+    let unlocked_point = json!({"layer": unlocked, "mask": unlocked_mask, "index": 0});
+    let locked_path = mask_path(&s, locked, locked_mask);
+    s.execute("layer.setSwitch", json!({"layer": locked, "switch": "lock", "value": true})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": [locked_point]})).unwrap();
+    let undo = s.history.undo.len();
+    assert!(s.execute("mask.moveVertices", json!({"delta": [20, 0]})).unwrap_err().to_string().contains("locked"));
+    assert!(s.execute("mask.deleteVertices", json!({})).unwrap_err().to_string().contains("locked"));
+    assert_eq!(s.history.undo.len(), undo);
+    assert_eq!(mask_path(&s, locked, locked_mask), locked_path);
+
+    s.execute("mask.selectVertices", json!({"vertices": [locked_point, unlocked_point]})).unwrap();
+    let moved = s.execute("mask.moveVertices", json!({"delta": [20, 0]})).unwrap();
+    assert_eq!(moved, json!(1));
+    assert_eq!(mask_path(&s, unlocked, unlocked_mask).vertices[0], [120.0, 100.0]);
+    let deleted = s.execute("mask.deleteVertices", json!({"vertices": [locked_point, unlocked_point]})).unwrap();
+    assert_eq!(deleted, json!(1));
+    assert_eq!(mask_path(&s, unlocked, unlocked_mask).vertices, [[300.0, 100.0], [300.0, 200.0], [100.0, 200.0]]);
+    assert_eq!(mask_path(&s, locked, locked_mask), locked_path);
+}
+
+#[test]
+fn locked_shape_vertices_survive_deleting_a_mixed_selection() {
+    let mut s = comp();
+    let (l, m) = masked(&mut s);
+    let r = s.execute("shape.newPath", json!({"vertices": [[0, 0], [10, 0], [10, 10]]})).unwrap();
+    let shape = r["layer"].as_u64().unwrap();
+    let path = r["path"].as_u64().unwrap();
+    let before = shape_path_of(&s, shape, path);
+    s.execute("layer.setSwitch", json!({"layer": shape, "switch": "lock", "value": true})).unwrap();
+    let vertices = json!([{"layer": shape, "mask": path, "index": 0}, {"layer": l, "mask": m, "index": 1}, {"layer": l, "mask": m, "index": 2}]);
+    s.execute("mask.selectVertices", json!({"vertices": vertices})).unwrap();
+    let deleted = s.execute("mask.deleteVertices", json!({})).unwrap();
+    assert_eq!(shape_path_of(&s, shape, path), before);
+    assert_eq!(deleted, json!(2));
+    assert_eq!(mask_path(&s, l, m).vertices, [[100.0, 100.0], [100.0, 200.0]]);
+}
+
+#[test]
 fn roto_bezier_and_convert_to_bezier() {
     let mut s = comp();
     let (l, m) = masked(&mut s);
