@@ -261,6 +261,8 @@ fn format_depths_and_selected_depth_distinguish_main10_from_vp9() {
     let formats = s.execute("renderQueue.formats", json!({})).unwrap();
     let depths = |id| formats["formats"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap()["bitDepths"].clone();
     assert_eq!(depths("Hevc"), json!([8, 10]));
+    assert_eq!(formats["webmBitDepths"]["vp9"], json!([8]));
+    assert_eq!(formats["webmBitDepths"]["av1"], depths("Av1"));
     assert_eq!(depths("TargaSequence"), json!([8]));
     assert_eq!(depths("Wav"), json!([16, 24, 32]));
     let a = s.execute("renderQueue.add", json!({"format":"webm","webmCodec":"av1","profile":"main10"})).unwrap();

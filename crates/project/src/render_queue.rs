@@ -1407,7 +1407,7 @@ impl OutputModule {
     pub fn describe(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![
             ("Template", if self.name.is_empty() { "Custom".into() } else { self.name.clone() }),
-            ("Format", self.format.label().into()),
+            ("Format", if self.format == OutputFormat::WebM { format!("WebM ({} + Opus)", self.webm_codec.label()) } else { self.format.label().into() }),
             ("Channels", self.channels.label().into()),
             ("Output To", self.output.clone()),
         ];
@@ -2390,6 +2390,8 @@ mod tests {
         m.webm_codec = WebmVideoCodec::Av1;
         assert!(!m.supports_alpha());
         assert!(m.summary().starts_with("WebM (AV1 + Opus 192 kbps)"), "{}", m.summary());
+        m.codec.profile = CodecProfile::Main10;
+        assert!(m.describe().iter().any(|(k, v)| *k == "Format" && v.contains("AV1")));
         let mut h = OutputModule::for_format(OutputFormat::Hevc);
         assert_eq!(h.keyint(29.97), 60);
         h.keyframe_interval = 1;

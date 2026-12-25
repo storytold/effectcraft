@@ -206,7 +206,7 @@ Commands (CLI, MCP, control channel):
   numbered files of about N MB (cut at the frame count the output's data rate gives)
 - `export.appendBitsToName`: `Comp 1.png` → `Comp 1_8bpc.png`. The suffix follows the output module’s colour
   depth or, for audio-only files, its sample width. The render depth can differ.
-  `renderQueue.formats` lists `bitDepths` across codecs (10-bit WebM requires AV1). Queue items
+  `renderQueue.formats` lists `bitDepths` across codecs and `webmBitDepths` for VP9 and AV1. Queue items
   report `renderBits` and `outputBits`, with a separate `outputBits` for each extra output.
   PNG and TIFF default to 8 bits. Set `stillBitDepth` to `16` in `renderQueue.add`,
   `renderQueue.setOutputModule` or `render.addOutputModule` for 16-bit integer samples.

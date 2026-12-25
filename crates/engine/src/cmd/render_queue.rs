@@ -975,7 +975,7 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
         .map(|f| {
             json!({
                 "id": format!("{f:?}"),
-                "label": f.label(),
+                "label": if *f == OutputFormat::WebM { "WebM" } else { f.label() },
                 "extension": f.extension(),
                 "sequence": f.is_sequence(),
                 "bitDepths": f.bit_depths(),
@@ -996,6 +996,7 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
         "hevcLevels": VideoCodecOptions::HEVC_LEVELS.iter().map(level).collect::<Vec<_>>(),
         "av1Levels": VideoCodecOptions::AV1_LEVELS.iter().map(level).collect::<Vec<_>>(),
         "webmCodecs": ["vp9", "av1"],
+        "webmBitDepths": {"vp9": [8], "av1": OutputFormat::Av1.bit_depths()},
         "opusApplications": ["audio", "voice"],
     }))
 }
