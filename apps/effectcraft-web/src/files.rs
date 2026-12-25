@@ -68,7 +68,12 @@ pub fn get_for_worker(path: &str) -> Option<(Arc<[u8]>, u64)> {
 /// project (`picture`: its picture-clock edits) without changing what the page plays
 /// ([`Accepted::for_job`]).
 pub fn get_for_job(path: &str, picture: &PicturePaths) -> Option<(Arc<[u8]>, u64)> {
-    ACCEPTED.for_job(&STORE, path, picture.has_sibling(path, false))
+    changed_for_job(path, picture, None)
+}
+
+/// As [`get_for_job`], skipping the revision already sent to this worker.
+pub(crate) fn changed_for_job(path: &str, picture: &PicturePaths, sent: Option<u64>) -> Option<(Arc<[u8]>, u64)> {
+    ACCEPTED.changed_for_job(&STORE, path, picture, sent)
 }
 
 /// Install `bytes` in `pool` under both spellings of `path`'s canonical form

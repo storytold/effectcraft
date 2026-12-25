@@ -434,14 +434,32 @@ impl Accepted {
     /// Falls back to the table's entry for a path the pool was never given, as
     /// [`Accepted::for_worker`] does.
     pub fn for_job(&self, store: &Store, path: &str, wants_picture: bool) -> Option<(Arc<[u8]>, u64)> {
-        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&canonical_path(path)) {
+        self.job_revision(store, path, None, |_| wants_picture)
+    }
+
+    /// Only send bytes absent from this worker. The caller tracks each raw
+    /// spelling separately, while accepted revisions share a canonical path.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn changed_for_job(&self, store: &Store, path: &str, picture: &PicturePaths, sent: Option<u64>) -> Option<(Arc<[u8]>, u64)> {
+        self.job_revision(store, path, sent, |key| picture.0.contains_key(key))
+    }
+
+    fn job_revision(&self, store: &Store, path: &str, sent: Option<u64>, wants_picture: impl FnOnce(&str) -> bool) -> Option<(Arc<[u8]>, u64)> {
+        let owned;
+        let key = if path.starts_with('/') {
+            path
+        } else {
+            owned = canonical_path(path);
+            &owned
+        };
+        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(key) {
             let entry = match &slot.prior {
-                Some(prior) if prefers_prior(&slot.current, prior, wants_picture) => prior,
+                Some(prior) if prefers_prior(&slot.current, prior, wants_picture(key)) => prior,
                 _ => &slot.current,
             };
-            return Some((entry.bytes.clone(), entry.version));
+            return (sent != Some(entry.version)).then(|| (entry.bytes.clone(), entry.version));
         }
-        store.file_versioned(path)
+        store.file_versioned(path).filter(|(_, version)| sent != Some(*version))
     }
 }
 
@@ -658,6 +676,36 @@ mod tests {
             assert_eq!((back.id, &back.project), (req.id, &req.project));
             assert_eq!(serde_json::to_value(back.job).unwrap(), serde_json::to_value(&req.job).unwrap());
         }
+    }
+
+    #[test]
+    fn frame_dispatch_checks_raw_tags_on_each_revision_and_reconnect() {
+        let (s, accepted) = (store(), Accepted::default());
+        let mut sent = HashMap::new();
+        let picture = PicturePaths(HashMap::from([("/a".into(), 1)]));
+        let indexed = PicturePaths::default();
+        accepted.record_probed("/a", Arc::from([1]), 1, Some(true));
+        accepted.record_probed("/a", Arc::from([2]), 2, Some(false));
+        let dispatch = |sent: &mut HashMap<String, u64>, prefs: &PicturePaths| {
+            let mut out = Vec::new();
+            for p in ["a", "/a", "b", "/missing"] {
+                if let Some((bytes, tag)) = accepted.changed_for_job(&s, p, prefs, sent.get(p).copied()) {
+                    out.push(bytes[0]);
+                    sent.insert(p.to_owned(), tag);
+                }
+            }
+            out
+        };
+        s.put_file("/b", Arc::from([3]), true);
+        assert_eq!(dispatch(&mut sent, &picture), [1, 1, 3]);
+        assert!(dispatch(&mut sent, &picture).is_empty());
+        s.put_file("/b", Arc::from([4]), true);
+        assert_eq!(dispatch(&mut sent, &indexed), [2, 2, 4]);
+        accepted.reconcile(|_| true);
+        assert!(dispatch(&mut sent, &indexed).is_empty());
+        assert_eq!(dispatch(&mut sent, &picture), [1, 1]);
+        sent.clear();
+        assert_eq!(dispatch(&mut sent, &picture), [1, 1, 4]);
     }
 
     /// A frame job rendered from an older project snapshot is sent the revision its own
