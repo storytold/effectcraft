@@ -56,6 +56,57 @@ fn orient_along_path_2d_follows_motion() {
     assert!(x_axis.x.abs() < 1e-6 && (x_axis.y - 1.0).abs() < 1e-6, "{x_axis:?}");
 }
 
+/// #5608: on a flat path a 3D layer turns as the 2D layer does, never mirrored or edge-on.
+#[test]
+fn orient_along_a_flat_path_matches_2d_in_every_direction() {
+    let start = [100.0, 50.0, 0.0];
+    for [dx, dy] in [[40.0, 0.0], [40.0, 40.0], [0.0, 40.0], [-40.0, 40.0], [-40.0, 0.0], [-40.0, -40.0], [0.0, -40.0], [40.0, -40.0]] {
+        let axes = |three_d: bool| {
+            let (mut p, cid, comp) = setup();
+            let mut l = solid(&mut p, &comp, three_d, start);
+            l.auto_orient = AutoOrient::AlongPath;
+            l.props.prop_mut("transform/position").unwrap().keys = vec![
+                Keyframe::new(Tick::ZERO, Value::Vec3(start)),
+                Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([start[0] + dx, start[1] + dy, 0.0])),
+            ];
+            p.comp_mut(cid).unwrap().layers.push(l);
+            let c = p.comp(cid).unwrap();
+            let ctx = EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.5));
+            let w = ctx.world_matrix(&c.layers[0]);
+            (w.apply_vec(vec3(1.0, 0.0, 0.0)), w.apply_vec(vec3(0.0, 1.0, 0.0)))
+        };
+        let (two, three) = (axes(false), axes(true));
+        assert!((two.0 - three.0).length() < 1e-6 && (two.1 - three.1).length() < 1e-6, "({dx}, {dy}): 2D {two:?}, 3D {three:?}");
+    }
+}
+
+/// #5608: a path that also moves in depth doesn't turn the layer's back to the viewer, and one
+/// straight along Z keeps the layer upright.
+#[test]
+fn orient_along_a_path_in_depth_is_not_mirrored() {
+    let start = [100.0, 50.0, 0.0];
+    let axes = |end: [f64; 3]| {
+        let (mut p, cid, comp) = setup();
+        let mut l = solid(&mut p, &comp, true, start);
+        l.auto_orient = AutoOrient::AlongPath;
+        l.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3(start)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3(end))];
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let c = p.comp(cid).unwrap();
+        let ctx = EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.5));
+        let w = ctx.world_matrix(&c.layers[0]);
+        (w.apply_vec(vec3(0.0, 1.0, 0.0)), w.apply_vec(vec3(0.0, 0.0, 1.0)))
+    };
+    for end in [[60.0, 50.0, 40.0], [60.0, 50.0, -40.0], [100.0, 90.0, 40.0]] {
+        let (_, back) = axes(end);
+        assert!(back.z > 0.1, "{end:?}: {back:?}");
+    }
+    for z in [40.0, -40.0] {
+        let (down, _) = axes([100.0, 50.0, z]);
+        assert!((down - vec3(0.0, 1.0, 0.0)).length() < 1e-6, "z {z}: {down:?}");
+    }
+}
+
 /// #1081: a layer travelling left kept its heading until the last keyframe, then (no motion left
 /// to measure) snapped back to 0 degrees and looked flipped. It must keep its last direction of
 /// travel at the final key and after it, in 2D and 3D.

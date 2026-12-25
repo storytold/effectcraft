@@ -330,13 +330,14 @@ pub fn auto_orient_3d(ctx: &EvalCtx, layer: &Layer, pos: Vec3) -> Option<Mat4> {
     match layer.auto_orient {
         AutoOrient::AlongPath => {
             let t = path_tangent(ctx, layer)?;
-            // x = tangent, y ≈ down, z = x × y.
-            let mut y = vec3(0.0, 1.0, 0.0) - t * t.y;
-            if y.length() < 1e-9 {
-                y = vec3(0.0, 0.0, 1.0) - t * t.z;
+            // x = tangent, z ≈ away from the viewer, y = z × x: a flat path turns as in 2D.
+            let mut z = vec3(0.0, 0.0, 1.0) - t * t.z;
+            if z.length() < 1e-9 {
+                // Moving straight along Z: keep y down.
+                z = t.cross(vec3(0.0, 1.0, 0.0));
             }
-            let y = y.normalize();
-            let z = t.cross(y);
+            let z = z.normalize();
+            let y = z.cross(t);
             Some(Mat4([[t.x, y.x, z.x, 0.0], [t.y, y.y, z.y, 0.0], [t.z, y.z, z.z, 0.0], [0.0, 0.0, 0.0, 1.0]]))
         }
         AutoOrient::TowardsCamera => {
