@@ -575,11 +575,18 @@ impl<'a> Renderer<'a> {
     ///
     /// A quantised buffer placed pixel-exactly (integer translation, Normal, 100%) over a blank
     /// canvas leaves exactly its own (quantised) pixels: nothing to re-quantise.
-    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool) -> Region {
-        if layer.blend_mode.is_stencil() || self.mb_samples(ctx, layer, buf) > 1 {
+    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool, placement: Option<&Placement>) -> Region {
+        if layer.blend_mode.is_stencil() {
             return Region::Full;
         }
-        let m = self.buf_matrix(ctx, layer, buf);
+        let m = match placement {
+            Some(pl) => {
+                let [matrix] = pl.matrices.as_slice() else { return Region::Full };
+                *matrix
+            }
+            None if self.mb_samples(ctx, layer, buf) > 1 => return Region::Full,
+            None => self.buf_matrix(ctx, layer, buf),
+        };
         if !m.is_affine() {
             return Region::Full;
         }
@@ -635,14 +642,13 @@ impl<'a> Renderer<'a> {
 
     /// Draw a processed layer into `target` (transform, motion blur) with `mode`/`opacity`.
     pub(crate) fn place(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, mode: BlendMode, opacity: f32) {
-        self.place_changed(ctx, layer, buf, target, PlacementBlend { mode, opacity, quantize: None });
+        Self::place_changed(self.placement(ctx, layer, buf), buf, target, PlacementBlend { mode, opacity, quantize: None });
     }
 
     /// [`Self::place`], returning the target pixels it changed when the warp tracked them (then
     /// also quantised to `quantize` levels; see [`composite_warp_changed`]).
-    fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
+    fn place_changed(pl: Placement, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let pl = self.placement(ctx, layer, buf);
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: None };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
@@ -692,11 +698,24 @@ impl<'a> Renderer<'a> {
     }
 
     fn draw_plain(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, canvas: &mut Image, opacity: f32, blank: bool) -> Region {
+        // Reuse the warp's actual samples for bounds. Preserve evaluation order
+        // for expressions, inherited transforms and isolated composites.
+        let reuse = layer.track_matte.is_none() && !layer.preserve_transparency && self.independent_2d(ctx, layer) && !cache::has_expression(&layer.props);
+        let placement = reuse.then(|| self.placement(ctx, layer, buf));
         // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
         // footprint is still needed when it doesn't, or when no pixel needs quantising.
-        let footprint = self.footprint(ctx, layer, buf, opacity, blank);
+        let footprint = self.footprint(ctx, layer, buf, opacity, blank, placement.as_ref());
         let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
-        match self.composite_layer(ctx, layer, buf, canvas, opacity, quantize) {
+        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
+        if matte || layer.preserve_transparency {
+            // Render in isolation, then matte / preserve transparency, then blend.
+            let mut iso = Image::new(canvas.width, canvas.height);
+            self.place(ctx, layer, buf, &mut iso, BlendMode::Normal, 1.0);
+            self.composite_iso(ctx, layer, iso, canvas, opacity);
+            return footprint;
+        }
+        let pl = placement.unwrap_or_else(|| self.placement(ctx, layer, buf));
+        match Self::place_changed(pl, buf, canvas, PlacementBlend { mode: layer.blend_mode, opacity, quantize }) {
             Some(_) if quantize.is_some() => Region::Empty,
             drawn => narrow(footprint, drawn),
         }
@@ -837,20 +856,6 @@ impl<'a> Renderer<'a> {
                 }
             },
         );
-    }
-
-    /// Composite a plain layer; returns the canvas pixels it changed when they are known (then
-    /// also quantised to `quantize` levels).
-    fn composite_layer(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, canvas: &mut Image, opacity: f32, quantize: Option<f32>) -> Option<[u32; 4]> {
-        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
-        if !matte && !layer.preserve_transparency {
-            return self.place_changed(ctx, layer, buf, canvas, PlacementBlend { mode: layer.blend_mode, opacity, quantize });
-        }
-        // Render in isolation, then matte / preserve transparency, then blend.
-        let mut iso = Image::new(canvas.width, canvas.height);
-        self.place(ctx, layer, buf, &mut iso, BlendMode::Normal, 1.0);
-        self.composite_iso(ctx, layer, iso, canvas, opacity);
-        None
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.

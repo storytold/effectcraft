@@ -115,3 +115,41 @@ fn adjacent_box_blurs_share_only_matching_pixels_and_keep_separate_placements() 
     p.comp_mut(cid).unwrap().layers[0].source = replacement.source;
     assert_eq!(draw(&p).1, 2);
 }
+
+#[test]
+fn reused_placement_matches_identity_parent_through_clipping_and_shutter_sampling() {
+    for (x, mode, moving) in [(40.0, BlendMode::Normal, false), (40.25, BlendMode::Normal, false), (40.25, BlendMode::Dissolve, true)] {
+        let (mut p, cid, comp) = setup();
+        p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+        let mut layer = solid(&mut p, &comp, [0.33, 0.7, 0.11], 24, 12);
+        layer.blend_mode = mode;
+        layer.switches.motion_blur = moving;
+        let position = layer.props.prop_mut("transform/position").unwrap();
+        position.value = Value::Vec3([x, 50.0, 0.0]);
+        if moving {
+            position.keys = vec![
+                Keyframe::new(Tick::ZERO, Value::Vec3([x - 40.0, 50.0, 0.0])),
+                Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([x + 40.0, 50.0, 0.0])),
+            ];
+            layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(60.0);
+        }
+        let mut parent = solid(&mut p, &comp, [0.0; 3], comp.width, comp.height);
+        parent.switches.video = false;
+        let parent_id = parent.id;
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers.extend([layer, parent]);
+        let draw = |p: &Project| {
+            let opts = RenderOpts { motion_blur: true, roi: Some([40.0, 40.0, 24.0, 20.0]), ..Default::default() };
+            Renderer::new(p, &NoFootage, opts).comp_frame(cid, Tick::from_seconds_f64(0.5))
+        };
+        crate::layers::WINDOW_MATRICES.set(0);
+        let plain = draw(&p);
+        if !moving {
+            assert_eq!(crate::layers::WINDOW_MATRICES.get(), 1, "bounds and warp share the same matrix");
+        }
+        assert!(plain.data.iter().any(|px| px[3] > 0.0));
+        p.comp_mut(cid).unwrap().layers[0].parent = Some(parent_id);
+        assert_eq!(plain.data, draw(&p).data);
+    }
+}
