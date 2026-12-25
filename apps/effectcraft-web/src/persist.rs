@@ -117,7 +117,7 @@ pub fn schedule_flush() {
         let mut failed: Vec<String> = vec![];
         let mut error = None;
         loop {
-            let pending: Vec<_> = STORE.lock().take_pending().into_iter().filter(|p| !failed.contains(&p.key)).collect();
+            let pending = STORE.lock().take_unfailed(&failed);
             if pending.is_empty() {
                 break;
             }
