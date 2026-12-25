@@ -388,3 +388,53 @@ fn missing_unreadable_files_and_damaged_layer_entries_never_serve_stale_buffers(
     assert!((back[0] - 240.0 / 255.0).abs() < 0.01, "{back:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SVG footage with text is made of its fonts too: a picture of it kept on disk is checked against
+/// the font's file, and not kept past a font that is installed later.
+#[test]
+fn svg_text_reports_the_font_files_it_is_drawn_with() {
+    use effectcraft_text::fonts::{self, FaceData, FaceInfo, FontSource};
+    struct OneFile(PathBuf);
+    impl FontSource for OneFile {
+        fn faces(&self) -> Vec<FaceInfo> {
+            vec![FaceInfo {
+                family: "Media Reads Sans".into(),
+                style: "Regular".into(),
+                weight: 400,
+                italic: false,
+                index: 0,
+                data: FaceData::File(self.0.clone()),
+                origin: "system",
+                native_family: None,
+                full_name: "Media Reads Sans Regular".into(),
+                postscript: None,
+                variable: false,
+                instances: vec![],
+            }]
+        }
+    }
+    let dir = folder("svg-text");
+    let font = dir.join("media-reads-sans.ttf");
+    std::fs::write(&font, fonts::INTER_REGULAR).unwrap();
+    fonts::add_source(&OneFile(font.clone()));
+    let files_of = |family: &str| {
+        let path = dir.join(format!("{family}.svg"));
+        std::fs::write(&path, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><text y="8" font-family="{family}">H</text></svg>"#))
+            .unwrap();
+        let (mut p, c) = (Project::default(), comp());
+        let layer = footage_layer(&mut p, &c, "Svg", crate::probe(&path).unwrap());
+        let cid = add_comp(&mut p, "C", c, vec![layer]);
+        let (pool, cache) = (MediaPool::new(), LayerCache::default());
+        let first = render(&p, &pool, &cache, cid, 0).1;
+        // The pool hands the picture out again with the same files.
+        assert_eq!(render(&p, &pool, &LayerCache::default(), cid, 1).1, first, "{family}");
+        first
+    };
+    let files = files_of("Media Reads Sans");
+    assert!(files.is_complete() && files.files().len() == 2, "{files:?}");
+    assert_eq!(files.get(&font.to_string_lossy()), FileStamp::native(&font.to_string_lossy()));
+    let files = files_of(fonts::DEFAULT_FAMILY);
+    assert!(files.is_complete() && files.files().len() == 1, "the bundled font reads no file: {files:?}");
+    assert!(!files_of("No Such Family").is_complete(), "installing it changes the picture");
+    let _ = std::fs::remove_dir_all(&dir);
+}

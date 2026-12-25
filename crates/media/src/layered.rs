@@ -169,9 +169,14 @@ fn framing(footage: &Footage) -> effectcraft_pdf::Framing {
     if footage.placed_page { effectcraft_pdf::Framing::Placed } else { effectcraft_pdf::Framing::Viewer }
 }
 
-/// [`vector_doc`] of `footage`'s page, layer and framing.
+/// [`vector_doc`] of `footage`'s page, layer and framing, with the fonts its text is drawn with
+/// noted as read (see [`crate::reads`]): a picture kept of it is checked against them too.
 fn footage_doc(path: &str, bytes: &[u8], footage: &Footage) -> Option<std::result::Result<effectcraft_svg::Doc, String>> {
-    vector_doc(path, bytes, footage.layer.as_ref(), footage.page, framing(footage))
+    let doc = vector_doc(path, bytes, footage.layer.as_ref(), footage.page, framing(footage));
+    if let Some(Ok(doc)) = &doc {
+        crate::reads::note_all(&effectcraft_render::reads::font_files(&doc.fonts));
+    }
+    doc
 }
 
 /// The image size and document → image mapping of `doc` drawn for `footage` at `scale`.

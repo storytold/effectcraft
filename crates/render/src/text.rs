@@ -743,11 +743,8 @@ fn align_index(j: Justify) -> u8 {
     }
 }
 
-/// Note the font files `lay` is drawn with in [`EvalCtx::reads`] (#3184), each with its identity
-/// as its bytes were read, so a cache entry of the text is checked against them. What the
-/// files can't vouch for makes the list incomplete: a family that is not installed (installing
-/// it changes the text), a character drawn with a fallback face or with none (another installed
-/// font could take it), a font from memory.
+/// Note the font files `lay` is drawn with in [`EvalCtx::reads`] (#3184), so a cache entry of the
+/// text is checked against them ([`crate::reads::font_files`]).
 fn note_fonts(ctx: &EvalCtx, lay: &TextLayout) {
     note_layout_fonts(ctx, &lay.styles, &lay.layout);
 }
@@ -766,42 +763,10 @@ fn substituted_glyph(ctx: &EvalCtx, st: &effectcraft_keyframe::CharStyle, ch: ch
 
 /// [`note_fonts`] for `layout`, whose glyphs' runs index `styles`.
 fn note_layout_fonts(ctx: &EvalCtx, styles: &[effectcraft_keyframe::CharStyle], layout: &effectcraft_text::Layout) {
-    use crate::reads::{FileStamp, ReadFile};
-    use effectcraft_text::fonts;
     let Some(log) = ctx.reads else { return };
-    let resolved: Vec<fonts::Resolved> = styles.iter().map(|s| fonts::resolve(&s.font, &s.style)).collect();
-    if resolved.iter().any(|r| r.missing) {
-        log.mark_incomplete();
-    }
-    // Each run's face, glyphs or not: an empty paragraph's face sets its line's metrics (in a
-    // box, the first baseline that places every later line).
-    let mut faces: Vec<fonts::FaceId> = Vec::new();
-    for r in &resolved {
-        if !faces.contains(&r.face) {
-            faces.push(r.face);
-        }
-    }
-    for g in &layout.glyphs {
-        if g.id == 0 || resolved.get(g.run).is_none_or(|r| r.face != g.face) {
-            log.mark_incomplete();
-        }
-        if !faces.contains(&g.face) {
-            faces.push(g.face);
-        }
-    }
-    for id in faces {
-        let face = fonts::face(id);
-        match &face.info.data {
-            fonts::FaceData::Static(_) => {}
-            fonts::FaceData::Shared(_) => log.mark_incomplete(),
-            fonts::FaceData::File(_) => {
-                if let Some((path, meta)) = face.file_read() {
-                    let stamp = meta.map_or(FileStamp::Missing, FileStamp::of_metadata);
-                    log.note(ReadFile::new(path.to_string_lossy().as_ref(), stamp));
-                }
-            }
-        }
-    }
+    let mut used = effectcraft_text::layout::FontUse::default();
+    used.add(styles.iter().map(|s| (s.font.as_str(), s.style.as_str())), layout);
+    log.note_all(&crate::reads::font_files(&used));
 }
 
 /// The glyphs of a line (in visual order) without its logically trailing white space, which
