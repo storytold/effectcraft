@@ -86,8 +86,8 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
 - **Packet offsets** are counted from the start of the region the reply uses (`slots[slot].out`,
   or the `out` region of `encode.flush`). In the example the packet starts at file offset
   3110400 + 0. EffectCraft adds the region's offset and checks that `offset + len` is within the
-  region's length. A packet outside the region is a protocol break (see the table below), not a
-  `packet_too_large` error.
+  region's length. Within each reply, every packet must occupy a nonempty, disjoint range.
+  Ranges may be adjacent or in any order. EffectCraft reads packets in reply order.
 - **Timestamps** are in units of 1 / `rate[0]` seconds, so frame `i` has `pts = i × rate[1]`.
   `dts` may be earlier than `pts`.
 - **Who owns what.** EffectCraft decides every offset. The helper reads only the slot it is told
@@ -142,7 +142,7 @@ and the helper carries on; it does not count.
 | `encode.packets` with `"frame":null` or `encode.flushed` when no `encode.flush` is outstanding; a second `encode.packets` with `"frame":null`; `encode.flushed` before the batch; `encode.opened` when no `encode.open` is outstanding | Protocol break. |
 | No reply to `encode.open`, `encode.frame`, or `encode.flush` (the batch and `encode.flushed` both count) in time | Protocol break: EffectCraft stops the helper ([timeouts](#timeouts-and-errors)). |
 | `encode.packets` or `error` for an open job with a `frame` that was never sent, already answered, or not the oldest outstanding; or `error` without `frame` when no `encode.open` or `encode.flush` is outstanding | Protocol break. |
-| `encode.packets` with a packet whose `offset + len` is outside its region | Protocol break. |
+| `encode.packets` with an empty packet, overlapping packets or a packet outside its region | Protocol break. |
 | `encode.opened` with a `delay` over 64 | Protocol break. |
 | `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error: EffectCraft sends `cancel`, then `encode.close`. |
 | `error` with `packet_too_large`: the helper says the encoder's output does not fit the `out` region it was given, and it did not write past it | Job error. |
