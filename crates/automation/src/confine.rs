@@ -502,6 +502,10 @@ impl Confinement {
         if id == "engine.batch" {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
                 let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else { continue };
+                // Files outside the roots are left out of its answer when it runs on its own.
+                if inner == "footage.folderReads" {
+                    return Err(Error::BadArgs(format!("`{inner}` in a batch: run it on its own while file access is confined")));
+                }
                 let inner_params = step.get("params").cloned().unwrap_or(Value::Null);
                 // A whole `params` given as a `$N` reference becomes an earlier step's result
                 // only as the batch runs, so none of its file paths would have been checked
@@ -706,12 +710,31 @@ impl Confinement {
         let reads = found["reads"].as_array().ok_or_else(|| unknown("update the connected app".into()))?;
         for read in reads {
             let path = read["path"].as_str().ok_or_else(|| unknown("update the connected app".into()))?;
+            // A timeline can name any file. One outside the roots is refused in the same words
+            // whether it is there or not: the answer must not tell which files are.
+            if id == "file.importTimeline" && !self.may_read(path) {
+                return Err(Error::BadArgs(format!(
+                    "`{id}`: the timeline names `{path}`, which is outside the automation roots. A session started with --headless (and without --bridge) imports it with that file missing."
+                )));
+            }
             let sequence = read["sequence"] == true;
             let opts = SequenceOptions { sequence, folders: sequence, alphabetical: read["alphabetical"] == true, preserve_runs: false };
             // Replace Footage takes what its path gives; the others only add what a run brings.
             self.check_taken(id, &[without_dot_dot(path)], opts, id == "file.replaceFootage")?;
         }
         Ok(())
+    }
+
+    /// Whether `path`, as a project or a timeline spells it, is inside the read roots.
+    fn may_read(&self, path: &str) -> bool {
+        self.check(&without_dot_dot(path), Access::Read).is_ok()
+    }
+
+    /// Leave the files outside the read roots out of what `footage.folderReads` found.
+    pub(crate) fn leave_out_unreadable(&self, found: &mut Value) {
+        if let Some(reads) = found.get_mut("reads").and_then(Value::as_array_mut) {
+            reads.retain(|read| read["path"].as_str().is_some_and(|path| self.may_read(path)));
+        }
     }
 
     /// The files the app would take for `paths` with `opts` are inside the read roots: all of
@@ -1287,14 +1310,18 @@ fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
     }
 }
 
-/// `p` with symbolic links resolved: its longest existing ancestor's real path plus the rest
-/// (which doesn't exist yet, so can't be a link).
+/// `p` with symbolic links resolved: its longest existing ancestor's real path plus the rest,
+/// which doesn't exist yet. `None` when a link on the way leads to nothing: a file that turns up
+/// there would be read through it, wherever that is.
 fn resolve(p: &Path) -> Option<PathBuf> {
     let mut rest = vec![];
     let mut at = p;
     loop {
         if let Ok(real) = at.canonicalize() {
             return Some(rest.iter().rev().fold(real, |acc: PathBuf, c| acc.join(c)));
+        }
+        if at.is_symlink() {
+            return None;
         }
         rest.push(at.file_name()?.to_os_string());
         at = at.parent()?;
@@ -1340,6 +1367,24 @@ mod tests {
         "track.property",
         "track.setTarget",
     ];
+
+    /// A link counts by where it leads, also while nothing is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_roots_is_refused_whether_its_file_is_there_or_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [root, outside] = ["in", "out"].map(|dir| {
+            let path = tmp.path().join(dir);
+            std::fs::create_dir(&path).unwrap();
+            path
+        });
+        std::os::unix::fs::symlink(outside.join("clip.mov"), root.join("link.mov")).unwrap();
+        let roots = Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
+        let allowed = |name: &str| roots.check(&root.join(name).to_string_lossy(), Access::Read).is_ok();
+        assert!(allowed("missing.mov") && !allowed("link.mov"));
+        std::fs::write(outside.join("clip.mov"), b"clip").unwrap();
+        assert!(!allowed("link.mov"));
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

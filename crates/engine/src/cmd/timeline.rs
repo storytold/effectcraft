@@ -4,7 +4,7 @@
 //! default, which Premiere Pro imports (File ▸ Import); FCPXML, OpenTimelineIO and EDL on request.
 //! The native `.prproj` format has no public specification and is not read or written.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use effectcraft_interchange::{ExportOptions, ImportOptions, PrecompMode, PrerenderMode, Prerendered, TimelineFormat};
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p};
 use crate::jobs::TaskCtl;
+use crate::sequence::SequenceOptions;
 use crate::{EngineError, Exporter, Result, Session, cmd};
 
 mod coverage;
@@ -47,20 +48,28 @@ fn timeline_document(s: &Session, p: &Value) -> Result<(Vec<u8>, Option<Timeline
     Ok((bytes, format, opts))
 }
 
-/// The media files that are there among those `file.importTimeline` with these params names: it
-/// probes each the way it imports, with its run.
-pub(super) fn media_paths(s: &Session, p: &Value) -> Result<Vec<String>> {
+/// The media files `file.importTimeline` with these params puts in the project, with how it would
+/// group each. One that isn't there, or that the timeline marks offline, brings no run, but is
+/// listed too: the app uses it once it finds it there, and a client that may read only some
+/// folders must not learn which files are in the others.
+pub(super) fn media_reads(s: &Session, p: &Value) -> Result<Vec<(String, SequenceOptions)>> {
     let (bytes, format, opts) = timeline_document(s, p)?;
-    let mut paths = vec![];
+    let mut there = BTreeSet::new();
+    // With nothing found, the import's `missing` names all its media, also what it doesn't look for.
     let mut note = |m: &str| {
         if s.services.exists(m) {
-            // A relative one is read against this app's working folder.
-            paths.push(std::path::absolute(m).map_or_else(|_| m.to_string(), |a| a.to_string_lossy().into_owned()));
+            there.insert(m.to_string());
         }
         None
     };
-    effectcraft_interchange::import(&mut Project::default(), &bytes, format, &opts, &mut note).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(paths)
+    let found = effectcraft_interchange::import(&mut Project::default(), &bytes, format, &opts, &mut note).map_err(|e| EngineError::Other(e.to_string()))?;
+    // (An AAF or OMF clip without a location has an empty path, and stays a placeholder.)
+    let reads = found.missing.iter().filter(|m| !m.is_empty()).map(|m| {
+        // A relative one is read against this app's working folder.
+        let path = std::path::absolute(m).map_or_else(|_| m.clone(), |a| a.to_string_lossy().into_owned());
+        (path, SequenceOptions { sequence: there.contains(m), ..Default::default() })
+    });
+    Ok(reads.collect())
 }
 
 fn import_timeline(s: &mut Session, p: &Value) -> Result<Value> {

@@ -2299,17 +2299,21 @@ fn bridged_automation_roots_refuse_a_reload_that_would_take_a_link_leading_outsi
         allowed(&mut b, "footage.check", json!({"items": [sequence, still], "wait": true}));
         refused(&mut b, "footage.check", json!({"wait": true}), "proxy_0002.png");
         // A timeline's media bring their runs too, however it spells them.
-        for (media, link) in [("x_0001.png", "x_0003.png"), ("sub/../x_0001.png", "x_0003.png")] {
+        let timeline = |media: &str| {
             let edl = format!(
                 "TITLE: CUT\nFCM: NON-DROP FRAME\n\n001  A001     V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n* FROM CLIP NAME: x_0001.png\n* SOURCE FILE: {}\n",
                 file(media)
             );
             std::fs::write(read.join("cut.edl"), edl).unwrap();
-            refused(&mut b, "file.importTimeline", json!({"path": file("cut.edl")}), link);
+            json!({"path": file("cut.edl")})
+        };
+        for media in ["x_0001.png", "sub/../x_0001.png"] {
+            refused(&mut b, "file.importTimeline", timeline(media), "x_0003.png");
         }
-        let edl = std::fs::read_to_string(read.join("cut.edl")).unwrap().replace("sub/../x_0001.png", "solo_0001.png");
-        std::fs::write(read.join("cut.edl"), edl).unwrap();
-        allowed(&mut b, "file.importTimeline", json!({"path": file("cut.edl")}));
+        // A still without a run brings only itself, and one that isn't there brings nothing.
+        for media in ["solo_0001.png", "x_0009.png"] {
+            allowed(&mut b, "file.importTimeline", timeline(media));
+        }
         for id in ["file.reloadFootage", "footage.reloadChanged", "footage.check", "file.importTimeline"] {
             let batch = json!({"steps": [{"command": id}]});
             let e = if id == "file.importTimeline" {
@@ -2341,6 +2345,120 @@ fn bridged_automation_roots_refuse_a_reload_that_would_take_a_link_leading_outsi
         assert_eq!(frames(&mut b), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+/// A desktop app reached with a read root, the root, a folder beside it, and what reaches the app.
+struct Bridged {
+    b: Backend,
+    read: std::path::PathBuf,
+    outside: std::path::PathBuf,
+    log: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl Bridged {
+    fn new(name: &str) -> Self {
+        let [read, outside] = ["in", "elsewhere"].map(|dir| {
+            let dir = std::env::temp_dir().join(format!("ec-mcp-{name}-{}-{dir}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let log = std::sync::Arc::default();
+        let port = fake_app_logged(fake_render_frame, Some(std::sync::Arc::clone(&log)));
+        let mut b = Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap();
+        b.confine(crate::confine::Confinement::new(std::slice::from_ref(&read), &[]).unwrap());
+        Bridged { b, read, outside, log }
+    }
+
+    /// A timeline in the read root that names `media`, as `file.importTimeline`'s params.
+    fn timeline(&self, media: &[&std::path::Path]) -> Value {
+        let mut edl = String::from("TITLE: CUT\nFCM: NON-DROP FRAME\n");
+        for (i, path) in media.iter().enumerate() {
+            let times = format!("00:00:00:00 00:00:01:00 00:00:0{i}:00 00:00:0{}:00", i + 1);
+            edl += &format!("\n00{}  A00{i}     V     C        {times}\n* SOURCE FILE: {}\n", i + 1, path.display());
+        }
+        let path = self.read.join("cut.edl");
+        std::fs::write(&path, edl).unwrap();
+        json!({"path": path})
+    }
+
+    /// The same for a timeline whose one clip has no media, but is called `media`.
+    fn timeline_without_media(&self, media: &std::path::Path) -> Value {
+        let time = |value: f64| json!({"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": value});
+        let clip = json!({
+            "OTIO_SCHEMA": "Clip.2",
+            "name": media,
+            "source_range": {"OTIO_SCHEMA": "TimeRange.1", "start_time": time(0.0), "duration": time(50.0)},
+            "media_references": {"DEFAULT_MEDIA": {"OTIO_SCHEMA": "MissingReference.1"}},
+            "active_media_reference_key": "DEFAULT_MEDIA",
+        });
+        let track = json!({"OTIO_SCHEMA": "Track.1", "kind": "Video", "children": [clip]});
+        let otio = json!({"OTIO_SCHEMA": "Timeline.1", "name": "cut", "tracks": {"OTIO_SCHEMA": "Stack.1", "children": [track]}});
+        let path = self.read.join("cut.otio");
+        std::fs::write(&path, otio.to_string()).unwrap();
+        json!({"path": path})
+    }
+}
+
+impl Drop for Bridged {
+    fn drop(&mut self) {
+        for dir in [&self.read, &self.outside] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The app would read the media a timeline names, wherever they are, and pick up offline ones once
+/// it finds them. The import is refused when one is outside the roots, and the answer doesn't tell
+/// whether that file is there.
+#[test]
+fn bridged_automation_roots_refuse_a_timeline_that_names_media_outside_them() {
+    let mut app = Bridged::new("bridge-timeline-media");
+    let (read, outside) = (app.read.clone(), app.outside.clone());
+    let mut import = |media: &std::path::Path, offline: bool| {
+        let params = if offline { app.timeline_without_media(media) } else { app.timeline(&[media]) };
+        let answer = app.b.exec("file.importTimeline", params).map_err(|e| e.to_string());
+        (answer, app.log.lock().unwrap().drain(..).any(|m| m["params"]["command"] == "file.importTimeline"))
+    };
+    std::fs::write(outside.join("there.mov"), b"outside").unwrap();
+    for offline in [false, true] {
+        let [there, missing] = ["there.mov", "missing.mov"].map(|name| {
+            let (answer, reached) = import(&outside.join(name), offline);
+            assert!(!reached, "{name}, offline {offline}: {answer:?}");
+            answer.unwrap_err().replace(name, "")
+        });
+        assert!(there.contains("outside the automation roots"), "{there}");
+        assert_eq!(there, missing);
+    }
+    // Media in the root, and ones missing there, are the app's to find.
+    std::fs::write(read.join("there.mov"), b"inside").unwrap();
+    for name in ["there.mov", "missing.mov"] {
+        for offline in [false, true] {
+            let (answer, reached) = import(&read.join(name), offline);
+            assert!(answer.is_ok() && reached, "{name}, offline {offline}: {answer:?}");
+        }
+    }
+}
+
+/// The app answers which files a command would look for without knowing the roots.
+#[test]
+fn bridged_folder_reads_leave_out_the_files_outside_the_automation_roots() {
+    let mut app = Bridged::new("bridge-folder-reads");
+    let (inside, outside) = (app.read.join("a.mov"), app.outside.join("b.mov"));
+    let query = json!({"command": "file.importTimeline", "params": app.timeline(&[&inside, &outside])});
+    for there in [false, true] {
+        if there {
+            for file in [&inside, &outside] {
+                std::fs::write(file, b"media").unwrap();
+            }
+        }
+        let found = app.b.exec("footage.folderReads", query.clone()).unwrap();
+        let paths: Vec<_> = found["reads"].as_array().unwrap().iter().map(|read| &read["path"]).collect();
+        assert_eq!(paths, [&json!(inside)], "there: {there}");
+    }
+    let batch = json!({"steps": [{"command": "footage.folderReads", "params": query}]});
+    let e = app.b.exec("engine.batch", batch).unwrap_err().to_string();
+    assert!(e.contains("on its own"), "{e}");
 }
 
 /// A confined listing follows a link only while its way stays inside a root or on the way to
