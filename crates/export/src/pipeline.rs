@@ -813,7 +813,7 @@ impl<'a> Cx<'a> {
     /// CPU frames in flight (#1615): `EFFECTCRAFT_CPU_INFLIGHT`, else Auto's
     /// ([`Cx::auto_cpu_frames`]) while the job renders on the CPU (it chose the CPU's
     /// compositor, or the GPU stopped for good). `None`: not capped.
-    fn cpu_cap(&self) -> Option<usize> {
+    pub(crate) fn cpu_cap(&self) -> Option<usize> {
         if let Some(n) = cpu_inflight(std::env::var(CPU_INFLIGHT_ENV).ok().as_deref()) {
             return Some(n);
         }
@@ -1959,6 +1959,63 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         now.fetch_sub(1, Ordering::SeqCst);
         k
+    }
+
+    #[test]
+    fn a_cpu_cap_bounds_the_frames_parallel_gops_hold() {
+        use effectcraft_project::render_queue::{RateControlMode, RenderSettings};
+        use effectcraft_render::NoFootage;
+        use effectcraft_time::FrameRate;
+
+        if overridden(&[CPU_INFLIGHT_ENV]) {
+            return;
+        }
+        let mut p = Project::default();
+        let comp = Comp::new(16, 16, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        let mut om = OutputModule::for_format(OutputFormat::Hevc);
+        om.codec.rate_control = RateControlMode::Quality;
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &settings,
+            output: &om,
+            path: "movie.mp4",
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        // As Auto settles its cap.
+        let settle = |cap| *cx.cpu_frames.lock().unwrap() = Some(cap);
+        let gops = || pool.install(|| crate::gop::Gops::new(&cx, 4, 16, 16, 16, || Ok(()))).unwrap();
+
+        // Settled after the four lanes were made.
+        let mut late = gops();
+        assert!(late.parallel());
+        settle(Some(2));
+        let (held, max) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let render = |_, _| {
+            max.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            vec![]
+        };
+        let encode = |_: &mut (), _: &[u8], k| {
+            held.fetch_sub(1, Ordering::SeqCst);
+            Ok((k, 0))
+        };
+        let out = pool.install(|| effectcraft_render::passes::block_on(late.batch(&cx, comp, 0..16, render, encode))).unwrap();
+        assert_eq!(out, (0..16).collect::<Vec<_>>());
+        assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} frames held");
+
+        // Known when the lanes are made: a cap of one encodes a single stream.
+        settle(Some(1));
+        assert!(!gops().parallel());
     }
 
     #[test]

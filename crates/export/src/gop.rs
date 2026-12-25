@@ -24,7 +24,7 @@ fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: 
     }
     // Estimate the encoder working sets (RGBA, planes, references and motion
     // search scratch). Allow for padding on thin frames and the second VP9
-    // encoder for alpha. Rendering retains its own in-flight limits.
+    // encoder for alpha. `threads` comes already held to the CPU frame cap.
     let alpha = om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Vp9 && om.channels == Channels::Rgba;
     let pixels = u64::from(w.max(128)) * u64::from(h.max(128));
     let fit = (320 << 20) / if alpha { 80 } else { 40 } / pixels;
@@ -46,7 +46,10 @@ pub(crate) struct Gops<E, P> {
 impl<E: Send, P: Send> Gops<E, P> {
     pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, total: u64, make: impl Fn() -> Result<E>) -> Result<Self> {
         let keyint = u64::from(keyint);
-        let n = if job.deferred() { 1 } else { workers(job.output, w, h, keyint, total, rayon::current_num_threads()) };
+        // Each lane holds a frame while it encodes, so the CPU frames-in-flight cap (#1615)
+        // bounds the lanes too.
+        let threads = rayon::current_num_threads().min(job.cpu_cap().unwrap_or(usize::MAX));
+        let n = if job.deferred() { 1 } else { workers(job.output, w, h, keyint, total, threads) };
         let lanes = (0..n).map(|_| Ok(Lane { encoder: make()?, ready: VecDeque::new() })).collect::<Result<_>>()?;
         Ok(Self { lanes, keyint: keyint.max(1), total, buffered: 0 })
     }
@@ -93,8 +96,11 @@ impl<E: Send, P: Send> Gops<E, P> {
             // At 64 MiB of queued packets, advance only the next frame due.
             // At most one batch of new packets can cross the watermark.
             if self.buffered < 64 << 20 {
+                // Auto's CPU cap can settle, and a lost GPU bring one in, after the
+                // lanes were made: it bounds the frames rendered and encoded at once.
+                let ahead = job.cpu_cap().map_or(usize::MAX, |cap| cap.saturating_sub(1));
                 let mut start = k - k % self.keyint;
-                for lane in lanes.iter().skip(1) {
+                for lane in lanes.iter().skip(1).take(ahead) {
                     start = start.saturating_add(self.keyint);
                     let next = start.saturating_add(lane.ready.len() as u64);
                     if next >= self.total {
