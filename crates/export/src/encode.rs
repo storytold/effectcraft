@@ -392,12 +392,12 @@ fn mov_workers(w: u32, h: u32, prores: Option<ProResProfile>, alpha: bool) -> us
     (192 * 1024 * 1024 / bytes.max(1)).clamp(1, 4) as usize
 }
 
-// Whether a batch's encode may run while the next batch renders. A render batch holds up to
-// `batch` frames and a parallel encode window up to `workers` more, so under a CPU cap they
-// overlap only when the cap can hold both sides; otherwise they take turns. A cap of 1 (one
-// frame encodes at a time), or serial encoding, keeps the base's one encode beside the render.
-fn overlaps_render(workers: usize, batch: usize, cap: Option<usize>) -> bool {
-    workers <= 1 || cap.is_none_or(|n| n <= 1 || n >= batch.saturating_add(workers))
+// The cap on a batch's encode windows, which run beside the next batch's render. A render batch
+// holds up to `batch` frames and a parallel window up to `workers` more, so windows stay whole
+// (`None`) only with no CPU cap or one that holds both. Under a smaller cap one frame at a time
+// encodes, so the encode still overlaps the render.
+fn window_cap(workers: usize, batch: usize, cpu_cap: Option<usize>) -> Option<usize> {
+    cpu_cap.filter(|&n| n < batch.saturating_add(workers)).map(|_| 1)
 }
 
 fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result<Vec<Packet>> {
@@ -478,11 +478,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
-    let encode_cap = || if workers > 1 { job.cpu_cap() } else { None };
+    let encode_cap = || if workers > 1 { window_cap(workers, batch as usize, job.cpu_cap()) } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);
 
-    let beside_for =
-        |cap: Option<usize>| if overlaps_render(workers, batch as usize, cap) { crate::pipeline::Beside::shared() } else { crate::pipeline::Beside::turns() };
+    let beside = crate::pipeline::Beside::shared();
     let total = st.total;
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
@@ -492,7 +491,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let next_end = (first_end + batch).min(total);
     let cap = encode_cap();
     let (pending, mut ready) = job
-        .beside(beside_for(cap), batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
+        .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
             encode_batch(&mut encoders, &first, 0, cap, encoded, |ps| {
                 pending.extend(ps);
@@ -614,7 +613,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let frames = std::mem::take(&mut ready);
         let cap = encode_cap();
         let (done, next) = job
-            .beside(beside_for(cap), batch_frames((end..next_end).collect()), || -> Result<()> {
+            .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
                 encode_batch(&mut encoders, &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, ps)))?;
                 audio_until(&mut mux, frame_end_time(end), &mut cursor)
             })
@@ -726,20 +725,15 @@ mod tests {
 
     #[test]
     fn parallel_encodes_take_turns_with_renders_under_a_cpu_cap() {
-        // Serial encoding is the base's one encode beside the render, whatever the cap.
-        for cap in [None, Some(1), Some(2), Some(8)] {
-            assert!(overlaps_render(1, 16, cap), "one encoder, cap {cap:?}");
+        // Under a cap too small for both sides, a batch's frames take turns: one encodes at a
+        // time, beside the render.
+        // No cap, or one that holds a whole render batch plus a whole window: windows stay whole.
+        for (workers, batch, cap) in [(4, 16, None), (4, 16, Some(20)), (2, 4, Some(8))] {
+            assert_eq!(window_cap(workers, batch, cap), None, "{workers} encoders, batch {batch}, cap {cap:?}");
         }
-        // Parallel encoders overlap where no cap bounds the frames, where the cap is 1
-        // (then one frame encodes at a time), or where the cap holds a whole render
-        // batch plus a whole encode window; a cap between those takes turns.
-        assert!(overlaps_render(4, 16, None));
-        assert!(overlaps_render(4, 16, Some(1)));
-        assert!(!overlaps_render(4, 16, Some(2)));
-        assert!(!overlaps_render(4, 16, Some(19)));
-        assert!(overlaps_render(4, 16, Some(20)));
-        assert!(overlaps_render(2, 4, Some(8)));
-        assert!(!overlaps_render(2, 4, Some(5)));
+        for (workers, batch, cap) in [(4, 16, 1), (4, 16, 2), (4, 16, 19), (2, 4, 5)] {
+            assert_eq!(window_cap(workers, batch, Some(cap)), Some(1), "{workers} encoders, batch {batch}, cap {cap}");
+        }
     }
 
     /// The conversion as first written (per-pixel division and `f32::round`).

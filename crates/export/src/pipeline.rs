@@ -250,12 +250,6 @@ impl Beside {
         static SHARED: std::sync::OnceLock<Beside> = std::sync::OnceLock::new();
         SHARED.get_or_init(Beside::new)
     }
-
-    /// No encode threads: [`Cx::beside`] encodes first, then renders (they take turns).
-    pub fn turns() -> &'static Beside {
-        static TURNS: Beside = Beside(None);
-        &TURNS
-    }
 }
 
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
