@@ -427,6 +427,8 @@ struct PendingImport {
     projects: Vec<Value>,
     /// The files left out because the project holds them already (`skipImported`).
     already: Vec<Held>,
+    /// The `frameRate` the import was given for image sequences, which a held one must have.
+    asked_rate: Option<effectcraft_time::FrameRate>,
 }
 
 /// A picked file the project holds already.
@@ -471,8 +473,9 @@ fn real_path(path: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Whether `f` reads the same of its file as `src` at the page `page` (0-based), whichever file it is: the whole file
-/// (not one layer of it), or an image sequence with the same frames.
-fn reads_as(f: &effectcraft_project::Footage, src: &Source, page: u32) -> bool {
+/// (not one layer of it), or an image sequence with the same frames. With `rate`, the import asked for that frame rate:
+/// a sequence is the same only if it was imported at it (Interpret Footage may have conformed it since).
+fn reads_as(f: &effectcraft_project::Footage, src: &Source, page: u32, rate: Option<effectcraft_time::FrameRate>) -> bool {
     // The page counts only for a file that has pages: it says nothing about a still picked with a PDF.
     let paged = std::path::Path::new(src.path())
         .extension()
@@ -484,7 +487,12 @@ fn reads_as(f: &effectcraft_project::Footage, src: &Source, page: u32) -> bool {
         && match src {
             // a sequence is the same only with the same frames in the same order, played the same way (Force
             // Alphabetical Order plays a gap in the numbers as no gap): two ranges can start at one file
-            Source::Sequence { files, alphabetical } => f.kind == FootageKind::Sequence && f.sequence == *files && f.alphabetical == *alphabetical,
+            Source::Sequence { files, alphabetical } => {
+                f.kind == FootageKind::Sequence
+                    && f.sequence == *files
+                    && f.alphabetical == *alphabetical
+                    && rate.is_none_or(|r| (r.as_f64() - f.native_rate.unwrap_or(f.frame_rate).as_f64()).abs() < 1e-3)
+            }
             Source::File(_) => f.kind != FootageKind::Sequence,
         }
 }
@@ -513,13 +521,35 @@ impl HeldFootage {
         held
     }
 
-    /// The project's first footage item that reads `src` already, at the page `page` (0-based). The
-    /// page counts only for an item of a file that has pages: a still picked with a PDF is held too.
-    fn find(&self, s: &Session, src: &Source, page: u32) -> Option<ItemId> {
+    /// The project's first footage item that reads `src` already, at the page `page` (0-based) and the asked frame
+    /// rate `rate` ([`reads_as`]). The page counts only for an item of a file that has pages: a still picked with a PDF
+    /// is held too. An item on the MPEG picture clock comes before one of the same file without it.
+    fn find<'s>(
+        &self,
+        s: &'s Session,
+        src: &Source,
+        page: u32,
+        rate: Option<effectcraft_time::FrameRate>,
+    ) -> Option<(ItemId, &'s effectcraft_project::Footage)> {
         let by_file = real_path(src.path()).and_then(|file| self.by_file.get(&file));
-        let items = self.by_path.get(src.path()).into_iter().chain(by_file).flatten().copied();
-        items.filter(|i| matches!(s.project.item(*i).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page))).min()
+        let items = self.by_path.get(src.path()).into_iter().chain(by_file).flatten();
+        items
+            .filter_map(|i| match s.project.item(*i).map(|it| &it.kind) {
+                Some(ItemKind::Footage(f)) if reads_as(f, src, page, rate) => Some((*i, f)),
+                _ => None,
+            })
+            .min_by_key(|(i, f)| (!f.mpeg_picture_clock, *i))
     }
+}
+
+/// Whether importing `path` again gives new picture timing: the held video `f` is an MPEG stream saved without the
+/// picture clock, and a fresh import reads it on that clock. It then arrives as a new item and `f` stays as it is, the
+/// way an older project gets the new timing (docs/footage.md).
+fn retimed(s: &Session, f: &effectcraft_project::Footage, path: &str) -> bool {
+    f.kind == FootageKind::Video
+        && !f.mpeg_picture_clock
+        && !super::file_more::confirmed_non_mpeg(f)
+        && s.importer.as_ref().is_some_and(|importer| importer.probe_noting(path).is_ok_and(|(now, _)| now.mpeg_picture_clock))
 }
 
 /// [`real_path`] of a footage path the project holds. One stored in a document is looked for only
@@ -539,12 +569,12 @@ fn already_imported(s: &Session, already: &[Held]) -> Vec<Value> {
 /// The project can change while a background import reads its files: a held file whose item is gone or reads another
 /// file by now becomes an error instead.
 fn drop_changed_held(s: &Session, pending: &mut PendingImport) {
-    let page = pending.prober.page;
+    let (page, rate) = (pending.prober.page, pending.asked_rate);
     let errors = &mut pending.errors;
     pending.already.retain(|Held { src, item, clock, .. }| {
         let path = src.path();
         let same_file = |other: &str| other == path || real_path(path).is_some_and(|file| stored_real_path(s, other) == Some(file));
-        let holds = matches!(s.project.item(*item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page) && same_file(&f.path) && clock.is_none_or(|c| c == f.mpeg_picture_clock));
+        let holds = matches!(s.project.item(*item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page, rate) && same_file(&f.path) && clock.is_none_or(|c| c == f.mpeg_picture_clock));
         if !holds {
             errors.push(format!("{path}: the project item holding it was deleted or changed during the import; import it again"));
         }
@@ -804,17 +834,15 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     // `skipImported`: a file or image sequence the project holds already as footage is not imported again; the item
     // holding it is named
     let mut already = vec![];
+    let asked_rate = p.get("frameRate").filter(|v| !v.is_null()).map(|_| effectcraft_project::limits::decimal_rate(fps));
     // a requested Photoshop layer is never the whole file an item holds, so it is always read
     let layer = p.get("layer").is_some_and(|l| !l.is_null());
     if b_p(p, "skipImported").unwrap_or(false) && !layer && !sources.is_empty() {
         let held = HeldFootage::new(s);
         let mut at = 0_usize;
-        sources.retain(|src| match held.find(s, src, page) {
-            Some(item) => {
-                let clock = match s.project.item(item).map(|it| &it.kind) {
-                    Some(ItemKind::Footage(f)) if f.kind == FootageKind::Video => Some(f.mpeg_picture_clock),
-                    _ => None,
-                };
+        sources.retain(|src| match held.find(s, src, page, asked_rate).filter(|(_, f)| !retimed(s, f, src.path())) {
+            Some((item, f)) => {
+                let clock = (f.kind == FootageKind::Video).then_some(f.mpeg_picture_clock);
                 already.push(Held { src: src.clone(), item, at, clock, read: None });
                 false
             }
@@ -840,7 +868,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         page,
         psd_layer: p.get("layer").cloned(),
     };
-    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already })
+    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already, asked_rate })
 }
 
 /// The last part of an import: add the probed files to the project (one undo step) and select
@@ -1229,7 +1257,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["File", "Import"],
             Some("Cmd+I"),
-            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}), skipImported?: bool (leave out files the project holds already as footage; each is read again into the item that holds it; the result's alreadyImported lists each one's path, item and folder, its order lists the footage items as the files were picked, those included, and with addToComp or newComp those items go into the comp in their places and intoComp is true)}",
+            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}), skipImported?: bool (leave out files the project holds already as footage, an image sequence only at the same frameRate if one is given, and not an MPEG-2 video saved without picture timing that a fresh import would now give it; each is read again into the item that holds it; the result's alreadyImported lists each one's path, item and folder, its order lists the footage items as the files were picked, those included, and with addToComp or newComp those items go into the comp in their places and intoComp is true)}",
             always,
             import_cmd
         ),

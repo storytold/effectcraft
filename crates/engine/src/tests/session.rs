@@ -397,6 +397,25 @@ fn stills() -> (Session, std::sync::Arc<Stills>) {
     (Session { importer: Some(probe.clone()), ..Default::default() }, probe)
 }
 
+/// A frame rate asked for is not dropped: a held sequence imported at another one is imported again. Conformed in
+/// Interpret Footage, it is still the sequence that was imported at its own rate.
+#[test]
+fn skip_imported_takes_a_held_sequence_only_at_the_asked_frame_rate() {
+    let (mut s, _) = stills();
+    let frames = ["/drop/shot_001.png", "/drop/shot_002.png"];
+    let first = s.execute("file.import", json!({"paths": frames, "sequence": true, "frameRate": 30})).unwrap()["items"][0].as_u64().unwrap();
+    s.execute("file.interpretFootage", json!({"items": [first], "frameRate": 12})).unwrap();
+    let again = |s: &mut Session, fps: u32| {
+        let n = s.project.items.len();
+        let r = s.execute("file.import", json!({"paths": frames, "sequence": true, "frameRate": fps, "skipImported": true})).unwrap();
+        (s.project.items.len() - n, r)
+    };
+    let (added, r) = again(&mut s, 30);
+    assert_eq!(added, 0, "{r}");
+    let (added, r) = again(&mut s, 24);
+    assert_eq!(added, 1, "{r}");
+}
+
 /// A held file takes the place it was picked in, among the layers added and in a new composition.
 #[test]
 fn skip_imported_keeps_the_picked_order_of_held_and_new_files() {
@@ -452,6 +471,12 @@ fn skip_imported_reads_a_held_file_again() {
         if background {
             assert_eq!(s.job_log.last().unwrap().message, "Already in the project: a.png");
         }
+
+        // the usual re-render: other bytes that probe the same, told only by the file's size and modification time
+        std::fs::write(&path, b"other bytes").unwrap();
+        import(&mut s);
+        assert!(purged(&mut s) && s.take_reloaded_paths().contains(&path), "background {background}: its pixels are read again");
+        assert_eq!(s.history.undo.len(), undo, "background {background}: the item did not change");
 
         std::fs::write(&path, b"written again").unwrap();
         probe.width.store(200, std::sync::atomic::Ordering::SeqCst);

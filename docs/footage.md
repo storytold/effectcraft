@@ -29,11 +29,13 @@ audio tracks keep the earliest stream timestamp. Their first picture may come la
 
 Older projects keep the pictures and sound their edits and saved analyses used, even after
 reloading or relinking an unchanged file. To use the new timing, import the file as a new
-footage item. If a file temporarily loses its saved picture timing while another app writes it,
-automatic reload keeps your timing and analyses. Playback can resume when the original
-timing returns. To accept a permanent change, choose **File ▸ Reload Footage**. This switches
-to the available timestamps and clears analyses based on the old pictures. You can undo
-that change. Check your cuts and run any needed analysis again.
+footage item: importing it again from the window adds one, although the project holds the
+file already, and leaves the old item as it is. If a file temporarily loses its saved
+picture timing while another app writes it, automatic reload keeps your timing and analyses.
+Playback can resume when the original timing returns. To accept a permanent change, choose
+**File ▸ Reload Footage**. This switches to the available timestamps and clears analyses
+based on the old pictures. You can undo that change. Check your cuts and run any needed
+analysis again.
 
 **Keep a copy before saving in an older version of EffectCraft.** Versions that predate this
 timing setting discard it when they save. If timestamps are missing or audio starts before
