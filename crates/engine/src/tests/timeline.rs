@@ -502,6 +502,76 @@ fn graph_handle_batch_keeps_edits_across_a_mirror_and_its_link() {
     assert_handle_batch_matches_single_edits(&mut s, &updates);
 }
 
+/// The property `uid` of layer `layer` in the active comp.
+fn prop_by_uid(s: &Session, layer: u64, uid: u64) -> Property {
+    s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props.find(uid).unwrap().clone()
+}
+
+/// A control drives a master Essential Property of an instance and another layer's Opacity; a
+/// mirror of that master is also on the instance. The batch edits the Opacity and the mirror, and
+/// not the master that joins them.
+#[test]
+fn graph_handle_batch_keeps_edits_when_a_mirror_and_a_link_meet_in_an_unedited_master() {
+    let (mut s, solid) = setup();
+    let path = "transform/opacity";
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirror = s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let other = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    let (main, shown) = (uid(master), uid(mirror));
+    let cid = s.active_comp_id().unwrap().0;
+    let outer = s.execute("essential.addProperty", json!({"layer": inst, "prop": main})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"comp": cid, "control": outer, "layer": other, "path": path})).unwrap();
+    animate(&mut s, other, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let updates = [
+        json!({"layer": other, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": inst, "prop": shown, "time": 1, "side": "in", "speed": 40}),
+    ];
+    for mut update in updates.clone() {
+        update["merge"] = json!("reference");
+        s.execute("keys.setEase", update).unwrap();
+    }
+    let expected = [main, shown].map(|u| prop_by_uid(&s, inst, u));
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    // The master and its mirror hold both edits, as when the handles are applied one by one.
+    for (u, e) in [main, shown].into_iter().zip(&expected) {
+        assert_eq!(prop_by_uid(&s, inst, u).keys, e.keys);
+    }
+    assert_eq!(prop_by_uid(&s, inst, shown).keys[1].in_ease[0].speed, 40.0);
+    // The other layer is driven by the same control, so it has them too.
+    assert_eq!(prop(&s, other, path).keys, prop_by_uid(&s, inst, main).keys);
+}
+
+/// A control drives layer A's Global Light Angle and layer C's Rotation. The batch edits layer B's
+/// Global Light, which the comp shares with A, and C's Rotation, not A.
+#[test]
+fn graph_handle_batch_keeps_edits_when_a_global_light_and_a_link_meet_in_an_unedited_layer() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let c = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [a, b]})).unwrap();
+    let (light, rotation) = ("layerStyles/blendingOptions/globalLightAngle", "transform/rotation");
+    let control = s.execute("essential.addProperty", json!({"layer": a, "path": light})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"control": control, "layer": c, "path": rotation})).unwrap();
+    animate(&mut s, a, light, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    assert_eq!(prop(&s, c, rotation).keys.len(), 3);
+    let updates = [
+        json!({"layer": b, "path": light, "time": 1, "side": "out", "speed": 40}),
+        json!({"layer": c, "path": rotation, "time": 2, "side": "in", "speed": 60}),
+    ];
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    for (layer, path) in [(a, light), (b, light), (c, rotation)] {
+        let keys = prop(&s, layer, path).keys;
+        assert_eq!(keys[1].out_ease[0].speed, 40.0, "{path} of layer {layer}");
+        assert_eq!(keys[2].in_ease[0].speed, 60.0, "{path} of layer {layer}");
+    }
+}
+
 #[test]
 fn graph_handle_batch_tolerates_a_linked_property_with_fewer_keys() {
     let (mut s, a) = setup();

@@ -388,8 +388,9 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let targets = updates.iter().map(|item| prop_ref(s, item, "keys.setEase")).collect::<Result<Vec<_>>>()?;
     // Session::edit syncs once and expects one edited property, so a batch first gives each
-    // handle what the handles before it changed: here to the tied properties also being edited,
-    // below to the other layers' Global Light. Session::edit syncs the rest.
+    // handle what the handles before it changed: here to the tied properties also being edited
+    // (directly or through ties that meet in a property the batch leaves alone), below to the
+    // other layers' Global Light. Session::edit syncs the rest.
     let peers = peer_groups(&s.project, &targets);
     s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
         // In each comp, the layer whose Global Light was edited last.
@@ -410,17 +411,77 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// What makes `Session::edit` keep a property equal to others.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tie {
     /// An Essential Graphics control of the comp drives it.
     Control(ItemId, u64),
     /// A master or one of its mirrors in a precomp layer's Essential Properties.
     Mirrored(ItemId, LayerId, u64),
+    /// The Global Light setting (Angle or Altitude, by match id) every layer of the comp shares.
+    Light(ItemId, &'static str),
+}
+
+/// The Global Light match ids of a layer's Blending Options.
+const LIGHT: [&str; 2] = ["globalLightAngle", "globalLightAltitude"];
+
+/// Every property a tie keeps equal, whether or not the batch edits it.
+fn tied_props(proj: &Project, tie: Tie) -> Vec<(ItemId, LayerId, Uid)> {
+    let mut out = vec![];
+    match tie {
+        Tie::Control(cid, id) => {
+            let control = proj.comp(cid).and_then(|c| c.essential.as_ref()).and_then(|eg| eg.find(id));
+            if let Some(c) = control.filter(|c| c.as_type != Some(essential::ControlType::Font)) {
+                out.extend(c.kind.targets().into_iter().map(|(l, u)| (cid, l, u)));
+            }
+        }
+        Tie::Mirrored(cid, lid, master) => {
+            let layer = proj.comp(cid).and_then(|c| c.layer(lid));
+            if let Some(layer) = layer
+                && let LayerSource::Comp { item } = layer.source
+                && let Some(eg) = proj.comp(item).and_then(|c| c.essential.as_ref())
+                && let Some(group) = essential::group(layer)
+            {
+                group.walk("", &mut |_, p| {
+                    if essential::control_of(&p.match_id).and_then(|id| eg.resolve(id)).is_some_and(|m| m.id == master) {
+                        out.push((cid, lid, p.uid));
+                    }
+                });
+            }
+        }
+        Tie::Light(cid, m) => {
+            if let Some(comp) = proj.comp(cid) {
+                out.extend(comp.layers.iter().filter_map(|l| Some((cid, l.id, l.layer_styles()?.sub(styles::BLENDING)?.get(m)?.uid))));
+            }
+        }
+    }
+    out
+}
+
+/// Every tie reachable from `start` through the properties the ties keep equal: a control that
+/// drives a master also reaches that master's mirrors, and a Global Light reaches the control that
+/// drives it, even when the property that joins them is not in the batch.
+fn tie_closure(proj: &Project, start: Vec<Tie>) -> Vec<Tie> {
+    let mut all = start;
+    let mut i = 0;
+    while let Some(&tie) = all.get(i) {
+        for member in tied_props(proj, tie) {
+            for t in ties(proj, member) {
+                if !all.contains(&t) {
+                    all.push(t);
+                }
+            }
+        }
+        i += 1;
+    }
+    all
 }
 
 fn ties(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Vec<Tie> {
     let mut out = vec![];
     let Some(comp) = proj.comp(cid) else { return out };
+    if let Some(m) = light_of(proj, (cid, lid, uid)) {
+        out.push(Tie::Light(cid, m));
+    }
     if let Some(control) = comp.essential.as_ref().and_then(|eg| eg.driver_of(lid, uid))
         && control.as_type != Some(essential::ControlType::Font)
     {
@@ -437,8 +498,10 @@ fn ties(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Vec<Tie> {
     out
 }
 
-/// For each edited property tied to other edited ones: all of them, itself included. A property
-/// with two ties (a mirror that a control also drives) joins both groups into one.
+/// For each edited property tied to other edited ones: all of them, itself included. Ties chain:
+/// a property with two ties (a mirror that a control also drives) joins both groups into one, and
+/// so do two ties that meet in a property the batch does not edit (a control whose main property
+/// is a master, and that master's mirror; a Global Light that a control drives).
 fn peer_groups(proj: &Project, targets: &[(ItemId, LayerId, Uid)]) -> HashMap<(ItemId, LayerId, Uid), Rc<[(LayerId, Uid)]>> {
     let mut peers = HashMap::new();
     if targets.len() < 2 {
@@ -453,6 +516,11 @@ fn peer_groups(proj: &Project, targets: &[(ItemId, LayerId, Uid)]) -> HashMap<(I
         let mut tied = ties(proj, target);
         if tied.is_empty() {
             continue;
+        }
+        // A group already holds everything reachable from its ties: the walk is for the first
+        // property of each chain only.
+        if !groups.iter().any(|(other, _)| other.iter().any(|t| tied.contains(t))) {
+            tied = tie_closure(proj, tied);
         }
         let mut members = vec![target];
         groups.retain_mut(|(other, m)| {
@@ -472,10 +540,14 @@ fn peer_groups(proj: &Project, targets: &[(ItemId, LayerId, Uid)]) -> HashMap<(I
     peers
 }
 
-/// Whether the property is a layer's Global Light Angle or Altitude (one setting per comp).
-fn is_global_light(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> bool {
-    let blending = proj.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.layer_styles()?.sub(styles::BLENDING));
-    blending.is_some_and(|bo| ["globalLightAngle", "globalLightAltitude"].iter().any(|m| bo.get(m).is_some_and(|p| p.uid == uid)))
+/// The match id when the property is a layer's Global Light Angle or Altitude (one setting per comp).
+fn light_of(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Option<&'static str> {
+    let blending = proj.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.layer_styles()?.sub(styles::BLENDING))?;
+    LIGHT.into_iter().find(|m| blending.get(m).is_some_and(|p| p.uid == uid))
+}
+
+fn is_global_light(proj: &Project, target: (ItemId, LayerId, Uid)) -> bool {
+    light_of(proj, target).is_some()
 }
 
 fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &Value, peers: &[(LayerId, Uid)]) -> Result<()> {
