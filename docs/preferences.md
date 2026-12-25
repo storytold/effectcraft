@@ -127,8 +127,9 @@ Commands (CLI, MCP, control channel):
   Rendering projects) keep one frame per thread in flight, so their memory grows with the core
   count. Set `EFFECTCRAFT_CPU_INFLIGHT` to a whole number of frames (at least 1) to cap the
   frames in flight of every Render Queue render and export, `effectcraft-cli render` included
-  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. One
-  exception: while a job on GPU Acceleration times both compositors on its first frames, it
+  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. The
+  CPU cap, set or fitted, also limits how many frames constant-quality exports encode in parallel.
+  One exception: while a job on GPU Acceleration times both compositors on its first frames, it
   renders them under the cap but keeps them all (up to 12) until it has chosen. That timing
   picks the compositor that a job of 12 frames or more renders every frame on (the render log
   names it and why). `EFFECTCRAFT_RQ_RENDERER` set to `gpu` or `cpu` skips it and renders on

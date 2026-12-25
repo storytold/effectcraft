@@ -20,7 +20,6 @@ use craft_audio::pcm_export;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
-use web_time::Instant;
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
 use crate::pipeline::{Beside, Stage};
@@ -303,13 +302,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         height: h,
         quality,
         full_range: false,
-        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
+        keyframe_interval: job.output.keyint(fps),
         target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
         frame_rate: fps,
         loop_filter: true,
     };
-    let mut color_enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
-    let mut alpha_enc = alpha.then(|| craft_video::vp9::Vp9Encoder::new(cfg.clone()));
+    let mut gops = crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, st.total, || {
+        let make = || craft_video::vp9::Vp9Encoder::new(cfg.clone());
+        Ok((make(), alpha.then(make)))
+    })?;
     let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
@@ -335,38 +336,57 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let window = crate::admission::admit(job, comp, st.total);
     let mut frames = Vec::new();
     let channels = if alpha { Channels::Rgba } else { colour_channels };
-    let render = |ks| job.frames(comp, ks, |_, img| job.pixels(&img, comp, channels, w, h));
+    let render = |_: u64, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
+    let batch_frames = |ks| job.frames(comp, ks, render);
+    // The colour and alpha VP9 streams of frame `k`, side by side.
+    // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
+    let limited = window.limited();
+    let encode_frame = |(color_enc, alpha_enc): &mut (craft_video::vp9::Vp9Encoder, Option<craft_video::vp9::Vp9Encoder>), px: &[u8], k: u64| {
+        let mut encode_color = || {
+            let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
+            color_enc.encode_frame(&y, &u, &vv, false)
+        };
+        let mut encode_alpha = || {
+            alpha_enc.as_mut().map(|ea| {
+                let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                ea.encode_frame(&y, &u, &vv, false).data
+            })
+        };
+        let (color, a) = if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) };
+        Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }
+    };
     let beside = Beside::shared();
+    // Parallel GOPs render their own frames; a single stream renders one batch ahead.
+    let parallel = gops.parallel();
     let mut i = 0;
     let mut end = window.movie_end(0, total);
-    let mut pixels = render((i..end).collect()).await;
+    let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await };
     while i < total {
-        // Keep the inter-frame encoder in order while rendering one batch ahead.
-        // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
         let next_end = window.movie_end(end, total);
-        let limited = window.limited();
-        let encode = || {
-            let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
-            let t = Instant::now();
-            for (j, px) in pixels.into_iter().enumerate() {
-                let mut encode_color = || {
-                    let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(&px, w, h, false);
-                    color_enc.encode_frame(&y, &u, &vv, false)
-                };
-                let mut encode_alpha = || {
-                    alpha_enc.as_mut().map(|ea| {
-                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(&px, w, h);
-                        ea.encode_frame(&y, &u, &vv, false).data
-                    })
-                };
-                let (color, a) = if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) };
-                let k = i + j as u64;
-                frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
-            }
-            job.add_time(Stage::Encode, t);
-            frames
+        let encoded = if parallel {
+            gops.batch(
+                job,
+                comp,
+                i..end,
+                render,
+                |encoders, px, k| {
+                    let frame = encode_frame(encoders, px, k);
+                    let bytes = frame.data.capacity() + frame.alpha.as_ref().map_or(0, Vec::capacity);
+                    Ok((frame, bytes))
+                },
+                |n| st.advance(n),
+            )
+            .await?
+        } else {
+            // Keep the inter-frame encoder in order while rendering one batch ahead.
+            let encoders = gops.first();
+            let ready = std::mem::take(&mut pixels);
+            let encode =
+                || job.timed(Stage::Encode, || ready.into_iter().enumerate().map(|(j, px)| encode_frame(encoders, &px, i + j as u64)).collect::<Vec<_>>());
+            let (encoded, next) = job.beside(beside, batch_frames((end..next_end).collect()), encode).await?;
+            pixels = next;
+            encoded
         };
-        let (encoded, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
         frames.extend(encoded);
         if window.ends_group(end, total) {
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
@@ -379,8 +399,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             })?;
             frames.clear();
         }
-        st.advance(end - i)?;
-        pixels = next;
+        if !parallel {
+            st.advance(end - i)?;
+        }
         i = end;
         end = next_end;
     }

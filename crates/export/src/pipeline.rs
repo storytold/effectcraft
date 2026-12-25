@@ -233,6 +233,14 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     out
 }
 
+/// A panicking encoder fails the export without taking down the render thread.
+pub(crate) fn catch_encode<T>(encode: impl FnOnce() -> T) -> crate::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)).map_err(|panic| {
+        let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+        crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}"))
+    })
+}
+
 /// Separate pools keep encoding from queuing behind the next render batch.
 /// With one core or when threads cannot start, the stages take turns.
 pub(crate) struct Beside(Option<MoviePools>);
@@ -602,6 +610,24 @@ impl<'a> Cx<'a> {
         self.project.comp(self.job.comp)
     }
 
+    /// Whether the job's frames can read movie footage: a layer's, a nested comp's, a Media
+    /// Replacement's, one an expression can reach, or the proxy this render shows for any of
+    /// them. A movie decodes cheaply in time order only.
+    pub(crate) fn draws_movies(&self) -> bool {
+        let renderer = self.renderer_on(self.backend());
+        let movie = |id: effectcraft_project::ItemId| {
+            let shown = renderer.proxy_for(id).or_else(|| match &self.project.item(id)?.kind {
+                effectcraft_project::ItemKind::Footage(f) => Some(f),
+                _ => None,
+            });
+            shown.is_some_and(|f| f.has_video && f.kind == effectcraft_project::FootageKind::Video)
+        };
+        match self.project.pixel_reach(self.job.comp, &self.project.heard_layers()).items {
+            Some(items) => items.into_iter().any(movie),
+            None => self.project.items.keys().copied().any(movie),
+        }
+    }
+
     /// The renderer of the job's frames: the Render Settings' options, the job's accelerator
     /// and layer cache.
     #[cfg(test)]
@@ -831,23 +857,17 @@ impl<'a> Cx<'a> {
         frames: impl std::future::Future<Output = Vec<T>>,
         encode: impl FnOnce() -> A + Send,
     ) -> crate::Result<(A, Vec<T>)> {
-        let guarded = || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)).map_err(|panic| {
-                let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}"))
-            })
-        };
         match &beside.0 {
             Some(pools) if !self.deferred() => {
                 let mut done = None;
                 let frames = pools.encode.in_place_scope(|s| {
-                    s.spawn(|_| done = Some(guarded()));
+                    s.spawn(|_| done = Some(catch_encode(encode)));
                     effectcraft_render::passes::block_on(frames)
                 });
                 let result = done.ok_or_else(|| crate::ExportError::Encode("the encoder stopped unexpectedly".into()))?;
                 Ok((result?, frames))
             }
-            _ => Ok((guarded()?, frames.await)),
+            _ => Ok((catch_encode(encode)?, frames.await)),
         }
     }
 
@@ -2197,6 +2217,63 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         now.fetch_sub(1, Ordering::SeqCst);
         k
+    }
+
+    #[test]
+    fn a_cpu_cap_bounds_the_frames_parallel_gops_hold() {
+        use effectcraft_project::render_queue::{RateControlMode, RenderSettings};
+        use effectcraft_render::NoFootage;
+        use effectcraft_time::FrameRate;
+
+        if overridden(&[CPU_INFLIGHT_ENV]) {
+            return;
+        }
+        let mut p = Project::default();
+        let comp = Comp::new(16, 16, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        let mut om = OutputModule::for_format(OutputFormat::Hevc);
+        om.codec.rate_control = RateControlMode::Quality;
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &settings,
+            output: &om,
+            path: "movie.mp4",
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        // As Auto settles its cap.
+        let settle = |cap| *cx.cpu_frames.lock().unwrap() = Some(cap);
+        let gops = || pool.install(|| crate::gop::Gops::new(&cx, 4, 16, 16, 16, || Ok(()))).unwrap();
+
+        // Settled after the four lanes were made.
+        let mut late = gops();
+        assert!(late.parallel());
+        settle(Some(2));
+        let (held, max) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let render = |_, _| {
+            max.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            vec![]
+        };
+        let encode = |_: &mut (), _: &Vec<u8>, k| {
+            held.fetch_sub(1, Ordering::SeqCst);
+            Ok((k, 0))
+        };
+        let out = pool.install(|| effectcraft_render::passes::block_on(late.batch(&cx, comp, 0..16, render, encode, |_| Ok(())))).unwrap();
+        assert_eq!(out, (0..16).collect::<Vec<_>>());
+        assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} frames held");
+
+        // Known when the lanes are made: a cap of one encodes a single stream.
+        settle(Some(1));
+        assert!(!gops().parallel());
     }
 
     #[test]

@@ -71,9 +71,10 @@ fn cancelling_during_repeated_hevc_gops_discards_the_movie() {
     let (p, cid) = project(None);
     let om = module(OutputFormat::Hevc, 2);
     let path = out_dir("hevc-cancel").join("comp.mp4");
-    // Two threads => two-frame batches: the first progress call precedes file
-    // creation, so cancel on a later call and prove the partial movie existed.
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    // One thread => one stream (closed GOPs encode in parallel only with more) and two-frame
+    // batches: the first progress call precedes file creation, so cancel on a later call and
+    // prove the partial movie existed.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let result = pool.install(|| {
         run_with_progress(&p, cid, &NoFootage, &om, &path, &mut |pr| {
             if pr.done < 4 {
@@ -354,5 +355,38 @@ fn deep_mattes_survive_movie_packing() {
         assert!(low != high, "{format:?} lost sub-8-bit coverage");
         // File metadata alone could change the bytes. Check the actual matte too.
         assert!(a < b, "{format:?} decoded coverage {a} did not increase at {b}");
+    }
+}
+
+#[test]
+fn parallel_closed_gops_match_serial_movie_bytes() {
+    use effectcraft_export::render_queue::Channels;
+
+    // One and two threads both mux two frames per batch. Five-frame GOPs
+    // cross those boundaries and leave a short final GOP on a reused encoder.
+    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let parallel = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let (p, cid) = project(None);
+    let dir = out_dir("closed-gops");
+    for (format, codec) in [
+        (OutputFormat::Hevc, WebmVideoCodec::Vp9),
+        (OutputFormat::Av1, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Av1),
+        (OutputFormat::WebM, WebmVideoCodec::Vp9),
+    ] {
+        let mut om = module(format, 5);
+        om.audio = AudioOutput::On;
+        om.webm_codec = codec;
+        if format == OutputFormat::WebM && codec == WebmVideoCodec::Vp9 {
+            om.channels = Channels::Rgba;
+        } else {
+            om.codec.profile = CodecProfile::Main10;
+        }
+        let bytes = |pool: &rayon::ThreadPool, name| {
+            let path = dir.join(name);
+            pool.install(|| run(&p, cid, &NoFootage, &om, &path));
+            std::fs::read(path).unwrap()
+        };
+        assert!(bytes(&serial, "serial") == bytes(&parallel, "parallel"), "{format:?} {codec:?}");
     }
 }

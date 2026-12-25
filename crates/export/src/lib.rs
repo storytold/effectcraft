@@ -24,7 +24,8 @@
 //!
 //! Frames render in batches limited by thread count and estimated memory, then go to
 //! the encoder in order. They share the job's layer cache, as viewer frames share the viewer's:
-//! static and transform-only layers render once per job. Progress is reported after each batch through a callback that can cancel
+//! static and transform-only layers render once per job. Progress is reported after each batch (and, while closed GOPs
+//! encode in parallel, after each pass over them, counting the frames encoded) through a callback that can cancel
 //! the job by returning `false`. Codecs and the MP4/MOV muxer are FilmCraft's pure-Rust crates
 //! (plan ADR 0001); nothing outside this crate touches them.
 //!
@@ -37,6 +38,7 @@ mod admission;
 mod deep;
 mod encode;
 pub mod exr_out;
+mod gop;
 mod hevc_av1;
 mod out;
 mod pipeline;
@@ -203,7 +205,7 @@ pub enum JobRenderer {
     Cpu,
 }
 
-/// Progress after a batch of frames.
+/// Progress after a batch of frames, or after a pass of parallel GOP encoding.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     pub done: u64,
@@ -261,7 +263,9 @@ pub fn wants_audio(job: &Job) -> bool {
         }
 }
 
-/// Run the export (blocking). `progress` is called after every batch; returning `false` cancels.
+/// Run the export (blocking). `progress` is called after every batch and, while closed GOPs encode
+/// in parallel, after each pass within one: `done` then includes frames encoded ahead of the muxer.
+/// Returning `false` cancels.
 pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     effectcraft_render::passes::block_on(export_async(job, progress))
 }
