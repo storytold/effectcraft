@@ -34,6 +34,28 @@ fn frontend_events(s: &mut Session) -> Vec<(String, Value)> {
 }
 
 #[test]
+fn large_selection_keeps_order_and_uses_the_first_matching_lock() {
+    let mut s = comp_640x360();
+    let locked = LayerId(solid(&mut s, "#ff0000"));
+    let a = LayerId(solid(&mut s, "#00ff00"));
+    let b = LayerId(solid(&mut s, "#0000ff"));
+    let cid = s.active_comp_id().unwrap();
+    let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    let duplicate = c.layer(locked).unwrap().clone();
+    c.layer_mut(locked).unwrap().switches.locked = true;
+    for _ in 0..32 {
+        c.layers.push(duplicate.clone());
+    }
+    let missing = LayerId(u64::MAX);
+    let fallback = [a, missing, locked, b, a].repeat(32);
+    let (_, ids) = crate::cmd::layers_or(&s, &json!({}), &fallback).unwrap();
+    assert_eq!(ids, [a, locked, b, a].repeat(32));
+    assert_eq!(crate::cmd::unlocked(&s, cid, ids, "test").unwrap(), [a, b, a].repeat(32));
+    assert!(crate::cmd::unlocked(&s, cid, vec![locked; 32], "test").is_err());
+    assert!(crate::cmd::layers_or(&s, &json!({"layers": [missing.0]}), &fallback).is_err());
+}
+
+#[test]
 fn layer_quality_rejects_an_unknown_value() {
     let mut s = comp_640x360();
     solid(&mut s, "#ff0000");
