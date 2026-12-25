@@ -44,6 +44,11 @@ struct Read {
 struct State {
     reads: Vec<Read>,
     open: bool,
+    /// Reads ignore their cancel flag, as still, EXR and image-sequence decodes do.
+    deaf: bool,
+    /// Gated reads in progress now, and the most there ever were at once.
+    in_flight: usize,
+    max_in_flight: usize,
 }
 
 /// A source whose frames are a flat colour naming their index. Reads past time zero made off
@@ -67,12 +72,17 @@ impl Probe {
         let n = s.reads.len();
         s.reads.push(Read { thread, t, size, cancel: cancel.clone(), done: false });
         self.changed.notify_all();
-        let called_off = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
-        if thread != self.ui && t > Tick::ZERO {
+        let deaf = s.deaf;
+        let called_off = || !deaf && cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+        let gated = thread != self.ui && t > Tick::ZERO;
+        if gated {
+            s.in_flight += 1;
+            s.max_in_flight = s.max_in_flight.max(s.in_flight);
             // Polls the cancel flag at the gate, as a decode does between packets.
             while !s.open && !called_off() {
                 s = self.changed.wait_timeout(s, Duration::from_millis(5)).unwrap().0;
             }
+            s.in_flight -= 1;
         }
         s.reads[n].done = true;
         self.changed.notify_all();
@@ -300,4 +310,33 @@ fn scrubbing_keeps_the_previous_frame_up_while_the_next_is_read() {
     assert_eq!(p.shown(), Some(0), "while frame {next} is read the panel must keep showing frame 0");
     p.probe.open();
     p.until(|p| p.shown() == Some(next));
+}
+
+#[test]
+fn scrubbing_footage_that_reads_to_the_end_keeps_one_read_in_flight() {
+    let mut p = panel();
+    // Stills, EXR and image sequences decode to the end whatever the cancel flag says.
+    p.probe.state.lock().unwrap().deaf = true;
+    let from = p.at(10);
+    crate::support::pointer(&mut p.h, from, Some(true));
+    for i in [15, 20, 25, 30, 35, 40] {
+        let at = p.at(i);
+        crate::support::pointer(&mut p.h, at, None);
+        let now = index_of(p.time());
+        // Give a read of this frame, if the panel starts one, the chance to begin (bounded).
+        for _ in 0..10 {
+            if p.probe.reads().iter().any(|r| index_of(r.t) == now) {
+                break;
+            }
+            p.h.step();
+            p.probe.wait_change();
+        }
+    }
+    let at = p.at(40);
+    crate::support::pointer(&mut p.h, at, Some(false));
+    let last = index_of(p.time());
+    p.probe.open();
+    p.until(|p| p.shown() == Some(last));
+    let max = p.probe.state.lock().unwrap().max_in_flight;
+    assert!(max <= 1, "{max} frame reads ran at once while scrubbing to frame {last}: reads that can't be called off piled up");
 }
