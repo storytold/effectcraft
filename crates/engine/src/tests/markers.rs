@@ -208,3 +208,27 @@ fn comp_delete_all_markers_with_undo() {
     s.execute("edit.redo", json!({})).unwrap();
     assert!(s.active_comp().unwrap().markers.is_empty());
 }
+
+#[test]
+fn marker_at_uses_the_first_stored_match_within_half_a_comp_frame() {
+    use effectcraft_time::Tick;
+
+    let (mut s, id) = setup();
+    let cid = s.active_comp_id().unwrap();
+    let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    let half = Tick(c.frame_duration().0 / 2);
+    let l = c.layer_mut(effectcraft_project::LayerId(id)).unwrap();
+    l.start_time = Tick::from_seconds_f64(2.);
+    l.stretch = -200.;
+    let at = Tick::from_seconds_f64(1.);
+    for (time, comment) in [(at + half, "edge"), (at, "exact")] {
+        l.markers.push(effectcraft_project::Marker { time: l.layer_time(time), comment: comment.into(), ..Default::default() });
+    }
+    let list = s.execute("markers.list", json!({"layer": id})).unwrap();
+    assert_eq!(list[0]["time"], (at + half).seconds());
+    assert!(s.execute("markers.delete", json!({"layer": id, "at": 0.5})).is_err());
+    assert!(s.execute("markers.delete", json!({"layer": "missing", "at": 1.0})).is_err());
+    s.execute("markers.delete", json!({"layer": id, "at": 1.0})).unwrap();
+    assert_eq!(s.execute("markers.list", json!({"layer": id})).unwrap()[0]["comment"], "exact");
+    s.execute("markers.delete", json!({"layer": id, "index": 0, "at": 0.5})).unwrap();
+}

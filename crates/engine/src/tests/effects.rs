@@ -1840,6 +1840,30 @@ fn the_queue_names_the_missing_effects_its_render_would_leave_out() {
     assert!(s.queued_missing_effects().is_empty());
 }
 
+#[test]
+fn large_nested_queue_revisits_a_cycle_under_different_effect_rules() {
+    use effectcraft_color::Label;
+    use effectcraft_project::{Comp, ItemKind, LayerSource, build, render_queue::EffectsMode};
+    let (mut s, inner, outer, _, _, _) = queued_comp_with_missing_effect();
+    let project = std::sync::Arc::make_mut(&mut s.project);
+    let parent = project.comp(outer).unwrap().clone();
+    let empty = Comp::new(32, 32, parent.frame_rate, parent.duration);
+    for _ in 0..64 {
+        let child = project.add_item("Child", Label::Red, None, ItemKind::Comp(empty.clone().into()));
+        let layer = build::layer(project, &parent, "Child", LayerSource::Comp { item: child }, (32, 32), None);
+        project.comp_mut(outer).unwrap().layers.push(layer);
+    }
+    // Re-entering the parent must terminate, even after the traversal switches to a set.
+    let back = build::layer(project, &parent, "Parent", LayerSource::Comp { item: outer }, (32, 32), None);
+    project.comp_mut(inner).unwrap().layers.push(back);
+    let mut off = project.render_queue[0].clone();
+    off.id += 1;
+    off.settings.effects = EffectsMode::AllOff;
+    // The stack pops the disabled item first. It must not hide the enabled item.
+    project.render_queue.push(off);
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+}
+
 /// The render applies the item's Effects setting (All On / All Off) to every layer before it
 /// draws, so the queue names the effects it would then run (#4204). A nested composition that
 /// its wrapper layer never draws (outside the outer composition's time) takes no part, but one

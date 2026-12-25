@@ -6,6 +6,7 @@
 //! keyframe navigator, scrubbable values). Right: time navigator, ruler with work area and cache
 //! bar, layer duration bars, keyframes, the CTI, and the value graph editor.
 
+use effectcraft_engine::KeyRef;
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
 use effectcraft_engine::project::{
@@ -2114,6 +2115,27 @@ struct Tl {
     actions: Vec<(String, serde_json::Value)>,
 }
 
+/// Keep the snapshot ordered for Quick Offset. Index it only if a row or curve
+/// actually queries a large selection, after any marquee preview has replaced it.
+pub(super) struct KeySelection<T> {
+    keys: T,
+    index: std::cell::OnceCell<std::collections::HashSet<KeyRef>>,
+}
+
+impl<T: AsRef<[KeyRef]>> KeySelection<T> {
+    pub(super) fn new(keys: T) -> Self {
+        Self { keys, index: Default::default() }
+    }
+
+    pub(super) fn contains(&self, key: &KeyRef) -> bool {
+        let keys = self.keys.as_ref();
+        if keys.len() <= 16 {
+            return keys.contains(key);
+        }
+        self.index.get_or_init(|| keys.iter().copied().collect()).contains(key)
+    }
+}
+
 /// [`Tl`] plus what the layer rows and the interactions after them share.
 struct Rw {
     tl: Tl,
@@ -2128,7 +2150,7 @@ struct Rw {
     outline_empty: egui::Response,
     /// The selection the rows show: the engine's, or a box's preview while one is dragged.
     selected: Vec<LayerId>,
-    sel_keys: Vec<effectcraft_engine::KeyRef>,
+    sel_keys: KeySelection<Vec<KeyRef>>,
     sel_props: Vec<(LayerId, u64)>,
     ui_actions: Vec<UiAct>,
     hit_rows: Vec<(Rect, Row)>,
@@ -2436,7 +2458,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
         empty,
         outline_empty,
         selected: app.session.state.selected_layers.clone(),
-        sel_keys: app.session.state.selected_keys.clone(),
+        sel_keys: KeySelection::new(app.session.state.selected_keys.clone()),
         sel_props: app.session.state.selected_props.clone(),
         ui_actions: Vec::new(),
         hit_rows: Vec::new(),
@@ -5551,7 +5573,7 @@ fn key_drag_begin(app: &mut EffectcraftApp, g: &Rw, kh: &KeyHit<'_>) {
     let KeyHit { ct, ks, mods, ref kresp, .. } = *kh;
     let ctx = g.tl.ctx.clone();
     let comp = g.tl.comp.clone();
-    let sel_keys = &g.sel_keys;
+    let sel_keys = &g.sel_keys.keys;
     // Alt-drag the first or last key of a selected group: scale the group in time.
     if kresp.drag_started()
         && mods.alt

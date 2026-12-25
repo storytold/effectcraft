@@ -13,7 +13,7 @@ use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
-use super::timeline::TMap;
+use super::timeline::{KeySelection, TMap};
 use crate::theme::{Tokens, contrast_ratio};
 use crate::{EffectcraftApp, widgets};
 
@@ -298,7 +298,7 @@ fn sample_times(t0: f64, t1: f64, n: usize, keys: &[(f64, bool)]) -> Vec<f64> {
 
 /// Build the curves for the visible time span.
 fn curves<'a>(app: &EffectcraftApp, comp: &'a Comp, ectx: &EvalCtx, tm: TMap, plot: Rect, speed: bool, pal: &GraphPalette) -> Vec<Curve<'a>> {
-    let sel = &app.session.state.selected_keys;
+    let sel = KeySelection::new(&app.session.state.selected_keys);
     let n = ((plot.width() / 2.0) as usize).max(2);
     let mut out = vec![];
     for (pi, (lid, uid)) in shown_props(app, comp).into_iter().enumerate() {
