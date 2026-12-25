@@ -684,22 +684,24 @@ impl<'a> Cx<'a> {
         // CPU after GPU pixels have already been written, including across output modules.
         let n = PROBE_FRAMES.min(ks.len().saturating_sub(1) / 2);
         if n == 0 {
-            // A memory-limited window (or a resumed sequence) can hand over
-            // one or two frames of a long job. Measure by re-rendering the
-            // first frame sequentially on each compositor, within the cap,
-            // rather than settling on the GPU unmeasured. Sequential CPU
-            // timing understates its parallel throughput, so the CPU still
-            // wins only when clearly faster per frame.
+            // A memory-limited window (or a resumed sequence) can hand over one or two
+            // frames of a long job. Measure sequentially on each compositor within the cap
+            // rather than settling on the GPU unmeasured: the first frame warms up untimed,
+            // then other frames of the comp are timed (the same frame again would hit the
+            // layer cache and time only the compositing of cached buffers). Those frames are
+            // discarded, so they need not be in `ks`. Sequential CPU timing understates its
+            // parallel throughput, so the CPU still wins only when clearly faster per frame.
             let first = ks[0];
+            let timed: Vec<u64> = (first + 1..total).chain((0..first).rev()).take(PROBE_FRAMES).collect();
             let logged = || self.frame_times.as_ref().map_or(0, |ft| ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
             let log0 = logged();
             let measure = |on: crate::JobRenderer| {
                 drop(render(first, on));
                 let t0 = Instant::now();
-                for _ in 0..PROBE_FRAMES {
-                    drop(render(first, on));
+                for &k in &timed {
+                    drop(render(k, on));
                 }
-                t0.elapsed().as_secs_f64() * 1e3 / PROBE_FRAMES as f64
+                t0.elapsed().as_secs_f64() * 1e3 / timed.len().max(1) as f64
             };
             let gpu_ms = measure(crate::JobRenderer::Gpu);
             let cpu_ms = measure(crate::JobRenderer::Cpu);
@@ -856,7 +858,9 @@ impl<'a> Cx<'a> {
         // Read outside the lock: the allocator report walks every allocation, and reading the
         // system's memory can take a second (PowerShell on Windows).
         let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
-        let free = self.free_memory();
+        // Read now, not the sample taken for batch admission before the job's caches, batch
+        // and footage took their memory.
+        let free = self.job.options.free_memory.and_then(|read| read());
         let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
         let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot.get_or_insert_with(|| {
@@ -1744,34 +1748,62 @@ mod tests {
         p.settings.gpu_acceleration = true;
         let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
         let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
-        let accel = NoAccel;
-        for n in [1, 2] {
-            let shared = Mutex::new(None);
-            let job = Job {
-                project: &p,
-                footage: &effectcraft_render::NoFootage,
-                expr: None,
-                accel: Some(&accel),
-                comp: cid,
-                settings: &settings,
-                output: &output,
-                path: "/r/f_[#####].png",
-                sink: None,
-                nested_switches: true,
-                options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
-            };
-            let cx = Cx::new(&job);
-            let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
-            assert!(empty.is_empty());
-            assert_eq!(cx.choice(), None, "skipped batches do not choose");
-            // A memory-limited window still measures: with no accelerator
-            // available the CPU is chosen, before any pixels are emitted.
-            let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on);
-            assert_eq!(first, vec![crate::JobRenderer::Cpu; n as usize]);
-            assert_eq!(*shared.lock().unwrap(), Some(Backend::Cpu), "settled before any pixels are emitted");
-            let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
-            assert!(later.iter().all(|on| *on == crate::JobRenderer::Cpu));
-            assert_eq!(Cx::new(&job).backend(), crate::JobRenderer::Cpu, "the next output module follows");
+        let (live, gone) = (NoAccel, GoneAccel);
+        for (accel, stopped) in [(&live as &dyn effectcraft_render::Accelerator, false), (&gone, true)] {
+            for n in [1, 2] {
+                let shared = Mutex::new(None);
+                let job = Job {
+                    project: &p,
+                    footage: &effectcraft_render::NoFootage,
+                    expr: None,
+                    accel: Some(accel),
+                    comp: cid,
+                    settings: &settings,
+                    output: &output,
+                    path: "/r/f_[#####].png",
+                    sink: None,
+                    nested_switches: true,
+                    options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
+                };
+                let cx = Cx::new(&job);
+                let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
+                assert!(empty.is_empty());
+                assert_eq!(cx.choice(), None, "skipped batches do not choose");
+                // A memory-limited window still measures, before any pixels are emitted. Which
+                // compositor wins is timing; every frame must follow the one chosen.
+                let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on);
+                assert_eq!(first.len(), n as usize);
+                let chosen = first[0];
+                if stopped {
+                    assert_eq!(chosen, crate::JobRenderer::Cpu, "a stopped accelerator is no choice");
+                }
+                assert!(first.iter().all(|on| *on == chosen), "{first:?}");
+                let backend = if chosen == crate::JobRenderer::Cpu { Backend::Cpu } else { Backend::Gpu };
+                assert_eq!(*shared.lock().unwrap(), Some(backend), "settled before any pixels are emitted");
+                let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
+                assert!(later.iter().all(|on| *on == chosen), "{later:?}");
+                assert_eq!(Cx::new(&job).backend(), chosen, "the next output module follows");
+            }
+        }
+    }
+
+    /// An accelerator that has stopped for good: every frame falls back to the CPU.
+    struct GoneAccel;
+    impl effectcraft_render::Accelerator for GoneAccel {
+        fn name(&self) -> String {
+            "gone".into()
+        }
+        fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick) -> Option<Image> {
+            None
+        }
+        fn supports_effect(&self, _id: &str) -> bool {
+            false
+        }
+        fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+        fn available(&self) -> bool {
+            false
         }
     }
 
@@ -1950,6 +1982,46 @@ mod tests {
         cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
         cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
         assert_eq!(cx.inflight().cpu, None);
+    }
+
+    #[test]
+    fn the_cpu_cap_reads_free_memory_after_admission_sampled_it() {
+        // The sample batch admission took before the job's caches and batch were allocated
+        // must not size the CPU frames: they settle on a fresh reading.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        if overridden(&[CPU_INFLIGHT_ENV, RENDERER_ENV]) {
+            return;
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let accel = MemAccel(effectcraft_render::FrameMemory { budget: 3 << 30, peak: 2 << 30, frame: 1 << 30, reserve: 0 });
+        let reads = AtomicUsize::new(0);
+        let free = || Some(if reads.fetch_add(1, Ordering::SeqCst) == 0 { 64u64 << 30 } else { 4 << 30 });
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&free), ..Default::default() },
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        pool.install(|| {
+            let cx = Cx::new(&job);
+            assert_eq!(cx.free_memory(), Some(64 << 30), "admission's sample");
+            assert_eq!(cx.free_memory(), Some(64 << 30), "sampled once");
+            cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
+            cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
+            assert_eq!(cx.inflight().cpu, Some(2), "half of the 4 GiB free now, at 1 GiB a frame");
+        });
     }
 
     #[test]

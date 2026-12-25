@@ -80,8 +80,12 @@ fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) ->
     };
     let surfaces = if settings.field_render == FieldRender::Off { surfaces } else { surfaces.max(source.saturating_mul(3)) };
     // RGBA conversion, plus the previous batch and its pending packets in
-    // MP4/MOV. Use the larger footprint across codec rounding.
-    let overlap = matches!(output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::Uncompressed);
+    // MP4/MOV and WebM, which render the next batch while the current one encodes. Use the
+    // larger footprint across codec rounding.
+    let overlap = matches!(
+        output.format,
+        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM
+    );
     surfaces.saturating_mul(16).saturating_add(coded.max(resized).saturating_mul(if overlap { 12 } else { 4 }))
 }
 
@@ -176,5 +180,16 @@ mod tests {
         cropped.crop.enabled = true;
         cropped.crop.left = 1;
         assert!(frame_bytes(&comp, &settings, &cropped) > frame_bytes(&comp, &settings, &plain));
+    }
+
+    #[test]
+    fn formats_that_render_ahead_count_the_previous_batch() {
+        let comp = Comp::new(1920, 1080, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let settings = RenderSettings::default();
+        let bytes = |format| frame_bytes(&comp, &settings, &OutputModule::for_format(format));
+        let sequence = bytes(OutputFormat::PngSequence);
+        for format in [OutputFormat::H264, OutputFormat::Hevc, OutputFormat::Av1, OutputFormat::ProRes, OutputFormat::Uncompressed, OutputFormat::WebM] {
+            assert!(bytes(format) > sequence, "{format:?}");
+        }
     }
 }
