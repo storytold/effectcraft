@@ -12,11 +12,13 @@
 //!
 //! Wireframe-quality layers draw their outlines here too ([`wireframe`]).
 
+use std::borrow::Cow;
+
 use effectcraft_render::three_d::Dof;
 use effectcraft_render::three_d::adv::{Prepared, Rendered, Scene, Target, Vertex};
 use effectcraft_render::three_d::bokeh;
 
-use crate::context::{Enc, GpuContext, GpuImage};
+use crate::context::{Enc, GpuContext, GpuImage, float_bytes};
 
 /// Pipelines (built on first use).
 pub(crate) struct Pipes {
@@ -180,7 +182,7 @@ fn f32s(v: impl IntoIterator<Item = f32>) -> Vec<u8> {
 }
 
 /// Pack the scene's arrays as the shader's storage buffers.
-fn pack(s: &Scene) -> [Vec<u8>; 7] {
+fn pack(s: &Scene) -> [Cow<'_, [u8]>; 7] {
     let mut globals: Vec<f32> = vec![];
     // Column-major clip matrix.
     for c in 0..4 {
@@ -249,7 +251,7 @@ fn pack(s: &Scene) -> [Vec<u8>; 7] {
     while tex.len() < 16 {
         tex.push(0);
     }
-    let texels = f32s(s.texels.iter().flatten().copied());
+    let texels = float_bytes(s.texels.as_flattened());
     let lights = s.lights.iter().flat_map(|l| {
         [
             l.pos[0],
@@ -279,7 +281,7 @@ fn pack(s: &Scene) -> [Vec<u8>; 7] {
         v.extend([m.focal, m.ortho as u32 as f32, f32::from_bits(m.size), f32::from_bits(m.offset), m.bias, m.radius, 0.0, 0.0]);
         v
     });
-    [f32s(globals), f32s(mats), tex, texels, f32s(lights), f32s(shadows), f32s(s.shadow_texels.iter().copied())]
+    [f32s(globals).into(), f32s(mats).into(), tex.into(), texels, f32s(lights).into(), f32s(shadows).into(), float_bytes(&s.shadow_texels)]
 }
 
 fn half_to_f32(h: u16) -> f32 {
@@ -1075,6 +1077,20 @@ mod capability_tests {
         assert_eq!(bytes.len(), 2 * VERTEX_SIZE as usize);
         assert_eq!(&bytes[..expected.len()], expected);
         assert!(bytes[expected.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn texture_and_shadow_bindings_match_deferred_bytes() {
+        let pixel = [-0.0, f32::INFINITY, f32::from_bits(0x7fc01234), 1.0];
+        let scene = Scene { texels: vec![pixel, [0.25; 4]], shadow_texels: pixel.to_vec(), ..Scene::default() };
+        let packed = pack(&scene);
+        assert_eq!(packed[3], f32s(scene.texels.iter().flatten().copied()));
+        assert_eq!(packed[6], f32s(scene.shadow_texels.iter().copied()));
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(packed[3].as_ptr(), scene.texels.as_ptr().cast());
+            assert_eq!(packed[6].as_ptr(), scene.shadow_texels.as_ptr().cast());
+        }
     }
 
     #[test]
