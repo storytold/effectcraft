@@ -500,3 +500,111 @@ fn a_paused_export_resumes_in_place_or_stops_without_starting_another_module() {
         assert!(!s.is_enabled("renderQueue.resume"));
     }
 }
+
+/// Holds the output module whose path ends in `.gif` until the test lets it go, then reports
+/// one frame (a progress callback, where a pause or a stop takes effect).
+struct GifGate {
+    entered: std::sync::mpsc::Sender<()>,
+    advance: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Exporter for GifGate {
+    fn formats(&self) -> Vec<OutputFormat> {
+        OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        if job.path.ends_with(".gif") {
+            self.entered.send(()).unwrap();
+            self.advance.lock().unwrap().recv().map_err(|e| e.to_string())?;
+            if !progress(1, 2) {
+                return Err(CANCELLED.into());
+            }
+        }
+        Ok(ExportResult { path: job.path.to_string(), frames: 2, ..Default::default() })
+    }
+}
+
+fn gif_gate_session() -> (Session, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (advance, gate) = std::sync::mpsc::channel();
+    let mut s = demo();
+    s.exporter = Some(Arc::new(GifGate { entered, advance: Mutex::new(gate) }));
+    s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("outcomes/first.mp4")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"gif", "output":crate::tests::stubs::tmp_out("outcomes/second.gif")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"h264", "output":crate::tests::stubs::tmp_out("outcomes/third.mp4")})).unwrap();
+    (s, ready, advance)
+}
+
+fn finish_background_render(s: &mut Session) {
+    while s.is_rendering() {
+        std::thread::yield_now();
+    }
+    s.poll_render();
+    assert!(s.render_job.is_none());
+}
+
+#[test]
+fn a_finished_output_reports_its_active_seconds_without_the_pause() {
+    use std::time::{Duration, Instant};
+    let (mut s, ready, advance) = gif_gate_session();
+    let begun = Instant::now();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv().unwrap();
+    s.execute("renderQueue.pause", json!({})).unwrap();
+    advance.send(()).unwrap();
+    while s.execute("renderQueue.progress", json!({})).unwrap()["stage"] != "Paused" {
+        std::thread::yield_now();
+    }
+    // The worker has been paused at least this long when the resume request returns.
+    let pause = Instant::now();
+    while pause.elapsed() < Duration::from_millis(50) {
+        std::thread::yield_now();
+    }
+    s.execute("renderQueue.resume", json!({})).unwrap();
+    let paused_for = pause.elapsed().as_secs_f64();
+    finish_background_render(&mut s);
+    let whole_run = begun.elapsed().as_secs_f64();
+    let outcome = &s.project.render_queue[0].last_outputs[1];
+    assert_eq!(outcome.state, effectcraft_project::render_queue::OutputState::Done);
+    // The output's time plus the time it sat paused cannot exceed the run that contained both.
+    assert!(outcome.seconds + paused_for <= whole_run, "seconds {} + paused {paused_for} > run {whole_run}", outcome.seconds);
+}
+
+#[test]
+fn undo_during_a_first_background_render_keeps_the_runs_outputs() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ready, advance) = gif_gate_session();
+    s.execute("renderQueue.setLog", json!({"item":1, "log":"plusSettings"})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv().unwrap();
+    // The earlier snapshot has no outcomes for this item: the run has not been planned in it.
+    assert!(s.undo());
+    assert!(s.project.render_queue[0].last_outputs.is_empty());
+    advance.send(()).unwrap();
+    finish_background_render(&mut s);
+    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, vec![OutputState::Done; 3]);
+    assert!(matches!(s.project.render_queue[0].status, RenderStatus::Done));
+}
+
+#[test]
+fn undo_during_a_repeated_background_render_does_not_bring_back_the_earlier_outcomes() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ready, advance) = gif_gate_session();
+    // The first run completes in full: its outcomes are all Done.
+    advance.send(()).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    ready.recv().unwrap();
+    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
+    // The edit's undo snapshot still holds those outcomes.
+    s.execute("renderQueue.setRender", json!({"item":1, "render":true})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv().unwrap();
+    assert!(s.undo());
+    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    advance.send(()).unwrap();
+    finish_background_render(&mut s);
+    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, vec![OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
+}

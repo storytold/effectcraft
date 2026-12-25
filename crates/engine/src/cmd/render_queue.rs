@@ -874,7 +874,8 @@ fn preflight(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("Read renderQueue.progress to finish the previous render before checking the queue".into()));
     }
     let allow_missing = match p.get("allowMissing") {
-        None => false,
+        // `null` is unset, as for `renderQueue.render` over MCP: the strict check.
+        None | Some(Value::Null) => false,
         Some(Value::Bool(allow)) => *allow,
         Some(_) => return Err(bad("renderQueue.preflight", "allowMissing must be a boolean")),
     };

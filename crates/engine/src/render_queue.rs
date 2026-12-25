@@ -268,6 +268,10 @@ pub struct JobShared {
     /// Each item's latest terminal status for this run, in finishing order. Polls drain
     /// `updates` before the job ends, so the completion message reads these instead.
     outcomes: Mutex<Vec<(u64, RenderStatus)>>,
+    /// Each dispatched item's output outcomes for this run, by item id. History changes
+    /// (undo, redo) can replace the project's copy while the job runs, so updates are
+    /// applied here and the whole list is written back to the item.
+    outputs: Mutex<std::collections::HashMap<u64, Vec<OutputOutcome>>>,
 }
 
 #[derive(Default)]
@@ -353,6 +357,44 @@ impl JobShared {
                 outcomes.push((*id, status.clone()));
             }
         }
+    }
+
+    /// Start this run's outcome lists from the plan.
+    fn plan_outputs(&self, ids: &[u64], planned: &[Vec<OutputOutcome>]) {
+        let mut outputs = lock(&self.outputs);
+        outputs.clear();
+        outputs.extend(ids.iter().copied().zip(planned.iter().cloned()));
+    }
+
+    /// Apply `updates` to this run's outcome lists. Returns the lists of the items they touch,
+    /// each once, in the order the items first appear.
+    fn record_outputs(&self, updates: &[ItemUpdate]) -> Vec<(u64, Vec<OutputOutcome>)> {
+        let mut outputs = lock(&self.outputs);
+        let mut touched: Vec<u64> = Vec::new();
+        for update in updates {
+            let id = match update {
+                ItemUpdate::Started { id, .. } => *id,
+                ItemUpdate::Output { id, index, outcome } => {
+                    if let Some(slot) = outputs.get_mut(id).and_then(|list| list.get_mut(*index)) {
+                        *slot = outcome.clone();
+                    }
+                    *id
+                }
+                ItemUpdate::Finished { id, status, .. } => {
+                    if let Some(state) = interrupted(status)
+                        && let Some(active) =
+                            outputs.get_mut(id).and_then(|list| list.iter_mut().find(|o| matches!(o.state, OutputState::Rendering | OutputState::Paused)))
+                    {
+                        active.state = state;
+                    }
+                    *id
+                }
+            };
+            if outputs.contains_key(&id) && !touched.contains(&id) {
+                touched.push(id);
+            }
+        }
+        touched.into_iter().filter_map(|id| outputs.get(&id).map(|list| (id, list.clone()))).collect()
     }
 
     /// Items with a terminal update in this run, applied or still pending.
@@ -734,7 +776,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
-            outcome.seconds = output_start.elapsed().as_secs_f64();
+            // Active time, as the progress figures count it: the pauses are not part of it.
+            outcome.seconds = (output_start.elapsed().as_secs_f64() - paused).max(0.0);
             outcome.state = match &rr {
                 Ok(res) => {
                     outcome.file = Some(res.path.clone());
@@ -1264,6 +1307,9 @@ impl Session {
 
     fn install_output_plan(&mut self, ids: &[u64], planned: Vec<Vec<OutputOutcome>>) {
         // Both lists are in queue order. Refused items have already left Queued.
+        if let Some(job) = &self.render_job {
+            job.shared.plan_outputs(ids, &planned);
+        }
         self.edit_without_undo(|p| {
             let mut plans = ids.iter().zip(planned).peekable();
             for item in &mut p.render_queue {
@@ -1339,6 +1385,7 @@ impl Session {
         let updates = std::mem::take(&mut *lock(&job.shared.updates));
         job.shared.update_reply(&updates);
         job.shared.record_outcomes(&updates);
+        let outputs = job.shared.record_outputs(&updates);
         let changed = !updates.is_empty();
         let mut post: Vec<(u64, String)> = vec![];
         if changed {
@@ -1356,20 +1403,10 @@ impl Session {
                                 i.last_timing = None;
                             }
                         }
-                        ItemUpdate::Output { id, index, outcome } => {
-                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id)
-                                && let Some(slot) = i.last_outputs.get_mut(*index)
-                            {
-                                *slot = outcome.clone();
-                            }
-                        }
+                        // Written from the run's own lists below.
+                        ItemUpdate::Output { .. } => {}
                         ItemUpdate::Finished { id, status, seconds, output, timing } => {
                             if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                                if let Some(state) = interrupted(status)
-                                    && let Some(active) = i.last_outputs.iter_mut().find(|o| matches!(o.state, OutputState::Rendering | OutputState::Paused))
-                                {
-                                    active.state = state;
-                                }
                                 i.status = status.clone();
                                 // A rendered item is done: untick Render so the next Render does not take it again.
                                 if matches!(status, RenderStatus::Done) {
@@ -1387,6 +1424,13 @@ impl Session {
                                 }
                             }
                         }
+                    }
+                }
+                // The project's copy may have been replaced by undo or redo meanwhile: write
+                // each touched item's whole list rather than patching a slot.
+                for (id, list) in outputs {
+                    if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
+                        i.last_outputs = list;
                     }
                 }
             });

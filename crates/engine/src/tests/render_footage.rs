@@ -748,6 +748,9 @@ fn preflight_checks_actual_segments_and_missing_sources_without_dispatching() {
     let strict = f.s.execute("renderQueue.preflight", json!({})).unwrap();
     assert_eq!(strict["ready"], false);
     assert!(strict["problems"][0]["status"]["Failed"].as_str().unwrap().contains("missing.mov"));
+    // `null` is unset, as it is for `renderQueue.render` over MCP: the strict check.
+    let unset = f.s.execute("renderQueue.preflight", json!({"allowMissing":null})).unwrap();
+    assert_eq!(unset, strict);
     let allowed = f.s.execute("renderQueue.preflight", json!({"allowMissing":true})).unwrap();
     assert_eq!(allowed["ready"], true);
     let last = allowed["outputs"].as_array().unwrap().last().unwrap();

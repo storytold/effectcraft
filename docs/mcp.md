@@ -216,7 +216,7 @@ continuous draw has an unknown scale and whose selected proxy has already failed
 to decode. Give it a separate output path to try the draw. Duplicate destinations
 among the remaining items still stop the queue before it writes any output.
 
-`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
+`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, for `renderQueue.preflight` too, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`
 reference. `allowMissing: true` (`--allow-missing` for `render`) renders
 the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender
