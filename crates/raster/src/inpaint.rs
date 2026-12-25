@@ -1083,6 +1083,12 @@ struct TraceContext<'a> {
     max: usize,
 }
 
+/// The most frames one trace follows a point from its own frame. Every hole pixel starts a
+/// forward and a backward trace, and one that finds no visible frame runs to the limit, so an
+/// unbounded reach made a fill quadratic in the length of the sequence. A visible frame farther
+/// than this (ten seconds at 24 fps, both ways) leaves the pixel to the synthesis stage instead.
+const MAX_TRACE_FRAMES: usize = 240;
+
 /// Starting frame, point, and direction for a flow trace.
 struct TraceStart {
     frame: usize,
@@ -1415,7 +1421,8 @@ pub fn fill_sequence_with(
         }
     };
     let known = |k: usize, x: i64, y: i64| !holes[k].get(y as usize * w + x as usize);
-    let trace_context = TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h, max: n };
+    let trace_context =
+        TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h, max: n.min(MAX_TRACE_FRAMES) };
     let ring_r = 2usize;
     let propagated_left: Vec<HoleMask> = (0..n)
         .into_par_iter()
@@ -1607,6 +1614,26 @@ fn opaque_fill(mut img: Image, hole: &[bool]) -> Image {
 mod tests {
     use super::*;
     use crate::hash_noise;
+
+    /// A trace gives up after `max` frames, so a long sequence with nothing visible costs a
+    /// bounded number of steps per pixel.
+    #[test]
+    fn a_trace_stops_at_its_frame_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = MAX_TRACE_FRAMES * 3;
+        let flow = Flow { width: 4, height: 4, block: 4, cols: 1, rows: 1, v: vec![[0.0; 2]] };
+        let flows = vec![flow; n];
+        let frames = Frames::Memory(vec![Image::new(4, 4); n]);
+        let asked = AtomicUsize::new(0);
+        let known = |_: usize, _: i64, _: i64| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let refs: Vec<Option<Image>> = vec![None; n];
+        let cx = TraceContext { fwd: &flows, bwd: &flows, known: &known, frames: &frames, ref_images: &refs, w: 4, h: 4, max: MAX_TRACE_FRAMES };
+        assert!(trace(&cx, TraceStart { frame: 0, x: 2.0, y: 2.0, step: 1 }).is_none());
+        assert!(asked.load(Ordering::Relaxed) <= MAX_TRACE_FRAMES * 4, "four support pixels per frame, at most the limit's worth of frames");
+    }
 
     /// A textured background (periodic stripes + blocky noise), shifted by `dx`.
     fn background(w: u32, h: u32, dx: f32) -> Image {
