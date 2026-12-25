@@ -146,26 +146,52 @@ impl Protected {
     pub(crate) fn of(s: &Session) -> Protected {
         s.output_guards.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut found = Protected::default();
-        for item in s.project.items.values() {
-            let name: Arc<str> = item.name.as_str().into();
-            if let ItemKind::Footage(f) = &item.kind {
-                found.add_footage(s, f, &Source::Footage(name.clone()));
-            }
-            if let Some(proxy) = &item.proxy {
-                found.add_footage(s, &proxy.footage, &Source::Proxy(name));
-            }
-        }
+        found.add_sources(s, &s.project);
         if let Some(path) = s.path.as_deref().filter(|p| !p.is_empty()) {
             found.add(PathBuf::from(path), Source::Project);
+            // Opened through a symbolic link, the project is the file the link points to. Each
+            // link on the way there is protected too: replacing one in the middle of a chain
+            // would send the next save somewhere else, and the project file would miss it.
+            let start = Path::new(path);
+            let mut via = Vec::new();
+            let followed = crate::config::follow_links_via(start, &mut via);
+            for link in via.into_iter().filter(|link| link != start) {
+                found.add(link, Source::Project);
+            }
+            match crate::doc_path::document_of(path) {
+                Ok(file) if file != path => found.add(PathBuf::from(file), Source::Project),
+                Ok(_) => {}
+                // a target that isn't Unicode has no document, but it is still the project's file
+                Err(_) => {
+                    if let Some(file) = followed.ok().filter(|file| file != start) {
+                        found.add(file, Source::Project);
+                    }
+                }
+            }
+            // A link pointed elsewhere since the project was opened or last saved leaves the file
+            // it led to then holding the saved project: that stays the project's file too.
+            if let Some((_, was)) = s.project_document.as_ref().filter(|(at, was)| at == path && was != path) {
+                found.add(PathBuf::from(was), Source::Project);
+            }
         }
         found
     }
 
-    fn add_footage(&mut self, s: &Session, f: &Footage, source: &Source) {
-        for stored in std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()) {
-            // The file the media layer opens for the path the project stores.
-            let path = s.stored_path(stored).unwrap_or_else(|_| PathBuf::from(stored));
-            self.add(path, source.clone());
+    fn add_sources(&mut self, s: &Session, project: &effectcraft_project::Project) {
+        let mut add_footage = |f: &Footage, source: Source| {
+            for stored in std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()) {
+                // The file the media layer opens for the path the project stores.
+                let path = s.stored_path(stored).unwrap_or_else(|_| PathBuf::from(stored));
+                self.add(path, source.clone());
+            }
+        };
+        for item in project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind {
+                add_footage(f, Source::Footage(item.name.as_str().into()));
+            }
+            if let Some(proxy) = &item.proxy {
+                add_footage(&proxy.footage, Source::Proxy(item.name.as_str().into()));
+            }
         }
     }
 
@@ -592,6 +618,7 @@ struct Clash<'a> {
 #[derive(Default)]
 struct Writes {
     all: Vec<Write>,
+    has_sequences: bool,
     path_bytes: usize,
     /// The first output to write a file, by name.
     files: HashMap<String, usize>,
@@ -721,6 +748,10 @@ impl Writes {
                 if let Some(at) = at {
                     return Some(Clash { earlier: self.all.get(at)?, files: 1, first: 0 });
                 }
+                // After the file and drive lookups only a sequence can still collide.
+                if !self.has_sequences {
+                    return None;
+                }
                 let resolving = self.resolving(key);
                 let key = self.place(key, resolving);
                 self.all.iter().enumerate().find_map(|(at, earlier)| {
@@ -785,6 +816,7 @@ impl Writes {
                 self.files.entry(key.clone()).or_insert(at);
             }
             Target::Frames { key, .. } => {
+                self.has_sequences = true;
                 #[cfg(not(windows))]
                 let _ = key;
                 #[cfg(windows)]
@@ -853,6 +885,17 @@ impl Session {
     /// The files the project reads.
     pub(crate) fn protected_files(&self) -> Protected {
         Protected::of(self)
+    }
+
+    /// Undo can remove an imported pre-render from the live project while the
+    /// project on disk still needs it. Keep both sets until the next save.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn timeline_sources(&self) -> Protected {
+        let mut files = self.protected_files();
+        if !Arc::ptr_eq(&self.project, &self.saved_project) {
+            files.add_sources(self, &self.saved_project);
+        }
+        files
     }
 
     /// What reads the file at `path`, if the project does.
@@ -952,13 +995,22 @@ impl Session {
         let skip: HashSet<u64> = refused.iter().map(|r| r.item).collect();
         let mut writes = Writes::default();
         let mut duplicates = Vec::new();
+        let mut positions = HashMap::new();
         for (m, path) in items.iter().flatten().filter(|(m, _)| !skip.contains(&m.id)) {
             let paths = self.write_paths(m, path)?;
             // Alternative destinations of one output cannot collide with themselves.
             for path in &paths {
                 let write = self.write_of(m, path);
                 if let Some(clash) = writes.clash(&write) {
-                    duplicates.push(self.duplicate_of(&write, &clash));
+                    // Most plans have few or no conflicts. For repeated reports,
+                    // index a bounded queue once, keeping position()'s first match.
+                    let queue = &self.project.render_queue;
+                    if duplicates.len() == 64 && (128..=65_536).contains(&queue.len()) && positions.try_reserve(queue.len()).is_ok() {
+                        for (i, item) in queue.iter().enumerate() {
+                            positions.entry(item.id).or_insert(i);
+                        }
+                    }
+                    duplicates.push(self.duplicate_of(&write, &clash, &positions));
                     break;
                 }
             }
@@ -1012,10 +1064,10 @@ impl Session {
     }
 
     /// The report of `later` writing over `clash`.
-    fn duplicate_of(&self, later: &Write, clash: &Clash) -> DuplicateOutput {
+    fn duplicate_of(&self, later: &Write, clash: &Clash, positions: &HashMap<u64, usize>) -> DuplicateOutput {
         // Where a queue item stands, and what it renders.
         let place = |id: u64| {
-            let index = self.project.render_queue.iter().position(|i| i.id == id);
+            let index = if positions.is_empty() { self.project.render_queue.iter().position(|i| i.id == id) } else { positions.get(&id).copied() };
             let comp = index.and_then(|k| self.project.render_queue.get(k)).and_then(|i| self.project.item(i.comp)).map(|i| i.name.clone());
             (index.map_or(0, |k| k + 1), comp.unwrap_or_default())
         };
@@ -1130,6 +1182,32 @@ mod tests {
         assert!(s.duplicate_outputs(&outputs, &refused).unwrap().is_empty());
     }
 
+    #[test]
+    fn dense_reports_use_current_first_positions_and_tolerate_absent_jobs() {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16})).unwrap();
+        s.execute("renderQueue.add", json!({"format": "h264", "output": "/shared.mp4"})).unwrap();
+        let queue = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+        let mut item = queue[0].clone();
+        queue.clear();
+        let mut outputs = Vec::new();
+        for id in 1..=256 {
+            item.id = id;
+            queue.push(item.clone());
+            outputs.push((item.clone(), "/shared.mp4".into()));
+        }
+        queue.remove(1);
+        queue.last_mut().unwrap().id = 1;
+        let reports = s.duplicate_outputs(&[outputs], &[]).unwrap();
+        assert_eq!(reports.len(), 255);
+        for report in reports {
+            assert_eq!((report.with_index, report.with_comp.as_str()), (1, "Main"));
+            let expected = s.project.render_queue.iter().position(|i| i.id == report.item);
+            assert_eq!(report.index, expected.map_or(0, |i| i + 1));
+            assert_eq!(report.comp.is_empty(), expected.is_none());
+        }
+    }
+
     /// An output of queue item `item` that is a file, known by its name alone.
     fn movie(item: u64, path: &str) -> Write {
         Write { item, path: path.into(), target: Target::file(Path::new(path)), skips: false }
@@ -1182,6 +1260,19 @@ mod tests {
         assert_eq!(clash(&job, &movie(9, "other/a.mp4")), None);
         assert_eq!(clash(&job, &frames(9, "out/a.mp4", 0, 5)), None, "a sequence is not a movie");
         assert!(Writes::default().is_empty() && !job.is_empty());
+    }
+
+    #[test]
+    fn files_check_sequences_from_the_first_pattern_but_prefer_exact_matches() {
+        let mut job = job_of([movie(1, "out/a.mp4"), movie(2, "out/a.mp4")]);
+        let file = movie(5, "out/a_00003.png");
+        assert_eq!(clash(&job, &file), None);
+        let mut sequence = frames(3, "out/a_[#####].png", 2, 4);
+        sequence.skips = true;
+        job.push(sequence).unwrap();
+        assert_eq!(clash(&job, &file), Some((3, 1, 3)));
+        job.push(movie(4, &file.path)).unwrap();
+        assert_eq!(clash(&job, &file), Some((4, 1, 0)));
     }
 
     #[test]

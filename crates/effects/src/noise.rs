@@ -111,17 +111,34 @@ impl GrainLook {
         self
     }
 
+    fn noise_at(&self, k: usize, size: f32, salt: u32, x: usize, y: usize) -> f32 {
+        let s = (size * if self.mono { 1.0 } else { self.channel_size[k].max(0.05) }).max(0.05);
+        value_noise(x as f32 / (s * self.aspect), y as f32 / s, self.frame, self.seed.wrapping_add(k as u32 * salt)) - 0.5
+    }
+
+    fn add_pixel(&self, px: &mut Px, at: impl Fn(usize) -> f32) {
+        let (c, a) = unpremul(*px);
+        if a <= 0.0 {
+            return;
+        }
+        let weight = self.weights(c);
+        let raw = if self.mono { [at(0); 3] } else { [at(0), at(1), at(2)] };
+        let g = self.color(raw);
+        let amp = self.intensity * 0.25;
+        let o = [0, 1, 2].map(|k| self.blend(c[k], g[k] * amp * self.channel_intensity[k] * weight[k]));
+        *px = premul(o, a);
+    }
+
     /// Zero-mean noise planes (one, or one per channel) of grain `size` pixels (times each
     /// channel's size), softened by Softness, stretched by Aspect Ratio.
     pub(crate) fn planes(&self, w: usize, h: usize, size: f32, scale: f64, salt: u32) -> Vec<Plane> {
         let nch = if self.mono { 1 } else { 3 };
         let mut planes: Vec<Plane> = (0..nch)
             .map(|k| {
-                let s = (size * if self.mono { 1.0 } else { self.channel_size[k].max(0.05) }).max(0.05);
                 let mut pl = Plane::new(w, h);
                 pl.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
                     for (x, v) in row.iter_mut().enumerate() {
-                        *v = value_noise(x as f32 / (s * self.aspect), y as f32 / s, self.frame, self.seed.wrapping_add(k as u32 * salt)) - 0.5;
+                        *v = self.noise_at(k, size, salt, x, y);
                     }
                 });
                 pl
@@ -142,6 +159,17 @@ impl GrainLook {
         let s = 1.0 - smoothstep(0.0, self.midpoint, l);
         let hi = smoothstep(self.midpoint, 1.0, l);
         self.channel_balance.map(|cb| (self.tones[0] * cb[0]) * s + (self.tones[1] * cb[1]) * (1.0 - s - hi) + (self.tones[2] * cb[2]) * hi)
+    }
+
+    /// The blending matte depends on the original pixels and the look, never on
+    /// the synthesized grain. Compute the mask before overwriting the input.
+    pub(crate) fn blending_matte(&self, ctx: &EffectCtx, b: &mut Buf) {
+        let back = crate::grain_shared::original_weight(ctx, b, &b.img);
+        b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
+            let keep = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
+            let v = self.weights(unpremul(*px).0).map(|w| w.clamp(0.0, 1.0) * keep);
+            *px = [v[0], v[1], v[2], 1.0];
+        });
     }
 
     /// Per-channel grain from the raw plane values `g` (Saturation, Tint).
@@ -236,23 +264,40 @@ pub(crate) fn preview_params() -> Vec<crate::ParamSpec> {
 /// Preview viewing mode: the processed pixels inside the Preview Region, the original
 /// outside, and (Show Box) the region's outline.
 pub(crate) fn preview_compose(ctx: &EffectCtx, b: &mut Buf, orig: &Image) {
+    preview_region(ctx, b, Some(orig), |_, _, _| {});
+}
+
+// When processing in place, leave the exterior untouched. A full-frame effect
+// instead supplies the original to restore outside the box.
+fn preview_region(ctx: &EffectCtx, b: &mut Buf, orig: Option<&Image>, inside: impl Fn(&mut Px, usize, usize) + Sync) {
     let c = b.to_px(ctx.params.v2("previewRegion/center"));
     let (hw, hh) = (ctx.params.f("previewRegion/width") * b.scale * 0.5, ctx.params.f("previewRegion/height") * b.scale * 0.5);
     let (x0, x1, y0, y1) = (c.0 - hw, c.0 + hw, c.1 - hh, c.1 + hh);
     let show = ctx.params.b("previewRegion/showBox");
     let col = ctx.params.color("previewRegion/boxColor");
     let w = b.img.width as usize;
-    b.img.data.par_iter_mut().zip(orig.data.par_iter()).enumerate().for_each(|(i, (px, o))| {
-        let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
-        let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
-        if !inside {
-            *px = *o;
-        }
-        if show {
-            let near = |v: f64, e: f64| (v - e).abs() < 0.75;
-            let on = ((near(x, x0) || near(x, x1)) && y >= y0 - 0.75 && y < y1 + 0.75) || ((near(y, y0) || near(y, y1)) && x >= x0 - 0.75 && x < x1 + 0.75);
-            if on {
-                *px = [col[0], col[1], col[2], 1.0];
+    // Include the outline on both sides of each edge. The pixel-centre
+    // comparisons below still decide exact membership for fractional bounds.
+    let span = |a: f64, b: f64, n: usize| {
+        if orig.is_some() { 0..n } else { ((a.min(b) - 2.0) as usize).min(n)..((a.max(b) + 2.0) as usize).min(n) }
+    };
+    let xs = span(x0, x1, w);
+    let ys = span(y0, y1, b.img.height as usize);
+    b.img.data.par_chunks_mut(w.max(1)).enumerate().skip(ys.start).take(ys.len()).for_each(|(iy, row)| {
+        let y = iy as f64 + 0.5;
+        for (ix, px) in row.iter_mut().enumerate().skip(xs.start).take(xs.len()) {
+            let x = ix as f64 + 0.5;
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                inside(px, ix, iy);
+            } else if let Some(original) = orig.and_then(|img| img.data.get(iy * w + ix)) {
+                *px = *original;
+            }
+            if show {
+                let near = |v: f64, e: f64| (v - e).abs() < 0.75;
+                let on = ((near(x, x0) || near(x, x1)) && y >= y0 - 0.75 && y < y1 + 0.75) || ((near(y, y0) || near(y, y1)) && x >= x0 - 0.75 && x < x1 + 0.75);
+                if on {
+                    *px = [col[0], col[1], col[2], 1.0];
+                }
             }
         }
     });
@@ -333,37 +378,28 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let look = GrainLook::from_params(ctx);
     // Viewing Mode (Final Output for projects saved before it existed).
     let view = ctx.params.get("viewingMode").map(|v| v.as_enum()).unwrap_or(2);
-    if look.intensity <= 0.0 && view != 1 {
+    if view == 1 {
+        look.blending_matte(ctx, &mut b);
+        return b;
+    }
+    if look.intensity <= 0.0 {
+        return b;
+    }
+    let size = look.size * b.scale as f32;
+    // Softened grain needs neighbours outside the box. Blending may need
+    // the original image and a fitted layer mask.
+    if view == 0 && look.softness == 0.0 && ctx.params.f("blendWithOriginal/amount") == 0.0 {
+        preview_region(ctx, &mut b, None, |px, x, y| look.add_pixel(px, |k| look.noise_at(k, size, 101, x, y)));
         return b;
     }
     let orig = b.img.clone();
     let (w, h) = (b.img.width as usize, b.img.height as usize);
-    let planes = look.planes(w, h, look.size * b.scale as f32, b.scale, 101);
-    let amp = look.intensity * 0.25;
-    // Blend with Original: how much of the original each pixel takes back.
+    let planes = look.planes(w, h, size, b.scale, 101);
     let back = crate::grain_shared::original_weight(ctx, &b, &orig);
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let (c, a) = unpremul(*px);
-        let weight = look.weights(c);
-        if view == 1 {
-            // Blending Matte: where (and how strongly, per channel) the grain applies.
-            let keep = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
-            let v = weight.map(|w| w.clamp(0.0, 1.0) * keep);
-            *px = [v[0], v[1], v[2], 1.0];
-            return;
-        }
-        if a <= 0.0 {
-            return;
-        }
-        let at = |k: usize| planes.get(k).and_then(|pl| pl.data.get(i)).copied().unwrap_or(0.0);
-        let raw = if look.mono { [at(0); 3] } else { [at(0), at(1), at(2)] };
-        let g = look.color(raw);
-        let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp * look.channel_intensity[k] * weight[k]));
-        *px = premul(o, a);
+        look.add_pixel(px, |k| planes.get(k).and_then(|pl| pl.data.get(i)).copied().unwrap_or(0.0));
     });
-    if view != 1 {
-        crate::grain_shared::blend_back(&mut b, &orig, back.as_ref());
-    }
+    crate::grain_shared::blend_back(&mut b, &orig, back.as_ref());
     if view == 0 {
         preview_compose(ctx, &mut b, &orig);
     }
@@ -504,9 +540,14 @@ pub(crate) const REMOVE_GRAIN_VIEWS: [&str; 4] = ["Preview", "Noise Samples", "B
 
 /// The grain level (0.5..2) measured in the sample boxes of `img`.
 fn grain_level(img: &Image, boxes: &[(usize, usize, usize)]) -> f32 {
+    // The statistics helper falls back to measuring the entire image, but Remove
+    // Grain uses a neutral level when no clean sample was found.
+    if boxes.is_empty() {
+        return 1.0;
+    }
     let st = crate::noise2::grain_stats_boxes(img, boxes);
     let s = (st.std[0] + st.std[1] + st.std[2]) / 3.0;
-    if boxes.is_empty() { 1.0 } else { (s / 0.02).clamp(0.5, 2.0) }
+    (s / 0.02).clamp(0.5, 2.0)
 }
 
 /// Remove Grain's measured grain level for buffer `b` without Temporal Filtering (the GPU
@@ -565,15 +606,6 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let view = pr.get("viewingMode").map(|v| v.as_enum()).unwrap_or(3);
     // Sampling ▸ Source Frame: the frame the grain is measured in (`None`: this one).
     let sample = crate::grain_shared::own_sample_frame(ctx, &b);
-    let boxes = sampling_boxes(ctx, sample.as_ref().unwrap_or(&b.img), b.scale, b.offset);
-    if view == 1 {
-        let c = pr.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
-        if let Some(img) = sample {
-            b.img = img;
-        }
-        draw_boxes(&mut b.img, &boxes, c);
-        return b;
-    }
     if view == 2 {
         // Blending Matte: where the noise reduction applies (white), less where Blend with
         // Original brings the original back.
@@ -582,6 +614,15 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let v = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
             *p = [v, v, v, 1.0];
         });
+        return b;
+    }
+    let boxes = sampling_boxes(ctx, sample.as_ref().unwrap_or(&b.img), b.scale, b.offset);
+    if view == 1 {
+        let c = pr.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
+        if let Some(img) = sample {
+            b.img = img;
+        }
+        draw_boxes(&mut b.img, &boxes, c);
         return b;
     }
     let temporal = pr.b("temporalFiltering/enabled");
@@ -1053,11 +1094,45 @@ mod tests {
     }
 
     #[test]
+    fn add_grain_matte_applies_original_weight_even_at_zero_intensity() {
+        let vals = [
+            ("viewingMode", Value::Enum(1)),
+            ("tweaking/intensity", num(0.0)),
+            ("preset", Value::Enum(3)),
+            ("application/shadows", num(0.25)),
+            ("application/highlights", num(2.0)),
+            ("blendWithOriginal/amount", num(50.0)),
+        ];
+        let mut img = Image::new(2, 1);
+        img.set(1, 0, [1.0; 4]);
+        let out = run("ec.noise.addgrain", &vals, img, 0.0).img;
+        assert_eq!(out.get(0, 0), [0.125, 0.125, 0.125, 1.0]);
+        assert_eq!(out.get(1, 0), [0.5, 0.5, 0.5, 1.0]);
+    }
+
+    #[test]
     fn add_grain_keeps_flat_mean() {
         let out = run("ec.noise.addgrain", &[("tweaking/intensity", num(2.0)), ("application/blendingMode", Value::Enum(2))], gray(64, 64, 0.5), 0.0);
         let mean: f32 = out.img.data.iter().map(|p| p[0]).sum::<f32>() / out.img.data.len() as f32;
         assert!((mean - 0.5).abs() < 0.05, "{mean}");
         assert!(out.img.data.iter().any(|p| (p[0] - 0.5).abs() > 0.01));
+    }
+
+    #[test]
+    fn remove_grain_uses_neutral_level_only_without_clean_samples() {
+        let spec = crate::find("ec.noise.removegrain").unwrap();
+        for process in [0, 1] {
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            params.values.insert("sampling/samplingProcess".into(), Value::Enum(process));
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [32.0; 2], seed: 0, adjustment: false, env: Default::default() };
+            let level = |img| remove_grain_level(&ctx, &Buf { img, offset: [0.0; 2], scale: 1.0 });
+            let mut sparse = Image::new(32, 32);
+            assert_eq!(level(sparse.clone()), 1.0);
+            sparse.set(16, 16, [1.0; 4]);
+            assert_eq!(level(sparse), 1.0);
+            assert_eq!(level(gray(2, 2, 0.5)), 1.0);
+            assert!(level(gray(32, 32, 0.5)) < 1.0);
+        }
     }
 
     #[test]
@@ -1121,6 +1196,42 @@ mod tests {
         );
         assert!(tinted.img.data.iter().all(|p| (p[1] - 0.4).abs() < 1e-6));
         assert!(tinted.img.data.iter().any(|p| (p[0] - 0.4).abs() > 1e-3));
+    }
+
+    #[test]
+    fn clipped_grain_preview_matches_composited_final_output() {
+        let spec = crate::find("ec.noise.addgrain").unwrap();
+        let mut img = Image::filled(37, 25, [1.2, 0.2, 0.4, 0.6]);
+        for px in img.data.iter_mut().step_by(7) {
+            *px = [0.0; 4];
+        }
+        let input = Buf { img, offset: [-1.25, 2.5], scale: 0.5 };
+        for (preset, blend, mono, show) in [(0, 0.0, false, true), (4, 0.0, true, false), (3, 0.0, false, false), (0, 50.0, false, true)] {
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            for (id, v) in [
+                ("viewingMode", Value::Enum(2)),
+                ("previewRegion/center", Value::Vec2([69.5, 18.0])),
+                ("previewRegion/width", num(26.0)),
+                ("previewRegion/height", num(19.0)),
+                ("previewRegion/showBox", Value::Bool(show)),
+                ("color/monochromatic", Value::Bool(mono)),
+                ("preset", Value::Enum(preset)),
+                ("blendWithOriginal/amount", num(blend)),
+            ] {
+                params.values.insert(id.into(), v);
+            }
+            let render = |params: &Params| {
+                let ctx = EffectCtx { params, time: 0.13, layer_size: [74.0, 50.0], seed: 7, adjustment: false, env: Default::default() };
+                let mut out = add_grain(&ctx, input.clone());
+                if params.e("viewingMode") == 2 {
+                    preview_compose(&ctx, &mut out, &input.img);
+                }
+                out.img
+            };
+            let expected = render(&params);
+            params.values.insert("viewingMode".into(), Value::Enum(0));
+            assert_eq!(render(&params), expected);
+        }
     }
 
     #[test]

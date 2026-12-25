@@ -6,7 +6,7 @@ mod fuzz;
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Keyframe, ShapePath, TextDoc, Value};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, Marker, MaskMode, Project, PropGroup, Solid};
+use effectcraft_project::{Comp, Expression, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Marker, MaskMode, Project, PropGroup, Solid};
 use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
@@ -61,7 +61,10 @@ fn fx() -> Fx {
     a.markers.push(Marker { time: secs(2.0), comment: "beat".into(), ..Default::default() });
     a.markers.push(Marker { time: secs(4.0), comment: "drop".into(), ..Default::default() });
 
-    let b = solid(&mut p, &comp, "B", [0.0, 0.0, 1.0], 40, 40);
+    let mut b = solid(&mut p, &comp, "B", [0.0, 0.0, 1.0], 40, 40);
+    b.switches.three_d = true;
+    b.props.prop_mut("transform/rotationX").unwrap().value = Value::Scalar(30.0);
+    b.props.prop_mut("transform/orientation").unwrap().value = Value::Vec3([1.0, 2.0, 3.0]);
 
     let mut title = build::layer(&mut p, &comp, "Title", LayerSource::Text, (200, 100), None);
     title.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(TextDoc { text: "Hello".into(), size: 40.0, ..Default::default() }));
@@ -237,6 +240,278 @@ fn a_prelude_function_survives_every_way_a_script_can_reach_its_binding() {
     let g = fx();
     assert_close!(g.num("clamp(50, 0, 100)", 0.0), 50.0);
     assert_close!(g.num("typeof clamp === 'function' ? 1 : 0", 0.0), 1.0);
+}
+
+/// An expression may use a prelude or built-in name for its own variable, as in After Effects, where
+/// each expression has its own globals: the lock that keeps one expression from rebinding `length`
+/// for the next (#2133) used to drop the expression's own `var length = 5` too, with no error (#5087).
+#[test]
+fn an_expression_can_name_its_own_variable_after_a_locked_global() {
+    let f = fx();
+    // The table in #5087.
+    assert_close!(f.num("var length=5; length*2", 0.0), 10.0);
+    assert_close!(f.num("var ease=2; ease*3", 0.0), 6.0);
+    assert_close!(f.num("var random=0.5; random", 0.0), 0.5);
+    assert_close!(f.num("var add=1; add+1", 0.0), 2.0);
+    assert_close!(f.num("var linear=function(){return 42;}; linear(0.5,0,1,0,10)", 0.0), 42.0);
+    assert_close!(f.num("var Math = 2;\nMath * 3", 0.0), 6.0);
+    // A `var` of a name that exists keeps its value, as in any JavaScript: before the assignment
+    // the name is still the built-in, and a bare `var length;` changes nothing.
+    assert_close!(f.num("var t = typeof length === 'function' ? 1 : 0;\nvar length = 1;\nt + length", 0.0), 2.0);
+    assert_close!(f.num("var length;\nlength([3, 4])", 0.0), 5.0);
+    // Assigned without `var`, by name, from a function, or step by step, it is the expression's too.
+    assert_close!(f.num("length = 5;\nlength * 2", 0.0), 10.0);
+    assert_close!(f.num("function f() { clamp = 3; }\nf();\nclamp", 0.0), 3.0);
+    assert_close!(f.num("noise = 1;\nnoise++;\n++noise;\nnoise += 2;\nnoise", 0.0), 5.0);
+    // Declared in a block, a `for` header or after a comma, also on the next line, it is still the
+    // expression's.
+    assert_close!(f.num("if (time >= 0) { var clamp = 4; }\nclamp", 0.0), 4.0);
+    assert_close!(f.num("for (var ease = 0; ease < 3; ease++) {}\nease", 0.0), 3.0);
+    assert_close!(f.num("var a = [1, 2], noise = 7;\nnoise + a[1]", 0.0), 9.0);
+    assert_close!(f.num("var a = 1\n, length = 2;\nlength + a", 0.0), 3.0);
+    assert_close!(f.num("var [random, b] = [6, 1];\nrandom + b", 0.0), 7.0);
+    // A function's own `var` stays in the function: the expression still has the built-in.
+    assert_close!(f.num("function f() { var length = 2; return length; }\nlength([3, 4]) + f()", 0.0), 7.0);
+    assert_close!(f.num("var g = function () { var clamp = 1; return clamp; };\nclamp(50, 0, 10) + g()", 0.0), 11.0);
+    // And none of it reaches the next expression (#2133).
+    assert_close!(f.num("length([3, 4])", 0.0), 5.0);
+    let builtins = ["length", "ease", "random", "add", "linear", "clamp", "noise"].map(|n| format!("typeof {n} === 'function'")).join(" && ");
+    assert_close!(f.num(&format!("{builtins} && Math.round(1.6) === 2 ? 1 : 0"), 0.0), 1.0);
+    assert_close!(f.num("linear(0.5, 0, 1, 0, 10)", 0.0), 5.0);
+    // An expression that keeps such a name still has its errors on the user's lines.
+    assert_eq!(f.err("var length = 1;\nfoo.bar + length"), "Error at line 2: ReferenceError: foo is not defined");
+    assert!(f.err("var length = 1;\n5 +").starts_with("Error at line 2: SyntaxError"));
+}
+
+/// The rarer ways to write a name, and what a `with` scope must not change (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_however_it_writes_it() {
+    let f = fx();
+    // Written by a pattern, in parentheses, by a `for … of`/`in`, in a template's `${…}`, or named
+    // with an escape, it is the expression's as well.
+    assert_close!(f.num("[length] = [5];\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("({ ease, b: [random] } = { ease: 2, b: [3] });\nease + random", 0.0), 5.0);
+    assert_close!(f.num("(length) = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("for (length of [5]) {}\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("for (clamp in { a: 1 }) {}\nclamp === 'a' ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("var \\u006cength = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("var l\\u{65}ngth = 5;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    // A method defined under the name is still a method, and a private one is no write.
+    assert_close!(f.num("var o = { ease() { return this === o ? 1 : 0; } };\nvar ease = 2;\no.ease() + ease", 0.0), 3.0);
+    assert_close!(f.num("class C { #random() { return 4; } r() { return this.#random(); } }\nvar random = 1;\nnew C().r() + random", 0.0), 5.0);
+    // A `with` of the expression's own still supplies its functions' receiver.
+    assert_close!(f.num("var random = 1;\nvar o = { random: function () { return this === o ? 1 : 0; } };\nwith (o) { random() }", 0.0), 1.0);
+    // A comment in a template's substitution is left alone.
+    assert_close!(f.num("var random = 1;\n`${/* } */ 2}` * random", 0.0), 2.0);
+    assert_close!(f.num("`${/* } */ length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// }\nlength = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/}/.test('}') ? (length = 5) : 0}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'}'}${length = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${[...length] = [5]}`;\nlength[0] === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// done.\nlength = 5}`;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    // Like any `var`, the name cannot be deleted: the expression keeps its own after a `delete`.
+    assert_close!(f.num("var length;\ndelete length ? 0 : 1", 0.0), 1.0);
+    assert_close!(f.num("var length = 5;\ndelete length;\nlength = 6;\nlength === 6 ? 1 : 0", 0.0), 1.0);
+    // The next expression still has the built-ins.
+    assert_close!(f.num("length([3, 4]) + (typeof random === 'function' ? 1 : 0)", 0.0), 6.0);
+}
+
+/// A division after a member named like a keyword, and the unicode forms of a name that JavaScript
+/// accepts, used to hide a write from the scan, so the write was dropped (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_after_a_keyword_member_or_a_unicode_form() {
+    let f = fx();
+    // `o.default / 2` divides: the `/` is no regex running on to the end of the line.
+    assert_close!(f.num("var o={default:6}; var a=o.default/2; var length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var o={in:6}; var a=o?.in/2; length=5; a===3&&length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("class C { #default = 6; h() { return this.#default/2; } } var a=new C().h(); var ease=2; a+ease", 0.0), 5.0);
+    // A braced escape may have any number of digits (leading zeros), up to U+10FFFF.
+    assert_close!(f.num("var \\u{000006C}ength=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var l\\u{0000000065}ngth=5; length===5?1:0", 0.0), 1.0);
+    // U+FEFF is white space in JavaScript, not part of a name.
+    assert_close!(f.num("var \u{feff}length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("\u{feff}ease\u{feff}=\u{feff}2; ease*3", 0.0), 6.0);
+    // `of` is a name unless it follows a loop's target; a regex after that one still is a regex.
+    assert_close!(f.num("var of=6; of/2; length=5; length===5?1:0", 0.0), 1.0);
+    assert_close!(f.num("var a=0; for (var x of /b/.test('b') ? [1, 2] : []) a += x;\nvar length=5; a+length", 0.0), 8.0);
+    assert_close!(f.num("var let=6; var a=let/2; length=5; a===3&&length===5?1:0", 0.0), 1.0);
+}
+
+/// A `}` in a comment or a regex in a template's substitution ends neither the substitution nor
+/// the template, so the writes after them are found (review of #5087's fix).
+#[test]
+fn an_expression_keeps_a_built_in_name_after_a_comment_or_a_regex_in_a_template() {
+    let f = fx();
+    assert_close!(f.num("`${/* { */ 0}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${// {\n0}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/* } */ '`', length=5}`; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${/[/*]/.test('*') ? 'a' : 'b'}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'a/b'.replace(/\\//g, '-')}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    // A regex after a keyword that takes an operand, or an operator, hides its `/*` too.
+    assert_close!(f.num("`${typeof /[/*]/}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    assert_close!(f.num("`${typeof /[/*]/}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("`${'a' + /[/*]/.source}`; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// A regex statement after an `if (…)` in a template's `${…}`: its `/*` starts no comment, so the
+/// array sum after the template is still elementwise.
+#[test]
+fn array_maths_works_after_a_template_with_a_regex_after_a_control_header() {
+    let f = fx();
+    assert_close!(f.num("`${(()=>{if(1)/[/*]/;})()}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
+}
+
+/// A regex statement after a block: whatever it holds (`//`, a backtick, `}`), it is a regex, not a
+/// division, so the array sum after the template is still elementwise.
+#[test]
+fn array_maths_works_after_a_template_with_a_regex_after_a_block() {
+    let f = fx();
+    for re in ["/[//]/", "/[`]/", "/}/", "/\\//", "/[/*]/"] {
+        assert_close!(f.num(&format!("`${{(()=>{{if(1){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("`${{(()=>{{try{{}}catch(e){{}} {re}.test('a');}})()}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+    }
+    // Every reported way to put a regex where a value looks to have ended (#5276).
+    for code in [
+        "(()=>{ a: {} /[//]/.test(''); })()",
+        "[.../[//]/.source]",
+        "(()=>{ function f() {} /[/*]/; })()",
+        "(()=>{ class A {} /[/*]/; })()",
+        "(()=>{ if(1){} /[/*]/; })()",
+        "(()=>{ var o = {class: 'a'}; if (1) {} /[//]/.test(''); })()",
+        "(()=>{ class A { function = 1 } if (1) {} /[//]/.test(''); })()",
+        "(()=>{ class A { static class = 2 } if (1) {} /[//]/.test(''); })()",
+    ] {
+        assert_close!(f.num(&format!("`${{{code}}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        // Its own write of a locked name is found too.
+        assert_close!(f.num(&format!("`${{{code}}}`; '*/'; length = 5; length === 5 ? 1 : 0"), 0.0), 1.0);
+    }
+    assert_close!(f.num("`${(()=>{switch(1){case 1:{} /[//]/.test('');}})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    // `await` and `yield` in and out of their functions.
+    assert_close!(f.num("(async()=>{})(); var await = 10; await / (length = 5) / 2; length === 5 ? 1 : 0", 0.0), 1.0);
+    for g in ["function /*c*/ *g", "function* /*c*/ g", "function* \\u0067"] {
+        assert_close!(f.num(&format!("{g}(){{yield /a+b/.test('ab')}} g().next().value ? 1 : 0"), 0.0), 1.0);
+    }
+    assert_close!(f.num("var of, n = 0; for (of of /a+b/.exec('ab') || []) n++; n", 0.0), 1.0);
+    // An object or a function body is followed by a division.
+    assert_close!(f.num("`${({}).x / 2}${({a: 1}).a / 2}${(function(){}).length / 2}`;\nNumber(([1,2]+[3,4])[0])", 0.0), 4.0);
+    // Each division gives its value (JavaScript's: 1 / 2 = 0.5, a function of two parameters / 2 = 1).
+    assert_close!(f.num("Number(`${({a: 1}).a / 2}${((a, b) => 0).length / 2}`)", 0.0), 0.51);
+}
+
+/// A write in a template, after a regex that `yield` or `await` takes for its operand, is the
+/// expression's own: the regex's `}` ends no substitution.
+#[test]
+fn a_write_after_a_regex_in_a_generator_or_an_async_function_is_the_expressions_own() {
+    let f = fx();
+    assert_close!(f.num("function* g(){ `${yield /}/ ? (length = 5) : 0}`; }\nvar it = g(); it.next(); it.next(true);\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("async function f(){ `${false ? await /}/ : (length = 5)}`; }\nf();\nlength === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// An object's key named `class` or `function` declares nothing: a regex after the next block is
+/// still a regex, and the array sum after the template is elementwise.
+#[test]
+fn array_maths_works_after_a_template_after_an_object_key_named_class_or_function() {
+    let f = fx();
+    for key in ["class", "function"] {
+        assert_close!(
+            f.num(&format!("`${{(() => {{ var o = {{{key}: 'a'}}; if (1) {{}} /[//]/.test('/'); }})()}}`; '*/'; Number(([1,2]+[3,4])[0])"), 0.0),
+            4.0
+        );
+    }
+}
+
+/// A name written with an escape is no keyword, so a `/` after it in a template divides.
+#[test]
+fn array_maths_works_after_a_template_with_an_escaped_name() {
+    let f = fx();
+    for name in ["o.\\u{61}typeof", "o.\\u0061typeof"] {
+        assert_close!(f.num(&format!("var o = {{atypeof: 6}};\n`${{{name} / 2}}`;\nNumber(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var o = {{atypeof: 6}};\nNumber(`${{{name} / 2}}`) + (length = 5, length === 5 ? 1 : 0)"), 0.0), 4.0);
+    }
+    assert_close!(f.num("var of = 6\nof/2; length = 5; length === 5 ? 1 : 0", 0.0), 1.0);
+}
+
+/// `await` and `yield` are names outside an `async` function and a generator: the `/` after one
+/// divides, and does not run on to the end of the line, hiding the end of the template.
+#[test]
+fn array_maths_works_after_a_template_with_await_or_yield_as_a_name() {
+    let f = fx();
+    for w in ["await", "yield"] {
+        assert_close!(f.num(&format!("var {w}=6; `${{{w} / 2}}`; Number(([1,2]+[3,4])[0])"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var {w}=6; {w} / 2;\n([1,2]+[3,4])[0]"), 0.0), 4.0);
+        assert_close!(f.num(&format!("var {w}=6; `${{{w} / 2}}`; length = 5; length === 5 ? 1 : 0"), 0.0), 1.0);
+    }
+}
+
+/// A loop whose target is a member named like a keyword is followed by a regex, not a division.
+#[test]
+fn a_regex_after_a_keyword_named_loop_target_is_a_regex() {
+    let f = fx();
+    assert_close!(f.num("var o = { default: 0 }, n = 0;\nfor (o.default of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
+    assert_close!(f.num("var o = { in: 0 }, n = 0;\nfor (o.in of /a+b/.test('ab') ? [1] : []) n++;\nn", 0.0), 1.0);
+}
+
+/// A regex or a division right where a statement, an arrow function or a class's name starts or
+/// ends keeps its meaning.
+#[test]
+fn a_slash_after_the_end_of_a_statement_or_a_function_keeps_its_meaning() {
+    let f = fx();
+    assert_close!(f.num("var n = 0;\nfor (var let of /a+b/.exec('ab') || []) n++;\nn", 0.0), 1.0);
+    assert_close!(f.num("`${(()=>{return\n{} /[//]/;})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_close!(f.num("`${(()=>{a: while(true){break a\n/[//]/;}})()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_close!(f.num("`${(function*(){ ({1.0(yield=10,a=yield / ({x:1}).x) {}}); })()}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    let parameters = "function* g() {\n    function f(yield=10, a=yield / (length=5) / 2) {}\n    f();\n}\ng().next();\nlength === 5 ? 1 : 0";
+    assert_close!(f.num(parameters, 0.0), 1.0);
+    assert_close!(f.num("var await = 10;\nfalse ? async x => x : await / (length = 5) / 2;\nlength === 5 ? 1 : 0", 0.0), 1.0);
+    assert_close!(f.num("function* g() {\n    class C { [yield /a+b/.test('ab')]() {} }\n}\ng().next().value ? 1 : 0", 0.0), 1.0);
+}
+
+/// A comment between a member named like a keyword and its `.` leaves it a member: the `/` after
+/// it divides and does not hide the rest of the source from the scan.
+#[test]
+fn a_division_after_a_commented_keyword_member_in_a_template_is_a_division() {
+    let f = fx();
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("`${1..typeof / 2}`; Number(([1,2]+[3,4])[0])", 0.0), 4.0);
+    assert_eq!(f.text("`${1..typeof / 2}`", 0.0), "NaN");
+    assert_eq!(f.text("length = 5; `${1..typeof / 2}`", 0.0), "NaN");
+    assert_close!(f.num("`${1..typeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o.// c\ntypeof / 2}`; length = 5; length === 5 ? 8 / 2 : 0", 0.0), 4.0);
+    assert_close!(f.num("var o = { typeof: 6 };\n`${o./*c*/typeof / 2}`; ([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    // A `/*` in a string before the member is no comment.
+    let routes = "var routes = { '/*': { default: 6 } };\n";
+    assert_close!(f.num(&format!("{routes}`${{routes[\"/*\"]./*c*/default / 2}}`; length = 5; length === 5 ? 8 / 2 : 0"), 0.0), 4.0);
+    assert_close!(f.num(&format!("{routes}`${{routes[\"/*\"]./*c*/default / 2}}`; ([1, 2] + [3, 4])[0]"), 0.0), 4.0);
+}
+
+/// The text of a template inside a `${…}` is text: a `//` in a URL there must not end the outer
+/// template's token at the end of the source, which left the code after it without array maths.
+#[test]
+fn array_maths_works_after_a_template_that_nests_one_with_a_slash_in_its_text() {
+    let f = fx();
+    assert_close!(f.num("var s = `${`http://x`}`;\n([1, 2] + [3, 4])[0]", 0.0), 4.0);
+    assert_close!(f.num("var s = `${`a /* b`}`;\n([1, 2] * 2)[1]", 0.0), 4.0);
+    assert_close!(f.num("var s = `${`it's`}`;\nvar length = 5;\n([1, 2] + [3, 4])[1] + length", 0.0), 11.0);
+}
+
+/// What the `with` scope of an expression that writes a locked name must leave as it was.
+#[test]
+fn an_expression_with_its_own_built_in_name_keeps_its_other_bindings() {
+    let f = fx();
+    // A function declared under a built-in's name, and a `const` of one, are the expression's.
+    assert_close!(f.num("var ease=2; function linear(){return 43;} linear()+ease", 0.0), 45.0);
+    assert_close!(f.num("var ease=2; const length=5; length+ease", 0.0), 7.0);
+    // Each run of the same (cached) script starts from the built-in, not from the last run's value.
+    for text in [
+        "var n = typeof length === 'function' ? 1 : length + 1;\nvar length = n;\nlength",
+        "ease = typeof ease === 'function' ? 1 : ease + 1;\nease",
+        "`${random = typeof random === 'function' ? 1 : random + 1}`;\nrandom",
+    ] {
+        for _ in 0..3 {
+            assert_close!(f.num(text, 0.0), 1.0);
+        }
+    }
 }
 
 /// Which mode a write is silent in decides what the user sees, and the answer is that an expression
@@ -564,7 +839,33 @@ fn linear_five_args_maps_and_clamps() {
     assert_close!(f.num("linear(time, 0, 2, 0, 100)", 1.0), 50.0);
     assert_close!(f.num("linear(time, 0, 2, 0, 100)", 5.0), 100.0);
     assert_close!(f.num("linear(time, 1, 2, 0, 100)", 0.0), 0.0);
-    assert_close!(f.num("linear(time, 2, 0, 0, 100)", 0.5), 75.0);
+    // Reversed times are the same range (After Effects, #5088): 0.5 is a quarter of 0..2.
+    assert_close!(f.num("linear(time, 2, 0, 0, 100)", 0.5), 25.0);
+}
+
+/// #5088: the interpolation functions order `tMin` and `tMax` before they blend, and equal times
+/// give `value1`, as in After Effects (the issue's values, checked there).
+#[test]
+fn interpolation_orders_reversed_times_and_equal_times_give_value1() {
+    let f = fx();
+    for (e, want) in [
+        ("linear(0.25, 1, 0, 10, 20)", 12.5),
+        ("linear(0.75, 1, 0, 10, 20)", 17.5),
+        ("linear(2, 1, 0, 10, 20)", 20.0),
+        ("linear(-1, 1, 0, 10, 20)", 10.0),
+        ("ease(0.25, 1, 0, 10, 20)", 11.5625),
+        ("easeIn(0.25, 1, 0, 10, 20)", 11.09375),
+        ("easeOut(0.25, 1, 0, 10, 20)", 12.96875),
+        ("linear(0, 0, 0, 10, 20)", 10.0),
+        ("linear(1, 0, 0, 10, 20)", 10.0),
+        ("linear(-1, 0, 0, 10, 20)", 10.0),
+    ] {
+        assert_close!(f.num(e, 0.0), want);
+    }
+    assert_eq!(f.pos("linear(0.25, 1, 0, [0, 0], [100, 40])", 0.0), [25.0, 10.0, 0.0]);
+    // Times given as strings are ordered as numbers, not as text ('2' sorts after '10').
+    assert_close!(f.num("linear(4, '2', '10', 0, 100)", 0.0), 25.0);
+    assert_close!(f.num("linear(4, '10', '2', 0, 100)", 0.0), 25.0);
 }
 
 #[test]
@@ -603,10 +904,10 @@ fn cubic_bezier_curves() {
     assert!(early < 25.0 && late > 75.0, "ease-in-out: {early}, {late}");
     // Control points on the diagonal are linear.
     assert_close!(f.num("bezier(0.3, 0, 1, 0, 100, [0, 0, 1, 1])", 0.0), 30.0);
-    // t is clamped to tMin..tMax; tMin == tMax behaves like the other helpers.
+    // t is clamped to tMin..tMax; tMin == tMax behaves like the other helpers (value1, #5088).
     assert_close!(f.num("bezier(-1, 0, 1, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 0.0);
     assert_close!(f.num("bezier(2, 0, 1, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 100.0);
-    assert_close!(f.num("bezier(5, 2, 2, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 100.0);
+    assert_close!(f.num("bezier(5, 2, 2, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 0.0);
 }
 
 #[test]
@@ -1097,6 +1398,201 @@ fn seed_random_timeless() {
     assert_ne!(a, f.num("seedRandom(6, true); random(100)", 0.1));
 }
 
+/// A 3D layer's rotation, Orientation and Material Options by their After Effects attribute names, with
+/// or without `thisLayer.`. All are properties; Accepts Lights is 1 or 0 and the shadow options are
+/// 0 Off, 1 On, 2 Only.
+#[test]
+fn layer_3d_attributes() {
+    let mut f = fx();
+    let on_b = |code: &str| match f.ev(f.b, ROT, code, 0.0) {
+        Ok(v) => v.as_f64(),
+        Err(e) => panic!("{code}: {e}"),
+    };
+    assert_eq!(on_b("thisLayer.rotationX"), 30.0);
+    assert_eq!(on_b("thisLayer.rotationY"), 0.0);
+    assert_eq!(on_b("thisLayer.rotationZ"), 0.0);
+    assert_eq!(on_b("thisLayer.orientation[2]"), 3.0);
+    assert_eq!(on_b("thisLayer.ambient"), 100.0);
+    assert_eq!(on_b("thisLayer.diffuse"), 50.0);
+    assert_eq!(on_b("thisLayer.specular"), 50.0);
+    assert_eq!(on_b("thisLayer.shininess"), 5.0);
+    assert_eq!(on_b("thisLayer.specularIntensity"), 50.0);
+    assert_eq!(on_b("thisLayer.specularShininess"), 5.0);
+    assert_eq!(on_b("thisLayer.metal"), 100.0);
+    assert_eq!(on_b("thisLayer.lightTransmission"), 0.0);
+    assert_eq!(on_b("thisLayer.acceptsShadows"), 1.0);
+    assert_eq!(on_b("thisLayer.castsShadows"), 0.0);
+    assert_eq!(on_b("thisLayer.acceptsLights"), 1.0);
+    assert_eq!(on_b("thisLayer.materialOption.ambient.value"), 100.0);
+    assert_eq!(on_b("rotationX"), 30.0);
+    // They are properties: a keyed one can be sampled at another time.
+    f.layer_mut(f.b).props.prop_mut("materialOptions/ambient").unwrap().keys =
+        vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(80.0))];
+    f.layer_mut(f.b).props.prop_mut("transform/rotationX").unwrap().keys =
+        vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(100.0))];
+    let at = |code: &str, t: f64| f.ev(f.b, ROT, code, t).unwrap().as_f64();
+    assert_eq!(at("thisLayer.rotationX.valueAtTime(time - 0.25)", 0.75), 50.0);
+    assert_eq!(at("thisLayer.rotationX.valueAtTime(0.5)", 0.0), 50.0);
+    assert_eq!(at("thisLayer.rotationX", 0.5), 50.0);
+    assert_eq!(at("thisLayer.rotationX + 1", 0.5), 51.0);
+    assert_eq!(at("thisLayer.orientation.valueAtTime(0)[1]", 0.0), 2.0);
+    assert_eq!(at("thisLayer.ambient.valueAtTime(time - 0.25)", 0.75), 40.0);
+}
+
+/// Accepts Lights and the two shadow options are properties too: their values, current, sampled and
+/// keyed, are 1 or 0 for the checkbox and 0 Off, 1 On, 2 Only for the popups.
+#[test]
+fn layer_3d_option_attributes() {
+    let mut f = fx();
+    // Off then On for Accepts Lights, and Off then Only for the shadow popups, keyed at 0 s and 1 s. for Accepts Lights, and Off then Only for the shadow popups, keyed at 0 s and 1 s.
+    for (name, first, last, want) in [
+        ("acceptsLights", Value::Bool(false), Value::Bool(true), 1.0),
+        ("acceptsShadows", Value::Enum(0), Value::Enum(2), 2.0),
+        ("castsShadows", Value::Enum(0), Value::Enum(2), 2.0),
+    ] {
+        f.layer_mut(f.b).props.prop_mut(&format!("materialOptions/{name}")).unwrap().keys =
+            vec![Keyframe::new(secs(0.0), first), Keyframe::new(secs(1.0), last)];
+        let at = |code: String, t: f64| match f.ev(f.b, ROT, &code, t) {
+            Ok(v) => v.as_f64(),
+            Err(e) => panic!("{code}: {e}"),
+        };
+        assert_eq!(at(format!("thisLayer.{name}"), 1.0), want, "{name}");
+        assert_eq!(at(format!("{name}.value"), 1.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.valueAtTime(time - 1)"), 1.0), 0.0, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.valueAtTime(1)"), 0.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.numKeys"), 0.0), 2.0, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.key(2).value"), 0.0), want, "{name}");
+        assert_eq!(at(format!("thisLayer.{name}.nearestKey(0).value"), 1.0), 0.0, "{name}");
+    }
+    // On the shadow popup's own expression the attribute is still 0-based: Only reads as 2, and the
+    // popup takes a 1-based result, so `+ 1` keeps it at Only.
+    for name in ["acceptsShadows", "castsShadows"] {
+        for code in [format!("thisLayer.{name} + 1"), format!("thisLayer.{name}.valueAtTime(time) + 1")] {
+            assert_eq!(f.ev(f.b, &format!("materialOptions/{name}"), &code, 1.0).unwrap(), Value::Enum(2), "{code}");
+        }
+    }
+}
+
+/// The text names that follow the document: point or paragraph text, vertical text, auto leading,
+/// the margins and the line join.
+#[test]
+fn text_layout_attributes() {
+    let f = fx();
+    let n = |code: &str| f.num(&format!("thisComp.layer('Title').text.sourceText.{code}"), 0.0);
+    assert_eq!(n("isPointText ? 1 : 0"), 1.0, "no text box");
+    assert_eq!(n("isParagraphText ? 1 : 0"), 0.0);
+    assert_eq!(n("isHorizontalText ? 1 : 0"), 1.0);
+    assert_eq!(n("isVerticalText ? 1 : 0"), 0.0);
+    assert_eq!(n("style.isAutoLeading ? 1 : 0"), 1.0);
+    assert_eq!(n("style.leftMargin"), 0.0);
+    assert_eq!(n("style.rightMargin"), 0.0);
+    assert_eq!(n("style.lineJoin == 'miter' ? 1 : 0"), 1.0, "a new document's stroke join");
+    // A box, vertical type, a margin and a different join.
+    let mut f = fx();
+    let title = f.title;
+    let l = f.layer_mut(title);
+    let p = l.props.prop_mut("text/sourceText").unwrap();
+    let Value::Text(d) = &mut p.value else { panic!() };
+    d.box_size = Some([100.0, 50.0]);
+    d.vertical = true;
+    d.indent_left = 6.0;
+    d.indent_right = 9.0;
+    d.line_join = effectcraft_keyframe::LineJoin::Bevel;
+    let n = |code: &str| f.num(&format!("thisComp.layer('Title').text.sourceText.{code}"), 0.0);
+    assert_eq!(n("isParagraphText ? 1 : 0"), 1.0);
+    assert_eq!(n("isPointText ? 1 : 0"), 0.0);
+    assert_eq!(n("isVerticalText ? 1 : 0"), 1.0);
+    assert_eq!(n("isHorizontalText ? 1 : 0"), 0.0);
+    assert_eq!(n("style.leftMargin"), 6.0);
+    assert_eq!(n("style.rightMargin"), 9.0);
+    assert_eq!(n("style.lineJoin == 'bevel' ? 1 : 0"), 1.0);
+}
+
+/// The layout flags follow the document sampled at the current time when Source Text is keyframed:
+/// point text, then a vertical text box.
+#[test]
+fn text_layout_attributes_follow_keyframed_documents() {
+    let mut f = fx();
+    let title = f.title;
+    let l = f.layer_mut(title);
+    let p = l.props.prop_mut("text/sourceText").unwrap();
+    let Value::Text(base) = &p.value else { panic!() };
+    let point = (**base).clone();
+    let boxed = TextDoc { box_size: Some([100.0, 50.0]), vertical: true, ..point.clone() };
+    let mut first = Keyframe::new(secs(0.0), Value::Text(Box::new(point)));
+    first.out_interp = effectcraft_keyframe::Interp::Hold;
+    p.keys = vec![first, Keyframe::new(secs(1.0), Value::Text(Box::new(boxed)))];
+    let at = |code: &str, t: f64| f.num(&format!("thisComp.layer('Title').text.sourceText.{code}"), t);
+    for (t, boxed) in [(0.0, 0.0), (0.5, 0.0), (1.0, 1.0), (1.5, 1.0)] {
+        assert_eq!(at("isParagraphText ? 1 : 0", t), boxed, "paragraph at {t}");
+        assert_eq!(at("isPointText ? 1 : 0", t), 1.0 - boxed, "point at {t}");
+        assert_eq!(at("isVerticalText ? 1 : 0", t), boxed, "vertical at {t}");
+        assert_eq!(at("isHorizontalText ? 1 : 0", t), 1.0 - boxed, "horizontal at {t}");
+        // Both flags in one expression, as a caption rig reads them each frame.
+        let src = "var s = thisComp.layer('Title').text.sourceText; (s.isParagraphText ? 1 : 0) + (s.isVerticalText ? 10 : 0)";
+        assert_eq!(f.num(src, t), boxed * 11.0, "both at {t}");
+    }
+}
+
+/// Each `seedRandom` call restarts the sequence: the same seed gives the same numbers again, in
+/// one evaluation, as in After Effects.
+#[test]
+fn seed_random_restarts_the_sequence() {
+    let f = fx();
+    assert_eq!(f.num("seedRandom(7, true); var a = random(); seedRandom(7, true); var b = random(); a - b", 0.0), 0.0);
+    assert_eq!(f.num("seedRandom(7, true); random(); var a = random(); seedRandom(7, true); random(); var b = random(); a - b", 0.0), 0.0);
+    assert_eq!(f.num("seedRandom(7, true); var a = gaussRandom(); seedRandom(7, true); var b = gaussRandom(); a - b", 0.0), 0.0);
+    assert_ne!(f.num("seedRandom(7, true); var a = random(); seedRandom(8, true); var b = random(); a - b", 0.0), 0.0);
+    // Without a restart the draws still differ.
+    assert_ne!(f.num("seedRandom(7, true); random() - random()", 0.0), 0.0);
+}
+
+/// `thisComp.shutterAngle` / `shutterPhase` read the composition's motion blur settings (they were
+/// undefined, so the expression result was not a number).
+#[test]
+fn comp_shutter_attributes() {
+    let mut f = fx();
+    {
+        let c = f.p.comp_mut(f.cid).unwrap();
+        c.shutter_angle = 90.0;
+        c.shutter_phase = -45.0;
+    }
+    assert_eq!(f.num("thisComp.shutterAngle", 0.0), 90.0);
+    assert_eq!(f.num("thisComp.shutterPhase", 0.0), -45.0);
+}
+
+/// `mask("Mask 1").invert` and `maskPath.createPath()`.
+#[test]
+fn mask_invert_and_create_path() {
+    let mut f = fx();
+    // A second, inverted mask on layer A (kept out of the shared fixture, which other tests count).
+    let mut inverted = group_push(&mut f.p, |ids| build::mask(ids, "Mask 2", ShapePath::rect([0.0, 0.0], 5.0, 5.0), MaskMode::Subtract, [0, 255, 0]));
+    if let GroupKind::Mask { inverted: flag, .. } = &mut inverted.kind {
+        *flag = true;
+    }
+    let a = f.a;
+    let layer = f.p.comp_mut(f.cid).and_then(|c| c.layers.iter_mut().find(|l| l.id == a)).unwrap();
+    layer.props.sub_mut("masks").unwrap().children.push(inverted.into());
+    assert_eq!(f.num("thisLayer.mask('Mask 1').invert ? 1 : 0", 0.0), 0.0);
+    assert_eq!(f.num("thisLayer.mask('Mask 2').invert ? 1 : 0", 0.0), 1.0);
+    // Only masks answer `invert`: an effect's own parameter keeps its name.
+    assert!(f.ev(f.a, ROT, "thisLayer.effect(1).invert", 0.0).is_err());
+    let path = "thisLayer.mask('Mask 1').maskPath.createPath([[0,0],[10,0],[10,10]], [], [], false)";
+    assert_eq!(f.num(&format!("{path}.points().length"), 0.0), 3.0);
+    assert_eq!(f.num(&format!("{path}.isClosed() ? 1 : 0"), 0.0), 0.0);
+    // With no arguments it is the default closed 100 by 100 square, on the method and the global alike.
+    for call in ["thisLayer.mask('Mask 1').maskPath.createPath()", "createPath()"] {
+        assert_eq!(f.num(&format!("{call}.points().length"), 0.0), 4.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.isClosed() ? 1 : 0"), 0.0), 1.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[1][0]"), 0.0), 100.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[1][1]"), 0.0), 0.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[2][0]"), 0.0), 100.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[2][1]"), 0.0), 100.0, "{call}");
+    }
+    // Explicit points, even none, are kept.
+    assert_eq!(f.num("createPath([]).points().length", 0.0), 0.0);
+}
+
 #[test]
 fn gauss_random_distribution() {
     let f = fx();
@@ -1364,6 +1860,22 @@ fn syntax_error_reports_line() {
 }
 
 #[test]
+fn syntax_checks_follow_edits_and_reverts() {
+    let valid = "value + [1, 2]";
+    let deep = "(".repeat(crate::rewrite::MAX_NESTING + 1);
+    let invalid = "value + [1, 2";
+    let syntax_error = check_syntax(invalid).unwrap_err();
+    let nesting_error = check_syntax(&deep).unwrap_err();
+    for _ in 0..2 {
+        assert!(check_syntax(valid).is_ok());
+        assert_eq!(check_syntax(invalid), Err(syntax_error.clone()));
+        assert_eq!(check_syntax(&deep), Err(nesting_error.clone()));
+    }
+    let huge = " ".repeat(crate::rewrite::MAX_REWRITTEN_BYTES + 1);
+    assert!(check_syntax(&huge).unwrap_err().contains("rewrite limit"));
+}
+
+#[test]
 fn runtime_error_reports_line() {
     let f = fx();
     let e = f.err("var a = 1;\nfoo.bar + a");
@@ -1546,6 +2058,32 @@ fn sample_image_reads_rendered_pixels() {
     // The result has four values; outside the layer it's transparent.
     assert_close!(f.num("thisComp.layer(\"B\").sampleImage([20, 20]).length", 0.0), 4.0);
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
+}
+
+/// Looking for a cycle in a project that may be taken back leaves no sampled pixels behind, though
+/// they depend on more than the sampled layer (here on how many layers there are).
+#[test]
+fn a_cycle_check_keeps_its_samples_to_itself() {
+    use effectcraft_render::ExprHost;
+    let mut f = fx();
+    let mask = f.layer_mut(f.a).props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap();
+    mask.prop_mut("opacity").unwrap().expr = Some(Expression { text: "thisComp.numLayers * 20".into(), enabled: true });
+    f.set_expr(f.b, ROT, "thisComp.layer(\"A\").sampleImage([10, 10])[3]");
+    let checked = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.b).unwrap();
+        Expressions.cycles_through(&EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), layer, layer.props.prop(ROT).unwrap(), 0)
+    };
+    let alpha = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.b).unwrap();
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        Expressions.eval(&ctx, layer, layer.props.prop(ROT).unwrap(), &Value::Scalar(0.0)).unwrap().as_f64()
+    };
+    assert_eq!(checked(&f), Some(false));
+    let removed = f.p.comp_mut(f.cid).unwrap().layers.pop();
+    assert!(removed.is_some());
+    assert!((alpha(&f) - 0.6).abs() < 0.01, "three layers: {}", alpha(&f));
 }
 
 #[test]
@@ -2010,6 +2548,58 @@ fn time_to_frames_preserves_coercion_and_small_durations() {
     }
 }
 
+#[test]
+fn timecode_strings_round_like_time_to_frames() {
+    let f = fx();
+    // Same rule as timeToFrames: absolute times round toward negative infinity, durations away from zero.
+    for (expression, expected) in [
+        ("timeToTimecode(0.01, 24)", "0:00:00:00"),
+        ("timeToTimecode(0.01, 24, true)", "0:00:00:01"),
+        ("timeToTimecode(61.01, 30, true)", "0:01:01:01"),
+        ("timeToTimecode(-0.01, 24)", "-0:00:00:01"),
+        ("timeToTimecode(-0.01, 24, true)", "-0:00:00:01"),
+        ("timeToTimecode(-1e-10, 24)", "0:00:00:00"),
+        ("timeToCurrentFormat(0.01, 30, true)", "0:00:00:01"),
+        ("timeToCurrentFormat(1, 29.97, true)", "0:00:01:00"),
+        ("timeToTimecode(2, 29.97)", "0:00:01:29"),
+        ("timeToFeetAndFrames(0.01, 24, 16)", "0+00"),
+        ("timeToFeetAndFrames(0.01, 24, 16, true)", "0+01"),
+        ("timeToFeetAndFrames(-0.01, 24, 16)", "-0+01"),
+    ] {
+        assert_eq!(f.text(expression, 0.0), expected, "{expression}");
+    }
+}
+
+#[test]
+fn timecode_formatters_ignore_a_user_defined_time_to_frames() {
+    let f = fx();
+    // The runtime is reused, so each case puts the original back, even when the formatter throws.
+    for (call, expected) in [
+        ("timeToTimecode(0.01, 24, true)", "0:00:00:01"),
+        ("timeToTimecode(-0.01, 24)", "-0:00:00:01"),
+        ("timeToCurrentFormat(0.01, 30, true)", "0:00:00:01"),
+        ("timeToFeetAndFrames(0.01, 24, 16, true)", "0+01"),
+        ("timeToFeetAndFrames(-0.01, 24, 16)", "-0+01"),
+    ] {
+        let expression = format!(
+            "var saved = timeToFrames; timeToFrames = function () {{ return 7; }}; \
+             var out; try {{ out = {call}; }} finally {{ timeToFrames = saved; }} out"
+        );
+        assert_eq!(f.text(&expression, 0.0), expected, "{call}");
+    }
+    // The stand-in is gone again: timeToFrames is the built-in one.
+    assert_eq!(f.num("timeToFrames(0.05, 24, true)", 0.0), 2.0);
+}
+
+#[test]
+fn current_format_default_rate_is_the_exact_comp_rate() {
+    let mut f = fx();
+    f.p.comp_mut(f.cid).unwrap().frame_rate = FrameRate::FPS_29_97;
+    // One frame duration is one frame, not two (it would be with the rate rounded to 30).
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration, undefined, true)", 0.0), "0:00:00:01");
+    assert_eq!(f.text("timeToCurrentFormat(thisComp.frameDuration * 30, undefined, true)", 0.0), "0:00:01:00");
+}
+
 /// A layer is a property group too, as in After Effects: `thisLayer("transform")`, another
 /// layer's `("effects")("Slider Control")` or `(1)`, as the pick whip writes them with Compact
 /// English off (they failed: "not a callable function"). It is still a layer.
@@ -2038,13 +2628,13 @@ fn a_kept_layer_reads_the_project_again() {
     f.p.comp_mut(f.cid).unwrap().layers.swap(0, 1);
     assert_close!(f.num("thisComp.layer(\"Bee\").index * 10 + thisComp.layer(2).name.length", 0.0), 11.0);
     assert_close!(f.num("thisLayer.index", 0.0), 2.0);
-    let _ = f.ev(f.a, ROT, "thisLayer.mine = 5; 0", 0.0);
+    f.ev(f.a, ROT, "thisLayer.mine = 5; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.mine === undefined ? 1 : 0", 0.0), 1.0);
-    let _ = f.ev(f.a, ROT, "var L = thisLayer; L.__c = 'x'; L.__l = 99; L.__i = ['Z', 7]; L.__s = __S; 0", 0.0);
+    f.ev(f.a, ROT, "var L = thisLayer; L.__c = 'x'; L.__l = 99; L.__i = ['Z', 7]; L.__s = __S; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 21.0);
-    let _ = f.ev(f.a, ROT, "var L = thisLayer; delete L.__c; delete L.__l; delete L.__i; delete L.__s; 0", 0.0);
+    f.ev(f.a, ROT, "var L = thisLayer; delete L.__c; delete L.__l; delete L.__i; delete L.__s; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 21.0);
-    let _ = f.ev(f.a, ROT, "Object.freeze(thisLayer); 0", 0.0);
+    f.ev(f.a, ROT, "Object.freeze(thisLayer); 0", 0.0).unwrap();
     f.layer_mut(f.a).name = "Ay".into();
     f.p.comp_mut(f.cid).unwrap().layers.swap(0, 1);
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 12.0);
@@ -2068,7 +2658,7 @@ fn the_kept_layers_are_bounded() {
 #[test]
 fn the_kept_layers_dont_go_through_object_prototype() {
     let f = fx();
-    let _ = f.ev(f.a, ROT, "try { Object.prototype[thisComp.__c] = Object.freeze({}); } catch (e) {} 0", 0.0);
+    f.ev(f.a, ROT, "try { Object.prototype[thisComp.__c] = Object.freeze({}); } catch (e) {} 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer === thisComp.layer(thisLayer.index) ? 1 : 0", 0.0), 1.0);
 }
 
@@ -2097,13 +2687,17 @@ fn an_expression_cant_change_the_prelude_for_the_next() {
         "Object.defineProperty(globalThis, 'thisComp', { get: function () { return 0; } })",
     ];
     for a in attacks {
-        let _ = f.ev(f.a, ROT, &format!("try {{ {a} }} catch (e) {{}} 0"), 0.0);
+        f.ev(f.a, ROT, &format!("try {{ {a} }} catch (e) {{}} 0"), 0.0).unwrap();
         assert_eq!(f.ev(f.a, ROT, read, 0.5).unwrap(), before, "after `{a}`");
     }
 }
 
 mod ae_layer_order;
+mod ae_match_names;
+mod layer_param_call;
+mod line_endings;
 mod property_group;
+mod source_time;
 
 /// Layer A with an old-format CC Ball Action: Scatter Motion saved as `instabilityState`
 /// ("Instability State"), opened through the migration (#3197). Scatter Motion is 37 and keyed
@@ -2138,6 +2732,23 @@ fn old_parameter_names_still_resolve_in_expressions() {
     for name in ["Scatter Motion", "scatterMotion"] {
         assert_close!(f.num(&format!("effect('CC Ball Action')('{name}')"), 0.0), 10.0);
     }
+}
+
+/// Particle Emitter 3D's Rotation Speed keeps its label with the unit: expressions written with it
+/// (the pick whip writes display names) still resolve after a saved instance is brought up to date.
+#[test]
+fn emitter_3d_rotation_speed_keeps_its_label_in_expressions() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.sim.ccparticleworld").unwrap();
+    let mut g = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "Particle Emitter 3D", [20.0, 20.0]));
+    // As saved before the upgrade, then opened.
+    g.prop_mut("particle/rotation/speed").unwrap().name = "Rotation Speed (°/s)".into();
+    let mut next = f.p.next_id;
+    effectcraft_effects::migrate::upgrade_instance(spec, &mut g, &mut Ids(&mut next), [20.0, 20.0]);
+    f.p.next_id = next;
+    f.p.comp_mut(f.cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(g.into());
+    let speed = f.num("effect('Particle Emitter 3D')('Particle')('Rotation')('Rotation Speed (°/s)')", 0.0);
+    assert_close!(speed, f.num("effect('Particle Emitter 3D')('Particle')('Rotation')('speed')", 0.0));
 }
 
 #[test]

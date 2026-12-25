@@ -53,6 +53,35 @@ fn split_layers_go_above_or_below_the_original() {
 }
 
 #[test]
+fn split_layers_keep_the_active_track_matte() {
+    for split_matte in [false, true] {
+        let mut s = session();
+        let fill = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        let matte = solid(&mut s, "#ffffff");
+        s.execute("layer.setTrackMatte", json!({"layer": fill, "matte": matte, "kind": "alpha"})).unwrap();
+        let original = layer(&s, fill).track_matte.unwrap();
+        let comp = s.active_comp_id().unwrap();
+        let samples = |s: &Session, seconds| {
+            let img = s.render(comp, Tick::from_seconds_f64(seconds), RenderOpts::default());
+            [img.get(32, 24), img.get(4, 24)]
+        };
+        let uncut = samples(&s, 1.0);
+        assert!(uncut[0][3] > uncut[1][3]);
+
+        s.set_time(Tick::from_seconds_f64(1.0));
+        let layers = if split_matte { vec![fill, matte] } else { vec![fill] };
+        let split = s.execute("edit.splitLayer", json!({"layers": layers})).unwrap();
+        let new_fill = split[0].as_u64().unwrap();
+        let target = if split_matte { split[1].as_u64().unwrap() } else { matte };
+        assert_eq!(samples(&s, 0.9), uncut, "last frame before the cut");
+        assert_eq!(samples(&s, 1.0), uncut, "first frame after the cut, split_matte={split_matte}");
+        assert_eq!(layer(&s, fill).track_matte, Some(original));
+        let link = layer(&s, new_fill).track_matte.unwrap();
+        assert_eq!((link.layer, link.kind), (LayerId(target), original.kind));
+    }
+}
+
+#[test]
 fn new_masks_cycle_colours_only_when_asked() {
     let mut s = session();
     let a = solid(&mut s, "#ff0000");
@@ -913,4 +942,37 @@ fn replace_with_precomp_swaps_every_use_of_the_item_for_one_new_comp() {
     // Compositions and folders can't be precomposed this way.
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": other.0})).is_err());
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": 999_999})).is_err());
+}
+
+#[test]
+fn related_time_follows_the_first_discovered_path_through_a_diamond() {
+    let mut s = Session::default();
+    let [root, left, right, top] = ["Root", "Left", "Right", "Top"]
+        .map(|name| ItemId(s.execute("comp.new", json!({"name": name, "duration": 10, "frameRate": 10})).unwrap()["comp"].as_u64().unwrap()));
+    let id = solid(&mut s, "#000000");
+    let template = layer(&s, id);
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    for _ in 0..10 {
+        p.add_item("Unrelated", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Folder);
+    }
+    for (parent, child, start, stretch) in [
+        (root, ItemId(u64::MAX), 0., 100.),
+        (left, root, 1., 100.),
+        (right, root, 2., 100.),
+        (top, left, 1., 100.),
+        (top, right, 8., -100.),
+        (top, right, 3., 100.),
+        (top, top, 1., 100.),
+    ] {
+        let mut l = template.clone();
+        l.source = effectcraft_project::LayerSource::Comp { item: child };
+        l.start_time = Tick::from_seconds_f64(start);
+        l.stretch = stretch;
+        p.comp_mut(parent).unwrap().layers.push(l);
+    }
+    // The last parent pushed is visited first. Its first instance in Top wins.
+    s.state.times.clear();
+    s.set_time_of(root, Tick::from_seconds_f64(1.0));
+    let expected = [(root, 1.), (left, 2.), (right, 3.), (top, 5.)].map(|(id, t)| (id, Tick::from_seconds_f64(t)));
+    assert_eq!(s.state.times, expected.into_iter().collect());
 }

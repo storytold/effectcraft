@@ -4,7 +4,7 @@ use effectcraft_color::Label;
 use effectcraft_project::{FootageKind, ItemId, ItemKind, LayerSource, Project};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, str_p};
+use super::{CommandSpec, always, b_p, bad, inexact_decimal_hint, str_p, uint_p, whole_u64};
 use crate::sequence::{SequenceOptions, Source};
 use crate::{EngineError, Result, Session, cmd};
 
@@ -16,12 +16,13 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
     // Settings ▸ Project ▸ New Project Loads Template: open the template as an untitled project.
     let tpl = s.prefs.project.template_path.trim().to_string();
     if s.prefs.project.use_template && !tpl.is_empty() {
-        let bytes = s.services.read_file(&tpl).map_err(|e| EngineError::Other(format!("cannot read the new project template {tpl}: {e}")))?;
+        // the bytes and the document they came from, observed together (a link may change)
+        let (bytes, document, _) = read_document(s, &tpl, &format!("cannot read the new project template {tpl}"))?;
         let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("the new project template is not a project file".into()))?;
         let mut proj = Project::from_json(&text)?;
-        crate::doc_path::resolve_footage(&mut proj, Some(&tpl));
+        crate::doc_path::resolve_footage(&mut proj, Some(&document));
         s.replace_project(proj, None);
-        s.stored_paths.add(&s.project, Some(&tpl));
+        s.stored_paths.add(&s.project, Some(&document));
         s.update_sentinel();
         return Ok(json!({"template": tpl}));
     }
@@ -39,40 +40,51 @@ fn demo(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"comp": s.state.active_comp.map(|c| c.0)}))
 }
 
+/// The bytes of the project file at `path`, the document its relative footage is taken from
+/// ([`crate::doc_path::document_of`]) and the file's stamp, as one observation. If another process
+/// writes the project while we read, this retries instead of recording that later stamp as the
+/// identity of the bytes we loaded — otherwise the watcher would miss the external edit. The link
+/// at `path` is resolved once per attempt and the bytes and the stamp are those of the file it led
+/// to, read by that name: a link pointed elsewhere during the read (even to another file and back)
+/// can't give the bytes of one file and the footage folder of another. `cannot_read` starts the
+/// error when the file can't be read. File ▸ Open, the New Project template and Import Project all
+/// read this way.
+pub(crate) fn read_document(s: &Session, path: &str, cannot_read: &str) -> Result<(Vec<u8>, String, Option<(u64, u128)>)> {
+    let mut attempts = 0;
+    loop {
+        let document = crate::doc_path::document_of(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+        let before = s.services.stamp(&document);
+        let bytes = s.services.read_file(&document).map_err(|e| EngineError::Other(format!("{cannot_read}: {e}")))?;
+        let after = s.services.stamp(&document);
+        if before == after {
+            return Ok((bytes, document, after));
+        }
+        attempts += 1;
+        if attempts == 3 {
+            return Err(EngineError::Other(format!("{path} changed while opening; try again")));
+        }
+    }
+}
+
 pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.open", "missing `path`"))?;
-    // Read the bytes and their stamp as one observation. If another process writes the project
-    // while we read, retry instead of recording that later stamp as the identity of the bytes
-    // we loaded — otherwise the watcher would miss the external edit.
-    let (bytes, stamp) = {
-        let mut attempts = 0;
-        loop {
-            let before = s.services.stamp(path);
-            let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-            let after = s.services.stamp(path);
-            if before == after {
-                break (bytes, after);
-            }
-            attempts += 1;
-            if attempts == 3 {
-                return Err(EngineError::Other(format!("{path} changed while opening; try again")));
-            }
-        }
-    };
+    let (bytes, document, stamp) = read_document(s, path, &format!("cannot read {path}"))?;
     let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("not a text project file".into()))?;
     // XML copies (File ▸ Save a Copy As XML…) open like the JSON project.
     let text = if crate::xml_project::is_xml(&text) { crate::xml_project::from_xml(&text).map_err(EngineError::Other)? } else { text };
-    let (mut proj, repaired) =
+    let (mut proj, mut repaired) =
         Project::from_json_repaired(&text).map_err(|e| EngineError::Other(format!("{path} is not a project EffectCraft can open: {e}")))?;
     // Footage saved with a relative path (imported by the CLI or an agent as `clip.mp4`, or
     // written by hand) is found next to the project file, as After Effects looks for footage
     // relative to the project (#652).
-    let refused = crate::doc_path::resolve_footage(&mut proj, Some(path));
+    let refused = crate::doc_path::resolve_footage(&mut proj, Some(&document));
     s.replace_project(proj, Some(path.to_string()));
     // The stamp belongs to the bytes just read, not to whatever the file holds now.
     s.project_stamp = stamp;
-    s.stored_paths.add(&s.project, Some(path));
-    s.restore_view(&effectcraft_project::saved_view(&text));
+    // and the file they came from, for a Save after a link at `path` was pointed elsewhere
+    s.project_document = Some((path.to_string(), document.clone()));
+    s.stored_paths.add(&s.project, Some(&document));
+    repaired.extend(s.restore_view(&effectcraft_project::saved_view(&text)));
     s.recall_view_setup(path);
     s.note_project_path(path);
     // Values past the limits (a corrupt or hostile file) were brought within them (#788).
@@ -111,10 +123,39 @@ pub(crate) fn file_text(s: &Session, path: &str) -> Result<String> {
     if crate::xml_project::is_xml_path(path) { crate::xml_project::to_xml(&json).map_err(EngineError::Other) } else { Ok(json) }
 }
 
-fn save_to(s: &mut Session, path: &str) -> Result<Value> {
-    let json = file_text(s, path)?;
-    s.services.write_file(path, json.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+/// Write the project to `path`. `in_place` is Save, which writes the project back where it came
+/// from: when `path` is the one it was opened from or last saved to, and its links now lead to
+/// another file than then, the save is refused and nothing is written. Save As, Increment and
+/// Save write the path they were given wherever it leads. When a link is pointed elsewhere while
+/// the project is written, the save is an error that names the file it went to, and the project
+/// stays unsaved.
+fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
+    // A save through a symlink replaces the file it points to, so the link stays (#2873). Only
+    // project saves follow links: settings, auto-saves and caches are files EffectCraft makes.
+    let cannot = |e: &dyn std::fmt::Display| EngineError::Other(format!("cannot write {path}: {e}"));
+    let target = crate::config::follow_links(std::path::Path::new(path)).map_err(|e| cannot(&e))?;
+    let document = crate::doc_path::document_at(path, Some(target.clone())).map_err(|e| cannot(&e))?;
+    if in_place && let Some((_, was)) = s.project_document.as_ref().filter(|(at, was)| at == path && *was != document) {
+        return Err(cannot(&format!(
+            "it now leads to {document}, not to {was}, the file this project was opened from or last saved to; use Save As to write it there"
+        )));
+    }
+    let target = target.to_str().ok_or_else(|| cannot(&"the symbolic link points to a path that isn't valid Unicode"))?;
+    // The format follows the file written, not the link: a link named `.ecproj` to an XML project
+    // keeps that file XML.
+    let json = file_text(s, target)?;
+    s.services.write_project(target, json.as_bytes()).map_err(|e| cannot(&e))?;
+    // The link may have been pointed elsewhere since it was followed: the project is then in
+    // `document`, but `path` no longer opens it. That is no save the person can rely on, so the
+    // project stays unsaved (still marked changed, path and recorded file as they were) and they
+    // are told where it went.
+    if crate::doc_path::document_of(path).ok().as_deref() != Some(document.as_str()) {
+        return Err(EngineError::Other(format!(
+            "{path} was pointed at another file while it was being saved: the project is in {document}, which {path} no longer opens; use Save As to choose where to keep it"
+        )));
+    }
     s.path = Some(path.to_string());
+    s.project_document = Some((path.to_string(), document));
     // Only trust the stamp if the file still holds exactly what we wrote. If another process
     // wrote it between our write and this check, leave the stamp unset: the watcher must treat
     // that newer file as an external edit, not as our already-loaded save.
@@ -133,19 +174,25 @@ fn save_to(s: &mut Session, path: &str) -> Result<Value> {
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").map(str::to_string).or_else(|| s.path.clone()).ok_or_else(|| bad("file.save", "no path: use file.saveAs {path}"))?;
-    save_to(s, &path)
+    save_to(s, &path, true)
 }
 
 fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.saveAs", "missing `path`"))?;
-    save_to(s, path)
+    save_to(s, path, false)
 }
 
 fn increment_save(s: &mut Session, _: &Value) -> Result<Value> {
     let cur = s.path.clone().ok_or_else(|| bad("file.incrementAndSave", "save the project first"))?;
     // After Effects: `Intro.aep` → `Intro 2.aep` → `Intro 3.aep`.
-    let next = crate::autosave::increment_path(&cur, |p| s.file_ops().is_file(std::path::Path::new(p)));
-    save_to(s, &next)
+    // A name is taken by any entry there, not only a file: a link (even to nothing, or to
+    // something that isn't a regular file) is not a free name, since the save would follow it.
+    let taken = |p: &str| {
+        let p = std::path::Path::new(p);
+        s.file_ops().is_file(p) || std::fs::symlink_metadata(p).is_ok()
+    };
+    let next = crate::autosave::increment_path(&cur, taken);
+    save_to(s, &next, false)
 }
 
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
@@ -165,6 +212,11 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
 /// the file being read and how many are left (Window ▸ Progress, `jobs.list`), then adds them in
 /// one undo step, selects them and reports how many arrived ("Imported 3 items").
 fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    // A position that cannot be read is refused before anything is imported. `newComp` comes
+    // first and never reads it ([`finish_import`]).
+    if b_p(p, "addToComp").unwrap_or(false) && !b_p(p, "newComp").unwrap_or(false) {
+        super::layer::index_p(p, "file.import")?;
+    }
     let target = s.active_comp_id();
     let mut pending = prepare_import(s, p)?;
     if b_p(p, "background").unwrap_or(false) && !pending.sources.is_empty() {
@@ -257,8 +309,9 @@ pub(crate) fn add_to_comp(s: &mut Session, r: &Value, target: Option<ItemId>, p:
     let mut errors = vec![];
     for (k, item) in add.into_iter().enumerate() {
         let mut params = json!({"comp": cid.0, "item": item, "time": p.get("time"), "position": p.get("position")});
-        if let Some(i) = p.get("index").and_then(Value::as_u64) {
-            params["index"] = json!(i.saturating_add(k as u64));
+        // A value that is not a whole number goes on as written, for `layer.addItem` to refuse.
+        if let Some(v) = p.get("index").filter(|v| !v.is_null()) {
+            params["index"] = whole_u64(v).map_or_else(|| v.clone(), |i| json!(i.saturating_add(k as u64)));
         }
         if let Err(e) = s.execute("layer.addItem", params) {
             errors.push(e.to_string());
@@ -474,9 +527,9 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     // PDF / Illustrator: which page (1-based, as in the Import dialog).
     let page = match p.get("page") {
         None | Some(Value::Null) => 0,
-        Some(v) => match v.as_u64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && *x >= 1.0).map(|x| x as u64)) {
-            Some(n) if n >= 1 => (n - 1) as u32,
-            _ => return Err(bad("file.import", "page: a page number from 1")),
+        Some(v) => match whole_u64(v) {
+            Some(n) if n >= 1 => u32::try_from(n - 1).map_err(|_| bad("file.import", format!("page: too large: {n}")))?,
+            _ => return Err(bad("file.import", format!("page: a page number from 1{}", inexact_decimal_hint(v, false)))),
         },
     };
     let mut comps = vec![];
@@ -578,7 +631,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         report_missing_frames: s.prefs.import.report_missing_frames,
         still_alpha: s.prefs.unlabeled_alpha(false),
         movie_alpha: s.prefs.unlabeled_alpha(true),
-        sequence_rate: effectcraft_time::FrameRate::from_f64(fps),
+        sequence_rate: effectcraft_project::limits::decimal_rate(fps),
         page,
         psd_layer: p.get("layer").cloned(),
     };
@@ -755,7 +808,7 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
                 "32" | "32bpc" | "32 bpc" => effectcraft_project::BitDepth::Bpc32,
                 _ => return Err(bad("file.projectSettings", "bitDepth must be 8, 16 or 32")),
             };
-        } else if let Some(n) = p.get("bitDepth").and_then(Value::as_u64) {
+        } else if let Some(n) = uint_p(p, "bitDepth")? {
             proj.settings.bit_depth = match n {
                 16 => effectcraft_project::BitDepth::Bpc16,
                 32 => effectcraft_project::BitDepth::Bpc32,
@@ -917,7 +970,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["File", "Import"],
             Some("Cmd+I"),
-            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job})}",
+            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job})}",
             always,
             import_cmd
         ),

@@ -131,35 +131,50 @@ impl Measured {
     }
 }
 
-/// Fractional intervals kept by a trim, or `None` when nothing is trimmed.
-fn trim_intervals(start: f64, end: f64, offset_deg: f64) -> Option<Vec<(f64, f64)>> {
+/// Fractional range kept before applying the offset.
+pub enum TrimRange {
+    Full,
+    Empty,
+    Partial(f64, f64),
+}
+
+/// Classify percent endpoints before gathering or measuring the paths.
+pub fn trim_range(start: f64, end: f64) -> TrimRange {
     let (mut s, mut e) = (start / 100.0, end / 100.0);
     if s > e {
         std::mem::swap(&mut s, &mut e);
     }
     let (s, e) = (s.clamp(0.0, 1.0), e.clamp(0.0, 1.0));
     if e - s >= 1.0 - 1e-9 {
-        return None;
+        TrimRange::Full
+    } else if e - s <= 1e-9 {
+        TrimRange::Empty
+    } else {
+        TrimRange::Partial(s, e)
     }
-    if e - s <= 1e-9 {
-        return Some(vec![]);
-    }
+}
+
+fn trim_intervals(s: f64, e: f64, offset_deg: f64) -> Vec<(f64, f64)> {
     let off = (offset_deg / 360.0).rem_euclid(1.0);
     let (s, e) = (s + off, e + off);
-    Some(if e <= 1.0 {
+    if e <= 1.0 {
         vec![(s, e)]
     } else if s >= 1.0 {
         vec![(s - 1.0, e - 1.0)]
     } else {
         vec![(s, 1.0), (0.0, e - 1.0)]
-    })
+    }
 }
 
 /// Trim Paths, "Trim Multiple Shapes: Simultaneously": every path is trimmed by the same
 /// fractions of its own length at the same time. `start`/`end` in percent, `offset` in degrees.
 /// Paths trimmed away entirely come back empty (the list keeps its length).
 pub fn trim(paths: &[BezPath], start: f64, end: f64, offset_deg: f64) -> Vec<BezPath> {
-    let Some(iv) = trim_intervals(start, end, offset_deg) else { return paths.to_vec() };
+    let iv = match trim_range(start, end) {
+        TrimRange::Full => return paths.to_vec(),
+        TrimRange::Empty => return vec![BezPath::new(); paths.len()],
+        TrimRange::Partial(s, e) => trim_intervals(s, e, offset_deg),
+    };
     paths
         .iter()
         .map(|p| {
@@ -178,7 +193,11 @@ pub fn trim(paths: &[BezPath], start: f64, end: f64, offset_deg: f64) -> Vec<Bez
 /// Trim Paths, "Trim Multiple Shapes: Individually": the paths are laid end to end in stacking
 /// order and trimmed as one continuous length, so they draw on one after another.
 pub fn trim_individually(paths: &[BezPath], start: f64, end: f64, offset_deg: f64) -> Vec<BezPath> {
-    let Some(iv) = trim_intervals(start, end, offset_deg) else { return paths.to_vec() };
+    let iv = match trim_range(start, end) {
+        TrimRange::Full => return paths.to_vec(),
+        TrimRange::Empty => return vec![BezPath::new(); paths.len()],
+        TrimRange::Partial(s, e) => trim_intervals(s, e, offset_deg),
+    };
     let ms: Vec<Measured> = paths.iter().map(Measured::new).collect();
     let total: f64 = ms.iter().map(|m| m.total).sum();
     let mut base = 0.0;
@@ -209,7 +228,23 @@ pub fn pucker_bloat(paths: &[BezPath], amount: f64) -> Vec<BezPath> {
     paths
         .iter()
         .map(|p| {
-            let verts: Vec<Point> = p.elements().iter().filter_map(|e| if matches!(e, PathEl::ClosePath) { None } else { e.end_point() }).collect();
+            // A closed subpath whose last segment ends back on its start lists that vertex twice.
+            let mut verts: Vec<Point> = Vec::new();
+            let mut first = 0;
+            for e in p.elements() {
+                match *e {
+                    PathEl::MoveTo(q) => {
+                        first = verts.len();
+                        verts.push(q);
+                    }
+                    PathEl::ClosePath => {
+                        if verts.len() > first + 1 && verts.last().is_some_and(|l| l.distance(verts[first]) <= 1e-9) {
+                            verts.pop();
+                        }
+                    }
+                    _ => verts.extend(e.end_point()),
+                }
+            }
             if verts.is_empty() {
                 return p.clone();
             }
@@ -694,18 +729,7 @@ pub fn merge(paths: &[BezPath], mode: MergeMode) -> BezPath {
         }
         return out;
     }
-    let inputs: Vec<(BezPath, FillRule)> = paths.iter().filter(|p| !p.elements().is_empty()).map(|p| (p.clone(), FillRule::NonZero)).collect();
-    if inputs.is_empty() {
-        return BezPath::new();
-    }
-    match mode {
-        MergeMode::Add => crate::boolean::boolean_n(&inputs, |m| m.iter().any(|&b| b)),
-        MergeMode::Subtract => crate::boolean::boolean_n(&inputs, |m| m[0] && !m[1..].iter().any(|&b| b)),
-        MergeMode::Intersect => crate::boolean::boolean_n(&inputs, |m| m.iter().all(|&b| b)),
-        MergeMode::Exclude => crate::boolean::boolean_n(&inputs, |m| m.iter().filter(|&&b| b).count() % 2 == 1),
-        // Handled above (no boolean operation).
-        MergeMode::Merge => crate::boolean::boolean_n(&inputs, |m| m.iter().any(|&b| b)),
-    }
+    crate::boolean::merge_nonzero(paths, mode)
 }
 
 /// Signed area helper used by tests and callers: unsigned non-zero filled area of a path list.

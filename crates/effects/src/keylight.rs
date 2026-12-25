@@ -27,7 +27,7 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, morph_frac, point_in_poly, premul, unpremul};
+use crate::util::{Plane, gauss_plane, morph_frac, polygon_plane, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 /// Other names the effect answers to in [`crate::lookup`].
@@ -99,16 +99,7 @@ fn neutralise(c: [f32; 3], bias: [f32; 3]) -> [f32; 3] {
 
 fn mask_coverage(ctx: &EffectCtx, b: &Buf, idx: u32, softness: f64, invert: bool) -> Option<Plane> {
     let shape = ctx.env.masks.get((idx as usize).checked_sub(1)?)?;
-    let (w, h) = (b.img.width as usize, b.img.height as usize);
-    let mut pl = Plane::new(w, h);
-    let inv = 1.0 / b.scale.max(1e-9);
-    pl.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
-        for (x, v) in row.iter_mut().enumerate() {
-            let lx = (x as f64 + 0.5 - b.offset[0]) * inv;
-            let ly = (y as f64 + 0.5 - b.offset[1]) * inv;
-            *v = if point_in_poly(&shape.points, lx, ly) != shape.inverted { 1.0 } else { 0.0 };
-        }
-    });
+    let mut pl = polygon_plane(b, &shape.points, shape.inverted);
     let s = softness * b.scale;
     if s > 0.0 {
         pl = gauss_plane(&pl, s * 0.5, s * 0.5);
