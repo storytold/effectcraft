@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 pub use effectcraft_project::render_queue::bytes_per_frame;
 use effectcraft_project::render_queue::{
-    AudioOutput, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, PostRenderAction, ProxyUse, RenderQueueItem, RenderSettings, RenderStatus, RenderTiming,
-    TemplateVars, expand_template,
+    AudioOutput, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, PostRenderAction, ProxyUse, RenderQueueItem, RenderSettings, RenderStatus,
+    RenderTiming, TemplateVars, expand_template,
 };
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
