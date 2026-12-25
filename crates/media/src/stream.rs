@@ -69,6 +69,25 @@ impl MediaSource {
             MediaSource::Film(s) => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
         }
     }
+
+    /// For the user, that nothing decodes the sound of this file, which plays silent. (The shared
+    /// route leaves a file with sound it has no decoder for to FilmCraft's reader.)
+    pub(crate) fn silent_sound(&self) -> Option<String> {
+        let MediaSource::Film(s) = self else { return None };
+        let info = s.info();
+        let sound = info.audio()?;
+        // A reader looks for a decoder at the first packet it reads. At the end of the file that is
+        // the last one. At the start there is none yet if the sound starts late.
+        let end = (info.duration.seconds() * f64::from(sound.sample_rate)) as i64;
+        if !matches!(s.audio(end, 1, sound.sample_rate), Err(filmcraft_media::MediaError::Unsupported(_))) {
+            return None;
+        }
+        let codec = match sound.codec.trim_end_matches(" (unsupported)") {
+            "unknown" => String::new(),
+            codec => format!(" ({codec})"),
+        };
+        Some(format!("{}: its sound{codec} can't be played, so it stays silent", info.name))
+    }
 }
 
 /// A source the shared route opened, or FilmCraft's reader of the same file (`film`) when the
