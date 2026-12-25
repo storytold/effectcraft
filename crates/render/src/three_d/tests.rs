@@ -396,6 +396,38 @@ fn default_camera_layer_matches_comp_camera() {
 }
 
 #[test]
+fn shutter_follows_animated_parent_and_a_camera_starting_mid_exposure() {
+    let (mut p, cid, comp) = setup();
+    let mut parent = solid3(&mut p, &comp, [0.0; 3], W, H, [100.0, 50.0, 0.0]);
+    parent.switches.video = false;
+    parent.props.prop_mut("transform/position").unwrap().keys = vec![
+        effectcraft_keyframe::Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
+        effectcraft_keyframe::Keyframe::new(comp.frame_duration(), Value::Vec3([140.0, 50.0, 0.0])),
+    ];
+    let mut plane = solid3(&mut p, &comp, [1.0; 3], 10, 10, [100.0, 50.0, 0.0]);
+    plane.parent = Some(parent.id);
+    plane.switches.motion_blur = true;
+    push(&mut p, cid, plane);
+    push(&mut p, cid, parent);
+    let t = Tick::from_seconds_f64(0.25 / 30.0);
+    let samples = |p: &Project| {
+        let c = p.comp(cid).unwrap();
+        let ctx = EvalCtx::new(p, cid, c, t);
+        let r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.prepare_3d_run(&ctx, &[&c.layers[0]], (W, H)).unwrap().planes.remove(0).geos
+    };
+    let geos = samples(&p);
+    assert_ne!(geos.first().unwrap().world, geos.last().unwrap().world);
+    let mut cam = camera(&mut p, &comp);
+    cam.in_point = Tick::from_seconds_f64(0.4 / 30.0);
+    set(&mut cam, "cameraOptions/zoom", Value::Scalar(zoom() * 2.0));
+    push(&mut p, cid, cam);
+    let cut = samples(&p);
+    assert_eq!(cut.first().unwrap().cam, geos.first().unwrap().cam);
+    assert_ne!(cut.last().unwrap().cam, geos.last().unwrap().cam);
+}
+
+#[test]
 fn two_node_camera_looks_at_poi() {
     let (mut p, cid, comp) = setup();
     let mut cam = camera(&mut p, &comp);
