@@ -148,6 +148,38 @@ fn environment_zero_pan_wraps_flat_reflections_to_left_edge() {
     }
 }
 
+/// The flat parts beside a shape reflect the seam of a spherical map, or the point where all
+/// directions of a probe meet; where the shape's slope starts, a probe shows its rim (#5377). The
+/// stripes repeat every three pixels, so the blur evens them out and their relief only rises
+/// downwards. Rounding that depends on the order they are added in would tilt it to a side.
+#[test]
+fn environment_beside_a_shape_reflects_the_same_edge_as_on_the_cpu() {
+    for mapping in 0..2 {
+        effect_direct_on("ec.perspective.ccenvironment", &[("mapping", e(mapping))], false, |w, h| {
+            let px = 70.0 / w as f32;
+            let mut img = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let (u, v) = (x as f32 * px, y as f32 * px);
+                    // The layer is its own environment: one edge red, the other blue.
+                    let colour = if u < 4.0 {
+                        [1.0, 0.0, 0.0, 1.0]
+                    } else if u >= 66.0 {
+                        [0.0, 0.0, 1.0, 1.0]
+                    } else if (u - 35.0).hypot(v - 14.0) < 9.0 {
+                        [0.9, 0.9, 0.9, 1.0]
+                    } else {
+                        let grey = if v < 30.0 { 0.3 } else { 0.4 + 0.1 * (x % 3) as f32 + 0.01 * (v - 30.0) };
+                        [grey, grey, grey, 1.0]
+                    };
+                    img.set(x, y, colour);
+                }
+            }
+            img
+        });
+    }
+}
+
 /// Effects reading another layer (gradient, reveal, backside, environment, stereo views).
 #[test]
 fn with_other_layers() {
