@@ -345,7 +345,7 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
 pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Result<Footage> {
     check_dolby_vision(src)?;
     Ok(match src {
-        crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
+        crate::stream::MediaSource::Craft(s) | crate::stream::MediaSource::CraftPicture { picture: s, .. } => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
     })
 }
@@ -363,7 +363,9 @@ pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) 
 /// opens the file to read it, because footage can reach a file without a probe.
 pub(crate) fn check_dolby_vision(src: &crate::stream::MediaSource) -> Result<()> {
     let (dolby_vision, switches) = match src {
-        crate::stream::MediaSource::Craft(s) => (s.info().video.as_ref().and_then(|v| v.dolby_vision), false),
+        crate::stream::MediaSource::Craft(s) | crate::stream::MediaSource::CraftPicture { picture: s, .. } => {
+            (s.info().video.as_ref().and_then(|v| v.dolby_vision), false)
+        }
         crate::stream::MediaSource::Film(s) => s.info().video.as_ref().map_or((None, false), |v| (v.dolby_vision, v.dolby_vision_switches)),
     };
     if switches {

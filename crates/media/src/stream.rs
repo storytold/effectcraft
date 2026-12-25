@@ -44,12 +44,23 @@ impl DecodedFrame {
 pub(crate) enum MediaSource {
     Craft(craft_media_source::SharedSource),
     Film(filmcraft_media::SharedSource),
+    /// The shared route's picture with FilmCraft's sound of the same file (see
+    /// [`preferring_film_for_vorbis`]). FilmCraft counts its media from the file's origin,
+    /// the shared route from the file's own timestamps: `sound_origin` is where FilmCraft's
+    /// media time zero sits on the shared route's timeline.
+    CraftPicture {
+        picture: craft_media_source::SharedSource,
+        sound: filmcraft_media::SharedSource,
+        sound_origin: Tick,
+    },
 }
 
 impl MediaSource {
     pub(crate) fn video_frame(&self, time: Tick, scale: f32) -> Result<DecodedFrame> {
         match self {
-            MediaSource::Craft(s) => s.video_frame(craft_media_source::FrameRequest { time, scale }).map(DecodedFrame::Craft).map_err(MediaError::from),
+            MediaSource::Craft(s) | MediaSource::CraftPicture { picture: s, .. } => {
+                s.video_frame(craft_media_source::FrameRequest { time, scale }).map(DecodedFrame::Craft).map_err(MediaError::from)
+            }
             MediaSource::Film(s) => {
                 s.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick(time.0), scale }).map(DecodedFrame::Film).map_err(MediaError::from)
             }
@@ -60,35 +71,73 @@ impl MediaSource {
         match self {
             MediaSource::Craft(s) => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
             MediaSource::Film(s) => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
+            MediaSource::CraftPicture { sound: s, sound_origin, .. } => {
+                // The sound reader counts its frames from its own media zero, which sits
+                // `sound_origin` into the shared route's timeline. Requests before it fall in the
+                // leading silence, which the reader returns as zeros.
+                let origin = sound_origin.to_units_floor(i64::from(rate));
+                s.audio(start.saturating_sub(origin), frames, rate).map(|b| b.channels).map_err(|e| e.to_string())
+            }
         }
     }
 
     pub(crate) fn primary_audio(&self) -> Option<(u32, u32, String)> {
         match self {
             MediaSource::Craft(s) => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
-            MediaSource::Film(s) => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
+            MediaSource::Film(s) | MediaSource::CraftPicture { sound: s, .. } => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
         }
     }
 }
 
-/// A source the shared route opened, or FilmCraft's reader of the same file (`film`) when the
-/// shared route would place its Vorbis sound at container times and FilmCraft's reader shows the
-/// file's picture: that reader places the packets back to back. A picture only the shared route
-/// decodes, such as FFV1, keeps the file there.
+/// The source to play a file the shared route opened (`opened`) with. Where the shared route would
+/// place the file's Vorbis sound at container times, and knows FilmCraft's reader of the same file
+/// (`film`) plays the same sounds, that reader plays the sound instead, placing the packets back to
+/// back: the whole file when it shows the picture too, or the sound alone beside the shared route's
+/// picture, such as FFV1, which only the shared route decodes. The sound alone keeps the shared
+/// route's timeline, so a file whose timestamps start after zero does not move its sound off its
+/// picture.
 ///
 /// FilmCraft's reader is opened and tried as if the request were not cancelled: the pool keeps the
 /// source it opens for every later request, so a cancelled request opening the file must not keep
 /// it on the shared route.
-fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: impl FnOnce() -> Option<filmcraft_media::SharedSource>) -> MediaSource {
+fn preferring_film_for_vorbis(opened: crate::craft_source::OpenedSource, film: impl FnOnce() -> Option<filmcraft_media::SharedSource>) -> MediaSource {
+    let crate::craft_source::OpenedSource { source: craft, media_start, plays_every_sound } = opened;
+    if !crate::craft_source::places_vorbis_by_container_time(craft.info()) {
+        return MediaSource::Craft(craft);
+    }
     let shows = |f: &filmcraft_media::SharedSource| {
         f.info().video.is_none() || f.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).is_ok()
     };
+    // FilmCraft lists the file's sounds in the file's order, leaving out one it refuses: a track
+    // whose advertised dimensions are beyond its bound, which the shared route plays from its codec
+    // header. The shared route leaves out others: a track whose frames are stored encrypted or
+    // compressed. Where the shared route plays every sound the file holds, a list of as many holds
+    // the same sounds in the same order; elsewhere two lists of one length can differ, and
+    // FilmCraft's reader would play another sound as the file's, or count its media from a sound
+    // the shared route left out.
+    // FilmCraft also takes the rate and the channel count the container declares, where the shared
+    // route plays the ones the codec header states: a sound that declares one rate and carries
+    // another runs on the wrong clock through FilmCraft, and one that declares another channel
+    // count plays as many channels as it declares: a stereo sound declared mono loses its right
+    // channel.
+    let shared_sounds = craft.info().audio_streams.len();
+    let shared_shape = craft.info().audio().map(|a| (a.sample_rate, a.channels));
+    let same_sound = |f: &filmcraft_media::SharedSource| {
+        plays_every_sound && f.info().audio_streams.len() == shared_sounds && f.info().audio().map(|a| (a.sample_rate, a.channels)) == shared_shape
+    };
     let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let try_film = || craft_media_source::cancel::with_cancel(&uncancelled, || film().filter(shows));
-    match crate::craft_source::places_vorbis_by_container_time(craft.info()).then(try_film).flatten() {
-        Some(film) => MediaSource::Film(film),
-        None => MediaSource::Craft(craft),
-    }
+    craft_media_source::cancel::with_cancel(&uncancelled, || match film() {
+        Some(film) if shows(&film) && same_sound(&film) => MediaSource::Film(film),
+        Some(sound) if same_sound(&sound) && sound.info().audio().is_some() => {
+            // FilmCraft's reader counts its media from the earliest start among the tracks it
+            // plays, never before zero: the file's first picture, which it counts even where it
+            // can't decode it, and the sounds it lists, which `same_sound` showed are the shared
+            // route's. That is the start the shared route measured on its own timeline as it
+            // opened the file, so FilmCraft's media zero sits there.
+            MediaSource::CraftPicture { picture: craft, sound, sound_origin: media_start }
+        }
+        _ => MediaSource::Craft(craft),
+    })
 }
 
 /// FilmCraft keeps unsupported tracks as placeholders when it has no playable track of

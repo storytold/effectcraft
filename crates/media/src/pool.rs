@@ -129,8 +129,11 @@ struct Entry {
 /// they open (Dolby Vision profile 5), whose sound they went on playing. A file is written only
 /// from a source the pool opened, and so admitted, from the file it is named after: a build that
 /// refuses more sources bumps this again. Version 4 files downmixed AAC configuration 7’s
-/// outside front pair at the surround gain.
-const CONFORM_VERSION: u32 = 5;
+/// outside front pair at the surround gain. Version 5 files may hold a Vorbis sound as the reader
+/// that had taken the file placed it, before the route chose the reader that really plays it: at
+/// the container's own times beside a picture only the shared route decodes, or on a rate or
+/// channel count the header did not state.
+const CONFORM_VERSION: u32 = 6;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
